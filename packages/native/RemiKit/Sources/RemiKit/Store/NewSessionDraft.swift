@@ -184,23 +184,20 @@ extension NewSessionDraft {
         store?.accountProfileSupport(machineID: machineID) ?? .incapable(message: "")
     }
 
-    /// Whether this sheet creates through a profile: the machine's current route lists
-    /// `session_profiles`, or this sheet already started a profile choice on it (never turned into
-    /// a legacy create), or the machine is briefly offline after an admitted capable hello.
+    /// Whether this sheet creates through a profile. The picker and a profile create are offered
+    /// only on an active, admitted route whose current hello lists `session_profiles`; a sheet that
+    /// already started a profile choice on the machine stays blocked (never a legacy create)
+    /// when that route goes away or loses the capability.
     public var usesProfiles: Bool {
-        switch profileSupport {
-        case .capable: return true
-        case .incapable: return profileFlowMachineID == machineID
-        case .unavailable:
-            guard let store, let machine = store.machine(withIdentifier: machineID) else { return false }
-            return profileFlowMachineID == machineID || store.sessionProfilesCapable(machine)
-        }
+        if case .capable = profileSupport { return true }
+        return profileFlowMachineID == machineID
     }
 
-    /// The profiles the chosen harness may start in, in the machine's order.
+    /// The profiles the chosen harness may start in, in the machine's order. A refused reply is
+    /// gated by `canCreateInProfile`, which is the one refusal gate for a create.
     public var eligibleProfiles: [AccountProfileOffer] {
         guard case .ready(_, let response) = profileLookup else { return [] }
-        return response.eligibleProfiles(for: harness)
+        return response.profiles.filter { $0.offers(harness: harness) }
     }
 
     public var selectedProfile: AccountProfileOffer? {
@@ -246,19 +243,29 @@ extension NewSessionDraft {
         case .failed(_, let message): return message
         case .ready(_, let response):
             if let refusal = response.refusal { return refusal.text }
+            if profileCreateUncertain { return AccountProfileCopy.uncertainCreate }
             return selectedProfile == nil ? AccountProfileCopy.chooseRequired : nil
         }
     }
 
     public var isCreatingInProfile: Bool { profileCreateRequestID != nil }
 
+    /// The route itself is checked again by the store when sending: a changed admission gives
+    /// `routeChanged` and a fresh lookup, never a send.
     var canCreateInProfile: Bool {
-        guard !isCreatingInProfile, case .ready(let ticket, let response) = profileLookup,
+        guard !isCreatingInProfile, !profileCreateUncertain, case .ready(let ticket, let response) = profileLookup,
               response.refusal == nil, selectedProfile != nil,
               ticket.directory == trimmedRepository,
-              profileSupport.route == ticket.route
+              profileSupport.route != nil
         else { return false }
         return true
+    }
+
+    /// The person checked the session list after an uncertain create; Create is offered again.
+    public func acknowledgeUncertainCreate() {
+        guard profileCreateUncertain else { return }
+        profileCreateUncertain = false
+        profileCreateMessage = nil
     }
 
     /// Fixes the destination the profile answers for: on open, a submitted or left path field,
@@ -350,6 +357,8 @@ extension NewSessionDraft {
             profileLookup = .ready(ticket, response)
             selectedProfileID = response.offeredDefault(for: harness)?.id
             profileChosenByPerson = false
+            // A fresh resolution replaces the uncertain one; its message stays on screen.
+            profileCreateUncertain = false
         case .failed(let failure):
             profileLookup = .failed(directory: ticket.directory ?? "", message: failure.message)
             selectedProfileID = nil

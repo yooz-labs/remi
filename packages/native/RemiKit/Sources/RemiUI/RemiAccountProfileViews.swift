@@ -50,6 +50,10 @@ public struct RemiNewSessionProfileRows: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(Text(verbatim: "Create result: " + RemiDisplayText.escape(message)))
         }
+        if draft.profileCreateUncertain {
+            Button("I checked the session list", systemImage: "checkmark") { draft.acknowledgeUncertainCreate() }
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+        }
     }
 
     @ViewBuilder private var content: some View {

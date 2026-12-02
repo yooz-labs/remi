@@ -477,7 +477,13 @@ public final class MachineStore {
     @ObservationIgnored var pendingProfileCreates: [String: PendingAccountProfileCreate] = [:]
     /// Bounded waits for a lookup and a profile create. Tests shorten them.
     @ObservationIgnored var profileLookupTimeout: Duration = .seconds(15)
-    @ObservationIgnored var profileCreateTimeout: Duration = .seconds(45)
+    /// Longer than the hub's 60-second git deadline for a new worktree, so a slow create is not
+    /// reported uncertain while the hub is still working on it.
+    @ObservationIgnored var profileCreateTimeout: Duration = .seconds(90)
+    /// Profile creates that ended uncertain (timed out or lost), so a late reply is attributed to
+    /// that create: it never raises the legacy banner and never reports a second success.
+    @ObservationIgnored var uncertainProfileCreates: [String: AccountProfileRoute] = [:]
+    @ObservationIgnored var uncertainProfileCreateOrder: [String] = []
     #if DEBUG
     /// Receives each profile lookup and create frame instead of the connection, and answers what
     /// the socket did with it, so tests drive the real state path without a socket.
@@ -1780,6 +1786,8 @@ public final class MachineStore {
         sessionViewsBySession = sessionViewsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
+        sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         return true
     }
 
@@ -3169,6 +3177,8 @@ public final class MachineStore {
                 profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
+                let admittedMachine = machines[index].id
+                sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 machines[index].harnesses = acknowledgment.harnesses ?? ["claude"]
                 if machines[index].capabilities.contains("workspaces") {
                     requestRecentRepositories(from: endpoint)
@@ -3819,6 +3829,9 @@ extension MachineStore {
     }
 
     /// The evidence a session's profile badge is drawn from. Hidden without the capability.
+    /// Badges read the machine's latest admitted hello and last known census, so an offline
+    /// machine's sessions keep the labels last seen; the picker and a profile create need the
+    /// live, admitted route (`accountProfileSupport`), never this.
     public func sessionProfileEvidence(machineID: String, sessionID: String) -> SessionProfileEvidence {
         guard let machine = machine(withIdentifier: machineID), sessionProfilesCapable(machine) else { return .hidden }
         let key = MachineSessionKey(machineID: machine.id, sessionID: sessionID)
@@ -3920,8 +3933,16 @@ extension MachineStore {
         #endif
         guard let connection = connections[route.endpoint] else { completion(.notInvoked); return }
         Task {
-            let result = await connection.sendOnce(message)
-            await MainActor.run { completion(result) }
+            // Bind the send to the socket admitted when the route is checked, as chat does.
+            guard let origin = await connection.chatOrigin(),
+                  connections[route.endpoint] === connection,
+                  accountProfileSupport(machineID: route.machineID) == .capable(route)
+            else {
+                completion(.notInvoked)
+                return
+            }
+            let result = await connection.sendOnce(message, origin: origin)
+            completion(result)
         }
     }
 
@@ -3934,6 +3955,13 @@ extension MachineStore {
     private func finishProfileCreate(_ requestID: String, _ outcome: AccountProfileCreateOutcome) {
         guard let pending = pendingProfileCreates.removeValue(forKey: requestID) else { return }
         pending.timeout?.cancel()
+        if outcome == .uncertain {
+            uncertainProfileCreates[requestID] = pending.route
+            uncertainProfileCreateOrder.append(requestID)
+            if uncertainProfileCreateOrder.count > 64 {
+                uncertainProfileCreates[uncertainProfileCreateOrder.removeFirst()] = nil
+            }
+        }
         pending.onResult(outcome)
     }
 
@@ -3964,9 +3992,9 @@ extension MachineStore {
             finishProfileLookup(response.requestId, .failed(.connectionLost))
             return
         }
-        // A refusal is no evidence either way.
-        if response.refusal == nil {
-            accountProfileSharing[machines[index].id, default: AccountProfileSharing()].byLookup = response.offersNondefaultProfile
+        // A refusal is no evidence either way; within one admission a lookup's evidence stays.
+        if response.offersNondefaultProfile {
+            accountProfileSharing[machines[index].id, default: AccountProfileSharing()].byLookup = true
         }
         finishProfileLookup(response.requestId, .response(response))
     }
@@ -3981,6 +4009,20 @@ extension MachineStore {
         machineIndex index: Int,
         currentParentSocket: Bool
     ) -> Bool {
+        if let route = uncertainProfileCreates[response.requestId], route.endpoint == endpoint,
+           route.generation == generation, route.machineID == machines[index].id {
+            // A late reply to a create already reported uncertain: the session list shows the
+            // outcome; the sheet is not told again and no banner is raised.
+            uncertainProfileCreates[response.requestId] = nil
+            uncertainProfileCreateOrder.removeAll { $0 == response.requestId }
+            if response.success, currentParentSocket {
+                applyCreateSuccess(response, parent: parent)
+                if let sessionID = response.sessionId, let profile = response.profile {
+                    noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult)
+                }
+            }
+            return true
+        }
         guard let pending = pendingProfileCreates[response.requestId],
               pending.route.endpoint == endpoint, pending.route.generation == generation,
               pending.route.machineID == machines[index].id
@@ -4014,6 +4056,11 @@ extension MachineStore {
     /// The machine's own list replaces each listed session's record, an absent ref included.
     func applyProfileCensus(_ sessions: [DiscoverableSession], machineIndex index: Int, generation: UUID) {
         let machineID = machines[index].id
+        let listed = Set(sessions.map(\.sessionId))
+        // A session the census no longer lists loses a provisional record from its create or attach.
+        sessionProfileRecords = sessionProfileRecords.filter { key, record in
+            key.machineID != machineID || record.source == .census || listed.contains(key.sessionID)
+        }
         var carries = false
         for session in sessions {
             let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)

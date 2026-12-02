@@ -480,19 +480,22 @@ public actor RemiConnection {
 
     enum ChatSendResult: Sendable { case handedOff, notInvoked, uncertain }
     private final class ChatAttempt {
-        /// Nil for a send that is not chat: only the socket invocation is tracked.
-        let origin: UUID?
+        let origin: UUID
         var invoked = false
-        init(origin: UUID?) { self.origin = origin }
+        init(origin: UUID) { self.origin = origin }
     }
 
-    /// Sends a request that must never be replayed (a profile create, #1788) once on the current
-    /// socket. `.notInvoked` proves it never reached the socket; `.uncertain` means a throw after
-    /// the socket was called, so the machine may have acted on it.
-    func sendOnce<T: Encodable & Sendable>(_ message: T) async -> ChatSendResult {
-        let attempt = ChatAttempt(origin: nil)
+    /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
+    /// the admitted socket `origin` names (`chatOrigin()`, captured when the caller checked the
+    /// route), fenced exactly as chat is: a replaced or unadmitted socket sends nothing and gives
+    /// `.notInvoked`; a throw after the socket was called gives `.uncertain`.
+    func sendOnce<T: Encodable & Sendable>(_ message: T, origin: UUID) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: origin)
         do {
             try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
+            #if DEBUG
+            try await ownedChatSendReturn?()
+            #endif
             return .handedOff
         } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
@@ -510,8 +513,8 @@ public actor RemiConnection {
     }
 
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
-        guard let attempt, let origin = attempt.origin else { return }
-        guard applicationAdmitted, chatSocketID == origin else { throw RelayFailure.closed }
+        guard let attempt else { return }
+        guard applicationAdmitted, chatSocketID == attempt.origin else { throw RelayFailure.closed }
     }
 
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
