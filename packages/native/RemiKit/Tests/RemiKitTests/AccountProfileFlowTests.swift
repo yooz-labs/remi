@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import RemiUI
 import Testing
 @testable import RemiKit
@@ -474,6 +475,373 @@ struct AccountProfileFlowTests {
         let cleared = try #require(try badge(store, Self.studio, "fixture-session-id"))
         #expect(cleared.headerText == "Default sign-in")
         #expect(cleared.rowText == "Default sign-in")
+    }
+
+    // MARK: Fix round 1
+
+    /// Polls a main-actor condition for up to `limit`.
+    private func eventually(_ limit: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    /// A store connected to an owned loopback peer, so timers run against a real admitted socket.
+    private func peerStore(_ peer: OwnedProfilePeer) async throws -> (MachineStore, MachineEndpoint, String) {
+        let port = try await peer.waitForPort()
+        #expect(!(18765...18769).contains(Int(port)))
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: Int(port))
+        let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "owned", clientId: "owned")
+        store.start()
+        try await eventually(.seconds(10)) { store.accountProfileSupport(machineID: endpoint.id).route != nil }
+        let machineID = try #require(store.machines.first?.id)
+        try #require(store.accountProfileSupport(machineID: machineID).route != nil)
+        return (store, endpoint, machineID)
+    }
+
+    private static var capableHello: Data {
+        get throws {
+            try FixtureConformanceTests.edited("hello_ack_profile",
+                ["capabilities": ["session_profiles"], "profile": nil, "sessionId": nil])
+        }
+    }
+
+    @Test func profileWaitsEndBoundedAndLateRepliesStayQuiet() async throws {
+        #expect(MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+            .profileCreateTimeout == .seconds(90), "Longer than the hub's 60-second git deadline")
+        let peer = try OwnedProfilePeer(hello: try Self.capableHello)
+        peer.answersLookups = false
+        peer.start()
+        defer { peer.stop() }
+        let (store, endpoint, machineID) = try await peerStore(peer)
+        defer { store.stop() }
+        store.profileLookupTimeout = .milliseconds(20)
+        store.profileCreateTimeout = .milliseconds(20)
+        let generation = try #require(store.connectionGenerations[endpoint])
+        let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi", store: store)
+
+        // The lookup ends at its bound; Retry asks again.
+        try await eventually { if case .failed = draft.profileLookup { return true }; return false }
+        #expect(draft.profileLookup == .failed(directory: "/src/remi", message: AccountProfileCopy.lookupTimedOut))
+        #expect(!draft.canCreate)
+        peer.answersLookups = true
+        draft.retryProfileLookup()
+        try await eventually { draft.selectedProfileID != nil }
+        #expect(draft.selectedProfileID == "default")
+        #expect(peer.counts().lookups == 2)
+
+        // The create ends uncertain at its bound, is not sent again, and Create waits for the person.
+        #expect(draft.createInProfile())
+        try await eventually { draft.profileCreateUncertain }
+        #expect(draft.profileCreateMessage == AccountProfileCopy.uncertainCreate)
+        #expect(!draft.isCreatingInProfile)
+        #expect(!draft.canCreate)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(peer.counts().creates == 1)
+        let first = try #require(peer.lastCreateID())
+
+        // A late success for it is attributed to that create: no second success, no banner.
+        store.receive(.createSessionResponse(try createReply(first, success: true,
+            profile: ["id": "work", "label": "Work", "state": "current"])), from: endpoint, generation: generation)
+        #expect(!draft.profileCreated)
+        #expect(draft.profileCreateUncertain)
+        #expect(store.latestOperationError == nil)
+        let key = MachineSessionKey(machineID: machineID, sessionID: "fixture-session-id")
+        #expect(store.sessionProfileRecords[key]?.profile?.id == "work")
+
+        // Acknowledging the prompt offers Create again; a late refusal of the next one stays quiet.
+        draft.acknowledgeUncertainCreate()
+        #expect(draft.canCreate)
+        #expect(draft.createInProfile())
+        try await eventually { draft.profileCreateUncertain }
+        try await eventually { peer.counts().creates == 2 }
+        let second = try #require(peer.lastCreateID())
+        #expect(second != first)
+        store.receive(.createSessionResponse(try createReply(second, success: false, error: "Late refusal")),
+            from: endpoint, generation: generation)
+        #expect(store.latestOperationError == nil)
+        #expect(draft.profileCreateMessage == AccountProfileCopy.uncertainCreate)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(peer.counts().creates == 2)
+    }
+
+    @Test(arguments: ["directory_invalid", "profiles_invalid", "future_refusal"])
+    func refusedLookupKeepsCreateBlocked(_ code: String) throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi", store: store)
+        let lookup = try #require(log.lookups.last?["id"] as? String)
+        store.receive(.sessionProfiles(try lookupReply(lookup, profiles([("work", "Work", ["claude"])]),
+            default: ["id": "work", "source": "folder"], refused: code)), from: Self.studio, generation: generation)
+        let text = switch code {
+        case "directory_invalid": "That folder is not a valid directory on this machine."
+        case "profiles_invalid": "This machine's profile settings have an error. Run remi profile ls on the machine."
+        default: "The machine refused this request."
+        }
+        #expect(draft.profileBlocker == text)
+        #expect(draft.profileReason == text)
+        #expect(draft.selectedProfileID == nil)
+        // Even a profile picked by hand cannot start while the lookup refuses.
+        draft.selectProfile("work")
+        #expect(!draft.canCreate)
+        #expect(!draft.createInProfile())
+        #expect(log.creates.isEmpty)
+    }
+
+    @Test func routeChangesMidSheetNeverSendTheOldChoice() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        let offered = profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])])
+        func readyDraft() throws -> NewSessionDraft {
+            let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+                preferredRepository: "/src/remi", store: store)
+            let id = try #require(log.lookups.last?["id"] as? String)
+            store.receive(.sessionProfiles(try lookupReply(id, offered, default: ["id": "work", "source": "folder"])),
+                from: Self.studio, generation: generation)
+            #expect(draft.canCreate)
+            return draft
+        }
+
+        // A new admission of the same capable route: the store refuses the old route, nothing is
+        // sent, the sheet says why and resolves again.
+        let draft = try readyDraft()
+        let lookups = log.lookups.count
+        try admit(store, Self.studio, capable: true)
+        #expect(!draft.createInProfile())
+        #expect(draft.profileCreateMessage == AccountProfileCopy.routeChanged)
+        #expect(log.creates.isEmpty)
+        #expect(log.lookups.count == lookups + 1)
+
+        // A legacy hello admitted mid-sheet: no create, the choice is dropped, never a legacy create.
+        let legacy = try readyDraft()
+        try admit(store, Self.studio, capable: false)
+        #expect(!legacy.createInProfile())
+        #expect(!legacy.canCreate)
+        legacy.profileRouteChanged()
+        #expect(legacy.selectedProfileID == nil)
+        #expect(legacy.usesProfiles)
+        #expect(legacy.profileBlocker?.contains("cannot list profiles and start a session in a chosen profile") == true)
+        #expect(log.creates.isEmpty)
+    }
+
+    @Test func pickerNeedsAnAdmittedCapableRouteWhileBadgesKeepTheLastCensus() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        store.receive(.sessions(try census("session_list_response_profile")), from: Self.studio, generation: generation)
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+        let machine = try #require(store.machines.first)
+        #expect(machine.status != .connected)
+        #expect(store.accountProfileSupport(machineID: machine.id) == .unavailable)
+        let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi", store: store)
+        #expect(!draft.usesProfiles)
+        #expect(log.lookups.isEmpty)
+        let badge = RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(machineID: machine.id,
+            sessionID: "fixture-session-id"))
+        #expect(badge?.rowText == "Work")
+    }
+
+    @Test func profileEvidenceFollowsCensusAndAdmission() throws {
+        let (store, _) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        let machine = try #require(store.machines.first)
+        let index = try #require(store.machines.firstIndex { $0.id == machine.id })
+        func shares() throws -> Bool { store.sharesNondefaultProfile(try #require(store.machines.first)) }
+
+        // A lookup's evidence stays for the admission, even after a default-only lookup.
+        for offered in [profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])]),
+                        profiles([("default", "Default sign-in", ["claude"])])] {
+            let id = try #require(store.requestAccountProfiles(machineID: machine.id, directory: nil) { _ in }?.requestID)
+            store.receive(.sessionProfiles(try lookupReply(id, offered)), from: Self.studio, generation: generation)
+            #expect(try shares())
+        }
+
+        // A census drops a provisional record for a session it no longer lists.
+        store.noteSessionProfile(SessionProfileRef(id: "work", label: "Work"), machineIndex: index,
+            sessionID: "gone", source: .createResult)
+        let gone = MachineSessionKey(machineID: machine.id, sessionID: "gone")
+        #expect(store.sessionProfileRecords[gone] != nil)
+        store.receive(.sessions(try census("session_list_response_profile")), from: Self.studio, generation: generation)
+        #expect(store.sessionProfileRecords[gone] == nil)
+        let listed = MachineSessionKey(machineID: machine.id, sessionID: "fixture-session-id")
+        #expect(store.sessionProfileRecords[listed]?.profile?.id == "work")
+
+        // A new admission starts from no evidence.
+        try admit(store, Self.studio, capable: true)
+        #expect(store.sessionProfileRecords.isEmpty)
+        #expect(try !shares())
+
+        // Removing the machine removes its records.
+        store.receive(.sessions(try census("session_list_response_profile")), from: Self.studio, generation: generation)
+        #expect(!store.sessionProfileRecords.isEmpty)
+        #expect(store.removeMachine(Self.studio))
+        #expect(store.sessionProfileRecords.isEmpty)
+        #expect(store.accountProfileSharing.isEmpty)
+    }
+
+    @Test func realConnectionCarriesProfileFramesOnTheAdmittedSocket() async throws {
+        let peer = try OwnedProfilePeer(hello: try Self.capableHello)
+        peer.start()
+        defer { peer.stop() }
+        let (store, endpoint, machineID) = try await peerStore(peer)
+        defer { store.stop() }
+        store.profileCreateTimeout = .milliseconds(200)
+
+        // An inbound session_profiles_response reaches the store as `.sessionProfiles`.
+        var outcome: AccountProfileLookupOutcome?
+        let ticket = try #require(store.requestAccountProfiles(machineID: machineID, directory: "/src/remi") { outcome = $0 })
+        try await eventually(.seconds(10)) { outcome != nil }
+        guard case .response(let response)? = outcome else {
+            Issue.record("No lookup answer: \(String(describing: outcome))")
+            return
+        }
+        #expect(response.requestId == ticket.requestID)
+        #expect(peer.counts().lookups == 1)
+
+        let connection = try #require(store.connections[endpoint])
+        let origin = try #require(await connection.chatOrigin())
+        let create = CreateSessionRequestMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
+            directory: "/src/remi", harness: "claude", profile: "default")
+
+        // A socket that is not the admitted one sends nothing.
+        #expect(await connection.sendOnce(create, origin: UUID()) == .notInvoked)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(peer.counts().creates == 0)
+
+        // A throw after the socket was called is uncertain; the frame did reach the peer.
+        await connection.ownedSetChatSendReturn { throw CancellationError() }
+        #expect(await connection.sendOnce(create, origin: origin) == .uncertain)
+        await connection.ownedSetChatSendReturn(nil)
+        try await eventually { peer.counts().creates == 1 }
+        #expect(peer.counts().creates == 1)
+
+        // Through the store: a profile create the peer never answers ends uncertain, sent once.
+        var created: AccountProfileCreateOutcome?
+        let submission = NewSessionDraft.Submission(endpoint: endpoint, directory: "/src/remi", harness: "claude",
+            arguments: [], workspace: nil)
+        let route = try #require(store.accountProfileSupport(machineID: machineID).route)
+        #expect(store.createSessionInProfile(submission, profileID: "default", route: route) { created = $0 } != nil)
+        try await eventually { created != nil }
+        #expect(created == .uncertain)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(peer.counts().creates == 2)
+    }
+}
+
+/// A loopback WebSocket peer for the profile frames: it answers Hello with a capable
+/// `hello_ack`, a session list with no sessions, and each lookup with the golden reply. It
+/// never answers a create, so the client's own bound decides.
+final class OwnedProfilePeer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "owned-profile-peer")
+    private let listener: NWListener
+    private let hello: Data
+    private let lock = NSLock()
+    private var port: UInt16?
+    private var connections: [NWConnection] = []
+    private var lookups = 0
+    private var creates = 0
+    private var createID: String?
+    private var answering = true
+    /// Whether lookups are answered; off to let the client's own bound end one.
+    var answersLookups: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return answering }
+        set { lock.lock(); answering = newValue; lock.unlock() }
+    }
+
+    func lastCreateID() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return createID
+    }
+
+    init(hello: Data) throws {
+        self.hello = hello
+        let websocket = NWProtocolWebSocket.Options()
+        websocket.setClientRequestHandler(queue) { _, _ in NWProtocolWebSocket.Response(status: .accept, subprotocol: nil) }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.defaultProtocolStack.applicationProtocols.insert(websocket, at: 0)
+        listener = try NWListener(using: parameters)
+    }
+
+    private func currentPort() -> UInt16? {
+        lock.lock(); defer { lock.unlock() }
+        return port
+    }
+
+    func counts() -> (lookups: Int, creates: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (lookups, creates)
+    }
+
+    func start() {
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self, case .ready = state else { return }
+            self.lock.lock(); self.port = self.listener.port?.rawValue; self.lock.unlock()
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            self.lock.lock(); self.connections.append(connection); self.lock.unlock()
+            connection.start(queue: self.queue)
+            self.receive(on: connection)
+        }
+        listener.start(queue: queue)
+    }
+
+    func waitForPort() async throws -> UInt16 {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while ContinuousClock.now < deadline {
+            if let port = currentPort() { return port }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw CancellationError()
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.lock(); let open = connections; connections = []; lock.unlock()
+        for connection in open { connection.cancel() }
+    }
+
+    private func receive(on connection: NWConnection) {
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, error == nil, let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = object["type"] as? String else { return }
+            let requestID = object["id"] as? String ?? ""
+            switch type {
+            case "hello":
+                self.send(self.hello, on: connection)
+            case "session_list_request":
+                self.reply(["type": "session_list_response", "requestId": requestID, "sessions": []], on: connection)
+            case "session_profiles_request":
+                self.lock.lock(); self.lookups += 1; let answer = self.answering; self.lock.unlock()
+                if answer, let golden = try? FixtureConformanceTests.edited("session_profiles_response", ["requestId": requestID]) {
+                    self.send(golden, on: connection)
+                }
+            case "create_session_request":
+                self.lock.lock(); self.creates += 1; self.createID = requestID; self.lock.unlock()
+            default: break
+            }
+            self.receive(on: connection)
+        }
+    }
+
+    private func reply(_ fields: [String: Any], on connection: NWConnection) {
+        var frame = fields
+        frame["id"] = UUID().uuidString.lowercased()
+        frame["timestamp"] = "2026-12-02T00:00:00.000Z"
+        if let data = try? JSONSerialization.data(withJSONObject: frame) { send(data, on: connection) }
+    }
+
+    private func send(_ data: Data, on connection: NWConnection) {
+        let context = NWConnection.ContentContext(identifier: "owned-profile-text",
+            metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
     }
 }
 #endif
