@@ -241,6 +241,25 @@ struct AccountProfileFlowTests {
             from: Self.studio, generation: studioGeneration)
         #expect(draft.selectedProfileID == "work")
 
+        // A superseded lookup that fails later cannot fail or clear the current one.
+        draft.repository = "/src/c"
+        draft.commitDestination()
+        let older = try #require(log.lookups.last?["id"] as? String)
+        try admit(store, Self.studio, capable: true)
+        draft.repository = "/src/b"
+        draft.commitDestination()
+        let newer = try #require(log.lookups.last?["id"] as? String)
+        store.receive(.sessionProfiles(try lookupReply(older, offered, default: ["id": "work", "source": "folder"])),
+            from: Self.studio, generation: studioGeneration)
+        guard case .loading(let waiting) = draft.profileLookup else {
+            Issue.record("A superseded failure changed the current lookup: \(draft.profileLookup)")
+            return
+        }
+        #expect(waiting.requestID == newer)
+        store.receive(.sessionProfiles(try lookupReply(newer, offered, default: ["id": "work", "source": "folder"])),
+            from: Self.studio, generation: studioGeneration)
+        #expect(draft.selectedProfileID == "work")
+
         // One create in flight per sheet, carrying the model arguments and the workspace.
         draft.model = "opus"
         draft.createsWorktree = true
