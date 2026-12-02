@@ -170,10 +170,15 @@ export class ClaudeSessionUsage {
   }
   rotate(): void {
     this.locked((directory, root) => {
-      this.generation = this.store.claudeAuthority(this.profile, root).generation;
+      const authority = this.store.claudeAuthority(this.profile, root);
+      if (this.generation !== authority.generation) {
+        this.generation = authority.generation;
+        this.baseline = { ...this.last };
+        this.blocked = new Set(['fiveHour', 'sevenDay']);
+      } else if (this.blocked.size === 0) {
+        this.baseline = {};
+      }
       this.last = {};
-      this.baseline = {};
-      this.blocked.clear();
       removeUsageFile(directory, 'wait.json');
     });
   }

@@ -162,6 +162,33 @@ describe('status line usage recorder', () => {
     expect(store.read('work').claude?.fiveHour?.usedPercentage).toBe(15);
   });
 
+  test('rotation after auth change retains the old-account fence', () => {
+    const write = (percent: number, capturedAt: number) =>
+      fs.writeFileSync(
+        usage.destination,
+        JSON.stringify({
+          version: 1,
+          owner: usage.owner,
+          fiveHour: { usedPercentage: percent, capturedAt },
+        }),
+        { mode: 0o600 },
+      );
+    write(10, 100);
+    usage.reread();
+    expect(store.read('work').claude?.fiveHour?.usedPercentage).toBe(10);
+    usage.authSuccess(200);
+    usage.rotate();
+    usage.reread();
+    expect(store.read('work').claude).toBeUndefined();
+    write(10, 201);
+    usage.rotate();
+    usage.reread();
+    expect(store.read('work').claude).toBeUndefined();
+    write(20, 202);
+    usage.reread();
+    expect(store.read('work').claude?.fiveHour?.usedPercentage).toBe(20);
+  });
+
   test('records under a remi home containing double dollars and ending in dollar', () => {
     const specialHome = path.join(root, 'literal$$tail$');
     fs.mkdirSync(specialHome);
