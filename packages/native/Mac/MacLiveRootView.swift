@@ -2451,8 +2451,17 @@ private struct MacLiveNewSessionSheet: View {
                 if created { dismiss() }
             }
             .onDisappear { draft.closeProfileFlow() }
+            .onChange(of: draft.profileCreateResultRevision) { _, _ in RemiProfileCreateResult.announce(draft) }
 
             Divider()
+
+            // Beside Create, so a refusal is in view where the person acted.
+            if draft.profileCreateMessage != nil {
+                RemiProfileCreateResult(draft: draft)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.top, RemiTheme.Spacing.s)
+            }
 
             // Cancel and Create stay side by side; the summary gives way (it truncates) before
             // they do. At accessibility sizes the summary takes its own line above them.

@@ -42,7 +42,15 @@ struct PhoneNewSessionSheet: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
+                // A create that did not start a session is shown first, where Create was tapped.
+                if draft.profileCreateMessage != nil {
+                    Section {
+                        RemiProfileCreateResult(draft: draft)
+                    }
+                }
+
                 Section {
                     Picker("Machine", selection: $draft.machineID) {
                         ForEach(machines) { machine in
@@ -165,6 +173,11 @@ struct PhoneNewSessionSheet: View {
                 if created { dismiss() }
             }
             .onDisappear { draft.closeProfileFlow() }
+            .onChange(of: draft.profileCreateResultRevision) { _, _ in
+                withAnimation { proxy.scrollTo(RemiProfileCreateResultPresentation.anchorID, anchor: .top) }
+                RemiProfileCreateResult.announce(draft)
+            }
+            }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

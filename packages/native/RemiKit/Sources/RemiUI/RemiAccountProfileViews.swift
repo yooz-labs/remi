@@ -43,17 +43,6 @@ public struct RemiNewSessionProfileRows: View {
 
     public var body: some View {
         content
-        if let message = draft.profileCreateMessage {
-            Text(verbatim: RemiDisplayText.escape(message))
-                .font(.callout)
-                .foregroundStyle(draft.profileCreateUncertain ? Color.orange : Color.red)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(Text(verbatim: "Create result: " + RemiDisplayText.escape(message)))
-        }
-        if draft.profileCreateUncertain {
-            Button("I checked the session list", systemImage: "checkmark") { draft.acknowledgeUncertainCreate() }
-                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
-        }
     }
 
     @ViewBuilder private var content: some View {
@@ -121,6 +110,65 @@ public struct RemiNewSessionProfileRows: View {
 
     private var selection: Binding<String> {
         Binding(get: { draft.selectedProfileID ?? "" }, set: { draft.selectProfile($0) })
+    }
+}
+
+/// What the sheet shows of a create that did not start a session: the machine's refusal
+/// (escaped), or the not-sent, uncertain or route-changed copy. Each new result has a new
+/// `revision`, so the sheet brings it into view and announces it (J10 finding V4).
+public struct RemiProfileCreateResultPresentation: Sendable, Equatable {
+    /// The scroll anchor of the result row.
+    public static let anchorID = "remi-profile-create-result"
+
+    public let text: String
+    public let isUncertain: Bool
+    /// What VoiceOver announces when the result arrives.
+    public let announcement: String
+    public let revision: Int
+
+    @MainActor
+    public init?(draft: NewSessionDraft) {
+        guard let message = draft.profileCreateMessage else { return nil }
+        text = RemiDisplayText.escape(message)
+        isUncertain = draft.profileCreateUncertain
+        announcement = "Create result: " + text
+        revision = draft.profileCreateResultRevision
+    }
+}
+
+/// The create result row, placed where the person sees it: the top of the iPhone and iPad
+/// sheet, beside Create on the Mac.
+public struct RemiProfileCreateResult: View {
+    @Bindable private var draft: NewSessionDraft
+
+    public init(draft: NewSessionDraft) { self.draft = draft }
+
+    public var body: some View {
+        if let result = RemiProfileCreateResultPresentation(draft: draft) {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                Label {
+                    Text(verbatim: result.text).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: result.isUncertain ? "questionmark.circle" : "exclamationmark.triangle")
+                }
+                .font(.callout)
+                .foregroundStyle(result.isUncertain ? Color.orange : Color.red)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: result.announcement))
+                if result.isUncertain {
+                    Button("I checked the session list", systemImage: "checkmark") { draft.acknowledgeUncertainCreate() }
+                        .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                }
+            }
+            .id(RemiProfileCreateResultPresentation.anchorID)
+        }
+    }
+
+    /// Posts the result to VoiceOver; call when `profileCreateResultRevision` changes.
+    @MainActor
+    public static func announce(_ draft: NewSessionDraft) {
+        guard let result = RemiProfileCreateResultPresentation(draft: draft) else { return }
+        AccessibilityNotification.Announcement(result.announcement).post()
     }
 }
 

@@ -52,6 +52,9 @@ public final class NewSessionDraft {
     public internal(set) var profileCreateMessage: String?
     /// Without a store only; with one, the machine's state in the store decides.
     var localCreateUncertain = false
+    /// Counts create results shown in the sheet, so a view can bring each new one into view
+    /// and announce it, even when the text repeats.
+    public internal(set) var profileCreateResultRevision = 0
     /// The matching success arrived: the sheet dismisses.
     public internal(set) var profileCreated = false
     var profileCreateRequestID: String?
@@ -377,13 +380,17 @@ extension NewSessionDraft {
             profileCreated = true
         case .refused(let text):
             profileCreateMessage = text
+            profileCreateResultRevision += 1
         case .notSent:
             profileCreateMessage = AccountProfileCopy.notSent
+            profileCreateResultRevision += 1
         case .uncertain:
             if store == nil { localCreateUncertain = true }
             profileCreateMessage = AccountProfileCopy.uncertainCreate
+            profileCreateResultRevision += 1
         case .routeChanged:
             profileCreateMessage = AccountProfileCopy.routeChanged
+            profileCreateResultRevision += 1
             resetProfile()
             commitDestination()
         }
