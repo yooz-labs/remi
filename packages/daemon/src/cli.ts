@@ -2540,7 +2540,7 @@ const claudeUsageOwners = new Map<UUID, object>();
 function prepareClaudeUsage(sessionId: UUID) {
   const profile = profileMetadata?.profile ?? 'default';
   const store = new UsageStore(REMI_DIR);
-  let session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
+  const session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
   const runtime = {};
   claudeUsageOwners.set(sessionId, runtime);
   let wait = new ClaudeLimitWait();
@@ -2618,8 +2618,7 @@ function prepareClaudeUsage(sessionId: UUID) {
           wait = new ClaudeLimitWait();
           wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
           waitSince = undefined;
-          session.close();
-          session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
+          session.rotate();
         });
       },
     },

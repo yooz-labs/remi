@@ -174,10 +174,38 @@ done
     );
     expect(read().claude?.fiveHour?.capturedAt).toBeGreaterThan(before?.capturedAt ?? 0);
 
+    const rotatedId = crypto.randomUUID();
+    fs.writeFileSync(path.join(project, `${rotatedId}.jsonl`), '');
+    await post(claudeId, 'SessionEnd', { reason: 'clear' });
+    await post(rotatedId, 'UserPromptSubmit', {
+      prompt_id: crypto.randomUUID(),
+      prompt: 'synthetic',
+    });
+    await pollUntil(
+      () => {
+        const sessions = JSON.parse(
+          fs.readFileSync(path.join(remi, 'sessions.json'), 'utf8'),
+        ).sessions;
+        return sessions.some(
+          (item: { remiSessionId: string; claudeSessionId: string }) =>
+            item.remiSessionId === remiId && item.claudeSessionId === rotatedId,
+        );
+      },
+      10000,
+      'rotated binding',
+    );
+    await sample(first, 35);
+    await post(rotatedId, 'Stop', { stop_hook_active: false });
+    await pollUntil(
+      () => read().claude?.fiveHour?.usedPercentage === 35,
+      10000,
+      'usage after rotation',
+    );
+
     const replacement = new ClaudeSessionUsage(remi, 'work', remiId, stores);
     await sample(first, 40);
     await Bun.sleep(1200);
-    expect(read().claude?.fiveHour?.usedPercentage).toBe(30);
+    expect(read().claude?.fiveHour?.usedPercentage).toBe(35);
     replacement.close();
     const usageText = fs.readFileSync(
       path.join(remi, 'profile-usage', 'snapshots', 'work.json'),

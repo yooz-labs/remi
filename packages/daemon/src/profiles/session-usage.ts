@@ -172,6 +172,15 @@ export class ClaudeSessionUsage {
       this.store.invalidateClaude(this.profile, now, root);
     });
   }
+  rotate(): void {
+    this.locked((directory, root) => {
+      this.generation = this.store.claudeAuthority(this.profile, root).generation;
+      this.last = {};
+      this.baseline = {};
+      this.blocked.clear();
+      removeUsageFile(directory, 'wait.json');
+    });
+  }
   setWait(wait: { since: number } | undefined): void {
     this.locked((directory) => {
       if (wait)
