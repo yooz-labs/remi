@@ -927,6 +927,39 @@ struct AccountProfileFlowTests {
         }
     }
 
+    @Test func createResultIsAnchoredAndAnnouncedEachTime() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/remi", store: store)
+        store.receive(.sessionProfiles(try lookupReply(try #require(log.lookups.last?["id"] as? String),
+            profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])]),
+            default: ["id": "work", "source": "folder"])), from: Self.studio, generation: generation)
+        #expect(RemiProfileCreateResultPresentation(draft: draft) == nil)
+
+        // The refusal the J10 iPhone run saw below the fold, now a result the sheet brings into view.
+        let refusal = "The session's profile could not start: Work is signed out.\u{202E}"
+        for attempt in 1...2 {
+            #expect(draft.createInProfile())
+            store.receive(.createSessionResponse(try createReply(try #require(log.creates.last?["id"] as? String),
+                success: false, error: refusal)), from: Self.studio, generation: generation)
+            let result = try #require(RemiProfileCreateResultPresentation(draft: draft))
+            // Each result, the same text included, is a new revision: scrolled to and announced again.
+            #expect(result.revision == attempt)
+            #expect(result.text == RemiDisplayText.escape(refusal))
+            #expect(result.announcement == "Create result: " + RemiDisplayText.escape(refusal))
+            #expect(!result.isUncertain)
+        }
+        #expect(RemiProfileCreateResultPresentation.anchorID == "remi-profile-create-result")
+
+        // A send that never reached the socket is a result too.
+        log.result = .notInvoked
+        #expect(draft.createInProfile())
+        #expect(RemiProfileCreateResultPresentation(draft: draft)?.revision == 3)
+        #expect(RemiProfileCreateResultPresentation(draft: draft)?.text == AccountProfileCopy.notSent)
+    }
+
     @Test func profileEvidenceFollowsCensusAndAdmission() throws {
         let (store, _) = makeStore([Self.studio])
         defer { store.stop() }
