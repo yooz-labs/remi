@@ -3017,6 +3017,11 @@ public final class MachineStore {
                 for key in Array(routeBySession.keys) where routeBySession[key] == endpoint && key.machineID == machines[index].id {
                     dropAcceptedOutgoing(for: key)
                 }
+                // While the machine itself stays connected, a session daemon whose socket ends
+                // takes its profile evidence with it (#1788). An offline machine keeps its last census.
+                if machines[index].status == .connected {
+                    forgetSessionProfiles(from: endpoint, machineIndex: index)
+                }
             }
         }
 
@@ -3241,6 +3246,16 @@ public final class MachineStore {
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
             }
+            if endpoint == parent && activeOrigin && currentParentSocket, parent.relayPin == nil,
+               let ports = response.daemonPorts {
+                // A session daemon the hub no longer names is gone, and so is its evidence.
+                let named = Set(ports)
+                let machineID = machines[index].id
+                sessionProfileRecords = sessionProfileRecords.filter { key, record in
+                    key.machineID != machineID || record.origin.host != parent.host
+                        || record.origin.port == parent.port || named.contains(record.origin.port)
+                }
+            }
             if activeOrigin && currentParentSocket {
                 for port in response.daemonPorts ?? [] where port != parent.port && parent.relayPin == nil {
                     connect(MachineEndpoint(host: parent.host, port: port), parent: parent)
@@ -3360,6 +3375,7 @@ public final class MachineStore {
                 let questionEndpointID = machines[index].questionConnectionSnapshots[sessionId]?.endpointID
                     ?? routeBySession[killedKey]?.id
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
+                sessionProfileRecords[killedKey] = nil
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
@@ -4085,6 +4101,12 @@ extension MachineStore {
         sessionProfileRecords[key] = SessionProfileRecord(profile: profile, source: source, origin: origin)
     }
 
+    /// Drops every record a route reported, when that route's session daemon has gone.
+    func forgetSessionProfiles(from endpoint: MachineEndpoint, machineIndex index: Int) {
+        let machineID = machines[index].id
+        sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != machineID || $0.value.origin != endpoint }
+    }
+
     /// The session daemon a create result names: the child on the returned port, or the parent
     /// itself (a relay, or a daemon that runs the session).
     private func createdOrigin(_ response: CreateSessionResponseMessage, parent: MachineEndpoint) -> MachineEndpoint {
@@ -4097,10 +4119,9 @@ extension MachineStore {
     func applyProfileCensus(_ sessions: [DiscoverableSession], from endpoint: MachineEndpoint, machineIndex index: Int) {
         let machineID = machines[index].id
         let listed = Set(sessions.map(\.sessionId))
-        // A provisional record from this route's create or attach goes once the route stops listing it.
+        // A record this route reported (census, create or attach) goes once it stops listing it.
         sessionProfileRecords = sessionProfileRecords.filter { key, record in
-            key.machineID != machineID || record.source == .census || record.origin != endpoint
-                || listed.contains(key.sessionID)
+            key.machineID != machineID || record.origin != endpoint || listed.contains(key.sessionID)
         }
         for session in sessions {
             let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
