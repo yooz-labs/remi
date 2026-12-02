@@ -280,6 +280,116 @@ describe('status line usage recorder', () => {
     }
   }, 15000);
 
+  test('simultaneous reclaimers cannot publish another writer staging file', async () => {
+    const bin = path.join(root, 'reclaim-bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, 'mktemp'),
+      '#!/bin/sh\nif [ "$1" = .writer-lock/.usage.XXXXXXXX ]; then : > .writer-lock/.usage.fixture; printf "%s\\n" .writer-lock/.usage.fixture; else exec /usr/bin/mktemp "$@"; fi\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(bin, 'mv'),
+      '#!/bin/sh\n/bin/mv "$@" || exit $?\nfor arg do last="$arg"; done\nif [ "$last" = claude.json ]; then printf "%s\\n" "$TEST_WRITER" >> "$TMPDIR/commits"; fi\n',
+      { mode: 0o755 },
+    );
+    for (const gate of ['a-first', 'a-final', 'b-stage']) {
+      expect(Bun.spawnSync(['/usr/bin/mkfifo', path.join(root, gate)]).exitCode).toBe(0);
+    }
+    const lock = path.join(path.dirname(usage.destination), '.writer-lock');
+    fs.mkdirSync(lock, { mode: 0o700 });
+    const old = new Date(Date.now() - 15000);
+    fs.utimesSync(lock, old, old);
+    let source = buildStatuslineScript(home);
+    const instrument = (marker: string, insertion: string) => {
+      expect(source).toContain(marker);
+      source = source.replace(marker, `${insertion}\n${marker}`);
+    };
+    instrument(
+      '    if ! mv -- .writer-lock "$retired/lock"',
+      '    if [ "$TEST_WRITER" = A ]; then printf "a-first\\n" >&9; read -r _ < "$TMPDIR/a-first"; fi',
+    );
+    instrument(
+      "  trap 'exec 4>&-;",
+      '  if [ "$TEST_WRITER" = B ]; then printf "b-stage\\n" >&9; read -r _ < "$TMPDIR/b-stage"; fi',
+    );
+    instrument(
+      '  [ ! -L claude.json ] || exit 0',
+      '  if [ "$TEST_WRITER" = A ]; then printf "a-final\\n" >&9; read -r _ < "$TMPDIR/a-final"; fi',
+    );
+    source = `exec 9>&2\n${source}`;
+    const instrumented = path.join(home, 'reclaim-interleaving.sh');
+    fs.writeFileSync(instrumented, source);
+    const spawn = (role: string, percent: number) =>
+      Bun.spawn(['/bin/bash', instrumented], {
+        stdin: Buffer.from(
+          JSON.stringify({ rate_limits: { five_hour: { used_percentage: percent } } }),
+        ),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          HOME: root,
+          PATH: `${bin}:/opt/homebrew/bin:/usr/bin:/bin`,
+          TMPDIR: root,
+          REMI_USAGE_FILE: usage.destination,
+          REMI_USAGE_OWNER: usage.owner,
+          TEST_WRITER: role,
+        },
+      });
+    const a = spawn('A', 20);
+    const aOutput = new Response(a.stdout).text();
+    const aEvents = a.stderr.getReader();
+    let b: ReturnType<typeof spawn> | undefined;
+    let aFinalWaiting = false;
+    const event = async (reader: ReadableStreamDefaultReader<Uint8Array>, expected: string) => {
+      const next = await Promise.race([reader.read(), Bun.sleep(5000).then(() => null)]);
+      if (!next?.value) throw new Error(`missing ${expected}`);
+      expect(new TextDecoder().decode(next.value)).toBe(`${expected}\n`);
+    };
+    const release = async (gate: string) => {
+      const writer = Bun.spawn([
+        '/bin/sh',
+        '-c',
+        'printf "go\\n" > "$1"',
+        '_',
+        path.join(root, gate),
+      ]);
+      const result = await Promise.race([writer.exited, Bun.sleep(5000).then(() => null)]);
+      if (result === null) {
+        writer.kill('SIGKILL');
+        await writer.exited;
+        throw new Error(`no reader for ${gate}`);
+      }
+      expect(result).toBe(0);
+    };
+    try {
+      await event(aEvents, 'a-first');
+      b = spawn('B', 10);
+      const bOutput = new Response(b.stdout).text();
+      const bEvents = b.stderr.getReader();
+      await event(bEvents, 'b-stage');
+      await release('a-first');
+      await event(aEvents, 'a-final');
+      aFinalWaiting = true;
+      await release('b-stage');
+      expect(await b.exited).toBe(0);
+      await bOutput;
+      expect(fs.existsSync(usage.destination)).toBe(false);
+      await release('a-final');
+      aFinalWaiting = false;
+      expect(await a.exited).toBe(0);
+      await aOutput;
+      expect(saved().fiveHour.usedPercentage).toBe(20);
+      expect(fs.readFileSync(path.join(root, 'commits'), 'utf8')).toBe('A\n');
+    } finally {
+      if (aFinalWaiting) await release('a-final');
+      if (a.exitCode === null) a.kill('SIGKILL');
+      if (b && b.exitCode === null) b.kill('SIGKILL');
+      await a.exited;
+      if (b) await b.exited;
+    }
+  }, 30000);
+
   test('retiring a session removes a crashed writer staging file', () => {
     const directory = path.dirname(usage.destination);
     const lock = path.join(directory, '.writer-lock');

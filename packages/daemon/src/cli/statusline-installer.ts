@@ -35,6 +35,11 @@ record_usage() (
     [[ "$modified" =~ ^[0-9]+$ && "$current" =~ ^[0-9]+$ ]] || return 1
     [ "$((current - modified))" -ge 5 ]
   }
+  lock_identity() {
+    identity=$(stat -f '%d:%i' "$1" 2>/dev/null) || identity=$(stat -c '%d:%i' "$1" 2>/dev/null) || return 1
+    [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    printf '%s' "$identity"
+  }
   if ! mkdir .writer-lock 2>/dev/null; then
     if [ ! -d .writer-lock ] || [ -L .writer-lock ] || [ ! -O .writer-lock ] || ! stale .writer-lock; then cat >/dev/null; exit 0; fi
     retired=$(mktemp -d .writer-retired.XXXXXXXX) || { cat >/dev/null; exit 0; }
@@ -48,9 +53,13 @@ record_usage() (
     done
     rmdir -- "$retired/lock" "$retired" 2>/dev/null || :
   fi
-  tmp=$(mktemp .writer-lock/.usage.XXXXXXXX) || { rmdir .writer-lock 2>/dev/null || :; cat >/dev/null; exit 0; }
-  if ! exec 4>"$tmp"; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; cat >/dev/null; exit 0; fi
-  trap 'exec 4>&-; if [ -n "$tmp" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; fi' EXIT
+  lock_id=$(lock_identity .writer-lock) || { cat >/dev/null; exit 0; }
+  tmp=$(mktemp .writer-lock/.usage.XXXXXXXX) || { [ "$(lock_identity .writer-lock)" = "$lock_id" ] && rmdir .writer-lock 2>/dev/null || :; cat >/dev/null; exit 0; }
+  if ! exec 4>"$tmp"; then
+    if [ "$(lock_identity .writer-lock)" = "$lock_id" ]; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; fi
+    cat >/dev/null; exit 0
+  fi
+  trap 'exec 4>&-; if [ -n "$tmp" ] && [ "$(lock_identity .writer-lock)" = "$lock_id" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; fi' EXIT
   # The parser sees at most 65537 bytes; nothing in the input is written to disk.
   payload=$(head -c 65537 | jq -sc '
     def window:
@@ -93,6 +102,7 @@ record_usage() (
     '{version:1,owner:$owner} + (if $five == null then {} else {fiveHour:$five} end) + (if $seven == null then {} else {sevenDay:$seven} end)' >&4 || exit 0
   exec 4>&-
   [ ! -L claude.json ] || exit 0
+  [ "$(lock_identity .writer-lock)" = "$lock_id" ] || exit 0
   mv -f -- "$tmp" claude.json || exit 0
   tmp=''
   rmdir .writer-lock 2>/dev/null || :
