@@ -288,4 +288,190 @@ struct FixtureConformanceTests {
         #expect(list.sessions.first?.name == nil)
         #expect(list.sessions.first?.source == "transcript")
     }
+
+    // MARK: Account profiles (#1788)
+
+    /// A fixture as a JSON object, for comparing fields regardless of key order.
+    static func object(_ data: Data) throws -> NSDictionary {
+        try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+    }
+
+    /// A fixture with some fields replaced or removed (nil), in memory.
+    static func edited(_ name: String, _ changes: [String: Any?]) throws -> Data {
+        let base = try #require(JSONSerialization.jsonObject(with: fixture(name)) as? [String: Any])
+        var object = base
+        for (key, value) in changes {
+            if let value { object[key] = value } else { object.removeValue(forKey: key) }
+        }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    @Test func profileLookupRequestFixtureRoundTrips() throws {
+        let data = try Self.fixture("session_profiles_request")
+        let request = try JSONDecoder().decode(SessionProfilesRequestMessage.self, from: data)
+        #expect(request.directory == "/Users/fixture/project")
+        #expect(try Self.object(JSONEncoder().encode(request)) == Self.object(data))
+        #expect(request.type == "session_profiles_request")
+
+        // An omitted directory (the home directory) stays omitted, both ways.
+        let home = try Self.edited("session_profiles_request", ["directory": nil])
+        let decoded = try JSONDecoder().decode(SessionProfilesRequestMessage.self, from: home)
+        #expect(decoded.directory == nil)
+        let encoded = try Self.object(JSONEncoder().encode(decoded))
+        #expect(encoded["directory"] == nil)
+        #expect(encoded == (try Self.object(home)))
+        let fresh = try Self.object(JSONEncoder().encode(
+            SessionProfilesRequestMessage(id: "id", timestamp: "2026-11-27T01:57:39.316Z")))
+        #expect(fresh["directory"] == nil)
+        #expect(fresh["type"] as? String == "session_profiles_request")
+    }
+
+    @Test(arguments: [
+        "session_profiles_response",
+        "session_profiles_response_no_default",
+        "session_profiles_response_refused",
+    ])
+    func profileLookupResponseFixturesRoundTrip(_ name: String) throws {
+        let data = try Self.fixture(name)
+        let response = try JSONDecoder().decode(SessionProfilesResponseMessage.self, from: data)
+        #expect(try Self.object(JSONEncoder().encode(response)) == Self.object(data))
+        switch name {
+        case "session_profiles_response":
+            #expect(response.defaultProfile?.source == .builtIn)
+            #expect(response.offeredDefault(for: "claude")?.id == "default")
+            #expect(response.eligibleProfiles(for: "codex").map(\.id) == ["default"])
+            #expect(response.refusal == nil)
+            #expect(!response.offersNondefaultProfile)
+        case "session_profiles_response_no_default":
+            #expect(response.defaultProfile == nil)
+            #expect(response.offeredDefault(for: "claude") == nil)
+            #expect(response.eligibleProfiles(for: "claude").count == 1)
+        default:
+            #expect(response.refusal == .profilesInvalid)
+            #expect(response.refusal?.text == "This machine's profile settings have an error. Run remi profile ls on the machine.")
+            #expect(response.eligibleProfiles(for: "claude").isEmpty)
+            #expect(response.offeredDefault(for: "claude") == nil)
+        }
+    }
+
+    @Test func profileLookupDecodesFutureValuesWithoutEnablingThem() throws {
+        // The other defined refusal code.
+        let directory = try JSONDecoder().decode(SessionProfilesResponseMessage.self,
+            from: Self.edited("session_profiles_response_refused", ["refused": "directory_invalid"]))
+        #expect(directory.refusal == .directoryInvalid)
+        #expect(directory.refusal?.text == "That folder is not a valid directory on this machine.")
+
+        // A future refusal still refuses, even beside a selectable profile, with the generic text.
+        let offered: [[String: Any]] = [["id": "work", "label": "Work", "harnesses": ["claude"]]]
+        let future = try JSONDecoder().decode(SessionProfilesResponseMessage.self,
+            from: Self.edited("session_profiles_response",
+                ["refused": "future_refusal", "profiles": offered, "default": ["id": "work", "source": "folder"]]))
+        #expect(future.refusal == .unknown("future_refusal"))
+        #expect(future.refusal?.text == "The machine refused this request.")
+        #expect(future.eligibleProfiles(for: "claude").isEmpty)
+        #expect(future.offeredDefault(for: "claude") == nil)
+        #expect(!future.offersNondefaultProfile)
+        let encodedFuture = try Self.object(JSONEncoder().encode(future))
+        #expect(encodedFuture["refused"] as? String == "future_refusal")
+
+        // A present refusal of another type refuses too.
+        let odd = try JSONDecoder().decode(SessionProfilesResponseMessage.self,
+            from: Self.edited("session_profiles_response", ["refused": 7]))
+        #expect(odd.refusal == .unknown(nil))
+        #expect(odd.eligibleProfiles(for: "claude").isEmpty)
+
+        // A future source keeps the default, distinct from an absent one, and names no reason.
+        let source = try JSONDecoder().decode(SessionProfilesResponseMessage.self,
+            from: Self.edited("session_profiles_response", ["default": ["id": "default", "source": "future_source"]]))
+        #expect(source.defaultProfile != nil)
+        #expect(source.defaultProfile?.source == nil)
+        #expect(source.defaultProfile?.sourceName == "future_source")
+        #expect(source.offeredDefault(for: "claude")?.id == "default")
+        #expect(try Self.object(JSONEncoder().encode(source))["default"] as? NSDictionary
+            == ["id": "default", "source": "future_source"] as NSDictionary)
+
+        // A future harness never makes a profile eligible for Claude Code or Codex.
+        let harness = try JSONDecoder().decode(SessionProfilesResponseMessage.self,
+            from: Self.edited("session_profiles_response",
+                ["profiles": [["id": "lab", "label": "Lab", "harnesses": ["future_harness"]]],
+                 "default": ["id": "lab", "source": "folder"]]))
+        #expect(harness.eligibleProfiles(for: "claude").isEmpty)
+        #expect(harness.eligibleProfiles(for: "codex").isEmpty)
+        #expect(harness.offeredDefault(for: "claude") == nil)
+        #expect(harness.profiles.first?.harnesses == ["future_harness"])
+    }
+
+    @Test(arguments: [
+        "create_session_request_profile",
+        "create_session_request_plain",
+        "create_session_request_workspace",
+    ])
+    func profileCreateRequestFixturesRoundTrip(_ name: String) throws {
+        let data = try Self.fixture(name)
+        let request = try JSONDecoder().decode(CreateSessionRequestMessage.self, from: data)
+        let encoded = try Self.object(JSONEncoder().encode(request))
+        #expect(encoded == (try Self.object(data)))
+        // The model's constant discriminator.
+        #expect(request.type == "create_session_request")
+        #expect(encoded["type"] as? String == "create_session_request")
+        #expect((encoded["profile"] != nil) == (name == "create_session_request_profile"))
+        if name == "create_session_request_profile" { #expect(request.profile == "work") }
+    }
+
+    @Test func legacyCreateEncodingOmitsProfile() throws {
+        let legacy = CreateSessionRequestMessage(
+            id: "id", timestamp: "2026-11-27T01:57:39.317Z", directory: "/Users/fixture/project",
+            harness: "claude", args: ["--model", "opus"],
+            workspace: WorkspaceRequest(repository: "/Users/fixture/project",
+                worktree: WorktreeRequest(branch: "feature/fixture", base: "main")))
+        let encoded = try Self.object(JSONEncoder().encode(legacy))
+        #expect(encoded["profile"] == nil)
+        #expect(encoded["args"] as? [String] == ["--model", "opus"])
+        #expect((encoded["workspace"] as? NSDictionary)?["repository"] as? String == "/Users/fixture/project")
+    }
+
+    @Test func sessionProfileFixturesDecode() throws {
+        let list = try JSONDecoder().decode(SessionListResponse.self, from: Self.fixture("session_list_response_profile"))
+        #expect(list.sessions.map { $0.profile?.id } == ["work", "work", "old", "work"])
+        #expect(list.sessions.map { $0.profile?.label } == ["Work", "Work", "Old", "Work"])
+        #expect(list.sessions.map { $0.profile?.state } == [.current, .changed, .removed, .current])
+
+        // The Codable session entry and its profile ref round-trip.
+        let entry = list.sessions[1]
+        let again = try JSONDecoder().decode(DiscoverableSession.self, from: JSONEncoder().encode(entry))
+        #expect(again == entry)
+        let ref = try #require(entry.profile)
+        #expect(try JSONDecoder().decode(SessionProfileRef.self, from: JSONEncoder().encode(ref)) == ref)
+
+        let hello = try JSONDecoder().decode(HelloAckMessage.self, from: Self.fixture("hello_ack_profile"))
+        #expect(hello.profile == SessionProfileRef(id: "work", label: "Work", state: .current))
+        // The profile on an ack grants nothing: this fixture lists no capability.
+        #expect(!HubSupport.check(HubSupportAck(hello), needs: [.sessionProfiles]).isSupported)
+        let capable = try JSONDecoder().decode(HelloAckMessage.self,
+            from: Self.edited("hello_ack_profile", ["capabilities": ["session_profiles"]]))
+        #expect(HubSupport.check(HubSupportAck(capable), needs: [.sessionProfiles]) == .supported)
+        let legacyHello = try JSONDecoder().decode(HelloAckMessage.self, from: Self.fixture("hello_ack_legacy"))
+        #expect(legacyHello.profile == nil)
+        let legacyMessage = try #require(HubSupport.check(HubSupportAck(legacyHello), needs: [.sessionProfiles]).message)
+        #expect(legacyMessage.contains("cannot list profiles and start a session in a chosen profile."))
+        #expect(legacyMessage.hasSuffix("Update remi on that machine and restart it."))
+        let legacyList = try JSONDecoder().decode(SessionListResponse.self, from: Self.fixture("session_list_response"))
+        #expect(legacyList.sessions.allSatisfy { $0.profile == nil })
+
+        let created = try JSONDecoder().decode(CreateSessionResponseMessage.self,
+            from: Self.fixture("create_session_response_profile"))
+        #expect(created.profile == SessionProfileRef(id: "work", label: "Work", state: .current))
+        #expect(created.sessionId == "fixture-session-id")
+
+        // An unknown state is unknown, never the best case; the label survives.
+        let future = try JSONDecoder().decode(SessionProfileRef.self,
+            from: Data(#"{"id":"work","label":"Work","state":"future_state"}"#.utf8))
+        #expect(future.state == nil)
+        #expect(future.label == "Work")
+
+        // Hello, list and create replies stay inbound-only envelopes.
+        #expect(!(HelloAckMessage.self is any Encodable.Type))
+        #expect(!(SessionListResponse.self is any Encodable.Type))
+        #expect(!(CreateSessionResponseMessage.self is any Encodable.Type))
+    }
 }
