@@ -76,7 +76,7 @@ struct AccountProfileFlowTests {
                  "port": nil, "profile": profile]))
     }
 
-    private func census(_ name: String, edits: (inout [[String: Any]]) -> Void = { _ in }) throws -> SessionListResponse {
+    fileprivate func census(_ name: String, edits: (inout [[String: Any]]) -> Void = { _ in }) throws -> SessionListResponse {
         let base = try #require(JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture(name)) as? [String: Any])
         var sessions = try #require(base["sessions"] as? [[String: Any]])
         edits(&sessions)
@@ -450,10 +450,8 @@ struct AccountProfileFlowTests {
         #expect(!quietRow.accessibilityLabel.contains("Profile"))
 
         // A late attach ref cannot override the census; an unlisted session takes it until one does.
-        let ports = try census("session_list_response") { $0 = [] }
-        let withChild = try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.edited(
-            "session_list_response", ["sessions": [], "daemonPorts": [28101]]))
-        _ = ports
+        // The same daemon still lists its sessions, and now names a session daemon on 28101.
+        let withChild = try census("session_list_response_profile").withPorts([28101])
         store.receive(.sessions(withChild), from: Self.studio, generation: generation)
         let child = try #require(store.connectionGenerations.keys.first { $0.port == 28101 })
         let childGeneration = try #require(store.connectionGenerations[child])
@@ -812,6 +810,121 @@ struct AccountProfileFlowTests {
         let row = PhoneDrawerSessionPresentation(session: summary, now: .now, locale: Locale(identifier: "en_US"))
         #expect(row.profileLine == longLabel)
         #expect(!row.subtitle.contains("Client"))
+    }
+
+    /// Hub-mode frame shapes as in `hubModeBadgesComeFromEachSessionDaemon`.
+    @MainActor private struct HubShapes {
+        let test: AccountProfileFlowTests
+        func hubList(_ ports: [Int]) throws -> SessionListResponse {
+            try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.edited(
+                "session_list_response", ["sessions": [], "daemonPorts": ports]))
+        }
+        func ownList(_ sessions: [(String, [String: Any])], others: [Int]) throws -> SessionListResponse {
+            try test.census("session_list_response_profile") { all in
+                let template = all[0]
+                all = sessions.map { session in
+                    var own = template
+                    own["sessionId"] = session.0
+                    own["profile"] = session.1
+                    return own
+                }
+            }.withPorts(others)
+        }
+        func childHello(_ session: String, profile: [String: Any]) throws -> HelloAckMessage {
+            try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", [
+                "sessionId": session, "profile": profile,
+                "capabilities": ["workspaces", "session_profiles", "image_staging", "image_insertion", "chat_acceptance"],
+                "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: AccountProfileFlowTests.authority),
+                            "name": "Unit Mac", "platform": "darwin", "remiVersion": "0.9.2",
+                            "harnesses": ["claude"], "capabilities": []]]))
+        }
+        /// Admits the session daemon on `port` with its hello and its own list.
+        func attach(_ store: MachineStore, port: Int, session: String, profile: [String: Any]) throws -> (MachineEndpoint, UUID) {
+            let child = try #require(store.connectionGenerations.keys.first { $0.port == port })
+            let generation = try #require(store.connectionGenerations[child])
+            store.receive(.hello(try childHello(session, profile: profile), authorityPublicKey: AccountProfileFlowTests.authority),
+                from: child, generation: generation)
+            store.receive(.sessions(try ownList([(session, profile)], others: [])), from: child, generation: generation)
+            return (child, generation)
+        }
+    }
+
+    @Test func goneSessionDaemonTakesItsProfileEvidence() throws {
+        let shapes = HubShapes(test: self)
+        let work: [String: Any] = ["id": "work", "label": "Work", "state": "current"]
+        let client: [String: Any] = ["id": "client", "label": "Client", "state": "current"]
+        let lab: [String: Any] = ["id": "lab", "label": "Lab", "state": "current"]
+        let workSession = "00000000-0000-4000-8000-0000000000a1"
+        func record(_ store: MachineStore, _ session: String) throws -> SessionProfileRecord? {
+            store.sessionProfileRecords[MachineSessionKey(machineID: try #require(store.machines.first).id, sessionID: session)]
+        }
+
+        // Create in Work; the hub then stops naming the Work daemon.
+        do {
+            let (store, log) = makeStore([Self.studio])
+            defer { store.stop() }
+            let generation = try admit(store, Self.studio, capable: true, authority: Self.authority)
+            let machineID = try #require(store.machines.first?.id)
+            let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+                preferredRepository: "/src/work-app", store: store)
+            store.receive(.sessionProfiles(try lookupReply(try #require(log.lookups.last?["id"] as? String),
+                profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])]),
+                default: ["id": "work", "source": "folder"])), from: Self.studio, generation: generation)
+            #expect(draft.createInProfile())
+            store.receive(.createSessionResponse(try JSONDecoder().decode(CreateSessionResponseMessage.self,
+                from: FixtureConformanceTests.edited("create_session_response_profile", [
+                    "requestId": try #require(log.creates.last?["id"] as? String), "sessionId": workSession,
+                    "port": 28101, "profile": work]))), from: Self.studio, generation: generation)
+            store.receive(.sessions(try shapes.hubList([28101])), from: Self.studio, generation: generation)
+            _ = try shapes.attach(store, port: 28101, session: workSession, profile: work)
+            #expect(try record(store, workSession)?.profile?.id == "work")
+            store.receive(.sessions(try shapes.hubList([])), from: Self.studio, generation: generation)
+            #expect(try record(store, workSession) == nil)
+            let evidence = store.sessionProfileEvidence(machineID: machineID, sessionID: workSession)
+            #expect(evidence.profile == nil)
+            #expect(RemiSessionProfileBadge(evidence: evidence)?.headerText == "Default sign-in")
+        }
+
+        // Three session daemons: one session's row is removed, one daemon's own list stops naming
+        // its session, one daemon's socket ends. With no lookup evidence, sharing clears too.
+        do {
+            let (store, _) = makeStore([Self.studio])
+            defer { store.stop() }
+            let generation = try admit(store, Self.studio, capable: true, authority: Self.authority)
+            let machine = try #require(store.machines.first)
+            store.receive(.sessions(try shapes.hubList([28101, 28102, 28103])), from: Self.studio, generation: generation)
+            let (workChild, workGeneration) = try shapes.attach(store, port: 28101, session: "work-s", profile: work)
+            _ = try shapes.attach(store, port: 28102, session: "client-s", profile: client)
+            let (labChild, labGeneration) = try shapes.attach(store, port: 28103, session: "lab-s", profile: lab)
+            #expect(store.sharesNondefaultProfile(machine))
+
+            store.terminateSession(machineID: machine.id, sessionId: "client-s")
+            let kill = try #require(store.sessionByKillRequest.first { $0.value.sessionID == "client-s" }?.key)
+            store.receive(.killSessionResponse(try JSONDecoder().decode(KillSessionResponseMessage.self,
+                from: JSONSerialization.data(withJSONObject: ["type": "kill_session_response", "id": "k",
+                    "timestamp": "2026-12-02T00:00:00.000Z", "success": true, "requestId": kill]))),
+                from: Self.studio, generation: generation)
+            #expect(try record(store, "client-s") == nil)
+
+            store.receive(.sessions(try shapes.ownList([], others: [])), from: workChild, generation: workGeneration)
+            #expect(try record(store, "work-s") == nil)
+
+            store.receive(.retrying(attempt: 1, delaySeconds: 1), from: labChild, generation: labGeneration)
+            #expect(try record(store, "lab-s") == nil)
+            #expect(!store.sharesNondefaultProfile(try #require(store.machines.first)))
+        }
+
+        // An offline machine keeps its last census: its daemons' sockets end with it.
+        do {
+            let (store, _) = makeStore([Self.studio])
+            defer { store.stop() }
+            let generation = try admit(store, Self.studio, capable: true, authority: Self.authority)
+            store.receive(.sessions(try shapes.hubList([28101])), from: Self.studio, generation: generation)
+            let (child, childGeneration) = try shapes.attach(store, port: 28101, session: "work-s", profile: work)
+            store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+            store.receive(.retrying(attempt: 1, delaySeconds: 1), from: child, generation: childGeneration)
+            #expect(try record(store, "work-s")?.profile?.id == "work")
+        }
     }
 
     @Test func profileEvidenceFollowsCensusAndAdmission() throws {
