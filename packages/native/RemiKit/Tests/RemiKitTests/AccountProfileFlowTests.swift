@@ -326,7 +326,8 @@ struct AccountProfileFlowTests {
         #expect(draft.profileCreated)
         let key = MachineSessionKey(machineID: studioID, sessionID: "fixture-session-id")
         #expect(store.sessionProfileRecords[key] == SessionProfileRecord(
-            profile: SessionProfileRef(id: "work", label: "Work", state: .current), source: .createResult))
+            profile: SessionProfileRef(id: "work", label: "Work", state: .current), source: .createResult,
+            origin: Self.studio))
         #expect(log.creates.count == 3)
 
         // A send that never reached the socket is reported as not sent, not as uncertain.
@@ -438,11 +439,13 @@ struct AccountProfileFlowTests {
         let summary = RemiSessionSummary(id: "fixture-session-id", machineID: machineID, machineName: "Studio",
             name: "fixture-project", harness: "claude", project: "fixture-project", status: .idle, profileBadge: work)
         let row = PhoneDrawerSessionPresentation(session: summary, now: .now, locale: Locale(identifier: "en_US"))
-        #expect(row.subtitle.contains("Work"))
+        #expect(row.profileLine == "Work")
+        #expect(!row.subtitle.contains("Work"))
         #expect(row.accessibilityLabel.components(separatedBy: "Profile Work").count == 2)
         let quiet = RemiSessionSummary(id: plainSession, machineID: machineID, machineName: "Studio",
             name: "fixture-project", harness: "claude", project: "fixture-project", status: .idle, profileBadge: defaultOnly)
         let quietRow = PhoneDrawerSessionPresentation(session: quiet, now: .now, locale: Locale(identifier: "en_US"))
+        #expect(quietRow.profileLine == nil)
         #expect(!quietRow.subtitle.contains("Default sign-in"))
         #expect(!quietRow.accessibilityLabel.contains("Profile"))
 
@@ -726,6 +729,91 @@ struct AccountProfileFlowTests {
         #expect(store.uncertainProfileCreates.isEmpty)
     }
 
+    /// The frame shapes the J10 fixture hub sent (probe of 127.0.0.1:18791 to 18793 on 42747e67,
+    /// sanitized: ids and host replaced): the hub's hello lists the capability and no session, its
+    /// list has no sessions and names the daemons; each session daemon's hello and its own list
+    /// carry that session's profile.
+    @Test func hubModeBadgesComeFromEachSessionDaemon() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true, extra: ["workspaces", "notifications"],
+            authority: Self.authority)
+        let machine = try #require(store.machines.first)
+        let workSession = "00000000-0000-4000-8000-0000000000a1"
+        let clientSession = "00000000-0000-4000-8000-0000000000b2"
+        let longLabel = "Client engagement with a deliberately long profile label"
+        func hubList() throws -> SessionListResponse {
+            try JSONDecoder().decode(SessionListResponse.self, from: FixtureConformanceTests.edited(
+                "session_list_response", ["sessions": [], "daemonPorts": [28102, 28101]]))
+        }
+        func ownList(_ session: String, profile: [String: Any], others: [Int]) throws -> SessionListResponse {
+            try census("session_list_response_profile") { sessions in
+                var own = sessions[0]
+                own["sessionId"] = session
+                own["profile"] = profile
+                sessions = [own]
+            }.withPorts(others)
+        }
+        func childHello(_ session: String, profile: [String: Any]) throws -> HelloAckMessage {
+            try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", [
+                "sessionId": session, "profile": profile,
+                "capabilities": ["workspaces", "session_profiles", "image_staging", "image_insertion", "chat_acceptance"],
+                "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: Self.authority),
+                            "name": "Unit Mac", "platform": "darwin", "remiVersion": "0.9.2",
+                            "harnesses": ["claude"], "capabilities": []]]))
+        }
+        let work: [String: Any] = ["id": "work", "label": "Work", "state": "current"]
+        let client: [String: Any] = ["id": "client", "label": longLabel, "state": "current"]
+
+        // A create in Work answers with the child's port; the hub's census then lists nothing.
+        let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+            preferredRepository: "/src/work-app", store: store)
+        let lookup = try #require(log.lookups.last?["id"] as? String)
+        store.receive(.sessionProfiles(try lookupReply(lookup,
+            profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])]),
+            default: ["id": "work", "source": "folder"])), from: Self.studio, generation: generation)
+        #expect(draft.createInProfile())
+        let create = try #require(log.creates.last?["id"] as? String)
+        let created = try JSONDecoder().decode(CreateSessionResponseMessage.self, from: FixtureConformanceTests.edited(
+            "create_session_response_profile",
+            ["requestId": create, "sessionId": workSession, "port": 28101, "profile": work]))
+        store.receive(.createSessionResponse(created), from: Self.studio, generation: generation)
+        #expect(draft.profileCreated)
+        store.receive(.sessions(try hubList()), from: Self.studio, generation: generation)
+        func badge(_ session: String) -> RemiSessionProfileBadge? {
+            RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(machineID: machine.id, sessionID: session))
+        }
+        #expect(badge(workSession)?.headerText == "Work", "The hub's empty census must not erase the create result")
+
+        // Each session daemon's own hello and list carry its session's profile.
+        for (port, session, profile) in [(28101, workSession, work), (28102, clientSession, client)] {
+            let child = try #require(store.connectionGenerations.keys.first { $0.port == port })
+            let childGeneration = try #require(store.connectionGenerations[child])
+            store.receive(.hello(try childHello(session, profile: profile), authorityPublicKey: Self.authority),
+                from: child, generation: childGeneration)
+            store.receive(.sessions(try ownList(session, profile: profile, others: [port == 28101 ? 28102 : 28101])),
+                from: child, generation: childGeneration)
+        }
+        // A later hub census still lists nothing and changes nothing.
+        store.receive(.sessions(try hubList()), from: Self.studio, generation: generation)
+        let workBadge = try #require(badge(workSession))
+        #expect(workBadge.rowText == "Work")
+        #expect(workBadge.headerText == "Work")
+        let clientBadge = try #require(badge(clientSession))
+        #expect(clientBadge.rowText == longLabel)
+        #expect(clientBadge.headerText == longLabel)
+        #expect(clientBadge.accessibilityLabel == "Profile " + longLabel)
+        let key = MachineSessionKey(machineID: machine.id, sessionID: clientSession)
+        #expect(store.sessionProfileRecords[key]?.source == .census)
+
+        // The sidebar row gives the label its own line rather than cutting it into the subtitle.
+        let summary = RemiSessionSummary(id: clientSession, machineID: machine.id, machineName: "Studio",
+            name: "scratch", harness: "claude", project: "scratch", status: .idle, profileBadge: clientBadge)
+        let row = PhoneDrawerSessionPresentation(session: summary, now: .now, locale: Locale(identifier: "en_US"))
+        #expect(row.profileLine == longLabel)
+        #expect(!row.subtitle.contains("Client"))
+    }
+
     @Test func profileEvidenceFollowsCensusAndAdmission() throws {
         let (store, _) = makeStore([Self.studio])
         defer { store.stop() }
@@ -744,7 +832,7 @@ struct AccountProfileFlowTests {
 
         // A census drops a provisional record for a session it no longer lists.
         store.noteSessionProfile(SessionProfileRef(id: "work", label: "Work"), machineIndex: index,
-            sessionID: "gone", source: .createResult)
+            sessionID: "gone", source: .createResult, origin: Self.studio)
         let gone = MachineSessionKey(machineID: machine.id, sessionID: "gone")
         #expect(store.sessionProfileRecords[gone] != nil)
         store.receive(.sessions(try census("session_list_response_profile")), from: Self.studio, generation: generation)
@@ -811,6 +899,16 @@ struct AccountProfileFlowTests {
         #expect(created == .uncertain)
         try await Task.sleep(for: .milliseconds(100))
         #expect(peer.counts().creates == 2)
+    }
+}
+
+private extension SessionListResponse {
+    /// The same list with other daemons' ports, as a session daemon's own list names them.
+    func withPorts(_ ports: [Int]) throws -> SessionListResponse {
+        let object: [String: Any] = ["type": type, "id": id, "timestamp": timestamp, "requestId": requestId,
+            "daemonPorts": ports,
+            "sessions": try sessions.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }]
+        return try JSONDecoder().decode(SessionListResponse.self, from: JSONSerialization.data(withJSONObject: object))
     }
 }
 
