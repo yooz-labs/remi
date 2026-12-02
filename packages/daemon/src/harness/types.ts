@@ -20,7 +20,9 @@ import type { ProtocolMessage, QuestionOption, TranscriptContentMessage, UUID } 
 import type { ChatSubmitOutcome, ChatSubmitRequest } from '@remi/shared';
 
 import type { MessageAPI } from '../api/message-api.ts';
+import type { CodexPatch } from '../profiles/usage-store.ts';
 import type { PTYSession } from '../pty/index.ts';
+export type { CodexPatch, CodexWindow } from '../profiles/usage-store.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 
 /**
@@ -122,6 +124,21 @@ export interface HarnessStructuredChat {
   ): Promise<ChatSubmitOutcome>;
 }
 
+/** Sanitized usage travels across the harness seam; identity never leaves the host. */
+export interface CodexUsageSink {
+  generation(): number;
+  invalidate(): number;
+  fingerprint(accountId: string): string;
+  read(
+    generation: number,
+    issuedAt: number,
+    fingerprint: string | undefined,
+    patch: CodexPatch,
+    current: () => boolean,
+  ): number | undefined;
+  update(generation: number, patch: CodexPatch): boolean;
+}
+
 /**
  * One launched session: the PTY (built, not yet started), how its pending
  * decisions are answered, and how to start and end it. `cli.ts` registers the
@@ -149,6 +166,7 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  readonly usage?: { read(deadline: number, current: () => boolean): Promise<boolean> } | undefined;
   /** Spawn the PTY. Rejects when the spawn fails; the caller marks the stored session exited. */
   start(): Promise<void>;
   /**

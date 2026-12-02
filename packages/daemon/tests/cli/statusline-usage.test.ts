@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { buildStatuslineScript, installStatusLine } from '../../src/cli/statusline-installer.ts';
+import { ClaudeSessionUsage } from '../../src/profiles/session-usage.ts';
+import { UsageStore } from '../../src/profiles/usage-store.ts';
+
+describe('status line usage recorder', () => {
+  let root: string;
+  let home: string;
+  let script: string;
+  let usage: ClaudeSessionUsage;
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'status-usage-')));
+    home = path.join(root, "remi ' $() space");
+    fs.mkdirSync(home);
+    usage = new ClaudeSessionUsage(home, 'work', crypto.randomUUID(), new UsageStore(home));
+    script = path.join(home, 'statusline.sh');
+    fs.writeFileSync(script, buildStatuslineScript(home));
+  });
+  afterEach(() => {
+    usage.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  function run(input: string | Buffer, args: string[] = [], extra: Record<string, string> = {}) {
+    return Bun.spawnSync(['/bin/bash', script, ...args], {
+      stdin: Buffer.from(input),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        HOME: root,
+        PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+        TMPDIR: root,
+        REMI_USAGE_FILE: usage.destination,
+        REMI_USAGE_OWNER: usage.owner,
+        ...extra,
+      },
+    });
+  }
+  function saved() {
+    return JSON.parse(fs.readFileSync(usage.destination, 'utf8'));
+  }
+
+  test('records independent numeric windows and preserves age on replay', async () => {
+    const input = JSON.stringify({
+      model: { display_name: 'Model' },
+      context_window: { used_percentage: 12 },
+      private_marker: 'secret_marker',
+      rate_limits: {
+        five_hour: { used_percentage: 0, resets_at: 1800000000 },
+        seven_day: { used_percentage: 21.5 },
+        spend_limit: { used_percentage: 80 },
+      },
+    });
+    const first = run(input);
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout.toString()).toBe('[Model] 12% context\n');
+    const initial = saved();
+    expect(initial).toEqual({
+      version: 1,
+      owner: usage.owner,
+      fiveHour: { usedPercentage: 0, resetsAt: 1800000000, capturedAt: expect.any(Number) },
+      sevenDay: { usedPercentage: 21.5, capturedAt: expect.any(Number) },
+    });
+    expect(JSON.stringify(initial)).not.toContain('secret_marker');
+    await Bun.sleep(5);
+    run(input);
+    expect(saved()).toEqual(initial);
+    run(
+      JSON.stringify({
+        rate_limits: { five_hour: { used_percentage: 1 }, seven_day: { used_percentage: -1 } },
+      }),
+    );
+    expect(saved()).toEqual({
+      version: 1,
+      owner: usage.owner,
+      fiveHour: { usedPercentage: 1, capturedAt: expect.any(Number) },
+    });
+    run(
+      JSON.stringify({
+        rate_limits: {
+          five_hour: { used_percentage: 100, resets_at: -2 },
+          seven_day: { used_percentage: '50', resets_at: 1.5 },
+        },
+      }),
+    );
+    expect(saved()).toEqual({
+      version: 1,
+      owner: usage.owner,
+      fiveHour: { usedPercentage: 100, capturedAt: expect.any(Number) },
+    });
+    const before = fs.readFileSync(usage.destination, 'utf8');
+    run('{bad');
+    expect(fs.readFileSync(usage.destination, 'utf8')).toBe(before);
+  });
+
+  test('wrapper keeps stdin bytes, custom output, errors, exit status and settings', () => {
+    const settings = path.join(root, 'settings.json');
+    const original = '{ "statusLine": { "type": "command", "command": "my command" }, "x": 1 }\n';
+    fs.writeFileSync(settings, original);
+    installStatusLine(home, settings, true);
+    expect(fs.readFileSync(settings, 'utf8')).toBe(original);
+    const input = Buffer.from('{"rate_limits":{"five_hour":{"used_percentage":1}}}\n\n');
+    const result = run(input, [
+      '--wrap',
+      '/bin/sh',
+      '-c',
+      'cat; printf "custom-error\\n" >&2; exit 7',
+    ]);
+    expect(result.exitCode).toBe(7);
+    expect(result.stdout).toEqual(input);
+    expect(result.stderr.toString()).toBe('custom-error\n');
+    expect(saved().fiveHour.usedPercentage).toBe(1);
+    const arbitraryBytes = Buffer.from([0x61, 0x00, 0x62, 0x0a, 0x0a]);
+    const fallback = run(arbitraryBytes, ['--wrap', '/bin/sh', '-c', 'cat; exit 9'], {
+      REMI_USAGE_OWNER: 'invalid',
+    });
+    expect(fallback.stdout).toEqual(arbitraryBytes);
+    expect(fallback.stderr.toString()).toBe('');
+    expect(fallback.exitCode).toBe(9);
+    const noPipe = run(input, ['--wrap', '/bin/sh', '-c', 'cat; exit 6'], {
+      TMPDIR: path.join(root, 'missing'),
+    });
+    expect(noPipe.stdout).toEqual(input);
+    expect(noPipe.stderr.toString()).toBe('');
+    expect(noPipe.exitCode).toBe(6);
+    expect(buildStatuslineScript(home)).toEndWith(
+      'echo "${REMI:+$REMI | }[${C_MODEL:-?}] ${C_PCT:-0}% context"\n',
+    );
+  });
+
+  test('rejects unsafe destinations and does not follow a script or settings symlink', () => {
+    const outside = path.join(root, 'outside');
+    fs.writeFileSync(outside, 'sentinel');
+    const result = run('{"rate_limits":{"five_hour":{"used_percentage":2}}}', [], {
+      REMI_USAGE_FILE: outside,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(fs.readFileSync(outside, 'utf8')).toBe('sentinel');
+    fs.symlinkSync(outside, usage.destination);
+    run('{"rate_limits":{"five_hour":{"used_percentage":3}}}');
+    expect(fs.lstatSync(usage.destination).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(outside, 'utf8')).toBe('sentinel');
+    const settings = path.join(root, 'settings-link');
+    fs.symlinkSync(outside, settings);
+    installStatusLine(home, settings, true);
+    expect(fs.readFileSync(outside, 'utf8')).toBe('sentinel');
+    fs.unlinkSync(script);
+    fs.symlinkSync(outside, script);
+    installStatusLine(home, settings, true);
+    expect(fs.readFileSync(outside, 'utf8')).toBe('sentinel');
+  });
+});

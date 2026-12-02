@@ -1105,6 +1105,8 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
   process.chdir(dirResult.resolved);
 }
 
+import type { CodexUsageSink } from './harness/types.ts';
+import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
@@ -1123,6 +1125,9 @@ import {
   sessionProfileOwner,
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
+import { ClaudeSessionUsage } from './profiles/session-usage.ts';
+import { usageFingerprint, usageKey } from './profiles/usage-key.ts';
+import { UsageStore } from './profiles/usage-store.ts';
 import { visibleProfileRoots } from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
 
@@ -2531,7 +2536,126 @@ const inputHandlers: InputHandlers = createInputHandlers({
 // `hookServer`, `PORT`, the websocket port and `[prompts]` are read when a
 // session launches, not when the harness is built, so they are passed as
 // getters.
+const claudeUsageOwners = new Map<UUID, object>();
+function prepareClaudeUsage(sessionId: UUID) {
+  const profile = profileMetadata?.profile ?? 'default';
+  const store = new UsageStore(REMI_DIR);
+  let session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
+  const runtime = {};
+  claudeUsageOwners.set(sessionId, runtime);
+  let wait = new ClaudeLimitWait();
+  let waitSince: number | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  const ownsRuntime = () => !closed && claudeUsageOwners.get(sessionId) === runtime;
+  const current = () =>
+    ownsRuntime() &&
+    harnessId === 'claude' &&
+    harnessSessions.get(sessionId)?.pty.isRunning === true;
+  const observeWait = () => {
+    if (!current()) return;
+    const context = terminalCaptureHost.contextFor(sessionId);
+    const frame = context?.borrow() ?? null;
+    let observation: { since: number } | undefined;
+    if (frame) {
+      try {
+        observation = wait.observe(frame.snapshot, frame.revision, Date.now());
+      } finally {
+        frame.release();
+      }
+    } else observation = wait.observe(null, context?.revision ?? 0, Date.now());
+    if (observation?.since !== waitSince) {
+      session.setWait(observation);
+      waitSince = observation?.since;
+    }
+  };
+  const reread = (): boolean => {
+    if (!current() || selectedProfile?.claude?.expects === 'api_key') return false;
+    return session.reread() !== undefined;
+  };
+  const safely = (action: () => void): void => {
+    try {
+      action();
+    } catch {
+      logError('[Profiles] Usage observation unavailable');
+    }
+  };
+  return {
+    get destination() {
+      return session.destination;
+    },
+    get owner() {
+      return session.owner;
+    },
+    hooks: {
+      notification(type: string): void {
+        if (!current()) return;
+        safely(() => {
+          if (type === 'auth_success') session.authSuccess(Date.now());
+          if (
+            type === 'quota_auto_resume_fired' ||
+            type === 'quota_auto_resume_stale' ||
+            type === 'quota_auto_resume_disabled'
+          ) {
+            wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
+            session.setWait(undefined);
+            waitSince = undefined;
+          }
+        });
+      },
+      stop(): void {
+        safely(() => {
+          reread();
+        });
+      },
+      rateLimit(): void {
+        safely(observeWait);
+      },
+      rotate(): void {
+        if (!ownsRuntime()) return;
+        safely(() => {
+          wait.retire();
+          wait = new ClaudeLimitWait();
+          wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
+          waitSince = undefined;
+          session.close();
+          session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
+        });
+      },
+    },
+    start(): void {
+      if (timer) return;
+      timer = setInterval(
+        () =>
+          safely(() => {
+            reread();
+            observeWait();
+          }),
+        1000,
+      );
+      timer.unref();
+    },
+    reread(): boolean {
+      try {
+        return reread();
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+        return false;
+      }
+    },
+    dispose(): void {
+      if (closed) return;
+      closed = true;
+      if (timer) clearInterval(timer);
+      wait.retire();
+      if (claudeUsageOwners.get(sessionId) === runtime) claudeUsageOwners.delete(sessionId);
+      safely(() => session.close());
+    },
+  };
+}
+
 const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
+  usageFor: prepareClaudeUsage,
   ...(profileMetadata && { profileMetadata }),
   ...(launchEnvironment && { profileEnv: launchEnvironment }),
   sessionRegistry,
@@ -2590,10 +2714,31 @@ const legacyWriters = () =>
     ownVersion: REMI_VERSION,
   });
 
+function codexUsageSink(): CodexUsageSink | undefined {
+  try {
+    const profile = profileMetadata?.profile ?? 'default';
+    const store = new UsageStore(REMI_DIR);
+    const key = usageKey(REMI_DIR, store.rootIdentity());
+    return {
+      generation: () => store.read(profile).codexGeneration,
+      invalidate: () => store.invalidateCodex(profile),
+      fingerprint: (id) => usageFingerprint(key, 'codex', id),
+      read: (generation, at, fingerprint, patch, current) =>
+        store.mergeCodexRead(profile, generation, at, fingerprint, patch, current),
+      update: (generation, patch) => store.mergeCodexUpdate(profile, generation, patch),
+    };
+  } catch {
+    logError('[Profiles] Usage observation unavailable');
+    return undefined;
+  }
+}
+
 // `remi codex` hosts a Codex session instead (#1177). Its launch reads these services when a
 // session starts, and the older-daemon gate reads the live-sessions entries and status files of
 // other remi processes then. `onQuestionResolved` is how an approval card that Codex resolved
 // (the TUI answered first) is cleared on every client (#1178).
+const codexUsage =
+  harnessId === 'codex' && isSessionLaunch(parsedArgs) ? codexUsageSink() : undefined;
 const codexHarness =
   harnessId === 'codex'
     ? new CodexHarness({
@@ -2607,6 +2752,7 @@ const codexHarness =
         // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
         // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
         turnEvents,
+        ...(codexUsage && { usage: codexUsage }),
         env: () => launchEnvironment ?? process.env,
         ...(launchEnvironment && { completeEnv: true }),
         ...(profileMetadata && { profileMetadata }),
