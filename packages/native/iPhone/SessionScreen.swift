@@ -132,7 +132,7 @@ struct SessionScreen: View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
             SessionIdentityHeader(
                 machineName: session.machineName, project: session.project, harness: session.harness,
-                status: session.status
+                status: session.status, profile: session.profileBadge
             )
             .padding(.horizontal, RemiTheme.Spacing.m)
             .padding(.top, RemiTheme.Spacing.s)
@@ -188,7 +188,8 @@ struct SessionScreen: View {
                                 machineName: session.machineName,
                                 project: session.project,
                                 harness: session.harness,
-                                status: session.status
+                                status: session.status,
+                                profile: session.profileBadge
                             )
 
                             PanePicker(offered: panes.availability.offeredPanes, selection: $pane)
@@ -791,6 +792,8 @@ private struct SessionIdentityHeader: View {
     let project: String
     let harness: String
     let status: RemiSessionStatus
+    /// The session's profile (#1788); nil when its machine lacks `session_profiles`.
+    var profile: RemiSessionProfileBadge?
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -798,8 +801,14 @@ private struct SessionIdentityHeader: View {
             : AnyLayout(HStackLayout(alignment: .top, spacing: RemiTheme.Spacing.s))
 
         layout {
-            SessionLocation(machineName: machineName, project: project, harness: harness)
-                .layoutPriority(1)
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                SessionLocation(machineName: machineName, project: project, harness: harness)
+                if let profile {
+                    RemiSessionProfileHeader(badge: profile)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .layoutPriority(1)
 
             if !dynamicTypeSize.isAccessibilitySize {
                 Spacer(minLength: RemiTheme.Spacing.xs)

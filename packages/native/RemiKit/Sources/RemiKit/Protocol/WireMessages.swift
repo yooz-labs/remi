@@ -113,6 +113,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let attachState: String?
     public let daemonVersion: String?
     public let machine: MachineDescriptor?
+    /// The attached session's visible profile (#1749); absent for the default or a hidden one.
+    /// It grants nothing: the capability comes from `capabilities` alone.
+    public let profile: SessionProfileRef?
 }
 
 public struct AuthChallengeMessage: Decodable, Sendable, Equatable {
@@ -389,6 +392,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
     public let harness: String?
     public let args: [String]?
     public let workspace: WorkspaceRequest?
+    /// An explicit profile choice (#1749); sent only to a route that lists `session_profiles`.
+    /// Absent on a legacy create, so an older daemon sees the frame it always did.
+    public let profile: String?
 
     public init(
         id: String,
@@ -396,7 +402,8 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         directory: String? = nil,
         harness: String? = nil,
         args: [String]? = nil,
-        workspace: WorkspaceRequest? = nil
+        workspace: WorkspaceRequest? = nil,
+        profile: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -404,6 +411,7 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         self.harness = harness
         self.args = args
         self.workspace = workspace
+        self.profile = profile
     }
 }
 
@@ -485,6 +493,8 @@ public struct CreateSessionResponseMessage: Decodable, Sendable, Equatable {
     public let error: String?
     public let errorCode: String?
     public let notice: String?
+    /// The created session's visible profile (#1749).
+    public let profile: SessionProfileRef?
 }
 
 public struct ResumeSessionResponseMessage: Decodable, Sendable, Equatable {

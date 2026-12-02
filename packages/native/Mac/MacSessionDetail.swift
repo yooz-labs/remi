@@ -706,6 +706,11 @@ private struct MacSessionToolbarHeader: View {
                     metadataLabel(session.harness, systemImage: "cpu")
                 }
             }
+
+            if let profile = session.profileBadge {
+                RemiSessionProfileHeader(badge: profile)
+                    .foregroundStyle(.secondary)
+            }
         }
         .layoutPriority(1)
     }

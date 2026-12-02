@@ -494,6 +494,7 @@ struct PhoneLiveRootView: View {
                 machineLabels: RemiMachineStripPresentation.uniqueLabels(for: machineSummaries),
                 preferredMachineID: machineID,
                 preferredRepository: repository,
+                store: store,
                 onCreate: createSession
             )
         case .pairing:
@@ -529,7 +530,14 @@ struct PhoneLiveRootView: View {
                 onDone: { activeSheet = nil },
                 pairingContent: { close in pairingScreen(onDone: close) },
                 notificationStates: store.pairedNotificationStates,
-                onRevokeNotifications: relayNotifications.revoke
+                onRevokeNotifications: relayNotifications.revoke,
+                profiles: PhoneMachineProfilesEntry(
+                    note: { state in
+                        if case .incapable(let message) = store.accountProfileSupport(machineID: state.id) { return message }
+                        return nil
+                    },
+                    content: { state in AnyView(RemiMachineProfilesView(store: store, machineID: state.id)) }
+                )
             )
             .presentationSizing(.form)
         }
@@ -616,7 +624,9 @@ struct PhoneLiveRootView: View {
                         : store.resumeErrorsBySession[ResumeSessionKey(
                         machineID: machine.id,
                         sessionID: session.sessionId
-                    )]
+                    )],
+                    profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
+                        machineID: machine.id, sessionID: session.sessionId))
                 )
             }
         }
