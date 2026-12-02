@@ -645,6 +645,87 @@ struct AccountProfileFlowTests {
         #expect(badge?.rowText == "Work")
     }
 
+    @Test func uncertainCreateIdsAreBoundedOldestFirst() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        store.uncertainProfileCreateLimit = 2
+        let machineID = try #require(store.machines.first?.id)
+        let submission = NewSessionDraft.Submission(endpoint: Self.studio, directory: "/src/remi", harness: "claude",
+            arguments: [], workspace: nil)
+        // Each send fails after reaching the socket, so each create ends uncertain at once.
+        log.result = .uncertain
+        var ids: [String] = []
+        for _ in 0..<3 {
+            let route = try #require(store.accountProfileSupport(machineID: machineID).route)
+            ids.append(try #require(store.createSessionInProfile(submission, profileID: "default", route: route) { _ in }))
+        }
+        #expect(store.uncertainProfileCreates.count == 2)
+        #expect(store.uncertainProfileCreates[ids[0]] == nil)
+
+        // The newest late reply is still attributed to its create: no banner.
+        store.receive(.createSessionResponse(try createReply(ids[2], success: false, error: "Late newest")),
+            from: Self.studio, generation: generation)
+        #expect(store.latestOperationError == nil)
+        // The oldest was forgotten, so its late reply is an ordinary one again.
+        store.receive(.createSessionResponse(try createReply(ids[0], success: false, error: "Late oldest")),
+            from: Self.studio, generation: generation)
+        #expect(store.latestOperationError == "Could not create session: Late oldest")
+    }
+
+    @Test func reopenedSheetStaysBlockedAfterAnUncertainCreate() throws {
+        let (store, log) = makeStore([Self.studio])
+        defer { store.stop() }
+        let generation = try admit(store, Self.studio, capable: true)
+        let offered = profiles([("default", "Default sign-in", ["claude"]), ("work", "Work", ["claude"])])
+        func openReady() throws -> NewSessionDraft {
+            let draft = NewSessionDraft(machines: store.machines, recentRepositoriesByMachine: [:],
+                preferredRepository: "/src/remi", store: store)
+            let id = try #require(log.lookups.last?["id"] as? String)
+            store.receive(.sessionProfiles(try lookupReply(id, offered, default: ["id": "work", "source": "folder"])),
+                from: Self.studio, generation: generation)
+            #expect(draft.selectedProfileID == "work")
+            return draft
+        }
+        let first = try openReady()
+        log.result = .uncertain
+        #expect(first.createInProfile())
+        #expect(first.profileCreateUncertain)
+        first.closeProfileFlow()
+        log.result = .handedOff
+
+        // The person dismissed the sheet and opens it again: still blocked, with the same prompt.
+        let reopened = try openReady()
+        #expect(reopened.profileCreateUncertain)
+        #expect(!reopened.canCreate)
+        #expect(reopened.profileBlocker == AccountProfileCopy.uncertainCreate)
+        #expect(!reopened.createInProfile())
+        #expect(log.creates.count == 1)
+
+        // The acknowledgment unblocks this and any later sheet on the machine.
+        reopened.acknowledgeUncertainCreate()
+        #expect(reopened.canCreate)
+        #expect(try !openReady().profileCreateUncertain)
+
+        // A new admission also clears it, and removing the machine forgets it.
+        log.result = .uncertain
+        #expect(reopened.createInProfile())
+        log.result = .handedOff
+        #expect(try openReady().profileCreateUncertain)
+        log.result = .uncertain
+        try admit(store, Self.studio, capable: true)
+        let machineID = try #require(store.machines.first?.id)
+        #expect(!store.profileCreateIsUncertain(machineID: machineID))
+        let route = try #require(store.accountProfileSupport(machineID: machineID).route)
+        let submission = NewSessionDraft.Submission(endpoint: Self.studio, directory: "/src/remi", harness: "claude",
+            arguments: [], workspace: nil)
+        _ = store.createSessionInProfile(submission, profileID: "default", route: route) { _ in }
+        #expect(store.profileCreateIsUncertain(machineID: machineID))
+        #expect(store.removeMachine(Self.studio))
+        #expect(store.uncertainProfileCreateMachines.isEmpty)
+        #expect(store.uncertainProfileCreates.isEmpty)
+    }
+
     @Test func profileEvidenceFollowsCensusAndAdmission() throws {
         let (store, _) = makeStore([Self.studio])
         defer { store.stop() }
