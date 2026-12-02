@@ -83,6 +83,27 @@ test.skipIf(caseInsensitive)('missing built-in directory preserves case-sensitiv
   }
 });
 
+test('unreadable built-in comparison returns a path-free error', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-builtin-loop-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.symlinkSync('.codex', path.join(home, '.codex'));
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(root, 'separate'), expects: 'subscription' },
+      },
+    });
+    expect(result).toMatchObject({
+      error: 'profiles.work.claude.dir: could not compare the built-in codex directory',
+    });
+    expect('error' in result && result.error).not.toContain(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe('profile configuration', () => {
   test('loads a complete profile and keeps revision independent of label and folders', () => {
     const first = parseProfiles({
