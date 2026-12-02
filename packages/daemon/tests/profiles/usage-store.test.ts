@@ -154,6 +154,14 @@ describe('profile usage transactions', () => {
     fs.symlinkSync(path.join(outside, 'work.json'), path.join(snapshots, 'work.json'));
     expect(() => store.read('work')).toThrow();
     expect(fs.readFileSync(path.join(outside, 'work.json'), 'utf8')).toBe('sentinel');
+    // The link must be rejected even when its target is a valid private snapshot.
+    fs.writeFileSync(
+      path.join(outside, 'work.json'),
+      JSON.stringify({ version: 1, claudeGeneration: 0, claudeCutoff: 0, codexGeneration: 0 }),
+      { mode: 0o600 },
+    );
+    fs.chmodSync(path.join(outside, 'work.json'), 0o600);
+    expect(() => store.read('work')).toThrow();
   });
 
   test('session commits stay under their originally pinned profile-usage root', () => {
