@@ -504,6 +504,7 @@ test('profile directories do not overlap either built-in directory', () => {
       old?: boolean;
     }> = [
       { name: 'home ancestor', harness: 'claude', dir: home, builtin: 'claude' },
+      { name: 'codex home ancestor', harness: 'codex', dir: home, builtin: 'codex' },
       {
         name: 'claude descendant',
         harness: 'claude',
