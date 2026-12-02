@@ -138,6 +138,12 @@ export function terminalNoticeReason(
 const SLOW_TOOL_MS = 5_000;
 
 export interface HookBridgeDeps {
+  usage?: {
+    notification(type: string): void;
+    stop(): void;
+    rateLimit(): void;
+    rotate(): void;
+  };
   withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
@@ -768,6 +774,11 @@ export function setupHookBridge(
       sendAndRecord,
       currentPort,
       onRotation: () => {
+        try {
+          deps.usage?.rotate();
+        } catch {
+          logError('[Profiles] Usage observation unavailable');
+        }
         // The pre-#453 restart branch's injected side effects: drop any hook
         // record stashed before the rotation so the new session's first PTY
         // prompt cannot merge stale option labels, and dismiss + drop the
@@ -994,6 +1005,13 @@ export function setupHookBridge(
       log(`[Hooks] Dropped post-SessionEnd Notification: type=${input.notification_type}`);
       return;
     }
+    if (!isSubagentEvent(input)) {
+      try {
+        deps.usage?.notification(input.notification_type);
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
     // Phase 4 (#419): subagent notifications previously dropped here
     // based on agent_id presence. Now we forward; QuestionPresenceTracker
     // gates the push by PTY presence. A hot-switched subagent view that
@@ -1041,6 +1059,13 @@ export function setupHookBridge(
   hookServer.on('Stop', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
+    if (!isSubagentEvent(input)) {
+      try {
+        deps.usage?.stop();
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
     // The main agent's turn ended (not a stop-hook re-entry, not a subagent).
     const mainTurnEnded = !input.stop_hook_active && !isSubagentEvent(input);
     if (mainTurnEnded) {
@@ -1091,6 +1116,13 @@ export function setupHookBridge(
   hookServer.on('StopFailure', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
+    if (!isSubagentEvent(input) && input.error === 'rate_limit') {
+      try {
+        deps.usage?.rateLimit();
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
     if (!isSubagentEvent(input)) messageApi.noteWorkEvent({ type: 'turn-close' });
     // A turn that ended on an API error (usage or rate limit, authentication,
     // and similar; #1153). Claude ignores the hook's answer, so this is NOT a

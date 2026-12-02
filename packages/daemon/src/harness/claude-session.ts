@@ -93,6 +93,16 @@ import type {
  * terminal-notice closures of the hook bridge.
  */
 export interface ClaudeLaunchDeps {
+  usageFor?: (sessionId: UUID) =>
+    | {
+        readonly destination: string;
+        readonly owner: string;
+        readonly hooks: NonNullable<HookBridgeDeps['usage']>;
+        start(): void;
+        reread(): boolean;
+        dispose(): void;
+      }
+    | undefined;
   profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
   profileEnv?: Readonly<Record<string, string | undefined>>;
   sessionRegistry: SessionRegistry;
@@ -266,6 +276,7 @@ export async function createClaudeSession(
   );
   let closeBinder: (() => void) | null = null;
   let browserLaunch: BrowserLinkLaunch | undefined;
+  let usage: ReturnType<NonNullable<ClaudeLaunchDeps['usageFor']>>;
 
   // PTY output parser: streamStatusOnly suppresses regular agent content (comes
   // from transcript). Tool-output errors (e.g. "OAuth token revoked") bypass the
@@ -394,6 +405,11 @@ export async function createClaudeSession(
 
     browserLaunch = await deps.prepareBrowser?.(sessionId, binding.claudeSessionId);
     browserLaunch?.check();
+    try {
+      usage = deps.usageFor?.(sessionId);
+    } catch {
+      logError('[Profiles] Usage observation unavailable');
+    }
 
     const launchHookServer = deps.hookServer();
     if (launchHookServer) {
@@ -408,6 +424,7 @@ export async function createClaudeSession(
           transcriptFallbackTimers,
           currentPort: deps.currentPort,
           transcriptDiscovery,
+          ...(usage && { usage: usage.hooks }),
           subagentViews,
           foreignSessionEscalator,
           subagentAlerts,
@@ -490,12 +507,16 @@ export async function createClaudeSession(
         extraArgs: binding.args,
         passThrough,
         reservedRows,
-        ...((browserLaunch || deps.profileEnv) && {
+        ...((browserLaunch || deps.profileEnv || deps.usageFor) && {
           launch: {
             command: 'claude',
             childEnv: {
               ...deps.profileEnv,
               ...buildClaudeChildEnv(deps.wsPort(), reservedRows, deps.profileEnv ?? process.env),
+              ...(deps.usageFor && {
+                REMI_USAGE_FILE: usage?.destination,
+                REMI_USAGE_OWNER: usage?.owner,
+              }),
               ...(browserLaunch && { BROWSER: browserLaunch.browserPath }),
             },
             completeEnv: deps.profileEnv !== undefined,
@@ -508,11 +529,22 @@ export async function createClaudeSession(
     return {
       pty: ptySession,
       decisions,
+      ...(usage && {
+        usage: {
+          read: async (deadline: number, current: () => boolean) =>
+            performance.now() < deadline && current() && usage?.reread() === true,
+        },
+      }),
       start: async () => {
         if (browserLaunch && disposed) throw new Error('Browser link session unavailable');
         browserLaunch?.starting();
         try {
           await ptySession.start();
+          try {
+            usage?.start();
+          } catch {
+            logError('[Profiles] Usage observation unavailable');
+          }
           browserLaunch?.started();
         } catch (error) {
           try {
@@ -527,6 +559,11 @@ export async function createClaudeSession(
         if (disposed) return;
         disposed = true;
         try {
+          usage?.dispose();
+        } catch {
+          logError('[Profiles] Usage observation unavailable');
+        }
+        try {
           browserLaunch?.dispose();
         } finally {
           try {
@@ -540,6 +577,11 @@ export async function createClaudeSession(
     };
   } catch (error) {
     disposed = true;
+    try {
+      usage?.dispose();
+    } catch {
+      logError('[Profiles] Usage observation unavailable');
+    }
     const errors: unknown[] = [error];
     try {
       closeBinder?.();
