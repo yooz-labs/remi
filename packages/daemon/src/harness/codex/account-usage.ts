@@ -119,6 +119,7 @@ export function createAccountUsage(
   let attached = false;
   let established = false;
   let closed = false;
+  let recovering: { epoch: number; generation: number } | undefined;
   const report = () => log('usage observation unavailable');
   const read = async (deadline: number, guard: () => boolean): Promise<boolean> => {
     if (closed || !attached) return false;
@@ -197,6 +198,22 @@ export function createAccountUsage(
   const refresh = (): void => {
     void read(performance.now() + 15_000, () => true);
   };
+  const recover = (): void => {
+    if (recovering?.epoch === epoch && recovering.generation === generation) return;
+    const attempt = { epoch, generation };
+    recovering = attempt;
+    queueMicrotask(() => {
+      const current = () =>
+        !closed && attached && epoch === attempt.epoch && generation === attempt.generation;
+      if (!current()) {
+        if (recovering === attempt) recovering = undefined;
+        return;
+      }
+      void read(performance.now() + 15_000, current).finally(() => {
+        if (recovering === attempt) recovering = undefined;
+      });
+    });
+  };
   return {
     attached(): void {
       attached = true;
@@ -240,6 +257,7 @@ export function createAccountUsage(
             if (!sink.update(generation, patch)) {
               generation = sink.generation();
               established = false;
+              recover();
             }
           } catch {
             report();

@@ -392,9 +392,11 @@ describe('Codex session usage', () => {
     expect(reads).toBe(beforeExpired);
     store.invalidateCodex('work');
     server.emit(updateFrame, { broadcast: true });
+    await until(
+      () => reads === beforeExpired + 1 && store.read('work').codex !== undefined,
+      'generation refresh',
+    );
     await sleep(50);
-    expect(reads).toBe(beforeExpired);
-    expect(await session.usage?.read(performance.now() + 5000, () => true)).toBe(true);
     expect(reads).toBe(beforeExpired + 1);
     const bytes = fs.readFileSync(
       path.join(root, 'profile-usage', 'snapshots', 'work.json'),
