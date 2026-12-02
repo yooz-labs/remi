@@ -1768,12 +1768,6 @@ private struct MacCompactSessionRow: View {
                         .font(.caption2.weight(.semibold))
                         .textCase(.uppercase)
 
-                    if let profile = session.profileBadge?.rowText {
-                        Text(verbatim: profile)
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    }
-
                     if session.canResume {
                         Text(storedSessionLabel)
                             .font(.caption2.weight(.semibold))
@@ -1793,6 +1787,15 @@ private struct MacCompactSessionRow: View {
                     }
                 }
                 .foregroundStyle(.secondary)
+
+                // Its own line: a short label shows whole, a long one is cut at its end.
+                if let profile = session.profileBadge?.rowText {
+                    Text(verbatim: profile)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.tail)
+                }
 
                 if let resumeError = session.resumeError {
                     Text(resumeError)

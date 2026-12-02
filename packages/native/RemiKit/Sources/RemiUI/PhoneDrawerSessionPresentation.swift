@@ -12,6 +12,9 @@ public struct PhoneDrawerSessionPresentation: Equatable, Sendable {
     /// True when the session's machine is unreachable and what the row shows is the
     /// last thing the phone knew. The row is dimmed and its subtitle says so in words.
     public let isLastKnown: Bool
+    /// The profile badge on a line of its own, so a short label is never cut by the subtitle and
+    /// a long one is cut at its end; nil while the machine shares only the default (#1788).
+    public let profileLine: String?
 
     /// `machineLabel` replaces the machine name when machines share one. `now` and `locale`
     /// are injected so the relative last-activity time is deterministic in tests.
@@ -34,7 +37,7 @@ public struct PhoneDrawerSessionPresentation: Equatable, Sendable {
         if let activity {
             subtitle += " · " + Self.relative(activity, to: now, style: .abbreviated, locale: locale)
         }
-        if let profile = session.profileBadge?.rowText { subtitle += " · " + profile }
+        profileLine = session.profileBadge?.rowText
         if isLastKnown { subtitle += " · Last known" }
         self.subtitle = subtitle
         var label = "\(session.name), project \(session.project), on \(machineName)"
