@@ -11,11 +11,13 @@ describe('status line usage recorder', () => {
   let home: string;
   let script: string;
   let usage: ClaudeSessionUsage;
+  let store: UsageStore;
   beforeEach(() => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'status-usage-')));
     home = path.join(root, "remi ' $() space");
     fs.mkdirSync(home);
-    usage = new ClaudeSessionUsage(home, 'work', crypto.randomUUID(), new UsageStore(home));
+    store = new UsageStore(home);
+    usage = new ClaudeSessionUsage(home, 'work', crypto.randomUUID(), store);
     script = path.join(home, 'statusline.sh');
     fs.writeFileSync(script, buildStatuslineScript(home));
   });
@@ -150,5 +152,13 @@ describe('status line usage recorder', () => {
     fs.symlinkSync(outside, script);
     installStatusLine(home, settings, true);
     expect(fs.readFileSync(outside, 'utf8')).toBe('sentinel');
+  });
+
+  test('the first post-auth window is accepted when no baseline exists', async () => {
+    usage.authSuccess(Date.now());
+    await Bun.sleep(5);
+    run('{"rate_limits":{"five_hour":{"used_percentage":15}}}');
+    usage.reread();
+    expect(store.read('work').claude?.fiveHour?.usedPercentage).toBe(15);
   });
 });

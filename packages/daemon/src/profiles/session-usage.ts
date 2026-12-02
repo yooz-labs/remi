@@ -146,13 +146,9 @@ export class ClaudeSessionUsage {
         if (!item) continue;
         if (this.blocked.has(name)) {
           const baseline = this.baseline[name];
-          if (!baseline) {
-            this.baseline[name] = item;
-            continue;
-          }
           if (
             item.capturedAt <= authority.cutoff ||
-            item.usedPercentage === baseline.usedPercentage
+            (baseline && item.usedPercentage === baseline.usedPercentage)
           )
             continue;
           changed.push(name);
