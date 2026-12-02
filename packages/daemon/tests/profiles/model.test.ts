@@ -64,6 +64,13 @@ test.skipIf(!caseInsensitive)('missing built-in directory rejects case aliases',
       error:
         "profiles.work.codex.dir: This is the built-in default's directory; use the built-in default instead",
     });
+    const sibling = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(home, '.CODEX-other'), expects: 'subscription' },
+      },
+    });
+    expect('entries' in sibling).toBe(true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -78,6 +85,22 @@ test.skipIf(caseInsensitive)('missing built-in directory preserves case-sensitiv
       work: { label: 'Work', claude: { dir: path.join(home, '.CODEX'), expects: 'subscription' } },
     });
     expect('entries' in result).toBe(true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a nonexistent separate volume path remains a valid profile directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-separate-volume-'));
+  try {
+    const home = path.join(root, 'home');
+    const separate = path.join('/Volumes', path.basename(root), 'profile');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    expect(fs.existsSync(path.dirname(separate))).toBe(false);
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: { label: 'Work', claude: { dir: separate, expects: 'subscription' } },
+    });
+    expect('entries' in result && result.entries['work']?.claude?.dir).toBe(separate);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

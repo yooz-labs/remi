@@ -137,7 +137,11 @@ function caseInsensitiveAt(dir: string): boolean {
 }
 
 // Only missing components need folding; existing ancestors retain canonical case.
-function missingBuiltinAliases(compared: string, builtInDir: string): [string, string] {
+function missingBuiltinAliases(
+  compared: string,
+  builtInDir: string,
+  homeCaseInsensitive: () => boolean,
+): [string, string] {
   let ancestor = builtInDir;
   for (;;) {
     try {
@@ -150,7 +154,7 @@ function missingBuiltinAliases(compared: string, builtInDir: string): [string, s
       ancestor = parent;
     }
   }
-  if (ancestor === builtInDir || !containsPath(ancestor, compared) || !caseInsensitiveAt(ancestor))
+  if (ancestor === builtInDir || !containsPath(ancestor, compared) || !homeCaseInsensitive())
     return [compared, builtInDir];
   return [
     path.join(ancestor, path.relative(ancestor, compared).toLowerCase()),
@@ -195,6 +199,18 @@ export function parseProfiles(raw: unknown): Profiles {
     const folders = new Set<string>();
     const harnessDirs = new Map<string, string>();
     const notices: string[] = [];
+    let homeCase: boolean | undefined;
+    const homeCaseInsensitive = (): boolean => {
+      if (homeCase === undefined) {
+        try {
+          homeCase = caseInsensitiveAt(comparisonPath(os.homedir()));
+        } catch {
+          // Refuse potential aliases if the home volume cannot be probed.
+          homeCase = true;
+        }
+      }
+      return homeCase;
+    };
     for (const id of ids) {
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) throw new Error('profiles: invalid profile id');
       if (!/[a-z]/.test(id))
@@ -291,6 +307,7 @@ export function parseProfiles(raw: unknown): Profiles {
             [comparedDir, builtInDir] = missingBuiltinAliases(
               compared,
               comparisonPath(path.resolve(os.homedir(), `.${builtin}`)),
+              homeCaseInsensitive,
             );
           } catch {
             throw new Error(`${key}: could not compare the built-in ${builtin} directory`);
