@@ -1,5 +1,5 @@
 import type { CodexPatch, CodexUsageSink, CodexWindow } from '../types.ts';
-import type { AppServerClient } from './app-server-client.ts';
+import { type AppServerClient, AppServerTimeoutError } from './app-server-client.ts';
 
 const plans = new Set([
   'free',
@@ -120,19 +120,23 @@ export function createAccountUsage(
   let established = false;
   let closed = false;
   let recovering: { epoch: number; generation: number } | undefined;
-  const report = () => log('usage observation unavailable');
+  const report = (reason: 'read-failed' | 'decode-rejected' | 'timeout') =>
+    log(`usage observation unavailable (${reason})`);
   const read = async (deadline: number, guard: () => boolean): Promise<boolean> => {
     if (closed || !attached) return false;
     const initialEpoch = epoch;
     const initialGeneration = generation;
     const issuedAt = observedNow();
-    const current = () =>
-      !closed &&
-      attached &&
-      epoch === initialEpoch &&
-      generation === initialGeneration &&
-      performance.now() < deadline &&
-      guard();
+    const authorized = () => {
+      if (closed || !attached || epoch !== initialEpoch || generation !== initialGeneration)
+        return false;
+      try {
+        return guard();
+      } catch {
+        return false;
+      }
+    };
+    const current = () => authorized() && performance.now() < deadline;
     try {
       if (!current()) return false;
       const raw = await client.request<unknown>(
@@ -140,9 +144,20 @@ export function createAccountUsage(
         undefined,
         Math.max(1, deadline - performance.now()),
       );
-      if (!current() || !record(raw)) return false;
+      if (!authorized()) return false;
+      if (performance.now() >= deadline) {
+        report('timeout');
+        return false;
+      }
+      if (!record(raw)) {
+        report('decode-rejected');
+        return false;
+      }
       const patch = decodeRateLimits(raw, issuedAt);
-      if (!patch) return false;
+      if (!patch) {
+        report('decode-rejected');
+        return false;
+      }
       const accountId = raw['accountId'];
       const fingerprint =
         typeof accountId === 'string' &&
@@ -152,6 +167,10 @@ export function createAccountUsage(
           : undefined;
       const result = sink.read(initialGeneration, issuedAt, fingerprint, patch, current);
       if (result === undefined) {
+        if (authorized() && performance.now() >= deadline) {
+          report('timeout');
+          return false;
+        }
         if (current()) {
           const latest = sink.generation();
           if (latest !== generation) {
@@ -164,8 +183,13 @@ export function createAccountUsage(
       generation = result;
       established = true;
       return true;
-    } catch {
-      report();
+    } catch (error) {
+      if (authorized())
+        report(
+          error instanceof AppServerTimeoutError || performance.now() >= deadline
+            ? 'timeout'
+            : 'read-failed',
+        );
       return false;
     }
   };
@@ -191,8 +215,9 @@ export function createAccountUsage(
       if (typeof value['planType'] === 'string' && plans.has(value['planType']))
         patch.planType = { value: value['planType'], observedAt: issuedAt };
       if (established) sink.update(generation, patch);
-    } catch {
-      report();
+    } catch (error) {
+      if (!closed && attached && initialEpoch === epoch && initialGeneration === generation)
+        report(error instanceof AppServerTimeoutError ? 'timeout' : 'read-failed');
     }
   };
   const refresh = (): void => {
@@ -223,7 +248,7 @@ export function createAccountUsage(
         generation = sink.generation();
       } catch {
         attached = false;
-        report();
+        report('read-failed');
         return;
       }
       const currentEpoch = epoch;
@@ -245,7 +270,7 @@ export function createAccountUsage(
         try {
           generation = sink.invalidate();
         } catch {
-          report();
+          report('read-failed');
           return;
         }
         const currentEpoch = epoch;
@@ -260,7 +285,7 @@ export function createAccountUsage(
               recover();
             }
           } catch {
-            report();
+            report('read-failed');
           }
       }
     },

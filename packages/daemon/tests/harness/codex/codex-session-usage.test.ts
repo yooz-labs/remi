@@ -358,11 +358,17 @@ describe('Codex session usage', () => {
     expect(store.read('work').codex?.primary?.usedPercent?.value).toBe(47);
 
     let current = true;
+    const beforeCancellation = logs.length;
     const pending = session.usage?.read(performance.now() + 5000, () => current);
     await until(() => held !== undefined, 'delayed read');
     current = false;
     takeHeld()({ ...response, ordinaryUsageAllowed: null });
     expect(await pending).toBe(false);
+    expect(
+      logs
+        .slice(beforeCancellation)
+        .filter((line) => line.includes('usage observation unavailable')),
+    ).toEqual([]);
     expect(store.read('work').codex?.ordinaryUsageAllowed?.value).toBe(false);
     const oldRead = session.usage?.read(performance.now() + 5000, () => true);
     await until(() => held !== undefined, 'old account read');
@@ -398,6 +404,22 @@ describe('Codex session usage', () => {
     );
     await sleep(50);
     expect(reads).toBe(beforeExpired + 1);
+    const previous = store.read('work');
+    for (const reason of ['read-failed', 'decode-rejected', 'timeout'] as const) {
+      server.onRequest('account/rateLimits/read', () => {
+        if (reason === 'read-failed') throw { code: -32000, message: 'private_marker_failure' };
+        if (reason === 'decode-rejected') return { unknown: 'private_marker_shape' };
+        return new Promise(() => {});
+      });
+      const beforeLogs = logs.length;
+      expect(await session.usage?.read(performance.now() + 100, () => true)).toBe(false);
+      expect(
+        logs.slice(beforeLogs).filter((line) => line.includes('usage observation unavailable')),
+      ).toEqual([`[Codex] usage observation unavailable (${reason})`]);
+      expect(store.read('work')).toEqual(previous);
+      expect(session.pty.isRunning).toBe(true);
+      expect(server.clientIds()).toHaveLength(1);
+    }
     const bytes = fs.readFileSync(
       path.join(root, 'profile-usage', 'snapshots', 'work.json'),
       'utf8',
