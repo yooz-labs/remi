@@ -3200,7 +3200,7 @@ public final class MachineStore {
                 completeResume(requestID: requestID, sessionID: sessionID)
             }
             if endpoint != parent, let sessionID = acknowledgment.sessionId, let profile = acknowledgment.profile {
-                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID)
+                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, origin: endpoint)
             }
             if endpoint == parent { resumeDeferredChildren(parent: parent, machineIndex: index) }
             requestSessions(from: endpoint)
@@ -3233,8 +3233,10 @@ public final class MachineStore {
                 machines[index].sessions,
                 with: response.sessions
             )
-            if endpoint == parent && activeOrigin && currentParentSocket {
-                applyProfileCensus(response.sessions, machineIndex: index, generation: generation)
+            // Every route's own list is census for what it lists: in hub mode the hub lists no
+            // sessions and each session daemon lists its own (#1788, J10 finding V1).
+            if activeOrigin && currentParentSocket {
+                applyProfileCensus(response.sessions, from: endpoint, machineIndex: index)
             }
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
@@ -3756,11 +3758,13 @@ public struct SessionProfileRecord: Sendable, Equatable {
     /// Nil when the census lists the session without a profile: the default, or a hidden one.
     public let profile: SessionProfileRef?
     public let source: Source
+    /// The route that reported it: the session daemon whose list, hello or create port named it.
+    public let origin: MachineEndpoint
 }
 
-/// Whether a machine shares a profile other than the default, from its census and lookups.
+/// Whether a machine shares a profile other than the default, from its lookups. Census, create
+/// and attach evidence is read from `sessionProfileRecords`.
 public struct AccountProfileSharing: Sendable, Equatable {
-    public var byCensus = false
     public var byLookup = false
 }
 
@@ -3847,13 +3851,12 @@ extension MachineStore {
             profile: sessionProfileRecords[key]?.profile)
     }
 
-    /// A profile other than the default is evidenced by the current census, a successful lookup,
-    /// or a session's own create result or attach that no census has replaced yet.
+    /// A profile other than the default is evidenced by a successful lookup, or by any current
+    /// record: a session's census entry, or its create result or attach no census has replaced.
     public func sharesNondefaultProfile(_ machine: MachineState) -> Bool {
-        if let sharing = accountProfileSharing[machine.id], sharing.byCensus || sharing.byLookup { return true }
+        if accountProfileSharing[machine.id]?.byLookup == true { return true }
         return sessionProfileRecords.contains { key, record in
-            key.machineID == machine.id && record.source != .census
-                && record.profile.map { $0.id != AccountProfileID.builtInDefault } == true
+            key.machineID == machine.id && record.profile.map { $0.id != AccountProfileID.builtInDefault } == true
         }
     }
 
@@ -4045,7 +4048,8 @@ extension MachineStore {
             if response.success, currentParentSocket {
                 applyCreateSuccess(response, parent: parent)
                 if let sessionID = response.sessionId, let profile = response.profile {
-                    noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult)
+                    noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult,
+                        origin: createdOrigin(response, parent: parent))
                 }
             }
             return true
@@ -4061,7 +4065,8 @@ extension MachineStore {
         if response.success {
             applyCreateSuccess(response, parent: parent)
             if let sessionID = response.sessionId, let profile = response.profile {
-                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult)
+                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult,
+                    origin: createdOrigin(response, parent: parent))
             }
             finishProfileCreate(response.requestId, .created(sessionID: response.sessionId))
         } else {
@@ -4074,27 +4079,34 @@ extension MachineStore {
     /// Records a session's profile from its attach or create result, unless a census has listed
     /// that session: a census is authoritative, and a late or cached ref never overrides it.
     func noteSessionProfile(_ profile: SessionProfileRef, machineIndex index: Int, sessionID: String,
-                            source: SessionProfileRecord.Source = .attach) {
+                            source: SessionProfileRecord.Source = .attach, origin: MachineEndpoint) {
         let key = MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)
         if sessionProfileRecords[key]?.source == .census { return }
-        sessionProfileRecords[key] = SessionProfileRecord(profile: profile, source: source)
+        sessionProfileRecords[key] = SessionProfileRecord(profile: profile, source: source, origin: origin)
     }
 
-    /// The machine's own list replaces each listed session's record, an absent ref included.
-    func applyProfileCensus(_ sessions: [DiscoverableSession], machineIndex index: Int, generation: UUID) {
+    /// The session daemon a create result names: the child on the returned port, or the parent
+    /// itself (a relay, or a daemon that runs the session).
+    private func createdOrigin(_ response: CreateSessionResponseMessage, parent: MachineEndpoint) -> MachineEndpoint {
+        guard parent.relayPin == nil, let port = response.port, port != parent.port else { return parent }
+        return MachineEndpoint(host: parent.host, port: port)
+    }
+
+    /// A route's own list replaces the record of each daemon session it lists, an absent ref
+    /// included. A transcript-only entry never replaces a record, since another daemon may own it.
+    func applyProfileCensus(_ sessions: [DiscoverableSession], from endpoint: MachineEndpoint, machineIndex index: Int) {
         let machineID = machines[index].id
         let listed = Set(sessions.map(\.sessionId))
-        // A session the census no longer lists loses a provisional record from its create or attach.
+        // A provisional record from this route's create or attach goes once the route stops listing it.
         sessionProfileRecords = sessionProfileRecords.filter { key, record in
-            key.machineID != machineID || record.source == .census || listed.contains(key.sessionID)
+            key.machineID != machineID || record.source == .census || record.origin != endpoint
+                || listed.contains(key.sessionID)
         }
-        var carries = false
         for session in sessions {
             let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
-            sessionProfileRecords[key] = SessionProfileRecord(profile: session.profile, source: .census)
-            if let profile = session.profile, profile.id != AccountProfileID.builtInDefault { carries = true }
+            if session.source != "daemon", sessionProfileRecords[key] != nil { continue }
+            sessionProfileRecords[key] = SessionProfileRecord(profile: session.profile, source: .census, origin: endpoint)
         }
-        accountProfileSharing[machineID, default: AccountProfileSharing()].byCensus = carries
     }
 }
 
