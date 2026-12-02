@@ -103,16 +103,44 @@ if [ "$1" = '--wrap' ]; then
   temporary_root="$TMPDIR"
   [ -n "$temporary_root" ] || temporary_root=/tmp
   pipe_dir=$(umask 077; mktemp -d "$temporary_root/remi-usage.XXXXXXXX" 2>/dev/null) || exec "$@"
-  if ! (umask 077; mkfifo "$pipe_dir/input") 2>/dev/null; then
+  if ! (umask 077; mkfifo "$pipe_dir/input" "$pipe_dir/timer") 2>/dev/null; then
+    rm -f -- "$pipe_dir/input" "$pipe_dir/timer" 2>/dev/null
     rmdir -- "$pipe_dir" 2>/dev/null || :
     exec "$@"
   fi
-  record_usage < "$pipe_dir/input" 2>/dev/null &
+  if ! exec 3<> "$pipe_dir/input"; then
+    rm -f -- "$pipe_dir/input" "$pipe_dir/timer" 2>/dev/null
+    rmdir -- "$pipe_dir" 2>/dev/null || :
+    exec "$@"
+  fi
+  (
+    exec 6< "$pipe_dir/input" || exit 0
+    exec 3>&-
+    exec 5<> "$pipe_dir/timer" || exit 0
+    record_usage <&6 6<&- 5>&- >/dev/null 2>/dev/null &
+    worker=$!
+    (
+      if ! IFS= read -r -t 2 completed <&5; then
+        case "$worker" in ''|*[!0-9]*|0|1) : ;; *) kill "$worker" 2>/dev/null || : ;; esac
+      fi
+    ) 6<&- &
+    timer=$!
+    wait "$worker" 2>/dev/null || :
+    printf 'done\n' >&5
+    wait "$timer" 2>/dev/null || :
+    exec 5>&-
+    # A dead or unavailable recorder must not strand tee on its FIFO.
+    cat <&6 6<&- >/dev/null &
+    drain=$!
+    exec 6<&-
+    wait "$drain" 2>/dev/null || :
+  ) 2>/dev/null &
   recorder=$!
-  tee "$pipe_dir/input" 2>/dev/null | "$@"
+  tee "$pipe_dir/input" 3>&- 2>/dev/null | "$@" 3>&-
   result=$?
+  exec 3>&-
   wait "$recorder" 2>/dev/null || :
-  rm -f -- "$pipe_dir/input" 2>/dev/null
+  rm -f -- "$pipe_dir/input" "$pipe_dir/timer" 2>/dev/null
   rmdir -- "$pipe_dir" 2>/dev/null || :
   exit "$result"
 fi

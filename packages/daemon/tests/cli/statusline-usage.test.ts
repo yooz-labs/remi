@@ -261,4 +261,93 @@ describe('status line usage recorder', () => {
     usage.close();
     expect(fs.existsSync(directory)).toBe(false);
   });
+
+  test('wrapper stays bounded when input is ignored, jq is absent, or the recorder is killed', async () => {
+    const bytes = Buffer.alloc(200_000, 120);
+    const bin = path.join(root, 'without-jq');
+    fs.mkdirSync(bin);
+    for (const executable of [
+      'basename',
+      'dirname',
+      'mkdir',
+      'cat',
+      'mktemp',
+      'mkfifo',
+      'tee',
+      'rmdir',
+      'rm',
+      'head',
+      'date',
+      'stat',
+      'mv',
+      'cut',
+      'sleep',
+      'wc',
+      'tr',
+    ]) {
+      const source = ['/usr/bin', '/bin']
+        .map((directory) => path.join(directory, executable))
+        .find(fs.existsSync);
+      if (!source) throw new Error(`missing system executable ${executable}`);
+      fs.symlinkSync(source, path.join(bin, executable));
+    }
+    const command =
+      'n=$(wc -c | tr -d " "); printf "count=%s\\n" "$n"; printf "custom-error\\n" >&2; exit 7';
+    const launch = (file: string, commandText: string, envPath: string) =>
+      Bun.spawn(['/bin/bash', file, '--wrap', '/bin/sh', '-c', commandText], {
+        stdin: bytes,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          HOME: root,
+          PATH: envPath,
+          TMPDIR: root,
+          REMI_USAGE_FILE: usage.destination,
+          REMI_USAGE_OWNER: usage.owner,
+        },
+      });
+    const finish = async (child: ReturnType<typeof launch>, expected: string) => {
+      const stdout = new Response(child.stdout).text();
+      const stderr = new Response(child.stderr).text();
+      const outcome = await Promise.race([child.exited, Bun.sleep(4000).then(() => null)]);
+      if (outcome === null) {
+        const eventual = await Promise.race([child.exited, Bun.sleep(6000).then(() => null)]);
+        if (eventual === null) {
+          child.kill('SIGKILL');
+          await child.exited;
+        }
+        throw new Error('wrapper exceeded deadline');
+      }
+      expect(outcome).toBe(7);
+      expect(await stdout).toBe(expected);
+      expect(await stderr).toBe('custom-error\n');
+    };
+    await finish(
+      launch(script, 'printf "ignored\\n"; printf "custom-error\\n" >&2; exit 7', '/usr/bin:/bin'),
+      'ignored\n',
+    );
+    await finish(launch(script, command, bin), 'count=200000\n');
+
+    const instrumented = path.join(home, 'instrumented.sh');
+    const source = buildStatuslineScript(home).replace(
+      'record_usage() (\n',
+      () => 'record_usage() (\nkill -KILL "$BASHPID"\n',
+    );
+    fs.writeFileSync(instrumented, source);
+    await finish(launch(instrumented, command, '/usr/bin:/bin'), 'count=200000\n');
+    const delayed = path.join(home, 'delayed.sh');
+    expect(Bun.spawnSync(['/usr/bin/mkfifo', path.join(root, 'stall')]).exitCode).toBe(0);
+    fs.writeFileSync(
+      delayed,
+      buildStatuslineScript(home).replace(
+        'record_usage() (\n',
+        () =>
+          'record_usage() (\nexec 9<> "$TMPDIR/stall"\nIFS= read -r -t 5 ignored <&9\nexec 9>&-\n',
+      ),
+    );
+    await finish(
+      launch(delayed, 'printf "ignored\\n"; printf "custom-error\\n" >&2; exit 7', '/usr/bin:/bin'),
+      'ignored\n',
+    );
+  }, 30000);
 });
