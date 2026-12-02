@@ -289,6 +289,55 @@ describe('status line usage recorder', () => {
     expect(fs.existsSync(directory)).toBe(false);
   });
 
+  test('wrapper drains input when the recorder cannot open its input', async () => {
+    const source = buildStatuslineScript(home);
+    const failures = [
+      ['exec 6< "$pipe_dir/input" || exit 0', 'exec 6< "$pipe_dir/missing" || exit 0'],
+      ['exec 5<> "$pipe_dir/timer" || exit 0', 'exec 5<> "$pipe_dir/missing/timer" || exit 0'],
+      ['exec 6< "$pipe_dir/input" || exit 0', 'kill -KILL "$BASHPID"'],
+    ];
+    for (const [marker, replacement] of failures) {
+      if (!marker || !replacement) throw new Error('missing failure fixture');
+      expect(source).toContain(marker);
+      const failed = path.join(home, 'failed-open.sh');
+      fs.writeFileSync(failed, source.replace(marker, replacement));
+      const child = Bun.spawn(
+        [
+          '/bin/bash',
+          failed,
+          '--wrap',
+          '/bin/sh',
+          '-c',
+          'n=$(wc -c | tr -d " "); printf "count=%s\\n" "$n"; printf "custom-error\\n" >&2; exit 7',
+        ],
+        {
+          stdin: Buffer.alloc(200_000, 120),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: {
+            HOME: root,
+            PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+            TMPDIR: root,
+            REMI_USAGE_FILE: usage.destination,
+            REMI_USAGE_OWNER: usage.owner,
+          },
+        },
+      );
+      const output = new Response(child.stdout).text();
+      const error = new Response(child.stderr).text();
+      const result = await Promise.race([child.exited, Bun.sleep(4000).then(() => null)]);
+      if (result === null) {
+        child.kill('SIGKILL');
+        await child.exited;
+        await Promise.all([output, error]);
+        throw new Error('wrapper blocked after recorder input-open failure');
+      }
+      expect(result).toBe(7);
+      expect(await output).toBe('count=200000\n');
+      expect(await error).toBe('custom-error\n');
+    }
+  }, 15000);
+
   test('wrapper stays bounded when input is ignored, jq is absent, or the recorder is killed', async () => {
     const bytes = Buffer.alloc(200_000, 120);
     const bin = path.join(root, 'without-jq');

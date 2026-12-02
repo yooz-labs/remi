@@ -114,8 +114,11 @@ if [ "$1" = '--wrap' ]; then
     exec "$@"
   fi
   (
-    exec 6< "$pipe_dir/input" || exit 0
+    # Keep a separate reader open even if the recorder supervisor exits early.
+    exec 7< "$pipe_dir/input" || exit 0
     exec 3>&-
+    (
+    exec 6< "$pipe_dir/input" || exit 0
     exec 5<> "$pipe_dir/timer" || exit 0
     record_usage <&6 6<&- 5>&- >/dev/null 2>/dev/null &
     worker=$!
@@ -134,6 +137,10 @@ if [ "$1" = '--wrap' ]; then
     drain=$!
     exec 6<&-
     wait "$drain" 2>/dev/null || :
+    ) 7<&- &
+    supervisor=$!
+    wait "$supervisor" 2>/dev/null || :
+    cat <&7 7<&- >/dev/null
   ) 2>/dev/null &
   recorder=$!
   tee "$pipe_dir/input" 3>&- 2>/dev/null | "$@" 3>&-
