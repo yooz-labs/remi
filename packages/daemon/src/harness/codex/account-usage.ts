@@ -88,6 +88,11 @@ export function decodeRateLimits(
     reached.has(source['rateLimitReachedType'])
   )
     result.rateLimitReachedType = { value: source['rateLimitReachedType'], observedAt: at };
+  else if (
+    !notification &&
+    (source['rateLimitReachedType'] === null || source['rateLimitReachedType'] === undefined)
+  )
+    result.rateLimitReachedType = { value: null, observedAt: at };
   if (byId) {
     const buckets: NonNullable<CodexPatch['buckets']> = {};
     for (const item of Object.values(byId)) {

@@ -23,7 +23,7 @@ export type CodexPatch = {
     { primary?: CodexWindow | undefined; secondary?: CodexWindow | undefined }
   >;
   ordinaryUsageAllowed?: UsageField<boolean | null>;
-  rateLimitReachedType?: UsageField<string>;
+  rateLimitReachedType?: UsageField<string | null>;
   accountType?: UsageField<string>;
   planType?: UsageField<string>;
 };
@@ -219,7 +219,7 @@ function validData(value: unknown): value is Data {
     return false;
   if (
     codex['rateLimitReachedType'] !== undefined &&
-    !field(codex['rateLimitReachedType'], inSet(reached))
+    !field(codex['rateLimitReachedType'], (value) => value === null || inSet(reached)(value))
   )
     return false;
   if (codex['accountType'] !== undefined && !field(codex['accountType'], inSet(accountTypes)))

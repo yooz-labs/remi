@@ -198,6 +198,25 @@ describe('Codex session usage', () => {
     expect(sparse?.buckets?.['bucket0']?.primary).toBeUndefined();
   });
 
+  test('an authoritative read clears a previously reached limit', () => {
+    const reached = decodeRateLimits(
+      { rateLimits: { rateLimitReachedType: 'rate_limit_reached' } },
+      100,
+    );
+    if (!reached) throw new Error('missing synthetic read');
+    store.mergeCodexRead('work', 0, 100, undefined, reached);
+    expect(store.read('work').codex?.rateLimitReachedType?.value).toBe('rate_limit_reached');
+    const sparse = decodeRateLimits({ rateLimits: { rateLimitReachedType: null } }, 101, true);
+    expect(sparse?.rateLimitReachedType).toBeUndefined();
+    const cleared = decodeRateLimits({ rateLimits: {} }, 102);
+    if (!cleared) throw new Error('missing synthetic read');
+    store.mergeCodexRead('work', 0, 102, undefined, cleared);
+    expect(store.read('work').codex?.rateLimitReachedType).toEqual({
+      value: null,
+      observedAt: 102,
+    });
+  });
+
   test('real session reads at attach, reattach and main turn and fences account changes', async () => {
     const [readRow, updateRow, accountRow, changedRow] = loadUsageFixture();
     const readFrame = readRow.frame;
