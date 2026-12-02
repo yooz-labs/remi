@@ -163,6 +163,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionViews(SessionViewsMessage)
     case recentRepositories(RecentRepositoriesResponseMessage)
     case createSessionResponse(CreateSessionResponseMessage)
+    /// The answer to a `session_profiles_request` (#1749, #1788).
+    case sessionProfiles(SessionProfilesResponseMessage)
     case resumeSessionResponse(ResumeSessionResponseMessage)
     case killSessionResponse(KillSessionResponseMessage)
     case sessionUpdate(SessionUpdateMessage)
@@ -478,9 +480,21 @@ public actor RemiConnection {
 
     enum ChatSendResult: Sendable { case handedOff, notInvoked, uncertain }
     private final class ChatAttempt {
-        let origin: UUID
+        /// Nil for a send that is not chat: only the socket invocation is tracked.
+        let origin: UUID?
         var invoked = false
-        init(origin: UUID) { self.origin = origin }
+        init(origin: UUID?) { self.origin = origin }
+    }
+
+    /// Sends a request that must never be replayed (a profile create, #1788) once on the current
+    /// socket. `.notInvoked` proves it never reached the socket; `.uncertain` means a throw after
+    /// the socket was called, so the machine may have acted on it.
+    func sendOnce<T: Encodable & Sendable>(_ message: T) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: nil)
+        do {
+            try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
     /// Sends once on the captured socket. A throw after invocation cannot prove non-delivery.
@@ -496,8 +510,8 @@ public actor RemiConnection {
     }
 
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
-        guard let attempt else { return }
-        guard applicationAdmitted, chatSocketID == attempt.origin else { throw RelayFailure.closed }
+        guard let attempt, let origin = attempt.origin else { return }
+        guard applicationAdmitted, chatSocketID == origin else { throw RelayFailure.closed }
     }
 
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
@@ -877,6 +891,10 @@ public actor RemiConnection {
         case "create_session_response":
             eventHandler(.createSessionResponse(
                 try decoder.decode(CreateSessionResponseMessage.self, from: data)
+            ))
+        case "session_profiles_response":
+            eventHandler(.sessionProfiles(
+                try decoder.decode(SessionProfilesResponseMessage.self, from: data)
             ))
         case "resume_session_response":
             eventHandler(.resumeSessionResponse(
