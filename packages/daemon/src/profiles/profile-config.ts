@@ -110,6 +110,53 @@ function containsPath(parent: string, child: string): boolean {
     (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
   );
 }
+// Probe a name on the same volume without creating or modifying any files.
+function caseInsensitiveAt(dir: string): boolean {
+  const device = fs.lstatSync(dir).dev;
+  let current = dir;
+  for (;;) {
+    const parent = path.dirname(current);
+    if (parent === current || fs.lstatSync(parent).dev !== device)
+      throw new Error('Cannot determine filesystem case behavior');
+    const name = path.basename(current);
+    const swapped = name.replace(/[a-zA-Z]/g, (letter) =>
+      letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase(),
+    );
+    if (swapped !== name) {
+      try {
+        const original = fs.lstatSync(current);
+        const alias = fs.lstatSync(path.join(parent, swapped));
+        return original.dev === alias.dev && original.ino === alias.ino;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    }
+    current = parent;
+  }
+}
+
+// Only missing components need folding; existing ancestors retain canonical case.
+function missingBuiltinAliases(compared: string, builtInDir: string): [string, string] {
+  let ancestor = builtInDir;
+  for (;;) {
+    try {
+      fs.lstatSync(ancestor);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) throw error;
+      ancestor = parent;
+    }
+  }
+  if (ancestor === builtInDir || !containsPath(ancestor, compared) || !caseInsensitiveAt(ancestor))
+    return [compared, builtInDir];
+  return [
+    path.join(ancestor, path.relative(ancestor, compared).toLowerCase()),
+    path.join(ancestor, path.relative(ancestor, builtInDir).toLowerCase()),
+  ];
+}
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (typeof value === 'object' && value !== null) {
@@ -238,17 +285,21 @@ export function parseProfiles(raw: unknown): Profiles {
         const key = `${prefix}.${name}.dir`;
         const compared = comparisonPath(dir);
         for (const builtin of [name, name === 'claude' ? 'codex' : 'claude'] as const) {
+          let comparedDir: string;
           let builtInDir: string;
           try {
-            builtInDir = comparisonPath(path.resolve(os.homedir(), `.${builtin}`));
+            [comparedDir, builtInDir] = missingBuiltinAliases(
+              compared,
+              comparisonPath(path.resolve(os.homedir(), `.${builtin}`)),
+            );
           } catch {
             throw new Error(`${key}: could not compare the built-in ${builtin} directory`);
           }
-          if (builtin === name && compared === builtInDir)
+          if (builtin === name && comparedDir === builtInDir)
             throw new Error(
               `${key}: This is the built-in default's directory; use the built-in default instead`,
             );
-          if (containsPath(compared, builtInDir) || containsPath(builtInDir, compared))
+          if (containsPath(comparedDir, builtInDir) || containsPath(builtInDir, comparedDir))
             throw new Error(
               `${key}: overlaps the built-in ${builtin} directory; choose a separate directory`,
             );

@@ -20,6 +20,69 @@ function config(raw: string) {
 }
 const basic = `[profiles.work]\nlabel = "Work"\nfolders = ["/a/b"]\n[profiles.work.claude]\nexpects = "subscription"\n`;
 
+const caseInsensitive = (() => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-case-probe-'));
+  try {
+    fs.mkdirSync(path.join(root, 'CaseProbe'));
+    return fs.existsSync(path.join(root, 'caseprobe'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+})();
+
+function parseInHome(home: string, remi: string, raw: unknown): ReturnType<typeof parseProfiles> {
+  const modulePath = path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts');
+  const program = `import {parseProfiles} from ${JSON.stringify(modulePath)}; console.log(JSON.stringify(parseProfiles(JSON.parse(process.argv[1]))));`;
+  const child = Bun.spawnSync([process.execPath, '-e', program, JSON.stringify(raw)], {
+    env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remi },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  expect(child.exitCode).toBe(0);
+  return JSON.parse(child.stdout.toString()) as ReturnType<typeof parseProfiles>;
+}
+
+test.skipIf(!caseInsensitive)('missing built-in directory rejects case aliases', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-missing-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    for (const suffix of ['.CODEX', '.Codex/x']) {
+      const result = parseInHome(home, path.join(root, 'remi'), {
+        work: { label: 'Work', claude: { dir: path.join(home, suffix), expects: 'subscription' } },
+      });
+      expect(result, suffix).toMatchObject({
+        error:
+          'profiles.work.claude.dir: overlaps the built-in codex directory; choose a separate directory',
+      });
+    }
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        work: { label: 'Work', codex: { dir: path.join(home, '.CODEX'), expects: 'subscription' } },
+      }),
+    ).toMatchObject({
+      error:
+        "profiles.work.codex.dir: This is the built-in default's directory; use the built-in default instead",
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(caseInsensitive)('missing built-in directory preserves case-sensitive siblings', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-sensitive-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: { label: 'Work', claude: { dir: path.join(home, '.CODEX'), expects: 'subscription' } },
+    });
+    expect('entries' in result).toBe(true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe('profile configuration', () => {
   test('loads a complete profile and keeps revision independent of label and folders', () => {
     const first = parseProfiles({
