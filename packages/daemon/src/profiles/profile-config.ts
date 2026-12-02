@@ -103,6 +103,13 @@ function comparisonPath(dir: string): string {
     if (!redirected) return ancestor;
   }
 }
+function containsPath(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return (
+    relative === '' ||
+    (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
+  );
+}
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (typeof value === 'object' && value !== null) {
@@ -230,13 +237,22 @@ export function parseProfiles(raw: unknown): Profiles {
             : absolute(h['dir'], `${prefix}.${name}.dir`);
         const key = `${prefix}.${name}.dir`;
         const compared = comparisonPath(dir);
-        if (
-          compared ===
-          comparisonPath(path.resolve(os.homedir(), name === 'claude' ? '.claude' : '.codex'))
-        )
-          throw new Error(
-            `${key}: This is the built-in default's directory; use the built-in default instead`,
-          );
+        for (const builtin of [name, name === 'claude' ? 'codex' : 'claude'] as const) {
+          let builtInDir: string;
+          try {
+            builtInDir = comparisonPath(path.resolve(os.homedir(), `.${builtin}`));
+          } catch {
+            throw new Error(`${key}: could not compare the built-in ${builtin} directory`);
+          }
+          if (builtin === name && compared === builtInDir)
+            throw new Error(
+              `${key}: This is the built-in default's directory; use the built-in default instead`,
+            );
+          if (containsPath(compared, builtInDir) || containsPath(builtInDir, compared))
+            throw new Error(
+              `${key}: overlaps the built-in ${builtin} directory; choose a separate directory`,
+            );
+        }
         const prior = harnessDirs.get(compared);
         if (prior) throw new Error(`${key} uses the same directory as ${prior}`);
         harnessDirs.set(compared, key);

@@ -401,6 +401,127 @@ test('profile directory comparisons resolve existing symlink ancestors', () => {
   }
 });
 
+test('profile directories do not overlap either built-in directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-builtins-'));
+  try {
+    const home = path.join(root, 'home');
+    const remi = path.join(root, 'remi');
+    const claude = path.join(home, '.claude');
+    const codex = path.join(home, '.codex');
+    const alias = path.join(root, 'claude-alias');
+    const project = path.join(root, 'project');
+    const separate = path.join(remi, 'p', 'dayjob', 'claude');
+    for (const dir of [claude, codex, project, separate]) fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(claude, alias);
+    // Only the profile directory itself is compared, not symlinks inside it.
+    fs.symlinkSync(path.join(claude, 'settings.json'), path.join(separate, 'settings.json'));
+    const modulePath = path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts');
+    const resolvePath = path.resolve(import.meta.dir, '../../src/profiles/resolve-profile.ts');
+    const program = `import {parseProfiles} from ${JSON.stringify(modulePath)}; import {resolveProfile} from ${JSON.stringify(resolvePath)}; const input = JSON.parse(process.argv[1]); const profiles = parseProfiles(input.raw); console.log(JSON.stringify({profiles, selection: resolveProfile({profiles, cwd: input.cwd})}));`;
+    const run = (raw: unknown, remiHome = remi) => {
+      const child = Bun.spawnSync(
+        [process.execPath, '-e', program, JSON.stringify({ raw, cwd: project })],
+        {
+          env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remiHome },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+      expect(child.exitCode).toBe(0);
+      return JSON.parse(child.stdout.toString()) as {
+        profiles: ReturnType<typeof parseProfiles>;
+        selection: ReturnType<typeof resolveProfile>;
+      };
+    };
+    const cases: Array<{
+      name: string;
+      harness: 'claude' | 'codex';
+      dir: string;
+      builtin: 'claude' | 'codex';
+      old?: boolean;
+    }> = [
+      { name: 'home ancestor', harness: 'claude', dir: home, builtin: 'claude' },
+      {
+        name: 'claude descendant',
+        harness: 'claude',
+        dir: path.join(claude, 'child'),
+        builtin: 'claude',
+      },
+      {
+        name: 'codex descendant',
+        harness: 'codex',
+        dir: path.join(codex, 'child'),
+        builtin: 'codex',
+      },
+      { name: 'cross equality', harness: 'claude', dir: codex, builtin: 'codex' },
+      {
+        name: 'cross descendant',
+        harness: 'codex',
+        dir: path.join(claude, 'child'),
+        builtin: 'claude',
+      },
+      { name: 'symlink equality', harness: 'claude', dir: alias, builtin: 'claude', old: true },
+      {
+        name: 'missing suffix through symlink',
+        harness: 'codex',
+        dir: path.join(alias, 'missing', 'child'),
+        builtin: 'claude',
+      },
+      { name: 'same harness equality', harness: 'codex', dir: codex, builtin: 'codex', old: true },
+    ];
+    if (fs.existsSync(path.join(home, '.CLAUDE'))) {
+      cases.push({
+        name: 'case alias',
+        harness: 'codex',
+        dir: path.join(home, '.CLAUDE', 'missing'),
+        builtin: 'claude',
+      });
+    }
+    for (const { name, harness, dir, builtin, old } of cases) {
+      const result = run({
+        work: { label: 'Work', folders: [project], [harness]: { dir, expects: 'subscription' } },
+      });
+      const key = `profiles.work.${harness}.dir`;
+      const message = old
+        ? `${key}: This is the built-in default's directory; use the built-in default instead`
+        : `${key}: overlaps the built-in ${builtin} directory; choose a separate directory`;
+      expect(result.profiles, name).toMatchObject({ error: message });
+      expect('error' in result.profiles && result.profiles.error, name).not.toContain(root);
+      expect(result.selection, name).toEqual({
+        error: `This folder or machine default selects a profile, but [profiles] has an error: ${key}`,
+      });
+    }
+    for (const dir of [
+      path.join(home, '.claude-extra'),
+      path.join(home, '.codex-extra'),
+      separate,
+    ]) {
+      const result = run({
+        work: { label: 'Work', folders: [project], claude: { dir, expects: 'subscription' } },
+      });
+      expect('entries' in result.profiles).toBe(true);
+      expect(result.selection).toEqual({ id: 'work', source: 'folder' });
+    }
+    const implicit = run({
+      work: { label: 'Work', folders: [project], claude: { expects: 'subscription' } },
+    });
+    expect('entries' in implicit.profiles && implicit.profiles.entries['work']?.claude?.dir).toBe(
+      separate.replace('dayjob', 'work'),
+    );
+    expect(implicit.selection).toEqual({ id: 'work', source: 'folder' });
+    const implicitOverlap = run(
+      { work: { label: 'Work', claude: { expects: 'subscription' } } },
+      claude,
+    );
+    expect(implicitOverlap.profiles).toMatchObject({
+      error:
+        'profiles.work.claude.dir: overlaps the built-in claude directory; choose a separate directory',
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('profile directories reject lexical, default and remi-home aliases', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-aliases-'));
   const savedHome = process.env['HOME'];
