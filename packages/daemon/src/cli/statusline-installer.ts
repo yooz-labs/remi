@@ -96,7 +96,7 @@ if [ "$1" = '--wrap' ]; then
   rmdir -- "$pipe_dir" 2>/dev/null || :
   exit "$result"
 fi
-`.replace('__USAGE_BASE__', shellQuote(path.join(remiDir, 'profile-usage', 'sessions')));
+`.replace('__USAGE_BASE__', () => shellQuote(path.join(remiDir, 'profile-usage', 'sessions')));
 }
 
 /** Resolve existing ancestors too, so a missing directory beneath a symlink stays outside. */

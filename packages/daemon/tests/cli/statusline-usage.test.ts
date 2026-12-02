@@ -161,4 +161,37 @@ describe('status line usage recorder', () => {
     usage.reread();
     expect(store.read('work').claude?.fiveHour?.usedPercentage).toBe(15);
   });
+
+  test('records under a remi home containing double dollars and ending in dollar', () => {
+    const specialHome = path.join(root, 'literal$$tail$');
+    fs.mkdirSync(specialHome);
+    const special = new ClaudeSessionUsage(
+      specialHome,
+      'work',
+      crypto.randomUUID(),
+      new UsageStore(specialHome),
+    );
+    try {
+      const specialScript = path.join(specialHome, 'statusline.sh');
+      fs.writeFileSync(specialScript, buildStatuslineScript(specialHome));
+      const result = Bun.spawnSync(['/bin/bash', specialScript], {
+        stdin: Buffer.from('{"rate_limits":{"five_hour":{"used_percentage":42}}}'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          HOME: root,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: root,
+          REMI_USAGE_FILE: special.destination,
+          REMI_USAGE_OWNER: special.owner,
+        },
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(fs.readFileSync(special.destination, 'utf8')).fiveHour.usedPercentage).toBe(
+        42,
+      );
+    } finally {
+      special.close();
+    }
+  });
 });
