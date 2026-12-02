@@ -50,8 +50,8 @@ public final class NewSessionDraft {
     public internal(set) var profileChosenByPerson = false
     /// The machine's refusal text (unescaped), or the copy for a failed or uncertain create.
     public internal(set) var profileCreateMessage: String?
-    /// The last create may have reached the machine; the person checks the list first.
-    public internal(set) var profileCreateUncertain = false
+    /// Without a store only; with one, the machine's state in the store decides.
+    var localCreateUncertain = false
     /// The matching success arrived: the sheet dismisses.
     public internal(set) var profileCreated = false
     var profileCreateRequestID: String?
@@ -264,8 +264,15 @@ extension NewSessionDraft {
     /// The person checked the session list after an uncertain create; Create is offered again.
     public func acknowledgeUncertainCreate() {
         guard profileCreateUncertain else { return }
-        profileCreateUncertain = false
+        if let store { store.acknowledgeUncertainProfileCreate(machineID: machineID) } else { localCreateUncertain = false }
         profileCreateMessage = nil
+    }
+
+    /// A profile create on this machine may have started a session the person has not checked:
+    /// kept per machine in the store, so closing and reopening the sheet does not offer Create
+    /// again. Cleared by the acknowledgment or a new admission of the machine.
+    public var profileCreateUncertain: Bool {
+        store?.profileCreateIsUncertain(machineID: machineID) ?? localCreateUncertain
     }
 
     /// Fixes the destination the profile answers for: on open, a submitted or left path field,
@@ -330,7 +337,6 @@ extension NewSessionDraft {
         guard let store, canCreate, case .ready(let ticket, _) = profileLookup,
               let profile = selectedProfile, let submission else { return false }
         profileCreateMessage = nil
-        profileCreateUncertain = false
         let gate = AccountProfileReplyGate<AccountProfileCreateOutcome>()
         let requestID = store.createSessionInProfile(submission, profileID: profile.id, route: ticket.route,
                                                      onResult: gate.deliver)
@@ -357,8 +363,6 @@ extension NewSessionDraft {
             profileLookup = .ready(ticket, response)
             selectedProfileID = response.offeredDefault(for: harness)?.id
             profileChosenByPerson = false
-            // A fresh resolution replaces the uncertain one; its message stays on screen.
-            profileCreateUncertain = false
         case .failed(let failure):
             profileLookup = .failed(directory: ticket.directory ?? "", message: failure.message)
             selectedProfileID = nil
@@ -376,7 +380,7 @@ extension NewSessionDraft {
         case .notSent:
             profileCreateMessage = AccountProfileCopy.notSent
         case .uncertain:
-            profileCreateUncertain = true
+            if store == nil { localCreateUncertain = true }
             profileCreateMessage = AccountProfileCopy.uncertainCreate
         case .routeChanged:
             profileCreateMessage = AccountProfileCopy.routeChanged

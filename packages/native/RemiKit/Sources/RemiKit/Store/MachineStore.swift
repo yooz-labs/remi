@@ -484,6 +484,12 @@ public final class MachineStore {
     /// that create: it never raises the legacy banner and never reports a second success.
     @ObservationIgnored var uncertainProfileCreates: [String: AccountProfileRoute] = [:]
     @ObservationIgnored var uncertainProfileCreateOrder: [String] = []
+    /// How many uncertain create ids are kept; the oldest is forgotten first. Tests shrink it.
+    @ObservationIgnored var uncertainProfileCreateLimit = 64
+    /// Machines (`MachineState.id`) with a profile create that may have started a session the
+    /// person has not checked yet. Kept here, not in a sheet, so a reopened sheet starts blocked;
+    /// cleared by the acknowledgment, a new admission, or removing the machine.
+    public private(set) var uncertainProfileCreateMachines: Set<String> = []
     #if DEBUG
     /// Receives each profile lookup and create frame instead of the connection, and answers what
     /// the socket did with it, so tests drive the real state path without a socket.
@@ -1787,6 +1793,7 @@ public final class MachineStore {
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         return true
     }
@@ -3179,6 +3186,7 @@ public final class MachineStore {
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
+                forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? ["claude"]
                 if machines[index].capabilities.contains("workspaces") {
                     requestRecentRepositories(from: endpoint)
@@ -3919,6 +3927,24 @@ extension MachineStore {
         return request.id
     }
 
+    /// Whether a profile create on this machine may have started a session nobody checked yet.
+    public func profileCreateIsUncertain(machineID: String) -> Bool {
+        guard let machine = machine(withIdentifier: machineID) else { return false }
+        return uncertainProfileCreateMachines.contains(machine.id)
+    }
+
+    /// The person checked the session list: Create is offered again on this machine.
+    public func acknowledgeUncertainProfileCreate(machineID: String) {
+        guard let machine = machine(withIdentifier: machineID) else { return }
+        uncertainProfileCreateMachines.remove(machine.id)
+    }
+
+    func forgetUncertainProfileCreates(machineIDs: Set<String>) {
+        uncertainProfileCreateMachines.subtract(machineIDs)
+        uncertainProfileCreates = uncertainProfileCreates.filter { !machineIDs.contains($0.value.machineID) }
+        uncertainProfileCreateOrder.removeAll { uncertainProfileCreates[$0] == nil }
+    }
+
     private func sendProfileFrame<T: Encodable & Sendable>(
         _ message: T,
         on route: AccountProfileRoute,
@@ -3958,9 +3984,10 @@ extension MachineStore {
         if outcome == .uncertain {
             uncertainProfileCreates[requestID] = pending.route
             uncertainProfileCreateOrder.append(requestID)
-            if uncertainProfileCreateOrder.count > 64 {
+            while uncertainProfileCreateOrder.count > uncertainProfileCreateLimit {
                 uncertainProfileCreates[uncertainProfileCreateOrder.removeFirst()] = nil
             }
+            uncertainProfileCreateMachines.insert(pending.route.machineID)
         }
         pending.onResult(outcome)
     }
