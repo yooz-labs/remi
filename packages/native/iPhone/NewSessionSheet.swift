@@ -15,6 +15,7 @@ struct PhoneNewSessionSheet: View {
     let onCreate: (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
 
     @State private var draft: NewSessionDraft
+    @FocusState private var repositoryFocused: Bool
 
     init(
         machines: [MachineState],
@@ -22,6 +23,7 @@ struct PhoneNewSessionSheet: View {
         machineLabels: [String: String] = [:],
         preferredMachineID: String? = nil,
         preferredRepository: String? = nil,
+        store: MachineStore? = nil,
         onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
     ) {
         self.machines = machines
@@ -33,7 +35,8 @@ struct PhoneNewSessionSheet: View {
             machines: machines,
             recentRepositoriesByMachine: recentRepositories,
             preferredMachineID: preferredMachineID,
-            preferredRepository: preferredRepository
+            preferredRepository: preferredRepository,
+            store: store
         ))
     }
 
@@ -57,7 +60,7 @@ struct PhoneNewSessionSheet: View {
 
                 Section {
                     if !draft.recentRepositories.isEmpty {
-                        Picker("Recent repository", selection: $draft.repository) {
+                        Picker("Recent repository", selection: recentRepositorySelection) {
                             Text("Choose a repository").tag("")
                             ForEach(draft.recentRepositories) { item in
                                 VStack(alignment: .leading) {
@@ -73,10 +76,14 @@ struct PhoneNewSessionSheet: View {
                         TextField("Repository path", text: $draft.repository)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($repositoryFocused)
+                            .onSubmit { draft.commitDestination() }
                     } else {
                         TextField("Existing directory", text: $draft.repository)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($repositoryFocused)
+                            .onSubmit { draft.commitDestination() }
                     }
                 } header: {
                     if draft.workspaceCapable {
@@ -121,6 +128,10 @@ struct PhoneNewSessionSheet: View {
                         }
                     }
 
+                    if draft.usesProfiles {
+                        RemiNewSessionProfileRows(draft: draft)
+                    }
+
                     TextField("Model (optional)", text: $draft.model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -136,10 +147,24 @@ struct PhoneNewSessionSheet: View {
                     LabeledContent("Machine", value: draft.selectedMachine.map(label(for:)) ?? "Unavailable")
                     LabeledContent("Destination", value: draft.destinationSummary)
                     LabeledContent("Harness", value: NewSessionDraft.harnessName(draft.harness))
+                    if draft.usesProfiles {
+                        LabeledContent("Profile") {
+                            Text(verbatim: draft.selectedProfile.map { RemiSessionProfileBadge.oneLine($0.label) } ?? "Not chosen")
+                        }
+                    }
                 } header: {
                     Label("Launch summary", systemImage: "checklist")
                 }
             }
+            .disabled(draft.isCreatingInProfile)
+            .onChange(of: repositoryFocused) { _, focused in
+                if !focused { draft.commitDestination() }
+            }
+            .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
+            .onChange(of: draft.profileCreated) { _, created in
+                if created { dismiss() }
+            }
+            .onDisappear { draft.closeProfileFlow() }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -147,7 +172,7 @@ struct PhoneNewSessionSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { create() }
+                    Button(draft.isCreatingInProfile ? "Creating…" : "Create") { create() }
                         .disabled(!draft.canCreate)
                         .accessibilityHint("Starts the session using the launch summary")
                 }
@@ -167,7 +192,20 @@ struct PhoneNewSessionSheet: View {
         machineLabels[machine.id] ?? RemiDisplayText.escape(machine.displayName)
     }
 
+    /// A recent repository is a committed destination: it is looked up at once.
+    private var recentRepositorySelection: Binding<String> {
+        Binding(get: { draft.repository }, set: {
+            draft.repository = $0
+            draft.commitDestination()
+        })
+    }
+
     private func create() {
+        // A capable machine's sheet stays open until the matching result; a refusal keeps the draft.
+        if draft.usesProfiles {
+            draft.createInProfile()
+            return
+        }
         guard let submission = draft.submission else { return }
         onCreate(
             submission.endpoint,

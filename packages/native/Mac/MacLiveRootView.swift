@@ -459,7 +459,8 @@ struct MacLiveRootView: View {
                 machines: sessionCreationMachines,
                 recentRepositories: store.recentRepositoriesByMachine,
                 preferredMachineID: newSessionMachineID,
-                preferredRepository: newSessionRepository
+                preferredRepository: newSessionRepository,
+                store: store
             ) { endpoint, directory, harness, args, workspace in
                 store.createSession(
                     on: endpoint,
@@ -1061,7 +1062,9 @@ struct MacLiveRootView: View {
                     : store.resumeErrorsBySession[ResumeSessionKey(
                     machineID: machine.id,
                     sessionID: session.sessionId
-                )]
+                )],
+                    profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
+                        machineID: machine.id, sessionID: session.sessionId))
             )
         }
     }
@@ -1765,6 +1768,12 @@ private struct MacCompactSessionRow: View {
                         .font(.caption2.weight(.semibold))
                         .textCase(.uppercase)
 
+                    if let profile = session.profileBadge?.rowText {
+                        Text(verbatim: profile)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    }
+
                     if session.canResume {
                         Text(storedSessionLabel)
                             .font(.caption2.weight(.semibold))
@@ -1816,6 +1825,7 @@ private struct MacCompactSessionRow: View {
 
     private var accessibilityLabel: String {
         var parts = [session.name, session.harness, statusLabel]
+        if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
         if let lastMessage = session.lastMessage, !lastMessage.isEmpty {
             parts.append(lastMessage)
         }
@@ -2336,12 +2346,14 @@ private struct MacLiveNewSessionSheet: View {
     let onCreate: (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
 
     @State private var draft: NewSessionDraft
+    @FocusState private var repositoryFocused: Bool
 
     init(
         machines: [MachineState],
         recentRepositories: [String: [RecentRepository]],
         preferredMachineID: String? = nil,
         preferredRepository: String? = nil,
+        store: MachineStore? = nil,
         onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
     ) {
         self.machines = machines
@@ -2351,7 +2363,8 @@ private struct MacLiveNewSessionSheet: View {
             machines: machines,
             recentRepositoriesByMachine: recentRepositories,
             preferredMachineID: preferredMachineID,
-            preferredRepository: preferredRepository
+            preferredRepository: preferredRepository,
+            store: store
         )
         _draft = State(initialValue: initialDraft)
     }
@@ -2379,7 +2392,7 @@ private struct MacLiveNewSessionSheet: View {
                     }
 
                     if !draft.recentRepositories.isEmpty {
-                        Picker("Recent repository", selection: $draft.repository) {
+                        Picker("Recent repository", selection: recentRepositorySelection) {
                             Text("Choose a repository").tag("")
                             ForEach(draft.recentRepositories) { item in
                                 Text("\(item.name) — \(item.repository)").tag(item.repository)
@@ -2388,6 +2401,8 @@ private struct MacLiveNewSessionSheet: View {
                     }
 
                     TextField(draft.workspaceCapable ? "Repository" : "Existing directory", text: $draft.repository)
+                        .focused($repositoryFocused)
+                        .onSubmit { draft.commitDestination() }
                 } header: {
                     Label("Location", systemImage: "desktopcomputer")
                 }
@@ -2415,12 +2430,24 @@ private struct MacLiveNewSessionSheet: View {
                             Text(NewSessionDraft.harnessName(value)).tag(value)
                         }
                     }
+                    if draft.usesProfiles {
+                        RemiNewSessionProfileRows(draft: draft)
+                    }
                     TextField("Model (optional)", text: $draft.model)
                 } header: {
                     Label("Agent", systemImage: "sparkles")
                 }
             }
             .formStyle(.grouped)
+            .disabled(draft.isCreatingInProfile)
+            .onChange(of: repositoryFocused) { _, focused in
+                if !focused { draft.commitDestination() }
+            }
+            .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
+            .onChange(of: draft.profileCreated) { _, created in
+                if created { dismiss() }
+            }
+            .onDisappear { draft.closeProfileFlow() }
 
             Divider()
 
@@ -2466,10 +2493,10 @@ private struct MacLiveNewSessionSheet: View {
                     Text("Complete the required fields")
                         .font(.subheadline.weight(.semibold))
                 }
-                Text(summaryText)
+                Text(verbatim: summaryText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .truncationMode(.middle)
             }
         }
@@ -2477,11 +2504,24 @@ private struct MacLiveNewSessionSheet: View {
     }
 
     private var summaryText: String {
-        [
+        var parts = [
             draft.selectedMachine?.displayName ?? String(localized: "Unavailable"),
             draft.destinationSummary,
             NewSessionDraft.harnessName(draft.harness),
-        ].joined(separator: " · ")
+        ]
+        if draft.usesProfiles {
+            parts.append(draft.selectedProfile.map { "Profile " + RemiSessionProfileBadge.oneLine($0.label) }
+                ?? "Profile not chosen")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A recent repository is a committed destination: it is looked up at once.
+    private var recentRepositorySelection: Binding<String> {
+        Binding(get: { draft.repository }, set: {
+            draft.repository = $0
+            draft.commitDestination()
+        })
     }
 
     private var actionButtons: some View {
@@ -2493,7 +2533,12 @@ private struct MacLiveNewSessionSheet: View {
     }
 
     private var createButton: some View {
-        Button("Create") {
+        Button(draft.isCreatingInProfile ? "Creating…" : "Create") {
+            // A capable machine's sheet stays open until the matching result; a refusal keeps the draft.
+            if draft.usesProfiles {
+                draft.createInProfile()
+                return
+            }
             guard let submission = draft.submission else { return }
             onCreate(
                 submission.endpoint,
