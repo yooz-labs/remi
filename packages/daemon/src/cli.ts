@@ -1126,7 +1126,7 @@ import {
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
 import { ClaudeSessionUsage } from './profiles/session-usage.ts';
-import { usageFingerprint, usageKey } from './profiles/usage-key.ts';
+import { UsageHomeSymlinkError, usageFingerprint, usageKey } from './profiles/usage-key.ts';
 import { UsageStore } from './profiles/usage-store.ts';
 import { visibleProfileRoots } from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
@@ -2537,7 +2537,15 @@ const inputHandlers: InputHandlers = createInputHandlers({
 // session launches, not when the harness is built, so they are passed as
 // getters.
 const claudeUsageOwners = new Map<UUID, object>();
-function prepareClaudeUsage(sessionId: UUID) {
+let usageHomeSymlinkReported = false;
+function logUsageFailure(error: unknown): void {
+  if (error instanceof UsageHomeSymlinkError) {
+    if (usageHomeSymlinkReported) return;
+    usageHomeSymlinkReported = true;
+    logError('[Profiles] Usage recording disabled: remi home has a symlinked ancestor');
+  } else logError('[Profiles] Usage observation unavailable');
+}
+function createClaudeUsage(sessionId: UUID) {
   const profile = profileMetadata?.profile ?? 'default';
   const store = new UsageStore(REMI_DIR);
   const session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
@@ -2576,8 +2584,8 @@ function prepareClaudeUsage(sessionId: UUID) {
   const safely = (action: () => void): void => {
     try {
       action();
-    } catch {
-      logError('[Profiles] Usage observation unavailable');
+    } catch (error) {
+      logUsageFailure(error);
     }
   };
   return {
@@ -2637,8 +2645,8 @@ function prepareClaudeUsage(sessionId: UUID) {
     reread(): boolean {
       try {
         return reread();
-      } catch {
-        logError('[Profiles] Usage observation unavailable');
+      } catch (error) {
+        logUsageFailure(error);
         return false;
       }
     },
@@ -2651,6 +2659,15 @@ function prepareClaudeUsage(sessionId: UUID) {
       safely(() => session.close());
     },
   };
+}
+
+function prepareClaudeUsage(sessionId: UUID) {
+  try {
+    return createClaudeUsage(sessionId);
+  } catch (error) {
+    logUsageFailure(error);
+    return undefined;
+  }
 }
 
 const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
@@ -2726,8 +2743,8 @@ function codexUsageSink(): CodexUsageSink | undefined {
         store.mergeCodexRead(profile, generation, at, fingerprint, patch, current),
       update: (generation, patch) => store.mergeCodexUpdate(profile, generation, patch),
     };
-  } catch {
-    logError('[Profiles] Usage observation unavailable');
+  } catch (error) {
+    logUsageFailure(error);
     return undefined;
   }
 }

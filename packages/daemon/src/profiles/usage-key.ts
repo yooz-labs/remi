@@ -24,6 +24,10 @@ function openNative() {
     fdopendir: { args: [FFIType.i32], returns: FFIType.ptr },
     readdir: { args: [FFIType.ptr], returns: FFIType.ptr },
     closedir: { args: [FFIType.ptr], returns: FFIType.i32 },
+    readlinkat: {
+      args: [FFIType.i32, FFIType.ptr, FFIType.ptr, FFIType.u64],
+      returns: FFIType.i32,
+    },
     ...(darwin
       ? { __error: { args: [], returns: FFIType.ptr } }
       : { __errno_location: { args: [], returns: FFIType.ptr } }),
@@ -44,6 +48,11 @@ function native(): ReturnType<typeof openNative> {
   return library;
 }
 const c = fs.constants;
+export class UsageHomeSymlinkError extends Error {
+  constructor() {
+    super('Usage home has a symlinked ancestor');
+  }
+}
 const dirFlags = c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW;
 const readFlags = c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK;
 const sleep = new Int32Array(new SharedArrayBuffer(4));
@@ -90,7 +99,13 @@ export function withUsageDirectory<T>(
   try {
     for (const part of home.split('/').filter(Boolean)) {
       const next = openAt(fd, part, dirFlags);
-      if (next < 0) throw new Error('Usage storage unavailable');
+      if (next < 0) {
+        const componentName = name(part);
+        const target = Buffer.alloc(1);
+        if (native().symbols.readlinkat(fd, ptr(componentName), ptr(target), target.length) >= 0)
+          throw new UsageHomeSymlinkError();
+        throw new Error('Usage storage unavailable');
+      }
       fs.closeSync(fd);
       fd = next;
     }

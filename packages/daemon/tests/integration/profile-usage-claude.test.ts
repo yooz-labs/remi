@@ -224,3 +224,42 @@ done
     fs.rmSync(secondWork, { recursive: true, force: true });
   }
 }, 60000);
+
+test('a symlinked remi-home ancestor disables recording with a specific diagnostic', async () => {
+  const dirs = makeIsolatedDirs();
+  const actual = path.join(dirs.home, 'actual');
+  const link = path.join(dirs.home, 'link');
+  const remi = path.join(actual, 'remi');
+  const bin = path.join(dirs.home, 'bin');
+  fs.mkdirSync(remi, { recursive: true });
+  fs.mkdirSync(bin);
+  fs.symlinkSync(actual, link);
+  fs.writeFileSync(
+    path.join(bin, 'claude'),
+    '#!/bin/sh\ntouch "$HOME/started"\nwhile [ ! -e "$HOME/release" ]; do sleep 0.05; done\n',
+    { mode: 0o700 },
+  );
+  const child = await spawnDaemon(dirs.home, dirs.work, {
+    REMI_HOME: path.join(link, 'remi'),
+    PATH: `${bin}:/usr/bin:/bin`,
+  });
+  const stderr = new Response(child.proc.stderr).text();
+  try {
+    await pollUntil(
+      () => fs.existsSync(path.join(dirs.home, 'started')),
+      15000,
+      'fake Claude start',
+    );
+    expect(fs.existsSync(path.join(remi, 'profile-usage'))).toBe(false);
+  } finally {
+    fs.writeFileSync(path.join(dirs.home, 'release'), '');
+    child.proc.kill('SIGTERM');
+    await child.proc.exited;
+    await cleanupHub({ ...child, ...dirs });
+  }
+  const contents = await stderr;
+  expect(
+    contents.match(/Usage recording disabled: remi home has a symlinked ancestor/g),
+  ).toHaveLength(1);
+  expect(contents).not.toContain('Usage observation unavailable');
+}, 30000);
