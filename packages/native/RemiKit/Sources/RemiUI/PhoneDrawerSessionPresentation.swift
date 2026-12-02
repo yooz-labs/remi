@@ -34,9 +34,13 @@ public struct PhoneDrawerSessionPresentation: Equatable, Sendable {
         if let activity {
             subtitle += " · " + Self.relative(activity, to: now, style: .abbreviated, locale: locale)
         }
+        if let profile = session.profileBadge?.rowText { subtitle += " · " + profile }
         if isLastKnown { subtitle += " · Last known" }
         self.subtitle = subtitle
         var label = "\(session.name), project \(session.project), on \(machineName)"
+        if session.profileBadge?.rowText != nil, let profile = session.profileBadge {
+            label += ", " + profile.accessibilityLabel
+        }
         if session.openQuestionCount > 0 {
             let count = session.openQuestionCount
             label += count == 1 ? ", 1 question waiting" : ", \(count) questions waiting"
