@@ -533,14 +533,6 @@ test('profile directories do not overlap either built-in directory', () => {
       },
       { name: 'same harness equality', harness: 'codex', dir: codex, builtin: 'codex', old: true },
     ];
-    if (fs.existsSync(path.join(home, '.CLAUDE'))) {
-      cases.push({
-        name: 'case alias',
-        harness: 'codex',
-        dir: path.join(home, '.CLAUDE', 'missing'),
-        builtin: 'claude',
-      });
-    }
     for (const { name, harness, dir, builtin, old } of cases) {
       const result = run({
         work: { label: 'Work', folders: [project], [harness]: { dir, expects: 'subscription' } },
@@ -634,18 +626,55 @@ test('profile directories reject lexical, default and remi-home aliases', () => 
     ).toEqual({
       error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
     });
-    const caseName = path.join(root, 'CaseProbe');
-    fs.writeFileSync(caseName, '');
-    if (fs.existsSync(path.join(root, 'caseprobe'))) {
-      expect(pair(caseName, path.join(root, 'caseprobe'))).toEqual({
-        error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
-      });
-    }
   } finally {
     if (savedHome === undefined) Reflect.deleteProperty(process.env, 'HOME');
     else process.env['HOME'] = savedHome;
     if (savedRemi === undefined) Reflect.deleteProperty(process.env, 'REMI_HOME');
     else process.env['REMI_HOME'] = savedRemi;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!caseInsensitive)('existing built-in root rejects a case alias', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-existing-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        work: {
+          label: 'Work',
+          codex: { dir: path.join(home, '.CLAUDE', 'missing'), expects: 'subscription' },
+        },
+      }),
+    ).toMatchObject({
+      error:
+        'profiles.work.codex.dir: overlaps the built-in claude directory; choose a separate directory',
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!caseInsensitive)('configured profile directories reject case aliases', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-pair-case-'));
+  try {
+    const home = path.join(root, 'home');
+    const target = path.join(root, 'CaseProbe');
+    fs.mkdirSync(home);
+    fs.mkdirSync(target);
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        one: { label: 'One', claude: { dir: target, expects: 'subscription' } },
+        two: {
+          label: 'Two',
+          codex: { dir: path.join(root, 'caseprobe'), expects: 'subscription' },
+        },
+      }),
+    ).toMatchObject({
+      error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
+    });
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
