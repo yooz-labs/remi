@@ -194,4 +194,71 @@ describe('status line usage recorder', () => {
       special.close();
     }
   });
+
+  test('reclaims an old writer lock and leaves a fresh lock alone', () => {
+    const directory = path.dirname(usage.destination);
+    const lock = path.join(directory, '.writer-lock');
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(directory, '.usage.stale'), 'synthetic');
+    const old = new Date(Date.now() - 15000);
+    fs.utimesSync(lock, old, old);
+    fs.utimesSync(path.join(directory, '.usage.stale'), old, old);
+    run('{"rate_limits":{"five_hour":{"used_percentage":15}}}');
+    expect(saved().fiveHour.usedPercentage).toBe(15);
+    expect(fs.existsSync(path.join(directory, '.usage.stale'))).toBe(false);
+    fs.mkdirSync(lock);
+    run('{"rate_limits":{"five_hour":{"used_percentage":25}}}');
+    expect(saved().fiveHour.usedPercentage).toBe(15);
+    expect(fs.existsSync(lock)).toBe(true);
+    fs.rmdirSync(lock);
+  });
+
+  test('a reclaimed live writer cannot overwrite the new writer', async () => {
+    const bin = path.join(root, 'slow-bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, 'jq'),
+      '#!/bin/sh\nif [ "$1" = "-sc" ]; then touch "$TMPDIR/slow-started"; while [ ! -e "$TMPDIR/slow-release" ]; do sleep 0.05; done; fi\nexec /usr/bin/jq "$@"\n',
+      { mode: 0o755 },
+    );
+    const child = Bun.spawn(['/bin/bash', script], {
+      stdin: Buffer.from('{"rate_limits":{"five_hour":{"used_percentage":10}}}'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        HOME: root,
+        PATH: `${bin}:/usr/bin:/bin`,
+        TMPDIR: root,
+        REMI_USAGE_FILE: usage.destination,
+        REMI_USAGE_OWNER: usage.owner,
+      },
+    });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(path.join(root, 'slow-started'))) {
+        if (Date.now() > deadline) throw new Error('slow writer did not start');
+        await Bun.sleep(10);
+      }
+      const old = new Date(Date.now() - 15000);
+      fs.utimesSync(path.join(path.dirname(usage.destination), '.writer-lock'), old, old);
+      run('{"rate_limits":{"five_hour":{"used_percentage":20}}}');
+      expect(saved().fiveHour.usedPercentage).toBe(20);
+      fs.writeFileSync(path.join(root, 'slow-release'), '');
+      expect(await Promise.race([child.exited, Bun.sleep(5000).then(() => null)])).not.toBeNull();
+      expect(saved().fiveHour.usedPercentage).toBe(20);
+    } finally {
+      fs.writeFileSync(path.join(root, 'slow-release'), '');
+      if (child.exitCode === null) child.kill('SIGKILL');
+      await child.exited;
+    }
+  }, 15000);
+
+  test('retiring a session removes a crashed writer staging file', () => {
+    const directory = path.dirname(usage.destination);
+    const lock = path.join(directory, '.writer-lock');
+    fs.mkdirSync(lock, { mode: 0o700 });
+    fs.writeFileSync(path.join(lock, '.usage.crashed'), 'synthetic');
+    usage.close();
+    expect(fs.existsSync(directory)).toBe(false);
+  });
 });

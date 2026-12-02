@@ -29,9 +29,28 @@ record_usage() (
     cat >/dev/null
     exit 0
   fi
-  if ! mkdir .writer-lock 2>/dev/null; then cat >/dev/null; exit 0; fi
-  tmp=''
-  trap '[ -z "$tmp" ] || rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :' EXIT
+  stale() {
+    modified=$(stat -f %m "$1" 2>/dev/null) || modified=$(stat -c %Y "$1" 2>/dev/null) || return 1
+    current=$(date +%s) || return 1
+    [[ "$modified" =~ ^[0-9]+$ && "$current" =~ ^[0-9]+$ ]] || return 1
+    [ "$((current - modified))" -ge 5 ]
+  }
+  if ! mkdir .writer-lock 2>/dev/null; then
+    if [ ! -d .writer-lock ] || [ -L .writer-lock ] || [ ! -O .writer-lock ] || ! stale .writer-lock; then cat >/dev/null; exit 0; fi
+    retired=$(mktemp -d .writer-retired.XXXXXXXX) || { cat >/dev/null; exit 0; }
+    if ! mv -- .writer-lock "$retired/lock" 2>/dev/null; then rmdir -- "$retired" 2>/dev/null || :; cat >/dev/null; exit 0; fi
+    if ! mkdir .writer-lock 2>/dev/null; then cat >/dev/null; exit 0; fi
+    for old in "$retired"/lock/.usage.*; do
+      [ -f "$old" ] && [ ! -L "$old" ] && [ -O "$old" ] && rm -f -- "$old"
+    done
+    for old in .usage.*; do
+      [ -f "$old" ] && [ ! -L "$old" ] && [ -O "$old" ] && stale "$old" && rm -f -- "$old"
+    done
+    rmdir -- "$retired/lock" "$retired" 2>/dev/null || :
+  fi
+  tmp=$(mktemp .writer-lock/.usage.XXXXXXXX) || { rmdir .writer-lock 2>/dev/null || :; cat >/dev/null; exit 0; }
+  if ! exec 4>"$tmp"; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; cat >/dev/null; exit 0; fi
+  trap 'exec 4>&-; if [ -n "$tmp" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]; then rm -f -- "$tmp"; rmdir .writer-lock 2>/dev/null || :; fi' EXIT
   # The parser sees at most 65537 bytes; nothing in the input is written to disk.
   payload=$(head -c 65537 | jq -sc '
     def window:
@@ -70,12 +89,13 @@ record_usage() (
   }
   five=$(make_window fiveHour five) || exit 0
   seven=$(make_window sevenDay seven) || exit 0
-  tmp=$(mktemp .usage.XXXXXXXX) || exit 0
   jq -nc --arg owner "$REMI_USAGE_OWNER" --argjson five "$five" --argjson seven "$seven" \
-    '{version:1,owner:$owner} + (if $five == null then {} else {fiveHour:$five} end) + (if $seven == null then {} else {sevenDay:$seven} end)' > "$tmp" || exit 0
+    '{version:1,owner:$owner} + (if $five == null then {} else {fiveHour:$five} end) + (if $seven == null then {} else {sevenDay:$seven} end)' >&4 || exit 0
+  exec 4>&-
   [ ! -L claude.json ] || exit 0
   mv -f -- "$tmp" claude.json || exit 0
   tmp=''
+  rmdir .writer-lock 2>/dev/null || :
 )
 if [ "$1" = '--wrap' ]; then
   shift

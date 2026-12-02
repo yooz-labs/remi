@@ -167,7 +167,8 @@ export function renameUsageEntry(parent: number, source: string, destination: st
 }
 
 /** Remove only recognized session artifacts, through the pinned retired directory. */
-export function retireUsageDirectory(parent: number, part: string): void {
+export function retireUsageDirectory(parent: number, part: string, depth = 0): void {
+  if (depth > 3) throw new Error('Usage storage unavailable');
   withUsageChild(parent, part, false, (fd) => {
     const dot = name('.');
     const duplicate = native().symbols.openat(fd, ptr(dot), dirFlags | closeOnExec, 0);
@@ -206,10 +207,12 @@ export function retireUsageDirectory(parent: number, part: string): void {
       )
         removeUsageFile(fd, entry);
       else if (
-        /^(owner-[0-9a-f]{64}|\.writer-lock|\.(five|seven)_[0-9.eE+-]+_(none|[0-9]+)_[0-9]+)$/.test(
-          entry,
-        )
+        entry === '.writer-lock' ||
+        /^\.writer-retired\.[A-Za-z0-9]+$/.test(entry) ||
+        (entry === 'lock' && part.startsWith('.writer-retired.'))
       )
+        retireUsageDirectory(fd, entry, depth + 1);
+      else if (/^(owner-[0-9a-f]{64}|\.(five|seven)_[0-9.eE+-]+_(none|[0-9]+)_[0-9]+)$/.test(entry))
         removeUsageFile(fd, entry, true);
       else throw new Error('Usage storage unavailable');
     }
