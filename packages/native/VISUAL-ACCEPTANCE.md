@@ -70,8 +70,13 @@ Do not launch if any group is missing, a shipping group is present, or the
 signature or provisioned access cannot be established.
 Launch that verified Debug executable with the single argument
 `--remi-debug-fixture-keychain` and connect only to the reserved fixture hub.
-A missing or partial configuration refuses app startup before the app opens its
-views or stores. The fixture does not register for push notifications.
+When `--remi-debug-fixture-keychain` is present, any failed fixture check causes
+the process to write a fixed refusal line and exit with status 1 before creating
+any window, view or store. The checks in `NativeFixtureKeychainScope.validate`
+cover the fixture identifier, bundle identifier, three distinct fixture groups,
+effective Keychain entitlements and application groups; selection also requires
+a sandboxed app with readable entitlements. The fixture does not register for
+push notifications.
 Release ignores this argument and must never be used for a fixture run.
 
 After the owner-approved session, dispose of only the exact items and isolated

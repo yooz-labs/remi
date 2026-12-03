@@ -197,7 +197,9 @@ struct NativeIdentityIsolationTests {
 
     @Test func appGatesFixtureBeforeCreatingNotificationStore() throws {
         let source = try nativeSource("Mac/RemiMacApp.swift")
-        let gate = try #require(source.range(of: "guard NativeRelayNotifications.fixtureStartupAllowed() else { exit(EXIT_FAILURE) }"))
+        let gate = try #require(source.range(of: "guard NativeRelayNotifications.fixtureStartupAllowed() else {"))
+        #expect(source.contains("Remi fixture keychain configuration refused; exiting."))
+        #expect(source.contains("exit(EXIT_FAILURE)"))
         let store = try #require(source.range(of: "_notifications = State(initialValue: NativeRelayNotifications.shared)"))
         #expect(gate.lowerBound < store.lowerBound)
     }
@@ -207,6 +209,8 @@ struct NativeIdentityIsolationTests {
         #expect(source.contains("Before signing the disposable fixture, remove `MacPushService.appex`"))
         #expect(source.contains("`Contents/PlugIns` contains no `.appex` bundle"))
         #expect(source.contains("without the fixture launch argument"))
+        #expect(source.contains("exit with status 1 before creating"))
+        #expect(source.contains("NativeFixtureKeychainScope.validate"))
     }
 
     @Test func invalidSelectionsRefuseBeforeAnyOperation() throws {

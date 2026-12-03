@@ -10,7 +10,10 @@ struct RemiMacApp: App {
 
     init() {
         #if os(macOS) && DEBUG
-        guard NativeRelayNotifications.fixtureStartupAllowed() else { exit(EXIT_FAILURE) }
+        guard NativeRelayNotifications.fixtureStartupAllowed() else {
+            FileHandle.standardError.write(Data("Remi fixture keychain configuration refused; exiting.\n".utf8))
+            exit(EXIT_FAILURE)
+        }
         #endif
         _notifications = State(initialValue: NativeRelayNotifications.shared)
     }
