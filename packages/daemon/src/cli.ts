@@ -1141,7 +1141,11 @@ import {
   createRefreshDiscoveryPolicy,
 } from './profiles/usage-refresh.ts';
 import { UsageStore } from './profiles/usage-store.ts';
-import { isProfileHidden, visibleProfileRoots } from './profiles/visibility.ts';
+import {
+  isProfileHidden,
+  profileTranscriptPrimary,
+  visibleProfileRoots,
+} from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
 
 let selectedProfile: Profile | undefined;
@@ -1424,10 +1428,8 @@ const _ptyManager = new PTYManager();
 const remotePolicy = new RemotePolicyScope(currentProfilesStrict, remoteProfileSidecar);
 // Session daemons scan their selected profile; the hub refreshes all profile roots.
 const transcriptDiscovery = new TranscriptDiscovery({
-  ...(selectedProfile?.claude && {
-    projectsDir: path.join(selectedProfile.claude.dir, 'projects'),
-    primaryProfile: profileMetadata?.profile,
-  }),
+  ...(selectedProfile?.claude &&
+    profileTranscriptPrimary(selectedProfile.claude.dir, profileMetadata?.profile)),
   ...(serveMode && {
     profileRoots: () => {
       // Roots from the last good configuration (P2A), filtered by the request's strict policy.

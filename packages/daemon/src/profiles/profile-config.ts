@@ -38,6 +38,10 @@ export type Profiles =
       readonly notices: readonly string[];
     };
 
+export function builtinProfileRoot(name: 'claude' | 'codex'): string {
+  return path.resolve(os.homedir(), `.${name}`);
+}
+
 export const DEFAULT_USAGE_THRESHOLDS = Object.freeze({ warn: 90, offer: 95 });
 const LATER = new Set(['continuation_target']);
 
@@ -112,6 +116,29 @@ function comparisonPath(dir: string): string {
       }
     }
     if (!redirected) return ancestor;
+  }
+}
+// Resolve an unreadable built-in directory through its readable parent without
+// treating an unresolved symlink as safe. The inode check keeps case aliases
+// aligned with the existing containment comparison.
+function builtInComparisonPath(name: 'claude' | 'codex'): string {
+  const dir = builtinProfileRoot(name);
+  try {
+    return comparisonPath(dir);
+  } catch (error) {
+    if (!['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory()) throw error;
+    const parent = comparisonPath(path.dirname(dir));
+    const candidates = fs
+      .readdirSync(parent)
+      .filter((entry) => entry.toLowerCase() === path.basename(dir));
+    const matches = candidates.filter((entry) => {
+      const candidate = fs.lstatSync(path.join(parent, entry));
+      return candidate.dev === stat.dev && candidate.ino === stat.ino;
+    });
+    if (matches.length !== 1) throw error;
+    return path.join(parent, matches[0] as string);
   }
 }
 function containsPath(parent: string, child: string): boolean {
@@ -310,14 +337,19 @@ export function parseProfiles(raw: unknown): Profiles {
             ? path.resolve(remiHome(), 'p', id, name)
             : absolute(h['dir'], `${prefix}.${name}.dir`);
         const key = `${prefix}.${name}.dir`;
-        const compared = comparisonPath(dir);
+        let compared: string;
+        try {
+          compared = comparisonPath(dir);
+        } catch {
+          throw new Error(`${key}: could not compare the configured directory`);
+        }
         for (const builtin of [name, name === 'claude' ? 'codex' : 'claude'] as const) {
           let comparedDir: string;
           let builtInDir: string;
           try {
             [comparedDir, builtInDir] = missingBuiltinAliases(
               compared,
-              comparisonPath(path.resolve(os.homedir(), `.${builtin}`)),
+              builtInComparisonPath(builtin),
               homeCaseInsensitive,
             );
           } catch {
