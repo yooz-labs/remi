@@ -8,10 +8,15 @@ import RemiPush
 public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
     public var id: String {
         if let relayPin { return "relay:\(relayPin.machinePublicKey)@\(relayPin.relayURL)" }
-        return "\(host):\(port)"
+        // A secure profile is a separate entry from a plain one at the same address (#1641, J1).
+        return secure ? "wss:\(host):\(port)" : "\(host):\(port)"
     }
 
-    public var displayAddress: String { relayPin?.relayURL ?? "\(host):\(port)" }
+    public var displayAddress: String {
+        if let relayPin { return relayPin.relayURL }
+        guard secure else { return "\(host):\(port)" }
+        return host.contains(":") ? "wss://[\(host)]:\(port)" : "wss://\(host):\(port)"
+    }
 
     public let host: String
     public let port: Int
@@ -24,6 +29,9 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
     /// Ephemeral display label sent with a pairing claim. Deliberately excluded from persistence.
     public let pairingLabel: String?
     public let relayPin: RelayMachinePin?
+    /// A direct WSS route of a separately saved secure profile (#1641). It is never encoded in
+    /// the legacy endpoint format, so no legacy writer can save it back as plain `ws://`.
+    public let secure: Bool
     let relayPairingSecret: Data?
     let relayPairingExpiresAt: UInt64?
 
@@ -34,7 +42,8 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         expectedPublicKey: String? = nil,
         pairingNonce: String? = nil,
         pairingLabel: String? = nil,
-        relayPin: RelayMachinePin? = nil
+        relayPin: RelayMachinePin? = nil,
+        secure: Bool = false
     ) {
         self.host = host
         self.port = port
@@ -43,8 +52,14 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         self.pairingNonce = pairingNonce
         self.pairingLabel = pairingLabel
         self.relayPin = relayPin
+        self.secure = secure && relayPin == nil
         relayPairingSecret = nil
         relayPairingExpiresAt = nil
+    }
+
+    /// A secure direct route. Its URL is always `wss://`; normal OS trust decides the certificate.
+    public static func secureDirect(host: String, port: Int, expectedPublicKey: String? = nil) -> MachineEndpoint {
+        MachineEndpoint(host: host, port: port, expectedPublicKey: expectedPublicKey, secure: true)
     }
 
     /// Explicit opt-in token. Its secret is memory-only and never encoded into configuration.
@@ -61,11 +76,18 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         pairingNonce = nil
         pairingLabel = nil
         relayPin = relayToken.pin
+        secure = false
         relayPairingSecret = relayToken.secret
         relayPairingExpiresAt = relayToken.expiresAt
     }
 
     public var webSocketURL: URL? {
+        if secure {
+            // A secure URL is built only from a validated literal or DNS name; anything
+            // else (a zone ID, a path or userinfo character) yields no URL and no dial.
+            guard (1...65535).contains(port), let literal = SecureDirectHost.urlHost(host) else { return nil }
+            return URL(string: "wss://\(literal):\(port)/ws")
+        }
         if host.contains(":") {
             return URL(string: "ws://[\(host)]:\(port)/ws")
         }
@@ -77,9 +99,14 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         return components.url
     }
 
+    /// The session daemon a hub names by port keeps the hub's host and transport (#1641).
+    func sessionChild(port: Int) -> MachineEndpoint {
+        MachineEndpoint(host: host, port: port, secure: secure)
+    }
+
     var withoutPairingContext: MachineEndpoint {
         MachineEndpoint(host: host, port: port, expectedFingerprint: expectedFingerprint,
-            expectedPublicKey: expectedPublicKey, relayPin: relayPin)
+            expectedPublicKey: expectedPublicKey, relayPin: relayPin, secure: secure)
     }
 
     /// Address ownership is textual/numeric normalization, never DNS resolution.
@@ -96,7 +123,7 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         } else {
             normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         }
-        return "\(normalized):\(port)"
+        return secure ? "wss:\(normalized):\(port)" : "\(normalized):\(port)"
     }
 
     var publicConfiguration: MachineEndpoint {
@@ -117,11 +144,19 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         pairingNonce = nil
         pairingLabel = nil
         relayPin = try values.decodeIfPresent(RelayMachinePin.self, forKey: .relayPin)
+        // The legacy format cannot describe a secure route; it decodes as the plain route it is.
+        secure = false
         relayPairingSecret = nil
         relayPairingExpiresAt = nil
     }
 
+    /// Refuses a secure route: the legacy format has no transport field, and writing one would
+    /// let any reader, including an older app, restore it as plain `ws://` (#1641).
     public func encode(to encoder: Encoder) throws {
+        guard !secure else {
+            throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath,
+                debugDescription: "A secure direct route is saved only in the secure profile store."))
+        }
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(host, forKey: .host)
         try values.encode(port, forKey: .port)
@@ -186,6 +221,10 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     var policyOwner = MachineConnectionPolicyFence.shared.makeOwner()
     /// Forget/recreate is a new authority lifetime even when the full pin is identical.
     let pairingLifetime = UUID()
+    /// Set only for a separately saved secure profile (#1641, J1). Such a profile holds only
+    /// secure direct routes; plain, relay and discovered routes never join it.
+    public internal(set) var secureProfile: SecureDirectProfileIdentity?
+    public var isSecureProfile: Bool { secureProfile != nil }
     var configurationIssue: String?
     public var status: MachineConnectionStatus
     public var sessionConnectionIssue: String?
@@ -290,8 +329,13 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     }
 
 
+    /// A route may join this profile only when its transport class matches (#1641).
+    func admitsRoute(_ route: MachineEndpoint) -> Bool {
+        isSecureProfile ? route.secure && route.relayPin == nil : !route.secure
+    }
+
     mutating func addRoute(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), !routes.contains(where: { $0.id == route.id }) else { return }
         routes.append(route)
         routes.sort { ($0.relayPin == nil ? 0 : 1) < ($1.relayPin == nil ? 0 : 1) }
     }
@@ -302,24 +346,25 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     }
 
     mutating func appendPairingHint(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), !routes.contains(where: { $0.id == route.id }) else { return }
         // Admission preserves the first route's navigation identity (#1574).
         routes.append(route)
     }
 
     mutating func replaceRoute(_ route: MachineEndpoint) {
-        guard let index = routes.firstIndex(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), let index = routes.firstIndex(where: { $0.id == route.id }) else { return }
         routes[index] = route
         if endpoint.id == route.id { endpoint = route }
     }
 
     mutating func activate(_ route: MachineEndpoint) {
-        guard routingRoutes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), routingRoutes.contains(where: { $0.id == route.id }) else { return }
         endpoint = route
     }
 
     mutating func installDiscoveredRoute(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }), !discoveredRoutes.contains(where: { $0.id == route.id }) else { return }
+        // Discovery and recovery never add a route to a secure profile (#1641).
+        guard !isSecureProfile, admitsRoute(route), !routes.contains(where: { $0.id == route.id }), !discoveredRoutes.contains(where: { $0.id == route.id }) else { return }
         if discoveredRoutes.count == LocalDiscoveryLimits.candidatesPerProfile {
             discoveredRoutes.remove(at: discoveredRoutes.firstIndex(where: { $0.id != endpoint.id }) ?? 0)
         }
@@ -374,6 +419,19 @@ public final class MachineStore {
     @ObservationIgnored var paneTransportPolicy = PaneTransportPolicy.current
     /// Receives each pane frame instead of the connection, so tests can read what would be sent.
     @ObservationIgnored var paneFrameSender: (@MainActor (String) -> Void)?
+    /// The separately saved secure profiles (#1641, J1). Nothing secure is added or saved until
+    /// `reconcileSecureProfiles` has read the file; a file that fails validation stays untouched.
+    public private(set) var secureProfilesReconciled = false
+    public private(set) var secureProfileIssue: String?
+    @ObservationIgnored private var secureProfileStore: SecureDirectProfileStore?
+    @ObservationIgnored private var secureRevision: UInt64 = 0
+    @ObservationIgnored private var secureIncarnationFloor: UInt64 = 0
+    @ObservationIgnored private var lastSavedSecureRecords: [SecureDirectProfileRecord]?
+    #if DEBUG
+    /// Owned tests only: lets an owned-CA loopback fixture reach the remaining admission checks.
+    /// Release builds have no such switch, and a fixture result is never qualification.
+    @ObservationIgnored var ownedSecureFixtureAdmissionControl = false
+    #endif
     @ObservationIgnored private var pairingCoordinator: PairingAttemptCoordinator?
     @ObservationIgnored private var pairingOriginLifetime: UUID?
     @ObservationIgnored private var recoveryCoordinator: MachineRecoveryCoordinator?
@@ -637,13 +695,16 @@ public final class MachineStore {
     @ObservationIgnored private var answerTimeoutTasks: [String: Task<Void, Never>] = [:]
 
     /// Pending relay pairings are not durable trust. Both app roots save this list after READY.
+    /// Legacy routes only. A secure profile is saved in `SecureDirectProfileStore` (#1641).
     public var persistableEndpoints: [MachineEndpoint] {
-        machines.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) }
+        machines.filter { !$0.isSecureProfile }.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) && !$0.secure }
     }
 
 
+    /// Legacy profiles only: the legacy writer never receives a secure profile, so no app,
+    /// current or older, can save one back as plain `ws://` (#1641, J1).
     public var persistableProfiles: [MachineRouteProfile] {
-        machines.map { machine in
+        machines.filter { !$0.isSecureProfile }.map { machine in
             MachineRouteProfile(
                 machineID: machine.durableMachineID,
                 routes: machine.routes.filter { !pendingRelayIDs.contains($0.id) },
@@ -1240,7 +1301,8 @@ public final class MachineStore {
     func recoveryTargets() -> [MachineRecoveryTarget] {
         guard running else { return [] }
         return machines.compactMap { machine in
-            guard machine.configurationIssue == nil, machine.needsRouteRecovery else { return nil }
+            // Recovery and discovery probes dial plain routes; a secure profile is never probed (#1641).
+            guard !machine.isSecureProfile, machine.configurationIssue == nil, machine.needsRouteRecovery else { return nil }
             if machine.status == .connecting, !recoveryRequestedLifetimes.contains(machine.pairingLifetime) { return nil }
             if pairingOriginLifetime == machine.pairingLifetime,
                pairingAttempts.last?.phase.isTerminal == false { return nil }
@@ -1348,7 +1410,7 @@ public final class MachineStore {
         guard let index = machineIndex(containing: endpoint) else { return }
         if machines[index].connectionPreference != preference,
            pairingOriginLifetime == machines[index].pairingLifetime { pairingCoordinator?.cancel() }
-        if let id = machines[index].policyMachineID {
+        if !machines[index].isSecureProfile, let id = machines[index].policyMachineID {
             MachineConnectionPolicyFence.shared.publish(preference, machineID: id,
                 owner: machines[index].policyOwner, explicit: true)
         }
@@ -1477,7 +1539,8 @@ public final class MachineStore {
             let replacement = endpoint.relayPin == nil ? MachineEndpoint(host: endpoint.host, port: endpoint.port,
                 expectedFingerprint: oldRoute.expectedFingerprint ?? endpoint.expectedFingerprint,
                 expectedPublicKey: expected ?? endpoint.expectedPublicKey,
-                pairingNonce: endpoint.pairingNonce, pairingLabel: endpoint.pairingLabel) : endpoint.publicConfiguration
+                pairingNonce: endpoint.pairingNonce, pairingLabel: endpoint.pairingLabel,
+                secure: endpoint.secure) : endpoint.publicConfiguration
             // Re-pairing refreshes a rendezvous, preserving policy and trust.
             let preference = existing.connectionPreference
             setConnectionPreference(preference, for: oldRoute)
@@ -1515,11 +1578,21 @@ public final class MachineStore {
             relayPairingContexts[publicEndpoint] = (secret, endpoint.relayPairingExpiresAt)
             pushTrustIntents.insert(publicEndpoint)
         }
-        machines.append(MachineState(
+        var added = MachineState(
             endpoint: publicEndpoint,
             displayName: displayName ?? endpoint.displayAddress,
             configuredDisplayName: displayName != nil
-        ))
+        )
+        if endpoint.secure {
+            // A new secure entry is a new profile with a new incarnation (#1641). It is never
+            // merged into a plain profile, and it is saved only in the secure profile store.
+            guard secureProfilesReconciled else {
+                latestOperationError = SecureDirectProfileStore.notReconciledMessage
+                return
+            }
+            added.secureProfile = SecureDirectProfileIdentity(id: UUID(), incarnation: nextSecureIncarnation())
+        }
+        machines.append(added)
         publishPolicy(machineIndex: machines.count - 1)
         connect(publicEndpoint, parent: publicEndpoint)
     }
@@ -1766,7 +1839,7 @@ public final class MachineStore {
                 return false
             }
         }
-        if let removedMachine, let id = removedMachine.policyMachineID {
+        if let removedMachine, !removedMachine.isSecureProfile, let id = removedMachine.policyMachineID {
             MachineConnectionPolicyFence.shared.remove(machineID: id, owner: removedMachine.policyOwner)
         }
         for route in configuredRoutes {
@@ -1834,7 +1907,7 @@ public final class MachineStore {
     public func retryConnection(for endpoint: MachineEndpoint) {
         guard let index = machineIndex(containing: endpoint) else { return }
         guard machines[index].configurationIssue == nil else { return }
-        if machines[index].durableMachinePublicKey != nil {
+        if machines[index].durableMachinePublicKey != nil, !machines[index].isSecureProfile {
             if connections[endpoint] != nil { retryFailedChildren(of: endpoint) }
             recoveryCoordinator?.invalidate()
             for route in machines[index].routingRoutes { terminalRootStates[route] = nil }
@@ -2524,7 +2597,7 @@ public final class MachineStore {
         else if let port = response.port {
             if port == parent.port { latestOperationError = childAddressCollision }
             else {
-                connect(MachineEndpoint(host: parent.host, port: port), parent: parent)
+                connect(parent.sessionChild(port: port), parent: parent)
                 requestSessions(from: parent)
             }
         }
@@ -2588,6 +2661,8 @@ public final class MachineStore {
               machines[index].connectionPreference.permits(parent),
               let url = endpoint.webSocketURL else { return }
         let isDirectChild = endpoint != parent && parent.relayPin == nil && endpoint.relayPin == nil
+        // A secure profile dials only its own secure routes, and a plain one never dials WSS (#1641).
+        guard endpoint.secure == parent.secure, machines[index].admitsRoute(parent) else { return }
         if isDirectChild && childDeferredByAnotherParent(endpoint, parent: parent) {
             latestOperationError = childAddressCollision
             return
@@ -2623,6 +2698,8 @@ public final class MachineStore {
                 parentEpoch = snapshot.0
             }
         }
+        // A secure child is signed only under its root's authenticated full key.
+        if isDirectChild && endpoint.secure && parentAuthority == nil { return }
         let childFence = isDirectChild ? DirectChildSigningFence() : nil
         let childParentFence = isDirectChild ? directParentHelloFences[parent] : nil
         if let pin = endpoint.relayPin, let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
@@ -2634,6 +2711,10 @@ public final class MachineStore {
             }
             return
         }
+        // A secure root that has authenticated once is pinned to that full key on every later
+        // socket, so it never signs a challenge from another key (#1641).
+        let rootExpectedKey = endpoint.expectedPublicKey ?? (endpoint.secure
+            ? machines[index].durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() : nil)
         let generation = UUID()
         let trustIntent = pushTrustIntents.contains(endpoint)
         let pushGeneration = try? pushStore?.generation()
@@ -2655,12 +2736,13 @@ public final class MachineStore {
                 clientId: clientId,
                 deviceId: clientId,
                 expectedServerFingerprint: endpoint.expectedFingerprint,
-                expectedServerPublicKey: isDirectChild ? parentAuthority : endpoint.expectedPublicKey,
+                expectedServerPublicKey: isDirectChild ? parentAuthority : rootExpectedKey,
                 pairingNonce: endpoint.pairingNonce,
                 pairingLabel: endpoint.pairingLabel,
                 expectedMachineID: machineIndex(containing: parent)
                     .flatMap { machines[$0].durableMachineID },
-                relayPin: endpoint.relayPin
+                relayPin: endpoint.relayPin,
+                secureTransport: endpoint.secure
             ),
             identity: identity,
             relayPairingSecret: pairing?.0,
@@ -2801,19 +2883,29 @@ public final class MachineStore {
     }
 
     private func publishPolicy(machineIndex index: Int) {
-        guard machines[index].configurationIssue == nil, let id = machines[index].policyMachineID else { return }
+        // A secure profile has no relay route and never shares the relay policy fence (#1641).
+        guard !machines[index].isSecureProfile,
+              machines[index].configurationIssue == nil, let id = machines[index].policyMachineID else { return }
         MachineConnectionPolicyFence.shared.publish(machines[index].connectionPreference,
             machineID: id, owner: machines[index].policyOwner)
     }
 
     /// Grouping is reached only after RemiConnection has verified the descriptor
     /// against this route's authenticated key (#1531). Names and addresses never enter it.
-    @discardableResult
+    /// Returns nil when the route was refused as a duplicate secure identity.
     private func consolidateRoute(_ endpoint: MachineEndpoint, parent: MachineEndpoint,
-                                  descriptor: MachineDescriptor, fallbackIndex: Int) -> Int {
+                                  descriptor: MachineDescriptor, fallbackIndex: Int) -> Int? {
+        // Secure and plain entries for one machine stay separate (#1641, J1). Two secure entries
+        // for one machine key are a duplicate identity, refused rather than merged.
+        let secure = machines[fallbackIndex].isSecureProfile
         guard let other = machines.firstIndex(where: {
             $0.durableMachineID == descriptor.id && !$0.routes.contains(where: { $0.id == endpoint.id })
+                && $0.isSecureProfile == secure
         }), other != fallbackIndex else { return fallbackIndex }
+        if secure {
+            refuseDuplicateSecureProfile(machineIndex: fallbackIndex, parent: parent)
+            return nil
+        }
 
         // A merged profile is a different lifetime. Existing child signers
         // must not survive under its old owner, even when the routes match.
@@ -2919,6 +3011,15 @@ public final class MachineStore {
         guard endpoint.relayPin == nil else { return }
         connectedRoutes.remove(endpoint)
         failedDirectRoutes.insert(endpoint)
+        if machines[machineIndex].isSecureProfile {
+            // No fallback: a secure profile has one secure route and no recovery probe (#1641).
+            if machines[machineIndex].status != .connected || machines[machineIndex].endpoint.id == endpoint.id {
+                retireProfileConnections(machineIndex: machineIndex,
+                    reason: "The connection was lost. Delivery may be uncertain; check the session before trying again.")
+                machines[machineIndex].status = .unavailable(reason: SecureDirectProfileStore.unreachableMessage)
+            }
+            return
+        }
         if machines[machineIndex].durableMachinePublicKey != nil {
             // A configured authentication/approval stop survives later socket
             // failures. Discovery cannot reinterpret it as permission to fall back.
@@ -3154,8 +3255,23 @@ public final class MachineStore {
             _ = ensureOutgoingScope(for: machines[index])
             if endpoint == parent { connectedRoutes.insert(endpoint) }
             if let descriptor = acknowledgment.machine {
-                index = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index)
+                guard let merged = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index) else { return }
+                index = merged
                 machines[index].apply(descriptor)
+            }
+            if machines[index].isSecureProfile {
+                // Signed Hello on this socket is required; an unsigned one never reaches here
+                // (RemiConnection refuses it), and a key held by another secure entry is a duplicate.
+                guard let authority else {
+                    failClosed(parent, machineIndex: index, reason: SecureDirectProfileStore.unsignedMessage)
+                    return
+                }
+                let encoded = RelayCrypto.b64(authority)
+                if machines.indices.contains(where: { $0 != index && machines[$0].isSecureProfile
+                    && machines[$0].durableMachinePublicKey == encoded }) {
+                    refuseDuplicateSecureProfile(machineIndex: index, parent: parent)
+                    return
+                }
             }
             if endpoint == parent, parent.relayPin == nil, let authority {
                 if let saved = machines[index].durableMachinePublicKey,
@@ -3214,7 +3330,8 @@ public final class MachineStore {
             if ownedSessionListReceipts.count < 128 { ownedSessionListReceipts.insert(response.requestId) }
             #endif
             if let descriptor = response.machine {
-                index = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index)
+                guard let merged = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index) else { return }
+                index = merged
                 machines[index].apply(descriptor)
             }
             publishPolicy(machineIndex: index)
@@ -3258,7 +3375,7 @@ public final class MachineStore {
             }
             if activeOrigin && currentParentSocket {
                 for port in response.daemonPorts ?? [] where port != parent.port && parent.relayPin == nil {
-                    connect(MachineEndpoint(host: parent.host, port: port), parent: parent)
+                    connect(parent.sessionChild(port: port), parent: parent)
                 }
             }
             if currentParentSocket, let requestID = resumeRequestByChild[endpoint],
@@ -3489,7 +3606,7 @@ public final class MachineStore {
             return
         }
 
-        let child = MachineEndpoint(host: parent.host, port: port)
+        let child = parent.sessionChild(port: port)
         if childDeferredByAnotherParent(child, parent: parent) {
             finishResume(requestID: response.requestId, error: childAddressCollision)
             return
@@ -4111,7 +4228,7 @@ extension MachineStore {
     /// itself (a relay, or a daemon that runs the session).
     private func createdOrigin(_ response: CreateSessionResponseMessage, parent: MachineEndpoint) -> MachineEndpoint {
         guard parent.relayPin == nil, let port = response.port, port != parent.port else { return parent }
-        return MachineEndpoint(host: parent.host, port: port)
+        return parent.sessionChild(port: port)
     }
 
     /// A route's own list replaces the record of each daemon session it lists, an absent ref
@@ -4145,4 +4262,128 @@ public enum AccountProfileCopy {
     public static let changedNote = "This profile's settings changed after the session started; the session keeps the settings it started with"
     public static let guideTitle = "How a new session picks a profile"
     public static let guideURL = URL(string: "https://docs.yooz.live/tools/remi/guides/profiles#how-a-new-session-picks-a-profile")!
+}
+
+// MARK: - Secure direct profiles (#1641)
+
+extension MachineStore {
+    /// Reads the secure profile file and adds its entries before any of them is dialed. A file
+    /// that is torn, foreign, duplicated or conflicting is left as it is and nothing secure is
+    /// dialed or saved; `secureProfileIssue` says so. Calling it again after success does nothing.
+    public func reconcileSecureProfiles(from store: SecureDirectProfileStore) {
+        guard !secureProfilesReconciled else { return }
+        let snapshot: SecureDirectProfileSnapshot
+        do {
+            snapshot = try store.load()
+        } catch {
+            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            return
+        }
+        secureProfileStore = store
+        secureRevision = snapshot.revision
+        secureIncarnationFloor = snapshot.incarnationFloor
+        lastSavedSecureRecords = snapshot.profiles
+        secureProfileIssue = nil
+        secureProfilesReconciled = true
+        for record in snapshot.profiles {
+            let endpoint = record.endpoint
+            guard machineIndex(containing: endpoint) == nil else { continue }
+            var state = MachineState(endpoint: endpoint, displayName: record.displayName ?? endpoint.displayAddress,
+                configuredDisplayName: record.displayName != nil)
+            state.secureProfile = record.identity
+            state.connectionPreference = record.connectionPreference
+            if let encoded = record.machinePublicKey, let key = Data(base64Encoded: encoded) {
+                state.bindAuthenticatedPublicKey(key)
+            }
+            machines.append(state)
+            if running { startPermittedRoutes(machineIndex: machines.count - 1) }
+        }
+    }
+
+    func nextSecureIncarnation() -> UInt64 {
+        secureIncarnationFloor += 1
+        return secureIncarnationFloor
+    }
+
+    /// What the secure file should hold now. Observe it to save changes, as the legacy profiles are.
+    public var secureProfileRecords: [SecureDirectProfileRecord] {
+        machines.compactMap { machine in
+            guard let identity = machine.secureProfile, let route = machine.routes.first, route.secure else { return nil }
+            let name = machine.usesConfiguredDisplayName && !machine.displayName.isEmpty
+                && machine.displayName.utf8.count <= 256 ? machine.displayName : nil
+            // The file keeps the wire's standard base64; the store's durable form is base64url.
+            let key = machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString()
+            return SecureDirectProfileRecord(identity: identity, host: route.host, port: route.port, displayName: name,
+                connectionPreference: machine.connectionPreference, machinePublicKey: key)
+        }
+    }
+
+    /// Commits the secure records when they changed. A newer file written elsewhere is never
+    /// overwritten: the store stops saving and reports the conflict.
+    @discardableResult
+    public func persistSecureProfiles() -> Bool {
+        guard secureProfilesReconciled, let store = secureProfileStore else { return false }
+        let records = secureProfileRecords
+        if records == lastSavedSecureRecords { return true }
+        do {
+            let saved = try store.save(records, incarnationFloor: secureIncarnationFloor, expectedRevision: secureRevision)
+            secureRevision = saved.revision
+            lastSavedSecureRecords = records
+            return true
+        } catch SecureDirectProfileStore.Failure.staleRevision {
+            secureProfilesReconciled = false
+            secureProfileIssue = SecureDirectProfileStore.message(for: SecureDirectProfileStore.Failure.staleRevision)
+            return false
+        } catch {
+            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            return false
+        }
+    }
+
+    func refuseDuplicateSecureProfile(machineIndex index: Int, parent: MachineEndpoint) {
+        failClosed(parent, machineIndex: index, reason: SecureDirectProfileStore.duplicateMessage)
+        machines[index].configurationIssue = SecureDirectProfileStore.duplicateMessage
+        latestOperationError = SecureDirectProfileStore.duplicateMessage
+    }
+
+    /// Admits one session on a secure profile, or says why it cannot be. It enables nothing.
+    public func secureDirectAdmission(machineID: String, sessionID: String) -> Result<SecureDirectAdmission, SecureDirectIneligibility> {
+        guard let observed = secureObservation(machineID: machineID, sessionID: sessionID) else { return .failure(.profileChanged) }
+        return SecureDirectAdmissionDecision.evaluate(observed)
+    }
+
+    /// Nil while the admission still holds on the same profile, sockets and key; the reason otherwise.
+    public func revalidateSecureDirectAdmission(_ admission: SecureDirectAdmission) -> SecureDirectIneligibility? {
+        switch secureDirectAdmission(machineID: admission.machineID, sessionID: admission.sessionID) {
+        case .failure(let reason): return reason
+        case .success(let current): return current == admission ? nil : .replaced
+        }
+    }
+
+    private func secureObservation(machineID: String, sessionID: String) -> SecureDirectObservation? {
+        guard let machine = machines.first(where: { $0.id == machineID }) else { return nil }
+        func socket(_ endpoint: MachineEndpoint) -> SecureDirectObservation.Socket? {
+            guard let generation = connectionGenerations[endpoint], let connection = connections[endpoint] else { return nil }
+            let (epoch, admission) = connection.directParentHelloFence.snapshot()
+            guard case .admitted(let key) = admission else {
+                return .init(endpoint: endpoint, generation: generation, epoch: epoch, admittedKey: nil)
+            }
+            return .init(endpoint: endpoint, generation: generation, epoch: epoch, admittedKey: key)
+        }
+        let root = machine.endpoint
+        let rootSocket = parentByConnection[root] == root && machine.status == .connected ? socket(root) : nil
+        let child = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: sessionID)]
+        let owner = child.flatMap { directChildOwners[$0] }
+        var observation = SecureDirectObservation(profile: machine.secureProfile, machineID: machine.id, sessionID: sessionID,
+            lifetime: machine.pairingLifetime, configurationIssue: machine.configurationIssue != nil,
+            savedKey: machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) },
+            root: rootSocket, child: child.flatMap { parentByConnection[$0] == root ? socket($0) : nil },
+            childParent: owner?.parent, childParentGeneration: owner?.parentGeneration, childExpectedKey: owner?.key,
+            fixtureTrust: false)
+        #if DEBUG
+        observation.fixtureTrust = ownedTestSession != nil && !ownedSecureFixtureAdmissionControl
+        observation.loopbackPermittedForOwnedFixture = ownedSecureFixtureAdmissionControl
+        #endif
+        return observation
+    }
 }

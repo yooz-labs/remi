@@ -96,6 +96,9 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     public let directAuthenticationTimeout: Duration
     public let directHelloTimeout: Duration
     public let directRetryPolicy: DirectRetryPolicy
+    /// A secure profile's socket (#1641): only `wss://` is dialed, with the session's normal OS
+    /// certificate and hostname validation, and admission needs a signed Hello on that socket.
+    public let secureTransport: Bool
 
     public init(
         url: URL,
@@ -111,7 +114,8 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directConnectTimeout: Duration = .seconds(5),
         directAuthenticationTimeout: Duration = .seconds(30),
         directHelloTimeout: Duration = .seconds(5),
-        directRetryPolicy: DirectRetryPolicy = .runtime
+        directRetryPolicy: DirectRetryPolicy = .runtime,
+        secureTransport: Bool = false
     ) {
         self.url = url
         self.clientVersion = clientVersion
@@ -127,6 +131,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         self.directAuthenticationTimeout = min(.seconds(60), max(.milliseconds(100), directAuthenticationTimeout))
         self.directHelloTimeout = min(.seconds(30), max(.milliseconds(100), directHelloTimeout))
         self.directRetryPolicy = directRetryPolicy
+        self.secureTransport = secureTransport && relayPin == nil
     }
 
     func admittedConfiguration() -> Self {
@@ -134,7 +139,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
             expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,
             expectedMachineID: expectedMachineID, relayPin: relayPin,
             directConnectTimeout: directConnectTimeout, directAuthenticationTimeout: directAuthenticationTimeout,
-            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime)
+            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime, secureTransport: secureTransport)
     }
 }
 
@@ -189,6 +194,12 @@ public enum RemiConnectionError: Error, Sendable, Equatable {
     case malformedMessage
     case imageIngressViolation
     case authentication(String)
+    /// A secure profile's socket was asked to dial something other than `wss://` (#1641).
+    case insecureTransport
+    /// A secure profile's peer sent Hello without the signed authentication it requires.
+    case unsignedSecureHello
+    /// A terminal-view or file-fetch frame exceeded its own bound (ADR 0045, 0047).
+    case paneFrameOversize
 }
 
 /// Pinned relay broadcasts can arrive between READY and application Hello.
@@ -602,11 +613,19 @@ public actor RemiConnection {
                 }
                 closeSocket()
                 if let connectionError = error as? RemiConnectionError,
-                   connectionError == .imageIngressViolation {
+                   connectionError == .imageIngressViolation || connectionError == .paneFrameOversize {
                     shouldRun = false
                     transition(to: .rejected(
                         reason: "The incoming frame was oversized or its type could not be verified safely."
                     ))
+                    return
+                }
+                if configuration.secureTransport, directFailure == nil,
+                   let reason = Self.secureTransportRejectionDescription(error) {
+                    // Trust, hostname and signed-admission failures are terminal for a secure
+                    // profile: no retry, no fallback and no other transport (#1641).
+                    shouldRun = false
+                    transition(to: .rejected(reason: reason))
                     return
                 }
                 if configuration.relayPin == nil, let reason = Self.directPolicyRejectionDescription(error) {
@@ -687,6 +706,10 @@ public actor RemiConnection {
         }
         pendingAuthentication = nil
         directDeadlineFailure = nil
+        // Checked before any socket exists: a secure profile never dials plain `ws://`.
+        if configuration.secureTransport, configuration.url.scheme?.lowercased() != "wss" {
+            throw RemiConnectionError.insecureTransport
+        }
         let task = session.webSocketTask(with: configuration.url)
         retireChatOrigin()
         socket = task
@@ -736,6 +759,11 @@ public actor RemiConnection {
             }
         }
         let envelope = try decoder.decode(Envelope.self, from: data)
+        // A pane frame has its own bound; it closes the socket rather than reaching the strict
+        // codec, while the transcript and other frames keep the socket's existing ceiling.
+        if Self.isPaneFrameType(envelope.type), data.count > WireJSON.maxFrameBytes {
+            throw RemiConnectionError.paneFrameOversize
+        }
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
         }
@@ -836,6 +864,11 @@ public actor RemiConnection {
             if configuration.relayPin == nil,
                configuration.expectedServerPublicKey != nil || configuration.expectedServerFingerprint != nil || learnedDirectServerPublicKey != nil {
                 guard authenticatedServerPublicKey != nil else { throw AuthenticationHandshakeError.missingPendingChallenge }
+            }
+            // A secure profile is admitted only by a signed Hello on this socket (#1641): never
+            // by an unauthenticated daemon, and never before authentication completes.
+            if configuration.secureTransport, authenticatedServerPublicKey == nil {
+                throw RemiConnectionError.unsignedSecureHello
             }
             initialDirectHelloPending = false
             let message = try decoder.decode(HelloAckMessage.self, from: data)
@@ -1253,6 +1286,29 @@ public actor RemiConnection {
         guard error.domain == NSURLErrorDomain,
               error.code == URLError.appTransportSecurityRequiresSecureConnection.rawValue else { return nil }
         return "The OS blocked this direct address (ATS -1022). Use a private LAN or Tailscale address, or an enrolled relay."
+    }
+
+    static func isPaneFrameType(_ type: String) -> Bool {
+        type.hasPrefix("session_terminal_") || type.hasPrefix("file_fetch_")
+    }
+
+    /// A secure socket's failures that are not reachability: certificate trust and hostname,
+    /// TLS negotiation, a plain URL and an unsigned Hello.
+    static func secureTransportRejectionDescription(_ error: any Error) -> String? {
+        if let error = error as? RemiConnectionError {
+            switch error {
+            case .insecureTransport: return "A secure connection can only use a wss:// address."
+            case .unsignedSecureHello: return SecureDirectProfileStore.unsignedMessage
+            default: return nil
+            }
+        }
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { return nil }
+        let trust: [URLError.Code] = [.secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+            .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+            .clientCertificateRequired, .cancelled, .appTransportSecurityRequiresSecureConnection]
+        guard trust.contains(URLError.Code(rawValue: error.code)) else { return nil }
+        return "The machine's certificate is not trusted for this address, or TLS failed. Remi did not connect and does not fall back to an unencrypted route."
     }
 
     static func isDirectReachabilityFailure(_ error: any Error) -> Bool {

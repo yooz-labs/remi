@@ -97,13 +97,17 @@ public struct MachineConfigurationStore: Sendable {
         return endpoints.map { MachineRouteProfile(machineID: nil, routes: [$0], displayName: names[$0.id]) }
     }
 
+    /// Secure (WSS) routes are never written here (#1641, J1): this format has no transport
+    /// field, so any reader, including an older app, would load them as plain `ws://`. They
+    /// live only in `SecureDirectProfileStore`, which this writer never opens.
     public func save(_ endpoints: [MachineEndpoint]) {
-        guard let data = try? JSONEncoder().encode(endpoints) else { return }
+        guard let data = try? JSONEncoder().encode(endpoints.filter { !$0.secure }) else { return }
         UserDefaults.standard.set(data, forKey: key)
     }
 
     public func saveProfiles(_ profiles: [MachineRouteProfile]) {
-        guard let data = try? JSONEncoder().encode(profiles.filter { !$0.routes.isEmpty }) else { return }
+        let legacy = profiles.filter { !$0.routes.isEmpty && !$0.routes.contains(where: \.secure) }
+        guard let data = try? JSONEncoder().encode(legacy) else { return }
         UserDefaults.standard.set(data, forKey: key)
     }
 
