@@ -17,13 +17,16 @@ export interface StoredSecurePushSubscription extends SecurePushRegistration {
   readonly authorizationEpoch: string;
   readonly enrollmentEpoch: string;
   readonly subscriptionEpoch: string;
-  readonly pushPrefs: Required<PushPreferences>;
+  readonly pushPrefs: StoredPushPreferences;
   /** Missing only on pre-lease records, migrated under the store lock (#1272). */
   readonly lastSeenAt?: number;
   /** Monotonic expiry; changing the clock/config cannot revive an old epoch (#1272). */
   readonly leaseExpired?: true;
 }
-const PREFS = ['questions', 'turnComplete', 'harnessDenied', 'turnFailed'] as const;
+type StoredPushPreferences = Required<Omit<PushPreferences, 'usageWarning'>> &
+  Pick<PushPreferences, 'usageWarning'>;
+const OLD_PREFS = ['questions', 'turnComplete', 'harnessDenied', 'turnFailed'] as const;
+const PREFS = [...OLD_PREFS, 'usageWarning'] as const;
 const REGISTRATION = ['token', 'environment', 'pushPublicKey', 'keyVersion', 'pushPrefs'];
 const STORED = [
   ...REGISTRATION,
@@ -41,7 +44,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 export function normalizeSecureRegistration(
   value: unknown,
-): SecurePushRegistration & { readonly pushPrefs: Required<PushPreferences> } {
+): SecurePushRegistration & { readonly pushPrefs: StoredPushPreferences } {
   if (
     !record(value) ||
     Object.keys(value).some((key) => !REGISTRATION.includes(key)) ||
@@ -75,6 +78,8 @@ export function normalizeSecureRegistration(
     harnessDenied:
       record(given) && 'harnessDenied' in given ? (given['harnessDenied'] as boolean) : true,
     turnFailed: record(given) && 'turnFailed' in given ? (given['turnFailed'] as boolean) : true,
+    ...(record(given) &&
+      typeof given['usageWarning'] === 'boolean' && { usageWarning: given['usageWarning'] }),
   };
   return Object.freeze({
     token: value['token'],
@@ -83,6 +88,53 @@ export function normalizeSecureRegistration(
     keyVersion: value['keyVersion'],
     pushPrefs: Object.freeze(pushPrefs),
   });
+}
+
+const WARNING_PREFERENCES = 'secure_push_usage_warning.json';
+
+// The sidecar grants authority only for this new kind. Missing or invalid data leaves
+// the device opted out and still allows the four established notification kinds.
+function readUsageWarningPreferences(directory: string): Map<string, boolean> {
+  try {
+    const fd = fs.openSync(
+      path.join(directory, WARNING_PREFERENCES),
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    try {
+      const stat = fs.fstatSync(fd);
+      const limit = 16 * 1024;
+      if (
+        !stat.isFile() ||
+        stat.uid !== process.getuid?.() ||
+        (stat.mode & 0o777) !== 0o600 ||
+        stat.size > limit
+      )
+        return new Map();
+      const bytes = Buffer.alloc(limit + 1);
+      const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      if (size > limit || size !== stat.size) return new Map();
+      const value: unknown = JSON.parse(bytes.subarray(0, size).toString('utf8'));
+      if (
+        !record(value) ||
+        Object.keys(value).length !== 2 ||
+        value['version'] !== 1 ||
+        !record(value['subscriptions'])
+      )
+        return new Map();
+      const entries = Object.entries(value['subscriptions']);
+      if (
+        entries.length > 128 ||
+        entries.some(([epoch, flag]) => !isAuthorityEpoch(epoch) || typeof flag !== 'boolean')
+      ) {
+        return new Map();
+      }
+      return new Map(entries as [string, boolean][]);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return new Map();
+  }
 }
 
 export function readSecurePushSubscriptions(directory: string): StoredSecurePushSubscription[] {
@@ -103,7 +155,9 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
       value['subscriptions'].length > 64
     )
       throw new Error('format');
+    const preferences = readUsageWarningPreferences(directory);
     const seen = new Set<string>();
+    const subscriptions: StoredSecurePushSubscription[] = [];
     for (const item of value['subscriptions']) {
       if (
         !record(item) ||
@@ -132,7 +186,7 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
         createHash('sha256').update(publicKey).digest('hex').slice(0, 16) !== item['fingerprint']
       )
         throw new Error('format');
-      normalizeSecureRegistration({
+      const registration = normalizeSecureRegistration({
         token: item['token'],
         environment: item['environment'],
         pushPublicKey: item['pushPublicKey'],
@@ -141,12 +195,21 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
       });
       if (
         !record(item['pushPrefs']) ||
-        Object.keys(item['pushPrefs']).sort().join(',') !== [...PREFS].sort().join(',')
+        ![...OLD_PREFS].every((key) => Object.hasOwn(item['pushPrefs'] as object, key)) ||
+        Object.keys(item['pushPrefs']).length > PREFS.length
       )
         throw new Error('format');
       seen.add(item['publicKey']);
+      const usageWarning = preferences.get(item['subscriptionEpoch']);
+      subscriptions.push({
+        ...item,
+        ...registration,
+        ...(usageWarning !== undefined && {
+          pushPrefs: { ...registration.pushPrefs, usageWarning },
+        }),
+      } as StoredSecurePushSubscription);
     }
-    return value['subscriptions'] as StoredSecurePushSubscription[];
+    return subscriptions;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error('SECURE_PUSH_STORE_ERROR');
@@ -157,9 +220,32 @@ export function writeSecurePushSubscriptions(
   subscriptions: readonly StoredSecurePushSubscription[],
 ): void {
   try {
+    // Write the sidecar first. Keep the previously referenced epochs through the
+    // commit so a failed base-file write cannot change an existing subscription.
+    // A successful base-file write makes only its own epochs visible to readers.
+    const before = readSecurePushSubscriptions(directory);
+    const staged = new Map<string, boolean>();
+    for (const row of [...before, ...subscriptions]) {
+      const flag = row.pushPrefs.usageWarning;
+      if (typeof flag === 'boolean') staged.set(row.subscriptionEpoch, flag);
+    }
+    const current = readUsageWarningPreferences(directory);
+    if (
+      current.size !== staged.size ||
+      [...staged].some(([epoch, flag]) => current.get(epoch) !== flag)
+    ) {
+      writeRestrictedJson(path.join(directory, WARNING_PREFERENCES), {
+        version: 1,
+        subscriptions: Object.fromEntries(staged),
+      });
+    }
+    const rows = subscriptions.map((row) => {
+      const { usageWarning: _usageWarning, ...pushPrefs } = row.pushPrefs;
+      return { ...row, pushPrefs };
+    });
     writeRestrictedJson(path.join(directory, 'secure_push_subscriptions.json'), {
       version: 1,
-      subscriptions,
+      subscriptions: rows,
     });
   } catch {
     throw new Error('SECURE_PUSH_STORE_ERROR');

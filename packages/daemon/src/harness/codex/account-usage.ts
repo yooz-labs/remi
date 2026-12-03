@@ -1,4 +1,4 @@
-import type { CodexPatch, CodexUsageSink, CodexWindow } from '../types.ts';
+import type { CodexPatch, CodexUsageBilling, CodexUsageSink, CodexWindow } from '../types.ts';
 import { type AppServerClient, AppServerTimeoutError } from './app-server-client.ts';
 
 const plans = new Set([
@@ -118,6 +118,7 @@ export function createAccountUsage(
   let generation = 0;
   let attached = false;
   let established = false;
+  let billing: Readonly<{ mode: CodexUsageBilling }> | undefined;
   let closed = false;
   let recovering: { epoch: number; generation: number } | undefined;
   const report = (reason: 'read-failed' | 'decode-rejected' | 'timeout') =>
@@ -209,6 +210,15 @@ export function createAccountUsage(
       )
         return;
       const value = raw['account'];
+      const mode =
+        value['type'] === 'apiKey'
+          ? 'api_key'
+          : value['type'] === 'chatgpt'
+            ? 'subscription'
+            : typeof value['type'] === 'string' && types.has(value['type'])
+              ? 'unreported'
+              : undefined;
+      billing = mode ? Object.freeze({ mode }) : undefined;
       const patch: CodexPatch = {};
       if (typeof value['type'] === 'string' && types.has(value['type']))
         patch.accountType = { value: value['type'], observedAt: issuedAt };
@@ -219,9 +229,6 @@ export function createAccountUsage(
       if (!closed && attached && initialEpoch === epoch && initialGeneration === generation)
         report(error instanceof AppServerTimeoutError ? 'timeout' : 'read-failed');
     }
-  };
-  const refresh = (): void => {
-    void read(performance.now() + 15_000, () => true);
   };
   const recover = (): void => {
     if (recovering?.epoch === epoch && recovering.generation === generation) return;
@@ -241,6 +248,7 @@ export function createAccountUsage(
   };
   return {
     attached(): void {
+      billing = undefined;
       attached = true;
       established = false;
       epoch++;
@@ -255,16 +263,27 @@ export function createAccountUsage(
       void read(performance.now() + 15_000, () => true).then(() => account(currentEpoch));
     },
     disconnected(): void {
+      billing = undefined;
       attached = false;
       established = false;
       epoch++;
     },
-    turnCompleted(): void {
-      refresh();
+    billing: () => (attached && !closed ? billing : undefined),
+    async turnCompleted(): Promise<boolean> {
+      const startedEpoch = epoch;
+      const startedGeneration = generation;
+      const merged = await read(performance.now() + 15_000, () => true);
+      return (
+        attached &&
+        !closed &&
+        epoch === startedEpoch &&
+        (merged || (generation === startedGeneration && sink.generation() === startedGeneration))
+      );
     },
     notification(method: string, params: unknown): void {
       if (!attached || closed) return;
       if (method === 'account/updated') {
+        billing = undefined;
         epoch++;
         established = false;
         try {
@@ -292,6 +311,7 @@ export function createAccountUsage(
     read,
     close(): void {
       closed = true;
+      billing = undefined;
       attached = false;
       epoch++;
     },

@@ -125,7 +125,9 @@ export interface HarnessStructuredChat {
 }
 
 /** Sanitized usage travels across the harness seam; identity never leaves the host. */
+export type CodexUsageBilling = 'subscription' | 'api_key' | 'unreported';
 export interface CodexUsageSink {
+  onTurnReadSettled?(sessionId: UUID): void;
   generation(): number;
   invalidate(): number;
   fingerprint(accountId: string): string;
@@ -166,7 +168,12 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
-  readonly usage?: { read(deadline: number, current: () => boolean): Promise<boolean> } | undefined;
+  readonly usage?:
+    | {
+        billing?(): Readonly<{ mode: CodexUsageBilling }> | undefined;
+        read(deadline: number, current: () => boolean): Promise<boolean>;
+      }
+    | undefined;
   /** Spawn the PTY. Rejects when the spawn fails; the caller marks the stored session exited. */
   start(): Promise<void>;
   /**

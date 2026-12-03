@@ -97,6 +97,8 @@ export interface SecurePushEvent {
   /** A concise preview never authorizes an answer over its omitted details (#1681). */
   readonly reviewOnly?: boolean;
   readonly question?: Question;
+  /** Machine-local persisted revision and keyed collapse slot for usage warnings only. */
+  readonly warning?: { readonly collapseId: string; readonly revision: number };
 }
 export interface SecurePushContext {
   readonly runtime: SecurePushRuntime;
@@ -223,6 +225,18 @@ export class SecurePushContexts {
             new TextEncoder().encode(event.eventId).length > 256))
       )
         return refuse('invalid');
+      const warning = event.warning;
+      if (event.kind === 'usage_warning') {
+        if (
+          !warning ||
+          event.question ||
+          warning.collapseId !== event.logicalId ||
+          relayV2.fromB64u(warning.collapseId).length !== 16 ||
+          !Number.isSafeInteger(warning.revision) ||
+          warning.revision < 1
+        )
+          return refuse('invalid');
+      } else if (warning) return refuse('invalid');
       this.prune();
       // An explicit occurrence id names one occurrence (a duplicate frame of it coalesces);
       // without one, a kind that legacy never collapsed gets a slot of its own per capture.
@@ -239,13 +253,21 @@ export class SecurePushContexts {
           return this.isCurrent(previous.context) ? { context: previous.context } : refuse('stale');
       }
       if (event.kind === 'dismiss' && !previous) return refuse('no_prior_push');
+      if (warning && previous && warning.revision <= previous.context.content.revision)
+        return refuse('stale');
       const now = seconds();
       const title = boundedText(event.title ?? 'Remi', 128);
       const body = boundedText(event.body ?? '', 512);
       let payload: relayV2.SecurePushPayload =
         event.kind === 'dismiss'
           ? { type: 'dismiss', actionable: false }
-          : { type: 'informational', actionable: false, sessionId: runtime.sessionId, title, body };
+          : {
+              type: 'informational',
+              actionable: false,
+              sessionId: warning ? null : runtime.sessionId,
+              title,
+              body,
+            };
       let expiresAt = now + (event.kind === 'dismiss' ? 3600 : 300);
       let qid: UUID | undefined;
       let qMeaning: string | undefined;
@@ -343,7 +365,7 @@ export class SecurePushContexts {
         )
           return refuse('capacity');
       }
-      const revision = (previous?.context.content.revision ?? 0) + 1;
+      const revision = warning?.revision ?? (previous?.context.content.revision ?? 0) + 1;
       if (!Number.isSafeInteger(revision)) return refuse('invalid');
       const context: SecurePushContext = Object.freeze({
         runtime,
@@ -355,7 +377,9 @@ export class SecurePushContexts {
           pushPublicKey: snapshot.pushPublicKey,
           keyVersion: snapshot.keyVersion,
           collapseId:
-            previous?.context.content.collapseId ?? relayV2.b64u(relayV2.systemRandom(16)),
+            warning?.collapseId ??
+            previous?.context.content.collapseId ??
+            relayV2.b64u(relayV2.systemRandom(16)),
           revision,
           kind: event.kind,
           nonce: relayV2.b64u(relayV2.systemRandom(32)),

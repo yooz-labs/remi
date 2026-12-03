@@ -40,6 +40,18 @@ test('notification-only encrypted channel registers and unregisters without appl
     ),
   ).toMatchObject({ type: 'secure_push_register_response', success: true });
   expect(new SecurePushStore(hub.dir, hub.trust).listCurrent()).toHaveLength(1);
+  const malformed = createSecurePushRegisterRequest({
+    token: 'ab'.repeat(32),
+    environment: 'sandbox',
+    pushPublicKey: relayV2.b64u(pair.publicKey),
+    keyVersion: 1,
+    pushPrefs: { usageWarning: 'true' as unknown as boolean },
+  });
+  expect(await hub.exchange(malformed)).toMatchObject({
+    type: 'secure_push_register_response',
+    success: false,
+    error: 'INVALID_SUBSCRIPTION',
+  });
   expect(await hub.exchange(createSecurePushUnregisterRequest())).toMatchObject({
     type: 'secure_push_unregister_response',
     success: true,
@@ -183,6 +195,8 @@ test('internal dirty-list refresh cannot bypass a notification channel scope', a
 for (const name of [
   'hello',
   'session_list_request',
+  'profile_usage_request',
+  'profile_usage_refresh_request',
   'user_input',
   'answer',
   'create_session_request',

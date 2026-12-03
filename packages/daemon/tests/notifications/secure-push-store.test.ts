@@ -5,8 +5,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { type SecurePushRegistration, createIdentity, relayV2 } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { sanitizePushPreferences, wantsPush } from '../../src/notifications/push-preferences.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
+import { normalizeSecureRegistration } from '../../src/storage/secure-push-subscriptions.ts';
+import { readSecurePushSubscriptions as readBaseSubscriptions } from '../fixtures/base-secure-subscriptions.ts';
 
 let directory: string;
 let trust: IdentityStore;
@@ -360,3 +363,93 @@ test('secure subscription: actual revoke in another process cannot interleave wi
   expect(fs.existsSync(finished)).toBe(true);
   expect(subscriptions.withCurrentSubscription(snapshot, () => 'late')).toBeNull();
 }, 10000);
+
+test('old subscriptions reload with existing kinds and explicit usage preference survives reenrollment', async () => {
+  const { authority, registration } = await recipient();
+  expect(() =>
+    normalizeSecureRegistration({
+      ...registration,
+      pushPrefs: { usageWarning: 'false' },
+    }),
+  ).toThrow('INVALID_SUBSCRIPTION');
+  for (const prefs of [undefined, true, false]) {
+    expect(
+      await subscriptions.register(authority, {
+        ...registration,
+        ...(prefs !== undefined && { pushPrefs: { usageWarning: prefs } }),
+      }),
+    ).toMatchObject({ success: true });
+    const [base] = readBaseSubscriptions(directory);
+    expect(base?.pushPrefs).toEqual({
+      questions: true,
+      turnComplete: true,
+      harnessDenied: true,
+      turnFailed: true,
+    });
+    if (prefs !== undefined) {
+      const file = path.join(directory, 'secure_push_usage_warning.json');
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({
+        version: 1,
+        subscriptions: { [base?.subscriptionEpoch ?? '']: prefs },
+      });
+    }
+    const [entry] = new SecurePushStore(directory, trust).listCurrent();
+    if (!entry) throw new Error('missing subscription after reload');
+    const device = { pushPrefs: sanitizePushPreferences(entry.pushPrefs) };
+    expect(wantsPush(device, 'usage_warning')).toBe(prefs === true);
+    expect(wantsPush(device, 'turn_failed')).toBe(true);
+    expect(wantsPush(device, 'question')).toBe(true);
+    expect(entry.pushPrefs?.usageWarning).toBe(prefs);
+  }
+  expect(
+    await subscriptions.register(authority, {
+      ...registration,
+      pushPrefs: { usageWarning: true },
+    }),
+  ).toMatchObject({ success: true });
+  const [base] = readBaseSubscriptions(directory);
+  if (!base) throw new Error('missing old-format row');
+  // An older child signs only the established kinds and forwards the four-key snapshot.
+  const oldForward = () =>
+    subscriptions.withCurrentSubscription(base, () => 'forwarded', {
+      allowLegacyWarningPreference: true,
+    });
+  expect(oldForward()).toBe('forwarded');
+  expect(subscriptions.withCurrentSubscription(base, () => 'local')).toBeNull();
+  expect(
+    subscriptions.withCurrentSubscription(
+      {
+        ...base,
+        pushPrefs: { ...base.pushPrefs, usageWarning: false },
+      },
+      () => 'forwarded',
+      { allowLegacyWarningPreference: true },
+    ),
+  ).toBeNull();
+
+  // Simulate an older child renewing the same row and then an older registration
+  // replacing it. The former preserves the preference and the latter opts out.
+  const disk = path.join(directory, 'secure_push_subscriptions.json');
+  fs.writeFileSync(
+    disk,
+    JSON.stringify({ version: 1, subscriptions: [{ ...base, lastSeenAt: Date.now() }] }),
+  );
+  expect(subscriptions.listCurrent()[0]?.pushPrefs?.usageWarning).toBe(true);
+  fs.writeFileSync(
+    disk,
+    JSON.stringify({
+      version: 1,
+      subscriptions: [
+        {
+          ...base,
+          subscriptionEpoch: Buffer.alloc(32, 22).toString('base64url'),
+          lastSeenAt: Date.now(),
+        },
+      ],
+    }),
+  );
+  expect(subscriptions.listCurrent()[0]?.pushPrefs?.usageWarning).toBeUndefined();
+  expect(oldForward()).toBeNull();
+  expect(subscriptions.listCurrent()[0]?.pushPrefs?.questions).toBe(true);
+});

@@ -8,9 +8,19 @@ import { afterEach, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createSessionListRequest, createSessionListResponse } from '@remi/shared';
+import {
+  type DiscoverableSession,
+  createPong,
+  createProfileUsageRequest,
+  createSessionListRequest,
+  createSessionListResponse,
+} from '@remi/shared';
+import { createProfileUsageHandlers } from '../../src/cli/handlers/profile-usage-events.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { RemotePolicyScope, readProfileSidecar } from '../../src/profiles/session-owner.ts';
+import { UsageRefreshMailbox } from '../../src/profiles/usage-refresh-mailbox.ts';
+import { UsageRefresh } from '../../src/profiles/usage-refresh.ts';
+import { UsageStore } from '../../src/profiles/usage-store.ts';
 import type { HubRelay } from '../../src/remote/hub-relay.ts';
 import { SessionProfilesFile } from '../../src/session/session-profiles-file.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
@@ -108,4 +118,118 @@ test('hidden and record-less children are left out before the cap', async () => 
   child('work');
   const second = await hub.exchange(createSessionListRequest(true));
   expect(second).toMatchObject({ type: 'error', code: 'CHILD_LIST_PARTIAL' });
+}, 20000);
+
+test('a full enrolled relay peer receives usage response, replacement and only visible live waits', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-relay-usage-'));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const work = { label: 'Work', claude: { expects: 'subscription', dir: path.join(root, 'work') } };
+  const hidden = {
+    ...work,
+    label: 'Hidden',
+    remote_visible: false,
+    claude: { ...work.claude, dir: path.join(root, 'hidden') },
+  };
+  let profiles = parseProfiles({ work, hidden });
+  if ('error' in profiles) throw new Error('invalid fixture profiles');
+  const sessions = new SessionStore(path.join(root, 'sessions.json'));
+  const fixtureEntries = ['work', 'hidden'].map((profile) => {
+    const sessionId = crypto.randomUUID();
+    const binding = crypto.randomUUID();
+    const revision = 'entries' in profiles ? (profiles.entries[profile]?.revision ?? '') : '';
+    sessions.save(
+      {
+        remiSessionId: sessionId,
+        claudeSessionId: binding,
+        projectPath: root,
+        port: 19333,
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitedAt: null,
+        exitCode: null,
+        profile,
+        profileSnapshot: { revision },
+      },
+      { profile, revision },
+    );
+    return {
+      sessionId,
+      harnessSessionId: binding,
+      harness: 'claude',
+      projectPath: root,
+      lastActivity: new Date().toISOString(),
+      messageCount: 0,
+      status: 'active',
+      source: 'daemon',
+      canAttach: true,
+      canResume: false,
+      limitWait: { since: 1767225600000, continuesAt: 1767236400000 },
+      profile: { id: profile, label: profile },
+    } satisfies DiscoverableSession;
+  });
+  const store = new UsageStore(root);
+  const refresh = new UsageRefresh(new UsageRefreshMailbox(root), store, () => []);
+  const holder: { relay?: HubRelay } = {};
+  const subscriber = createProfileUsageHandlers({
+    profiles: () => profiles,
+    store: () => store,
+    refresh: () => refresh,
+    candidates: () => new Map(),
+    send: (id, message) => holder.relay?.sendRaw(id, message) ?? false,
+  });
+  const scope = new RemotePolicyScope(
+    () => profiles,
+    () => readProfileSidecar(new SessionProfilesFile(root)),
+  );
+  const hub = await resumedHub(
+    {
+      remotePolicy: {
+        sessionStore: sessions,
+        snapshot: () => ({ profiles: scope.profiles(), sidecar: scope.sidecar() }),
+        run: (action, snapshot) => scope.run(action, snapshot),
+      },
+    },
+    {
+      events: {
+        onProfileUsageRequest: subscriber.onProfileUsageRequest,
+        onProfileUsageRefreshRequest: subscriber.onProfileUsageRefreshRequest,
+        onDisconnect: subscriber.forget,
+        onSessionListRequest: (id, request) => {
+          // Deliberately include a stale, now-hidden wait in the upstream list.
+          holder.relay?.sendRaw(id, createSessionListResponse(fixtureEntries, request));
+        },
+      },
+    },
+  );
+  cleanup.push(hub.cleanup);
+  holder.relay = hub.relay;
+  const request = createProfileUsageRequest();
+  expect(await hub.exchange(request)).toMatchObject({
+    type: 'ack',
+    ack: { messageId: request.id },
+  });
+  expect(await hub.exchange(createPong(request.id))).toMatchObject({
+    type: 'profile_usage_response',
+    requestId: request.id,
+    profiles: [{ id: 'default' }, { id: 'work' }],
+  });
+  store.mergeClaude('work', 0, { fiveHour: { capturedAt: Date.now(), usedPercentage: 11 } });
+  subscriber.tick();
+  expect(await hub.exchange(createPong(request.id))).toMatchObject({
+    type: 'profile_usage_update',
+    profiles: [{ id: 'default' }, { id: 'work', windows: [{ usedPercent: 11 }] }],
+  });
+  const list = await hub.exchange(createSessionListRequest());
+  expect(list).toMatchObject({
+    type: 'session_list_response',
+    sessions: [
+      { profile: { id: 'work' }, limitWait: { since: 1767225600000, continuesAt: 1767236400000 } },
+    ],
+  });
+  profiles = parseProfiles({ hidden });
+  subscriber.tick();
+  expect(await hub.exchange(createPong(request.id))).toMatchObject({
+    type: 'profile_usage_update',
+    profiles: [{ id: 'default' }],
+  });
 }, 20000);

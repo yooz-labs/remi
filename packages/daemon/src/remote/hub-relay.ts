@@ -886,7 +886,11 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           }),
         onDisconnect: (reason) => this.events.onDisconnect?.(peer.cid, reason),
       },
-      { skipHelloAck: true },
+      {
+        skipHelloAck: true,
+        profileUsageRelayCurrent: () =>
+          peer.scope === 'full' && this.current(peer) && this.enrolled(peer),
+      },
       peer.cid,
     );
   }
@@ -1021,9 +1025,28 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       );
     // Relay clients route through this hub. The old aggregate omitted daemonPorts but still
     // leaked each entry's direct endpoint (#1234); preserve machine identity, not child routing.
-    const semanticSessions = [...sessions.values()].map((session) => {
-      const { wsPort: _port, daemonHost: _host, ...semantic } = session;
-      return semantic;
+    const latest = [...sessions.values()].some((session) => session.limitWait)
+      ? this.cfg.remotePolicy.snapshot()
+      : undefined;
+    const semanticSessions = [...sessions.values()].flatMap((session) => {
+      const { wsPort: _port, daemonHost: _host, limitWait, ...semantic } = session;
+      if (!latest || !limitWait) return [semantic];
+      try {
+        const record = this.cfg.remotePolicy.sessionStore.findByRemiSessionId(
+          session.sessionId as UUID,
+        );
+        if (
+          !record ||
+          sessionProfileOwner(record, latest.sidecar, latest.profiles).owner === 'hidden'
+        )
+          return [];
+        return record.claudeSessionId === session.harnessSessionId
+          ? [{ ...semantic, limitWait }]
+          : [semantic];
+      } catch {
+        logPolicyDrop('relay wait', session.sessionId, (line) => this.log(line));
+        return [];
+      }
     });
     this.sendRaw(
       peer.cid,
@@ -1101,12 +1124,20 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           throw new Error('INVALID_SUBSCRIPTION');
         if (Object.keys(message).some((key) => !allowed.includes(key)))
           throw new Error('INVALID_SUBSCRIPTION');
+        const prefs = message.pushPrefs;
+        if (
+          prefs &&
+          typeof prefs === 'object' &&
+          Object.hasOwn(prefs, 'usageWarning') &&
+          typeof prefs.usageWarning !== 'boolean'
+        )
+          throw new Error('INVALID_SUBSCRIPTION');
         registration = normalizeSecureRegistration({
           token: message.token,
           environment: message.environment,
           pushPublicKey: message.pushPublicKey,
           keyVersion: message.keyVersion,
-          // Malformed preferences fail toward delivering, never refuse (#1200, B7).
+          // Existing preferences retain their tolerant B7 defaults.
           pushPrefs: sanitizePushPreferences(message.pushPrefs),
         });
       } catch {
