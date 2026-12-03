@@ -23,6 +23,9 @@ struct PhoneMachinesSheet<PairingContent: View>: View {
     @State private var showsPairing = false
     var notificationStates: [String: PairedNotificationState] = [:]
     var onRevokeNotifications: (MachineEndpoint) -> Void = { _ in }
+    /// The read-only Profiles list of a machine (#1788), and the note its entry shows (a machine
+    /// without `session_profiles` gets the update and restart explanation there).
+    var profiles: PhoneMachineProfilesEntry?
 
     var body: some View {
         NavigationStack {
@@ -40,7 +43,8 @@ struct PhoneMachinesSheet<PairingContent: View>: View {
                     enablingRelayNotifications: enablingRelayNotifications,
                     showsTitle: false,
                     notificationStates: notificationStates,
-                    onRevokeNotifications: onRevokeNotifications
+                    onRevokeNotifications: onRevokeNotifications,
+                    profiles: profiles
                 )
                 .padding(RemiTheme.Spacing.m)
             }
@@ -76,6 +80,7 @@ struct MachinesSection: View {
     @State private var pendingRemoval: RemiMachineSummary?
     var notificationStates: [String: PairedNotificationState] = [:]
     var onRevokeNotifications: (MachineEndpoint) -> Void = { _ in }
+    var profiles: PhoneMachineProfilesEntry?
 
     var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
@@ -95,6 +100,11 @@ struct MachinesSection: View {
                     notificationState: notificationStates[machine.id],
                     onRevokeNotifications: onRevokeNotifications
                 )
+                if let profiles, let state = states.first(where: { $0.id == machine.id }) {
+                    PhoneMachineProfilesLink(machineName: machine.name, note: profiles.note(state)) {
+                        profiles.content(state)
+                    }
+                }
                 if let state = states.first(where: { $0.id == machine.id }),
                    case .waitingForApproval(let fingerprint) = state.status {
                     ApprovalHelp(
@@ -138,6 +148,44 @@ struct MachinesSection: View {
         } message: { machine in
             Text("Remi will forget \(machine.name) and its cached conversations on this device. Sessions on the machine keep running.")
         }
+    }
+}
+
+/// How the Machines sheet reaches a machine's Profiles list without reading the store itself.
+struct PhoneMachineProfilesEntry {
+    let note: (MachineState) -> String?
+    let content: (MachineState) -> AnyView
+}
+
+/// The Profiles entry under a machine: a link to its read-only list.
+private struct PhoneMachineProfilesLink<Destination: View>: View {
+    let machineName: String
+    let note: String?
+    @ViewBuilder let destination: () -> Destination
+
+    var body: some View {
+        NavigationLink {
+            ScrollView {
+                destination()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(RemiTheme.Spacing.m)
+            }
+            .navigationTitle("Profiles")
+            .navigationBarTitleDisplayMode(.inline)
+        } label: {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
+                Label("Profiles", systemImage: "person.crop.rectangle.stack")
+                if let note {
+                    Text(verbatim: note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel(Text(verbatim: "Profiles on \(machineName)" + (note.map { ", " + $0 } ?? "")))
     }
 }
 

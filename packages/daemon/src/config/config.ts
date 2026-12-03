@@ -10,6 +10,8 @@ import * as path from 'node:path';
 import { DAEMON_BASE_PORT, DAEMON_PORT_RANGE, errorToString } from '@remi/shared';
 import { parse as parseToml } from 'smol-toml';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
+import { parseProfiles } from '../profiles/profile-config.ts';
+import type { Profiles } from '../profiles/profile-config.ts';
 import { remiHome } from './remi-home.ts';
 
 const REMI_DIR = remiHome();
@@ -24,6 +26,7 @@ export interface DaemonTlsConfig {
 /** Daemon settings (restart required to apply changes) */
 export interface DaemonConfig {
   readonly tls: DaemonTlsConfig | null;
+  readonly hub_auto_start: boolean;
   readonly base_port: number;
   readonly port_range: number;
   readonly bind: string;
@@ -65,6 +68,20 @@ export interface AuthConfig {
 export interface DisplayConfig {
   readonly max_bullet_length: number;
 }
+
+/** Per-session macOS idle-sleep assertion settings (#1773, level 1). */
+export interface AwakeConfig {
+  readonly level1: boolean;
+  readonly question_hold_minutes: number;
+  readonly idle_grace_seconds: number;
+  readonly stuck_busy_minutes: number;
+  readonly ttl_minutes: number;
+}
+
+export const AWAKE_MAX_QUESTION_HOLD_MINUTES = 24 * 60;
+export const AWAKE_MAX_IDLE_GRACE_SECONDS = 60 * 60;
+export const AWAKE_MAX_STUCK_BUSY_MINUTES = 24 * 60;
+export const AWAKE_MAX_TTL_MINUTES = 120;
 
 /**
  * Turn-complete notification settings (#914). `Stop.last_assistant_message`
@@ -120,18 +137,18 @@ export interface NotificationsConfig {
  */
 export interface PromptsConfig {
   /**
-   * Seconds remi holds a permission hook for a phone answer before letting
+   * Seconds remi holds a wrapper permission hook for a phone answer before letting
    * go (an empty response, so Claude's dialog simply stays and the card says
    * "answer at the terminal"). 5 to 110: below the 2:00 auto-deny of Claude's
    * auto-mode fallback prompts, which counts during a hold, and below the
-   * hook's registered 600 s timeout.
+   * hook's registered 3600 s timeout (#1837).
    */
   readonly hold_seconds: number;
   /**
-   * The same hold for a daemon or hub session (#1126 lead decision), which
-   * has no terminal of its own: after the deadline only `remi attach` could
-   * answer, so the phone keeps the prompt much longer. 5 to 3540, below the
-   * 3600 s PermissionRequest registration such sessions use. An auto-mode
+   * The hold for structured questions in wrapper sessions (#1837) and all
+   * prompts in daemon or hub sessions (#1126), which have no terminal of their
+   * own: after the deadline only `remi attach` can answer. 5 to 3540, below
+   * the 3600 s PermissionRequest registration used by all sessions. An auto-mode
    * fallback prompt still auto-denies at 2:00 on Claude's side; that arrives
    * as a `PermissionDenied` hook (measured), which dismisses the card.
    */
@@ -195,8 +212,10 @@ export interface HarnessConfig {
 
 /** Complete Remi configuration */
 export interface RemiConfig {
+  readonly profiles: Profiles;
   readonly harness: HarnessConfig;
   readonly daemon: DaemonConfig;
+  readonly awake: AwakeConfig;
   readonly network: NetworkConfig;
   readonly auth: AuthConfig;
   readonly display: DisplayConfig;
@@ -209,9 +228,18 @@ export interface RemiConfig {
 
 /** Built-in defaults used when no config file or CLI flags are provided */
 export const DEFAULT_CONFIG: RemiConfig = {
+  profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
+  awake: {
+    level1: true,
+    question_hold_minutes: 30,
+    idle_grace_seconds: 120,
+    stuck_busy_minutes: 15,
+    ttl_minutes: 20,
+  },
   daemon: {
     tls: null,
+    hub_auto_start: true,
     base_port: DAEMON_BASE_PORT,
     port_range: DAEMON_PORT_RANGE,
     // #880/#873: remote binding remains opt-in; auth defaults on for every bind.
@@ -314,8 +342,10 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   }
 
   return {
+    profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
     daemon: mergeSection(base.daemon, partial['daemon'] as Record<string, unknown> | undefined),
+    awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
     network: mergeSection(base.network, partial['network'] as Record<string, unknown> | undefined),
     auth: mergeSection(base.auth, partial['auth'] as Record<string, unknown> | undefined),
     display: mergeSection(base.display, partial['display'] as Record<string, unknown> | undefined),
@@ -385,6 +415,11 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
     );
   }
 
+  return parseConfigText(raw, configPath);
+}
+
+/** Validate configuration text through the same path as a file load. */
+export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): LoadedConfig {
   try {
     let parsed: Record<string, unknown>;
     try {
@@ -394,6 +429,7 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
       throw new Error('TOML_PARSE_FAILED: unable to parse configuration');
     }
     validateHarnessTable(parsed['harness'], configPath);
+    validateAwakeTable(parsed['awake'], configPath);
     const daemon = parsed['daemon'];
     if (daemon !== undefined) {
       if (typeof daemon !== 'object' || daemon === null || Array.isArray(daemon)) {
@@ -410,6 +446,7 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
         }
       : merged;
     validateAuth(config.auth, configPath);
+    validateAwake(config.awake, configPath);
     validateTerminal(config.terminal, configPath);
     validateDaemon(config.daemon, configPath);
     validateNotifications(config.notifications, configPath);
@@ -427,6 +464,48 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
     throw new Error(
       `Invalid TOML in ${configPath}: ${errorToString(err)}. Fix the syntax or delete the file to use defaults.`,
     );
+  }
+}
+
+function validateAwakeTable(table: unknown, configPath: string): void {
+  if (table === undefined) return;
+  if (typeof table !== 'object' || table === null || Array.isArray(table)) {
+    throw new Error(`Invalid awake in ${configPath}: expected a table`);
+  }
+  const prototype = Object.getPrototypeOf(table);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error(`Invalid awake in ${configPath}: expected a table`);
+  }
+  const supported = new Set([
+    'level1',
+    'question_hold_minutes',
+    'idle_grace_seconds',
+    'stuck_busy_minutes',
+    'ttl_minutes',
+  ]);
+  const unknown = Object.keys(table).filter((key) => !supported.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
+  }
+}
+
+function validateAwake(cfg: AwakeConfig, configPath: string): void {
+  if (typeof cfg.level1 !== 'boolean') {
+    throw new Error(`Invalid awake.level1 in ${configPath}: must be a boolean (true/false).`);
+  }
+  const ranges: ReadonlyArray<readonly [keyof AwakeConfig, number, string]> = [
+    ['question_hold_minutes', AWAKE_MAX_QUESTION_HOLD_MINUTES, 'minutes'],
+    ['idle_grace_seconds', AWAKE_MAX_IDLE_GRACE_SECONDS, 'seconds'],
+    ['stuck_busy_minutes', AWAKE_MAX_STUCK_BUSY_MINUTES, 'minutes'],
+    ['ttl_minutes', AWAKE_MAX_TTL_MINUTES, 'minutes'],
+  ];
+  for (const [key, max, unit] of ranges) {
+    const value: unknown = cfg[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
+      throw new Error(
+        `Invalid awake.${key} in ${configPath}: must be a positive integer from 1 to ${max} ${unit}.`,
+      );
+    }
   }
 }
 
@@ -499,6 +578,11 @@ function legacyAutoApprove(parsed: Record<string, unknown>): {
  * would then substring-match origins against it, which is not what anyone meant.
  */
 function validateDaemon(cfg: DaemonConfig, configPath: string): void {
+  if (typeof cfg.hub_auto_start !== 'boolean') {
+    throw new Error(
+      `Invalid daemon.hub_auto_start in ${configPath}: must be a boolean (true/false).`,
+    );
+  }
   assertDaemonTlsConfig(cfg.tls);
   const v: unknown = cfg.allowed_origins;
   if (!Array.isArray(v) || !v.every((s) => typeof s === 'string')) {
@@ -644,6 +728,7 @@ export function assertDaemonTlsConfig(value: unknown): asserts value is DaemonTl
 export function applyEnvOverrides(config: RemiConfig): RemiConfig {
   assertDaemonTlsConfig(config.daemon.tls);
   validateAuth(config.auth, CONFIG_PATH);
+  validateAwake(config.awake, CONFIG_PATH);
   const env = process.env;
 
   const daemon = { ...config.daemon };
@@ -739,11 +824,35 @@ export function generateDefaultConfig(): string {
 # Priority: CLI flags > environment variables > this file > built-in defaults
 # Run 'remi reload' to validate changes. Restart the daemon to apply.
 
+# [profiles.work]
+# label = "Work"
+# [profiles.work.claude]
+# expects = "subscription"
+
 [harness]
 # CLI session launches only; remi claude/remi codex and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
 
+[awake]
+# Hold only against idle system sleep while a session has real work; macOS only.
+# Session daemons and plain wrapper sessions hold; the hub (remi serve) does not.
+# Level 1 does not keep the display on or override lid-close or low-battery sleep.
+# No battery floor yet: level 1 holds at any charge. level1_battery_floor_percent
+# arrives with a later slice and is rejected as an unknown key until then.
+level1 = ${DEFAULT_CONFIG.awake.level1}
+# Maximum time a pending question holds the Mac awake, at most this cap even
+# while activity continues (1 to ${AWAKE_MAX_QUESTION_HOLD_MINUTES} minutes).
+question_hold_minutes = ${DEFAULT_CONFIG.awake.question_hold_minutes}
+# Delay before releasing after work becomes idle (1 to ${AWAKE_MAX_IDLE_GRACE_SECONDS} seconds).
+idle_grace_seconds = ${DEFAULT_CONFIG.awake.idle_grace_seconds}
+# Release stale busy or turn-open state after no activity (1 to ${AWAKE_MAX_STUCK_BUSY_MINUTES} minutes).
+stuck_busy_minutes = ${DEFAULT_CONFIG.awake.stuck_busy_minutes}
+# Maximum lifetime of each caffeinate holder before it is renewed (1 to ${AWAKE_MAX_TTL_MINUTES} minutes).
+ttl_minutes = ${DEFAULT_CONFIG.awake.ttl_minutes}
+
 [daemon]
+# Start a hub before local interactive sessions when none is running.
+hub_auto_start = ${DEFAULT_CONFIG.daemon.hub_auto_start}
 base_port = ${DEFAULT_CONFIG.daemon.base_port}
 port_range = ${DEFAULT_CONFIG.daemon.port_range}
 bind = "${DEFAULT_CONFIG.daemon.bind}"
@@ -820,8 +929,9 @@ subagent_alert = [${DEFAULT_CONFIG.notifications.subagent_alert.map((p) => `"${p
 # whichever answer comes first wins. After this many seconds the phone card
 # says "answer at the terminal" and the terminal dialog stays up. 5 to 110.
 hold_seconds = ${DEFAULT_CONFIG.prompts.hold_seconds}
-# The same for a daemon or hub session, which has no terminal of its own
-# (after the deadline only remi attach reaches the prompt). 5 to 3540.
+# Also the safety cap for AskUserQuestion and ExitPlanMode in wrapper mode
+# (#1837), and the hold for daemon or hub sessions, which have no terminal
+# of their own (after the deadline use remi attach). 5 to 3540.
 daemon_hold_seconds = ${DEFAULT_CONFIG.prompts.daemon_hold_seconds}
 `;
 }
@@ -856,10 +966,24 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
 
   lines.push(`Config file: ${configPath} (${fileExists ? 'loaded' : 'not found, using defaults'})`);
   lines.push('');
+  lines.push('[profiles]');
+  if ('error' in config.profiles) lines.push(`  ${config.profiles.error}`);
+  else
+    for (const [id, profile] of Object.entries(config.profiles.entries))
+      lines.push(`  ${id}  ${profile.label}`);
+  lines.push('');
   lines.push('[harness]');
   lines.push(`  default = "${config.harness.default}"`);
   lines.push('');
+  lines.push('[awake]');
+  lines.push(`  level1 = ${config.awake.level1}`);
+  lines.push(`  question_hold_minutes = ${config.awake.question_hold_minutes}`);
+  lines.push(`  idle_grace_seconds = ${config.awake.idle_grace_seconds}`);
+  lines.push(`  stuck_busy_minutes = ${config.awake.stuck_busy_minutes}`);
+  lines.push(`  ttl_minutes = ${config.awake.ttl_minutes}`);
+  lines.push('');
   lines.push('[daemon]');
+  lines.push(`  hub_auto_start = ${config.daemon.hub_auto_start}`);
   lines.push(`  base_port = ${config.daemon.base_port}`);
   lines.push(`  port_range = ${config.daemon.port_range}`);
   lines.push(`  bind = "${config.daemon.bind}"`);

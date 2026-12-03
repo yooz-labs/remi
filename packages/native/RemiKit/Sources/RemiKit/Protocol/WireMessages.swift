@@ -18,6 +18,20 @@ public struct AnswerResultMessage: Decodable, Sendable, Equatable {
     public let outcome: String
 }
 
+/// Claude Code's own report that it submitted the prompt a `user_input` typed (#1818). Positive
+/// only: its absence means unconfirmed, never refused. `messageId` is the `user_input`'s `id`.
+public struct UserInputResultMessage: Decodable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let messageId: String
+    public let outcome: String
+
+    /// The only outcome the daemon sends today.
+    static let accepted = "accepted"
+}
+
 public struct PingMessage: Decodable, Sendable, Equatable {
     public let type: String
     public let id: String
@@ -50,6 +64,9 @@ public struct HelloMessage: Codable, Sendable, Equatable {
     public let lastReceivedIndex: Int?
     public let mode: String?
     public let deviceId: String?
+    /// Optional pushed features this client understands (#1818). A daemon sends such a message only
+    /// to a connection that listed its capability, so an older hub or daemon never gets one it cannot decode.
+    public let clientCapabilities: [String]?
 
     public init(
         id: String,
@@ -60,7 +77,8 @@ public struct HelloMessage: Codable, Sendable, Equatable {
         resumeSessionId: String? = nil,
         lastReceivedIndex: Int? = nil,
         mode: String? = nil,
-        deviceId: String? = nil
+        deviceId: String? = nil,
+        clientCapabilities: [String]? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -71,6 +89,7 @@ public struct HelloMessage: Codable, Sendable, Equatable {
         self.lastReceivedIndex = lastReceivedIndex
         self.mode = mode
         self.deviceId = deviceId
+        self.clientCapabilities = clientCapabilities
     }
 }
 
@@ -94,6 +113,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let attachState: String?
     public let daemonVersion: String?
     public let machine: MachineDescriptor?
+    /// The attached session's visible profile (#1749); absent for the default or a hidden one.
+    /// It grants nothing: the capability comes from `capabilities` alone.
+    public let profile: SessionProfileRef?
 }
 
 public struct AuthChallengeMessage: Decodable, Sendable, Equatable {
@@ -370,6 +392,9 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
     public let harness: String?
     public let args: [String]?
     public let workspace: WorkspaceRequest?
+    /// An explicit profile choice (#1749); sent only to a route that lists `session_profiles`.
+    /// Absent on a legacy create, so an older daemon sees the frame it always did.
+    public let profile: String?
 
     public init(
         id: String,
@@ -377,7 +402,8 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         directory: String? = nil,
         harness: String? = nil,
         args: [String]? = nil,
-        workspace: WorkspaceRequest? = nil
+        workspace: WorkspaceRequest? = nil,
+        profile: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -385,6 +411,7 @@ public struct CreateSessionRequestMessage: Codable, Sendable, Equatable {
         self.harness = harness
         self.args = args
         self.workspace = workspace
+        self.profile = profile
     }
 }
 
@@ -466,6 +493,8 @@ public struct CreateSessionResponseMessage: Decodable, Sendable, Equatable {
     public let error: String?
     public let errorCode: String?
     public let notice: String?
+    /// The created session's visible profile (#1749).
+    public let profile: SessionProfileRef?
 }
 
 public struct ResumeSessionResponseMessage: Decodable, Sendable, Equatable {

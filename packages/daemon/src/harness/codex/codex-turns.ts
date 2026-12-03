@@ -82,6 +82,7 @@ export interface CodexTurnsDeps {
   /** `ThreadTracker.role`: `main` for the tracked thread, `subagent` for a descendant, null for any other. */
   threadRole: (threadId: string) => 'main' | 'subagent' | null;
   log: (message: string) => void;
+  onMainTurnCompleted?: () => void;
 }
 
 export interface CodexTurns {
@@ -137,6 +138,7 @@ export function createCodexTurns(deps: CodexTurnsDeps): CodexTurns {
       switch (turn.status) {
         case 'completed': {
           remember(turn.turnId);
+          guarded('usage', () => deps.onMainTurnCompleted?.());
           // The answer as the push will show it; an answer with nothing left to see is no answer.
           let message: string | undefined;
           if (turn.finalAnswer === null) {
@@ -167,6 +169,7 @@ export function createCodexTurns(deps: CodexTurnsDeps): CodexTurns {
         }
         case 'failed':
           remember(turn.turnId);
+          guarded('usage', () => deps.onMainTurnCompleted?.());
           guarded('turnFailed', () =>
             sink.turnFailed({
               sessionId,
@@ -182,6 +185,7 @@ export function createCodexTurns(deps: CodexTurnsDeps): CodexTurns {
           break;
         case 'interrupted':
           remember(turn.turnId);
+          guarded('usage', () => deps.onMainTurnCompleted?.());
           guarded('turnSucceeded', () => sink.turnSucceeded(sessionId));
           break;
         default:
