@@ -587,7 +587,11 @@ public final class MachineStore {
     /// the socket did with it, so tests drive the real state path without a socket.
     @ObservationIgnored var profileFrameSender: (@MainActor (Data) -> RemiConnection.ChatSendResult)?
     #endif
-    public private(set) var latestError: ErrorMessage?
+    public private(set) var latestError: ErrorMessage? {
+        didSet { if latestError == nil { latestErrorScope = nil } }
+    }
+    /// The machine whose socket sent `latestError`, so removing that machine withdraws it (#1641).
+    @ObservationIgnored private var latestErrorScope: (lifetime: UUID, route: MachineEndpoint)?
     public private(set) var latestOperationError: String?
     /// Identifies the transient error on screen, so its timer clears that one and not a newer one.
     private var transientOperationErrorToken = UUID()
@@ -1912,6 +1916,11 @@ public final class MachineStore {
                 secureReloadAfterConflict = true
                 secureSaveDirty = true
             }
+        }
+        // An error a removed machine's socket sent is withdrawn with the machine (#1641).
+        if let removedMachine, let scope = latestErrorScope, scope.lifetime == removedMachine.pairingLifetime
+            || removedMachine.routingRoutes.contains(scope.route) {
+            latestError = nil
         }
         machines.removeAll { state in state.routingRoutes.contains(where: { $0.id == endpoint.id }) }
         for route in configuredRoutes { pushEnabled.remove(route.id) }
@@ -3604,7 +3613,10 @@ public final class MachineStore {
             }
             // A hub announcing that it is closing is expected, not an error: the machine's own
             // offline row says what the person needs to know (#1603).
-            if !Self.isExpectedClosure(error) { latestError = error }
+            if !Self.isExpectedClosure(error) {
+                latestError = error
+                latestErrorScope = (machines[index].pairingLifetime, parentByConnection[endpoint] ?? endpoint)
+            }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
             if error.code == "AUTH_REQUIRED" {
                 let requestIDs = resumeAttemptsByRequest.compactMap { requestID, attempt in

@@ -437,6 +437,21 @@ struct SessionAddressingTests {
         return try JSONDecoder().decode(ErrorMessage.self, from: JSONSerialization.data(withJSONObject: payload))
     }
 
+    /// OG-VIS round 2 (#1641): an error a machine's socket sent, such as a transcript refusal,
+    /// is withdrawn when that machine is removed, and only then.
+    @Test func removingAMachineWithdrawsTheErrorItsSocketSent() throws {
+        let fixture = try twoMachines()
+        defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }
+        let store = fixture.store, sid = fixture.sessionID
+        let a = try origin(fixture), b = try origin(fixture, index: 1)
+        store.receive(.error(try refusal(session: sid, message: nil, code: "NOT_FOUND")), from: a.endpoint, generation: a.connection)
+        #expect(store.latestError?.code == "NOT_FOUND")
+        #expect(store.removeMachine(b.endpoint))
+        #expect(store.latestError?.code == "NOT_FOUND", "Another machine's removal keeps it")
+        #expect(store.removeMachine(a.endpoint))
+        #expect(store.latestError == nil, "The removed machine's error is withdrawn")
+    }
+
     @Test func unavailableTransportPreservesDraftWithoutTrackingAnIntent() async throws {
         let fixture = try twoMachines()
         defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }
