@@ -346,6 +346,9 @@ export function localHubPushForwarder(options: {
       const url = new URL(target.url);
       url.protocol = 'http:';
       url.pathname = LOCAL_PUSH_PATH;
+      // Preserve the four-key local wire shape for older hubs. The current hub
+      // resolves the warning preference from the sidecar for this subscription epoch.
+      const { usageWarning: _usageWarning, ...pushPrefs } = snapshot.pushPrefs ?? {};
       const encoded = JSON.stringify({
         v: 1,
         sessionId: runtime.sessionId,
@@ -353,7 +356,7 @@ export function localHubPushForwarder(options: {
         pid: entry.pid,
         port: entry.wsPort,
         startedAt: entry.startedAt,
-        snapshot,
+        snapshot: snapshot.pushPrefs ? { ...snapshot, pushPrefs } : snapshot,
         submit,
       });
       if (Buffer.byteLength(encoded) > MAX_BODY) return null;

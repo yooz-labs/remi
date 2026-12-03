@@ -121,7 +121,9 @@ An absent value on an older registration leaves that device opted out of this ki
 For this field, secure registration refuses a present non-boolean and legacy registration treats it as false.
 The secure subscription record keeps its four established preference keys.
 The owner-only `secure_push_usage_warning.json` sidecar stores the new Boolean by subscription epoch under the same authorization lock.
-An older daemon can still read and renew the base record and send the established kinds.
+An older daemon can still read and renew the base record.
+Older children can forward the established kinds through a newer hub, and newer children send the same four-key snapshot to an older hub.
+The newer child reads the sidecar for fan-out, and the newer hub validates the forwarded subscription against its current epoch.
 Renewal of that epoch preserves the sidecar preference.
 A replacement subscription gets a new epoch and opts out unless it registers the new preference.
 
