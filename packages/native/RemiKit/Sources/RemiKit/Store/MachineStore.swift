@@ -225,6 +225,24 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     /// secure direct routes; plain, relay and discovered routes never join it.
     public internal(set) var secureProfile: SecureDirectProfileIdentity?
     public var isSecureProfile: Bool { secureProfile != nil }
+    /// False while the entry is stopped for a reason a retry cannot fix, such as a secure entry
+    /// for an address of this device or a conflicting secure record (#1641).
+    public var allowsConnectionRetry: Bool { configurationIssue == nil }
+
+    /// The route choices that can apply to this entry. A secure entry has only its own direct
+    /// `wss://` routes, so it offers Automatic and the layers of those routes, never Relay (#1641).
+    public var applicableConnectionPreferences: [MachineConnectionPreference] {
+        guard isSecureProfile else { return MachineConnectionPreference.allCases }
+        let layers = Set(routes.map(\.connectionLayer))
+        return MachineConnectionPreference.allCases.filter { preference in
+            switch preference {
+            case .automatic: true
+            case .localOnly: layers.contains(.local)
+            case .tailscaleOnly: layers.contains(.tailscale)
+            case .relayOnly: false
+            }
+        }
+    }
     var configurationIssue: String?
     public var status: MachineConnectionStatus
     public var sessionConnectionIssue: String?
@@ -436,10 +454,15 @@ public final class MachineStore {
     @ObservationIgnored private var secureConflicts: Set<UUID> = []
     @ObservationIgnored private var secureConflictIssue: String?
     @ObservationIgnored private var secureReloadAfterConflict = false
+    /// The secure entries a shown duplicate refusal names; removing one clears that refusal.
+    @ObservationIgnored private var secureDuplicateNotice: (message: String, profiles: Set<UUID>)?
     #if DEBUG
     /// Owned tests only: lets an owned-CA loopback fixture reach the remaining admission checks.
     /// Release builds have no such switch, and a fixture result is never qualification.
     @ObservationIgnored var ownedSecureFixtureAdmissionControl = false
+    /// Owned tests only: lets a store without an owned session dial the loopback TLS fixture, to
+    /// prove that normal OS trust refuses the owned CA. Release builds have no such switch.
+    @ObservationIgnored var ownedLoopbackDialControl = false
     #endif
     @ObservationIgnored private var pairingCoordinator: PairingAttemptCoordinator?
     @ObservationIgnored private var pairingOriginLifetime: UUID?
@@ -1419,6 +1442,8 @@ public final class MachineStore {
     /// outstanding operation. Retire generations before closing the sockets.
     public func setConnectionPreference(_ preference: MachineConnectionPreference, for endpoint: MachineEndpoint) {
         guard let index = machineIndex(containing: endpoint) else { return }
+        // A secure entry accepts only a choice that applies to its own wss:// routes (#1641).
+        guard machines[index].applicableConnectionPreferences.contains(preference) else { return }
         if machines[index].connectionPreference != preference,
            pairingOriginLifetime == machines[index].pairingLifetime { pairingCoordinator?.cancel() }
         if !machines[index].isSecureProfile, let id = machines[index].policyMachineID {
@@ -1532,10 +1557,12 @@ public final class MachineStore {
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {
         // One secure entry per address, compared after normalization (case, IPv6 spelling,
         // IPv4-mapped form), never by DNS. A second entry is refused, not merged (#1641).
-        if endpoint.secure, let existing = machines.first(where: { machine in
-            machine.isSecureProfile && machine.routes.contains { $0.pairingAddressIdentity == endpoint.pairingAddressIdentity }
-        }) {
-            latestOperationError = SecureDirectProfileStore.duplicateAddressMessage(existing.displayName)
+        if endpoint.secure, let message = secureAddressConflict(endpoint) {
+            latestOperationError = message
+            if let id = machines.first(where: { $0.secureProfile != nil && $0.routes.contains {
+                $0.pairingAddressIdentity == endpoint.pairingAddressIdentity } })?.secureProfile?.id {
+                secureDuplicateNotice = (message, [id])
+            }
             return
         }
         running = true
@@ -1873,6 +1900,11 @@ public final class MachineStore {
         // A secure profile forgotten in this session is never re-added from an older file (#1641).
         if let forgotten = removedMachine?.secureProfile?.id {
             forgottenSecureProfiles.insert(forgotten)
+            // A refusal that names the removed entry no longer applies.
+            if let notice = secureDuplicateNotice, notice.profiles.contains(forgotten) {
+                if latestOperationError == notice.message { latestOperationError = nil }
+                secureDuplicateNotice = nil
+            }
             // Forgetting the entry in conflict lets the file's version be read again.
             if secureConflicts.remove(forgotten) != nil, secureConflicts.isEmpty {
                 secureConflictIssue = nil
@@ -2693,6 +2725,13 @@ public final class MachineStore {
         let isDirectChild = endpoint != parent && parent.relayPin == nil && endpoint.relayPin == nil
         // A secure profile dials only its own secure routes, and a plain one never dials WSS (#1641).
         guard endpoint.secure == parent.secure, machines[index].admitsRoute(parent) else { return }
+        if let refusal = SecureDirectIneligibility.routeRefusal(for: parent), !ownedLoopbackFixture {
+            // A saved secure entry for this device's own address is stopped before any socket:
+            // no dial, no retry and no other route (#1641).
+            machines[index].configurationIssue = refusal.unavailableMessage
+            machines[index].status = .unavailable(reason: refusal.unavailableMessage)
+            return
+        }
         if isDirectChild && childDeferredByAnotherParent(endpoint, parent: parent) {
             latestOperationError = childAddressCollision
             return
@@ -4475,6 +4514,28 @@ extension MachineStore {
         failClosed(parent, machineIndex: index, reason: SecureDirectProfileStore.duplicateMessage)
         machines[index].configurationIssue = SecureDirectProfileStore.duplicateMessage
         latestOperationError = SecureDirectProfileStore.duplicateMessage
+        if let id = machines[index].secureProfile?.id {
+            secureDuplicateNotice = (SecureDirectProfileStore.duplicateMessage, [id])
+        }
+    }
+
+    /// The refusal for adding `endpoint` as a secure entry when its address, after
+    /// normalization (case, IPv6 spelling, IPv4-mapped form, never DNS), is already saved as a
+    /// secure entry; nil when it may be added. The Add sheet checks it before submitting.
+    public func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        guard endpoint.secure, let existing = machines.first(where: { machine in
+            machine.isSecureProfile && machine.routes.contains { $0.pairingAddressIdentity == endpoint.pairingAddressIdentity }
+        }) else { return nil }
+        return SecureDirectProfileStore.duplicateAddressMessage(existing.displayName)
+    }
+
+    /// Owned tests run their TLS fixture on loopback with an owned CA; only they may dial it.
+    private var ownedLoopbackFixture: Bool {
+        #if DEBUG
+        ownedTestSession != nil || ownedLoopbackDialControl
+        #else
+        false
+        #endif
     }
 
     /// Admits one session on a secure profile, or says why it cannot be. It enables nothing.

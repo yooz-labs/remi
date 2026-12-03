@@ -152,6 +152,7 @@ public enum RemiPendingQuestionPresentation {
 
     private static func transport(_ endpoint: MachineEndpoint) -> RemiTransport {
         if endpoint.relayPin != nil { return .relay }
+        if endpoint.secure { return .secure }
         let host = endpoint.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return ["127.0.0.1", "::1", "localhost"].contains(host) ? .local : .direct
     }

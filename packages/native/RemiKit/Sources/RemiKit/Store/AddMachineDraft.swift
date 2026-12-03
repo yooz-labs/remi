@@ -24,6 +24,7 @@ public final class AddMachineDraft {
         didSet {
             guard oldValue != mode else { return }
             submissionIssue = nil
+            secureRefusal = nil
         }
     }
 
@@ -48,6 +49,25 @@ public final class AddMachineDraft {
         mode == .direct && secureTransport && !normalizedHost.isEmpty && !SecureDirectHost.isAcceptable(secureHost)
     }
 
+    /// True when secure mode is given an address of this device (localhost, 127.0.0.0/8, ::1 and
+    /// the other forms `SecureDirectHost.isLoopback` names). A loopback address reaches a local
+    /// listener, never the machine's certificate name, so it is refused before saving (#1641).
+    public var secureLoopbackRejected: Bool {
+        mode == .direct && secureTransport && !normalizedHost.isEmpty && !secureHostRejected
+            && SecureDirectHost.isLoopback(secureHost)
+    }
+
+    public static let secureLoopbackMessage = "A secure connection needs the name on the machine's certificate, such as its Tailscale name. Local connections on this device do not use the secure switch."
+
+    /// A refusal the Add sheet shows inline after a submit, such as an address that is already
+    /// saved as a secure connection. Editing the address, the port or the switch clears it.
+    public private(set) var secureRefusal: String?
+
+    /// Keeps the sheet open with `message` instead of adding the entry.
+    public func refuseSecureEndpoint(_ message: String) {
+        secureRefusal = message
+    }
+
     public var relayToken = "" {
         didSet {
             if submissionIssue == .invalidRelayToken { submissionIssue = nil }
@@ -69,14 +89,14 @@ public final class AddMachineDraft {
     }
 
     public var canSubmit: Bool {
-        validationIssue == nil
+        validationIssue == nil && secureRefusal == nil
     }
 
     public var validationIssue: ValidationIssue? {
         switch mode {
         case .direct:
             if normalizedHost.hasPrefix("remi://") { return .pairingCodeRequiresForm }
-            if normalizedHost.isEmpty || secureHostRejected { return .missingHost }
+            if normalizedHost.isEmpty || secureHostRejected || secureLoopbackRejected { return .missingHost }
             if !(1...65535).contains(port) { return .invalidPort }
             return nil
         case .relay:
@@ -90,6 +110,7 @@ public final class AddMachineDraft {
         switch mode {
         case .direct:
             guard validationIssue == nil else {
+                if secureLoopbackRejected { return "Enter the machine's certificate name" }
                 return secureHostRejected ? "Enter an IP address or DNS name that matches the certificate" : "Enter a valid host and port"
             }
             if secureTransport {
@@ -161,6 +182,7 @@ public final class AddMachineDraft {
     }
 
     private func clearDirectIssue() {
+        secureRefusal = nil
         if submissionIssue == .missingHost || submissionIssue == .invalidPort || submissionIssue == .pairingCodeRequiresForm {
             submissionIssue = nil
         }

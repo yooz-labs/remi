@@ -141,20 +141,22 @@ public struct SecureDirectProfileStore: Sendable {
     static let version = 1
     static let fileName = "secure-direct-profiles.json"
     static let notReconciledMessage = "Saved secure connections have not been read. Secure machines cannot be added until they are."
-    static let duplicateMessage = "This machine is already saved as another secure connection. Forget one of them."
+    static let duplicateMessage = "This machine is already saved as another secure connection. Remove one of them."
     static let unsignedMessage = "The secure machine answered without signed authentication. Remi did not use this connection."
+    /// A saved secure entry whose address is this device (#1641): never dialed and never retried.
+    static let loopbackMessage = "A secure connection needs the name on the machine's certificate, such as its Tailscale name. This address is this device, so Remi does not connect to it. Remove this entry and add the machine by that name."
     static let unreachableMessage = "Remi could not reach this machine's secure address and keeps retrying it. Check that the machine is running with TLS. Remi does not fall back to an unencrypted route."
 
     static func collisionMessage(_ name: String) -> String {
-        "Another Remi process saved a secure connection for the same address or machine as \u{201C}\(name)\u{201D}. Neither is connected. Forget \u{201C}\(name)\u{201D} to use the saved one."
+        "Another Remi process saved a secure connection for the same address or machine as \u{201C}\(name)\u{201D}. Neither is connected. Remove \u{201C}\(name)\u{201D} to use the saved one."
     }
 
     static func keyConflictMessage(_ name: String) -> String {
-        "Another Remi process saved a different machine key for \u{201C}\(name)\u{201D}. It is not connected and nothing is saved until you Forget it and add the machine again."
+        "Another Remi process saved a different machine key for \u{201C}\(name)\u{201D}. It is not connected and nothing is saved until you Remove it and add the machine again."
     }
 
     static func duplicateAddressMessage(_ name: String) -> String {
-        "This address is already saved as the secure connection \u{201C}\(name)\u{201D}. Use Retry connection on it, or Forget it before adding it again."
+        "This address is already saved as the secure connection \u{201C}\(name)\u{201D}. Use Retry connection on it, or Remove it before adding it again."
     }
 
     /// Plain words for a failed save. Entries already read keep connecting; only the change

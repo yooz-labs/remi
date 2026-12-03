@@ -108,7 +108,17 @@ public struct RemiMachineRow: View {
                 .frame(width: iconWidth)
 
             VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
-                Text(machine.name).font(.headline)
+                if Self.subtitleAddress(name: machine.name, address: machine.address) == nil {
+                    // A machine named by its address: one line, shortened in the middle, so
+                    // host and port are never split across lines.
+                    Text(machine.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.middle)
+                } else {
+                    Text(machine.name).font(.headline)
+                }
                 // One line at every size: an address broken mid-token reads as two numbers.
                 // The full text is in the accessibility label.
                 if let address = Self.subtitleAddress(name: machine.name, address: machine.address) {
@@ -172,6 +182,7 @@ public struct RemiMachineRow: View {
 
     private var accessibilityLabel: String {
         var parts = [machine.name, machine.address, statusAccessibilityText]
+        if machine.transport == .secure { parts.append("Secure connection (WSS)") }
         parts.append(RemiMachineCountText.accessibilityLabel(activeSessions: machine.sessionCount))
         if machine.openQuestionCount > 0 {
             parts.append(
@@ -200,7 +211,13 @@ private struct MachineMetadata: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
-            Text(transport.rawValue).font(.caption2.weight(.semibold)).textCase(.uppercase)
+            if transport == .secure {
+                Label(transport.badgeTitle, systemImage: "lock.fill")
+                    .font(.caption2.weight(.semibold))
+                    .labelStyle(.titleAndIcon)
+            } else {
+                Text(transport.badgeTitle).font(.caption2.weight(.semibold))
+            }
             Text(RemiMachineCountText.visible(activeSessions: sessionCount))
                 .font(.caption)
                 .foregroundStyle(.secondary)

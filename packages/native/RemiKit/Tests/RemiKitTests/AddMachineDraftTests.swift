@@ -105,7 +105,7 @@ import Testing
     }
 
     @Test(arguments: [("192.0.2.7", "wss://192.0.2.7:18799/ws"), ("[2001:db8::7]", "wss://[2001:db8::7]:18799/ws"),
-                      ("2001:db8::7", "wss://[2001:db8::7]:18799/ws"), ("localhost", "wss://localhost:18799/ws")])
+                      ("2001:db8::7", "wss://[2001:db8::7]:18799/ws"), ("Studio.Tail0000.ts.net", "wss://Studio.Tail0000.ts.net:18799/ws")])
     func secureModeAcceptsLiteralsAndDNSNames(_ host: String, _ url: String) throws {
         let draft = AddMachineDraft()
         draft.secureTransport = true
@@ -125,5 +125,45 @@ import Testing
         #expect(draft.makeEndpoint() == nil)
         draft.secureTransport = false
         #expect(!draft.secureHostRejected, "Plain mode keeps its existing validation")
+    }
+
+    /// OG-VIS: an address of this device is refused in the Add sheet before saving, with the
+    /// reason, while secure mode is on. Plain mode keeps accepting it.
+    @Test(arguments: ["localhost", "LOCALHOST", "studio.localhost", "127.0.0.1", "127.8.9.10", "::1", "[::1]",
+                      "::ffff:127.0.0.1"])
+    func secureModeRefusesAnAddressOfThisDevice(_ host: String) {
+        let draft = AddMachineDraft()
+        draft.secureTransport = true
+        draft.host = host
+        draft.port = 18801
+        #expect(draft.secureLoopbackRejected && !draft.secureHostRejected)
+        #expect(!draft.canSubmit && draft.makeEndpoint() == nil)
+        #expect(draft.makeRequest(proposedLabel: "Phone", fallbackLabel: "Phone") == nil)
+        #expect(draft.connectionSummary == "Enter the machine's certificate name")
+        #expect(AddMachineDraft.secureLoopbackMessage.contains("certificate"))
+        draft.secureTransport = false
+        #expect(!draft.secureLoopbackRejected && draft.canSubmit, "Plain mode keeps local connections")
+    }
+
+    /// OG-VIS: a refusal after submit (a saved secure address) stays on the draft, blocks a
+    /// second submit, and clears when the person edits the address, the port or the switch.
+    @Test func aSecureRefusalStaysUntilTheAddressChanges() {
+        let draft = AddMachineDraft()
+        draft.secureTransport = true
+        draft.host = "studio.example.invalid"
+        draft.port = 18801
+        draft.refuseSecureEndpoint("Already saved")
+        #expect(draft.secureRefusal == "Already saved" && !draft.canSubmit)
+        draft.port = 18802
+        #expect(draft.secureRefusal == nil && draft.canSubmit)
+        draft.refuseSecureEndpoint("Already saved")
+        draft.host = "other.example.invalid"
+        #expect(draft.secureRefusal == nil)
+        draft.refuseSecureEndpoint("Already saved")
+        draft.secureTransport = false
+        #expect(draft.secureRefusal == nil)
+        draft.refuseSecureEndpoint("Already saved")
+        draft.mode = .relay
+        #expect(draft.secureRefusal == nil)
     }
 }

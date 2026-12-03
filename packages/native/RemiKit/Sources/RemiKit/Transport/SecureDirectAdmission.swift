@@ -28,6 +28,22 @@ public enum SecureDirectIneligibility: Error, Sendable, Equatable {
     case replaced
 }
 
+extension SecureDirectIneligibility {
+    /// The refusal for a secure route that can never be admitted, checked before it is dialed:
+    /// a loopback address reaches this device, not the machine named on a certificate.
+    static func routeRefusal(for route: MachineEndpoint) -> SecureDirectIneligibility? {
+        route.secure && route.relayPin == nil && SecureDirectHost.isLoopback(route.host) ? .loopbackCompanion : nil
+    }
+
+    /// What the machine's status says when a saved secure entry is stopped for this reason.
+    var unavailableMessage: String {
+        switch self {
+        case .loopbackCompanion: SecureDirectProfileStore.loopbackMessage
+        default: "This secure connection cannot be used."
+        }
+    }
+}
+
 /// A captured admission of one session on a secure profile: the root and the exact session
 /// child, each with a signed application Hello under the profile's full machine key, on
 /// sockets that used normal OS certificate and hostname validation. Recheck it with

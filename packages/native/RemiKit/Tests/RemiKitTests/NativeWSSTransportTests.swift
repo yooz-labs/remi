@@ -3,6 +3,7 @@ import Foundation
 import Security
 import Testing
 @testable import RemiKit
+import RemiUI
 
 /// Secure direct (WSS) profiles, transport and admission (#1641). The live cases run the
 /// daemon's real TLS `WebSocketServer` and `Authenticator` from source with an owned CA
@@ -537,6 +538,87 @@ struct NativeWSSTransportTests {
         #expect(reloaded.profiles.count == 3 && !reloaded.profiles.contains { $0.port == second })
     }
 
+    // MARK: - Visual round (OG-VIS)
+
+    /// V1: a saved or added secure entry for this device's own address is stopped before any
+    /// socket. Its status says why without promising a retry, and Retry dials nothing.
+    @Test(arguments: ["localhost", "studio.localhost", "127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"])
+    func aLoopbackSecureEntryIsNeverDialedOrRetried(_ host: String) throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try SecureDirectProfileStore(directory: directory).save([record(host, port: 18801)],
+            incarnationFloor: 1, expectedRevision: 0)
+        let store = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { store.stop() }
+        store.start()
+        let saved = try #require(store.machines.first)
+        #expect(saved.status == .unavailable(reason: SecureDirectProfileStore.loopbackMessage))
+        #expect(!SecureDirectProfileStore.loopbackMessage.contains("retrying"))
+        #expect(!saved.allowsConnectionRetry)
+        store.retryConnection(for: saved.endpoint)
+        store.addMachine(.secureDirect(host: host, port: 18802))
+        let added = try #require(store.machines.first { $0.endpoint.port == 18802 })
+        #expect(added.status == .unavailable(reason: SecureDirectProfileStore.loopbackMessage))
+        #expect(store.ownedDialedEndpoints.isEmpty && store.connections.isEmpty, "Nothing is dialed for this device's address")
+        #expect(RemiMachineRecoveryState.resolve(status: added.status, isRelay: false)
+            == .retryableUnavailable(reason: SecureDirectProfileStore.loopbackMessage))
+    }
+
+    /// V2 and V4: the Add sheet sees a saved secure address before submitting, the refusal names
+    /// the real action (Remove), and a refusal shown on the board ends with the entry it names.
+    @Test func aDuplicateIsSeenBeforeSubmittingAndItsNoticeEndsWithTheEntry() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { store.stop() }
+        store.addMachine(.secureDirect(host: "studio.example.invalid", port: 18801), displayName: "Studio")
+        let draft = AddMachineDraft()
+        draft.secureTransport = true
+        draft.host = "STUDIO.Example.invalid"
+        draft.port = 18801
+        let endpoint = try #require(draft.makeEndpoint())
+        let refusal = try #require(store.secureAddressConflict(endpoint))
+        #expect(refusal.contains("\u{201C}Studio\u{201D}") && refusal.contains("Remove it") && !refusal.contains("Forget"))
+        #expect(store.secureAddressConflict(MachineEndpoint(host: "studio.example.invalid", port: 18801)) == nil,
+            "A plain entry for the same address is a separate entry")
+        #expect(store.secureAddressConflict(.secureDirect(host: "studio.example.invalid", port: 18802)) == nil)
+
+        store.addMachine(endpoint)
+        #expect(store.machines.count == 1 && store.latestOperationError == refusal)
+        #expect(store.removeMachine(try #require(store.machines.first?.endpoint)))
+        #expect(store.latestOperationError == nil, "The refusal named the removed entry")
+        #expect(store.secureAddressConflict(endpoint) == nil)
+    }
+
+    /// V3 (security): a secure entry offers only route choices its own wss:// routes can use,
+    /// refuses any other choice, and no choice dials plain ws:// or another route.
+    @Test func aSecureEntryOffersOnlyItsOwnRouteChoicesAndNeverDialsWS() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { store.stop() }
+        store.addMachine(.secureDirect(host: "192.0.2.10", port: 18801))
+        store.addMachine(MachineEndpoint(host: "192.0.2.11", port: 18801))
+        let secure = try #require(store.machines.first { $0.isSecureProfile })
+        let plain = try #require(store.machines.first { !$0.isSecureProfile })
+        #expect(secure.applicableConnectionPreferences == [.automatic, .localOnly])
+        #expect(plain.applicableConnectionPreferences == MachineConnectionPreference.allCases)
+        for preference in [MachineConnectionPreference.relayOnly, .tailscaleOnly] {
+            store.setConnectionPreference(preference, for: secure.endpoint)
+            #expect(store.machines.first { $0.isSecureProfile }?.connectionPreference == .automatic,
+                "\(preference.title) does not apply to a secure entry")
+        }
+        store.setConnectionPreference(.localOnly, for: secure.endpoint)
+        #expect(store.machines.first { $0.isSecureProfile }?.connectionPreference == .localOnly)
+        store.setConnectionPreference(.automatic, for: secure.endpoint)
+        let secureDials = store.ownedDialedEndpoints.filter { $0.host == "192.0.2.10" }
+        #expect(!secureDials.isEmpty && secureDials.allSatisfy { $0.secure && $0.webSocketURL?.scheme == "wss" })
+        #expect(store.connections.keys.filter { $0.host == "192.0.2.10" }.allSatisfy { $0.secure })
+        #expect(RemiTransport.of(try #require(store.machines.first { $0.isSecureProfile })) == .secure)
+        #expect(RemiTransport.secure.badgeTitle == "Secure (WSS)")
+        #expect(RemiTransport.of(try #require(store.machines.first { !$0.isSecureProfile })) == .direct)
+    }
+
     /// C1: a Forget whose save failed is retried on the next activation, so a relaunch does not
     /// restore it.
     @Test func aForgetWhoseSaveFailedIsRetriedBeforeRelaunch() throws {
@@ -767,6 +849,7 @@ struct NativeWSSTransportTests {
             owned.directories.append(directory)
             // The production session: normal OS trust, which does not include the owned CA.
             let store = owned.keep(makeStore(client: client, directory: directory, session: nil))
+            store.ownedLoopbackDialControl = true
             store.start()
             store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
             let refused = try await waitFor { if case .unavailable = store.machines.first?.status { return true }; return false }
