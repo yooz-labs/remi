@@ -172,10 +172,18 @@ export class ProfileUsageState {
     };
     this.changed();
   }
-  refuse(connectionId: string, requestId: string): void {
+  refuse(connectionId: string, requestId: string, code: string): void {
     const entry = this.entries.get(connectionId);
     if (!entry || (entry.listId !== requestId && ![...entry.refresh.values()].includes(requestId)))
       return;
+    if (code !== 'AUTH_REQUIRED' && entry.listId !== requestId) {
+      const profileId = [...entry.refresh].find(([, id]) => id === requestId)?.[0];
+      if (!profileId) return;
+      entry.refresh.delete(profileId);
+      entry.view = { ...entry.view, pending: Object.fromEntries(entry.refresh), outcomes: { ...entry.view.outcomes, [profileId]: 'refused' } };
+      this.changed();
+      return;
+    }
     entry.listId = null;
     entry.subscribed = false;
     entry.refresh.clear();

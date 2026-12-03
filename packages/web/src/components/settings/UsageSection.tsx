@@ -69,6 +69,8 @@ function outcomeText(outcome: string | undefined, row: ProfileUsageRow, now: num
       return 'There is nothing to refresh for this profile';
     case 'timeout':
       return `Codex did not answer in time${age}`;
+    case 'refused':
+      return `Refresh refused${age}`;
     case 'error':
       return `Could not refresh${age}`;
     default:

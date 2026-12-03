@@ -105,3 +105,21 @@ test('hello updates an already registered token when usage support becomes known
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
   expect(app).toContain('helloUsageRegistration(');
 });
+
+test('refresh refusal affects its row; list and auth refusals clear the machine', () => {
+  const sent: any[] = [];
+  const state = new ProfileUsageState((_id, message) => { sent.push(message); return true; }, () => {});
+  const ack = createHelloAck('test', null, { capabilities: ['profile_usage'] });
+  const row = { id: 'work', label: 'Work', billing: 'unknown' as const, refreshSource: 'codex' as const, windows: [], thresholds: { warn: 90, offer: 95 } };
+  state.hello('one', ack, 'One'); state.setOpen(true);
+  const response: ProfileUsageResponseMessage = { type: 'profile_usage_response', id: generateId(), timestamp: new Date().toISOString(), requestId: sent[0].id, profiles: [row] };
+  state.receive('one', response); state.refresh('one', 'work');
+  state.refuse('one', sent[1].id, 'PROFILE_UNAVAILABLE');
+  expect(state.views()[0]).toMatchObject({ supported: true, subscribed: true, pending: {}, outcomes: { work: 'refused' }, profiles: [row] });
+  state.hello('one', ack, 'One'); state.refuse('one', sent[2].id, 'PROFILE_UNAVAILABLE');
+  expect(state.views()[0]).toMatchObject({ supported: false, subscribed: false, profiles: [] });
+  state.hello('two', ack, 'Two'); state.receive('two', { ...response, requestId: sent[3].id });
+  state.refresh('two', 'work');
+  state.refuse('two', sent[4].id, 'AUTH_REQUIRED');
+  expect(state.views().find((item) => item.connectionId === 'two')).toMatchObject({ supported: false, subscribed: false, profiles: [] });
+});

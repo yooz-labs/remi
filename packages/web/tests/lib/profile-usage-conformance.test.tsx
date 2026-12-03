@@ -33,6 +33,7 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
       remote_selectable: false,
       claude: { expects: 'subscription', dir: path.join(root, 'work') },
     },
+    deny: { label: 'Deny', codex: { expects: 'subscription', dir: path.join(root, 'deny') } },
     hidden: {
       label: 'Secret profile',
       remote_visible: false,
@@ -71,6 +72,7 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
       onMessage: (message) => {
         if (message.type === 'profile_usage_response' || message.type === 'profile_usage_update')
           state.receive('one', message);
+        if (message.type === 'error' && typeof message.details?.['requestId'] === 'string') state.refuse('one', message.details['requestId'], message.code);
       },
     },
   );
@@ -94,8 +96,13 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
     await waitFor(() => render().includes('Machine only'));
     expect(render()).not.toContain('Secret profile');
     expect(render()).toContain('1 min ago');
+    profiles = parseProfiles({ work: { label: 'Machine only', remote_visible: true, claude: { expects: 'subscription', dir: path.join(root, 'work') } }, deny: { label: 'Deny', remote_visible: false, codex: { expects: 'subscription', dir: path.join(root, 'deny') } } });
+    state.refresh('one', 'deny');
+    await handler.onProfileUsageRefreshRequest(connectionId, requests[1]!.id, 'deny', () => true);
+    await waitFor(() => render().includes('Refresh refused'));
+    expect(state.views()[0]).toMatchObject({ supported: true, subscribed: true });
     state.refresh('one', 'work');
-    const request = requests[1]!;
+    const request = requests[2]!;
     await handler.onProfileUsageRefreshRequest(connectionId, request.id, 'work', () => true);
     await waitFor(() => render().includes('latest report'));
     expect(render()).toContain('1 min ago');

@@ -1519,7 +1519,7 @@ function App() {
       }
 
       case 'error': {
-        if ((message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') && typeof message.details?.['requestId'] === 'string') usageRef.current?.refuse(connectionId, message.details['requestId']);
+        if ((message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') && typeof message.details?.['requestId'] === 'string') usageRef.current?.refuse(connectionId, message.details['requestId'], message.code);
         const errorText = message.message ?? 'unknown';
         // Suppress auth errors (handled by the connection manager)
         if (errorText.includes('Authentication required') || errorText.includes('AUTH_REQUIRED')) {
