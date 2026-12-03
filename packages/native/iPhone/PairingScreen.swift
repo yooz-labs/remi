@@ -15,6 +15,9 @@ struct PairingScreen: View {
     let onCancelPairing: (UUID) -> Void
     let publicIdentity: PublicClientIdentity?
     let machineStates: [MachineState]
+    /// The refusal for a secure address that is already saved, checked before submitting so the
+    /// sheet stays open and shows it (#1641).
+    let secureAddressConflict: (MachineEndpoint) -> String?
 
     @State private var draft = AddMachineDraft()
     @State private var showingScanner = false
@@ -27,9 +30,11 @@ struct PairingScreen: View {
         draft: AddMachineDraft? = nil,
         pairingAttempts: [PairingAttemptState] = [],
         onCancelPairing: @escaping (UUID) -> Void = { _ in },
+        secureAddressConflict: @escaping (MachineEndpoint) -> String? = { _ in nil },
         onAddMachine: @escaping (AddMachineRequest) -> UUID? = { _ in nil }
     ) {
         self.publicIdentity = publicIdentity
+        self.secureAddressConflict = secureAddressConflict
         self.machineStates = machineStates
         self.onAddMachine = onAddMachine
         self.pairingAttempts = pairingAttempts
@@ -104,6 +109,12 @@ struct PairingScreen: View {
                 if draft.secureHostRejected {
                     Label("Enter an IP address or DNS name that matches the machine's certificate.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                } else if draft.secureLoopbackRejected {
+                    Label(AddMachineDraft.secureLoopbackMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if let refusal = draft.secureRefusal {
+                    Label(refusal, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
                 } else if let issue = draft.submissionIssue ?? draft.validationIssue {
                     Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -175,6 +186,7 @@ struct PairingScreen: View {
         .onChange(of: draft.mode) { _, _ in added = false }
         .onChange(of: draft.host) { _, _ in added = false }
         .onChange(of: draft.port) { _, _ in added = false }
+        .onChange(of: draft.secureTransport) { _, _ in added = false }
         .onChange(of: draft.pairingCode) { _, _ in added = false }
         .onDisappear { if let attemptID { onCancelPairing(attemptID) } }
         .onChange(of: draft.relayToken) { _, _ in added = false }
@@ -190,6 +202,10 @@ struct PairingScreen: View {
 
     private func addMachine() {
         guard let request = draft.makeRequest(proposedLabel: UIDevice.current.name, fallbackLabel: "iPhone") else { return }
+        if case .endpoint(let endpoint) = request, endpoint.secure, let refusal = secureAddressConflict(endpoint) {
+            draft.refuseSecureEndpoint(refusal)
+            return
+        }
         attemptID = onAddMachine(request)
         added = true
     }

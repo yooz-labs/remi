@@ -590,6 +590,7 @@ struct PhoneLiveRootView: View {
                 machineStates: store.machines,
                 pairingAttempts: store.pairingAttempts,
                 onCancelPairing: store.cancelPairing,
+                secureAddressConflict: secureAddressConflict,
                 onAddMachine: addMachine
             )
             .toolbar {
@@ -622,8 +623,7 @@ struct PhoneLiveRootView: View {
                 name: machine.displayName,
                 address: machine.endpoint.displayAddress,
                 reachability: reachability(machine.status),
-                transport: machine.endpoint.relayPin != nil ? .relay :
-                    machine.endpoint.host == "127.0.0.1" ? .local : .direct,
+                transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
                 openQuestionCount: machine.questions.count
             )
@@ -926,6 +926,12 @@ struct PhoneLiveRootView: View {
             store.persistSecureProfiles()
             return nil
         }
+    }
+
+    /// Read after the secure file is reconciled, so an entry another process saved counts too.
+    private func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        store.reconcileSecureProfiles(from: .shared)
+        return store.secureAddressConflict(endpoint)
     }
 
     private func removeMachine(_ machineID: String) {
