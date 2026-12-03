@@ -1,0 +1,93 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { createHelloAck, generateId } from '@remi/shared';
+import type { ProfileUsageResponseMessage } from '@remi/shared/protocol.ts';
+import { ProfileUsageState, isUsageWarningTap } from '../../src/lib/profile-usage';
+import { foregroundUsageMarker } from '../../src/lib/notifications';
+
+test('capability, pairing, replacement, disconnect and reconnect', () => {
+  const sent: any[] = [];
+  const state = new ProfileUsageState(
+    (id, message) => {
+      sent.push({ id, message });
+      return true;
+    },
+    () => {},
+  );
+  const unsupported = { ...createHelloAck('fixture', null), capabilities: [] };
+  state.hello('old', unsupported, 'Old');
+  state.setOpen(true);
+  expect(sent).toHaveLength(0);
+  const ack = { ...createHelloAck('fixture', null), capabilities: ['profile_usage'] };
+  state.hello('one', ack, 'One');
+  expect(sent).toHaveLength(1);
+  expect(sent[0].message.type).toBe('profile_usage_request');
+  const profile = {
+    id: 'work',
+    label: 'Work',
+    billing: 'unknown' as const,
+    refreshSource: 'codex' as const,
+    thresholds: { warn: 90, offer: 95 },
+    windows: [],
+  };
+  const response: ProfileUsageResponseMessage = {
+    type: 'profile_usage_response',
+    id: generateId(),
+    timestamp: new Date().toISOString(),
+    requestId: sent[0].message.id,
+    profiles: [profile],
+  };
+  state.receive('one', response);
+  expect(state.views().find((m) => m.connectionId === 'one')?.profiles).toHaveLength(1);
+  state.refresh('one', 'work');
+  const refresh = sent[1].message;
+  expect(refresh.type).toBe('profile_usage_refresh_request');
+  state.receive('one', { ...response, requestId: generateId(), profiles: [] });
+  expect(state.views().find((m) => m.connectionId === 'one')?.profiles).toHaveLength(1);
+  state.receive('one', {
+    type: 'profile_usage_update',
+    id: generateId(),
+    timestamp: response.timestamp,
+    profiles: [],
+  });
+  state.receive('one', {
+    ...response,
+    requestId: refresh.id,
+    refresh: { id: 'work', outcome: 'refreshed' },
+  });
+  expect(state.views().find((m) => m.connectionId === 'one')?.profiles).toHaveLength(0);
+  state.disconnect('one');
+  state.receive('one', response);
+  expect(state.views().find((m) => m.connectionId === 'one')?.profiles).toHaveLength(0);
+  state.hello('one', ack, 'One');
+  expect(sent).toHaveLength(3);
+  state.setOpen(false);
+  expect(sent).toHaveLength(3);
+});
+test('App routes observed frames, preferences and warning taps', () => {
+  const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
+  const notifications = readFileSync(
+    new URL('../../src/lib/notifications.ts', import.meta.url),
+    'utf8',
+  );
+  expect(notifications).toContain('foregroundUsageMarker(notification.data)');
+  expect(notifications).toContain('localNotificationActionPerformed');
+  for (const text of [
+    'usageRef.current?.hello',
+    'usageRef.current?.receive',
+    'usageRef.current?.refresh',
+    'legacyPushPreferences(next',
+    'isUsageWarningTap(data)',
+    'usageRef.current?.disconnect',
+  ])
+    expect(app).toContain(text);
+});
+
+test('foreground mirror retains only a fixed warning route', () => {
+  expect(foregroundUsageMarker({ kind: 'usage_warning', profile: 'ignored' })).toEqual({
+    route: 'usage',
+  });
+  expect(foregroundUsageMarker({ kind: 'turn_complete' })).toBeUndefined();
+  expect(isUsageWarningTap({ kind: 'usage_warning' })).toBe(true);
+  expect(isUsageWarningTap({ kind: 'usage_warning_extra' })).toBe(false);
+});

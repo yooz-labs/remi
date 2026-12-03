@@ -42,7 +42,8 @@ import { syncNativeStatusBarTheme } from '@/lib/native-theme';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
-import { pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
+import { legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
+import { ProfileUsageState, isUsageWarningTap } from '@/lib/profile-usage';
 import { relayAnswerDirect } from '@/lib/push-answer-relay';
 import {
   FOLLOW_WINDOW_MS,
@@ -313,6 +314,14 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [usageRevision, setUsageRevision] = useState(0);
+  const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
+  const usageRef = useRef<ProfileUsageState | null>(null);
+  if (!usageRef.current) usageRef.current = new ProfileUsageState(
+    (id, message) => usageSendRef.current(id, message),
+    () => setUsageRevision((revision) => revision + 1),
+  );
+  const usageCapabilitiesRef = useRef(new Map<string, boolean>());
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [unlockedIdentity, setUnlockedIdentity] = useState<ClientSigningIdentity | null>(null);
   const [relayIdentityRevision, setRelayIdentityRevision] = useState(0);
@@ -570,6 +579,11 @@ function App() {
 
     switch (message.type) {
       case 'hello_ack': {
+        // A relay child hello shares its hub's connection id and is not a new machine channel.
+        if (connectionModeRef.current?.(connectionId) !== 'relay' || message.sessionId === null) {
+          usageCapabilitiesRef.current.set(connectionId, hubSupport(message, ['profile_usage']).supported);
+          usageRef.current?.hello(connectionId, message, connectionId);
+        }
         const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
         const sessionProfilesEnabled = hubSupport(message, ['session_profiles']).supported;
         profileCapabilitiesRef.current.set(connectionId, sessionProfilesEnabled);
@@ -1502,6 +1516,7 @@ function App() {
       }
 
       case 'error': {
+        if ((message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') && typeof message.details?.['requestId'] === 'string') usageRef.current?.refuse(connectionId, message.details['requestId']);
         const errorText = message.message ?? 'unknown';
         // Suppress auth errors (handled by the connection manager)
         if (errorText.includes('Authentication required') || errorText.includes('AUTH_REQUIRED')) {
@@ -2032,8 +2047,10 @@ function App() {
 
       case 'profile_usage_request':
       case 'profile_usage_refresh_request':
+        break;
       case 'profile_usage_response':
       case 'profile_usage_update':
+        usageRef.current?.receive(connectionId, message);
         break;
       case 'session_profiles_request':
         break;
@@ -2164,6 +2181,16 @@ function App() {
     autoReconnect: settings.autoReconnect,
   });
 
+  usageSendRef.current = (id, message) => cmSendMessage(id as ConnectionId, message);
+  useEffect(() => { usageRef.current?.setOpen(showSettings); }, [showSettings]);
+  useEffect(() => {
+    for (const view of usageRef.current?.all() ?? []) {
+      const connection = connections.find((c) => c.connectionId === view.connectionId);
+      if (!connection) { usageRef.current?.disconnect(view.connectionId); usageCapabilitiesRef.current.delete(view.connectionId); }
+      else if (connection.status !== 'connected') { usageRef.current?.disconnect(view.connectionId); usageCapabilitiesRef.current.delete(view.connectionId); }
+    }
+  }, [connections]);
+  const usageMachines = useMemo(() => usageRef.current?.views() ?? [], [usageRevision]);
   const nativeConnectionsRef = useRef(connections);
   nativeConnectionsRef.current = connections;
   connectionModeRef.current = getConnectionMode;
@@ -2327,7 +2354,10 @@ function App() {
   useEffect(() => {
     const handleNotificationTap = (e: Event) => {
       const data = (e as CustomEvent).detail;
-      if (data?.sessionId) {
+      if (isUsageWarningTap(data)) {
+        setShowSettings(true);
+        requestAnimationFrame(() => document.getElementById('settings-usage')?.scrollIntoView());
+      } else if (data?.sessionId) {
         setActiveSessionId(data.sessionId);
       }
     };
@@ -2540,7 +2570,7 @@ function App() {
       if (!token) return;
       deviceTokenRef.current = token;
       for (const id of connectedIds) {
-        cmSendMessage(id, createRegisterDeviceToken(token, 'ios', pushPrefsRef.current));
+        cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
         tokenSentToRef.current.add(id);
       }
     };
@@ -2553,7 +2583,7 @@ function App() {
     if (!deviceTokenRef.current) return;
     for (const id of connectedIds) {
       if (!tokenSentToRef.current.has(id)) {
-        cmSendMessage(id, createRegisterDeviceToken(deviceTokenRef.current, 'ios', pushPrefsRef.current));
+        cmSendMessage(id, createRegisterDeviceToken(deviceTokenRef.current, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
         tokenSentToRef.current.add(id);
       }
     }
@@ -2590,7 +2620,7 @@ function App() {
       if (!token) return;
       for (const id of connectedIds) {
         try {
-          if (!cmSendMessage(id, createRegisterDeviceToken(token, 'ios', next))) {
+          if (!cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(next, usageCapabilitiesRef.current.get(id) === true)))) {
             console.warn(`[App] Could not send push preferences to ${id}`);
           }
         } catch (err) {
@@ -3282,7 +3312,7 @@ function App() {
         for (const id of connectedIds) {
           if (id === connectionId) continue;
           try {
-            const ok = cmSendMessage(id, createRegisterDeviceToken(token, 'ios', pushPrefsRef.current));
+            const ok = cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
             if (!ok) {
               console.warn(`[App] Could not re-register device token with ${id}`);
             }
@@ -3767,6 +3797,8 @@ function App() {
       <SettingsPanel
         open={showSettings}
         settings={settings}
+        usageMachines={usageMachines}
+        onUsageRefresh={(connectionId, profileId) => usageRef.current?.refresh(connectionId, profileId)}
         onClose={() => setShowSettings(false)}
         onChange={handleSettingsChange}
         onEnableSecurePush={

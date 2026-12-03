@@ -341,6 +341,7 @@ export interface AppSettings {
   /** Push when a turn ends on an API error such as a usage or rate limit
    *  (#1153). On by default; independent of "Turn complete". */
   readonly notifyTurnFailed: boolean;
+  readonly notifyUsageWarnings: boolean;
   readonly sound: boolean;
   readonly autoReconnect: boolean;
   readonly showTimestamps: boolean;
@@ -366,6 +367,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notifyTurnComplete: true,
   notifyHarnessDenied: true,
   notifyTurnFailed: true,
+  notifyUsageWarnings: true,
   sound: true,
   autoReconnect: true,
   showTimestamps: true,

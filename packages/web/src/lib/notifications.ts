@@ -16,6 +16,12 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { isNative } from './platform';
 
+export function foregroundUsageMarker(data: unknown): { route: 'usage' } | undefined {
+  return typeof data === 'object' && data !== null && 'kind' in data && data.kind === 'usage_warning'
+    ? { route: 'usage' }
+    : undefined;
+}
+
 let localPermissionGranted = false;
 let soundEnabled = true;
 /** Use timestamp-based IDs to avoid collisions across app restarts */
@@ -63,6 +69,12 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
       console.warn('[Notifications] Push registration failed:', err.error);
     });
 
+    await LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
+      if (action.notification.extra?.['route'] === 'usage') {
+        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail: { kind: 'usage_warning' } }));
+      }
+    });
+
     // Handle incoming push notifications (when app is in foreground)
     await PushNotifications.addListener('pushNotificationReceived', (notification) => {
       // Show as local notification since the app is in foreground
@@ -74,6 +86,7 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
               body: notification.body ?? 'Your agent needs attention',
               id: nextNotificationId(),
               schedule: { at: new Date() },
+              ...(foregroundUsageMarker(notification.data) ? { extra: foregroundUsageMarker(notification.data) } : {}),
               ...(soundEnabled ? { sound: 'default' } : {}),
             },
           ],

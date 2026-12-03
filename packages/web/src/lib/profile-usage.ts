@@ -1,0 +1,200 @@
+import {
+  createProfileUsageRefreshRequest,
+  createProfileUsageRequest,
+  hubSupport,
+} from '@remi/shared';
+import type {
+  HelloAckMessage,
+  ProfileUsageResponseMessage,
+  ProfileUsageRow,
+  ProfileUsageUpdateMessage,
+} from '@remi/shared/protocol.ts';
+
+export interface UsageMachine {
+  readonly connectionId: string;
+  readonly identity: string;
+  readonly label: string;
+  readonly hub: boolean;
+  readonly connected: boolean;
+  readonly subscribed: boolean;
+  readonly supported: boolean;
+  readonly unsupportedMessage?: string;
+  readonly profiles: readonly ProfileUsageRow[];
+  readonly pending: Readonly<Record<string, string>>;
+  readonly outcomes: Readonly<Record<string, string>>;
+  readonly attemptedAt: Readonly<Record<string, number>>;
+}
+
+type Entry = {
+  view: UsageMachine;
+  listId: string | null;
+  refresh: Map<string, string>;
+  subscribed: boolean;
+};
+type Send = (
+  connectionId: string,
+  message:
+    | ReturnType<typeof createProfileUsageRequest>
+    | ReturnType<typeof createProfileUsageRefreshRequest>,
+) => boolean;
+
+/** Tracks only the current connection epoch; responses from earlier epochs cannot update the view. */
+export class ProfileUsageState {
+  private readonly entries = new Map<string, Entry>();
+  private open = false;
+  private readonly send: Send;
+  private readonly changed: () => void;
+  constructor(send: Send, changed: () => void) {
+    this.send = send;
+    this.changed = changed;
+  }
+  all(): UsageMachine[] {
+    return [...this.entries.values()].map(({ view }) => view);
+  }
+
+  views(): UsageMachine[] {
+    const selected = new Map<string, UsageMachine>();
+    for (const item of this.all()) {
+      const previous = selected.get(item.identity);
+      const rank = (view: UsageMachine) => (view.connected ? 2 : 0) + (view.hub ? 1 : 0);
+      if (!previous || rank(item) > rank(previous)) selected.set(item.identity, item);
+    }
+    return [...selected.values()];
+  }
+  setOpen(open: boolean): void {
+    if (this.open === open) return;
+    this.open = open;
+    for (const entry of this.entries.values()) {
+      entry.refresh.clear();
+      entry.listId = null;
+      entry.subscribed = false;
+      entry.view = { ...entry.view, pending: {}, outcomes: {}, subscribed: false };
+      if (open && entry.view.connected && entry.view.supported) this.subscribe(entry);
+    }
+    this.changed();
+  }
+  hello(connectionId: string, ack: HelloAckMessage, fallbackLabel: string): void {
+    const support = hubSupport(ack, ['profile_usage']);
+    const identity = ack.machine?.id ?? connectionId;
+    const previous = this.entries.get(connectionId);
+    const profiles =
+      previous?.view.identity === identity && support.supported ? previous.view.profiles : [];
+    const entry: Entry = {
+      listId: null,
+      refresh: new Map(),
+      subscribed: false,
+      view: {
+        connectionId,
+        identity,
+        label: ack.machine?.name ?? fallbackLabel,
+        hub: ack.sessionId === null,
+        connected: true,
+        subscribed: false,
+        supported: support.supported,
+        profiles,
+        pending: {},
+        outcomes: {},
+        attemptedAt: previous?.view.identity === identity ? previous.view.attemptedAt : {},
+        ...(!support.supported && { unsupportedMessage: support.message }),
+      },
+    };
+    this.entries.set(connectionId, entry);
+    if (this.open && support.supported) this.subscribe(entry);
+    this.changed();
+  }
+  private subscribe(entry: Entry): void {
+    const request = createProfileUsageRequest();
+    if (this.send(entry.view.connectionId, request)) entry.listId = request.id;
+  }
+  disconnect(connectionId: string): void {
+    const entry = this.entries.get(connectionId);
+    if (!entry || !entry.view.connected) return;
+    entry.listId = null;
+    entry.subscribed = false;
+    entry.refresh.clear();
+    entry.view = { ...entry.view, connected: false, subscribed: false, pending: {}, outcomes: {} };
+    this.changed();
+  }
+  forget(connectionId: string): void {
+    if (this.entries.delete(connectionId)) this.changed();
+  }
+  refresh(connectionId: string, profileId: string): void {
+    const entry = this.entries.get(connectionId);
+    if (
+      !this.open ||
+      !entry?.view.connected ||
+      !entry.subscribed ||
+      entry.refresh.has(profileId) ||
+      Date.now() - (entry.view.attemptedAt[profileId] ?? 0) < 30000 ||
+      !entry.view.profiles.some((p) => p.id === profileId)
+    )
+      return;
+    const request = createProfileUsageRefreshRequest(profileId);
+    if (!this.send(connectionId, request)) return;
+    entry.refresh.set(profileId, request.id);
+    entry.view = {
+      ...entry.view,
+      attemptedAt: { ...entry.view.attemptedAt, [profileId]: Date.now() },
+      pending: { ...entry.view.pending, [profileId]: request.id },
+      outcomes: { ...entry.view.outcomes, [profileId]: '' },
+    };
+    this.changed();
+  }
+  receive(
+    connectionId: string,
+    message: ProfileUsageResponseMessage | ProfileUsageUpdateMessage,
+  ): void {
+    const entry = this.entries.get(connectionId);
+    if (!this.open || !entry?.view.connected || !entry.view.supported) return;
+    let outcomes = entry.view.outcomes;
+    if (message.type === 'profile_usage_response') {
+      if (message.requestId === entry.listId && !message.refresh) {
+        entry.listId = null;
+        entry.subscribed = true;
+      } else if (message.refresh && entry.refresh.get(message.refresh.id) === message.requestId) {
+        entry.refresh.delete(message.refresh.id);
+        outcomes = { ...outcomes, [message.refresh.id]: message.refresh.outcome };
+      } else return;
+    } else if (!entry.subscribed) return;
+    const ids = new Set(message.profiles.map((profile) => profile.id));
+    for (const id of entry.refresh.keys()) if (!ids.has(id)) entry.refresh.delete(id);
+    const pending = Object.fromEntries(entry.refresh);
+    outcomes = Object.fromEntries(Object.entries(outcomes).filter(([id]) => ids.has(id)));
+    entry.view = {
+      ...entry.view,
+      profiles: message.profiles,
+      subscribed: entry.subscribed,
+      pending,
+      outcomes,
+      attemptedAt: Object.fromEntries(
+        Object.entries(entry.view.attemptedAt).filter(([id]) => ids.has(id)),
+      ),
+    };
+    this.changed();
+  }
+  refuse(connectionId: string, requestId: string): void {
+    const entry = this.entries.get(connectionId);
+    if (!entry || (entry.listId !== requestId && ![...entry.refresh.values()].includes(requestId)))
+      return;
+    entry.listId = null;
+    entry.subscribed = false;
+    entry.refresh.clear();
+    entry.view = {
+      ...entry.view,
+      profiles: [],
+      subscribed: false,
+      pending: {},
+      outcomes: {},
+      supported: false,
+      unsupportedMessage: 'Profile usage is unavailable on this connection.',
+    };
+    this.changed();
+  }
+}
+
+/** Only the fixed warning kind opens Usage; no profile or action is inferred. */
+export function isUsageWarningTap(data: unknown): boolean {
+  return (
+    typeof data === 'object' && data !== null && 'kind' in data && data.kind === 'usage_warning'
+  );
+}
