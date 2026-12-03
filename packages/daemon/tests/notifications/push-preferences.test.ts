@@ -353,3 +353,16 @@ test('usage warnings require a literal explicit true while all older defaults su
     expect(wantsPush(entry('owned', prefs), 'turn_failed')).toBe(false);
   }
 });
+
+test('the ADR records shipping opt-in, copied collapse metadata, and mixed-version reads', async () => {
+  const adr = await Bun.file(
+    new URL(
+      '../../../../.context/decisions/0019-push-kind-mutability-asymmetry.md',
+      import.meta.url,
+    ),
+  ).text();
+  expect(adr).toContain('No shipped client sends `usageWarning` yet');
+  expect(adr).toContain('The legacy Worker copies the same opaque value');
+  expect(adr).toContain('`secure_push_usage_warning.json` sidecar');
+  expect(adr).toContain('An older daemon can still read and renew the base record');
+});
