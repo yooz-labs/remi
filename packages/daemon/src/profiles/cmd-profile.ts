@@ -7,7 +7,12 @@ import { CONFIG_PATH, parseConfigText } from '../config/config.ts';
 import { remiHome } from '../config/remi-home.ts';
 import { configWarnings } from './config-warnings.ts';
 import { checkLogin } from './login-check.ts';
-import { type Profile, type Profiles, parseProfiles } from './profile-config.ts';
+import {
+  type Profile,
+  type Profiles,
+  builtinProfileRoot,
+  parseProfiles,
+} from './profile-config.ts';
 import { profileLaunchEnvironment } from './profile-env.ts';
 
 interface IO {
@@ -57,7 +62,7 @@ function argsOptions(
   const switches = new Set<string>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
-    if (arg === '--claude' || arg === '--codex') {
+    if (arg === '--claude' || arg === '--codex' || arg === '--fresh') {
       if (switches.has(arg)) return undefined;
       switches.add(arg);
     } else if (['--label', '--expects', '--claude-dir', '--codex-dir', '--harness'].includes(arg)) {
@@ -70,25 +75,96 @@ function argsOptions(
   return { positional, values, switches };
 }
 
+const SHARED_ENTRIES = {
+  claude: {
+    files: ['CLAUDE.md', 'settings.json', 'history.jsonl'],
+    dirs: ['skills', 'plugins', 'hooks', 'plans', 'projects'],
+  },
+  codex: { files: ['AGENTS.md'], dirs: ['prompts'] },
+} as const;
+const SHARED_RECORD = '.remi-shared-entries.json';
+
+function eligible(name: Harness, entry: string): boolean {
+  try {
+    const stat = fs.lstatSync(path.join(builtinProfileRoot(name), entry));
+    return (SHARED_ENTRIES[name].files as readonly string[]).includes(entry)
+      ? stat.isFile()
+      : stat.isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function sharedReport(name: Harness, dir: string): string[] {
+  const entries: readonly string[] = [...SHARED_ENTRIES[name].files, ...SHARED_ENTRIES[name].dirs];
+  let recorded: string[] = [];
+  const lines: string[] = [];
+  try {
+    const record = path.join(dir, SHARED_RECORD);
+    if (!fs.lstatSync(record).isFile()) throw new Error('not a file');
+    const fd = fs.openSync(
+      record,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    try {
+      if (!fs.fstatSync(fd).isFile()) throw new Error('not a file');
+      const value: unknown = JSON.parse(fs.readFileSync(fd, 'utf8'));
+      if (
+        !Array.isArray(value) ||
+        value.some((item) => typeof item !== 'string' || !entries.includes(item)) ||
+        new Set(value).size !== value.length
+      )
+        throw new Error('invalid record');
+      recorded = value as string[];
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      lines.push(`shared ${name}: tracking record unreadable or invalid`);
+  }
+  for (const entry of entries) {
+    let healthy = false;
+    try {
+      const file = path.join(dir, entry);
+      healthy =
+        fs.lstatSync(file).isSymbolicLink() &&
+        path.resolve(dir, fs.readlinkSync(file)) === path.join(builtinProfileRoot(name), entry) &&
+        eligible(name, entry);
+    } catch {
+      /* Missing or inaccessible entries are not healthy. */
+    }
+    if (healthy) lines.push(`shared ${name}: ${entry}`);
+    else if (recorded.includes(entry)) lines.push(`shared ${name}: ${entry} (drift)`);
+  }
+  return lines;
+}
+
 function add(args: readonly string[], configPath: string, io: IO): number {
   const opts = argsOptions(args);
   if (!opts || opts.positional.length !== 1 || Object.hasOwn(opts.values, '--harness')) {
-    io.err('Usage: remi profile add <id> --label <text> [--claude] [--codex]');
+    io.err('Usage: remi profile add <id> [--label <text>] [--claude] [--codex] [--fresh]');
     return 1;
   }
   const id = opts.positional[0] as string;
-  const label = opts.values['--label'];
+  const label = opts.values['--label'] ?? id;
   const expects = opts.values['--expects'] ?? 'subscription';
   const harnesses = (['claude', 'codex'] as const).filter(
     (name) => opts.switches.has(`--${name}`) || opts.values[`--${name}-dir`] !== undefined,
   );
-  if (!label || !harnesses.length || !['subscription', 'api_key'].includes(expects)) {
+  if (
+    !harnesses.length ||
+    !['subscription', 'api_key'].includes(expects) ||
+    (opts.switches.has('--fresh') &&
+      harnesses.every((name) => opts.values[`--${name}-dir`] !== undefined))
+  ) {
     io.err(
-      !label
-        ? 'The --label option is required.'
-        : !harnesses.length
-          ? 'Select --claude or --codex.'
-          : 'The --expects option must be subscription or api_key.',
+      !harnesses.length
+        ? 'Select --claude or --codex.'
+        : !['subscription', 'api_key'].includes(expects)
+          ? 'The --expects option must be subscription or api_key.'
+          : '--fresh requires a generated harness directory.',
     );
     return 1;
   }
@@ -102,6 +178,7 @@ function add(args: readonly string[], configPath: string, io: IO): number {
   let lockFd: number | undefined;
   let temporary: string | undefined;
   const created: string[] = [];
+  const createdFiles: string[] = [];
   let createdParent: string | undefined;
   let parent: string | undefined;
   try {
@@ -162,9 +239,23 @@ function add(args: readonly string[], configPath: string, io: IO): number {
           );
           return 1;
         }
-      } else if (fs.existsSync(dir) && fs.readdirSync(dir).length) {
+      } else if (
+        fs.existsSync(dir) ||
+        (() => {
+          try {
+            fs.lstatSync(dir);
+            return true;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+            throw error;
+          }
+        })()
+      ) {
+        const stat = fs.lstatSync(dir);
+        if (!opts.switches.has('--fresh') && stat.isDirectory() && fs.readdirSync(dir).length === 0)
+          continue;
         io.err(
-          `The directory ${dir} already exists and is not empty. Adopt it with --claude-dir or --codex-dir, or delete it.`,
+          `The directory ${dir} is occupied. Adopt it with --claude-dir or --codex-dir, or choose another id.`,
         );
         return 1;
       }
@@ -182,13 +273,39 @@ function add(args: readonly string[], configPath: string, io: IO): number {
     for (const name of harnesses) {
       if (opts.values[`--${name}-dir`] === undefined) {
         const dir = profile[name]?.dir as string;
-        const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const fresh = opts.switches.has('--fresh');
+        const creationRoot = fresh ? path.dirname(dir) : dir;
+        const first = fs.mkdirSync(creationRoot, { recursive: true, mode: 0o700 });
         if (first) {
-          let current = dir;
+          let current = creationRoot;
           while (current.startsWith(first)) {
             created.push(current);
             if (current === first) break;
             current = path.dirname(current);
+          }
+        }
+        if (fresh) {
+          fs.mkdirSync(dir, { mode: 0o700 });
+          created.push(dir);
+        } else {
+          const linked: string[] = [];
+          for (const entry of [...SHARED_ENTRIES[name].files, ...SHARED_ENTRIES[name].dirs]) {
+            if (!eligible(name, entry)) continue;
+            const link = path.join(dir, entry);
+            fs.symlinkSync(path.join(builtinProfileRoot(name), entry), link);
+            createdFiles.push(link);
+            linked.push(entry);
+          }
+          if (linked.length) {
+            const record = path.join(dir, SHARED_RECORD);
+            const recordFd = fs.openSync(record, 'wx', 0o600);
+            createdFiles.push(record);
+            try {
+              fs.fchmodSync(recordFd, 0o600);
+              fs.writeFileSync(recordFd, JSON.stringify(linked));
+            } finally {
+              fs.closeSync(recordFd);
+            }
           }
         }
       }
@@ -196,6 +313,7 @@ function add(args: readonly string[], configPath: string, io: IO): number {
     fs.renameSync(temporary, destination);
     temporary = undefined;
     created.length = 0;
+    createdFiles.length = 0;
     io.out(`Run remi profile login ${id}`);
     return 0;
   } catch (error) {
@@ -216,7 +334,12 @@ function add(args: readonly string[], configPath: string, io: IO): number {
         fs.unlinkSync(temporary);
       } catch {}
     }
-    for (const dir of created) {
+    for (const file of createdFiles.reverse()) {
+      try {
+        fs.unlinkSync(file);
+      } catch {}
+    }
+    for (const dir of created.sort((a, b) => b.length - a.length)) {
       try {
         fs.rmdirSync(dir);
       } catch {}
@@ -353,6 +476,8 @@ export async function runProfileCommand(
     for (const name of ['claude', 'codex'] as const)
       if (profile[name])
         io.out(`${name}: dir = ${profile[name]?.dir}, expects = ${profile[name]?.expects}`);
+    for (const name of ['claude', 'codex'] as const)
+      if (profile[name]) for (const line of sharedReport(name, profile[name].dir)) io.out(line);
     for (const line of await statuses(id, profile, cwd)) io.out(line);
     if (profile.claude) {
       for (const warning of configWarnings({

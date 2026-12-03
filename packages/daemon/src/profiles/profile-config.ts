@@ -38,6 +38,10 @@ export type Profiles =
       readonly notices: readonly string[];
     };
 
+export function builtinProfileRoot(name: 'claude' | 'codex'): string {
+  return path.resolve(os.homedir(), `.${name}`);
+}
+
 export const DEFAULT_USAGE_THRESHOLDS = Object.freeze({ warn: 90, offer: 95 });
 const LATER = new Set(['continuation_target']);
 
@@ -317,7 +321,7 @@ export function parseProfiles(raw: unknown): Profiles {
           try {
             [comparedDir, builtInDir] = missingBuiltinAliases(
               compared,
-              comparisonPath(path.resolve(os.homedir(), `.${builtin}`)),
+              comparisonPath(builtinProfileRoot(builtin)),
               homeCaseInsensitive,
             );
           } catch {
