@@ -15,6 +15,9 @@ struct PairingScreen: View {
     let onCancelPairing: (UUID) -> Void
     let publicIdentity: PublicClientIdentity?
     let machineStates: [MachineState]
+    /// The refusal for a secure address that is already saved, checked before submitting so the
+    /// sheet stays open and shows it (#1641).
+    let secureAddressConflict: (MachineEndpoint) -> String?
 
     @State private var draft = AddMachineDraft()
     @State private var showingScanner = false
@@ -27,9 +30,11 @@ struct PairingScreen: View {
         draft: AddMachineDraft? = nil,
         pairingAttempts: [PairingAttemptState] = [],
         onCancelPairing: @escaping (UUID) -> Void = { _ in },
+        secureAddressConflict: @escaping (MachineEndpoint) -> String? = { _ in nil },
         onAddMachine: @escaping (AddMachineRequest) -> UUID? = { _ in nil }
     ) {
         self.publicIdentity = publicIdentity
+        self.secureAddressConflict = secureAddressConflict
         self.machineStates = machineStates
         self.onAddMachine = onAddMachine
         self.pairingAttempts = pairingAttempts
@@ -69,13 +74,18 @@ struct PairingScreen: View {
                 .labelsHidden()
 
                 if draft.mode == .direct {
-                    TextField("Host or IP address", text: $draft.host)
+                    TextField(draft.secureTransport ? "Certificate hostname or IP address" : "Host or IP address", text: $draft.host)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .keyboardType(.URL)
                         .submitLabel(.go)
                         .onSubmit(addMachine)
                     TextField("Port", value: $draft.port, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
+                    Toggle(isOn: $draft.secureTransport) {
+                        Label("Secure connection (WSS)", systemImage: draft.secureTransport ? "lock.fill" : "lock.open")
+                    }
+                    .accessibilityHint("Saves a separate secure machine entry that uses only wss:// with normal certificate checks")
                 } else if draft.mode == .pairingCode {
                     TextField("remi://pair#…", text: $draft.pairingCode)
                         .textInputAutocapitalization(.never)
@@ -96,7 +106,16 @@ struct PairingScreen: View {
                         .onSubmit(addMachine)
                 }
 
-                if let issue = draft.submissionIssue ?? draft.validationIssue {
+                if draft.secureHostRejected {
+                    Label("Enter an IP address or DNS name that matches the machine's certificate.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if draft.secureLoopbackRejected {
+                    Label(AddMachineDraft.secureLoopbackMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if let refusal = draft.secureRefusal {
+                    Label(refusal, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if let issue = draft.submissionIssue ?? draft.validationIssue {
                     Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                 }
@@ -118,7 +137,9 @@ struct PairingScreen: View {
             } header: {
                 Text("Other connection methods")
             } footer: {
-                if draft.mode == .direct {
+                if draft.mode == .direct && draft.secureTransport {
+                    Text("For a machine with Remi's TLS listener. Enter the exact name on its certificate, such as its Tailscale MagicDNS name. The certificate must be trusted by this phone; Remi does not pin it and never falls back to an unencrypted route. This is saved as a separate machine entry.")
+                } else if draft.mode == .direct {
                     Text("Use 127.0.0.1 in the simulator. A physical phone needs an address reachable through the machine’s configured LAN, VPN, or Tailscale bind. Direct traffic is not encrypted by Remi.")
                 } else if draft.mode == .relay {
                     Text("Run remi pair --relay on the machine and paste its token. Compare the fingerprint in the terminal before approving.")
@@ -165,6 +186,7 @@ struct PairingScreen: View {
         .onChange(of: draft.mode) { _, _ in added = false }
         .onChange(of: draft.host) { _, _ in added = false }
         .onChange(of: draft.port) { _, _ in added = false }
+        .onChange(of: draft.secureTransport) { _, _ in added = false }
         .onChange(of: draft.pairingCode) { _, _ in added = false }
         .onDisappear { if let attemptID { onCancelPairing(attemptID) } }
         .onChange(of: draft.relayToken) { _, _ in added = false }
@@ -180,6 +202,10 @@ struct PairingScreen: View {
 
     private func addMachine() {
         guard let request = draft.makeRequest(proposedLabel: UIDevice.current.name, fallbackLabel: "iPhone") else { return }
+        if case .endpoint(let endpoint) = request, endpoint.secure, let refusal = secureAddressConflict(endpoint) {
+            draft.refuseSecureEndpoint(refusal)
+            return
+        }
         attemptID = onAddMachine(request)
         added = true
     }
@@ -205,7 +231,7 @@ private struct PairingAccessNotice: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                Label("Direct connections are not encrypted by Remi. Use a trusted network, VPN, or SSH tunnel.", systemImage: "lock.open")
+                Label("Plain direct connections are not encrypted by Remi. Use a trusted network, VPN, or SSH tunnel, or a secure (WSS) connection to a machine with TLS.", systemImage: "lock.open")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

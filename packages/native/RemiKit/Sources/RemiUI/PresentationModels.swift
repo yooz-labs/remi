@@ -261,7 +261,23 @@ public struct RemiSessionProfileBadge: Sendable, Equatable {
 }
 
 public enum RemiMachineReachability: Sendable, Equatable { case connected, connecting, unreachable, waitingForApproval }
-public enum RemiTransport: String, Sendable, Equatable { case local, direct, relay }
+public enum RemiTransport: String, Sendable, Equatable {
+    case local, direct, relay
+    /// A separately saved secure (WSS) entry (#1641): only `wss://`, with normal OS certificate checks.
+    case secure
+
+    /// How a phone machine row labels its entry. A secure entry is never shown as plain direct.
+    public static func of(_ machine: MachineState) -> RemiTransport {
+        if machine.isSecureProfile { return .secure }
+        if machine.endpoint.relayPin != nil { return .relay }
+        return machine.endpoint.host == "127.0.0.1" ? .local : .direct
+    }
+
+    /// The short label a machine row shows.
+    public var badgeTitle: String {
+        self == .secure ? "Secure (WSS)" : rawValue.uppercased()
+    }
+}
 
 public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
     public let id: String

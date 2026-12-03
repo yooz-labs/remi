@@ -87,6 +87,17 @@ struct MachinesSection: View {
             if showsTitle {
                 Text("Machines").font(.title2.weight(.bold))
             }
+            if machines.isEmpty {
+                ContentUnavailableView {
+                    Label("No machines", systemImage: "desktopcomputer")
+                } description: {
+                    Text("Add a machine to see its sessions and answer the moments that need you.")
+                } actions: {
+                    Button("Add machine", systemImage: "desktopcomputer.and.arrow.down", action: onPairAgain)
+                        .buttonStyle(.glass)
+                }
+                .frame(maxWidth: .infinity)
+            }
             ForEach(machines) { machine in
                 let state = states.first { $0.id == machine.id }
                 PhoneMachineManagementRow(
@@ -125,7 +136,7 @@ struct MachinesSection: View {
                             status: state.status,
                             isRelay: state.endpoint.relayPin != nil
                         ),
-                        onRetry: { onRetryConnection(state.endpoint) },
+                        onRetry: state.allowsConnectionRetry ? { onRetryConnection(state.endpoint) } : nil,
                         onPairAgain: onPairAgain
                     )
                 }
@@ -192,7 +203,8 @@ private struct PhoneMachineProfilesLink<Destination: View>: View {
 struct PhoneMachineRecoveryHelp: View {
     let machineName: String
     let state: RemiMachineRecoveryState
-    let onRetry: () -> Void
+    /// Nil when a retry cannot help, such as a secure entry for this device's own address.
+    let onRetry: (() -> Void)?
     let onPairAgain: () -> Void
 
     var body: some View {
@@ -201,7 +213,7 @@ struct PhoneMachineRecoveryHelp: View {
             recoveryCard(
                 title: "Machine offline",
                 detail: "Remi is not connected to \(machineName).",
-                actionTitle: "Retry connection",
+                actionTitle: onRetry == nil ? nil : "Retry connection",
                 systemImage: "arrow.clockwise",
                 action: onRetry
             )
@@ -209,7 +221,7 @@ struct PhoneMachineRecoveryHelp: View {
             recoveryCard(
                 title: "Machine unavailable",
                 detail: reason ?? "Remi could not connect to \(machineName).",
-                actionTitle: "Retry connection",
+                actionTitle: onRetry == nil ? nil : "Retry connection",
                 systemImage: "arrow.clockwise",
                 action: onRetry
             )
@@ -312,16 +324,20 @@ struct PhoneMachineManagementRow: View {
 
             Menu {
                 if let state {
+                    // A secure entry offers only the choices its own wss:// routes can use (#1641).
                     Picker("Connection layer", selection: Binding(
                         get: { state.connectionPreference },
                         set: { onSetConnectionPreference(state.endpoint, $0) }
                     )) {
-                        ForEach(MachineConnectionPreference.allCases) { preference in
+                        ForEach(state.applicableConnectionPreferences) { preference in
                             Text(preference.title).tag(preference)
                         }
                     }
                     Divider()
-                    Text("Active: \(state.activeConnectionLayer?.title ?? "Not connected")")
+                    if state.isSecureProfile {
+                        Label("Secure (WSS) only", systemImage: "lock.fill")
+                    }
+                    Text("Active: \(activeText(state))")
                     if let attempted = state.attemptedConnectionLayer { Text("Attempting: \(attempted.title)") }
                     if let progress = state.recoveryProgress { Text(progress.message) }
                 }
@@ -356,8 +372,14 @@ struct PhoneMachineManagementRow: View {
         }
     }
 
+    private func activeText(_ state: MachineState) -> String {
+        guard let layer = state.activeConnectionLayer else { return "Not connected" }
+        return state.isSecureProfile ? "Secure (WSS) over \(layer.title)" : layer.title
+    }
+
     private func canRetryConnection(_ state: MachineState) -> Bool {
-        state.sessionConnectionIssue != nil || state.recoveryProgress?.allowsRetry == true || RemiMachineRecoveryState.resolve(
+        guard state.allowsConnectionRetry else { return false }
+        return state.sessionConnectionIssue != nil || state.recoveryProgress?.allowsRetry == true || RemiMachineRecoveryState.resolve(
             status: state.status,
             isRelay: state.endpoint.relayPin != nil
         ).allowsConnectionRetry

@@ -1,6 +1,7 @@
 import RemiKit
 import RemiUI
 import SwiftUI
+import UIKit
 
 /// A sheet the shell presents over any destination.
 enum PhoneShellSheet: Identifiable {
@@ -48,6 +49,8 @@ struct PhoneLiveRootView: View {
     @State private var relayNotifications = NativeRelayNotifications.shared
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var confirmingSecureSetAside = false
     @SceneStorage("remi.phone.sidebarChoice") private var sidebarChoiceStorage = ""
     /// The shell root's width. Until its first geometry pass, an unchosen sidebar uses the narrow default.
     @State private var measuredWindowWidth: CGFloat?
@@ -107,6 +110,29 @@ struct PhoneLiveRootView: View {
                 .padding(.vertical, RemiTheme.Spacing.xs)
                 .background(.bar)
             }
+            if let issue = store.secureProfileIssue {
+                // A file read failure leaves secure entries unconnected; a save failure is retried (#1641).
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                        .font(.footnote)
+                    if store.secureProfileRecoveryAvailable {
+                        Button("Remove saved secure connections", role: .destructive) { confirmingSecureSetAside = true }
+                            .font(.footnote)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .background(.bar)
+                .confirmationDialog("Remove saved secure connections?", isPresented: $confirmingSecureSetAside,
+                                    titleVisibility: .visible) {
+                    Button("Remove saved secure connections", role: .destructive) {
+                        store.setAsideUnreadableSecureProfiles(from: .shared)
+                    }
+                } message: {
+                    Text("The unreadable file is moved aside, unchanged, inside Remi's app data. Remi starts with no secure connections; add those machines again. Plain connections are not affected.")
+                }
+            }
         }
         .onChange(of: layoutMode, initial: true) { _, mode in
             shell.layoutModeChanged(to: mode)
@@ -130,6 +156,19 @@ struct PhoneLiveRootView: View {
         .onChange(of: store.persistableProfiles) { _, profiles in
             MachineConfigurationStore.shared.saveProfiles(profiles)
             relayNotifications.reconcileEndpoints()
+        }
+        // Secure (WSS) profiles live in their own file, read before any of them is dialed and
+        // never written through the legacy store (#1641).
+        .task { store.reconcileSecureProfiles(from: .shared) }
+        // Retries a failed read (for example before first unlock) and any unsaved change.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.reconcileSecureProfiles(from: .shared) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            store.reconcileSecureProfiles(from: .shared)
+        }
+        .onChange(of: store.secureProfileRecords) { _, _ in
+            store.persistSecureProfiles()
         }
         .onChange(of: relayNotifications.presentsRelayNotification, initial: true) { _, presents in
             if presents {
@@ -551,6 +590,7 @@ struct PhoneLiveRootView: View {
                 machineStates: store.machines,
                 pairingAttempts: store.pairingAttempts,
                 onCancelPairing: store.cancelPairing,
+                secureAddressConflict: secureAddressConflict,
                 onAddMachine: addMachine
             )
             .toolbar {
@@ -583,8 +623,7 @@ struct PhoneLiveRootView: View {
                 name: machine.displayName,
                 address: machine.endpoint.displayAddress,
                 reachability: reachability(machine.status),
-                transport: machine.endpoint.relayPin != nil ? .relay :
-                    machine.endpoint.host == "127.0.0.1" ? .local : .direct,
+                transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
                 openQuestionCount: machine.questions.count
             )
@@ -881,10 +920,18 @@ struct PhoneLiveRootView: View {
             // Same reason as a paired machine: do not let a filter hide the new one.
             shell.clearFilter()
             relayNotifications.machineWillChange(endpoint)
+            if endpoint.secure { store.reconcileSecureProfiles(from: .shared) }
             store.addMachine(endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+            store.persistSecureProfiles()
             return nil
         }
+    }
+
+    /// Read after the secure file is reconciled, so an entry another process saved counts too.
+    private func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        store.reconcileSecureProfiles(from: .shared)
+        return store.secureAddressConflict(endpoint)
     }
 
     private func removeMachine(_ machineID: String) {
@@ -892,6 +939,7 @@ struct PhoneLiveRootView: View {
         relayNotifications.machineWillChange(machine.endpoint)
         if store.removeMachine(machine.endpoint) { relayNotifications.didForget(machine.endpoint) }
         MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+        store.persistSecureProfiles()
     }
 
     private func createSession(
