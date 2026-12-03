@@ -98,9 +98,26 @@ function mailAt(dir: number): Mail | undefined {
     return raw as Mail;
 }
 
-/** Local runtime mailbox. All state changes use a stable lock outside the replaceable session dir. */
+/** A stable parent lock serializes operations and directory retirement without splitting an inode. */
 export class UsageRefreshMailbox {
   constructor(private readonly home: string) {}
+
+  private inSessions<T>(
+    sessionId: string,
+    create: boolean,
+    action: (dir: number) => T,
+  ): T | undefined {
+    if (!UUID.test(sessionId)) return;
+    return withUsageDirectory(this.home, ['profile-usage'], (root) =>
+      withUsageChild(root, 'sessions', create, (sessions) =>
+        withUsageLock(sessions, 'refresh-mailboxes', () => action(sessions)),
+      ),
+    );
+  }
+
+  private part(sessionId: string, harness: RefreshOwner['harness']): string {
+    return harness === 'claude' ? `refresh-${sessionId}` : sessionId;
+  }
 
   private inSession<T>(
     sessionId: string,
@@ -108,18 +125,8 @@ export class UsageRefreshMailbox {
     create: boolean,
     action: (dir: number) => T,
   ): T | undefined {
-    if (!UUID.test(sessionId)) return;
-    return withUsageDirectory(this.home, ['profile-usage'], (root) =>
-      withUsageChild(root, 'sessions', create, (sessions) =>
-        withUsageLock(sessions, `refresh-${sessionId}`, () =>
-          withUsageChild(
-            sessions,
-            harness === 'claude' ? `refresh-${sessionId}` : sessionId,
-            create,
-            action,
-          ),
-        ),
-      ),
+    return this.inSessions(sessionId, create, (sessions) =>
+      withUsageChild(sessions, this.part(sessionId, harness), create, action),
     );
   }
 
@@ -136,13 +143,21 @@ export class UsageRefreshMailbox {
     });
   }
   retire(owner: RefreshOwner): void {
-    this.inSession(owner.sessionId, owner.harness, false, (dir) => {
-      const current = ownerAt(dir);
-      if (!current || !same(current.owner, owner)) return;
-      removeUsageFile(dir, ownerFile);
-      removeUsageFile(dir, requestFile);
+    this.inSessions(owner.sessionId, false, (sessions) => {
+      const part = this.part(owner.sessionId, owner.harness);
+      const retired = withUsageChild(sessions, part, false, (dir) => {
+        const current = ownerAt(dir);
+        if (!current || !same(current.owner, owner)) return false;
+        removeUsageFile(dir, requestFile);
+        removeUsageFile(dir, ownerFile);
+        return true;
+      });
+      if (!retired) return;
+      if (owner.harness === 'claude') removeUsageFile(sessions, part, true);
+      removeUsageFile(sessions, `.lock-refresh-${owner.sessionId}`);
     });
   }
+
   candidate(sessionId: string, harness: RefreshOwner['harness']): OwnerRecord | undefined {
     return this.inSession(sessionId, harness, false, ownerAt);
   }

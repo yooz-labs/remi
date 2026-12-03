@@ -1446,6 +1446,12 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // launch filled in separately; every session has an entry, a session with no
 // hook server just has nothing held.
 const harnessSessions: Map<UUID, HarnessSession> = new Map();
+const usageRefreshClosers = new Map<UUID, () => void>();
+function disposeUsageRefresh(sessionId: UUID): void {
+  const close = usageRefreshClosers.get(sessionId);
+  usageRefreshClosers.delete(sessionId);
+  close?.();
+}
 // Keep-awake (#1773): the glue, the creation condition and the registry hooks
 // live in power/awake-wiring.ts, which the wiring tests import.
 const awakeWiring = new AwakeWiring({
@@ -1693,6 +1699,7 @@ const sessionRegistry = new SessionRegistry(
       // QuestionPresenceTracker (#920): a stale entry would make
       // `isPromptCurrent` resolve against a dead session's last-observed PTY
       // state instead of falling back to "no tracker".
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       // Drop the per-session APNS dispatcher (#585, P7).
       sessionNotifiers.delete(sessionId);
@@ -2354,6 +2361,7 @@ async function createNewSession(
     } catch {
       logError('[SessionSetup] cleanup failed');
     } finally {
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       sessionNotifiers.delete(sessionId);
     }
@@ -2627,8 +2635,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
   const tick = (): void => {
     try {
       if (harnessSessions.get(id) !== session) {
-        clearInterval(timer);
-        if (published) usageMailbox.retire(published);
+        disposeUsageRefresh(id);
         return;
       }
       const billing = session.usage?.billing?.();
@@ -2704,6 +2711,18 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
   };
   const timer = setInterval(tick, 1000);
   timer.unref();
+  usageRefreshClosers.set(id, () => {
+    clearInterval(timer);
+    const owner = published;
+    published = undefined;
+    if (owner) {
+      try {
+        usageMailbox.retire(owner);
+      } catch (error) {
+        logUsageFailure(error);
+      }
+    }
+  });
 }
 
 function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
@@ -4054,7 +4073,8 @@ async function performCleanup(): Promise<void> {
   // no-op. Before, cleanup cleared binderClosers and left the gate, tracker
   // and turn-filter maps.
   awakeWiring.disposeAll();
-  for (const session of harnessSessions.values()) {
+  for (const [id, session] of harnessSessions) {
+    disposeUsageRefresh(id);
     session.dispose();
   }
   // The disposals above dismissed their cards through the retired runtimes (#1200, B3).

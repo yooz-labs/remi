@@ -239,3 +239,23 @@ test('rediscovery only reparses policy when its file signature changes', () => {
   expect(policy()).toBe(policy());
   expect(reads).toBe(2);
 });
+
+test('disposing the current owner removes the mailbox directory and per-session lock', () => {
+  const { root, mailbox, owner } = fixture();
+  const claude = { ...owner, harness: 'claude' as const };
+  const sessions = path.join(root, 'profile-usage', 'sessions');
+  const dir = path.join(sessions, `refresh-${claude.sessionId}`);
+  const lock = path.join(sessions, `.lock-refresh-${claude.sessionId}`);
+  mailbox.publish(claude, Date.now());
+  expect(fs.existsSync(dir)).toBe(true);
+  // An in-place upgrade from the preceding P3B implementation can have this lock.
+  fs.writeFileSync(lock, '', { mode: 0o600 });
+  expect(mailbox.enqueue(claude, refreshNonce(), Date.now() + 3000)).toBe(true);
+  mailbox.retire({ ...claude, epoch: refreshNonce() });
+  expect(fs.existsSync(dir)).toBe(true);
+  expect(fs.existsSync(lock)).toBe(true);
+  mailbox.retire(claude);
+  expect(mailbox.candidate(claude.sessionId, 'claude')).toBeUndefined();
+  expect(fs.existsSync(dir)).toBe(false);
+  expect(fs.existsSync(lock)).toBe(false);
+});

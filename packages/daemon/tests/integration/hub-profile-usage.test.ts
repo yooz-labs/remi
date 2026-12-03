@@ -374,6 +374,18 @@ exec 3<&0
     expect(reads - base).toBe(2);
     expect(primary(timed)).toEqual(primary(beforeTimeout));
     expect(row(timed, 'default')?.refreshedAt).toBe(row(beforeTimeout, 'default')?.refreshedAt);
+    const retiring = live.listLive().find((entry) => entry.pid === claudeChildren[0]?.pid);
+    if (!retiring || !claudeChildren[0]) throw new Error('missing owned Claude process');
+    const retiringDir = path.join(
+      directory,
+      'profile-usage',
+      'sessions',
+      `refresh-${retiring.sessionId}`,
+    );
+    expect(fs.existsSync(retiringDir)).toBe(true);
+    claudeChildren[0].kill();
+    await claudeChildren[0].exited;
+    expect(fs.existsSync(retiringDir)).toBe(false);
     console.log(
       `Explicit reads: duplicate pair 1, no live 0, Claude reread 0, timeout 1; timeout ${elapsed} ms`,
     );
