@@ -22,10 +22,19 @@ function fixture() {
   const sent: { id: string; message: ProtocolMessage }[] = [];
   let profiles = parseProfiles(undefined);
   const failures: unknown[] = [];
+  const reads = { policy: 0, candidates: 0 };
   const handler = createProfileUsageHandlers({
-    profiles: () => profiles,
+    profiles: () => {
+      reads.policy++;
+      return profiles;
+    },
     store: () => store,
     refresh: () => refresh,
+    candidates: (current) => {
+      expect(current).toBe(profiles);
+      reads.candidates++;
+      return new Map();
+    },
     logFailure: (error) => failures.push(error),
     send: (id, message) => {
       sent.push({ id, message });
@@ -36,7 +45,7 @@ function fixture() {
     profiles = parseProfiles(raw);
   }
   const spec = (id: string, expects = 'subscription') => ({ expects, dir: path.join(root, id) });
-  return { root, store, handler, sent, setProfiles, spec, failures };
+  return { root, store, handler, sent, setProfiles, spec, failures, reads };
 }
 
 test('usage response and unicast replacement obey current visibility and recheck after refresh', async () => {
@@ -246,6 +255,32 @@ test('a corrupt row is isolated and bad policy refuses a request without broadca
       details: { requestId: refreshId },
     });
     expect(failures).toHaveLength(1);
+  } finally {
+    handler.forget(client);
+  }
+});
+
+test('one profile snapshot reads policy and groups candidates once at any row count', () => {
+  const { handler, reads, setProfiles, spec, sent } = fixture();
+  const client = generateId();
+  try {
+    for (const count of [1, 8, 32]) {
+      setProfiles(
+        Object.fromEntries(
+          Array.from({ length: count }, (_, i) => [
+            `work-${i}`,
+            { label: 'Work', claude: spec(`work-${i}`) },
+          ]),
+        ),
+      );
+      reads.policy = 0;
+      reads.candidates = 0;
+      handler.onProfileUsageRequest(client, generateId(), () => true);
+      expect(reads).toEqual({ policy: 1, candidates: 1 });
+      const response = sent.at(-1)?.message;
+      if (response?.type !== 'profile_usage_response') throw new Error('missing usage response');
+      expect(response.profiles).toHaveLength(count + 1);
+    }
   } finally {
     handler.forget(client);
   }

@@ -12,7 +12,11 @@ import {
   type Profile,
   type Profiles,
 } from '../../profiles/profile-config.ts';
-import type { UsageRefresh } from '../../profiles/usage-refresh.ts';
+import {
+  type RefreshCandidate,
+  type UsageRefresh,
+  selectCodexRefresh,
+} from '../../profiles/usage-refresh.ts';
 import type { UsageStore } from '../../profiles/usage-store.ts';
 import { isProfileHidden } from '../../profiles/visibility.ts';
 import type { SendToConnection } from './trivial-events.ts';
@@ -20,7 +24,7 @@ import type { SendToConnection } from './trivial-events.ts';
 type Store = UsageStore;
 type CodexWindow = NonNullable<NonNullable<ReturnType<Store['read']>['codex']>['primary']>;
 type Observation = ReturnType<Store['readForProfile']>;
-type Refresher = Pick<UsageRefresh, 'plan' | 'refresh'>;
+type Refresher = Pick<UsageRefresh, 'refresh'>;
 type Source = ProfileUsageWindow['source'];
 
 function codexWindow(
@@ -118,7 +122,7 @@ function visibleEntries(profiles: Profiles): [string, Profile | undefined][] {
 
 function projectRow(
   store: Store,
-  refresher: Refresher,
+  candidates: readonly RefreshCandidate[],
   id: string,
   entry: Profile | undefined,
   account: { same: string[]; compared: boolean } | undefined,
@@ -128,8 +132,8 @@ function projectRow(
   const { windows, buckets } = usageWindows(observation);
   const subscription = codexSubscription(observation, entry);
   const claudeObserved = observation.claude.availability === 'observed';
-  const plan = refresher.plan(id, subscription, claudeObserved);
-  const refreshSource: Source | null = plan.codex
+  const codexOwner = selectCodexRefresh(candidates);
+  const refreshSource: Source | null = codexOwner
     ? 'codex'
     : claudeObserved
       ? 'claude'
@@ -137,7 +141,7 @@ function projectRow(
         ? 'codex'
         : null;
   const billing =
-    subscription || plan.codex || entry?.claude?.expects === 'subscription' || claudeObserved
+    subscription || codexOwner || entry?.claude?.expects === 'subscription' || claudeObserved
       ? 'subscription'
       : observation.claude.billing === 'per_request' || observation.codex.billing === 'per_request'
         ? 'api_key'
@@ -174,6 +178,10 @@ export function createProfileUsageHandlers(deps: {
   profiles: () => Profiles;
   store: () => Store;
   refresh: () => Refresher;
+  candidates: (
+    profiles: Profiles,
+    onError: (error: unknown) => void,
+  ) => ReadonlyMap<string, readonly RefreshCandidate[]>;
   send: SendToConnection;
   logFailure?: (error: unknown) => void;
 }) {
@@ -200,14 +208,14 @@ export function createProfileUsageHandlers(deps: {
     try {
       const entries = visibleEntries(profiles);
       const store = deps.store();
-      const refresh = deps.refresh();
+      const candidates = deps.candidates(profiles, report);
       const accounts = store.compareVisibleCodex(
         entries.filter(([, entry]) => entry?.codex?.expects !== 'api_key').map(([id]) => id),
         report,
       );
       return entries.flatMap(([id, entry]) => {
         try {
-          return [projectRow(store, refresh, id, entry, accounts.get(id))];
+          return [projectRow(store, candidates.get(id) ?? [], id, entry, accounts.get(id))];
         } catch (error) {
           report(error);
           return [];

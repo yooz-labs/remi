@@ -1114,7 +1114,7 @@ import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
 import { checkLogin } from './profiles/login-check.ts';
-import type { Profile } from './profiles/profile-config.ts';
+import type { Profile, Profiles } from './profiles/profile-config.ts';
 import { profileLaunchEnvironment } from './profiles/profile-env.ts';
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -1135,7 +1135,11 @@ import {
   UsageRefreshMailbox,
   refreshNonce,
 } from './profiles/usage-refresh-mailbox.ts';
-import { type RefreshCandidate, UsageRefresh } from './profiles/usage-refresh.ts';
+import {
+  type RefreshCandidate,
+  UsageRefresh,
+  createRefreshDiscoveryPolicy,
+} from './profiles/usage-refresh.ts';
 import { UsageStore } from './profiles/usage-store.ts';
 import { isProfileHidden, visibleProfileRoots } from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
@@ -2562,37 +2566,57 @@ function getProfileUsageRefresh(): UsageRefresh {
   return profileUsageRefresh;
 }
 
-function usageCandidates(profile: string): RefreshCandidate[] {
-  const profiles = currentProfilesStrict();
-  if ('error' in profiles || isProfileHidden(profile, profiles)) return [];
-  const sidecar = remoteProfileSidecar();
-  return liveSessionsRegistry.listLive().flatMap((live) => {
-    const harness = live.harness ?? 'claude';
-    if (
-      (harness !== 'codex' && harness !== 'claude') ||
-      !live.notificationRuntime ||
-      !claudeChildLooksAlive(live)
-    )
-      return [];
-    const record = sessionStore.findByRemiSessionId(live.sessionId as UUID);
-    if (!record || record.exitedAt !== null) return [];
-    const owner = sessionProfileOwner(record, sidecar, profiles);
-    if (owner.owner === 'hidden' || (owner.owner === 'profile' ? owner.id : 'default') !== profile)
-      return [];
-    const candidate = usageMailbox.candidate(live.sessionId, harness);
-    const binding = harness === 'codex' ? record.harnessSessionId : record.claudeSessionId;
-    if (
-      !candidate ||
-      candidate.owner.profile !== profile ||
-      candidate.owner.harness !== harness ||
-      candidate.owner.runtime !== live.notificationRuntime ||
-      candidate.owner.binding !== binding
-    )
-      return [];
-    const startedAt = Date.parse(live.startedAt);
-    return Number.isFinite(startedAt) ? [{ ...candidate, startedAt }] : [];
-  });
+function usageCandidates(profile: string): readonly RefreshCandidate[] {
+  return usageCandidateGroups(currentProfilesStrict(), logUsageFailure, profile).get(profile) ?? [];
 }
+
+function usageCandidateGroups(
+  profiles: Profiles,
+  onError: (error: unknown) => void,
+  requested?: string,
+): Map<string, RefreshCandidate[]> {
+  const groups = new Map<string, RefreshCandidate[]>();
+  if ('error' in profiles || (requested && isProfileHidden(requested, profiles))) return groups;
+  const sidecar = remoteProfileSidecar();
+  for (const live of liveSessionsRegistry.listLive()) {
+    try {
+      const harness = live.harness ?? 'claude';
+      if (
+        (harness !== 'codex' && harness !== 'claude') ||
+        !live.notificationRuntime ||
+        !claudeChildLooksAlive(live)
+      )
+        continue;
+      const record = sessionStore.findByRemiSessionId(live.sessionId as UUID);
+      if (!record || record.exitedAt !== null) continue;
+      const owner = sessionProfileOwner(record, sidecar, profiles);
+      if (owner.owner === 'hidden') continue;
+      const profile = owner.owner === 'profile' ? owner.id : 'default';
+      if (requested && requested !== profile) continue;
+      const candidate = usageMailbox.candidate(live.sessionId, harness);
+      const binding = harness === 'codex' ? record.harnessSessionId : record.claudeSessionId;
+      if (
+        !candidate ||
+        candidate.owner.profile !== profile ||
+        candidate.owner.harness !== harness ||
+        candidate.owner.runtime !== live.notificationRuntime ||
+        candidate.owner.binding !== binding
+      )
+        continue;
+      const startedAt = Date.parse(live.startedAt);
+      if (!Number.isFinite(startedAt)) continue;
+      const group = groups.get(profile);
+      const current = { ...candidate, startedAt };
+      if (group) group.push(current);
+      else groups.set(profile, [current]);
+    } catch (error) {
+      onError(error);
+    }
+  }
+  return groups;
+}
+
+const refreshDiscoveryPolicy = createRefreshDiscoveryPolicy(CONFIG_PATH, currentProfilesStrict);
 
 function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: string): void {
   let published: RefreshOwner | undefined;
@@ -2645,7 +2669,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
         publishedContext = context;
       }
       const owner = published;
-      const current = () => {
+      const current = (freshPolicy: boolean) => {
         if (
           published !== owner ||
           harnessSessions.get(id) !== session ||
@@ -2659,7 +2683,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
         const record = sessionStore.findByRemiSessionId(id);
         const binding = kind === 'codex' ? record?.harnessSessionId : record?.claudeSessionId;
         if (!record || record.exitedAt !== null || binding !== owner.binding) return false;
-        const policy = currentProfilesStrict();
+        const policy = freshPolicy ? currentProfilesStrict() : refreshDiscoveryPolicy();
         if ('error' in policy) return false;
         const currentOwner = sessionProfileOwner(record, remoteProfileSidecar(), policy);
         return (
@@ -3397,6 +3421,7 @@ const profileUsageHandlers = createProfileUsageHandlers({
   profiles: currentProfilesStrict,
   store: getProfileUsageStore,
   refresh: getProfileUsageRefresh,
+  candidates: usageCandidateGroups,
   logFailure: logUsageFailure,
   send: sendToConnection,
 });

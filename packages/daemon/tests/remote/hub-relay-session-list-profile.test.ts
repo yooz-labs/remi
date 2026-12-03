@@ -174,6 +174,7 @@ test('a full enrolled relay peer receives usage response, replacement and only v
     profiles: () => profiles,
     store: () => store,
     refresh: () => refresh,
+    candidates: () => new Map(),
     send: (id, message) => holder.relay?.sendRaw(id, message) ?? false,
   });
   const scope = new RemotePolicyScope(

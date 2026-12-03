@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { statSync } from 'node:fs';
 import type { ProfileUsageOutcome } from '@remi/shared';
+import type { Profiles } from './profile-config.ts';
 import {
   type RefreshOwner,
   type UsageRefreshMailbox,
@@ -34,6 +36,25 @@ export function selectCodexRefresh(
           ? -1
           : Number(a.owner.sessionId > b.owner.sessionId)),
     )[0];
+}
+
+/** The periodic discovery tick may reuse a parse while the file signature is unchanged. */
+export function createRefreshDiscoveryPolicy(path: string, readStrict: () => Profiles) {
+  let cached: { signature: string; profiles: Profiles } | undefined;
+  return (): Profiles => {
+    let signature: string;
+    try {
+      const stat = statSync(path, { bigint: true });
+      signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return readStrict();
+      signature = 'missing';
+    }
+    if (cached?.signature === signature) return cached.profiles;
+    const profiles = readStrict();
+    cached = { signature, profiles };
+    return profiles;
+  };
 }
 
 type ReadContext = { mail: Mail; insideCommit: boolean };
@@ -135,24 +156,25 @@ export class UsageRefresh {
   async tick(
     owner: RefreshOwner,
     activity: number,
-    isCurrent: () => boolean,
+    isCurrent: (freshPolicy: boolean) => boolean,
     read: (deadline: number, guard: () => boolean) => Promise<boolean> | boolean,
   ): Promise<void> {
-    if (!isCurrent()) return;
+    if (!isCurrent(false)) return;
     this.mailbox.publish(owner, activity);
     const mail = this.mailbox.consume(owner);
     if (!mail) return;
     const context: ReadContext = { mail, insideCommit: false };
     const guard = () =>
       Date.now() < mail.deadline &&
-      isCurrent() &&
+      isCurrent(true) &&
       (context.insideCommit || this.mailbox.current(mail));
     let outcome: 'refreshed' | 'reread' | 'error' | 'timeout' = 'error';
     try {
       if (guard()) {
         const deadline = performance.now() + Math.max(0, mail.deadline - Date.now());
         const success = await this.reads.run(context, () => read(deadline, guard));
-        if (success && isCurrent()) outcome = owner.harness === 'codex' ? 'refreshed' : 'reread';
+        if (success && isCurrent(true))
+          outcome = owner.harness === 'codex' ? 'refreshed' : 'reread';
         else if (Date.now() >= mail.deadline) outcome = 'timeout';
       }
     } finally {

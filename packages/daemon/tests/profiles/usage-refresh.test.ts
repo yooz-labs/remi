@@ -8,7 +8,11 @@ import {
   UsageRefreshMailbox,
   refreshNonce,
 } from '../../src/profiles/usage-refresh-mailbox.ts';
-import { UsageRefresh, selectCodexRefresh } from '../../src/profiles/usage-refresh.ts';
+import {
+  UsageRefresh,
+  createRefreshDiscoveryPolicy,
+  selectCodexRefresh,
+} from '../../src/profiles/usage-refresh.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
 
 const dirs: string[] = [];
@@ -219,4 +223,19 @@ test('a Claude snapshot with no live owners is not marked refreshed', async () =
   const refresh = new UsageRefresh(mailbox, store, () => []);
   expect(await refresh.refresh('work', false, true, () => true)).toBe('no_live_session');
   expect(store.read('work')).toEqual(before);
+});
+
+test('rediscovery only reparses policy when its file signature changes', () => {
+  const { root } = fixture();
+  const config = path.join(root, 'fixture.toml');
+  let reads = 0;
+  const policy = createRefreshDiscoveryPolicy(config, () => ({
+    entries: {},
+    notices: [String(++reads)],
+  }));
+  expect(policy()).toBe(policy());
+  expect(reads).toBe(1);
+  fs.writeFileSync(config, '# fixture');
+  expect(policy()).toBe(policy());
+  expect(reads).toBe(2);
 });
