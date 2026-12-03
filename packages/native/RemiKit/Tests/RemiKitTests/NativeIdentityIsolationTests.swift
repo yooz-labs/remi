@@ -2,6 +2,7 @@
 import Foundation
 import Security
 import Testing
+import UserNotifications
 @testable import RemiKit
 @testable import RemiPush
 
@@ -90,6 +91,62 @@ struct NativeIdentityIsolationTests {
             validate: { throw RemiPushError.unavailable }, open: { opens += 1; return nil })
         #expect(result == nil)
         #expect(opens == 0)
+    }
+
+    @Test func productionStoresSelectFixtureAndRejectMismatchedPush() throws {
+        let first = try scope(UUID().uuidString.lowercased())
+        let second = try scope(UUID().uuidString.lowercased())
+        let boundary = FixtureOperations()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("remi-fixture-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let push = try RemiPushStore.configured(fixture: first, root: root, operations: boundary.operations)
+        #expect(push.matchesFixture(first))
+        #expect(!push.matchesFixture(second))
+        let identity = ClientIdentityStore(fixture: first, pushStore: push, operations: boundary.operations)
+        #expect(try identity.loadCurrent() == nil)
+        let created = try identity.loadOrCreate()
+        #expect(try identity.load()?.publicKeyRaw == created.publicKeyRaw)
+        #expect(try identity.loadCurrent()?.publicKeyRaw == created.publicKeyRaw)
+        _ = try created.signature(for: Data("fixture-validation".utf8))
+        _ = try push.recipient(createIfMissing: true)
+        let wrong = ClientIdentityStore(fixture: second, pushStore: push, operations: boundary.operations)
+        let count = boundary.requests.count
+        #expect(throws: RemiPushError.self) { _ = try wrong.loadOrCreate() }
+        #expect(boundary.requests.count == count)
+        for request in boundary.requests {
+            let group = request[kSecAttrAccessGroup as String] as? String
+            let service = request[kSecAttrService as String] as? String
+            let account = request[kSecAttrAccount as String] as? String
+            #expect(request[kSecUseDataProtectionKeychain as String] as? Bool == true)
+            #expect((group == first.identity.accessGroup && service == first.identity.service && account == first.identity.account) ||
+                    (group == first.push.accessGroup && service == first.push.service && account == first.push.account))
+        }
+    }
+
+    @MainActor @Test func fixtureNotificationEntriesRefuseBeforeEffects() async {
+        let notifications = NativeRelayNotifications(fixtureNotificationsForTesting: ())
+        var visits: [String] = []
+        notifications.fixtureEntryProbe = { visits.append($0) }
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: 9)
+        #expect(!(await notifications.mergeLocalNotificationCategories([])))
+        notifications.enable(on: endpoint)
+        notifications.revoke(on: endpoint)
+        notifications.acceptPushToken(Data([1]))
+        notifications.pushRegistrationFailed()
+        notifications.notificationPreferencesDidChange()
+        notifications.openDefaultTap(carrier: nil)
+        let content = UNMutableNotificationContent()
+        let delivery = NativeRelayActionDelivery(content: content, identifier: "owned")
+        #expect(await notifications.receiveAction(delivery) == .refused)
+        #expect(await notifications.receiveAction(content: content, identifier: "owned") == .refused)
+        notifications.exerciseFixtureRegistrationForTesting()
+        var staticVisits = 0
+        #expect(!NativeRelayNotifications.fixturePresentation(requested: true) { staticVisits += 1; return true })
+        #expect(!NativeRelayNotifications.fixtureDismiss(requested: true) { staticVisits += 1 })
+        #expect(staticVisits == 0)
+        #expect(visits.isEmpty)
+        #expect(notifications.ownedPushRegistrationRequestCount == 0)
     }
 
     @Test func importAndUnlockNeverReadLegacyWhenDisabled() throws {

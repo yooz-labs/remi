@@ -158,11 +158,7 @@ public final class RemiPushStore: @unchecked Sendable {
                   let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
                 throw RemiPushError.unavailable
             }
-            let directory = root.appendingPathComponent("RemiFixture-" + fixture.identifier, isDirectory: true)
-            try NativePushFileProtection.prepareDirectory(directory)
-            let file = directory.appendingPathComponent("secure-push.sqlite")
-            return try RemiPushStore(state: NativePushState(file: file),
-                keys: NativePushKeyStore.fixture(fixture), file: file, fixture: fixture.identifier)
+            return try configured(fixture: fixture, root: root)
         }
         #endif
         let applicationGroup = try configuredApplicationGroup(bundle: bundle)
@@ -179,6 +175,17 @@ public final class RemiPushStore: @unchecked Sendable {
                 account: "p256-seal-key-v2.\(namespace)", accessGroup: group),
             file: directory.appendingPathComponent("secure-push.sqlite"))
     }
+
+    #if os(macOS) && DEBUG
+    package static func configured(fixture: NativeFixtureKeychainScope, root: URL,
+                                   operations: NativeKeychainOperations = .system) throws -> RemiPushStore {
+        let directory = root.appendingPathComponent("RemiFixture-" + fixture.identifier, isDirectory: true)
+        try NativePushFileProtection.prepareDirectory(directory)
+        let file = directory.appendingPathComponent("secure-push.sqlite")
+        return try RemiPushStore(state: NativePushState(file: file),
+            keys: NativePushKeyStore.fixture(fixture, operations: operations), file: file, fixture: fixture.identifier)
+    }
+    #endif
 
     public static func configuredAccessGroup(_ name: String, bundle: Bundle = .main) throws -> String {
         guard ["RemiIdentityAccessGroup", "RemiPushAccessGroup"].contains(name),
