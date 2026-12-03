@@ -313,4 +313,34 @@ struct MachineConnectionPreferenceTests {
         #expect(MachineConnectionPreference.tailscaleOnly.permits(decoded.endpoint))
     }
 
+
+    @Test func aSecureProfileTakesOnlySecureRoutesAndIsNeverProbed() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-wss-policy-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        try SecureDirectProfileStore(directory: directory).save([SecureDirectProfileRecord(
+            identity: .init(id: UUID(), incarnation: 1), host: "studio.tail0000.ts.net", port: 28000,
+            connectionPreference: .localOnly, machinePublicKey: key.base64EncodedString())],
+            incarnationFloor: 1, expectedRevision: 0)
+        // Only TEST-NET addresses are dialed; the locked secure route is never dialed.
+        let store = MachineStore(profiles: [try profile(.localOnly)], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: directory))
+        var secure = try #require(store.machines.first { $0.isSecureProfile })
+        #expect(secure.endpoint.connectionLayer == .tailscale && secure.connectionPreference == .localOnly)
+        #expect(secure.admitsRoute(.secureDirect(host: "100.64.0.11", port: 28000)))
+        #expect(!secure.admitsRoute(MachineEndpoint(host: "100.64.0.11", port: 28000)), "A plain route never joins a secure profile")
+        secure.addRoute(MachineEndpoint(host: "100.64.0.11", port: 28000))
+        secure.installDiscoveredRoute(.secureDirect(host: "100.64.0.12", port: 28000))
+        #expect(secure.routingRoutes.count == 1, "Discovery and plain routes are refused")
+        let plain = try #require(store.machines.first { !$0.isSecureProfile })
+        #expect(!plain.admitsRoute(.secureDirect(host: "192.0.2.10", port: 28000)), "A secure route never joins a plain profile")
+        store.start()
+        defer { store.stop() }
+        let locked = try #require(store.machines.first { $0.isSecureProfile })
+        #expect(locked.status == .unavailable(reason: "No Local only route is configured. Add that address or pair over that layer."))
+        #expect(!store.connectionGenerations.keys.contains { $0.secure }, "A route lock is never bypassed")
+        #expect(!store.recoveryTargets().contains { $0.id == secure.id }, "Recovery probes never dial a secure profile")
+        #expect(store.persistableProfiles.count == 1)
+    }
 }

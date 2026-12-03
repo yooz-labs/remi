@@ -89,4 +89,36 @@ struct NativeWSSLegacyWriterCharacterizationTests {
         let rewritten = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         #expect(rewritten.first?["secureIntent"] == nil)
     }
+
+    /// #1641 (J1): the secure profile is a separate entry in a separate file. The actual legacy
+    /// writer, given a store that holds both, writes only the plain entry; an already-running
+    /// writer replaying its stale snapshot cannot reach the secure file at all.
+    @Test @MainActor func legacyWriterNeverReceivesTheSeparateSecureProfile() throws {
+        let key = "remi.owned-wss-characterization.\(UUID())"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-wss-char-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            UserDefaults.standard.removeObject(forKey: key)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let configuration = MachineConfigurationStore(key: key)
+        let original = try profile()
+        configuration.saveProfiles([original])
+        let stale = try configuration.loadProfilesValidated()
+        let secure = SecureDirectProfileStore(directory: directory)
+        try secure.save([SecureDirectProfileRecord(identity: .init(id: UUID(), incarnation: 1), host: "owned.example",
+            port: 18443, machinePublicKey: original.machinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString())],
+            incarnationFloor: 1, expectedRevision: 0)
+        let before = try Data(contentsOf: secure.fileURL)
+        let store = MachineStore(profiles: stale, identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        store.reconcileSecureProfiles(from: secure)
+        configuration.saveProfiles(store.persistableProfiles)
+        configuration.saveProfiles(stale)
+        let data = try #require(UserDefaults.standard.data(forKey: key))
+        let records = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        #expect(records.count == 1)
+        #expect(!String(decoding: data, as: UTF8.self).contains("wss"))
+        #expect(try Data(contentsOf: secure.fileURL) == before)
+        #expect(try secure.load().profiles.first.map { $0.endpoint.webSocketURL?.scheme } == "wss")
+    }
 }

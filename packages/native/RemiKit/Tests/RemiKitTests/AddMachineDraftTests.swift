@@ -87,4 +87,42 @@ import Testing
         #expect(draft.submissionIssue == nil)
         #expect(draft.canSubmit)
     }
+
+    @Test func secureModeIsOffByDefaultAndBuildsOnlyASeparateWSSRoute() throws {
+        let draft = AddMachineDraft()
+        #expect(!draft.secureTransport)
+        #expect(try #require(draft.makeEndpoint()).secure == false, "Existing callers keep plain profiles")
+        draft.secureTransport = true
+        draft.host = " studio.tail0000.ts.net "
+        draft.port = 18799
+        let endpoint = try #require(draft.makeEndpoint())
+        #expect(endpoint.secure && endpoint.webSocketURL?.absoluteString == "wss://studio.tail0000.ts.net:18799/ws")
+        #expect(endpoint.id == "wss:studio.tail0000.ts.net:18799")
+        #expect(draft.connectionSummary == "Secure (WSS) to wss://studio.tail0000.ts.net:18799")
+        let request = try #require(draft.makeRequest(proposedLabel: "Phone", fallbackLabel: "Phone"))
+        #expect(request.createsSecureProfile)
+    }
+
+    @Test(arguments: [("192.0.2.7", "wss://192.0.2.7:18799/ws"), ("[2001:db8::7]", "wss://[2001:db8::7]:18799/ws"),
+                      ("2001:db8::7", "wss://[2001:db8::7]:18799/ws"), ("localhost", "wss://localhost:18799/ws")])
+    func secureModeAcceptsLiteralsAndDNSNames(_ host: String, _ url: String) throws {
+        let draft = AddMachineDraft()
+        draft.secureTransport = true
+        draft.host = host
+        draft.port = 18799
+        #expect(!draft.secureHostRejected && draft.canSubmit)
+        #expect(try #require(draft.makeEndpoint()).webSocketURL?.absoluteString == url)
+    }
+
+    @Test(arguments: ["fe80::1%en0", "host/path", "user@host", "host name", "1.2.3", "[::1"])
+    func secureModeRefusesHostTextACertificateCannotMatch(_ host: String) {
+        let draft = AddMachineDraft()
+        draft.secureTransport = true
+        draft.host = host
+        #expect(draft.secureHostRejected)
+        #expect(draft.validationIssue == .missingHost && !draft.canSubmit)
+        #expect(draft.makeEndpoint() == nil)
+        draft.secureTransport = false
+        #expect(!draft.secureHostRejected, "Plain mode keeps its existing validation")
+    }
 }

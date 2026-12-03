@@ -53,4 +53,34 @@ struct DirectConnectionDeadlineTests {
         await connection.stop()
         #expect(timedOut)
     }
+
+    /// #1641: a secure socket refuses a plain URL before any socket exists, and trust failures
+    /// are terminal refusals rather than reachability (so nothing retries or falls back).
+    @Test func secureSocketRefusesPlainURLsAndClassifiesTrustAsRefusal() async throws {
+        let states = DeadlineStates()
+        let configuration = RemiConnectionConfiguration(url: try #require(URL(string: "ws://192.0.2.1:18799/ws")),
+            clientVersion: "test", clientId: "secure-test", secureTransport: true)
+        #expect(configuration.admittedConfiguration().secureTransport)
+        let connection = RemiConnection(configuration: configuration, identity: ClientIdentity(),
+            stateHandler: { state in Task { await states.append(state) } }, eventHandler: { _ in })
+        await connection.start()
+        let until = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await states.values.contains { if case .rejected = $0 { return true }; return false }), ContinuousClock.now < until {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await states.values.contains(.rejected(reason: "A secure connection can only use a wss:// address.")))
+        #expect(await !states.values.contains { if case .reachabilityFailed = $0 { return true }; return false })
+        await connection.stop()
+        for code in [URLError.Code.serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .secureConnectionFailed,
+                     .serverCertificateHasBadDate] {
+            #expect(RemiConnection.secureTransportRejectionDescription(URLError(code)) != nil)
+            #expect(!RemiConnection.isDirectReachabilityFailure(URLError(code)))
+        }
+        #expect(RemiConnection.secureTransportRejectionDescription(URLError(.cannotConnectToHost)) == nil)
+        #expect(RemiConnectionConfiguration(url: try #require(URL(string: "wss://relay.example.test/ws")), clientVersion: "t",
+            clientId: "t", relayPin: try RelayMachinePin(relayURL: "wss://relay.example.test",
+                machinePublicKey: RelayCrypto.b64(ClientIdentity().publicKeyRaw)), secureTransport: true).secureTransport == false)
+        #expect(RemiConnection.isPaneFrameType("session_terminal_snapshot") && RemiConnection.isPaneFrameType("file_fetch_chunk"))
+        #expect(!RemiConnection.isPaneFrameType("transcript_content"))
+    }
 }
