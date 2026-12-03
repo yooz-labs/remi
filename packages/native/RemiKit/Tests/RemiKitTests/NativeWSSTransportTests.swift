@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import Testing
@@ -389,6 +390,54 @@ struct NativeWSSTransportTests {
         if case .success = store.secureDirectAdmission(machineID: machine.id, sessionID: fixture.sessionID) {
             Issue.record("A refused route must never reach admission")
         }
+    }
+
+    /// A loopback port that was free a moment ago and has no listener now.
+    private func closedLoopbackPort() throws -> Int {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, size) == 0 && getsockname(descriptor, $0, &size) == 0
+            }
+        }
+        try #require(bound)
+        let port = Int(UInt16(bigEndian: address.sin_port))
+        try #require(port > 18790 && !(18765...18784).contains(port))
+        return port
+    }
+
+    /// S1: one secure entry per normalized address. Case, IPv6 spelling and the IPv4-mapped
+    /// form are the same address; a refused duplicate never reaches the file, so later saves
+    /// (here, a Forget) still persist.
+    @Test func aSecureAddressSpelledDifferentlyIsRefusedAndForgetStillPersists() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try closedLoopbackPort(), second = try closedLoopbackPort()
+        let store = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { store.stop() }
+        for (saved, variant) in [("localhost", "LocalHost"), ("::1", "0:0:0:0:0:0:0:1"), ("127.0.0.1", "::ffff:127.0.0.1")] {
+            let before = store.machines.count
+            store.addMachine(.secureDirect(host: saved, port: first))
+            #expect(store.machines.count == before + 1)
+            store.addMachine(.secureDirect(host: variant, port: first))
+            #expect(store.machines.count == before + 1, "\(variant) is the address \(saved)")
+            #expect(store.latestOperationError?.contains("already saved as the secure connection") == true)
+        }
+        store.addMachine(.secureDirect(host: "127.0.0.1", port: second))
+        #expect(store.persistSecureProfiles(), "\(store.secureProfileIssue ?? "")")
+        #expect(try SecureDirectProfileStore(directory: directory).load().profiles.count == 4)
+        let third = try #require(store.machines.first { $0.endpoint.port == second }?.endpoint)
+        #expect(store.removeMachine(third))
+        #expect(store.persistSecureProfiles(), "Forget must persist: \(store.secureProfileIssue ?? "")")
+        let reloaded = try SecureDirectProfileStore(directory: directory).load()
+        #expect(reloaded.profiles.count == 3 && !reloaded.profiles.contains { $0.port == second })
     }
 
     @Test(arguments: ["127.0.0.1", "::1", "localhost"])

@@ -132,7 +132,20 @@ public struct SecureDirectProfileStore: Sendable {
     static let unsignedMessage = "The secure machine answered without signed authentication. Remi did not use this connection."
     static let unreachableMessage = "Remi could not reach this machine's secure address. Check that it is running with TLS, then use Retry connection. Remi does not fall back to an unencrypted route."
 
-    /// Plain words for a load or save failure; never includes file content.
+    static func duplicateAddressMessage(_ name: String) -> String {
+        "This address is already saved as the secure connection \u{201C}\(name)\u{201D}. Use Retry connection on it, or Forget it before adding it again."
+    }
+
+    /// Plain words for a failed save. Entries already read keep connecting; only the change
+    /// is not on disk yet. Never includes file content.
+    public static func saveMessage(for error: any Error) -> String {
+        if case .staleRevision? = error as? Failure {
+            return "Secure connections were changed by another Remi process. Remi reads them again when the app becomes active, then saves your changes."
+        }
+        return "A change to secure connections could not be saved yet. Remi retries when the app becomes active; until it succeeds, a removed entry could come back after a restart."
+    }
+
+    /// Plain words for a failed load. Nothing from the file is connected. Never includes file content.
     public static func message(for error: any Error) -> String {
         switch error as? Failure {
         case .insecurePermissions: "Saved secure connections have unsafe file permissions. Remi will not use them."

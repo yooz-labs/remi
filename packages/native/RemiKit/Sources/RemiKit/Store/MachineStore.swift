@@ -1519,6 +1519,14 @@ public final class MachineStore {
     }
 
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {
+        // One secure entry per address, compared after normalization (case, IPv6 spelling,
+        // IPv4-mapped form), never by DNS. A second entry is refused, not merged (#1641).
+        if endpoint.secure, let existing = machines.first(where: { machine in
+            machine.isSecureProfile && machine.routes.contains { $0.pairingAddressIdentity == endpoint.pairingAddressIdentity }
+        }) {
+            latestOperationError = SecureDirectProfileStore.duplicateAddressMessage(existing.displayName)
+            return
+        }
         running = true
         recoveryCoordinator?.invalidate()
         defer { recoveryCoordinator?.trigger(newEpisode: true) }
@@ -4332,10 +4340,10 @@ extension MachineStore {
             return true
         } catch SecureDirectProfileStore.Failure.staleRevision {
             secureProfilesReconciled = false
-            secureProfileIssue = SecureDirectProfileStore.message(for: SecureDirectProfileStore.Failure.staleRevision)
+            secureProfileIssue = SecureDirectProfileStore.saveMessage(for: SecureDirectProfileStore.Failure.staleRevision)
             return false
         } catch {
-            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            secureProfileIssue = SecureDirectProfileStore.saveMessage(for: error)
             return false
         }
     }
