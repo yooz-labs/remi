@@ -1301,6 +1301,7 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
         }),
       },
     };
+    updateRemiStatus({ profileLabel: selectedProfile.label });
     if (harnessId === 'claude') claudeArgs.unshift(...selectedProfile.args);
   } else if (cliResume !== undefined && harnessId === 'codex') {
     console.error(CLAUDE_RESUME_ONLY);

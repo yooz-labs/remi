@@ -111,7 +111,7 @@
 
 import * as fs from 'node:fs';
 import { errorToString } from '@remi/shared';
-import type { RemiStatus } from './status-writer.ts';
+import { type RemiStatus, sanitizeProfileLabel, sanitizeStatusName } from './status-writer.ts';
 
 /** Rows reserved for the status bar. */
 export const RESERVED_ROWS = 1;
@@ -194,9 +194,12 @@ export function formatStatusBar(status: Readonly<RemiStatus>, _nowMs: number): s
         : queued > 0
           ? `${queued} waiting`
           : 'no clients';
-  const repoBranch = status.repo ? `${status.repo}:${status.branch}` : status.branch;
+  const repo = sanitizeStatusName(status.repo);
+  const branch = sanitizeStatusName(status.branch);
+  const repoBranch = repo ? `${repo}:${branch}` : branch;
   const head = repoBranch ? `remi:${status.wsPort} ${repoBranch}` : `remi:${status.wsPort}`;
-  return `${head} | ${clients} | ${state}`;
+  const label = sanitizeProfileLabel(status.profileLabel);
+  return `${head} | ${clients} | ${state}${label ? ` | profile:${label}` : ''}`;
 }
 
 /**
@@ -218,8 +221,16 @@ export function formatStatusBar(status: Readonly<RemiStatus>, _nowMs: number): s
  * not touch the region, so the region persists after.
  */
 export function buildBarSequence(row: number, cols: number, text: string): string {
-  const visible = text.length > cols ? text.slice(0, cols) : text;
-  const padded = visible.padEnd(cols, ' ');
+  let visible = '';
+  let width = 0;
+  const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+  for (const { segment } of segments) {
+    const columns = Bun.stringWidth(segment);
+    if (width + columns > cols) break;
+    visible += segment;
+    width += columns;
+  }
+  const padded = visible + ' '.repeat(Math.max(0, cols - width));
   // ESC7     DECSC: save cursor, rendition, charset, origin mode
   // ESC[?6l  DECOM off: absolute addressing, so CUP can reach row `row`
   // ESC[1;Nr DECSTBM: scroll region = rows 1..row-1 (protects the bar row)
