@@ -361,7 +361,13 @@ test('the ADR records shipping opt-in, copied collapse metadata, and mixed-versi
       import.meta.url,
     ),
   ).text();
-  expect(adr).toContain('No shipped client sends `usageWarning` yet');
+  expect(adr).toContain('A capable client defaults its explicit `pushPrefs.usageWarning` to true');
+  expect(adr).toContain(
+    'The web client sends `usageWarning` on plaintext legacy registrations to daemons that advertise `profile_usage`.',
+  );
+  expect(adr).toContain(
+    'Its sealed registration omits the field until the native receiver (A3) affirms support.',
+  );
   expect(adr).toContain('The legacy Worker copies the same opaque value');
   expect(adr).toContain('`secure_push_usage_warning.json` sidecar');
   expect(adr).toContain('An older daemon can still read and renew the base record');
