@@ -689,13 +689,20 @@ test('unavailable built-in roots are reported without absolute paths', () => {
     expect(result.out).not.toContain(f.root);
     expect(fs.readdirSync(path.join(f.remi, 'p', 'work', 'claude'))).toEqual([]);
     const codex = path.join(f.root, '.codex');
-    fs.mkdirSync(codex, { mode: 0o000 });
+    fs.mkdirSync(codex);
+    fs.writeFileSync(path.join(codex, 'AGENTS.md'), 'fixture');
+    fs.chmodSync(codex, 0o000);
     try {
       const denied = f.run('add', 'other', '--codex');
       expect(denied.code).toBe(0);
       expect(denied.out).toContain('~/.codex');
       expect(denied.out).not.toContain(f.root);
       expect(fs.readdirSync(path.join(f.remi, 'p', 'other', 'codex'))).toEqual([]);
+      fs.chmodSync(codex, 0o111);
+      const searchOnly = f.run('add', 'search-only', '--codex');
+      expect(searchOnly.code).toBe(0);
+      expect(searchOnly.out).toContain('~/.codex');
+      expect(fs.readdirSync(path.join(f.remi, 'p', 'search-only', 'codex'))).toEqual([]);
     } finally {
       fs.chmodSync(codex, 0o700);
     }
@@ -742,7 +749,7 @@ test('hidden shared projects warn about remote recordless transcripts', () => {
       .replace('label = "work"', 'label = "work"\nremote_visible = false');
     fs.writeFileSync(f.config, text);
     expect(f.run('show', 'work').out).toContain(
-      'recordless transcripts are visible remotely under the default profile',
+      'recordless transcripts are visible remotely under profile default',
     );
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
@@ -766,6 +773,33 @@ test('show warns about shared settings selectors without values', () => {
     expect(show.out).toContain('user_settings: apiKeyHelper');
     expect(show.out).not.toContain('fixture-value');
     expect(show.out).not.toContain('fixture-helper');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('hidden profiles warn about the visible owner of shared projects', () => {
+  const f = fixture();
+  try {
+    const shared = path.join(f.root, 'shared-projects');
+    const hidden = path.join(f.root, 'hidden');
+    const visible = path.join(f.root, 'visible');
+    const other = path.join(f.root, 'other');
+    for (const dir of [shared, hidden, visible, other]) fs.mkdirSync(dir);
+    for (const dir of [hidden, visible, other]) fs.symlinkSync(shared, path.join(dir, 'projects'));
+    expect(f.run('add', 'hidden', '--claude-dir', hidden).code).toBe(0);
+    expect(f.run('add', 'visible', '--claude-dir', visible).code).toBe(0);
+    expect(f.run('add', 'other', '--claude-dir', other).code).toBe(0);
+    const text = fs
+      .readFileSync(f.config, 'utf8')
+      .replace('label = "hidden"', 'label = "hidden"\nremote_visible = false');
+    fs.writeFileSync(f.config, text);
+    const show = f.run('show', 'hidden');
+    expect(show.out).toContain('recordless transcripts are visible remotely under profile visible');
+    expect(show.out).not.toContain('under profile other');
+    expect(f.run('show', 'visible').out).not.toContain(
+      'recordless transcripts are visible remotely',
+    );
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }

@@ -14,7 +14,7 @@ import {
   parseProfiles,
 } from './profile-config.ts';
 import { profileLaunchEnvironment } from './profile-env.ts';
-import { sameProjectsRoot } from './visibility.ts';
+import { visibleProjectsOwner } from './visibility.ts';
 
 interface IO {
   out: (line: string) => void;
@@ -521,15 +521,12 @@ export async function runProfileCommand(
       if (profile[name]) for (const line of sharedReport(name, profile[name].dir)) io.out(line);
     for (const line of await statuses(id, profile, cwd)) io.out(line);
     if (profile.claude) {
-      if (
-        !profile.remoteVisible &&
-        sameProjectsRoot(
-          path.join(profile.claude.dir, 'projects'),
-          path.join(builtinProfileRoot('claude'), 'projects'),
-        )
-      )
+      const visibleOwner = !profile.remoteVisible
+        ? visibleProjectsOwner(profiles, path.join(profile.claude.dir, 'projects'))
+        : undefined;
+      if (visibleOwner)
         io.out(
-          'Warning: shared projects; recordless transcripts are visible remotely under the default profile.',
+          `Warning: shared projects; recordless transcripts are visible remotely under profile ${visibleOwner}.`,
         );
       for (const warning of configWarnings({
         claudeDir: profile.claude.dir,

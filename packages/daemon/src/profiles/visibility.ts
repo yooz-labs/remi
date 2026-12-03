@@ -60,6 +60,15 @@ export function visibleProfileRoots(
   return roots;
 }
 
+/** Discovery's first visible owner for an existing shared projects root. */
+export function visibleProjectsOwner(profiles: Profiles, projectsDir: string): string | undefined {
+  const builtinProjects = path.join(builtinProfileRoot('claude'), 'projects');
+  if (sameProjectsRoot(projectsDir, builtinProjects)) return 'default';
+  return visibleProfileRoots(profiles, profiles, builtinProjects).find((root) =>
+    sameProjectsRoot(projectsDir, root.projectsDir),
+  )?.profile;
+}
+
 export function deviceDefault(directory: string, profiles: Profiles, remiProfileEnv?: string) {
   if ('error' in profiles) return profiles;
   const result = resolveProfile({
