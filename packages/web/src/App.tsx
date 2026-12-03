@@ -43,7 +43,7 @@ import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
 import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
-import { ProfileUsageState, isUsageWarningTap } from '@/lib/profile-usage';
+import { ProfileUsageState, routeNotificationTap } from '@/lib/profile-usage';
 import { relayAnswerDirect } from '@/lib/push-answer-relay';
 import {
   FOLLOW_WINDOW_MS,
@@ -2357,12 +2357,10 @@ function App() {
   useEffect(() => {
     const handleNotificationTap = (e: Event) => {
       const data = (e as CustomEvent).detail;
-      if (isUsageWarningTap(data)) {
+      routeNotificationTap(data, () => {
         setShowSettings(true);
         requestAnimationFrame(() => document.getElementById('settings-usage')?.scrollIntoView());
-      } else if (data?.sessionId) {
-        setActiveSessionId(data.sessionId);
-      }
+      }, (sessionId) => setActiveSessionId(sessionId));
     };
     document.addEventListener('push-notification-tap', handleNotificationTap);
     return () => document.removeEventListener('push-notification-tap', handleNotificationTap);

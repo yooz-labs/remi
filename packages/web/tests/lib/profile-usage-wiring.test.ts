@@ -2,8 +2,8 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createHelloAck, generateId } from '@remi/shared';
 import type { ProfileUsageResponseMessage } from '@remi/shared/protocol.ts';
-import { ProfileUsageState, isUsageWarningTap } from '../../src/lib/profile-usage';
-import { foregroundUsageMarker } from '../../src/lib/notifications';
+import { ProfileUsageState, isUsageWarningTap, routeNotificationTap } from '../../src/lib/profile-usage';
+import { foregroundNotificationTap, foregroundUsageMarker } from '../../src/lib/notifications';
 
 test('capability, pairing, replacement, disconnect and reconnect', () => {
   const sent: any[] = [];
@@ -77,7 +77,7 @@ test('App routes observed frames, preferences and warning taps', () => {
     'usageRef.current?.receive',
     'usageRef.current?.refresh',
     'legacyPushPreferences(next',
-    'isUsageWarningTap(data)',
+    'routeNotificationTap(data',
     'usageRef.current?.disconnect',
   ])
     expect(app).toContain(text);
@@ -151,4 +151,17 @@ test('mismatched and pre-reconnect refresh replies cannot replace current data',
   state.receive('one', { ...response, requestId: oldId, refresh: { id: 'work', outcome: 'refreshed' }, profiles: [] });
   expect(state.views()[0]).toMatchObject({ profiles: [row], pending: {} });
   state.setOpen(false);
+});
+
+test('foreground and background usage taps open Usage without selection or sending', () => {
+  const events: string[] = [];
+  const openUsage = () => events.push('Settings > Usage');
+  const selectSession = (id: string) => events.push(`select:${id}`);
+  const sent: string[] = [];
+  const foreground = foregroundNotificationTap(foregroundUsageMarker({ kind: 'usage_warning', sessionId: 'ignored' }));
+  routeNotificationTap(foreground, openUsage, selectSession);
+  routeNotificationTap({ kind: 'usage_warning', sessionId: 'ignored' }, openUsage, selectSession);
+  expect(events).toEqual(['Settings > Usage', 'Settings > Usage']);
+  expect(sent).toEqual([]);
+  expect(foregroundNotificationTap({ route: 'other' })).toBeNull();
 });

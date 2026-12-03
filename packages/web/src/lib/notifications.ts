@@ -22,6 +22,12 @@ export function foregroundUsageMarker(data: unknown): { route: 'usage' } | undef
     : undefined;
 }
 
+export function foregroundNotificationTap(extra: unknown): { kind: 'usage_warning' } | null {
+  return typeof extra === 'object' && extra !== null && 'route' in extra && extra.route === 'usage'
+    ? { kind: 'usage_warning' }
+    : null;
+}
+
 let localPermissionGranted = false;
 let soundEnabled = true;
 /** Use timestamp-based IDs to avoid collisions across app restarts */
@@ -70,8 +76,9 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
     });
 
     await LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
-      if (action.notification.extra?.['route'] === 'usage') {
-        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail: { kind: 'usage_warning' } }));
+      const detail = foregroundNotificationTap(action.notification.extra);
+      if (detail) {
+        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail }));
       }
     });
 

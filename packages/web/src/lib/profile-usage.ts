@@ -235,3 +235,13 @@ export function isUsageWarningTap(data: unknown): boolean {
     typeof data === 'object' && data !== null && 'kind' in data && data.kind === 'usage_warning'
   );
 }
+
+/** Route a notification without inferring a session from an informational warning. */
+export function routeNotificationTap(
+  data: unknown,
+  openUsage: () => void,
+  selectSession: (sessionId: string) => void,
+): void {
+  if (isUsageWarningTap(data)) openUsage();
+  else if (typeof data === 'object' && data !== null && 'sessionId' in data && typeof data.sessionId === 'string') selectSession(data.sessionId);
+}
