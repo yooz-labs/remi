@@ -111,7 +111,7 @@
 
 import * as fs from 'node:fs';
 import { errorToString } from '@remi/shared';
-import type { RemiStatus } from './status-writer.ts';
+import { type RemiStatus, sanitizeProfileLabel } from './status-writer.ts';
 
 /** Rows reserved for the status bar. */
 export const RESERVED_ROWS = 1;
@@ -196,7 +196,8 @@ export function formatStatusBar(status: Readonly<RemiStatus>, _nowMs: number): s
           : 'no clients';
   const repoBranch = status.repo ? `${status.repo}:${status.branch}` : status.branch;
   const head = repoBranch ? `remi:${status.wsPort} ${repoBranch}` : `remi:${status.wsPort}`;
-  return `${head} | ${clients} | ${state}`;
+  const label = sanitizeProfileLabel(status.profileLabel);
+  return `${head} | ${clients} | ${state}${label ? ` | profile:${label}` : ''}`;
 }
 
 /**

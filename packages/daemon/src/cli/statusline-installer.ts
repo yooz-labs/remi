@@ -229,13 +229,14 @@ ${usageRecorder(remiDir)}
 input=\$(cat)
 printf '%s' "\$input" | record_usage 2>/dev/null
 REMI=""
+PROFILE_LABEL=""
 # REMI_PORT is set by remi when spawning Claude; status file is per-port.
 # REMI_STATUS_BAR=1 means remi draws its own reserved-row status bar (#565), so
 # the native statusLine drops the remi prefix and shows only model/context to
 # avoid duplicating the remi fields just above the bar.
 REMI_STATUS_FILE="${escapedRemiDir}/status-\$REMI_PORT.json"
 if [ "\$REMI_STATUS_BAR" != "1" ] && [ -n "\$REMI_PORT" ] && [ -f "\$REMI_STATUS_FILE" ]; then
-  IFS=\$'\\t' read -r S_PID S_CONNS S_STATUS S_REPO S_BRANCH S_ATTACHED S_QUEUED < <(jq -r '[.pid // 0, .connections // 0, .sessionStatus // "unknown", .repo // "", .branch // "", (.attached | if . == null then "unset" else tostring end), .queuedCount // 0] | @tsv' "\$REMI_STATUS_FILE" 2>/dev/null)
+  IFS=\$'\\t' read -r S_PID S_CONNS S_STATUS S_REPO S_BRANCH S_ATTACHED S_QUEUED S_LABEL < <(jq -r '[.pid // 0, .connections // 0, .sessionStatus // "unknown", .repo // "", .branch // "", (.attached | if . == null then "unset" else tostring end), .queuedCount // 0, (.profileLabel | if type == "string" then explode | map(select((. > 31) and ((. < 127) or (. > 159)) and . != 1564 and (. < 8206 or . > 8207) and (. < 8232 or . > 8238) and (. < 8294 or . > 8297))) | .[0:64] | implode | @base64 else "" end)] | @tsv' "\$REMI_STATUS_FILE" 2>/dev/null)
   if [ -n "\$S_PID" ] && kill -0 "\$S_PID" 2>/dev/null; then
     # #755: label from the real attach state (exclusive PTY slot + queue), not
     # the raw connection counter (which also counts remi ls / kill / phone
@@ -252,10 +253,15 @@ if [ "\$REMI_STATUS_BAR" != "1" ] && [ -n "\$REMI_PORT" ] && [ -f "\$REMI_STATUS
     # The status segment is Claude's agent status. The auto-approve cue that
     # used to replace it (#560) was removed with the evaluator (#1125).
     STATE="\$S_STATUS"
+    PROFILE_LABEL=$(jq -nr --arg encoded "\$S_LABEL" '$encoded | @base64d' 2>/dev/null)
     REMI="remi:\$REMI_PORT \${S_REPO}:\${S_BRANCH} | \${CLIENT_INFO} | \${STATE}"
   fi
 fi
 IFS=\$'\\t' read -r C_PCT C_MODEL < <(echo "\$input" | jq -r '[(.context_window.used_percentage // 0 | floor), (.model.display_name // "?")] | @tsv' 2>/dev/null)
+if [ -n "\$PROFILE_LABEL" ]; then
+  printf '%s%s%s\\n' "\${REMI:+\$REMI | }[\${C_MODEL:-?}] \${C_PCT:-0}% context" ' | profile:' "\$PROFILE_LABEL"
+  exit 0
+fi
 echo "\${REMI:+\$REMI | }[\${C_MODEL:-?}] \${C_PCT:-0}% context"
 `;
 }

@@ -46,6 +46,32 @@ describe('StatusWriter', () => {
     expect(content.adapters).toEqual(['ws']);
   });
 
+  test('keeps sanitized profile labels local to the file', () => {
+    let broadcast: unknown;
+    const writer = new StatusWriter(
+      baseStatus({ profileLabel: `${'a'.repeat(63)}\x1b😀z\u202e` }),
+      {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+        broadcast: (s) => {
+          broadcast = s;
+        },
+      },
+    );
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8')).profileLabel).toBe(`${'a'.repeat(63)}😀`);
+    expect(broadcast).toEqual(baseStatus());
+    for (const initial of [baseStatus(), baseStatus({ mode: 'hub' })]) {
+      new StatusWriter(initial, {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+      }).flush();
+      expect(JSON.parse(fs.readFileSync(target, 'utf8'))).not.toHaveProperty('profileLabel');
+    }
+  });
+
   test('update merges the patch into state', () => {
     const writer = new StatusWriter(baseStatus(), {
       getTargetFile: () => target,
