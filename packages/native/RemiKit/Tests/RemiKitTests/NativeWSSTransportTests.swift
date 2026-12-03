@@ -339,9 +339,18 @@ struct NativeWSSTransportTests {
 
         func stats() async throws -> [String: Int] {
             try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
+            let line = try await Self.readLine(output.fileHandleForReading)
             return try #require(JSONSerialization.jsonObject(with: line) as? [String: Int])
+        }
+
+        /// Reads one line off the main actor, so a slow fixture never stalls main-actor work in
+        /// other suites (NotificationResponseCompletionTests waits on the main queue).
+        static func readLine(_ handle: FileHandle) async throws -> Data {
+            try await Task.detached {
+                var line = Data()
+                for try await byte in handle.bytes { if byte == 10 { break }; line.append(byte) }
+                return line
+            }.value
         }
 
         func stop() async {
@@ -392,8 +401,7 @@ struct NativeWSSTransportTests {
         let partial = Fixture(process: process, input: input, output: output, folder: folder, rootPort: 0, childPort: 0,
             plainPort: 0, publicKey: "", otherKey: "", sessionID: "", caPath: "")
         owned.fixtures.append(partial)
-        var line = Data()
-        for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
+        let line = try await Fixture.readLine(output.fileHandleForReading)
         let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
         let fixture = Fixture(process: process, input: input, output: output, folder: folder,
             rootPort: try #require(info["rootPort"] as? Int), childPort: try #require(info["childPort"] as? Int),
