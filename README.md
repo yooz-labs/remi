@@ -185,7 +185,7 @@ Phone/Browser ──► Direct WebSocket (same network, Tailscale, VPN — needs
 
 Use an SSH tunnel, or a direct connection over LAN or Tailscale with `daemon.bind` widened and authentication enabled. The opt-in v2 daemon path is described in [relay-daemon-v2.md](docs/relay-daemon-v2.md); deployed and signed-device acceptance are pending. Permanent connection codes are retired.
 
-Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients. Local CLI commands use the host's private control connection automatically. Legacy mDNS/direct QR, native endpoint adoption and remote CLI WSS remain separate work; read those limits before enabling TLS.
+Optional [direct HTTPS/WSS setup](docs/DIRECT-TLS.md) is available for WSS-capable clients. Local CLI commands use the host's private control connection automatically. The native app source can add a separate secure (WSS) machine entry with normal OS certificate trust and no pin; no distributed build includes it yet. Legacy mDNS/direct QR and remote CLI WSS remain separate work; read those limits before enabling TLS.
 
 ## Architecture
 

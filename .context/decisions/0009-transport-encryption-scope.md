@@ -1,6 +1,6 @@
 # ADR 0009: Transport encryption applies to the relay only, never to direct connections
 
-**Status:** accepted; amended 2026-10-14 for new link/download features by ADRs 0044/0045
+**Status:** accepted; amended 2026-10-14 for new link/download features by ADRs 0044/0045; amended 2026-12-02 for the native secure direct profile (#1641)
 **Date:** 2026-07-28
 **Owner:** Yahya
 
@@ -18,6 +18,52 @@ TLS startup failure stops startup without a plaintext fallback. Local commands
 use a separate capability-protected loopback listener. Do not advertise the new
 features before the secure transport and actual shipping caller pass their own
 acceptance. Native endpoint and secure pairing adoption remain separate.
+
+## 2026-12-02 amendment: native secure direct profiles (#1641)
+
+The native apps (source; no distributed build carries it yet) can save a
+**secure direct profile**: a separate machine entry that dials only `wss://`.
+Owner decisions J1 and J10 settle its shape.
+
+- **Separate entries, no migration (J1).** A secure profile is saved in its own
+  versioned, private file in the app container (`SecureDirectProfileStore`),
+  which the legacy `UserDefaults` machine writer never opens. The legacy format
+  has no transport field, and `MachineEndpoint` refuses to encode a secure route
+  into it, so neither the current app nor an older one can save a secure entry
+  back as `ws://`. Saved `ws://` profiles are not converted; they keep working
+  for what they do today and never grant secure-feature authority. A secure and
+  a plain entry for the same machine stay separate; two secure entries for one
+  machine key are a duplicate and the later one is refused.
+- **Trust: normal OS trust, no pin (J10, accepted risk for this release).** TLS
+  confidentiality rests on the device's system trust store, with the OS chain
+  and hostname validation of the production `URLSession`. There is no
+  certificate or public-key pin. A certificate that the device trusts for the
+  dialed name is accepted; a misissued but system-trusted certificate for that
+  name would be accepted too. That is the accepted risk.
+- **The Remi handshake is separate from TLS.** The signed Ed25519 exchange
+  (challenge, `auth_response`, server signature, then `hello_ack`) authenticates
+  the machine key and the device on the same socket, and a secure profile is
+  admitted only after it completes; an unsigned or pre-authentication Hello is
+  refused. The exchange is **not cryptographically bound to the TLS channel**:
+  it proves who holds the machine key, not that no TLS terminator sits between
+  the device and that key holder. Confidentiality against a party that can
+  present a trusted certificate for the name therefore depends on system trust
+  alone.
+- **No downgrade or fallback.** A secure profile never dials `ws://`, a relay, a
+  discovered address or a recovery probe. A trust, hostname or signed-admission
+  failure ends the attempt; a reachability failure leaves the machine
+  unavailable until the person retries. Session daemons the hub names inherit
+  the root's scheme, host and authenticated full machine key, and a child that
+  presents a different key is refused before any signature.
+- **Eligibility is evidence only.** `MachineStore.secureDirectAdmission`
+  reports whether one session has a signed root and exact signed child on a
+  non-loopback secure route; it enables nothing. `PaneTransportPolicy.current`
+  still refuses every route, and image transfer stays off.
+
+Not done here: certificate provisioning (J3/J9, `tailscale cert` for MagicDNS
+names), the signed-device and system-trust positive receipt (OG-TRUST, pending),
+pinning with rotation and recovery (only if the owner later requires it), and
+any change to pairing QR or mDNS, which still describe only `ws://`.
 
 The original decision and its historical source references follow.
 
