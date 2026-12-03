@@ -188,6 +188,26 @@ struct NativeIdentityIsolationTests {
         #expect(validations == 2)
     }
 
+    private func nativeSource(_ relative: String) throws -> String {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        return try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    @Test func appGatesFixtureBeforeCreatingNotificationStore() throws {
+        let source = try nativeSource("Mac/RemiMacApp.swift")
+        let gate = try #require(source.range(of: "guard NativeRelayNotifications.fixtureStartupAllowed() else { exit(EXIT_FAILURE) }"))
+        let store = try #require(source.range(of: "_notifications = State(initialValue: NativeRelayNotifications.shared)"))
+        #expect(gate.lowerBound < store.lowerBound)
+    }
+
+    @Test func visualGuideRequiresExtensionRemovalBeforeSigning() throws {
+        let source = try nativeSource("VISUAL-ACCEPTANCE.md")
+        #expect(source.contains("Before signing the disposable fixture, remove `MacPushService.appex`"))
+        #expect(source.contains("`Contents/PlugIns` contains no `.appex` bundle"))
+        #expect(source.contains("without the fixture launch argument"))
+    }
+
     @Test func invalidSelectionsRefuseBeforeAnyOperation() throws {
         let id = UUID().uuidString.lowercased()
         let base = "TESTTEAM.live.yooz.remi.fixture.\(id)"
