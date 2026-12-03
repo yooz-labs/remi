@@ -116,7 +116,8 @@ moves the `tokensWanting` filter below the client/no-channel check in
 
 `usage_warning` is informational and has no category, options, or session route.
 A capable client defaults its explicit `pushPrefs.usageWarning` to true once it can display the warning.
-No shipped client sends `usageWarning` yet, so warnings reach devices only after the native or web slice ships the opt-in.
+The web client sends `usageWarning` on plaintext legacy registrations to daemons that advertise `profile_usage`.
+Its sealed registration omits the field until the native receiver (A3) affirms support.
 An absent value on an older registration leaves that device opted out of this kind and retains the existing defaults.
 For this field, secure registration refuses a present non-boolean and legacy registration treats it as false.
 The secure subscription record keeps its four established preference keys.

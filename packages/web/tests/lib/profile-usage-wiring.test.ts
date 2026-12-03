@@ -165,3 +165,12 @@ test('foreground and background usage taps open Usage without selection or sendi
   expect(sent).toEqual([]);
   expect(foregroundNotificationTap({ route: 'other' })).toBeNull();
 });
+
+test('usage warning docs describe the shipped registration routes', () => {
+  for (const relative of ['../../../../.context/decisions/0019-push-kind-mutability-asymmetry.md', '../../../../docs/agent-reference/profiles.md']) {
+    const content = readFileSync(new URL(relative, import.meta.url), 'utf8');
+    expect(content).toContain('plaintext legacy registrations');
+    expect(content).toContain('native receiver (A3)');
+    expect(content).not.toContain('No shipped client sends `usageWarning` yet');
+  }
+});
