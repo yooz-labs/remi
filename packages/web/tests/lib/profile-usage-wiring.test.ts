@@ -91,3 +91,17 @@ test('foreground mirror retains only a fixed warning route', () => {
   expect(isUsageWarningTap({ kind: 'usage_warning' })).toBe(true);
   expect(isUsageWarningTap({ kind: 'usage_warning_extra' })).toBe(false);
 });
+
+test('hello updates an already registered token when usage support becomes known', async () => {
+  const { helloUsageRegistration } = await import('../../src/lib/push-preferences');
+  const { DEFAULT_SETTINGS } = await import('../../src/types');
+  const registrations: unknown[] = [];
+  const { pushPreferencesFromSettings, legacyPushPreferences } = await import('../../src/lib/push-preferences');
+  const prefs = pushPreferencesFromSettings(DEFAULT_SETTINGS);
+  registrations.push(legacyPushPreferences(prefs, false));
+  helloUsageRegistration(undefined, true, 'fixture-token', prefs, (token, value) => registrations.push({ token, value }));
+  expect(registrations).toHaveLength(2);
+  expect(registrations[1]).toMatchObject({ value: { usageWarning: true } });
+  const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
+  expect(app).toContain('helloUsageRegistration(');
+});

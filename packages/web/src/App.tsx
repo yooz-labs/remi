@@ -42,7 +42,7 @@ import { syncNativeStatusBarTheme } from '@/lib/native-theme';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
-import { legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
+import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
 import { ProfileUsageState, isUsageWarningTap } from '@/lib/profile-usage';
 import { relayAnswerDirect } from '@/lib/push-answer-relay';
 import {
@@ -581,7 +581,10 @@ function App() {
       case 'hello_ack': {
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (connectionModeRef.current?.(connectionId) !== 'relay' || message.sessionId === null) {
-          usageCapabilitiesRef.current.set(connectionId, hubSupport(message, ['profile_usage']).supported);
+          const supported = hubSupport(message, ['profile_usage']).supported;
+          helloUsageRegistration(usageCapabilitiesRef.current.get(connectionId), supported, deviceTokenRef.current, pushPrefsRef.current,
+            (token, prefs) => { usageSendRef.current(connectionId, createRegisterDeviceToken(token, 'ios', prefs)); });
+          usageCapabilitiesRef.current.set(connectionId, supported);
           usageRef.current?.hello(connectionId, message, connectionId);
         }
         const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
