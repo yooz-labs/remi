@@ -90,6 +90,53 @@ export function normalizeSecureRegistration(
   });
 }
 
+const WARNING_PREFERENCES = 'secure_push_usage_warning.json';
+
+// The sidecar grants authority only for this new kind. Missing or invalid data leaves
+// the device opted out and still allows the four established notification kinds.
+function readUsageWarningPreferences(directory: string): Map<string, boolean> {
+  try {
+    const fd = fs.openSync(
+      path.join(directory, WARNING_PREFERENCES),
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    try {
+      const stat = fs.fstatSync(fd);
+      const limit = 16 * 1024;
+      if (
+        !stat.isFile() ||
+        stat.uid !== process.getuid?.() ||
+        (stat.mode & 0o777) !== 0o600 ||
+        stat.size > limit
+      )
+        return new Map();
+      const bytes = Buffer.alloc(limit + 1);
+      const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      if (size > limit || size !== stat.size) return new Map();
+      const value: unknown = JSON.parse(bytes.subarray(0, size).toString('utf8'));
+      if (
+        !record(value) ||
+        Object.keys(value).length !== 2 ||
+        value['version'] !== 1 ||
+        !record(value['subscriptions'])
+      )
+        return new Map();
+      const entries = Object.entries(value['subscriptions']);
+      if (
+        entries.length > 128 ||
+        entries.some(([epoch, flag]) => !isAuthorityEpoch(epoch) || typeof flag !== 'boolean')
+      ) {
+        return new Map();
+      }
+      return new Map(entries as [string, boolean][]);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return new Map();
+  }
+}
+
 export function readSecurePushSubscriptions(directory: string): StoredSecurePushSubscription[] {
   let value: unknown;
   try {
@@ -108,6 +155,7 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
       value['subscriptions'].length > 64
     )
       throw new Error('format');
+    const preferences = readUsageWarningPreferences(directory);
     const seen = new Set<string>();
     const subscriptions: StoredSecurePushSubscription[] = [];
     for (const item of value['subscriptions']) {
@@ -152,7 +200,14 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
       )
         throw new Error('format');
       seen.add(item['publicKey']);
-      subscriptions.push({ ...item, ...registration } as StoredSecurePushSubscription);
+      const usageWarning = preferences.get(item['subscriptionEpoch']);
+      subscriptions.push({
+        ...item,
+        ...registration,
+        ...(usageWarning !== undefined && {
+          pushPrefs: { ...registration.pushPrefs, usageWarning },
+        }),
+      } as StoredSecurePushSubscription);
     }
     return subscriptions;
   } catch (error) {
@@ -165,9 +220,32 @@ export function writeSecurePushSubscriptions(
   subscriptions: readonly StoredSecurePushSubscription[],
 ): void {
   try {
+    // Write the sidecar first. Keep the previously referenced epochs through the
+    // commit so a failed base-file write cannot change an existing subscription.
+    // A successful base-file write makes only its own epochs visible to readers.
+    const before = readSecurePushSubscriptions(directory);
+    const staged = new Map<string, boolean>();
+    for (const row of [...before, ...subscriptions]) {
+      const flag = row.pushPrefs.usageWarning;
+      if (typeof flag === 'boolean') staged.set(row.subscriptionEpoch, flag);
+    }
+    const current = readUsageWarningPreferences(directory);
+    if (
+      current.size !== staged.size ||
+      [...staged].some(([epoch, flag]) => current.get(epoch) !== flag)
+    ) {
+      writeRestrictedJson(path.join(directory, WARNING_PREFERENCES), {
+        version: 1,
+        subscriptions: Object.fromEntries(staged),
+      });
+    }
+    const rows = subscriptions.map((row) => {
+      const { usageWarning: _usageWarning, ...pushPrefs } = row.pushPrefs;
+      return { ...row, pushPrefs };
+    });
     writeRestrictedJson(path.join(directory, 'secure_push_subscriptions.json'), {
       version: 1,
-      subscriptions,
+      subscriptions: rows,
     });
   } catch {
     throw new Error('SECURE_PUSH_STORE_ERROR');

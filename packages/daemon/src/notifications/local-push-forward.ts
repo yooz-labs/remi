@@ -247,22 +247,26 @@ export class LocalPushForwardService {
         )
       ).requestDigest;
       if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return rejected('EXPIRED');
-      const effect = this.options.subscriptions.withCurrentSubscription(value.snapshot, () => {
-        if (!this.runtime(value)) {
-          this.report('runtime_refused');
-          return null;
-        }
-        if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return null;
-        timer = setTimeout(abort, Math.min(8000, submit.expiresAt * 1000 - Date.now()));
-        invoked = true;
-        return fetch(`${this.options.audience}/v2/push/${this.options.rid}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: this.authorization },
-          body: value.submit,
-          signal: controller.signal,
-          redirect: 'error',
-        });
-      });
+      const effect = this.options.subscriptions.withCurrentSubscription(
+        value.snapshot,
+        () => {
+          if (!this.runtime(value)) {
+            this.report('runtime_refused');
+            return null;
+          }
+          if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return null;
+          timer = setTimeout(abort, Math.min(8000, submit.expiresAt * 1000 - Date.now()));
+          invoked = true;
+          return fetch(`${this.options.audience}/v2/push/${this.options.rid}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: this.authorization },
+            body: value.submit,
+            signal: controller.signal,
+            redirect: 'error',
+          });
+        },
+        { allowLegacyWarningPreference: true },
+      );
       if (!effect) {
         this.report('authority_refused');
         return rejected('UNAUTHORIZED');
