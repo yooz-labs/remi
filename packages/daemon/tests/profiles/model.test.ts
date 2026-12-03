@@ -824,3 +824,29 @@ test('usage thresholds default, admit the endpoints, and leave the launch revisi
     }
   }
 });
+
+test('unreadable built-in roots preserve containment and allow separate profiles', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-unreadable-root-'));
+  const home = path.join(root, 'home');
+  const builtin = path.join(home, '.codex');
+  fs.mkdirSync(builtin, { recursive: true });
+  fs.chmodSync(builtin, 0o000);
+  try {
+    const raw = (dir: string) => ({
+      work: { label: 'Work', claude: { dir, expects: 'subscription' } },
+    });
+    expect(
+      'entries' in parseInHome(home, path.join(root, 'remi'), raw(path.join(root, 'separate'))),
+    ).toBe(true);
+    for (const candidate of [home, builtin, path.join(builtin, 'child')]) {
+      expect('error' in parseInHome(home, path.join(root, 'remi'), raw(candidate))).toBe(true);
+    }
+    if (caseInsensitive)
+      expect(
+        'error' in parseInHome(home, path.join(root, 'remi'), raw(path.join(home, '.CODEX'))),
+      ).toBe(true);
+  } finally {
+    fs.chmodSync(builtin, 0o700);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

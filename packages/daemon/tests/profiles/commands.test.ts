@@ -522,7 +522,7 @@ test('add shares eligible setup by default and show detects drift', () => {
     fs.unlinkSync(link);
     fs.writeFileSync(link, 'local content');
     const drift = f.run('show', 'work');
-    expect(drift.out).toContain('shared claude: CLAUDE.md (drift)');
+    expect(drift.out).toContain('shared claude: CLAUDE.md (replaced)');
     expect(drift.out).not.toContain('local content');
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
@@ -554,8 +554,8 @@ test('sharing skips ineligible sources and reports only tracked drift', () => {
     fs.unlinkSync(path.join(dir, 'skills'));
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'ordinary local file');
     const show = f.run('show', 'work');
-    expect(show.out).toContain('shared claude: history.jsonl (drift)');
-    expect(show.out).toContain('shared claude: skills (drift)');
+    expect(show.out).toContain('shared claude: history.jsonl (retargeted)');
+    expect(show.out).toContain('shared claude: skills (missing)');
     expect(show.out).not.toContain('shared claude: CLAUDE.md');
     expect(show.out).not.toContain('do not print');
     expect(show.out).not.toContain(path.join(f.root, 'stand-in'));
@@ -563,7 +563,7 @@ test('sharing skips ineligible sources and reports only tracked drift', () => {
     fs.unlinkSync(path.join(dir, 'history.jsonl'));
     fs.symlinkSync(path.join(source, 'history.jsonl'), path.join(dir, 'history.jsonl'));
     fs.unlinkSync(path.join(source, 'history.jsonl'));
-    expect(f.run('show', 'work').out).toContain('shared claude: history.jsonl (drift)');
+    expect(f.run('show', 'work').out).toContain('shared claude: history.jsonl (dangling)');
     fs.writeFileSync(path.join(dir, '.remi-shared-entries.json'), '["../stand-in"]');
     expect(f.run('show', 'work').out).toContain('tracking record unreadable or invalid');
   } finally {
@@ -584,7 +584,7 @@ test('fresh and adoption preserve existing directories and permit mixed mode', (
     ).toBe(0);
     expect(fs.readdirSync(path.join(f.remi, 'p', 'mixed', 'claude'))).toEqual([]);
     expect(fs.readFileSync(path.join(adopted, 'AGENTS.md'), 'utf8')).toBe('local');
-    expect(f.run('show', 'mixed').out).not.toContain('(drift)');
+    expect(f.run('show', 'mixed').out).not.toContain('(replaced)');
     expect(f.run('add', 'only', '--codex-dir', adopted, '--fresh').code).toBe(1);
     const occupied = path.join(f.remi, 'p', 'occupied', 'claude');
     fs.mkdirSync(occupied, { recursive: true });
@@ -614,15 +614,20 @@ test('failed sharing rolls back created links and permits retry', () => {
   try {
     fs.mkdirSync(path.join(f.root, '.claude'));
     fs.writeFileSync(path.join(f.root, '.claude', 'CLAUDE.md'), 'source');
-    fs.writeFileSync(path.join(f.root, '.codex'), 'not a directory');
+    fs.mkdirSync(path.join(f.root, '.codex'));
+    fs.writeFileSync(path.join(f.root, '.codex', 'AGENTS.md'), 'source');
+    const codexDir = path.join(f.remi, 'p', 'work', 'codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.chmodSync(codexDir, 0o500);
     fs.writeFileSync(f.config, '# retained\n');
     fs.chmodSync(f.config, 0o640);
     expect(f.run('add', 'work', '--claude', '--codex').code).toBe(1);
     expect(fs.readFileSync(f.config, 'utf8')).toBe('# retained\n');
     expect(fs.statSync(f.config).mode & 0o777).toBe(0o640);
-    expect(fs.existsSync(path.join(f.remi, 'p', 'work'))).toBe(false);
+    expect(fs.existsSync(path.join(f.remi, 'p', 'work', 'claude'))).toBe(false);
+    expect(fs.readdirSync(codexDir)).toEqual([]);
     expect(fs.readFileSync(path.join(f.root, '.claude', 'CLAUDE.md'), 'utf8')).toBe('source');
-    fs.unlinkSync(path.join(f.root, '.codex'));
+    fs.chmodSync(codexDir, 0o700);
     expect(f.run('add', 'work', '--claude', '--codex').code).toBe(0);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
@@ -651,7 +656,7 @@ test('show warns when a recorded link is replaced', () => {
     fs.writeFileSync(path.join(dir, '.remi-shared-entries.json'), '["CLAUDE.md"]');
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'local');
     expect(f.run('add', 'work', '--label', 'Work', '--claude-dir', dir).code).toBe(0);
-    expect(f.run('show', 'work').out).toContain('shared claude: CLAUDE.md (drift)');
+    expect(f.run('show', 'work').out).toContain('shared claude: CLAUDE.md (replaced)');
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
@@ -669,6 +674,98 @@ test('implicit symlink requires adoption and is preserved', () => {
     expect(fs.lstatSync(path.join(parent, 'claude')).isSymbolicLink()).toBe(true);
     expect(fs.readdirSync(target)).toEqual([]);
     expect(f.run('add', 'work', '--claude-dir', path.join(parent, 'claude')).code).toBe(0);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('unavailable built-in roots are reported without absolute paths', () => {
+  const f = fixture();
+  try {
+    fs.writeFileSync(path.join(f.root, '.claude'), 'not a directory');
+    const result = f.run('add', 'work', '--claude');
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('~/.claude');
+    expect(result.out).not.toContain(f.root);
+    expect(fs.readdirSync(path.join(f.remi, 'p', 'work', 'claude'))).toEqual([]);
+    const codex = path.join(f.root, '.codex');
+    fs.mkdirSync(codex, { mode: 0o000 });
+    try {
+      const denied = f.run('add', 'other', '--codex');
+      expect(denied.code).toBe(0);
+      expect(denied.out).toContain('~/.codex');
+      expect(denied.out).not.toContain(f.root);
+      expect(fs.readdirSync(path.join(f.remi, 'p', 'other', 'codex'))).toEqual([]);
+    } finally {
+      fs.chmodSync(codex, 0o700);
+    }
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('show bounds tracking records and distinguishes link problems', () => {
+  const f = fixture();
+  try {
+    const source = path.join(f.root, '.claude');
+    fs.mkdirSync(source);
+    for (const name of ['CLAUDE.md', 'settings.json', 'history.jsonl'])
+      fs.writeFileSync(path.join(source, name), '{}');
+    fs.mkdirSync(path.join(source, 'projects'));
+    expect(f.run('add', 'work', '--claude').code).toBe(0);
+    const dir = path.join(f.remi, 'p', 'work', 'claude');
+    fs.unlinkSync(path.join(dir, 'CLAUDE.md'));
+    fs.unlinkSync(path.join(dir, 'settings.json'));
+    fs.writeFileSync(path.join(dir, 'settings.json'), '{}');
+    fs.unlinkSync(path.join(dir, 'history.jsonl'));
+    fs.symlinkSync(path.join(source, 'settings.json'), path.join(dir, 'history.jsonl'));
+    fs.rmSync(path.join(source, 'projects'), { recursive: true });
+    const show = f.run('show', 'work');
+    expect(show.out).toContain('shared claude: CLAUDE.md (missing)');
+    expect(show.out).toContain('shared claude: settings.json (replaced)');
+    expect(show.out).toContain('shared claude: history.jsonl (retargeted)');
+    expect(show.out).toContain('shared claude: projects (dangling)');
+    fs.writeFileSync(path.join(dir, '.remi-shared-entries.json'), ' '.repeat(16385));
+    expect(f.run('show', 'work').out).toContain('tracking record too large');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('hidden shared projects warn about remote recordless transcripts', () => {
+  const f = fixture();
+  try {
+    fs.mkdirSync(path.join(f.root, '.claude', 'projects'), { recursive: true });
+    expect(f.run('add', 'work', '--claude').code).toBe(0);
+    const text = fs
+      .readFileSync(f.config, 'utf8')
+      .replace('label = "work"', 'label = "work"\nremote_visible = false');
+    fs.writeFileSync(f.config, text);
+    expect(f.run('show', 'work').out).toContain(
+      'recordless transcripts are visible remotely under the default profile',
+    );
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('show warns about shared settings selectors without values', () => {
+  const f = fixture();
+  try {
+    fs.mkdirSync(path.join(f.root, '.claude'));
+    fs.writeFileSync(
+      path.join(f.root, '.claude', 'settings.json'),
+      JSON.stringify({
+        env: { ANTHROPIC_AUTH_TOKEN: 'fixture-value' },
+        apiKeyHelper: 'fixture-helper',
+      }),
+    );
+    expect(f.run('add', 'work', '--claude').code).toBe(0);
+    const show = f.run('show', 'work');
+    expect(show.out).toContain('user_settings: env');
+    expect(show.out).toContain('user_settings: apiKeyHelper');
+    expect(show.out).not.toContain('fixture-value');
+    expect(show.out).not.toContain('fixture-helper');
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }

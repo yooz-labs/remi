@@ -118,6 +118,29 @@ function comparisonPath(dir: string): string {
     if (!redirected) return ancestor;
   }
 }
+// Resolve an unreadable built-in directory through its readable parent without
+// treating an unresolved symlink as safe. The inode check keeps case aliases
+// aligned with the existing containment comparison.
+function builtInComparisonPath(name: 'claude' | 'codex'): string {
+  const dir = builtinProfileRoot(name);
+  try {
+    return comparisonPath(dir);
+  } catch (error) {
+    if (!['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory()) throw error;
+    const parent = comparisonPath(path.dirname(dir));
+    const candidates = fs
+      .readdirSync(parent)
+      .filter((entry) => entry.toLowerCase() === path.basename(dir));
+    const matches = candidates.filter((entry) => {
+      const candidate = fs.lstatSync(path.join(parent, entry));
+      return candidate.dev === stat.dev && candidate.ino === stat.ino;
+    });
+    if (matches.length !== 1) throw error;
+    return path.join(parent, matches[0] as string);
+  }
+}
 function containsPath(parent: string, child: string): boolean {
   const relative = path.relative(parent, child);
   return (
@@ -321,7 +344,7 @@ export function parseProfiles(raw: unknown): Profiles {
           try {
             [comparedDir, builtInDir] = missingBuiltinAliases(
               compared,
-              comparisonPath(builtinProfileRoot(builtin)),
+              builtInComparisonPath(builtin),
               homeCaseInsensitive,
             );
           } catch {

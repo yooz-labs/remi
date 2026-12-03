@@ -14,6 +14,7 @@ import {
   parseProfiles,
 } from './profile-config.ts';
 import { profileLaunchEnvironment } from './profile-env.ts';
+import { sameProjectsRoot } from './visibility.ts';
 
 interface IO {
   out: (line: string) => void;
@@ -83,6 +84,20 @@ const SHARED_ENTRIES = {
   codex: { files: ['AGENTS.md'], dirs: ['prompts'] },
 } as const;
 const SHARED_RECORD = '.remi-shared-entries.json';
+const MAX_SHARED_RECORD = 16 * 1024;
+
+function builtinReadable(name: Harness): boolean {
+  try {
+    fs.readdirSync(builtinProfileRoot(name));
+    return true;
+  } catch (error) {
+    if (
+      ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')
+    )
+      return false;
+    throw error;
+  }
+}
 
 function eligible(name: Harness, entry: string): boolean {
   try {
@@ -91,7 +106,10 @@ function eligible(name: Harness, entry: string): boolean {
       ? stat.isFile()
       : stat.isDirectory();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if (
+      ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')
+    )
+      return false;
     throw error;
   }
 }
@@ -109,7 +127,15 @@ function sharedReport(name: Harness, dir: string): string[] {
     );
     try {
       if (!fs.fstatSync(fd).isFile()) throw new Error('not a file');
-      const value: unknown = JSON.parse(fs.readFileSync(fd, 'utf8'));
+      const buffer = Buffer.alloc(MAX_SHARED_RECORD + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = fs.readSync(fd, buffer, length, buffer.length - length, length);
+        if (count === 0) break;
+        length += count;
+      }
+      if (length > MAX_SHARED_RECORD) throw new Error('tracking record too large');
+      const value: unknown = JSON.parse(buffer.subarray(0, length).toString('utf8'));
       if (
         !Array.isArray(value) ||
         value.some((item) => typeof item !== 'string' || !entries.includes(item)) ||
@@ -121,22 +147,34 @@ function sharedReport(name: Harness, dir: string): string[] {
       fs.closeSync(fd);
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+    if (error instanceof Error && error.message === 'tracking record too large')
+      lines.push(`shared ${name}: tracking record too large`);
+    else if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
       lines.push(`shared ${name}: tracking record unreadable or invalid`);
   }
   for (const entry of entries) {
-    let healthy = false;
+    const file = path.join(dir, entry);
+    let problem: string | undefined;
     try {
-      const file = path.join(dir, entry);
-      healthy =
-        fs.lstatSync(file).isSymbolicLink() &&
-        path.resolve(dir, fs.readlinkSync(file)) === path.join(builtinProfileRoot(name), entry) &&
-        eligible(name, entry);
-    } catch {
-      /* Missing or inaccessible entries are not healthy. */
+      if (!fs.lstatSync(file).isSymbolicLink()) problem = 'replaced';
+      else {
+        const target = path.resolve(dir, fs.readlinkSync(file));
+        try {
+          fs.statSync(file);
+        } catch (error) {
+          if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+            problem = 'dangling';
+          else throw error;
+        }
+        if (!problem && target !== path.join(builtinProfileRoot(name), entry))
+          problem = 'retargeted';
+        if (!problem && !eligible(name, entry)) problem = 'source changed';
+      }
+    } catch (error) {
+      problem = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
     }
-    if (healthy) lines.push(`shared ${name}: ${entry}`);
-    else if (recorded.includes(entry)) lines.push(`shared ${name}: ${entry} (drift)`);
+    if (!problem) lines.push(`shared ${name}: ${entry}`);
+    else if (recorded.includes(entry)) lines.push(`shared ${name}: ${entry} (${problem})`);
   }
   return lines;
 }
@@ -179,6 +217,7 @@ function add(args: readonly string[], configPath: string, io: IO): number {
   let temporary: string | undefined;
   const created: string[] = [];
   const createdFiles: string[] = [];
+  const unavailable: Harness[] = [];
   let createdParent: string | undefined;
   let parent: string | undefined;
   try {
@@ -289,8 +328,9 @@ function add(args: readonly string[], configPath: string, io: IO): number {
           created.push(dir);
         } else {
           const linked: string[] = [];
+          if (!builtinReadable(name)) unavailable.push(name);
           for (const entry of [...SHARED_ENTRIES[name].files, ...SHARED_ENTRIES[name].dirs]) {
-            if (!eligible(name, entry)) continue;
+            if (unavailable.includes(name) || !eligible(name, entry)) continue;
             const link = path.join(dir, entry);
             fs.symlinkSync(path.join(builtinProfileRoot(name), entry), link);
             createdFiles.push(link);
@@ -314,6 +354,7 @@ function add(args: readonly string[], configPath: string, io: IO): number {
     temporary = undefined;
     created.length = 0;
     createdFiles.length = 0;
+    for (const name of unavailable) io.out(`~/.${name} is unavailable; no setup was shared.`);
     io.out(`Run remi profile login ${id}`);
     return 0;
   } catch (error) {
@@ -480,6 +521,16 @@ export async function runProfileCommand(
       if (profile[name]) for (const line of sharedReport(name, profile[name].dir)) io.out(line);
     for (const line of await statuses(id, profile, cwd)) io.out(line);
     if (profile.claude) {
+      if (
+        !profile.remoteVisible &&
+        sameProjectsRoot(
+          path.join(profile.claude.dir, 'projects'),
+          path.join(builtinProfileRoot('claude'), 'projects'),
+        )
+      )
+        io.out(
+          'Warning: shared projects; recordless transcripts are visible remotely under the default profile.',
+        );
       for (const warning of configWarnings({
         claudeDir: profile.claude.dir,
         expects: profile.claude.expects,
