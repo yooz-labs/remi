@@ -34,6 +34,12 @@ struct NativeWSSTransportTests {
         #expect(SecureDirectHost.isLoopback("127.0.0.9") && SecureDirectHost.isLoopback("::1")
             && SecureDirectHost.isLoopback("::ffff:127.0.0.1") && SecureDirectHost.isLoopback("LOCALHOST"))
         #expect(!SecureDirectHost.isLoopback("100.100.1.2") && !SecureDirectHost.isLoopback("studio.tail0000.ts.net"))
+        // S3: unspecified addresses reach this device; they are refused and never eligible.
+        for unspecified in ["0.0.0.0", "0.1.2.3", "::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"] {
+            #expect(SecureDirectHost.isUnspecified(unspecified) && SecureDirectHost.isLoopback(unspecified), "\(unspecified)")
+            #expect(MachineEndpoint.secureDirect(host: unspecified, port: 18799).webSocketURL == nil, "\(unspecified) must not dial")
+        }
+        #expect(!SecureDirectHost.isUnspecified("1.0.0.0") && !SecureDirectHost.isUnspecified("::2"))
     }
 
     @Test func theLegacyFormatCannotEncodeASecureRoute() throws {

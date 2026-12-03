@@ -69,10 +69,22 @@ public struct SecureDirectProfileSnapshot: Sendable, Equatable {
 public enum SecureDirectHost {
     /// The host as it appears in a `wss://` URL, or nil when it is not acceptable.
     public static func urlHost(_ host: String) -> String? {
+        // An unspecified address (0.0.0.0, 0/8, ::) reaches this device, not a machine.
+        guard !isUnspecified(host) else { return nil }
         var ipv4 = in_addr(), ipv6 = in6_addr()
         if inet_pton(AF_INET, host, &ipv4) == 1 { return host }
         if !host.contains("%"), inet_pton(AF_INET6, host, &ipv6) == 1 { return "[\(host)]" }
         return isDNSName(host) ? host : nil
+    }
+
+    /// 0.0.0.0/8, its IPv4-mapped form, and the IPv6 unspecified address `::`.
+    public static func isUnspecified(_ host: String) -> Bool {
+        var ipv4 = in_addr(), ipv6 = in6_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 { return withUnsafeBytes(of: ipv4) { $0[0] == 0 } }
+        guard inet_pton(AF_INET6, host, &ipv6) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: ipv6) { Data($0) }
+        if bytes == Data(repeating: 0, count: 16) { return true }
+        return bytes.prefix(12) == Data(repeating: 0, count: 10) + Data([255, 255]) && bytes[12] == 0
     }
 
     public static func isAcceptable(_ host: String) -> Bool { urlHost(host) != nil }
@@ -80,6 +92,7 @@ public enum SecureDirectHost {
     /// A loopback address reaches a same-host listener, such as the daemon's private plaintext
     /// control companion or a local tunnel. It never qualifies as a secure direct route.
     public static func isLoopback(_ host: String) -> Bool {
+        if isUnspecified(host) { return true }
         let name = host.lowercased()
         if name == "localhost" || name.hasSuffix(".localhost") { return true }
         var ipv4 = in_addr(), ipv6 = in6_addr()

@@ -114,7 +114,7 @@ import Testing
         #expect(try #require(draft.makeEndpoint()).webSocketURL?.absoluteString == url)
     }
 
-    @Test(arguments: ["fe80::1%en0", "host/path", "user@host", "host name", "1.2.3", "[::1"])
+    @Test(arguments: ["fe80::1%en0", "host/path", "user@host", "host name", "1.2.3", "[::1", "0.0.0.0", "[::]"])
     func secureModeRefusesHostTextACertificateCannotMatch(_ host: String) {
         let draft = AddMachineDraft()
         draft.secureTransport = true
