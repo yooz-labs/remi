@@ -92,6 +92,28 @@ struct NativeIdentityIsolationTests {
         #expect(opens == 0)
     }
 
+    @Test func importAndUnlockNeverReadLegacyWhenDisabled() throws {
+        let fixture = try scope(UUID().uuidString.lowercased())
+        let boundary = FixtureOperations()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-x2-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let push = try RemiPushStore.ownedTestStore(file: directory.appendingPathComponent("state.sqlite"),
+            service: "live.yooz.remi.tests." + UUID().uuidString, account: UUID().uuidString)
+        let authority = NativePushAuthorityAdapter(push)
+        let fresh = ClientIdentity()
+        #expect(throws: NativeIdentityError.self) {
+            _ = try NativeIdentityRecordStore.requireAppUnlock(authority: authority, accessGroup: fixture.identity.accessGroup,
+                revision: fresh.revision, publicKey: fresh.publicKeyRaw, service: fixture.identity.service,
+                account: fixture.identity.account, operations: boundary.operations, allowLegacyMigration: false)
+        }
+        _ = try NativeIdentityRecordStore.importIdentity(authority: authority, accessGroup: fixture.identity.accessGroup,
+            pkcs8: Ed25519PKCS8.encode(fresh.privateKey), publicKey: fresh.publicKeyRaw,
+            service: fixture.identity.service, account: fixture.identity.account,
+            operations: boundary.operations, allowLegacyMigration: false)
+        #expect(boundary.requests.allSatisfy { $0[kSecUseDataProtectionKeychain as String] as? Bool == true })
+    }
+
     @MainActor @Test func invalidFixtureKeepsRefusalAfterActivateAndRetry() {
         let notifications = NativeRelayNotifications(invalidFixtureForTesting: ())
         notifications.activate()

@@ -163,9 +163,9 @@ enum NativeIdentityRecordStore {
     /// the caller presents its exact revision after a human chose replacement.
     static func importIdentity(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, pkcs8: Data, publicKey: Data, replacing revision: String? = nil, requiresAppUnlock: Bool = false,
                                service: String = defaultService, account: String = defaultAccount,
-                             operations: NativeKeychainOperations = .system) throws -> ClientIdentity {
+                             operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity {
         let key = try Ed25519PKCS8.decode(pkcs8, publicKey: publicKey)
-        let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations)
+        let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration)
         if let existing, existing.publicKeyRaw == publicKey,
            existing.requiresAppUnlock || !requiresAppUnlock { return existing }
         if let existing {
@@ -180,8 +180,8 @@ enum NativeIdentityRecordStore {
 
     static func requireAppUnlock(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, revision: String, publicKey: Data,
                                  service: String = defaultService, account: String = defaultAccount,
-                             operations: NativeKeychainOperations = .system) throws -> ClientIdentity {
-        guard let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations),
+                             operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity {
+        guard let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration),
               existing.revision == revision, existing.publicKeyRaw == publicKey else { throw NativeIdentityError.changed }
         if existing.requiresAppUnlock { return existing }
         let protected = ClientIdentity(privateKey: existing.privateKey, requiresAppUnlock: true)
