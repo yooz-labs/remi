@@ -100,7 +100,8 @@ import Testing
         #expect(endpoint.id == "wss:studio.tail0000.ts.net:18799")
         #expect(draft.connectionSummary == "Secure (WSS) to wss://studio.tail0000.ts.net:18799")
         let request = try #require(draft.makeRequest(proposedLabel: "Phone", fallbackLabel: "Phone"))
-        #expect(request.createsSecureProfile)
+        guard case .endpoint(let requested) = request else { Issue.record("A secure entry is an endpoint request"); return }
+        #expect(requested.secure)
     }
 
     @Test(arguments: [("192.0.2.7", "wss://192.0.2.7:18799/ws"), ("[2001:db8::7]", "wss://[2001:db8::7]:18799/ws"),

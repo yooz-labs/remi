@@ -8,11 +8,6 @@ public enum AddMachineRequest: Sendable, Equatable {
     case endpoint(MachineEndpoint)
     case pairing(PairingPayload, label: String)
 
-    public var createsSecureProfile: Bool {
-        if case .endpoint(let endpoint) = self { return endpoint.secure }
-        return false
-    }
-
     public static func pairing(_ payload: PairingPayload, proposedLabel: String, fallback: String) -> Self {
         .pairing(payload, label: PairingPayload.isValidLabel(proposedLabel) ? proposedLabel : fallback)
     }
