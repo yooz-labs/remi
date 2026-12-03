@@ -84,12 +84,21 @@ struct NativeIdentityIsolationTests {
         print("N2 injected identity=10 image=2 push=10 shipping=0")
     }
 
-    @MainActor @Test func invalidFixtureNeverOpensPreferences() {
+    @MainActor @Test func invalidFixtureDoesNotOpenNotificationPreferences() {
         var opens = 0
         let result = NativeRelayNotifications.fixturePreferences(requested: true,
             validate: { throw RemiPushError.unavailable }, open: { opens += 1; return nil })
         #expect(result == nil)
         #expect(opens == 0)
+    }
+
+    @Test func startupGateRejectsInvalidFixtureBeforeOpeningApp() {
+        var validations = 0
+        #expect(NativeRelayNotifications.fixtureStartupAllowed(requested: false) { validations += 1; throw RemiPushError.unavailable })
+        #expect(validations == 0)
+        #expect(!NativeRelayNotifications.fixtureStartupAllowed(requested: true) { validations += 1; throw RemiPushError.unavailable })
+        #expect(NativeRelayNotifications.fixtureStartupAllowed(requested: true) { validations += 1 })
+        #expect(validations == 2)
     }
 
     @Test func invalidSelectionsRefuseBeforeAnyOperation() throws {

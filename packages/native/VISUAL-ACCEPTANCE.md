@@ -67,8 +67,8 @@ Do not launch if any group is missing, a shipping group is present, or the
 signature or provisioned access cannot be established.
 Launch that verified Debug executable with the single argument
 `--remi-debug-fixture-keychain` and connect only to the reserved fixture hub.
-A missing or partial configuration refuses storage instead of using shipping
-namespaces. The fixture does not register for push notifications.
+A missing or partial configuration refuses app startup before the app opens its
+views or stores. The fixture does not register for push notifications.
 Release ignores this argument and must never be used for a fixture run.
 
 After the owner-approved session, dispose of only the exact items and isolated

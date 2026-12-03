@@ -84,6 +84,16 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var tokenTimeout: Task<Void, Never>?
 
     #if os(macOS) && DEBUG
+    public nonisolated static func fixtureStartupAllowed() -> Bool {
+        fixtureStartupAllowed(requested: NativeFixtureKeychainScope.requested) {
+            guard try NativeFixtureKeychainScope.selected() != nil else { throw RemiPushError.unavailable }
+        }
+    }
+    package nonisolated static func fixtureStartupAllowed(requested: Bool, validate: () throws -> Void) -> Bool {
+        guard requested else { return true }
+        do { try validate(); return true } catch { return false }
+    }
+
     package static func fixturePreferences(requested: Bool, validate: () throws -> Void,
                                            open: () -> UserDefaults?) -> UserDefaults? {
         if requested {
