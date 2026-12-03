@@ -35,6 +35,19 @@ public final class AddMachineDraft {
         didSet { clearDirectIssue() }
     }
 
+    /// Direct mode only: create a separately saved secure (WSS) profile instead of a plain one
+    /// (#1641, J1). Normal OS certificate and hostname validation applies; there is no pin,
+    /// no trust bypass and no fallback to `ws://`. Off by default, so existing callers are unchanged.
+    public var secureTransport = false {
+        didSet { clearDirectIssue() }
+    }
+
+    /// True when secure mode refuses the host text: a secure profile takes only an IPv4 or IPv6
+    /// literal or a DNS name, because the certificate is checked against exactly that name.
+    public var secureHostRejected: Bool {
+        mode == .direct && secureTransport && !normalizedHost.isEmpty && !SecureDirectHost.isAcceptable(secureHost)
+    }
+
     public var relayToken = "" {
         didSet {
             if submissionIssue == .invalidRelayToken { submissionIssue = nil }
@@ -63,7 +76,7 @@ public final class AddMachineDraft {
         switch mode {
         case .direct:
             if normalizedHost.hasPrefix("remi://") { return .pairingCodeRequiresForm }
-            if normalizedHost.isEmpty { return .missingHost }
+            if normalizedHost.isEmpty || secureHostRejected { return .missingHost }
             if !(1...65535).contains(port) { return .invalidPort }
             return nil
         case .relay:
@@ -76,7 +89,12 @@ public final class AddMachineDraft {
     public var connectionSummary: String {
         switch mode {
         case .direct:
-            guard validationIssue == nil else { return "Enter a valid host and port" }
+            guard validationIssue == nil else {
+                return secureHostRejected ? "Enter an IP address or DNS name that matches the certificate" : "Enter a valid host and port"
+            }
+            if secureTransport {
+                return "Secure (WSS) to \(MachineEndpoint.secureDirect(host: secureHost, port: port).displayAddress)"
+            }
             return "Direct to \(normalizedHost):\(port)"
         case .relay:
             return normalizedRelayToken.isEmpty
@@ -107,6 +125,7 @@ public final class AddMachineDraft {
             switch mode {
             case .direct:
                 submissionIssue = nil
+                if secureTransport { return MachineEndpoint.secureDirect(host: secureHost, port: port) }
                 return MachineEndpoint(host: normalizedHost, port: port)
             case .pairingCode:
                 // Code callers must retain the complete payload through makeRequest.
@@ -128,6 +147,13 @@ public final class AddMachineDraft {
 
     private var normalizedHost: String {
         host.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A bracketed IPv6 literal, as typed from a URL, is stored without its brackets.
+    private var secureHost: String {
+        let text = normalizedHost
+        guard text.hasPrefix("["), text.hasSuffix("]"), text.count > 2 else { return text }
+        return String(text.dropFirst().dropLast())
     }
 
     private var normalizedRelayToken: String {

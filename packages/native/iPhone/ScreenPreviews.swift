@@ -197,6 +197,24 @@ private struct PairingPreview: View {
     return draft
 }
 
+/// A secure (WSS) entry for a certificate hostname; `.invalid` never resolves (#1641).
+@MainActor private var secureDirectDraft: AddMachineDraft {
+    let draft = AddMachineDraft()
+    draft.secureTransport = true
+    draft.host = "studio.example.invalid"
+    draft.port = 18_799
+    return draft
+}
+
+/// Secure mode refuses host text that a certificate cannot match.
+@MainActor private var rejectedSecureDraft: AddMachineDraft {
+    let draft = AddMachineDraft()
+    draft.secureTransport = true
+    draft.host = "fe80::1%en0"
+    draft.port = 18_799
+    return draft
+}
+
 private struct FirstRunPreview: View {
     var body: some View {
         NavigationStack { FirstRunScreen() }
@@ -408,6 +426,12 @@ private let inboxThreeProblemMachines = drawerMachines(
 #Preview("Pairing · Dark") { PairingPreview().preferredColorScheme(.dark) }
 #Preview("Pairing · Accessibility") { PairingPreview().environment(\.dynamicTypeSize, .accessibility5) }
 #Preview("Pairing · Relay error") { PairingPreview(draft: rejectedRelayDraft) }
+#Preview("Pairing · Secure WSS") { PairingPreview(draft: secureDirectDraft) }
+#Preview("Pairing · Secure WSS · Dark") { PairingPreview(draft: secureDirectDraft).preferredColorScheme(.dark) }
+#Preview("Pairing · Secure WSS · Accessibility") {
+    PairingPreview(draft: secureDirectDraft).environment(\.dynamicTypeSize, .accessibility5)
+}
+#Preview("Pairing · Secure WSS host error") { PairingPreview(draft: rejectedSecureDraft) }
 
 #Preview("First Run · Light") { FirstRunPreview().preferredColorScheme(.light) }
 #Preview("First Run · Dark") { FirstRunPreview().preferredColorScheme(.dark) }

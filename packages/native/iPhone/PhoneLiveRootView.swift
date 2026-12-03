@@ -107,6 +107,15 @@ struct PhoneLiveRootView: View {
                 .padding(.vertical, RemiTheme.Spacing.xs)
                 .background(.bar)
             }
+            if let issue = store.secureProfileIssue {
+                // Secure entries stay unconnected until their file reads cleanly (#1641).
+                Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, RemiTheme.Spacing.xs)
+                    .background(.bar)
+            }
         }
         .onChange(of: layoutMode, initial: true) { _, mode in
             shell.layoutModeChanged(to: mode)
@@ -130,6 +139,12 @@ struct PhoneLiveRootView: View {
         .onChange(of: store.persistableProfiles) { _, profiles in
             MachineConfigurationStore.shared.saveProfiles(profiles)
             relayNotifications.reconcileEndpoints()
+        }
+        // Secure (WSS) profiles live in their own file, read before any of them is dialed and
+        // never written through the legacy store (#1641).
+        .task { store.reconcileSecureProfiles(from: .shared) }
+        .onChange(of: store.secureProfileRecords) { _, _ in
+            store.persistSecureProfiles()
         }
         .onChange(of: relayNotifications.presentsRelayNotification, initial: true) { _, presents in
             if presents {
@@ -881,8 +896,10 @@ struct PhoneLiveRootView: View {
             // Same reason as a paired machine: do not let a filter hide the new one.
             shell.clearFilter()
             relayNotifications.machineWillChange(endpoint)
+            if endpoint.secure { store.reconcileSecureProfiles(from: .shared) }
             store.addMachine(endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+            store.persistSecureProfiles()
             return nil
         }
     }
@@ -892,6 +909,7 @@ struct PhoneLiveRootView: View {
         relayNotifications.machineWillChange(machine.endpoint)
         if store.removeMachine(machine.endpoint) { relayNotifications.didForget(machine.endpoint) }
         MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+        store.persistSecureProfiles()
     }
 
     private func createSession(
