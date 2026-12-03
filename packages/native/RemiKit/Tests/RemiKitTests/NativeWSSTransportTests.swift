@@ -592,6 +592,96 @@ struct NativeWSSTransportTests {
         #expect(saved.profiles.map(\.port) == [second] && saved.profiles.first?.displayName == "Renamed")
     }
 
+    /// M1: an entry the other writer forgot, unchanged here since the last save, is forgotten
+    /// here too and never written back.
+    @Test func anotherWritersForgetIsNotUndone() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try closedLoopbackPort(), second = try closedLoopbackPort()
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let seed = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        seed.addMachine(.secureDirect(host: "127.0.0.1", port: first))
+        seed.addMachine(.secureDirect(host: "127.0.0.1", port: second))
+        #expect(seed.persistSecureProfiles())
+        seed.stop()
+        let mine = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        let other = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { mine.stop(); other.stop() }
+        #expect(other.removeMachine(try #require(other.machines.first { $0.endpoint.port == first }?.endpoint)))
+        #expect(other.persistSecureProfiles())
+        mine.renameMachine(try #require(mine.machines.first { $0.endpoint.port == second }?.endpoint), to: "Mine")
+        #expect(!mine.persistSecureProfiles(), "The other writer saved first")
+        mine.reconcileSecureProfiles(from: secureStore)
+        #expect(mine.machines.map(\.endpoint.port) == [second], "The other writer's Forget is applied here")
+        let saved = try secureStore.load()
+        #expect(saved.profiles.map(\.port) == [second] && saved.profiles.first?.displayName == "Mine")
+        let relaunched = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { relaunched.stop() }
+        #expect(relaunched.machines.map(\.endpoint.port) == [second])
+    }
+
+    /// M1: a record new to this session that names a current entry's address (spelled
+    /// differently) is not loaded as a second entry. Neither is dialed, no save runs, and the
+    /// file stays as the other writer wrote it until the person Forgets the local entry.
+    @Test func aDuplicateAddressFromTheFileIsNotLoadedTwice() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let port = try closedLoopbackPort()
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let mine = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { mine.stop() }
+        mine.addMachine(.secureDirect(host: "localhost", port: port))
+        #expect(mine.persistSecureProfiles())
+        // Another process forgot that entry and saved the same address spelled differently.
+        let theirs = record("LocalHost", port: port, incarnation: 2)
+        try secureStore.save([theirs], incarnationFloor: 2, expectedRevision: 1)
+        let written = try Data(contentsOf: secureStore.fileURL)
+        mine.renameMachine(try #require(mine.machines.first?.endpoint), to: "Mine")
+        #expect(!mine.persistSecureProfiles())
+        mine.reconcileSecureProfiles(from: secureStore)
+        #expect(mine.machines.count == 1, "The file's record is not appended next to the local one")
+        let local = try #require(mine.machines.first)
+        #expect(local.configurationIssue == SecureDirectProfileStore.collisionMessage("Mine"))
+        #expect(local.status == .unavailable(reason: SecureDirectProfileStore.collisionMessage("Mine")))
+        #expect(mine.connections.isEmpty, "Neither entry is dialed")
+        for _ in 0..<3 {
+            #expect(!mine.persistSecureProfiles())
+            mine.reconcileSecureProfiles(from: secureStore)
+        }
+        #expect(mine.secureProfileIssue == SecureDirectProfileStore.collisionMessage("Mine"), "No conflictingIdentity save loop")
+        #expect(try Data(contentsOf: secureStore.fileURL) == written, "The other writer's file is left as written")
+        // Forgetting the local entry releases the hold and the saved one is used.
+        #expect(mine.removeMachine(local.endpoint))
+        #expect(mine.persistSecureProfiles())
+        #expect(mine.machines.map(\.secureProfile?.id) == [theirs.identity.id] && mine.secureProfileIssue == nil)
+        #expect(try secureStore.load().profiles == [theirs])
+    }
+
+    /// M2: two different keys for one entry stop it, leave the file, and show an issue.
+    @Test func differingMachineKeysStopTheEntryAndLeaveTheFile() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let port = try closedLoopbackPort()
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let original = record("127.0.0.1", port: port, key: ClientIdentity().publicKeyBase64)
+        try secureStore.save([original], incarnationFloor: 1, expectedRevision: 0)
+        let mine = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { mine.stop() }
+        var replaced = original
+        replaced.machinePublicKey = ClientIdentity().publicKeyBase64
+        try secureStore.save([replaced], incarnationFloor: 1, expectedRevision: 1)
+        let written = try Data(contentsOf: secureStore.fileURL)
+        mine.renameMachine(try #require(mine.machines.first?.endpoint), to: "Mine")
+        #expect(!mine.persistSecureProfiles())
+        mine.reconcileSecureProfiles(from: secureStore)
+        let entry = try #require(mine.machines.first)
+        #expect(entry.configurationIssue == SecureDirectProfileStore.keyConflictMessage("Mine"))
+        #expect(mine.secureProfileIssue == SecureDirectProfileStore.keyConflictMessage("Mine"))
+        #expect(!mine.persistSecureProfiles())
+        #expect(try Data(contentsOf: secureStore.fileURL) == written, "The file is not overwritten")
+        #expect(entry.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() == original.machinePublicKey)
+    }
+
     @Test(arguments: ["127.0.0.1", "::1", "localhost"])
     @MainActor func ownedFixtureAdmitsTheSignedRootAndItsExactChildOverWSS(_ host: String) async throws {
         try await live { owned in
@@ -769,6 +859,39 @@ struct NativeWSSTransportTests {
             #expect(store.ownedDialedEndpoints.filter { $0.port == port }.count == 1,
                 "One connection retried the same URL; nothing new was opened for the root")
             expectOnlyWSSDials(store)
+        }
+    }
+
+    /// M2: a key the other writer recorded is kept by a stale writer, saved, and pinned: the
+    /// root that presents a different key is refused before any signature.
+    @Test @MainActor func aKeyTheOtherWriterRecordedIsKeptAndPinned() async throws {
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "matching", client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            let secureStore = SecureDirectProfileStore(directory: directory)
+            let unpinned = record("127.0.0.1", port: fixture.rootPort)
+            try secureStore.save([unpinned], incarnationFloor: 1, expectedRevision: 0)
+            let mine = owned.keep(makeStore(client: client, directory: directory, session: try ownedSession(fixture)))
+            var pinned = unpinned
+            let recorded = ClientIdentity().publicKeyBase64 // not the fixture's key
+            pinned.machinePublicKey = recorded
+            try secureStore.save([pinned], incarnationFloor: 1, expectedRevision: 1)
+            mine.renameMachine(try #require(mine.machines.first?.endpoint), to: "Mine")
+            #expect(!mine.persistSecureProfiles())
+            mine.reconcileSecureProfiles(from: secureStore)
+            #expect(mine.secureProfileIssue == nil)
+            let entry = try #require(mine.machines.first)
+            #expect(entry.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() == recorded)
+            #expect(try secureStore.load().profiles.first?.machinePublicKey == recorded, "The merge kept the recorded key")
+            #expect(try secureStore.load().profiles.first?.displayName == "Mine")
+            mine.start()
+            let refused = try await waitFor { if case .unavailable = mine.machines.first?.status { return true }; return false }
+            #expect(refused)
+            try await expectRefused(mine, fixture, reason: RemiConnection.secureKeyMismatchDescription)
+            let root = try #require(mine.ownedDialedEndpoints.first)
+            #expect(root.port == fixture.rootPort)
         }
     }
 

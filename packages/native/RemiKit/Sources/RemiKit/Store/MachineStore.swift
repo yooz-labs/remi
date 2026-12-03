@@ -433,6 +433,9 @@ public final class MachineStore {
     /// A change that has not reached the file yet; retried on the next reconcile or activation.
     @ObservationIgnored private var secureSaveDirty = false
     @ObservationIgnored private var forgottenSecureProfiles: Set<UUID> = []
+    @ObservationIgnored private var secureConflicts: Set<UUID> = []
+    @ObservationIgnored private var secureConflictIssue: String?
+    @ObservationIgnored private var secureReloadAfterConflict = false
     #if DEBUG
     /// Owned tests only: lets an owned-CA loopback fixture reach the remaining admission checks.
     /// Release builds have no such switch, and a fixture result is never qualification.
@@ -1868,7 +1871,16 @@ public final class MachineStore {
             for scope in outgoingConsolidatedScopes.keys { outgoingConsolidatedScopes[scope]?.subtract(retired) }
         }
         // A secure profile forgotten in this session is never re-added from an older file (#1641).
-        if let forgotten = removedMachine?.secureProfile?.id { forgottenSecureProfiles.insert(forgotten) }
+        if let forgotten = removedMachine?.secureProfile?.id {
+            forgottenSecureProfiles.insert(forgotten)
+            // Forgetting the entry in conflict lets the file's version be read again.
+            if secureConflicts.remove(forgotten) != nil, secureConflicts.isEmpty {
+                secureConflictIssue = nil
+                secureProfilesReconciled = false
+                secureReloadAfterConflict = true
+                secureSaveDirty = true
+            }
+        }
         machines.removeAll { state in state.routingRoutes.contains(where: { $0.id == endpoint.id }) }
         for route in configuredRoutes { pushEnabled.remove(route.id) }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
@@ -4306,8 +4318,7 @@ extension MachineStore {
             return
         }
         secureProfileRecoveryAvailable = false
-        // Three-way merge after another writer: an entry this session did not change since its
-        // last save takes the file's name and policy; one it did change keeps this session's.
+        // Three-way merge after another writer, field by field against this session's last save.
         let base = lastSavedSecureRecords ?? []
         let current = secureProfileRecords
         secureProfileStore = store
@@ -4316,18 +4327,46 @@ extension MachineStore {
         lastSavedSecureRecords = snapshot.profiles
         secureProfileIssue = nil
         secureProfilesReconciled = true
+        let fileIDs = Set(snapshot.profiles.map(\.identity.id))
+        // M1: an entry this session saved and has not changed since, now missing from the file,
+        // was forgotten by the other writer. It is forgotten here too, never written back.
+        for mine in current where !fileIDs.contains(mine.identity.id) && base.contains(mine) {
+            if let endpoint = machines.first(where: { $0.secureProfile?.id == mine.identity.id })?.endpoint {
+                removeMachine(endpoint)
+            }
+        }
         for record in snapshot.profiles {
             let endpoint = record.endpoint
             if forgottenSecureProfiles.contains(record.identity.id) { secureSaveDirty = true; continue }
             if let index = machines.firstIndex(where: { $0.secureProfile?.id == record.identity.id }) {
                 let mine = current.first { $0.identity == record.identity }
-                if mine == base.first(where: { $0.identity == record.identity }), mine != record {
+                let old = base.first { $0.identity == record.identity }
+                if mine?.displayName == old?.displayName, mine?.displayName != record.displayName {
                     machines[index].usesConfiguredDisplayName = record.displayName != nil
                     machines[index].displayName = record.displayName ?? machines[index].endpoint.displayAddress
-                    if machines[index].connectionPreference != record.connectionPreference {
-                        setConnectionPreference(record.connectionPreference, for: machines[index].endpoint)
-                    }
                 }
+                if mine?.connectionPreference == old?.connectionPreference,
+                   machines[index].connectionPreference != record.connectionPreference {
+                    setConnectionPreference(record.connectionPreference, for: machines[index].endpoint)
+                }
+                // M2: an authenticated machine key is never dropped or replaced by a merge.
+                switch (mine?.machinePublicKey, record.machinePublicKey) {
+                case (nil, let file?):
+                    if let key = Data(base64Encoded: file) { machines[index].bindAuthenticatedPublicKey(key) }
+                case (let here?, let file?) where here != file:
+                    holdSecureConflict(machineIndex: index, reason: SecureDirectProfileStore.keyConflictMessage(machines[index].displayName))
+                default: break
+                }
+                continue
+            }
+            // A record new to this session must not duplicate a current entry's address or key.
+            if let index = machines.firstIndex(where: { machine in
+                guard machine.isSecureProfile, let route = machine.routes.first else { return false }
+                let key = machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString()
+                return route.pairingAddressIdentity == endpoint.pairingAddressIdentity
+                    || (key != nil && key == record.machinePublicKey)
+            }) {
+                holdSecureConflict(machineIndex: index, reason: SecureDirectProfileStore.collisionMessage(machines[index].displayName))
                 continue
             }
             guard machineIndex(containing: endpoint) == nil else { continue }
@@ -4341,7 +4380,23 @@ extension MachineStore {
             machines.append(state)
             if running { startPermittedRoutes(machineIndex: machines.count - 1) }
         }
-        if secureSaveDirty || secureProfileRecords != snapshot.profiles { persistSecureProfiles() }
+        if !secureConflicts.isEmpty {
+            secureProfileIssue = secureConflictIssue
+        } else if secureSaveDirty || secureProfileRecords != snapshot.profiles {
+            persistSecureProfiles()
+        }
+    }
+
+    /// A conflict between this session and the file: the entry is stopped (nothing is dialed for
+    /// it), no save runs, and the file is left as the other writer wrote it until the person
+    /// Forgets the entry here (#1641).
+    private func holdSecureConflict(machineIndex index: Int, reason: String) {
+        guard let id = machines[index].secureProfile?.id else { return }
+        secureConflicts.insert(id)
+        secureConflictIssue = reason
+        failClosed(machines[index].endpoint, machineIndex: index, reason: reason)
+        machines[index].configurationIssue = reason
+        secureProfileIssue = reason
     }
 
     /// The person's explicit recovery from an unreadable secure file: it is moved aside unchanged
@@ -4383,7 +4438,18 @@ extension MachineStore {
     /// overwritten: the store stops saving and reports the conflict.
     @discardableResult
     public func persistSecureProfiles() -> Bool {
+        if !secureProfilesReconciled, secureReloadAfterConflict, let store = secureProfileStore {
+            // The conflicting entry was forgotten: read the file again and save what remains.
+            secureReloadAfterConflict = false
+            reconcileSecureProfiles(from: store)
+            return secureProfilesReconciled && !secureSaveDirty
+        }
         guard secureProfilesReconciled, let store = secureProfileStore else { return false }
+        guard secureConflicts.isEmpty else {
+            secureSaveDirty = true
+            secureProfileIssue = secureConflictIssue
+            return false
+        }
         let records = secureProfileRecords
         if records == lastSavedSecureRecords { secureSaveDirty = false; return true }
         do {
