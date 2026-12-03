@@ -175,22 +175,54 @@ export function createProfileUsageHandlers(deps: {
   store: () => Store;
   refresh: () => Refresher;
   send: SendToConnection;
+  logFailure?: (error: unknown) => void;
 }) {
   const subscribers = new Map<UUID, Subscriber>();
   let timer: ReturnType<typeof setInterval> | undefined;
 
-  function snapshot(profiles: Profiles): ProfileUsageRow[] {
+  let reported = false;
+  function report(error: unknown): void {
+    if (reported) return;
+    reported = true;
+    deps.logFailure?.(error);
+  }
+  function policy(): Exclude<Profiles, { error: string }> | undefined {
+    try {
+      const current = deps.profiles();
+      if (!('error' in current)) return current;
+      report(new Error('Profile usage policy unavailable'));
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  function snapshot(profiles: Profiles): ProfileUsageRow[] | undefined {
     try {
       const entries = visibleEntries(profiles);
       const store = deps.store();
       const refresh = deps.refresh();
       const accounts = store.compareVisibleCodex(
         entries.filter(([, entry]) => entry?.codex?.expects !== 'api_key').map(([id]) => id),
+        report,
       );
-      return entries.map(([id, entry]) => projectRow(store, refresh, id, entry, accounts.get(id)));
-    } catch {
-      return [];
+      return entries.flatMap(([id, entry]) => {
+        try {
+          return [projectRow(store, refresh, id, entry, accounts.get(id))];
+        } catch (error) {
+          report(error);
+          return [];
+        }
+      });
+    } catch (error) {
+      report(error);
     }
+  }
+
+  function refuse(connectionId: UUID, requestId: UUID): void {
+    deps.send(
+      connectionId,
+      createError('PROFILE_UNAVAILABLE', 'Profile usage is unavailable', { requestId }),
+    );
   }
 
   function forget(connectionId: UUID): void {
@@ -202,14 +234,15 @@ export function createProfileUsageHandlers(deps: {
   }
 
   function tick(): void {
-    const profiles = snapshot(deps.profiles());
-    const encoded = JSON.stringify(profiles);
+    const current = policy();
+    const profiles = current ? snapshot(current) : undefined;
+    const encoded = profiles && JSON.stringify(profiles);
     for (const [id, subscriber] of subscribers) {
       if (!subscriber.allowed()) {
         forget(id);
         continue;
       }
-      if (subscriber.last === encoded) continue;
+      if (!profiles || encoded === undefined || subscriber.last === encoded) continue;
       if (
         deps.send(id, {
           type: 'profile_usage_update',
@@ -243,8 +276,14 @@ export function createProfileUsageHandlers(deps: {
     tick,
     onProfileUsageRequest(connectionId: UUID, requestId: UUID, allowed: () => boolean): void {
       if (!allowed()) return;
-      const profiles = snapshot(deps.profiles());
-      if (!allowed() || reply(connectionId, requestId, profiles) === false) return;
+      const current = policy();
+      const profiles = current ? snapshot(current) : undefined;
+      if (!allowed()) return;
+      if (!profiles) {
+        refuse(connectionId, requestId);
+        return;
+      }
+      if (!reply(connectionId, requestId, profiles)) return;
       subscribers.set(connectionId, { allowed, last: JSON.stringify(profiles) });
       timer ??= setInterval(tick, 1000);
       timer.unref();
@@ -257,23 +296,15 @@ export function createProfileUsageHandlers(deps: {
     ): Promise<void> {
       const available = () => {
         if (!allowed()) return false;
-        const profiles = deps.profiles();
-        return !('error' in profiles) && !isProfileHidden(id, profiles);
+        const current = policy();
+        return !!current && !isProfileHidden(id, current);
       };
-      const refuse = () =>
-        deps.send(
-          connectionId,
-          createError('PROFILE_UNAVAILABLE', 'Profile usage is unavailable', { requestId }),
-        );
       if (!allowed()) return;
-      if (!available()) {
-        refuse();
-        return;
-      }
+      const initial = policy();
+      if (!initial || isProfileHidden(id, initial)) return refuse(connectionId, requestId);
       let outcome: NonNullable<ProfileUsageResponseMessage['refresh']>['outcome'] = 'error';
       try {
-        const profiles = deps.profiles();
-        const entry = 'entries' in profiles ? profiles.entries[id] : undefined;
+        const entry = initial.entries[id];
         const observation = profileObservation(deps.store(), id, entry);
         outcome = await deps
           .refresh()
@@ -283,16 +314,18 @@ export function createProfileUsageHandlers(deps: {
             observation.claude.availability === 'observed',
             available,
           );
-      } catch {
-        // A storage or policy failure is correlated without exposing local details.
+      } catch (error) {
+        report(error);
       }
       if (!allowed()) return;
-      const profiles = deps.profiles();
-      if ('error' in profiles || isProfileHidden(id, profiles)) {
-        refuse();
+      const current = policy();
+      if (!current || isProfileHidden(id, current)) return refuse(connectionId, requestId);
+      const profiles = snapshot(current);
+      if (!profiles) {
+        refuse(connectionId, requestId);
         return;
       }
-      reply(connectionId, requestId, snapshot(profiles), { id, outcome });
+      reply(connectionId, requestId, profiles, { id, outcome });
     },
   };
 }

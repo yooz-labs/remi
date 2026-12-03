@@ -422,14 +422,21 @@ export class UsageStore {
     const state = this.snapshot(id, root);
     return { generation: state.claudeGeneration, cutoff: state.claudeCutoff };
   }
-  compareVisibleCodex(ids: readonly string[]): Map<string, { same: string[]; compared: boolean }> {
-    const visible = ids.map((id) => {
-      const codex = this.snapshot(id).codex;
-      const type = codex?.accountType?.value;
-      return [
-        id,
-        type === undefined || type === 'chatgpt' ? codex?.fingerprint : undefined,
-      ] as const;
+  compareVisibleCodex(
+    ids: readonly string[],
+    onError: (error: unknown) => void,
+  ): Map<string, { same: string[]; compared: boolean }> {
+    const visible = ids.flatMap((id) => {
+      try {
+        const codex = this.snapshot(id).codex;
+        const type = codex?.accountType?.value;
+        return [
+          [id, type === undefined || type === 'chatgpt' ? codex?.fingerprint : undefined] as const,
+        ];
+      } catch (error) {
+        onError(error);
+        return [];
+      }
     });
     return new Map(
       visible.map(([id, key]) => {

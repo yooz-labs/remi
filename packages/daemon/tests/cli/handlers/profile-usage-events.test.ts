@@ -21,10 +21,12 @@ function fixture() {
   const refresh = new UsageRefresh(new UsageRefreshMailbox(root), store, () => []);
   const sent: { id: string; message: ProtocolMessage }[] = [];
   let profiles = parseProfiles(undefined);
+  const failures: unknown[] = [];
   const handler = createProfileUsageHandlers({
     profiles: () => profiles,
     store: () => store,
     refresh: () => refresh,
+    logFailure: (error) => failures.push(error),
     send: (id, message) => {
       sent.push({ id, message });
       return true;
@@ -34,7 +36,7 @@ function fixture() {
     profiles = parseProfiles(raw);
   }
   const spec = (id: string, expects = 'subscription') => ({ expects, dir: path.join(root, id) });
-  return { store, handler, sent, setProfiles, spec };
+  return { root, store, handler, sent, setProfiles, spec, failures };
 }
 
 test('usage response and unicast replacement obey current visibility and recheck after refresh', async () => {
@@ -118,8 +120,9 @@ test('usage response and unicast replacement obey current visibility and recheck
       profiles: [{ id: 'default' }],
     });
     setProfiles({ work: { ...work, warn_percent: 100 } });
+    const beforePolicyError = sent.length;
     handler.tick();
-    expect(sent.at(-1)?.message).toMatchObject({ type: 'profile_usage_update', profiles: [] });
+    expect(sent).toHaveLength(beforePolicyError);
     admitted = false;
     const untilRevocation = sent.length;
     setProfiles({ work });
@@ -208,4 +211,42 @@ test('a wait is projected only for its current binding, profile and writer', () 
   expect(readProfileLimitWait(root, sessionId, 'work', binding)).toBeUndefined();
   after.close();
   before.close();
+});
+
+test('a corrupt row is isolated and bad policy refuses a request without broadcasting', async () => {
+  const { root, handler, sent, setProfiles, spec, failures } = fixture();
+  const work = { label: 'Work', claude: spec('work') };
+  setProfiles({ work, broken: { label: 'Broken', codex: spec('broken') } });
+  fs.writeFileSync(path.join(root, 'profile-usage', 'snapshots', 'broken.json'), '{', {
+    mode: 0o600,
+  });
+  const client = generateId();
+  try {
+    handler.onProfileUsageRequest(client, generateId(), () => true);
+    expect(sent.at(-1)?.message).toMatchObject({
+      type: 'profile_usage_response',
+      profiles: [{ id: 'default' }, { id: 'work' }],
+    });
+    const count = sent.length;
+    setProfiles({ work: { ...work, warn_percent: 100 } });
+    handler.tick();
+    expect(sent).toHaveLength(count);
+    const requestId = generateId();
+    handler.onProfileUsageRequest(client, requestId, () => true);
+    expect(sent.at(-1)?.message).toMatchObject({
+      type: 'error',
+      code: 'PROFILE_UNAVAILABLE',
+      details: { requestId },
+    });
+    const refreshId = generateId();
+    await handler.onProfileUsageRefreshRequest(client, refreshId, 'work', () => true);
+    expect(sent.at(-1)?.message).toMatchObject({
+      type: 'error',
+      code: 'PROFILE_UNAVAILABLE',
+      details: { requestId: refreshId },
+    });
+    expect(failures).toHaveLength(1);
+  } finally {
+    handler.forget(client);
+  }
 });

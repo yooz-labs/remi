@@ -3397,6 +3397,7 @@ const profileUsageHandlers = createProfileUsageHandlers({
   profiles: currentProfilesStrict,
   store: getProfileUsageStore,
   refresh: getProfileUsageRefresh,
+  logFailure: logUsageFailure,
   send: sendToConnection,
 });
 const sessionProfilesHandlers = createSessionProfilesHandlers({
