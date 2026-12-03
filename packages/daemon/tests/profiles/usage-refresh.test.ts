@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { ClaudeSessionUsage } from '../../src/profiles/session-usage.ts';
 import {
   type RefreshOwner,
   UsageRefreshMailbox,
@@ -89,16 +90,46 @@ test('Codex selection uses activity, start, then session UUID', () => {
 });
 
 test('refresh answers no live subscription, reread, unsupported, success and duplicate with durable ages', async () => {
-  const { store, mailbox, owner } = fixture();
+  const { root, store, mailbox, owner } = fixture();
   const latest = { owner, activity: 9, startedAt: 5 };
   mailbox.publish(owner, latest.activity);
-  const refresh = new UsageRefresh(mailbox, store, (profile) =>
-    profile === 'work' ? [latest] : [],
+  const claudeOwner = {
+    ...owner,
+    sessionId: crypto.randomUUID(),
+    profile: 'reread',
+    harness: 'claude' as const,
+  };
+  const claude = new ClaudeSessionUsage(root, 'reread', claudeOwner.sessionId, store);
+  const capturedAt = Date.now();
+  fs.writeFileSync(
+    claude.destination,
+    JSON.stringify({
+      version: 1,
+      owner: claude.owner,
+      fiveHour: { usedPercentage: 42, capturedAt },
+    }),
+    { mode: 0o600 },
   );
+  mailbox.publish(claudeOwner, capturedAt);
+  const refresh = new UsageRefresh(mailbox, store, (profile) => {
+    if (profile === 'work') return [latest];
+    return profile === 'reread'
+      ? [{ owner: claudeOwner, activity: capturedAt, startedAt: capturedAt }]
+      : [];
+  });
   const allowed = () => true;
   expect(await refresh.refresh('no-live', true, false, allowed)).toBe('no_live_session');
   expect(await refresh.refresh('api-key', false, false, allowed)).toBe('not_applicable');
-  expect(await refresh.refresh('reread', false, true, allowed)).toBe('reread');
+  const reread = refresh.refresh('reread', false, true, allowed);
+  await refresh.tick(
+    claudeOwner,
+    capturedAt,
+    allowed,
+    (_deadline, guard) => guard() && claude.reread() !== undefined,
+  );
+  expect(await reread).toBe('reread');
+  expect(store.read('reread').claude?.fiveHour).toEqual({ usedPercentage: 42, capturedAt });
+  claude.close();
   expect(store.read('reread').refreshedAt).toBeGreaterThan(0);
   const pending = refresh.refresh('work', true, false, allowed);
   const at = Date.now();
@@ -180,3 +211,12 @@ test('an unanswered owner reaches timeout without updating values or ages', asyn
   expect(await refresh.refresh('work', true, false, () => true)).toBe('timeout');
   expect(store.read('work')).toEqual(before);
 }, 15_000);
+
+test('a Claude snapshot with no live owners is not marked refreshed', async () => {
+  const { store, mailbox } = fixture();
+  store.mergeClaude('work', 0, { fiveHour: { usedPercentage: 50, capturedAt: Date.now() } });
+  const before = store.read('work');
+  const refresh = new UsageRefresh(mailbox, store, () => []);
+  expect(await refresh.refresh('work', false, true, () => true)).toBe('no_live_session');
+  expect(store.read('work')).toEqual(before);
+});

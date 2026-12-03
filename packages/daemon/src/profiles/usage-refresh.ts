@@ -83,6 +83,7 @@ export class UsageRefresh {
         return await this.wait(owner, nonce, deadline, allowed);
       }
       if (plan.claudeObserved) {
+        if (plan.claude.length === 0) return 'no_live_session';
         for (const { owner } of plan.claude) {
           if (!this.mailbox.enqueue(owner, nonce, deadline)) return 'error';
           queued.push(owner);
