@@ -11,11 +11,13 @@
  *   prehello     the root is a raw TLS peer that sends an application frame before any Hello
  *   wrong-name   the certificate names only another host
  *   pane-bound   a plain legacy peer: a 200 KiB transcript frame, then an oversized pane frame
- * Arguments: <mode> <client public key, base64> <bind host: 127.0.0.1 or ::1>
+ * Arguments: <mode> <client public key, base64> <bind host: 127.0.0.1 or ::1> [root port]
+ * All key and certificate material lives under the caller's TMPDIR (an owned scratch folder) and
+ * is removed on `stop`.
  * Stdout: one metadata line, then one stats line per `stats` request on stdin.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,7 +26,10 @@ import { Authenticator } from '../../../../daemon/src/auth/authenticator';
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
 import { WebSocketServer } from '../../../../daemon/src/server/websocket-server';
 
-const [mode, clientKey, bindHost] = process.argv.slice(2);
+const [mode, clientKey, bindHost, rootPortArgument] = process.argv.slice(2);
+const requestedRootPort = rootPortArgument === undefined ? 0 : Number(rootPortArgument);
+if (!Number.isSafeInteger(requestedRootPort) || requestedRootPort < 0 || requestedRootPort > 65535)
+  throw new Error('owned root port required');
 if (
   !['matching', 'wrong-child', 'unsigned', 'prehello', 'wrong-name', 'pane-bound'].includes(
     mode ?? '',
@@ -140,7 +145,7 @@ let childPort = 0;
 function server(role: 'root' | 'child', signer: typeof machine | null) {
   const instance: WebSocketServer = new WebSocketServer(
     {
-      port: 0,
+      port: role === 'root' ? requestedRootPort : 0,
       host,
       tls,
       connection: {
@@ -268,4 +273,5 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (line === 'stop') break;
 }
 for (const stop of stops) await stop();
+rmSync(directory, { recursive: true, force: true });
 process.exit(0);

@@ -348,13 +348,44 @@ struct NativeWSSTransportTests {
         }
     }
 
-    private func startFixture(_ mode: String, client: ClientIdentity, bind: String = "127.0.0.1") async throws -> Fixture {
+    /// Everything a live case owns. It is stopped and removed on every exit path, including a
+    /// failed `#require` (T1).
+    @MainActor private final class Owned {
+        var stores: [MachineStore] = []
+        var directories: [URL] = []
+        var fixtures: [Fixture] = []
+        func keep(_ store: MachineStore) -> MachineStore { stores.append(store); return store }
+        func finish() async {
+            for store in stores { store.stop() }
+            for fixture in fixtures { await fixture.stop() }
+            for directory in directories { try? FileManager.default.removeItem(at: directory) }
+        }
+    }
+
+    private func live(_ body: (Owned) async throws -> Void) async throws {
+        let owned = Owned()
+        do { try await body(owned) } catch { await owned.finish(); throw error }
+        await owned.finish()
+        for fixture in owned.fixtures { #expect(!FileManager.default.fileExists(atPath: fixture.folder.path)) }
+        let leaked = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+            .filter { $0.hasPrefix("remi-native-wss-") }
+        #expect(leaked.isEmpty, "Fixture key material must stay inside the owned scratch folder")
+    }
+
+    private func startFixture(_ owned: Owned, _ mode: String, client: ClientIdentity, bind: String = "127.0.0.1",
+                              rootPort: Int? = nil) async throws -> Fixture {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/native-wss-source-fixture.ts")
         let process = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(process, script: script, arguments: [mode, client.publicKeyBase64, bind])
+        let folder = try OwnedRecoveryFixture.configure(process, script: script,
+            arguments: [mode, client.publicKeyBase64, bind] + (rootPort.map { [String($0)] } ?? []))
+        // The fixture's CA, server and machine keys live inside this owned folder only.
+        process.environment?["TMPDIR"] = folder.path
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.standardError
         try process.run()
+        let partial = Fixture(process: process, input: input, output: output, folder: folder, rootPort: 0, childPort: 0,
+            plainPort: 0, publicKey: "", otherKey: "", sessionID: "", caPath: "")
+        owned.fixtures.append(partial)
         var line = Data()
         for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
         let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
@@ -363,6 +394,8 @@ struct NativeWSSTransportTests {
             plainPort: try #require(info["plainPort"] as? Int), publicKey: try #require(info["publicKey"] as? String),
             otherKey: try #require(info["otherKey"] as? String), sessionID: try #require(info["sessionId"] as? String),
             caPath: try #require(info["caPath"] as? String))
+        owned.fixtures[owned.fixtures.count - 1] = fixture
+        try #require(fixture.caPath.hasPrefix(folder.resolvingSymlinksInPath().path) || fixture.caPath.hasPrefix(folder.path))
         // Owned ports only: never the owner's hub range.
         for port in [fixture.rootPort, fixture.childPort, fixture.plainPort] {
             try #require(port > 18790 && !(18765...18784).contains(port))
@@ -370,8 +403,9 @@ struct NativeWSSTransportTests {
         return fixture
     }
 
-    /// Trusts only the fixture's owned CA and still checks the dialed hostname with the OS SSL
-    /// policy. Used for fixture controls and refusals only (OG-TRUST).
+    /// Trusts only the fixture's owned CA and checks the dialed hostname with the OS SSL policy.
+    /// When that fails it hands the challenge to the system's default evaluation, so a refusal
+    /// takes the production code path and error code. Fixture controls and refusals only (OG-TRUST).
     private final class OwnedCATrust: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
         let anchor: SecCertificate
         init(anchor: SecCertificate) { self.anchor = anchor }
@@ -381,7 +415,7 @@ struct NativeWSSTransportTests {
             SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, challenge.protectionSpace.host as CFString))
             SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
             SecTrustSetAnchorCertificatesOnly(trust, true)
-            guard SecTrustEvaluateWithError(trust, nil) else { return (.cancelAuthenticationChallenge, nil) }
+            guard SecTrustEvaluateWithError(trust, nil) else { return (.performDefaultHandling, nil) }
             return (.useCredential, URLCredential(trust: trust))
         }
         func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async
@@ -416,18 +450,26 @@ struct NativeWSSTransportTests {
         return store
     }
 
-    /// A refused secure profile: no Hello, no session list, no child, no plaintext request, no pane route.
+    /// T5: every endpoint the Store dialed is a secure wss:// route.
+    @MainActor
+    private func expectOnlyWSSDials(_ store: MachineStore, atLeastOne: Bool = true) {
+        let dialed = store.ownedDialedEndpoints
+        #expect(!atLeastOne || !dialed.isEmpty, "The control must have dialed")
+        #expect(dialed.allSatisfy { $0.secure && $0.webSocketURL?.scheme == "wss" }, "Dialed: \(dialed.map(\.displayAddress))")
+        #expect(store.connections.keys.allSatisfy { $0.secure })
+    }
+
+    /// A refused secure profile: no Hello, no session list, no child, no plaintext request, no
+    /// pane route, and only wss:// dials.
     @MainActor
     private func expectRefused(_ store: MachineStore, _ fixture: Fixture, rootAdmitted: Int = 0,
-                               reason: String? = nil) async throws {
+                               reason: String?, dialed: Bool = true) async throws {
         let machine = try #require(store.machines.first)
-        if case .unavailable(let text) = machine.status, let reason {
-            #expect(text?.contains(reason) == true, "Unexpected refusal: \(text ?? "nil")")
-        }
+        if let reason { #expect(machine.status == .unavailable(reason: reason)) }
         let stats = try await fixture.stats()
         #expect(stats["rootAdmitted"] == rootAdmitted)
         #expect(stats["rootLists"] == 0 && stats["childAdmitted"] == 0 && stats["plainRequests"] == 0)
-        #expect(store.connections.keys.allSatisfy { $0.secure }, "A secure profile never opens a plain socket")
+        expectOnlyWSSDials(store, atLeastOne: dialed)
         if case .success = store.secureDirectAdmission(machineID: machine.id, sessionID: fixture.sessionID) {
             Issue.record("A refused route must never reach admission")
         }
@@ -538,14 +580,13 @@ struct NativeWSSTransportTests {
 
     @Test(arguments: ["127.0.0.1", "::1", "localhost"])
     @MainActor func ownedFixtureAdmitsTheSignedRootAndItsExactChildOverWSS(_ host: String) async throws {
-        let client = ClientIdentity()
-        let fixture = try await startFixture("matching", client: client, bind: host == "::1" ? "::1" : "127.0.0.1")
-        let directory = try ownedDirectory()
-        var stores: [MachineStore] = []
-        do {
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "matching", client: client, bind: host == "::1" ? "::1" : "127.0.0.1")
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
             let session = try ownedSession(fixture)
-            let store = makeStore(client: client, directory: directory, session: session)
-            stores.append(store)
+            let store = owned.keep(makeStore(client: client, directory: directory, session: session))
             store.start()
             store.addMachine(.secureDirect(host: host, port: fixture.rootPort), displayName: "Owned secure")
             #expect(store.persistSecureProfiles())
@@ -558,8 +599,7 @@ struct NativeWSSTransportTests {
             #expect(stats["plainRequests"] == 0)
             let child = try #require(store.ownedSessionRoutes.values.first { $0.port == fixture.childPort })
             #expect(child.secure && child.host == host && child.webSocketURL?.scheme == "wss")
-            #expect(store.connections.keys.allSatisfy { $0.secure })
-            // The child connection was configured with the root's authenticated full key and wss.
+            expectOnlyWSSDials(store)
             let childConfiguration = try #require(await store.connections[child]?.ownedConfiguration)
             #expect(childConfiguration.secureTransport && childConfiguration.expectedServerPublicKey == fixture.publicKey)
             let machineID = try #require(store.machines.first?.id)
@@ -567,7 +607,7 @@ struct NativeWSSTransportTests {
             #expect(loopback == .failure(.loopbackCompanion), "A loopback route is never eligible: \(loopback)")
             store.ownedSecureFixtureAdmissionControl = true
             guard case .success(let admission) = store.secureDirectAdmission(machineID: machineID, sessionID: fixture.sessionID) else {
-                Issue.record("The owned fixture control must reach admission"); throw CancellationError()
+                Issue.record("The owned fixture control must reach admission"); return
             }
             #expect(admission.machinePublicKey.base64EncodedString() == fixture.publicKey && admission.child == child)
             #expect(store.revalidateSecureDirectAdmission(admission) == nil)
@@ -587,8 +627,7 @@ struct NativeWSSTransportTests {
             store.stop()
 
             // Reload: a new store reads the same profile and reconnects over WSS with its saved key.
-            let reloaded = makeStore(client: client, directory: directory, session: session)
-            stores.append(reloaded)
+            let reloaded = owned.keep(makeStore(client: client, directory: directory, session: session))
             reloaded.ownedSecureFixtureAdmissionControl = true
             #expect(reloaded.machines.first?.secureProfile == identity)
             #expect(reloaded.machines.first?.endpoint.expectedPublicKey == fixture.publicKey)
@@ -597,8 +636,9 @@ struct NativeWSSTransportTests {
             try #require(again, "The reloaded profile must reconnect over WSS")
             stats = try await fixture.stats()
             #expect(stats["rootAdmitted"] == 3 && stats["childAdmitted"] == 3 && stats["plainRequests"] == 0)
+            expectOnlyWSSDials(reloaded)
             guard case .success(let second) = reloaded.secureDirectAdmission(machineID: machineID, sessionID: fixture.sessionID) else {
-                Issue.record("The reloaded profile must reach admission"); throw CancellationError()
+                Issue.record("The reloaded profile must reach admission"); return
             }
             #expect(second.profile == identity)
 
@@ -612,122 +652,179 @@ struct NativeWSSTransportTests {
             let replacement = try #require(reloaded.machines.first?.secureProfile)
             #expect(replacement.id != identity.id && replacement.incarnation > identity.incarnation)
             #expect(reloaded.revalidateSecureDirectAdmission(second) != nil)
-            for store in stores { store.stop() }
-        } catch {
-            for store in stores { store.stop() }
-            await fixture.stop()
-            try? FileManager.default.removeItem(at: directory)
-            throw error
         }
-        await fixture.stop()
-        try? FileManager.default.removeItem(at: directory)
     }
 
     @Test @MainActor func systemTrustRefusesAnOwnedCAChain() async throws {
-        let client = ClientIdentity()
-        let fixture = try await startFixture("matching", client: client)
-        let directory = try ownedDirectory()
-        // The production session: normal OS trust, which does not include the owned CA.
-        let store = makeStore(client: client, directory: directory, session: nil)
-        store.start()
-        store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
-        let refused = try await waitFor { if case .unavailable = store.machines.first?.status { return true }; return false }
-        #expect(refused)
-        try await expectRefused(store, fixture, reason: "certificate is not trusted")
-        store.stop()
-        await fixture.stop()
-        try? FileManager.default.removeItem(at: directory)
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "matching", client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            // The production session: normal OS trust, which does not include the owned CA.
+            let store = owned.keep(makeStore(client: client, directory: directory, session: nil))
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
+            let refused = try await waitFor { if case .unavailable = store.machines.first?.status { return true }; return false }
+            #expect(refused)
+            try await expectRefused(store, fixture, reason: RemiConnection.secureTransportRejectionDescription(URLError(.serverCertificateUntrusted)))
+        }
     }
 
     @Test(arguments: ["wrong-name", "unsigned", "prehello", "wrong-root", "plaintext", "closed", "route-lock"])
     @MainActor func failingControlsNeverReachAdmissionOrDialWS(_ control: String) async throws {
-        let client = ClientIdentity()
-        let mode = ["wrong-name", "unsigned", "prehello"].contains(control) ? control : "matching"
-        let fixture = try await startFixture(mode, client: client)
-        let directory = try ownedDirectory()
-        let session = try ownedSession(fixture)
-        let secureStore = SecureDirectProfileStore(directory: directory)
-        switch control {
-        case "wrong-root":
-            try secureStore.save([record("127.0.0.1", port: fixture.rootPort, key: ClientIdentity().publicKeyBase64)],
+        try await live { owned in
+            let client = ClientIdentity()
+            let mode = ["wrong-name", "unsigned", "prehello"].contains(control) ? control : "matching"
+            let fixture = try await startFixture(owned, mode, client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            let session = try ownedSession(fixture)
+            let secureStore = SecureDirectProfileStore(directory: directory)
+            switch control {
+            case "wrong-root":
+                try secureStore.save([record("127.0.0.1", port: fixture.rootPort, key: ClientIdentity().publicKeyBase64)],
+                    incarnationFloor: 1, expectedRevision: 0)
+            case "plaintext":
+                try secureStore.save([record("127.0.0.1", port: fixture.plainPort)], incarnationFloor: 1, expectedRevision: 0)
+            case "closed":
+                // Stop the owned listeners first: the saved secure address is then unreachable.
+                await fixture.stop()
+                try secureStore.save([record("127.0.0.1", port: fixture.rootPort)], incarnationFloor: 1, expectedRevision: 0)
+            case "route-lock":
+                var locked = record("127.0.0.1", port: fixture.rootPort)
+                locked.connectionPreference = .tailscaleOnly
+                try secureStore.save([locked], incarnationFloor: 1, expectedRevision: 0)
+            default:
+                try secureStore.save([record("127.0.0.1", port: fixture.rootPort)], incarnationFloor: 1, expectedRevision: 0)
+            }
+            let store = owned.keep(makeStore(client: client, directory: directory, session: session))
+            store.start()
+            let settled = try await waitFor(12) { if case .unavailable = store.machines.first?.status { return true }; return false }
+            #expect(settled, "\(control) must end unavailable, not connected")
+            let trust = RemiConnection.secureTransportRejectionDescription(URLError(.serverCertificateUntrusted))
+            switch control {
+            case "closed":
+                #expect(store.machines.first?.status == .unavailable(reason: SecureDirectProfileStore.unreachableMessage))
+                #expect(store.connections.count == 1, "The same wss:// connection keeps retrying (C3)")
+                expectOnlyWSSDials(store)
+            case "plaintext":
+                // A plaintext listener fails the TLS handshake (-1200): retried on the same URL with
+                // its own text, never a certificate verdict and never a plaintext request.
+                try await expectRefused(store, fixture, reason: RemiConnection.secureNegotiationDescription)
+                #expect(store.connections.count == 1, "The same wss:// connection keeps retrying")
+            default:
+                let expected: [String: String?] = ["wrong-name": trust, "unsigned": SecureDirectProfileStore.unsignedMessage,
+                    "prehello": "The direct connection failed authentication or protocol validation.",
+                    "wrong-root": RemiConnection.secureKeyMismatchDescription,
+                    "route-lock": "No Tailscale only route is configured. Add that address or pair over that layer."]
+                try await expectRefused(store, fixture, rootAdmitted: control == "unsigned" ? 1 : 0,
+                    reason: expected[control] ?? nil, dialed: control != "route-lock")
+                if control == "prehello" { #expect(try await fixture.stats()["rawOpens"] == 1) }
+                if control == "route-lock" { #expect(store.ownedDialedEndpoints.isEmpty, "A route lock is never bypassed") }
+            }
+            #expect(store.persistableProfiles.isEmpty, "A secure profile never reaches the legacy writer")
+        }
+    }
+
+    /// C3: a secure address that is unreachable keeps being retried on the same wss:// URL and
+    /// connects, with a signed admission, once the machine listens there.
+    @Test @MainActor func anUnreachableSecureAddressRecoversOnItsOwnRetry() async throws {
+        try await live { owned in
+            let client = ClientIdentity()
+            let port = try closedLoopbackPort()
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            try SecureDirectProfileStore(directory: directory).save([record("127.0.0.1", port: port)],
                 incarnationFloor: 1, expectedRevision: 0)
-        case "plaintext":
-            try secureStore.save([record("127.0.0.1", port: fixture.plainPort)], incarnationFloor: 1, expectedRevision: 0)
-        case "closed":
-            // Stop the owned listeners first: the saved secure address is then unreachable.
-            await fixture.stop()
-        case "route-lock":
-            var locked = record("127.0.0.1", port: fixture.rootPort)
-            locked.connectionPreference = .tailscaleOnly
-            try secureStore.save([locked], incarnationFloor: 1, expectedRevision: 0)
-        default:
-            try secureStore.save([record("127.0.0.1", port: fixture.rootPort)], incarnationFloor: 1, expectedRevision: 0)
+            // The owned CA comes from the fixture started below; trust is evaluated per handshake.
+            let anchorBox = OwnedAnchorBox()
+            let session = URLSession(configuration: .ephemeral, delegate: anchorBox, delegateQueue: nil)
+            let store = owned.keep(makeStore(client: client, directory: directory, session: session))
+            store.start()
+            let unreachable = try await waitFor {
+                store.machines.first?.status == .unavailable(reason: SecureDirectProfileStore.unreachableMessage)
+            }
+            try #require(unreachable, "The closed address must first be unreachable")
+            let fixture = try await startFixture(owned, "matching", client: client, rootPort: port)
+            anchorBox.trust = OwnedCATrust(anchor: try anchor(fixture))
+            let recovered = try await waitFor(20) { store.machines.first?.status == .connected }
+            #expect(recovered, "The runtime retry must reconnect without a manual Retry")
+            let stats = try await fixture.stats()
+            #expect(stats["rootAdmitted"] == 1 && stats["plainRequests"] == 0)
+            #expect(store.ownedDialedEndpoints.filter { $0.port == port }.count == 1,
+                "One connection retried the same URL; nothing new was opened for the root")
+            expectOnlyWSSDials(store)
         }
-        if control == "closed" {
-            try secureStore.save([record("127.0.0.1", port: fixture.rootPort)], incarnationFloor: 1, expectedRevision: 0)
+    }
+
+    /// Lets a session be created before the owned CA exists.
+    private final class OwnedAnchorBox: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: OwnedCATrust?
+        var trust: OwnedCATrust? {
+            get { lock.lock(); defer { lock.unlock() }; return value }
+            set { lock.lock(); value = newValue; lock.unlock() }
         }
-        let store = makeStore(client: client, directory: directory, session: session)
-        store.start()
-        let settled = try await waitFor(12) { if case .unavailable = store.machines.first?.status { return true }; return false }
-        #expect(settled, "\(control) must end unavailable, not connected")
-        let status = store.machines.first?.status
-        if control == "closed" {
-            #expect(status == .unavailable(reason: SecureDirectProfileStore.unreachableMessage), "No fallback after reachability failure")
-            #expect(store.connections.isEmpty)
-        } else {
-            let expected: [String: String] = ["wrong-name": "certificate is not trusted", "unsigned": "without signed authentication",
-                "prehello": "authentication or protocol", "wrong-root": "public key does not match",
-                "route-lock": "No Tailscale only route"]
-            try await expectRefused(store, fixture, rootAdmitted: control == "unsigned" ? 1 : 0, reason: expected[control])
-            if control == "prehello" { #expect(try await fixture.stats()["rawOpens"] == 1) }
-        }
-        #expect(store.persistableProfiles.isEmpty, "A secure profile never reaches the legacy writer")
-        store.stop()
-        if control != "closed" { await fixture.stop() }
-        try? FileManager.default.removeItem(at: directory)
+        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async
+            -> (URLSession.AuthChallengeDisposition, URLCredential?) { trust?.disposition(challenge) ?? (.performDefaultHandling, nil) }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge) async
+            -> (URLSession.AuthChallengeDisposition, URLCredential?) { trust?.disposition(challenge) ?? (.performDefaultHandling, nil) }
+    }
+
+    private func anchor(_ fixture: Fixture) throws -> SecCertificate {
+        let pem = try String(contentsOfFile: fixture.caPath, encoding: .utf8)
+        let der = try #require(Data(base64Encoded: pem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()))
+        return try #require(SecCertificateCreateWithData(nil, der as CFData))
     }
 
     @Test @MainActor func aChildWithAnotherKeyIsNeverSigned() async throws {
-        let client = ClientIdentity()
-        let fixture = try await startFixture("wrong-child", client: client)
-        let directory = try ownedDirectory()
-        let store = makeStore(client: client, directory: directory, session: try ownedSession(fixture))
-        store.ownedSecureFixtureAdmissionControl = true
-        store.start()
-        store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
-        let issue = try await waitFor { store.machines.first?.sessionConnectionIssue != nil }
-        #expect(issue, "The wrong child must be refused visibly")
-        let stats = try await fixture.stats()
-        #expect(stats["rootAdmitted"] == 1 && stats["childAdmitted"] == 0 && stats["plainRequests"] == 0)
-        #expect(!store.ownedSessionRoutes.values.contains { $0.port == fixture.childPort })
-        let machineID = try #require(store.machines.first?.id)
-        let result = store.secureDirectAdmission(machineID: machineID, sessionID: fixture.sessionID)
-        #expect(result == .failure(.sessionNotRouted), "\(result)")
-        store.stop()
-        await fixture.stop()
-        try? FileManager.default.removeItem(at: directory)
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "wrong-child", client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            let store = owned.keep(makeStore(client: client, directory: directory, session: try ownedSession(fixture)))
+            store.ownedSecureFixtureAdmissionControl = true
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
+            let issue = try await waitFor { store.machines.first?.sessionConnectionIssue != nil }
+            #expect(issue, "The wrong child must be refused visibly")
+            #expect(store.machines.first?.sessionConnectionIssue
+                == "A session connection failed: \(RemiConnection.secureKeyMismatchDescription) Use Retry connection in machine settings.")
+            let stats = try await fixture.stats()
+            #expect(stats["rootAdmitted"] == 1 && stats["childAdmitted"] == 0 && stats["plainRequests"] == 0)
+            #expect(!store.ownedSessionRoutes.values.contains { $0.port == fixture.childPort })
+            expectOnlyWSSDials(store)
+            #expect(store.ownedDialedEndpoints.contains { $0.port == fixture.childPort }, "The child was dialed over wss and refused")
+            let machineID = try #require(store.machines.first?.id)
+            let result = store.secureDirectAdmission(machineID: machineID, sessionID: fixture.sessionID)
+            #expect(result == .failure(.sessionNotRouted), "\(result)")
+        }
     }
 
     @Test @MainActor func twoSecureEntriesForOneMachineAreADuplicate() async throws {
-        let client = ClientIdentity()
-        let fixture = try await startFixture("matching", client: client)
-        let directory = try ownedDirectory()
-        let store = makeStore(client: client, directory: directory, session: try ownedSession(fixture))
-        store.start()
-        store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
-        let first = try await waitFor { store.machines.first?.status == .connected }
-        try #require(first)
-        store.addMachine(.secureDirect(host: "localhost", port: fixture.rootPort))
-        let refused = try await waitFor { store.machines.contains { $0.configurationIssue == SecureDirectProfileStore.duplicateMessage } }
-        #expect(refused, "The second entry for the same machine key is refused, not merged")
-        #expect(store.machines.count == 2 && store.machines.filter { $0.status == .connected }.count == 1)
-        #expect(store.persistSecureProfiles(), "\(store.secureProfileIssue ?? "") \(store.secureProfileRecords)")
-        let saved = try SecureDirectProfileStore(directory: directory).load()
-        #expect(saved.profiles.count == 2 && saved.profiles.compactMap(\.machinePublicKey).count == 1,
-            "The duplicate never records the machine key")
-        store.stop()
-        await fixture.stop()
-        try? FileManager.default.removeItem(at: directory)
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "matching", client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            let store = owned.keep(makeStore(client: client, directory: directory, session: try ownedSession(fixture)))
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort))
+            let first = try await waitFor { store.machines.first?.status == .connected }
+            try #require(first)
+            // A different address (no DNS is consulted) that reaches the same machine key.
+            store.addMachine(.secureDirect(host: "localhost", port: fixture.rootPort))
+            let refused = try await waitFor { store.machines.contains { $0.configurationIssue == SecureDirectProfileStore.duplicateMessage } }
+            #expect(refused, "The second entry for the same machine key is refused, not merged")
+            #expect(store.machines.count == 2 && store.machines.filter { $0.status == .connected }.count == 1)
+            #expect(store.persistSecureProfiles(), "\(store.secureProfileIssue ?? "")")
+            let saved = try SecureDirectProfileStore(directory: directory).load()
+            #expect(saved.profiles.count == 2 && saved.profiles.compactMap(\.machinePublicKey).count == 1,
+                "The duplicate never records the machine key")
+            expectOnlyWSSDials(store)
+        }
     }
 
     private actor OwnedEvents {
@@ -737,34 +834,71 @@ struct NativeWSSTransportTests {
         func record(_ event: RemiInboundEvent) { events.append(event) }
     }
 
+    /// T4: the connection itself refuses an unsigned Hello on a secure socket, before any state
+    /// or event reaches a Store.
+    @Test func aSecureConnectionRefusesAnUnsignedHelloItself() async throws {
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "unsigned", client: client)
+            let observed = OwnedEvents()
+            let url = try #require(URL(string: "wss://127.0.0.1:\(fixture.rootPort)/ws"))
+            let connection = RemiConnection(configuration: .init(url: url, clientVersion: "test", clientId: "owned-unsigned",
+                secureTransport: true), identity: client,
+                stateHandler: { state in Task { await observed.record(state) } },
+                eventHandler: { event in Task { await observed.record(event) } })
+            try await connection.useOwnedTestSession(try ownedSession(fixture))
+            await connection.start()
+            let rejected = try await waitFor {
+                await observed.states.contains { if case .rejected = $0 { return true }; return false }
+            }
+            #expect(rejected)
+            #expect(await observed.states.contains(.rejected(reason: SecureDirectProfileStore.unsignedMessage)))
+            #expect(await !observed.states.contains { if case .connected = $0 { return true }; return false })
+            #expect(await !observed.events.contains { if case .hello = $0 { return true }; return false })
+            await connection.stop()
+        }
+    }
+
     /// #1598 and ADR 0045/0047: a pane frame over its own 64 KiB bound closes the socket, while a
     /// larger ordinary transcript frame on the same socket still arrives.
     @Test func paneFramesHaveTheirOwnBoundWithoutLoweringTheTranscriptCeiling() async throws {
-        let client = ClientIdentity()
-        let fixture = try await startFixture("pane-bound", client: client)
-        let observed = OwnedEvents()
-        let url = try #require(URL(string: "ws://127.0.0.1:\(fixture.rootPort)/ws"))
-        let connection = RemiConnection(configuration: .init(url: url, clientVersion: "test", clientId: "owned-pane-bound"),
-            identity: client, stateHandler: { state in Task { await observed.record(state) } },
-            eventHandler: { event in Task { await observed.record(event) } })
-        await connection.start()
-        let rejected = try await waitFor {
-            await observed.states.contains { if case .rejected = $0 { return true }; return false }
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "pane-bound", client: client)
+            let observed = OwnedEvents()
+            let url = try #require(URL(string: "ws://127.0.0.1:\(fixture.rootPort)/ws"))
+            let connection = RemiConnection(configuration: .init(url: url, clientVersion: "test", clientId: "owned-pane-bound"),
+                identity: client, stateHandler: { state in Task { await observed.record(state) } },
+                eventHandler: { event in Task { await observed.record(event) } })
+            await connection.start()
+            let rejected = try await waitFor {
+                await observed.states.contains { if case .rejected = $0 { return true }; return false }
+            }
+            #expect(rejected, "The oversized pane frame must close the socket")
+            let events = await observed.events
+            #expect(events.contains { if case .transcript(let message) = $0 { return message.content.count == 200 * 1024 }; return false },
+                "A 200 KiB transcript frame still arrives")
+            #expect(!events.contains { if case .terminalView = $0 { return true }; return false })
+            #expect(await observed.states.contains(.rejected(reason: "The incoming frame was oversized or its type could not be verified safely.")))
+            await connection.stop()
         }
-        #expect(rejected, "The oversized pane frame must close the socket")
-        let events = await observed.events
-        #expect(events.contains { if case .transcript(let message) = $0 { return message.content.count == 200 * 1024 }; return false },
-            "A 200 KiB transcript frame still arrives")
-        #expect(!events.contains { if case .terminalView = $0 { return true }; return false })
-        #expect(await observed.states.contains(.rejected(reason: "The incoming frame was oversized or its type could not be verified safely.")))
-        await connection.stop()
-        await fixture.stop()
+    }
+
+    /// T3: OG-TRUST inputs without the exact opt-in are an operator mistake, never a silent skip.
+    @Test func ogTrustInputsNeedTheExactOptIn() {
+        let environment = ProcessInfo.processInfo.environment
+        let inputs = environment.keys.filter { $0.hasPrefix("PANE_WSS_") || $0 == "PANE_FIXTURE_SESSION_ID" }
+        if !inputs.isEmpty {
+            #expect(environment["PANE_SYSTEM_TRUST"] == "1",
+                "OG-TRUST inputs are set but PANE_SYSTEM_TRUST is not exactly 1, so the positive test would not run")
+        }
     }
 
     /// OG-TRUST: an owner-provisioned, system-trusted WSS root and child (for example a
     /// `tailscale cert` MagicDNS name). Runs only with PANE_SYSTEM_TRUST=1; inputs come from the
     /// environment and are never printed. The device key is read from PANE_WSS_CLIENT_KEY_FILE
     /// (raw 32-byte Ed25519 seed, mode 0600) because the fixture machine must have authorized it.
+    /// Only a local "passed" result counts; a skip never qualifies.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["PANE_SYSTEM_TRUST"] == "1",
                    "OG-TRUST pending: PANE_SYSTEM_TRUST is unset, so the positive system-trust test did not run"))
     @MainActor func systemTrustedRootAndChildAreAdmitted() async throws {
@@ -778,23 +912,28 @@ struct NativeWSSTransportTests {
         try #require(root.scheme == "wss" && child.scheme == "wss" && root.path == "/ws" && child.path == "/ws")
         let host = try #require(root.host), port = try #require(root.port), childPort = try #require(child.port)
         try #require(child.host == host && rootKey == childKey)
+        let seedMode = try #require(FileManager.default.attributesOfItem(atPath: seedFile)[.posixPermissions] as? Int)
+        try #require(seedMode & 0o077 == 0, "The device seed must be private")
         let client = try ClientIdentity(rawPrivateKey: Data(contentsOf: URL(fileURLWithPath: seedFile)))
-        let directory = try ownedDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        for round in 1...2 {
-            // No owned session: the production URLSession and normal OS trust.
-            let store = makeStore(client: client, directory: directory, session: nil)
-            store.start()
-            if round == 1 { store.addMachine(.secureDirect(host: host, port: port)) }
-            let routed = try await waitFor(20) { store.ownedSessionRoutes.values.contains { $0.port == childPort } }
-            try #require(routed, "Round \(round): the system-trusted child must be admitted")
-            let machineID = try #require(store.machines.first?.id)
-            guard case .success(let admission) = store.secureDirectAdmission(machineID: machineID, sessionID: sessionID) else {
-                Issue.record("Round \(round): the system-trusted session must be admitted"); store.stop(); return
+        try await live { owned in
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            for round in 1...2 {
+                // No owned session: the production URLSession and normal OS trust.
+                let store = owned.keep(makeStore(client: client, directory: directory, session: nil))
+                store.start()
+                if round == 1 { store.addMachine(.secureDirect(host: host, port: port)) }
+                let routed = try await waitFor(20) { store.ownedSessionRoutes.values.contains { $0.port == childPort } }
+                try #require(routed, "Round \(round): the system-trusted child must be admitted")
+                let machineID = try #require(store.machines.first?.id)
+                guard case .success(let admission) = store.secureDirectAdmission(machineID: machineID, sessionID: sessionID) else {
+                    Issue.record("Round \(round): the system-trusted session must be admitted"); return
+                }
+                #expect(admission.machinePublicKey.base64EncodedString() == rootKey && admission.child.port == childPort)
+                expectOnlyWSSDials(store)
+                #expect(store.persistSecureProfiles())
+                store.stop()
             }
-            #expect(admission.machinePublicKey.base64EncodedString() == rootKey && admission.child.port == childPort)
-            #expect(store.persistSecureProfiles())
-            store.stop()
         }
     }
     #endif
