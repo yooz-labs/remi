@@ -47,11 +47,14 @@ export function legacyPushPreferences(prefs: PushPreferences, supported: boolean
 
 /** Re-register a cached token when the hello changes the supported preference set. */
 export function helloUsageRegistration(
-  previous: boolean | undefined,
+  capabilities: Map<string, boolean>,
+  connectionId: string,
   supported: boolean,
   token: string | null,
   prefs: PushPreferences,
   send: (token: string, prefs: PushPreferences) => void,
 ): void {
+  const previous = capabilities.get(connectionId);
   if (token && previous !== supported) send(token, legacyPushPreferences(prefs, supported));
+  capabilities.set(connectionId, supported);
 }

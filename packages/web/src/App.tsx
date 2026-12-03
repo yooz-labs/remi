@@ -582,9 +582,8 @@ function App() {
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (connectionModeRef.current?.(connectionId) !== 'relay' || message.sessionId === null) {
           const supported = hubSupport(message, ['profile_usage']).supported;
-          helloUsageRegistration(usageCapabilitiesRef.current.get(connectionId), supported, deviceTokenRef.current, pushPrefsRef.current,
+          helloUsageRegistration(usageCapabilitiesRef.current, connectionId, supported, deviceTokenRef.current, pushPrefsRef.current,
             (token, prefs) => { usageSendRef.current(connectionId, createRegisterDeviceToken(token, 'ios', prefs)); });
-          usageCapabilitiesRef.current.set(connectionId, supported);
           usageRef.current?.hello(connectionId, message, usageConnectionLabel(connectionModeRef.current?.(connectionId), directConnectionUrlRef.current?.(connectionId), connectionId));
         }
         const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';

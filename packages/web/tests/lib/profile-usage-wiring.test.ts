@@ -92,18 +92,25 @@ test('foreground mirror retains only a fixed warning route', () => {
   expect(isUsageWarningTap({ kind: 'usage_warning_extra' })).toBe(false);
 });
 
-test('hello updates an already registered token when usage support becomes known', async () => {
-  const { helloUsageRegistration } = await import('../../src/lib/push-preferences');
+test('hello re-registers a connected token once when usage support is learned', async () => {
+  const { helloUsageRegistration, pushPreferencesFromSettings, legacyPushPreferences } = await import('../../src/lib/push-preferences');
   const { DEFAULT_SETTINGS } = await import('../../src/types');
-  const registrations: unknown[] = [];
-  const { pushPreferencesFromSettings, legacyPushPreferences } = await import('../../src/lib/push-preferences');
+  const capabilities = new Map<string, boolean>();
   const prefs = pushPreferencesFromSettings(DEFAULT_SETTINGS);
-  registrations.push(legacyPushPreferences(prefs, false));
-  helloUsageRegistration(undefined, true, 'fixture-token', prefs, (token, value) => registrations.push({ token, value }));
+  const registrations: { token: string; prefs: typeof prefs }[] = [];
+  const send = (token: string, value: typeof prefs) => { registrations.push({ token, prefs: value }); };
+  const token = 'fixture-token';
+  send(token, legacyPushPreferences(prefs, capabilities.get('one') === true));
+  expect(registrations[0]?.prefs.usageWarning).toBeUndefined();
+  helloUsageRegistration(capabilities, 'one', true, token, prefs, send);
   expect(registrations).toHaveLength(2);
-  expect(registrations[1]).toMatchObject({ value: { usageWarning: true } });
+  expect(registrations[1]?.prefs.usageWarning).toBe(true);
+  helloUsageRegistration(capabilities, 'one', true, token, prefs, send);
+  expect(registrations).toHaveLength(2);
+  helloUsageRegistration(capabilities, 'old', false, token, prefs, send);
+  expect(registrations.filter((item) => item.prefs.usageWarning !== undefined)).toHaveLength(1);
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  expect(app).toContain('helloUsageRegistration(');
+  expect(app).toContain('helloUsageRegistration(usageCapabilitiesRef.current, connectionId');
 });
 
 test('refresh refusal affects its row; list and auth refusals clear the machine', () => {
