@@ -26,7 +26,7 @@ import { FakeAppServer } from '../helpers/fake-app-server.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 import { CLI_TS, makeIsolatedDirs, pollUntil, spawnDaemon } from './hub-test-utils.ts';
 
-test('signed hub usage refresh reuses its children and discards a reply after ten seconds', async () => {
+test('signed hub usage refresh reuses its children and fences a canceled reply', async () => {
   const { home, work } = makeIsolatedDirs();
   const directory = path.join(home, '.remi');
   fs.mkdirSync(directory, { mode: 0o700 });
@@ -315,24 +315,56 @@ exec 3<&0
     await Bun.sleep(Math.max(0, firstRefresh + 30_250 - Date.now()));
     hold = true;
     const since = performance.now();
-    const timed = await ask(
+    const timedReply = ask(
       first,
       createProfileUsageRefreshRequest('default'),
       'profile_usage_response',
     );
+    await pollUntil(() => delayed !== undefined, 5000, 'pending app-server RPC');
+    const mailPath = path.join(
+      directory,
+      'profile-usage',
+      'sessions',
+      originalOwner.sessionId,
+      'refresh-request.json',
+    );
+    const mail = JSON.parse(fs.readFileSync(mailPath, 'utf8')) as {
+      nonce: string;
+      deadline: number;
+    };
+    mailbox.cancel(originalOwner, mail.nonce);
+    expect(Date.now()).toBeLessThan(mail.deadline - 1000);
+    used = 95;
+    delayed?.(readReply());
+    // The stand-in enqueues the RPC response before this notification on the same socket.
+    await Promise.resolve();
+    app.emit(
+      {
+        method: 'account/rateLimits/updated',
+        params: { rateLimits: { secondary: { usedPercent: 63, windowDurationMins: 10080 } } },
+      },
+      { broadcast: true },
+    );
+    await pollUntil(
+      () => usage.read('default').codex?.secondary?.usedPercent?.value === 63,
+      3000,
+      'child processed the notification after the late reply',
+    );
+    const after = await ask(first, createProfileUsageRequest(), 'profile_usage_response');
+    const primary = (response: ProfileUsageResponseMessage) =>
+      row(response, 'default')?.windows.find((window) => window.id === 'codex:primary');
+    expect(primary(after)).toEqual(primary(beforeTimeout));
+    expect(row(after, 'default')?.refreshedAt).toBe(row(beforeTimeout, 'default')?.refreshedAt);
+    expect(JSON.stringify(after)).not.toContain('synthetic-private-account');
+
+    const timed = await timedReply;
     const elapsed = Math.round(performance.now() - since);
     expect(timed.refresh?.outcome).toBe('timeout');
     expect(elapsed).toBeGreaterThanOrEqual(9900);
     expect(elapsed).toBeLessThan(11500);
     expect(reads - base).toBe(2);
-    expect(row(timed, 'default')).toEqual(row(beforeTimeout, 'default'));
-    used = 95;
-    expect(delayed).toBeDefined();
-    delayed?.(readReply());
-    await Bun.sleep(150);
-    const after = await ask(first, createProfileUsageRequest(), 'profile_usage_response');
-    expect(row(after, 'default')).toEqual(row(beforeTimeout, 'default'));
-    expect(JSON.stringify(after)).not.toContain('synthetic-private-account');
+    expect(primary(timed)).toEqual(primary(beforeTimeout));
+    expect(row(timed, 'default')?.refreshedAt).toBe(row(beforeTimeout, 'default')?.refreshedAt);
     console.log(
       `Explicit reads: duplicate pair 1, no live 0, Claude reread 0, timeout 1; timeout ${elapsed} ms`,
     );
