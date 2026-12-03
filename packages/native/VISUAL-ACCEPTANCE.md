@@ -51,8 +51,11 @@ signed a disposable Apple Development app for the exact reviewed commit.
 Ad hoc signing does not establish access to data-protection Keychain groups.
 Use a fresh lower-case UUID for the fixture and a bundle identifier of
 `live.yooz.remi.fixture.<uuid>`, which also gives the app its own preferences domain.
-Use a separate sandbox container and no shipping application group or notification
-extension; do not install or activate the notification extension for this run.
+Use a separate sandbox container and no shipping application group.
+Before signing the disposable fixture, remove `MacPushService.appex` from the
+app's `Contents/PlugIns` directory.
+Before launch, verify that `Contents/PlugIns` contains no `.appex` bundle: the
+system starts an extension without the fixture launch argument.
 Provision three distinct data-protection Keychain groups with the app identifier
 prefix and these suffixes: `.live.yooz.remi.fixture.<uuid>.identity`,
 `.live.yooz.remi.fixture.<uuid>.image`, and `.live.yooz.remi.fixture.<uuid>.push`.
