@@ -80,6 +80,8 @@ const C2D_TYPES = (Object.keys(MESSAGE_DIRECTION) as (keyof ProtocolMessageMap)[
  *  instead of the generic per-type loop. */
 const NO_EVENT_TYPES = new Set([
   'native_answer',
+  'profile_usage_request',
+  'profile_usage_refresh_request',
   'hello',
   'auth_response',
   'ping',
@@ -171,6 +173,8 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       onNotificationHostRequest: record('onNotificationHostRequest'),
       onRecentRepositoriesRequest: record('onRecentRepositoriesRequest'),
       onSessionProfilesRequest: record('onSessionProfilesRequest'),
+      onProfileUsageRequest: record('onProfileUsageRequest'),
+      onProfileUsageRefreshRequest: async (...args) => { record('onProfileUsageRefreshRequest')(...args); },
       onTranscriptLoadRequest: record('onTranscriptLoadRequest'),
       onCreateSessionRequest: record('onCreateSessionRequest'),
       onTerminalResize: record('onTerminalResize'),
@@ -202,7 +206,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 40 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 42 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -210,7 +214,17 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(40);
+    expect(C2D_TYPES.length).toBe(42);
+  });
+
+  test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {
+    const request = { ...loadFixture(type), id: generateId() };
+    const before = eventCalls.length;
+    client.send(request);
+    await waitFor(() => received.some((message) => message.type === 'error' && message.details?.['requestId'] === request.id));
+    expect(received.find((message) => message.type === 'error' && message.details?.['requestId'] === request.id))
+      .toMatchObject({ code: 'AUTH_REQUIRED' });
+    expect(eventCalls.length).toBe(before);
   });
 
   test('native proofs receive correlated refusal on direct transport, including repeated ids', async () => {

@@ -126,6 +126,59 @@ const QUESTION_ID = 'fixture-question-id';
 const MESSAGE_ID = 'fixture-message-id';
 const REQUEST_ID = 'fixture-request-id';
 const FIXED_TIME = '2026-01-01T00:00:00.000Z';
+const USAGE_REQUEST_ID = '11111111-aaaa-4aaa-aaaa-111111111111';
+const USAGE_RESPONSE_ID = '22222222-aaaa-4aaa-aaaa-222222222222';
+const USAGE_PROFILES: ProtocolMessageMap['profile_usage_response']['profiles'] = [
+  {
+    id: 'work',
+    label: 'Work',
+    refreshSource: 'codex',
+    billing: 'subscription',
+    windows: [
+      {
+        id: 'claude:fiveHour',
+        source: 'claude',
+        lengthMinutes: 300,
+        usedPercent: 90,
+        resetsAt: 1767236400,
+        observedAt: 1767225600000,
+      },
+      {
+        id: 'codex:primary',
+        source: 'codex',
+        lengthMinutes: 10080,
+        usedPercent: 75.25,
+        observedAt: 1767225600012.5,
+      },
+    ],
+    buckets: [
+      {
+        id: 'codex-tool',
+        windows: [
+          { id: 'codex:bucket:codex-tool:secondary', source: 'codex', observedAt: 1767225600012.5 },
+        ],
+      },
+    ],
+    ordinaryUsageAllowed: false,
+    limitReached: 'rate_limit_reached',
+    plan: 'pro',
+    planDeclared: 'subscription',
+    thresholds: { warn: 90, offer: 95 },
+    sameAccountAs: ['default'],
+    sameAccount: true,
+    accountChangedAt: 1767225500000,
+    refreshedAt: 1767225600030,
+  },
+  {
+    id: 'default',
+    label: 'Default sign-in',
+    refreshSource: null,
+    billing: 'unknown',
+    windows: [],
+    ordinaryUsageAllowed: null,
+    thresholds: { warn: 90, offer: 95 },
+  },
+];
 
 const FIXED_MESSAGE: Message = {
   id: MESSAGE_ID,
@@ -340,7 +393,7 @@ function terminalVector<K extends Extract<keyof ProtocolMessageMap, `session_ter
   return message as ProtocolMessageMap[K];
 }
 
-export const FIXTURE_BUILDERS: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
+const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
   notification_host_request: () => createNotificationHostRequest('enable'),
   notification_host_response: () =>
     createNotificationHostResponse('fixture-request-id', {
@@ -478,6 +531,30 @@ export const FIXTURE_BUILDERS: { [K in keyof ProtocolMessageMap]: () => Protocol
     createBulletExpandResponse(1, 'Full bullet content here', REQUEST_ID),
   session_list_request: () => createSessionListRequest(true),
   recent_repositories_request: () => createRecentRepositoriesRequest(10),
+  profile_usage_request: () => ({
+    type: 'profile_usage_request',
+    id: USAGE_REQUEST_ID,
+    timestamp: FIXED_TIME,
+  }),
+  profile_usage_refresh_request: () => ({
+    type: 'profile_usage_refresh_request',
+    id: USAGE_REQUEST_ID,
+    timestamp: FIXED_TIME,
+    profileId: 'work',
+  }),
+  profile_usage_response: () => ({
+    type: 'profile_usage_response',
+    id: USAGE_RESPONSE_ID,
+    timestamp: FIXED_TIME,
+    requestId: USAGE_REQUEST_ID,
+    profiles: USAGE_PROFILES,
+  }),
+  profile_usage_update: () => ({
+    type: 'profile_usage_update',
+    id: USAGE_RESPONSE_ID,
+    timestamp: FIXED_TIME,
+    profiles: USAGE_PROFILES.slice(1),
+  }),
   session_profiles_request: () => createSessionProfilesRequest('/Users/fixture/project'),
   session_profiles_response: () =>
     createSessionProfilesResponse(
@@ -603,7 +680,7 @@ function chatVector<K extends 'chat_submit_request' | 'chat_submit_result'>(
  * (#1179 review, G16). `FIXTURE_BUILDERS` holds one current shape per registry type; a variant is
  * named `<type>_<variant>` and written to `<name>.json` beside it, so both shapes are pinned.
  */
-export const FIXTURE_VARIANTS: Record<
+const variants: Record<
   string,
   { type: keyof ProtocolMessageMap; build: () => ProtocolMessageMap[keyof ProtocolMessageMap] }
 > = {
@@ -660,6 +737,52 @@ export const FIXTURE_VARIANTS: Record<
         ],
         REQUEST_ID,
       ),
+  },
+  ...Object.fromEntries(
+    [
+      'refreshed',
+      'reread',
+      'too_soon',
+      'no_live_session',
+      'not_applicable',
+      'timeout',
+      'error',
+    ].map(
+      (outcome) =>
+        [
+          `profile_usage_response_${outcome}`,
+          {
+            type: 'profile_usage_response',
+            build: () => ({
+              ...FIXTURE_BUILDERS.profile_usage_response(),
+              refresh: {
+                id: 'work',
+                outcome: outcome as NonNullable<
+                  ProtocolMessageMap['profile_usage_response']['refresh']
+                >['outcome'],
+              },
+            }),
+          },
+        ] as const,
+    ),
+  ),
+  session_list_response_limit_wait: {
+    type: 'session_list_response',
+    build: () => ({
+      ...createSessionListResponse(
+        [
+          { ...FIXED_DISCOVERABLE_SESSION, limitWait: { since: 1767225600000 } },
+          {
+            ...FIXED_DISCOVERABLE_SESSION,
+            sessionId: 'another-live-fixture',
+            limitWait: { since: 1767225600000, continuesAt: 1767236400000 },
+          },
+        ],
+        REQUEST_ID,
+      ),
+      id: USAGE_RESPONSE_ID,
+      timestamp: FIXED_TIME,
+    }),
   },
   session_profiles_response_no_default: {
     type: 'session_profiles_response',
@@ -959,3 +1082,52 @@ export function normalizeForComparison(
   }
   return result;
 }
+
+/**
+ * Preserve legacy volatile values on regeneration so a wire change does not rewrite
+ * unrelated fixtures or their byte-for-byte native preview copies. Every structural
+ * field still comes from its own builder, and new fixtures supply their own stable ids.
+ */
+function preserveFixtureVolatility<T extends ProtocolMessageMap[keyof ProtocolMessageMap]>(
+  name: string,
+  built: T,
+): T {
+  let prior: JsonRecord;
+  try {
+    prior = JSON.parse(
+      readFileSync(new URL(`./${name}.json`, import.meta.url), 'utf8'),
+    ) as JsonRecord;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return built;
+    throw error;
+  }
+  if (prior['type'] !== built.type) return built;
+  const result = {
+    ...built,
+    ...(typeof prior['id'] === 'string' && { id: prior['id'] }),
+    ...(typeof prior['timestamp'] === 'string' && { timestamp: prior['timestamp'] }),
+  };
+  if (result.type === 'session_update' && built.type === 'session_update') {
+    const session = prior['session'] as JsonRecord | undefined;
+    if (typeof session?.['startedAt'] === 'string')
+      return { ...result, session: { ...built.session, startedAt: session['startedAt'] } };
+  }
+  return result;
+}
+
+export const FIXTURE_BUILDERS = Object.fromEntries(
+  Object.entries(builders).map(([name, build]) => [
+    name,
+    () => preserveFixtureVolatility(name, build()),
+  ]),
+) as typeof builders;
+
+export const FIXTURE_VARIANTS: typeof variants = Object.fromEntries(
+  Object.entries(variants).map(([name, variant]) => [
+    name,
+    {
+      type: variant.type,
+      build: () => preserveFixtureVolatility(name, variant.build()),
+    },
+  ]),
+);

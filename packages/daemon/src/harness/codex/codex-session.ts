@@ -558,7 +558,15 @@ export function createCodexSession(
           },
           threadRole: (threadId) => link.tracker?.role(threadId) ?? null,
           log,
-          onMainTurnCompleted: () => usage?.turnCompleted(),
+          onMainTurnCompleted: () => {
+            if (usage)
+              void usage
+                .turnCompleted()
+                .then((current) => {
+                  if (current) deps.usage?.onTurnReadSettled?.(sessionId);
+                })
+                .catch(() => log('usage turn observer unavailable'));
+          },
         });
   const tracker = new ThreadTracker({
     client,
@@ -635,7 +643,10 @@ export function createCodexSession(
     // Live chat items are held from the moment the request is sent, not from its success: the
     // app-server may write an item right behind the response, in one chunk, and the client hands
     // over every frame of a chunk before a callback of the response runs.
-    onAttaching: () => chat.attaching(),
+    onAttaching: () => {
+      usage?.disconnected();
+      chat.attaching();
+    },
     onAttachFailed: () => chat.attachFailed(),
     onAttached: () => {
       usage?.attached();
@@ -732,7 +743,7 @@ export function createCodexSession(
     pty,
     decisions: decisionChannel,
     chat,
-    ...(usage && { usage: { read: usage.read } }),
+    ...(usage && { usage: { billing: usage.billing, read: usage.read } }),
     structuredChat: {
       context: () => chatContext()?.epoch ?? null,
       submit: (request, guard, commit) =>

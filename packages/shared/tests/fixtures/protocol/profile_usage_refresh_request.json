@@ -1,0 +1,6 @@
+{
+  "type": "profile_usage_refresh_request",
+  "id": "11111111-aaaa-4aaa-aaaa-111111111111",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "profileId": "work"
+}

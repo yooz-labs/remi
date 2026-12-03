@@ -33,6 +33,7 @@ import {
   turnFailedCollapseId,
   turnFailureKey,
 } from './turn-failed.ts';
+import { type UsageWarning, buildUsageWarningText } from './usage-warning.ts';
 
 export interface PushConfig extends LegacyPushPolicy {
   /**
@@ -775,6 +776,58 @@ export class NotificationDispatcher {
         },
       );
     }
+  }
+
+  /** Send a profile warning without a session address on either transport. */
+  async pushUsageWarning(input: UsageWarning): Promise<DeliveryOutcome> {
+    const pending = this.deliverUsageWarning(input);
+    inFlightDeliveries.add(pending);
+    try {
+      return await pending;
+    } finally {
+      inFlightDeliveries.delete(pending);
+    }
+  }
+
+  private async deliverUsageWarning(input: UsageWarning): Promise<DeliveryOutcome> {
+    this.deps.refreshDeviceTokens?.();
+    const cfg = this.deps.pushConfig();
+    const text = buildUsageWarningText(input.label, input.window);
+    const wanting = legacyChannelOpen(cfg)
+      ? tokensWanting(this.deps.deviceTokens.values(), 'usage_warning')
+      : [];
+    const perToken: Promise<DeliveryOutcome>[] = wanting.map(async ({ token }) => {
+      try {
+        await this.pushFn(cfg.signalingUrl, token, {
+          ...text,
+          ...legacyPushFields(cfg),
+          questionId: input.collapseId,
+          kind: 'usage_warning',
+        });
+        return 'pushed';
+      } catch (error) {
+        if (isLegacyPushRetired(error)) return 'no_channel';
+        if (
+          !(error instanceof LegacyPushError) ||
+          error.code === 'LEGACY_PUSH_UNCERTAIN' ||
+          (error.status !== undefined && error.status >= 500 && !error.tokenInvalid)
+        )
+          return 'uncertain';
+        if (error.tokenInvalid) this.deps.pruneToken?.(token);
+        return 'failed';
+      }
+    });
+    const secure = this.deps.securePush;
+    if (secure)
+      perToken.push(
+        secure.send({
+          kind: 'usage_warning',
+          logicalId: input.collapseId,
+          warning: { collapseId: input.collapseId, revision: input.revision },
+          ...text,
+        }),
+      );
+    return fanoutOutcome(await Promise.all(perToken));
   }
 
   /**

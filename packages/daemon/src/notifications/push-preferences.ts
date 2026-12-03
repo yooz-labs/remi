@@ -9,13 +9,14 @@
  * real once the sender honors it, so the device sends it up on
  * `register_device_token` and the daemon filters its per-token fan-out here.
  *
- * Four preferences, one per mutable kind: `questions` (`question`),
+ * Per-kind preferences: `questions` (`question`),
  * `turnComplete` (`turn_complete`), `harnessDenied` (`harness_denied`,
  * #1126 / ADR 0031: auto mode blocked a call; informational) and
  * `turnFailed` (`turn_failed`, #1153: a turn ended on an API error;
  * informational). `turnFailed` is deliberately independent of
  * `turnComplete` and of the machine-wide `notifications.on_turn_complete`:
  * a failure is the one turn end a user must not miss by default.
+ * Usage warnings are informational and require an explicit usageWarning opt-in.
  *
  * Two deliberate non-preferences:
  *   - `dismiss` pushes are never filtered. They are quiet `content-available`
@@ -43,10 +44,11 @@ export interface ResolvedPushPreferences {
   readonly turnComplete: boolean;
   readonly harnessDenied: boolean;
   readonly turnFailed: boolean;
+  readonly usageWarning?: boolean;
 }
 
 /**
- * What a device gets when it expresses no preference: everything.
+ * Existing kinds keep their defaults. Usage warnings require an explicit capability preference.
  *
  * This is also the fail-open direction for malformed input (see
  * `sanitizePushPreferences`). remi exists to tell you your agent needs you; a
@@ -90,6 +92,7 @@ export function sanitizePushPreferences(
       typeof input.turnFailed === 'boolean'
         ? input.turnFailed
         : DEFAULT_PUSH_PREFERENCES.turnFailed,
+    ...(typeof input.usageWarning === 'boolean' && { usageWarning: input.usageWarning }),
   };
 }
 
@@ -97,7 +100,7 @@ export function sanitizePushPreferences(
  * Does this device want a push of `kind`?
  *
  * An entry with no stored preferences (registered before #968, or by a client
- * that sends none) wants everything.
+ * that sends none) keeps its existing kinds.
  */
 export function wantsPush(entry: Pick<DeviceTokenEntry, 'pushPrefs'>, kind: PushKind): boolean {
   const prefs = entry.pushPrefs ?? DEFAULT_PUSH_PREFERENCES;
@@ -113,6 +116,8 @@ export function wantsPush(entry: Pick<DeviceTokenEntry, 'pushPrefs'>, kind: Push
     // Same for `turnFailed` (#1153): an entry stored before it resolves ON.
     case 'turn_failed':
       return prefs.turnFailed;
+    case 'usage_warning':
+      return prefs.usageWarning === true;
     // Never filtered — see the module doc for why each is exempt.
     case 'subagent_alert':
       return true;

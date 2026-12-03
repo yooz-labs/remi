@@ -32,6 +32,13 @@ export interface SessionListDeps {
   readonly sidecar: () => ProfileSidecar;
   readonly profileOfSession: (id: UUID) => StoredSession | null;
   readonly withholdTranscriptPaths: boolean;
+  readonly limitWait?:
+    | ((
+        sessionId: UUID,
+        profile: string,
+        binding: string,
+      ) => import('@remi/shared').ProfileLimitWait | undefined)
+    | undefined;
   readonly sessionRegistry: Pick<SessionRegistry, 'listSessions' | 'getActiveSessionIds'>;
   readonly bindingStore: Pick<SessionBindingStore, 'getIdentity' | 'get'>;
   /**
@@ -126,6 +133,10 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
         ...(harnessSessionId !== null && { harnessSessionId }),
       };
       if (harnessName !== 'claude' || harnessSessionId === null) return [named];
+      const wait = s.canAttach
+        ? deps.limitWait?.(s.sessionId as UUID, ref?.id ?? 'default', harnessSessionId)
+        : undefined;
+      if (wait) Object.assign(named, { limitWait: wait });
       const transcriptPath = harness.transcriptPath(s.projectPath, harnessSessionId);
       // No file to name (a harness without a transcript): decorate the id only.
       if (transcriptPath === null) return [{ ...named, claudeSessionId: harnessSessionId }];

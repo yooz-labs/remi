@@ -180,6 +180,7 @@ import {
   gateAnswerDeps,
   trackerScreenDeps,
 } from './cli/handlers/input-events.ts';
+import { createProfileUsageHandlers } from './cli/handlers/profile-usage-events.ts';
 import { promptUpDeps } from './cli/handlers/prompt-up.ts';
 import { createRecentRepositoriesHandlers } from './cli/handlers/recent-repositories-events.ts';
 import {
@@ -314,6 +315,7 @@ import {
   SessionStore,
   type StoredSession,
   TranscriptIndex,
+  claudeChildLooksAlive,
   isClaudeRecord,
   resolveStoredSession,
   storedHarness,
@@ -1106,12 +1108,13 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
 }
 
 import type { CodexUsageSink } from './harness/types.ts';
+import { deliverProfileUsageWarning } from './notifications/profile-usage-warning.ts';
 import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
 import { checkLogin } from './profiles/login-check.ts';
-import type { Profile } from './profiles/profile-config.ts';
+import type { Profile, Profiles } from './profiles/profile-config.ts';
 import { profileLaunchEnvironment } from './profiles/profile-env.ts';
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -1125,10 +1128,20 @@ import {
   sessionProfileOwner,
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
-import { ClaudeSessionUsage } from './profiles/session-usage.ts';
+import { ClaudeSessionUsage, readProfileLimitWait } from './profiles/session-usage.ts';
 import { UsageHomeSymlinkError, usageFingerprint, usageKey } from './profiles/usage-key.ts';
+import {
+  type RefreshOwner,
+  UsageRefreshMailbox,
+  refreshNonce,
+} from './profiles/usage-refresh-mailbox.ts';
+import {
+  type RefreshCandidate,
+  UsageRefresh,
+  createRefreshDiscoveryPolicy,
+} from './profiles/usage-refresh.ts';
 import { UsageStore } from './profiles/usage-store.ts';
-import { visibleProfileRoots } from './profiles/visibility.ts';
+import { isProfileHidden, visibleProfileRoots } from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
 
 let selectedProfile: Profile | undefined;
@@ -1433,6 +1446,12 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // launch filled in separately; every session has an entry, a session with no
 // hook server just has nothing held.
 const harnessSessions: Map<UUID, HarnessSession> = new Map();
+const usageRefreshClosers = new Map<UUID, () => void>();
+function disposeUsageRefresh(sessionId: UUID): void {
+  const close = usageRefreshClosers.get(sessionId);
+  usageRefreshClosers.delete(sessionId);
+  close?.();
+}
 // Keep-awake (#1773): the glue, the creation condition and the registry hooks
 // live in power/awake-wiring.ts, which the wiring tests import.
 const awakeWiring = new AwakeWiring({
@@ -1611,6 +1630,7 @@ const workspaceCache = new WorkspaceCache({
           profiles: remotePolicy.profiles,
           sidecar: remotePolicy.sidecar,
           profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+          limitWait: currentProfileLimitWait,
           withholdTranscriptPaths: selectedProfile !== undefined,
           currentPort: () => PORT,
           getLivePorts: visibleLivePorts,
@@ -1679,6 +1699,7 @@ const sessionRegistry = new SessionRegistry(
       // QuestionPresenceTracker (#920): a stale entry would make
       // `isPromptCurrent` resolve against a dead session's last-observed PTY
       // state instead of falling back to "no tracker".
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       // Drop the per-session APNS dispatcher (#585, P7).
       sessionNotifiers.delete(sessionId);
@@ -2094,6 +2115,7 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       profiles: remotePolicy.profiles,
       sidecar: remotePolicy.sidecar,
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+      limitWait: currentProfileLimitWait,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
     true,
@@ -2246,6 +2268,7 @@ async function createNewSession(
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
+    startUsageRefreshTick(sessionId, session, runtime.instance);
     fileDownloadSessionHost?.bindSession(sessionId, session);
     const ptySession = session.pty;
     try {
@@ -2338,6 +2361,7 @@ async function createNewSession(
     } catch {
       logError('[SessionSetup] cleanup failed');
     } finally {
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       sessionNotifiers.delete(sessionId);
     }
@@ -2538,6 +2562,189 @@ const inputHandlers: InputHandlers = createInputHandlers({
 // getters.
 const claudeUsageOwners = new Map<UUID, object>();
 let usageHomeSymlinkReported = false;
+let profileUsageStore: UsageStore | undefined;
+function getProfileUsageStore(): UsageStore {
+  profileUsageStore ??= new UsageStore(REMI_DIR);
+  return profileUsageStore;
+}
+const usageMailbox = new UsageRefreshMailbox(REMI_DIR);
+let profileUsageRefresh: UsageRefresh | undefined;
+function getProfileUsageRefresh(): UsageRefresh {
+  profileUsageRefresh ??= new UsageRefresh(usageMailbox, getProfileUsageStore(), usageCandidates);
+  return profileUsageRefresh;
+}
+
+function usageCandidates(profile: string): readonly RefreshCandidate[] {
+  return usageCandidateGroups(currentProfilesStrict(), logUsageFailure, profile).get(profile) ?? [];
+}
+
+function usageCandidateGroups(
+  profiles: Profiles,
+  onError: (error: unknown) => void,
+  requested?: string,
+): Map<string, RefreshCandidate[]> {
+  const groups = new Map<string, RefreshCandidate[]>();
+  if ('error' in profiles || (requested && isProfileHidden(requested, profiles))) return groups;
+  const sidecar = remoteProfileSidecar();
+  for (const live of liveSessionsRegistry.listLive()) {
+    try {
+      const harness = live.harness ?? 'claude';
+      if (
+        (harness !== 'codex' && harness !== 'claude') ||
+        !live.notificationRuntime ||
+        !claudeChildLooksAlive(live)
+      )
+        continue;
+      const record = sessionStore.findByRemiSessionId(live.sessionId as UUID);
+      if (!record || record.exitedAt !== null) continue;
+      const owner = sessionProfileOwner(record, sidecar, profiles);
+      if (owner.owner === 'hidden') continue;
+      const profile = owner.owner === 'profile' ? owner.id : 'default';
+      if (requested && requested !== profile) continue;
+      const candidate = usageMailbox.candidate(live.sessionId, harness);
+      const binding = harness === 'codex' ? record.harnessSessionId : record.claudeSessionId;
+      if (
+        !candidate ||
+        candidate.owner.profile !== profile ||
+        candidate.owner.harness !== harness ||
+        candidate.owner.runtime !== live.notificationRuntime ||
+        candidate.owner.binding !== binding
+      )
+        continue;
+      const startedAt = Date.parse(live.startedAt);
+      if (!Number.isFinite(startedAt)) continue;
+      const group = groups.get(profile);
+      const current = { ...candidate, startedAt };
+      if (group) group.push(current);
+      else groups.set(profile, [current]);
+    } catch (error) {
+      onError(error);
+    }
+  }
+  return groups;
+}
+
+const refreshDiscoveryPolicy = createRefreshDiscoveryPolicy(CONFIG_PATH, currentProfilesStrict);
+
+function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: string): void {
+  let published: RefreshOwner | undefined;
+  let publishedContext: object | undefined;
+  const profile = profileMetadata?.profile ?? 'default';
+  // Once selected, a Claude read stays on the process whose session writer keeps the auth fence.
+  const readClaude = session.usage;
+  const tick = (): void => {
+    try {
+      if (harnessSessions.get(id) !== session) {
+        disposeUsageRefresh(id);
+        return;
+      }
+      const billing = session.usage?.billing?.();
+      const binding = bindingStore.getIdentity(id);
+      const kind = binding?.harness;
+      const context =
+        kind === 'codex' && billing?.mode === 'subscription'
+          ? billing
+          : kind === 'claude' && selectedProfile?.claude?.expects !== 'api_key'
+            ? readClaude
+            : undefined;
+      const managed = sessionRegistry.getSession(id);
+      if (
+        !context ||
+        !managed ||
+        !session.pty.isRunning ||
+        (kind !== 'codex' && kind !== 'claude') ||
+        !binding?.harnessSessionId
+      ) {
+        if (published) usageMailbox.retire(published);
+        published = undefined;
+        publishedContext = undefined;
+        return;
+      }
+      if (
+        !published ||
+        publishedContext !== context ||
+        published.binding !== binding.harnessSessionId
+      ) {
+        published = {
+          sessionId: id,
+          runtime,
+          binding: binding.harnessSessionId,
+          epoch: refreshNonce(),
+          profile,
+          harness: kind,
+        };
+        publishedContext = context;
+      }
+      const owner = published;
+      const current = (freshPolicy: boolean) => {
+        if (
+          published !== owner ||
+          harnessSessions.get(id) !== session ||
+          !session.pty.isRunning ||
+          securePushRuntimes.get(id)?.instance !== runtime ||
+          (kind === 'codex' && session.usage?.billing?.() !== context)
+        )
+          return false;
+        const live = liveSessionsRegistry.findBySessionId(id);
+        if (live?.pid !== process.pid || live.notificationRuntime !== runtime) return false;
+        const record = sessionStore.findByRemiSessionId(id);
+        const binding = kind === 'codex' ? record?.harnessSessionId : record?.claudeSessionId;
+        if (!record || record.exitedAt !== null || binding !== owner.binding) return false;
+        const policy = freshPolicy ? currentProfilesStrict() : refreshDiscoveryPolicy();
+        if ('error' in policy) return false;
+        const currentOwner = sessionProfileOwner(record, remoteProfileSidecar(), policy);
+        return (
+          currentOwner.owner !== 'hidden' &&
+          (currentOwner.owner === 'profile' ? currentOwner.id : 'default') === profile
+        );
+      };
+      void getProfileUsageRefresh()
+        .tick(owner, Date.parse(managed.lastActivityAt), current, (deadline, guard) =>
+          kind === 'codex'
+            ? (session.usage?.read(deadline, guard) ?? false)
+            : (readClaude?.read(deadline, guard).then(() => guard()) ?? false),
+        )
+        .catch(logUsageFailure);
+    } catch (error) {
+      logUsageFailure(error);
+    }
+  };
+  const timer = setInterval(tick, 1000);
+  timer.unref();
+  usageRefreshClosers.set(id, () => {
+    clearInterval(timer);
+    const owner = published;
+    published = undefined;
+    if (owner) {
+      try {
+        usageMailbox.retire(owner);
+      } catch (error) {
+        logUsageFailure(error);
+      }
+    }
+  });
+}
+
+function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
+  if (!harnessSessions.get(id)?.pty.isRunning) return;
+  try {
+    return readProfileLimitWait(REMI_DIR, id, profile, binding);
+  } catch {
+    return;
+  }
+}
+
+function pushProfileUsageWarning(id: UUID, source: 'claude' | 'codex'): void {
+  const dispatcher = sessionNotifiers.get(id);
+  if (!dispatcher) return;
+  void deliverProfileUsageWarning(profileMetadata?.profile ?? 'default', source, {
+    profiles: currentProfilesStrict,
+    store: getProfileUsageStore,
+    key: (store) => usageKey(REMI_DIR, store.rootIdentity()),
+    dispatcher,
+  }).catch(logUsageFailure);
+}
+
 function logUsageFailure(error: unknown): void {
   if (error instanceof UsageHomeSymlinkError) {
     if (usageHomeSymlinkReported) return;
@@ -2547,7 +2754,7 @@ function logUsageFailure(error: unknown): void {
 }
 function createClaudeUsage(sessionId: UUID) {
   const profile = profileMetadata?.profile ?? 'default';
-  const store = new UsageStore(REMI_DIR);
+  const store = getProfileUsageStore();
   const session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
   const runtime = {};
   claudeUsageOwners.set(sessionId, runtime);
@@ -2573,7 +2780,8 @@ function createClaudeUsage(sessionId: UUID) {
       }
     } else observation = wait.observe(null, context?.revision ?? 0, Date.now());
     if (observation?.since !== waitSince) {
-      session.setWait(observation);
+      const binding = bindingStore.getIdentity(sessionId)?.harnessSessionId;
+      session.setWait(observation && binding ? { ...observation, binding } : undefined);
       waitSince = observation?.since;
     }
   };
@@ -2613,7 +2821,9 @@ function createClaudeUsage(sessionId: UUID) {
       },
       stop(): void {
         safely(() => {
+          if (!current()) return;
           reread();
+          pushProfileUsageWarning(sessionId, 'claude');
         });
       },
       rateLimit(): void {
@@ -2655,7 +2865,9 @@ function createClaudeUsage(sessionId: UUID) {
       closed = true;
       if (timer) clearInterval(timer);
       wait.retire();
-      if (claudeUsageOwners.get(sessionId) === runtime) claudeUsageOwners.delete(sessionId);
+      if (claudeUsageOwners.get(sessionId) === runtime) {
+        claudeUsageOwners.delete(sessionId);
+      }
       safely(() => session.close());
     },
   };
@@ -2733,14 +2945,20 @@ const legacyWriters = () =>
 function codexUsageSink(): CodexUsageSink | undefined {
   try {
     const profile = profileMetadata?.profile ?? 'default';
-    const store = new UsageStore(REMI_DIR);
+    const store = getProfileUsageStore();
     const key = usageKey(REMI_DIR, store.rootIdentity());
     return {
       generation: () => store.read(profile).codexGeneration,
+      onTurnReadSettled: (id) => {
+        if (harnessSessions.get(id)?.usage?.billing?.()?.mode === 'subscription')
+          pushProfileUsageWarning(id, 'codex');
+      },
       invalidate: () => store.invalidateCodex(profile),
       fingerprint: (id) => usageFingerprint(key, 'codex', id),
       read: (generation, at, fingerprint, patch, current) =>
-        store.mergeCodexRead(profile, generation, at, fingerprint, patch, current),
+        getProfileUsageRefresh().commitCodexRead((nonce) =>
+          store.mergeCodexRead(profile, generation, at, fingerprint, patch, current, nonce),
+        ),
       update: (generation, patch) => store.mergeCodexUpdate(profile, generation, patch),
     };
   } catch (error) {
@@ -2896,6 +3114,7 @@ const sessionHandlers: SessionHandlers = createSessionHandlers({
   profiles: remotePolicy.profiles,
   sidecar: remotePolicy.sidecar,
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+  limitWait: currentProfileLimitWait,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
   machine: machineDescriptor,
@@ -3197,6 +3416,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
     ? (connectionId) => hubClientTracker.onDisconnect(connectionId)
     : undefined,
   onConnectionClosed: (id) => {
+    profileUsageHandlers.forget(id);
     fileDownloadSessionHost?.invalidateConnection(id);
     browserLinkService?.forgetConnection(id);
     terminalViewService.current?.forgetConnection(id);
@@ -3214,6 +3434,14 @@ const recentRepositoriesHandlers = createRecentRepositoriesHandlers({
   remiProfileEnv,
   sessionStore,
   repositoryStore: recentRepositoryStore,
+  send: sendToConnection,
+});
+const profileUsageHandlers = createProfileUsageHandlers({
+  profiles: currentProfilesStrict,
+  store: getProfileUsageStore,
+  refresh: getProfileUsageRefresh,
+  candidates: usageCandidateGroups,
+  logFailure: logUsageFailure,
   send: sendToConnection,
 });
 const sessionProfilesHandlers = createSessionProfilesHandlers({
@@ -3309,6 +3537,8 @@ let sharedEvents = {
   },
   ...recentRepositoriesHandlers,
   ...sessionProfilesHandlers,
+  onProfileUsageRequest: profileUsageHandlers.onProfileUsageRequest,
+  onProfileUsageRefreshRequest: profileUsageHandlers.onProfileUsageRefreshRequest,
   ...trivialHandlers,
   ...inputHandlers,
   onNativeAnswer: (_connectionId: UUID, message: import('@remi/shared').NativeAnswerMessage) =>
@@ -3843,7 +4073,8 @@ async function performCleanup(): Promise<void> {
   // no-op. Before, cleanup cleared binderClosers and left the gate, tracker
   // and turn-filter maps.
   awakeWiring.disposeAll();
-  for (const session of harnessSessions.values()) {
+  for (const [id, session] of harnessSessions) {
+    disposeUsageRefresh(id);
     session.dispose();
   }
   // The disposals above dismissed their cards through the retired runtimes (#1200, B3).

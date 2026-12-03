@@ -147,6 +147,8 @@ export interface ConnectionConfig {
    * identity (#1179), so it never reaches a client in production.
    */
   readonly skipHelloAck?: boolean;
+  /** Full peer grant, supplied only by the authenticated hub relay. */
+  readonly profileUsageRelayCurrent?: () => boolean;
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
@@ -201,9 +203,13 @@ export class Connection {
   // `packages/web`'s stricter-in-other-ways / laxer-here tsconfig checks
   // this file too via the conformance tests (ADR 0014, #946), and the flag
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
-  private readonly config: Omit<Required<ConnectionConfig>, 'skipHelloAck' | 'authenticator'> & {
+  private readonly config: Omit<
+    Required<ConnectionConfig>,
+    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent'
+  > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
+    profileUsageRelayCurrent?: () => boolean;
   };
   private readonly events: Partial<ConnectionEvents>;
   private readonly messageTracker: MessageIdTracker;
@@ -240,6 +246,9 @@ export class Connection {
         (config.authenticator ? DEFAULT_AUTH_CONNECTION_TIMEOUT : DEFAULT_CONNECTION_TIMEOUT),
       skipHelloAck: config.skipHelloAck ?? false,
       authenticator: config.authenticator,
+      ...(config.profileUsageRelayCurrent && {
+        profileUsageRelayCurrent: config.profileUsageRelayCurrent,
+      }),
     };
 
     // Set connection timeout (applies to both auth and hello phases)
@@ -459,6 +468,18 @@ export class Connection {
         bullet_expand_request: (m) => this.handleBulletExpandRequest(m),
         session_list_request: (m) => this.handleSessionListRequest(m),
         recent_repositories_request: (m) => this.handleRecentRepositoriesRequest(m),
+        profile_usage_request: (m) => {
+          if (this.admitProfileUsage(m.id))
+            this.events.onProfileUsageRequest?.(m.id, this.profileUsageAllowed);
+        },
+        profile_usage_refresh_request: (m) => {
+          if (this.admitProfileUsage(m.id))
+            void this.events.onProfileUsageRefreshRequest?.(
+              m.id,
+              m.profileId,
+              this.profileUsageAllowed,
+            );
+        },
         session_profiles_request: (m) => {
           if (!this.events.onSessionProfilesRequest) {
             this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
@@ -1097,6 +1118,28 @@ export class Connection {
 
   private sendError(code: string, message: string): void {
     this.send(createError(code, message));
+  }
+
+  private readonly profileUsageAllowed = (): boolean => {
+    if (this.state !== 'connected' || this._mode === 'query') return false;
+    if (this.config.profileUsageRelayCurrent) return this.config.profileUsageRelayCurrent();
+    return (
+      this.listenerTransport !== 'private-control' &&
+      this.authenticatedPublicKey !== null &&
+      this.authenticatedFingerprint !== null &&
+      this.checkAuthorization()
+    );
+  };
+
+  private admitProfileUsage(requestId: UUID): boolean {
+    if (!this.profileUsageAllowed()) {
+      this.send(
+        createError('AUTH_REQUIRED', 'Paired profile usage connection required', { requestId }),
+      );
+      return false;
+    }
+    this.sendAck(requestId, 'delivered');
+    return true;
   }
 
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */

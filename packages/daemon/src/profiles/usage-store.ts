@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   readUsageFile,
   usageDirectoryIdentity,
@@ -28,6 +29,15 @@ export type CodexPatch = {
   planType?: UsageField<string>;
 };
 type StoredCodex = CodexPatch & { fingerprint?: string; establishedAt?: number };
+type RefreshClaim = { nonce: string; startedAt: number; completed?: true };
+type WarningClaim = {
+  revision: number;
+  observedAt: number;
+  reset?: number | undefined;
+  knownClaimed: boolean;
+  unknownClaimed: boolean;
+  lastClaim?: 'known' | 'unknown' | undefined;
+};
 type Data = {
   version: 1;
   claudeGeneration: number;
@@ -38,6 +48,9 @@ type Data = {
   codexGeneration: number;
   codexChangedAt?: number;
   codex?: StoredCodex | undefined;
+  accountChangedAt?: number;
+  refresh?: RefreshClaim;
+  refreshedAt?: number;
 };
 export type UsageSnapshot = {
   claude?: ClaudeWindows;
@@ -46,6 +59,8 @@ export type UsageSnapshot = {
   codexGeneration: number;
   claudeChangedAt?: number;
   codexChangedAt?: number;
+  accountChangedAt?: number;
+  refreshedAt?: number;
 };
 export type UsageAvailability = 'observed' | 'unknown' | 'not_reported' | 'not_applicable';
 export type UsageBilling = 'subscription' | 'per_request' | 'unknown';
@@ -135,6 +150,14 @@ const inSet =
   (set: Set<string>) =>
   (value: unknown): boolean =>
     typeof value === 'string' && set.has(value);
+const validRefreshNonce = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+const usageTime = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= Number.MAX_SAFE_INTEGER;
+
 function validData(value: unknown): value is Data {
   if (
     !object(value) ||
@@ -148,6 +171,9 @@ function validData(value: unknown): value is Data {
       'codexGeneration',
       'codexChangedAt',
       'codex',
+      'accountChangedAt',
+      'refresh',
+      'refreshedAt',
     ]) ||
     value['version'] !== 1 ||
     !integer(value['claudeGeneration']) ||
@@ -155,7 +181,19 @@ function validData(value: unknown): value is Data {
     !integer(value['claudeCutoff'])
   )
     return false;
+  const refresh = value['refresh'];
   if (
+    refresh !== undefined &&
+    (!object(refresh) ||
+      !keysOnly(refresh, ['nonce', 'startedAt', 'completed']) ||
+      !validRefreshNonce(refresh['nonce']) ||
+      !integer(refresh['startedAt']) ||
+      (refresh['completed'] !== undefined && refresh['completed'] !== true))
+  )
+    return false;
+  if (
+    (value['accountChangedAt'] !== undefined && !integer(value['accountChangedAt'])) ||
+    (value['refreshedAt'] !== undefined && !integer(value['refreshedAt'])) ||
     (value['claudeChangedAt'] !== undefined && !integer(value['claudeChangedAt'])) ||
     (value['codexChangedAt'] !== undefined && !integer(value['codexChangedAt']))
   )
@@ -343,6 +381,8 @@ export class UsageStore {
       ...(state.codex && { codex }),
       ...(state.claudeChangedAt !== undefined && { claudeChangedAt: state.claudeChangedAt }),
       ...(state.codexChangedAt !== undefined && { codexChangedAt: state.codexChangedAt }),
+      ...(state.accountChangedAt !== undefined && { accountChangedAt: state.accountChangedAt }),
+      ...(state.refreshedAt !== undefined && { refreshedAt: state.refreshedAt }),
     };
   }
   readForProfile(
@@ -382,6 +422,39 @@ export class UsageStore {
     const state = this.snapshot(id, root);
     return { generation: state.claudeGeneration, cutoff: state.claudeCutoff };
   }
+  compareVisibleCodex(
+    ids: readonly string[],
+    onError: (error: unknown) => void,
+  ): Map<string, { same: string[]; compared: boolean }> {
+    const visible = ids.flatMap((id) => {
+      try {
+        const codex = this.snapshot(id).codex;
+        const type = codex?.accountType?.value;
+        return [
+          [id, type === undefined || type === 'chatgpt' ? codex?.fingerprint : undefined] as const,
+        ];
+      } catch (error) {
+        onError(error);
+        return [];
+      }
+    });
+    return new Map(
+      visible.map(([id, key]) => {
+        const comparable = key
+          ? visible.filter(([other, fingerprint]) => other !== id && fingerprint)
+          : [];
+        return [
+          id,
+          {
+            same: comparable
+              .filter(([, fingerprint]) => fingerprint === key)
+              .map(([other]) => other),
+            compared: comparable.length > 0,
+          },
+        ];
+      }),
+    );
+  }
   compareCodex(first: string, second: string): boolean | undefined {
     const firstFile = this.file(first);
     const secondFile = this.file(second);
@@ -407,6 +480,7 @@ export class UsageStore {
         state.claude = undefined;
         state.claudeWatermarks = undefined;
         state.claudeChangedAt = now;
+        state.accountChangedAt = now;
         return state.claudeGeneration;
       },
       root,
@@ -452,6 +526,7 @@ export class UsageStore {
       state.codexGeneration++;
       state.codex = undefined;
       state.codexChangedAt = Date.now();
+      state.accountChangedAt = state.codexChangedAt;
       return state.codexGeneration;
     });
   }
@@ -462,22 +537,160 @@ export class UsageStore {
     fingerprint: string | undefined,
     patch: CodexPatch,
     current: () => boolean = () => true,
+    refreshNonce?: string,
   ): number | undefined {
     return this.transact(id, (state) => {
       if (!current() || state.codexGeneration !== generation) return undefined;
+      if (refreshNonce !== undefined && !this.canCompleteRefresh(state, refreshNonce))
+        return undefined;
       const old = state.codex;
       if (old?.fingerprint !== fingerprint && old?.establishedAt !== undefined) {
         if (issuedAt <= old.establishedAt) return undefined;
         state.codexGeneration++;
         state.codex = undefined;
+        state.accountChangedAt = Date.now();
       }
       const next = mergeCodex(state.codex ?? {}, patch);
       next.establishedAt = Math.max(issuedAt, old?.establishedAt ?? 0);
       if (fingerprint) next.fingerprint = fingerprint;
       state.codex = next;
+      if (refreshNonce !== undefined && state.refresh) {
+        state.refreshedAt = Date.now();
+        state.refresh.completed = true;
+      }
       state.codexChangedAt = Date.now();
       return state.codexGeneration;
     });
+  }
+  claimRefresh(id: string, nonce: string, startedAt: number): boolean {
+    if (!validRefreshNonce(nonce)) return false;
+    return this.transact(id, (state) => {
+      if (state.refresh && startedAt - state.refresh.startedAt < 30_000) return false;
+      state.refresh = { nonce, startedAt };
+      return true;
+    });
+  }
+  private canCompleteRefresh(state: Data, nonce: string): boolean {
+    return (
+      state.refresh?.nonce === nonce &&
+      !state.refresh.completed &&
+      Date.now() < state.refresh.startedAt + 10_000
+    );
+  }
+  private completeRefreshClaim(state: Data, nonce: string): boolean {
+    if (!this.canCompleteRefresh(state, nonce) || !state.refresh) return false;
+    state.refreshedAt = Date.now();
+    state.refresh.completed = true;
+    return true;
+  }
+  completeClaudeRefresh(id: string, nonce: string): boolean {
+    return this.transact(id, (state) => this.completeRefreshClaim(state, nonce));
+  }
+  refreshCompleted(id: string, nonce: string): boolean {
+    const claim = this.snapshot(id).refresh;
+    return claim?.nonce === nonce && claim.completed === true;
+  }
+  private warningFile(id: string, window: string): string {
+    if (!/^(claude|codex):[a-zA-Z0-9_.:-]{1,82}$/.test(window))
+      throw new Error('Usage warning unavailable');
+    return `warning-${id}-${createHash('sha256').update(window).digest('hex')}.json`;
+  }
+  private readWarning(dir: number, file: string): WarningClaim | undefined {
+    const bytes = readUsageFile(dir, file, 1024);
+    if (!bytes) return;
+    const claim: unknown = JSON.parse(bytes.toString('utf8'));
+    if (
+      !object(claim) ||
+      !keysOnly(claim, [
+        'revision',
+        'observedAt',
+        'reset',
+        'knownClaimed',
+        'unknownClaimed',
+        'lastClaim',
+      ]) ||
+      !integer(claim['revision']) ||
+      !usageTime(claim['observedAt']) ||
+      (claim['reset'] !== undefined && !integer(claim['reset'])) ||
+      typeof claim['knownClaimed'] !== 'boolean' ||
+      typeof claim['unknownClaimed'] !== 'boolean' ||
+      (claim['lastClaim'] !== undefined &&
+        claim['lastClaim'] !== 'known' &&
+        claim['lastClaim'] !== 'unknown')
+    )
+      throw new Error('Usage warning unavailable');
+    return claim as WarningClaim;
+  }
+  claimWarning<
+    T extends { id: string; observedAt: number; resetsAt?: number; usedPercent?: number },
+  >(
+    id: string,
+    read: () => { windows: readonly T[]; winner: T | undefined; warn: number },
+  ): { window: T; revision: number } | undefined {
+    this.file(id);
+    return this.inSnapshots((dir) =>
+      withUsageLock(dir, id, () => {
+        const { windows, winner, warn } = read();
+        let claimedWarning: { window: T; revision: number } | undefined;
+        const ordered = winner
+          ? [...windows.filter((window) => window.id !== winner.id), winner]
+          : windows;
+        for (const window of ordered) {
+          const file = this.warningFile(id, window.id);
+          const prior = this.readWarning(dir, file);
+          const reset = window.resetsAt;
+          if (
+            prior &&
+            (window.observedAt < prior.observedAt ||
+              (reset !== undefined && prior.reset !== undefined && reset < prior.reset))
+          )
+            continue;
+          // Known periods stay claimed even after a temporary drop in usage. Unknown
+          // periods rearm only on a new below-threshold observation or a known reset.
+          const newPeriod = reset !== undefined && reset !== prior?.reset;
+          const below =
+            reset === undefined &&
+            window.usedPercent !== undefined &&
+            window.usedPercent < warn &&
+            window.observedAt > (prior?.observedAt ?? -1);
+          const isWinner = window.id === winner?.id;
+          if (!prior && !isWinner) continue;
+          const next: WarningClaim = {
+            revision: prior?.revision ?? 0,
+            observedAt: window.observedAt,
+            ...((reset ?? prior?.reset) !== undefined && { reset: reset ?? prior?.reset }),
+            knownClaimed: !newPeriod && prior?.knownClaimed === true,
+            unknownClaimed: !newPeriod && !below && prior?.unknownClaimed === true,
+            ...(!newPeriod && prior?.lastClaim && { lastClaim: prior.lastClaim }),
+          };
+          const claimed = reset === undefined ? next.unknownClaimed : next.knownClaimed;
+          if (isWinner && winner && !claimed) {
+            next.lastClaim = reset === undefined ? 'unknown' : 'known';
+            if (reset !== undefined) next.knownClaimed = true;
+            next.unknownClaimed = true;
+            claimedWarning = { window: winner, revision: ++next.revision };
+          }
+          const encoded = JSON.stringify(next);
+          if (encoded !== JSON.stringify(prior)) writeUsageFile(dir, file, Buffer.from(encoded));
+        }
+        return claimedWarning;
+      }),
+    );
+  }
+  releaseWarning(id: string, window: string, revision: number): void {
+    this.file(id);
+    this.inSnapshots((dir) =>
+      withUsageLock(dir, id, () => {
+        const file = this.warningFile(id, window);
+        const claim = this.readWarning(dir, file);
+        if (claim?.revision === revision && claim.lastClaim) {
+          if (claim.lastClaim === 'known') claim.knownClaimed = false;
+          claim.unknownClaimed = false;
+          claim.lastClaim = undefined;
+          writeUsageFile(dir, file, Buffer.from(JSON.stringify(claim)));
+        }
+      }),
+    );
   }
   mergeCodexUpdate(id: string, generation: number, patch: CodexPatch): boolean {
     return this.transact(id, (state) => {

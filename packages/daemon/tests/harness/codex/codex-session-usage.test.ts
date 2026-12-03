@@ -251,8 +251,10 @@ describe('Codex session usage', () => {
         account: { type: 'apiKey', email: 'private_marker_email' },
       };
     });
+    const settled: string[] = [];
     const key = usageKey(root, store.rootIdentity());
     const sink: CodexUsageSink = {
+      onTurnReadSettled: (sessionId) => settled.push(sessionId),
       generation: () => store.read('work').codexGeneration,
       invalidate: () => store.invalidateCodex('work'),
       fingerprint: (id) => usageFingerprint(key, 'codex', id),
@@ -310,6 +312,9 @@ describe('Codex session usage', () => {
     expect(store.read('work').codex?.ordinaryUsageAllowed?.value).toBe(false);
     expect(store.read('work').codex?.primary?.usedPercent?.value).toBe(25);
     expect(store.read('work').codex?.accountType?.value).toBe('apiKey');
+    const firstBilling = session.usage?.billing?.();
+    expect(firstBilling?.mode).toBe('api_key');
+    expect(settled).toEqual([]);
     store.mergeCodexRead(
       'other',
       0,
@@ -326,8 +331,14 @@ describe('Codex session usage', () => {
       'sparse update',
     );
     expect(store.read('work').codex?.primary?.windowDurationMins?.value).toBe(300);
+    delay = true;
     server.emit(turnCompletedFrame(thread, { turnId: 'one' }), { broadcast: true });
-    await until(() => reads === 2, 'turn read');
+    await until(() => reads === 2 && held !== undefined, 'turn read');
+    expect(settled).toEqual([]);
+    takeHeld()(structuredClone(response));
+    delay = false;
+    await until(() => settled.length === 1, 'turn read settlement');
+    expect(settled).toEqual([id]);
     server.emit(turnCompletedFrame(thread, { turnId: 'one' }), { broadcast: true });
     server.emit(turnCompletedFrame(crypto.randomUUID(), { turnId: 'other' }), { broadcast: true });
     await sleep(100);
@@ -337,6 +348,9 @@ describe('Codex session usage', () => {
     if (oldClient === undefined) throw new Error('missing client');
     server.dropClient(oldClient);
     await until(() => reads === 3 && accountReads === 2, 'reattach reads');
+    expect(session.usage?.billing?.()?.mode).toBe('api_key');
+    expect(session.usage?.billing?.()).not.toBe(firstBilling);
+    expect(settled).toEqual([id]);
 
     delay = true;
     const delayed = session.usage?.read(performance.now() + 5000, () => true);
