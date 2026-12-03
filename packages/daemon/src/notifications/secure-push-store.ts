@@ -227,7 +227,11 @@ export class SecurePushStore {
     });
   }
   /** Recheck captured epochs and invoke the effect synchronously; await returned promises outside. */
-  withCurrentSubscription<T>(snapshot: SecurePushSnapshot, operation: () => T): T | null {
+  withCurrentSubscription<T>(
+    snapshot: SecurePushSnapshot,
+    operation: () => T,
+    options: { allowLegacyWarningPreference?: boolean } = {},
+  ): T | null {
     return this.trust.withAuthorizationEpoch(snapshot.publicKey, (grantEpoch) => {
       if (
         !grantEpoch ||
@@ -243,7 +247,12 @@ export class SecurePushStore {
         entry.authorizationEpoch !== snapshot.authorizationEpoch ||
         entry.enrollmentEpoch !== snapshot.enrollmentEpoch ||
         entry.subscriptionEpoch !== snapshot.subscriptionEpoch ||
-        !this.sameRegistration(entry, snapshot)
+        !this.sameRegistration(
+          entry,
+          snapshot,
+          options.allowLegacyWarningPreference === true &&
+            snapshot.pushPrefs?.usageWarning === undefined,
+        )
       )
         return null;
       return operation();
@@ -361,13 +370,19 @@ export class SecurePushStore {
       ) && this.enrollmentCurrent(entry)
     );
   }
-  private sameRegistration(left: SecurePushRegistration, right: SecurePushRegistration): boolean {
+  private sameRegistration(
+    left: SecurePushRegistration,
+    right: SecurePushRegistration,
+    allowLegacyWarningPreference = false,
+  ): boolean {
+    const { usageWarning: _warning, ...legacyPrefs } = left.pushPrefs ?? {};
+    const leftPrefs = allowLegacyWarningPreference ? legacyPrefs : left.pushPrefs;
     const a = normalizeSecureRegistration({
       token: left.token,
       environment: left.environment,
       pushPublicKey: left.pushPublicKey,
       keyVersion: left.keyVersion,
-      ...(left.pushPrefs ? { pushPrefs: left.pushPrefs } : {}),
+      ...(leftPrefs ? { pushPrefs: leftPrefs } : {}),
     });
     const b = normalizeSecureRegistration({
       token: right.token,

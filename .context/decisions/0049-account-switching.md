@@ -576,3 +576,31 @@ An id no longer configured, including after a rename or removal of the config fi
 Hiding is a listing control (J23 (a)): hidden sessions still send push notifications and question cards, the hub's `hub_status` question census (`cli/hub-question-census.ts`: session id, session name and question label of every live session's pending questions, sent to every connection) includes them (#1833 tracks filtering it for devices), and a client that already knows a hidden session's id or port can still reach it directly. A session's working directory is published as its `projectPath`, as for every session, including when it is a profile's own directory. Built-in-default sessions publish their own paths under `~/.claude` and `~/.codex` even when a hidden profile's directory contains them. A hidden profile's folders and directories hide every directory inside them from recent repositories and session history. A remembered repository outside those directories may remain listed if no hidden record names a path in it after the profile is hidden; phase 2 does not record provenance.
 
 Phase 2 starts a fresh session in another profile and carries no work over; the handoff brief is P4B and continuation is phase 5. `profile_status` and #1749's protocol part 2 are deferred to phase 2b. Claude Code's `claude auth status --json` for a claude.ai sign-in also prints `subscriptionType` and `planTier` (read from the 2.1.325 binary's code, not from a run); remi parses neither; they are a possible later replacement for the self-declared individual subscription of Q6.
+
+## Amendment 2 (2026-12, #1750 phase 3B)
+
+`profile_usage` adds full snapshot and replacement messages to protocol version 1.
+A paired direct connection or full enrolled relay peer can subscribe or request a refresh.
+Each send uses current visibility policy.
+The wire carries bounded observations with their original ages and a relation only among visible profiles.
+The machine's account fingerprint stays local.
+
+An explicit Refresh shares one 30-second start-to-start claim per profile and a ten-second deadline.
+An eligible attached Codex runtime is selected by most recent session activity.
+Its owning process uses its existing app-server client and validates the runtime, binding, account eligibility, and nonce before merging.
+Claude rereads the current status-line files through their owning sessions.
+A reread does not type or run a provider command.
+A verified Claude wait appears only on the currently bound visible session.
+
+The default warning and offer thresholds are 90 and 95.
+Each may be set to an integer from 50 through 99 without changing the profile's launch revision.
+A main turn end evaluates the largest current reported window for that harness.
+Per-profile storage records the warning claim and signed revision together.
+The continuation action has its own phase.
+
+Q7 in ADR 0051 permits the legacy warning's title and body in plaintext to the Worker and Apple.
+The sealed path discloses delivery metadata such as recipient token, room, class, collapse ID, timing, and size.
+J16 uses a machine-keyed 16-byte collapse value per profile and source-qualified window.
+It omits the reset period and account identity.
+Both paths use the same bounded title and body, with the reset time in UTC when reported.
+See ADR 0019 for registration compatibility and the legacy APNS metadata.

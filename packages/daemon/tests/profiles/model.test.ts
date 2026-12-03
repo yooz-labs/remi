@@ -272,7 +272,7 @@ describe('profile configuration', () => {
   );
   test('reserved keys and future expects load', () => {
     const result = parseProfiles({
-      work: { label: 'Work', warn_percent: 80, claude: { expects: 'future_kind' } },
+      work: { label: 'Work', continuation_target: 'other', claude: { expects: 'future_kind' } },
     });
     expect('entries' in result && result.entries['work']?.claude?.expects).toBe('future_kind');
     expect('notices' in result && result.notices).toHaveLength(1);
@@ -806,4 +806,21 @@ test('profile IDs contain letters and preserve configured root order', () => {
     ['a', '/tmp/a'],
     ['work2', '/tmp/work2'],
   ]);
+});
+
+test('usage thresholds default, admit the endpoints, and leave the launch revision stable', () => {
+  const parsed = (overrides: Record<string, unknown>) =>
+    parseProfiles({ work: { label: 'Work', claude: { expects: 'subscription' }, ...overrides } });
+  const defaults = parsed({});
+  const endpoints = parsed({ warn_percent: 50, offer_percent: 99 });
+  if ('error' in defaults || 'error' in endpoints)
+    throw new Error('missing valid threshold fixture');
+  expect(defaults.entries['work']?.thresholds).toEqual({ warn: 90, offer: 95 });
+  expect(endpoints.entries['work']?.thresholds).toEqual({ warn: 50, offer: 99 });
+  expect(endpoints.entries['work']?.revision).toBe(defaults.entries['work']?.revision);
+  for (const invalid of [49, 100, 50.5, '50']) {
+    for (const key of ['warn_percent', 'offer_percent']) {
+      expect(parsed({ [key]: invalid })).toMatchObject({ error: expect.stringContaining(key) });
+    }
+  }
 });

@@ -34,6 +34,7 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'file_download',
       'notifications',
       'session_profiles',
+      'profile_usage',
     ]);
     expect(PROTOCOL_CAPABILITIES['image_insertion']).toBe(
       'add an image to the attached Claude draft',

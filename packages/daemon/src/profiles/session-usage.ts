@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
+import type { ProfileLimitWait } from '@remi/shared';
 import {
   readUsageFile,
   removeUsageFile,
@@ -182,13 +183,13 @@ export class ClaudeSessionUsage {
       removeUsageFile(directory, 'wait.json');
     });
   }
-  setWait(wait: { since: number } | undefined): void {
+  setWait(wait: (ProfileLimitWait & { binding?: string }) | undefined): void {
     this.locked((directory) => {
       if (wait)
         writeUsageFile(
           directory,
           'wait.json',
-          Buffer.from(JSON.stringify({ version: 1, owner: this.owner, since: wait.since })),
+          Buffer.from(JSON.stringify({ version: 1, owner: this.owner, ...wait })),
         );
       else removeUsageFile(directory, 'wait.json');
     });
@@ -211,4 +212,41 @@ export class ClaudeSessionUsage {
       this.active = false;
     }
   }
+}
+
+/** An old wait may remain on disk after a child exits; require the current binding and owner. */
+export function readProfileLimitWait(
+  home: string,
+  sessionId: string,
+  profile: string,
+  binding: string,
+): ProfileLimitWait | undefined {
+  if (!uuid.test(sessionId) || !uuid.test(binding)) return;
+  return withUsageDirectory(home, ['profile-usage'], (root) =>
+    withUsageChild(root, 'sessions', false, (sessions) =>
+      withUsageLock(sessions, sessionId, () =>
+        withUsageChild(sessions, sessionId, false, (directory) => {
+          const owner = readPrivateJson(directory, 'owner.json');
+          const wait = readPrivateJson(directory, 'wait.json');
+          if (
+            !isObject(owner) ||
+            owner['version'] !== 1 ||
+            owner['harness'] !== 'claude' ||
+            owner['profile'] !== profile ||
+            typeof owner['owner'] !== 'string' ||
+            !isObject(wait) ||
+            wait['version'] !== 1 ||
+            wait['owner'] !== owner['owner'] ||
+            wait['binding'] !== binding ||
+            !safeInteger(wait['since'])
+          )
+            return;
+          return {
+            since: wait['since'],
+            ...(safeInteger(wait['continuesAt']) && { continuesAt: wait['continuesAt'] }),
+          };
+        }),
+      ),
+    ),
+  );
 }

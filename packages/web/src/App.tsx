@@ -2030,6 +2030,11 @@ function App() {
       case 'recent_repositories_response':
         break;
 
+      case 'profile_usage_request':
+      case 'profile_usage_refresh_request':
+      case 'profile_usage_response':
+      case 'profile_usage_update':
+        break;
       case 'session_profiles_request':
         break;
 

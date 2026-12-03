@@ -36,7 +36,26 @@ The local usage observer keeps a separate Claude and Codex partition per profile
 
 An existing custom `statusLine` is left unchanged. To opt in, the owner may change their own `settings.json` command to run the generated script with `--wrap`, for example `<remi home>/statusline.sh --wrap /bin/sh -c 'user-owned command'`. Quote the script path for the shell when the home path contains spaces or shell characters. The wrapper passes the original input bytes to that command and preserves its output, error output and exit status; it does not save the input or command. If the recorder is unavailable, the custom command still runs. The recorder is bounded to two seconds, so a slow recording can be dropped. A concurrent fresh writer drops the contending reading; a stale writer lock is reclaimed without allowing that older writer to replace the new reading. Recording requires a session launched by remi with its session-specific destination. A rotation in the same process retains that writer and any pending authentication fence; replacing or retiring the runtime invalidates it.
 
-Codex observations come from the running session's app-server client at attach, reattach and accepted main-thread turn completion, and from sparse rate-limit notifications. The local snapshot keeps validated fields, observation times, and a keyed account fingerprint when an identifier is available; the identifier itself is discarded. An account update invalidates the Codex partition without clearing Claude. Account comparison is machine-local and unknown if either identity is unavailable. A read through the running session is available for a later refresh caller; this slice adds no client message or usage panel.
+Codex observations come from the running session's app-server client at attach, reattach and accepted main-thread turn completion, and from sparse rate-limit notifications. The local snapshot keeps validated fields, observation times, and a keyed account fingerprint when an identifier is available; the identifier itself is discarded. An account update invalidates the Codex partition without clearing Claude. Account comparison is machine-local and unknown if either identity is unavailable. A paired direct client or full enrolled relay peer can subscribe to `profile_usage` for the built-in default and currently visible profiles, including machine-only profiles.
+Replies and updates are full replacements, and configured profile details are filtered against current strict policy on each send.
+Session lists include a verified Claude wait while the session's binding and visibility still match.
+
+An explicit Refresh chooses the most recently active attached Codex subscription runtime, or rereads the reports through the owning Claude sessions when Claude windows exist.
+Refresh starts no session, provider command, or additional app-server connection.
+All requesters share one 30-second start-to-start claim per profile, including failure, with a ten-second deadline.
+Failed refreshes preserve the prior values and their ages.
+
+`warn_percent` and `offer_percent` default to 90 and 95, and each accepts integers from 50 through 99.
+At a main turn end, a warning can alert once per profile, window and reset period.
+Without a reset time, a new below-threshold observation rearms the warning.
+Older registrations receive their existing kinds. The warning requires explicit `pushPrefs.usageWarning: true`.
+Native display and continuation actions ship in separate slices.
+
+Q7 in ADR 0051 permits the same warning text on the plaintext legacy path until legacy push retires.
+The profile label, harness, window, percentage, and reset time are visible to the Worker and Apple on that path.
+The sealed path exposes delivery metadata such as token, room, class, timing, size, and the keyed collapse value.
+Neither payload contains a session route or action controls.
+See ADR 0019 for the APNS collapse metadata and compatibility details.
 
 The Claude limit-wait observer uses the documented adjacent footer lines in the bottom six rows of a bounded live screen. A `rate_limit` failure alone is not a wait. The three `quota_auto_resume_*` notifications clear an observed wait, and remi does not infer an absolute continuation time from the displayed clock. The footer signature is covered with synthetic screen tests; behavior on a real limited account remains owner gate G16 and OG-5A.
 
