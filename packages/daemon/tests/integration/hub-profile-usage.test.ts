@@ -239,9 +239,11 @@ exec 3<&0
     ).toBe(false);
     const base = reads;
     used = 42;
-    const firstRefresh = Date.now();
+    const earlyRequest = createProfileUsageRefreshRequest('default');
+    // Force a gap between the request's local timestamp and the hub's claim.
+    await Bun.sleep(Math.max(0, Date.parse(earlyRequest.timestamp) + 600 - Date.now()));
     const replies = await Promise.all([
-      ask(first, createProfileUsageRefreshRequest('default'), 'profile_usage_response'),
+      ask(first, earlyRequest, 'profile_usage_response'),
       ask(second, createProfileUsageRefreshRequest('default'), 'profile_usage_response'),
     ]);
     expect(replies.map((frame) => frame.refresh?.outcome).sort()).toEqual([
@@ -312,7 +314,9 @@ exec 3<&0
     expect(second.messages.some((message) => message.type === 'profile_usage_update')).toBe(false);
 
     const beforeTimeout = await ask(first, createProfileUsageRequest(), 'profile_usage_response');
-    await Bun.sleep(Math.max(0, firstRefresh + 30_250 - Date.now()));
+    const stagedAt = row(beforeTimeout, 'default')?.refreshedAt;
+    if (stagedAt === undefined) throw new Error('missing successful refresh timestamp');
+    await Bun.sleep(Math.max(0, stagedAt + 30_000 - Date.now()));
     hold = true;
     const since = performance.now();
     const timedReply = ask(
@@ -320,7 +324,12 @@ exec 3<&0
       createProfileUsageRefreshRequest('default'),
       'profile_usage_response',
     );
-    await pollUntil(() => delayed !== undefined, 5000, 'pending app-server RPC');
+    await Promise.race([
+      pollUntil(() => delayed !== undefined, 5000, 'pending app-server RPC'),
+      timedReply.then((reply) => {
+        throw new Error(`Refresh answered before issuing the RPC: ${reply.refresh?.outcome}`);
+      }),
+    ]);
     const mailPath = path.join(
       directory,
       'profile-usage',
