@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createHelloAck, generateId } from '@remi/shared';
 import type { ProfileUsageResponseMessage } from '@remi/shared/protocol.ts';
 import { ProfileUsageState, isUsageWarningTap, routeNotificationTap, usageConnectionLabel } from '../../src/lib/profile-usage';
-import { foregroundNotificationTap, foregroundUsageMarker } from '../../src/lib/notifications';
+import { dispatchPushDefaultTap, foregroundNotificationTap, foregroundUsageMarker } from '../../src/lib/notifications';
 
 test('capability, pairing, replacement, disconnect and reconnect', () => {
   const sent: any[] = [];
@@ -72,6 +72,7 @@ test('App routes observed frames, preferences and warning taps', () => {
   );
   expect(notifications).toContain('foregroundUsageMarker(notification.data)');
   expect(notifications).toContain('localNotificationActionPerformed');
+  expect(notifications).toContain('dispatchPushDefaultTap(data');
   for (const text of [
     'usageRef.current?.hello',
     'usageRef.current?.receive',
@@ -167,12 +168,10 @@ test('foreground and background usage taps open Usage without selection or sendi
   const events: string[] = [];
   const openUsage = () => events.push('Settings > Usage');
   const selectSession = (id: string) => events.push(`select:${id}`);
-  const sent: string[] = [];
   const foreground = foregroundNotificationTap(foregroundUsageMarker({ kind: 'usage_warning', sessionId: 'ignored' }));
   routeNotificationTap(foreground, openUsage, selectSession);
-  routeNotificationTap({ kind: 'usage_warning', sessionId: 'ignored' }, openUsage, selectSession);
+  dispatchPushDefaultTap({ kind: 'usage_warning', sessionId: 'ignored' }, (payload) => routeNotificationTap(payload, openUsage, selectSession));
   expect(events).toEqual(['Settings > Usage', 'Settings > Usage']);
-  expect(sent).toEqual([]);
   expect(foregroundNotificationTap({ route: 'other' })).toBeNull();
 });
 

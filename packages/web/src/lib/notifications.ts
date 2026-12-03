@@ -28,6 +28,11 @@ export function foregroundNotificationTap(extra: unknown): { kind: 'usage_warnin
     : null;
 }
 
+/** Deliver a plain remote push tap using the same data the native plugin received. */
+export function dispatchPushDefaultTap(data: Record<string, string>, dispatch: (detail: Record<string, string>) => void): void {
+  dispatch(data);
+}
+
 let localPermissionGranted = false;
 let soundEnabled = true;
 /** Use timestamp-based IDs to avoid collisions across app restarts */
@@ -126,7 +131,7 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
         }
       } else {
         // Default tap (notification body) — navigate to session
-        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail: data }));
+        dispatchPushDefaultTap(data, (detail) => document.dispatchEvent(new CustomEvent('push-notification-tap', { detail })));
       }
     });
   } catch (err) {
