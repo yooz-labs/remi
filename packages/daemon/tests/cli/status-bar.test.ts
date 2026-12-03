@@ -47,6 +47,27 @@ describe('childRows', () => {
 });
 
 describe('formatStatusBar', () => {
+  test('renders a safe bounded launch profile label', () => {
+    const base = 'remi:19924 remi:develop | no clients | idle';
+    expect(formatStatusBar(mkStatus({ profileLabel: 'Day job' }), NOW_MS)).toBe(
+      `${base} | profile:Day job`,
+    );
+    expect(formatStatusBar(mkStatus(), NOW_MS)).toBe(base);
+    expect(formatStatusBar(mkStatus({ profileLabel: '\x1b\t\u202e' }), NOW_MS)).toBe(base);
+    expect(
+      formatStatusBar(mkStatus({ profileLabel: `${'a'.repeat(63)}\x1b😀z\u2028` }), NOW_MS),
+    ).toBe(`${base} | profile:${'a'.repeat(63)}😀`);
+  });
+
+  test('strips terminal controls from repository and branch names', () => {
+    const out = formatStatusBar(
+      mkStatus({ repo: 'repo\x1f\tname', branch: 'de\x1bv\x85' }),
+      NOW_MS,
+    );
+    expect(out).toBe('remi:19924 reponame:dev | no clients | idle');
+    expect(out).not.toContain('\x1b');
+  });
+
   test('idle shows the session status as the state', () => {
     const out = formatStatusBar(mkStatus({ sessionStatus: 'thinking' }), NOW_MS);
     expect(out).toBe('remi:19924 remi:develop | no clients | thinking');
@@ -129,6 +150,18 @@ describe('buildBarSequence', () => {
   test('pads the content to the full width', () => {
     const seq = buildBarSequence(5, 10, 'abc');
     expect(seq).toContain('abc       '); // 'abc' + 7 spaces = width 10
+  });
+
+  test('clips wide and combined text at terminal columns', () => {
+    const prefix = ' | profile:';
+    const text = `${prefix}${'漢'.repeat(64)}`;
+    expect(buildBarSequence(5, 16, text)).toContain(`\x1b[7m${prefix}漢漢 \x1b[0m`);
+  });
+
+  test('does not split an emoji at the column boundary', () => {
+    expect(buildBarSequence(5, 3, 'a😀b')).toContain('\x1b[7ma😀\x1b[0m');
+    expect(buildBarSequence(5, 2, 'a😀b')).toContain('\x1b[7ma \x1b[0m');
+    expect(buildBarSequence(5, 2, 'e\u0301x')).toContain('\x1b[7me\u0301x\x1b[0m');
   });
 
   test('truncates content longer than the width', () => {
