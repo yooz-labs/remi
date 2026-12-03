@@ -172,7 +172,8 @@ struct NativeIdentityIsolationTests {
     }
 
     @MainActor @Test func invalidFixtureKeepsRefusalAfterActivateAndRetry() {
-        let notifications = NativeRelayNotifications(invalidFixtureForTesting: ())
+        let notifications = NativeRelayNotifications(fixtureRequested: true, validate: { throw RemiPushError.unavailable })
+        #expect(notifications.startupError == "The fixture configuration is unavailable.")
         notifications.activate()
         #expect(notifications.startupError == "The fixture configuration is unavailable.")
         notifications.retryStartup()

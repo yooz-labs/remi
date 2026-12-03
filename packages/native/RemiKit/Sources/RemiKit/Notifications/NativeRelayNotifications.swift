@@ -52,7 +52,7 @@ public final class NativeRelayNotifications {
     #if DEBUG
     @ObservationIgnored private var ownedTesting = false
     #if os(macOS)
-    @ObservationIgnored private var failFixtureStartupForTesting = false
+    @ObservationIgnored private var fixtureValidation: (() throws -> Void)?
     @ObservationIgnored package var fixtureRequestedForTesting = false
     @ObservationIgnored package var fixtureEntryProbe: ((String) -> Void)?
     private var fixtureRequested: Bool { fixtureRequestedForTesting || NativeFixtureKeychainScope.requested }
@@ -109,17 +109,28 @@ public final class NativeRelayNotifications {
     }
     #endif
 
-    private init() {
-        #if os(macOS) && DEBUG
-        preferences = Self.fixturePreferences(requested: NativeFixtureKeychainScope.requested,
-            validate: { _ = try NativeFixtureKeychainScope.selected() }, open: { .standard })
+    #if os(macOS) && DEBUG
+    private convenience init() {
+        self.init(fixtureRequested: NativeFixtureKeychainScope.requested,
+                  validate: { _ = try NativeFixtureKeychainScope.selected() })
+    }
+    package init(fixtureRequested: Bool, validate: @escaping () throws -> Void) {
+        fixtureValidation = fixtureRequested ? validate : nil
+        preferences = Self.fixturePreferences(requested: fixtureRequested, validate: validate, open: { .standard })
         guard preferences != nil else {
             startupError = "The fixture configuration is unavailable."
             return
         }
-        #else
+        initializeConfiguredStores()
+    }
+    #else
+    private init() {
         preferences = .standard
-        #endif
+        initializeConfiguredStores()
+    }
+    #endif
+
+    private func initializeConfiguredStores() {
         do {
             let push = try RemiPushStore.configured()
             pushStore = push
@@ -141,11 +152,6 @@ public final class NativeRelayNotifications {
     }
 
     #if os(macOS) && DEBUG
-    package init(invalidFixtureForTesting: Void) {
-        preferences = nil
-        failFixtureStartupForTesting = true
-        startupError = "The fixture configuration is unavailable."
-    }
     package init(fixtureNotificationsForTesting: Void) {
         preferences = nil
         fixtureRequestedForTesting = true
@@ -204,12 +210,6 @@ public final class NativeRelayNotifications {
     /// strict read; creation and legacy migration are confined to this boundary.
     public func activate() {
         guard preferences != nil else { return }
-        #if os(macOS) && DEBUG
-        if failFixtureStartupForTesting {
-            startupError = "Device identity is unavailable. Remi cannot sign answers with this identity."
-            return
-        }
-        #endif
         #if DEBUG
         // Cold owned callers still cannot bootstrap identity or OS configuration.
         guard !ownedTesting || store != nil else { return }
@@ -219,6 +219,9 @@ public final class NativeRelayNotifications {
         lifecycle = UUID()
         if store == nil {
             do {
+                #if os(macOS) && DEBUG
+                try fixtureValidation?()
+                #endif
                 if pushStore == nil {
                     let push = try RemiPushStore.configured()
                     pushStore = push
