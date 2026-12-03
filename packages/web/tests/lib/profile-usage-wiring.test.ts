@@ -137,3 +137,18 @@ test('missing refresh result and deadline clear only the matching pending row', 
   await Bun.sleep(40);
   expect(state.views().find((item) => item.connectionId === 'two')).toMatchObject({ pending: {}, outcomes: { work: 'error' } });
 });
+
+test('mismatched and pre-reconnect refresh replies cannot replace current data', () => {
+  const sent: any[] = []; const state = new ProfileUsageState((_id, message) => { sent.push(message); return true; }, () => {});
+  const ack = createHelloAck('test', null, { capabilities: ['profile_usage'] });
+  const row = { id: 'work', label: 'Work', billing: 'unknown' as const, refreshSource: 'codex' as const, windows: [], thresholds: { warn: 90, offer: 95 } };
+  state.hello('one', ack, 'One'); state.setOpen(true);
+  const response: ProfileUsageResponseMessage = { type: 'profile_usage_response', id: generateId(), timestamp: new Date().toISOString(), requestId: sent[0].id, profiles: [row] };
+  state.receive('one', response); state.refresh('one', 'work'); const oldId = sent[1].id;
+  state.receive('one', { ...response, requestId: generateId(), refresh: { id: 'work', outcome: 'refreshed' }, profiles: [] });
+  expect(state.views()[0]).toMatchObject({ profiles: [row], pending: { work: oldId } });
+  state.disconnect('one'); state.hello('one', ack, 'One'); state.receive('one', { ...response, requestId: sent[2].id });
+  state.receive('one', { ...response, requestId: oldId, refresh: { id: 'work', outcome: 'refreshed' }, profiles: [] });
+  expect(state.views()[0]).toMatchObject({ profiles: [row], pending: {} });
+  state.setOpen(false);
+});

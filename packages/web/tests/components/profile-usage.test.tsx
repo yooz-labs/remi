@@ -118,3 +118,15 @@ test('refresh outcomes, pending and offline are text', () => {
   expect(render([{ ...machine, pending: { work: 'request' } }])).toContain('Refreshing');
   expect(render([{ ...machine, connected: false }])).toContain('Offline');
 });
+
+test('cooldown, retained reading ages, and null permission are explicit', () => {
+  const cooldown = render([{ ...machine, attemptedAt: { work: now - 10000 }, outcomes: { work: 'too_soon' }, profiles: [{ ...row, refreshedAt: now - 12000, ordinaryUsageAllowed: null }] }]);
+  expect(cooldown).toMatch(/<button[^>]*disabled=""/);
+  expect(cooldown).toContain('Refresh available after 30 seconds.');
+  expect(cooldown).toContain('Refreshed 12 s ago; try again later');
+  expect(cooldown).toContain('Codex usage permission unknown');
+  for (const outcome of ['no_live_session', 'timeout', 'error']) {
+    expect(render([{ ...machine, outcomes: { work: outcome } }])).toContain('the numbers are from 1 min ago');
+  }
+  expect(render([{ ...machine, outcomes: { work: 'unexpected' } }])).toContain('Could not refresh');
+});
