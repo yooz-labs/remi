@@ -31,8 +31,8 @@ export type SecurePushOutcome =
   | { readonly kind: 'unverified' };
 
 function preferencesKey(prefs: PushPreferences): string {
-  return [prefs.questions, prefs.turnComplete, prefs.harnessDenied, prefs.turnFailed]
-    .map((value) => (value ? '1' : '0'))
+  return [prefs.questions, prefs.turnComplete, prefs.harnessDenied, prefs.turnFailed, prefs.usageWarning]
+    .map((value) => (value === undefined ? '-' : value ? '1' : '0'))
     .join('');
 }
 
@@ -135,7 +135,8 @@ export class SecurePushSubscriptions {
       }
       if (!this.current(target, key)) return;
       // Sent synchronously after validation: nothing can change the ticket in between.
-      const reply = this.port.register(id, { ...prepared.metadata, pushPrefs: prefs });
+      const { usageWarning: _usageWarning, ...receiverPrefs } = prefs;
+      const reply = this.port.register(id, { ...prepared.metadata, pushPrefs: receiverPrefs });
       this.settled.set(id, key);
       try {
         const result = await reply;

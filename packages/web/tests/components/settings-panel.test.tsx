@@ -44,6 +44,13 @@ describe('SettingsPanel notification toggles (#1153)', () => {
     expect(toggleState(html, 'Failed turns')).toBe('true');
   });
 
+  test('Usage and Preferences coexist with warning preference on', () => {
+    const html = render(DEFAULT_SETTINGS);
+    expect(html).toContain('>Usage</h3>');
+    expect(html).toContain('Preferences');
+    expect(toggleState(html, 'Usage warnings')).toBe('true');
+  });
+
   test('the other notification toggles are still there', () => {
     const html = render(DEFAULT_SETTINGS);
     for (const label of ['Question alerts', 'Turn complete', 'Auto mode blocks']) {

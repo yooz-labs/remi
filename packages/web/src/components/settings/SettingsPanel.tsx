@@ -1,3 +1,5 @@
+import { UsageSection } from './UsageSection';
+import type { UsageMachine } from '@/lib/profile-usage';
 /**
  * SettingsPanel component.
  *
@@ -23,6 +25,8 @@ import { Copy, Download, Key, Monitor, Moon, Shield, Sun, Upload, X } from 'luci
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 
 interface SettingsPanelProps {
+  readonly usageMachines?: readonly UsageMachine[];
+  readonly onUsageRefresh?: (connectionId: string, profileId: string) => void;
   readonly open: boolean;
   readonly settings: AppSettings;
   readonly onClose: () => void;
@@ -402,7 +406,7 @@ function SecurePushSection({ onEnable }: { readonly onEnable: () => Promise<void
   );
 }
 
-export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecurePush }: SettingsPanelProps) {
+export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecurePush, usageMachines = [], onUsageRefresh = () => {} }: SettingsPanelProps) {
   // Close on Escape key
   useEffect(() => {
     if (!open) return;
@@ -428,7 +432,7 @@ export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecur
    * device whose OS permission was already revoked.
    */
   const enableNotify = async (
-    key: 'notifyQuestions' | 'notifyTurnComplete' | 'notifyHarnessDenied' | 'notifyTurnFailed',
+    key: 'notifyQuestions' | 'notifyTurnComplete' | 'notifyHarnessDenied' | 'notifyTurnFailed' | 'notifyUsageWarnings',
     value: boolean,
   ): Promise<void> => {
     if (!value || !isNative()) {
@@ -548,6 +552,12 @@ export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecur
                 onChange={(v) => void enableNotify('notifyTurnFailed', v)}
               />
               <Toggle
+                label="Usage warnings"
+                checked={settings.notifyUsageWarnings}
+                onChange={(v) => void enableNotify('notifyUsageWarnings', v)}
+              />
+              <p className="text-xs text-[var(--color-text-muted)]">Legacy relay warnings expose the profile label, harness, window, percentage and reset time to the relay and Apple.</p>
+              <Toggle
                 label="Sound"
                 checked={settings.sound}
                 onChange={(v) => update({ sound: v })}
@@ -559,6 +569,8 @@ export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecur
               />
             </div>
           </section>
+
+          <UsageSection machines={usageMachines} onRefresh={onUsageRefresh} />
 
           {onEnableSecurePush && <SecurePushSection onEnable={onEnableSecurePush} />}
 
