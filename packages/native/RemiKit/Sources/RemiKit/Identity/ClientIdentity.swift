@@ -153,6 +153,13 @@ public struct PublicClientIdentity: Sendable, Equatable {
 
 /// The app-exclusive Dpk item preserves the legacy version2 format and its protection policy.
 /// Every persisted identity signs only after a fresh no-UI durable revision check.
+#if os(macOS) && DEBUG
+private final class FixtureIdentityOperations: @unchecked Sendable {
+    let value: NativeKeychainOperations
+    init(_ value: NativeKeychainOperations) { self.value = value }
+}
+#endif
+
 public struct ClientIdentityStore: Sendable {
     public static let shared = ClientIdentityStore(service: NativeIdentityRecordStore.defaultService,
         account: NativeIdentityRecordStore.defaultAccount)
@@ -160,10 +167,31 @@ public struct ClientIdentityStore: Sendable {
     private let account: String
     private let suppliedPushStore: RemiPushStore?
     private let suppliedAccessGroup: String?
+    #if os(macOS) && DEBUG
+    private let fixtureOverride: NativeFixtureKeychainScope?
+    private let fixtureOperations: FixtureIdentityOperations?
+    #endif
 
     public init(service: String, account: String, pushStore: RemiPushStore? = nil, accessGroup: String? = nil) {
         self.service = service; self.account = account
         suppliedPushStore = pushStore; suppliedAccessGroup = accessGroup
+        #if os(macOS) && DEBUG
+        fixtureOverride = nil; fixtureOperations = nil
+        #endif
+    }
+    #if os(macOS) && DEBUG
+    package init(fixture: NativeFixtureKeychainScope, pushStore: RemiPushStore, operations: NativeKeychainOperations) {
+        service = NativeIdentityRecordStore.defaultService; account = NativeIdentityRecordStore.defaultAccount
+        suppliedPushStore = pushStore; suppliedAccessGroup = nil
+        fixtureOverride = fixture; fixtureOperations = FixtureIdentityOperations(operations)
+    }
+    #endif
+    private var operations: NativeKeychainOperations {
+        #if os(macOS) && DEBUG
+        return fixtureOperations?.value ?? .system
+        #else
+        return .system
+        #endif
     }
     #if DEBUG
     public func isOwnedTestIdentity(for push: RemiPushStore) -> Bool {
@@ -171,39 +199,48 @@ public struct ClientIdentityStore: Sendable {
             service.hasPrefix("live.yooz.remi.tests.") && UUID(uuidString: account) != nil
     }
     #endif
-    private func context() throws -> (RemiPushStore, String?) {
+    private func context() throws -> (push: RemiPushStore, group: String?, service: String, account: String, legacy: Bool) {
+        #if os(macOS) && DEBUG
+        if let fixture = try fixtureOverride ?? NativeFixtureKeychainScope.selected() {
+            let push = try suppliedPushStore ?? RemiPushStore.configured()
+            guard push.matchesFixture(fixture) else { throw RemiPushError.unavailable }
+            return (push, fixture.identity.accessGroup, fixture.identity.service, fixture.identity.account, false)
+        }
+        #endif
         if let suppliedPushStore {
             #if DEBUG
-            if service.hasPrefix("live.yooz.remi.tests.") { return (suppliedPushStore, suppliedAccessGroup) }
+            if service.hasPrefix("live.yooz.remi.tests.") { return (suppliedPushStore, suppliedAccessGroup, service, account, true) }
             #endif
-            return (suppliedPushStore, try suppliedAccessGroup ?? RemiPushStore.configuredAccessGroup("RemiIdentityAccessGroup"))
+            return (suppliedPushStore, try suppliedAccessGroup ?? RemiPushStore.configuredAccessGroup("RemiIdentityAccessGroup"), service, account, true)
         }
-        return (try RemiPushStore.configured(), try RemiPushStore.configuredAccessGroup("RemiIdentityAccessGroup"))
+        return (try RemiPushStore.configured(), try RemiPushStore.configuredAccessGroup("RemiIdentityAccessGroup"), service, account, true)
     }
     public func loadOrCreate() throws -> ClientIdentity {
-        let (push, group) = try context()
-        let value = try NativeIdentityRecordStore.loadOrCreate(authority: NativePushAuthorityAdapter(push),
-            accessGroup: group, service: service, account: account)
-        return validated(value, push: push, group: group)
+        let context = try context()
+        let value = try NativeIdentityRecordStore.loadOrCreate(authority: NativePushAuthorityAdapter(context.push),
+            accessGroup: context.group, service: context.service, account: context.account, operations: operations, allowLegacyMigration: context.legacy)
+        return validated(value, group: context.group, service: context.service, account: context.account)
     }
     public func load() throws -> ClientIdentity? {
-        let (push, group) = try context()
-        return try NativeIdentityRecordStore.load(authority: NativePushAuthorityAdapter(push),
-            accessGroup: group, service: service, account: account).map { validated($0, push: push, group: group) }
+        let context = try context()
+        return try NativeIdentityRecordStore.load(authority: NativePushAuthorityAdapter(context.push),
+            accessGroup: context.group, service: context.service, account: context.account, operations: operations, allowLegacyMigration: context.legacy)
+            .map { validated($0, group: context.group, service: context.service, account: context.account) }
     }
     /// Cold background launch/load-only path. It never migrates or creates Dpk.
     public func loadCurrent() throws -> ClientIdentity? {
-        let (push, group) = try context()
-        return try NativeIdentityRecordStore.currentRecord(accessGroup: group, service: service, account: account)
-            .map { validated($0, push: push, group: group) }
+        let context = try context()
+        return try NativeIdentityRecordStore.currentRecord(accessGroup: context.group, service: context.service, account: context.account, operations: operations)
+            .map { validated($0, group: context.group, service: context.service, account: context.account) }
     }
-    private func validated(_ value: ClientIdentity, push: RemiPushStore, group: String?) -> ClientIdentity {
+    private func validated(_ value: ClientIdentity, group: String?, service: String, account: String) -> ClientIdentity {
         let expected = value.pushAuthority
         return ClientIdentity(privateKey: value.privateKey, revision: value.revision,
             requiresAppUnlock: value.requiresAppUnlock, validateDurable: {
                 guard let current = try NativeIdentityRecordStore.currentRecord(
-                    accessGroup: group, service: self.service, account: self.account),
+                    accessGroup: group, service: service, account: account, operations: self.operations),
                     current.pushAuthority == expected, !current.requiresAppUnlock else { throw NativeIdentityError.changed }
             })
     }
+
 }

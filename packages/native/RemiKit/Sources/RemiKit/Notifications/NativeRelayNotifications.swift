@@ -46,11 +46,17 @@ public final class NativeRelayNotifications {
 
     @ObservationIgnored private var pushStore: RemiPushStore?
     @ObservationIgnored private var identityStore: ClientIdentityStore?
-    @ObservationIgnored private let preferences: UserDefaults
+    @ObservationIgnored private let preferences: UserDefaults?
     @ObservationIgnored private var actionInFlight = false
     @ObservationIgnored private var backgroundStore: MachineStore?
     #if DEBUG
     @ObservationIgnored private var ownedTesting = false
+    #if os(macOS)
+    @ObservationIgnored private var fixtureValidation: (() throws -> Void)?
+    @ObservationIgnored package var fixtureRequestedForTesting = false
+    @ObservationIgnored package var fixtureEntryProbe: ((String) -> Void)?
+    private var fixtureRequested: Bool { fixtureRequestedForTesting || NativeFixtureKeychainScope.requested }
+    #endif
     @ObservationIgnored private var ownedSession: URLSession?
     @ObservationIgnored private var ownedNotificationAuthorization: Bool?
     @ObservationIgnored private var ownedAPNsEnvironment: String?
@@ -83,8 +89,48 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var permissionTimeout: Task<Void, Never>?
     @ObservationIgnored private var tokenTimeout: Task<Void, Never>?
 
+    #if os(macOS) && DEBUG
+    public nonisolated static func fixtureStartupAllowed() -> Bool {
+        fixtureStartupAllowed(requested: NativeFixtureKeychainScope.requested) {
+            guard try NativeFixtureKeychainScope.selected() != nil else { throw RemiPushError.unavailable }
+        }
+    }
+    package nonisolated static func fixtureStartupAllowed(requested: Bool, validate: () throws -> Void) -> Bool {
+        guard requested else { return true }
+        do { try validate(); return true } catch { return false }
+    }
+
+    package static func fixturePreferences(requested: Bool, validate: () throws -> Void,
+                                           open: () -> UserDefaults?) -> UserDefaults? {
+        if requested {
+            do { try validate() } catch { return nil }
+        }
+        return open()
+    }
+    #endif
+
+    #if os(macOS) && DEBUG
+    private convenience init() {
+        self.init(fixtureRequested: NativeFixtureKeychainScope.requested,
+                  validate: { _ = try NativeFixtureKeychainScope.selected() })
+    }
+    package init(fixtureRequested: Bool, validate: @escaping () throws -> Void) {
+        fixtureValidation = fixtureRequested ? validate : nil
+        preferences = Self.fixturePreferences(requested: fixtureRequested, validate: validate, open: { .standard })
+        guard preferences != nil else {
+            startupError = "The fixture configuration is unavailable."
+            return
+        }
+        initializeConfiguredStores()
+    }
+    #else
     private init() {
         preferences = .standard
+        initializeConfiguredStores()
+    }
+    #endif
+
+    private func initializeConfiguredStores() {
         do {
             let push = try RemiPushStore.configured()
             pushStore = push
@@ -96,7 +142,7 @@ public final class NativeRelayNotifications {
         } catch {
             startupError = "Device identity is unavailable. Open Remi in the foreground to continue."
         }
-        if let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
+        if let preferences, let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
            ["native-debug", "native-release"].contains(namespace) {
             intentKey = "remi.relay.notification-intent.\(namespace)"
             intents = Set((preferences.stringArray(forKey: intentKey) ?? []).prefix(128))
@@ -104,6 +150,18 @@ public final class NativeRelayNotifications {
             pendingRevocations = disabledHosts
         }
     }
+
+    #if os(macOS) && DEBUG
+    package init(fixtureNotificationsForTesting: Void) {
+        preferences = nil
+        fixtureRequestedForTesting = true
+        ownedTesting = true
+    }
+    package func exerciseFixtureRegistrationForTesting() {
+        startAutomaticRegistration()
+        registerWithAPNs()
+    }
+    #endif
 
     #if DEBUG
     /// The actual cold action caller can run against UUID Keychain/SQLite state.
@@ -151,6 +209,7 @@ public final class NativeRelayNotifications {
     /// Called only by an active foreground scene. Existing v2 identities use a
     /// strict read; creation and legacy migration are confined to this boundary.
     public func activate() {
+        guard preferences != nil else { return }
         #if DEBUG
         // Cold owned callers still cannot bootstrap identity or OS configuration.
         guard !ownedTesting || store != nil else { return }
@@ -160,6 +219,9 @@ public final class NativeRelayNotifications {
         lifecycle = UUID()
         if store == nil {
             do {
+                #if os(macOS) && DEBUG
+                try fixtureValidation?()
+                #endif
                 if pushStore == nil {
                     let push = try RemiPushStore.configured()
                     pushStore = push
@@ -199,7 +261,7 @@ public final class NativeRelayNotifications {
                 startupError = "Device identity is unavailable. Remi cannot sign answers with this identity."
             }
         }
-        guard let store else { return }
+        guard let store, let preferences else { return }
         store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         let alreadyStarted = started
         startForegroundStoreIfNeeded()
@@ -256,6 +318,11 @@ public final class NativeRelayNotifications {
     /// Persisted choices are only preferences; existing machine trust and
     /// connection policy remain the authority for each registration.
     public func notificationPreferencesDidChange() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("preferences")
+        #endif
+        guard let preferences else { return }
         store?.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         // A connected direct host should receive the new snapshot on the next
         // bounded refresh rather than waiting for the normal renewal interval.
@@ -268,6 +335,10 @@ public final class NativeRelayNotifications {
 
     /// Local categories share the app/NSE publication lease and preserve secure IDs.
     public func mergeLocalNotificationCategories(_ categories: Set<UNNotificationCategory>) async -> Bool {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return false }
+        fixtureEntryProbe?("categories")
+        #endif
         guard let pushStore else { return false }
         return await withCheckedContinuation { continuation in
             pushStore.mergeNotificationCategories(categories) { continuation.resume(returning: $0) }
@@ -275,6 +346,10 @@ public final class NativeRelayNotifications {
     }
 
     public func enable(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { notice = "Notifications are unavailable in a fixture."; return }
+        fixtureEntryProbe?("enable")
+        #endif
         guard foreground, !enabling, let current = store,
               current.persistableEndpoints.contains(endpoint) else {
             notice = "Finish pairing and open Remi before enabling notifications."
@@ -354,6 +429,10 @@ public final class NativeRelayNotifications {
     }
 
     public func revoke(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("revoke")
+        #endif
         guard let current = store, let host = current.machines.first(where: { $0.endpoint == endpoint })?.id else { return }
         machineWillChange(endpoint)
         disabledHosts.insert(host); pendingRevocations.insert(host)
@@ -383,6 +462,10 @@ public final class NativeRelayNotifications {
     }
 
     public func acceptPushToken(_ token: Data) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("token")
+        #endif
         guard !token.isEmpty, token.count <= 256 else { finishToken(nil); return }
         latestToken = token
         finishToken(token)
@@ -415,6 +498,10 @@ public final class NativeRelayNotifications {
     }
 
     public func pushRegistrationFailed() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("failure")
+        #endif
         finishToken(nil)
         if enabling { notice = "APNs registration failed. Try enabling notifications again." }
     }
@@ -422,6 +509,10 @@ public final class NativeRelayNotifications {
     /// Default taps reopen the original capsule. Stale action identifiers and
     /// malformed v2 markers are consumed by delegates and never routed directly.
     public func openDefaultTap(carrier: Data?) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("tap")
+        #endif
         let original = carrier ?? Data()
         guard foreground, let store else { pendingCarrier = original; return }
         presentOriginalCarrier(original, in: store)
@@ -446,6 +537,10 @@ public final class NativeRelayNotifications {
     /// boundary. Shared verification supplies an immutable signed-choice context.
     /// No UI card, NSE flag, outer route or saved preference grants authority.
     public func receiveAction(_ delivery: NativeRelayActionDelivery) async -> RelayNotificationAnswerOutcome {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return .refused }
+        fixtureEntryProbe?("delivery")
+        #endif
         guard let carrier = delivery.carrier,
               let value = try? JSONSerialization.jsonObject(with: carrier) else {
             lastBackgroundActionOutcome = .refused
@@ -461,6 +556,10 @@ public final class NativeRelayNotifications {
     }
 
     public func receiveAction(content: UNNotificationContent, identifier: String) async -> RelayNotificationAnswerOutcome {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return .refused }
+        fixtureEntryProbe?("action")
+        #endif
         guard !actionInFlight else { return .busy }
         actionInFlight = true
         defer {
@@ -524,8 +623,28 @@ public final class NativeRelayNotifications {
         return data
     }
 
+    #if os(macOS) && DEBUG
+    package nonisolated static func fixturePresentation(requested: Bool, proceed: () -> Bool) -> Bool {
+        guard !requested else { return false }
+        return proceed()
+    }
+    package nonisolated static func fixtureDismiss(requested: Bool, proceed: () -> Void) -> Bool {
+        guard !requested else { return false }
+        proceed(); return true
+    }
+    #endif
+
     /// No Dpk read or creation is needed for either presentation or quiet dismiss.
     public nonisolated static func allowsPresentation(_ content: UNNotificationContent) -> Bool {
+        #if os(macOS) && DEBUG
+        return fixturePresentation(requested: NativeFixtureKeychainScope.requested) {
+            configuredPresentation(content)
+        }
+        #else
+        return configuredPresentation(content)
+        #endif
+    }
+    private nonisolated static func configuredPresentation(_ content: UNNotificationContent) -> Bool {
         guard content.userInfo["remiPush"] != nil,
               let push = try? RemiPushStore.configured() else { return false }
         let preferences = NativeNotificationPreferences.read(from: .standard)
@@ -534,6 +653,15 @@ public final class NativeRelayNotifications {
     }
 
     public nonisolated static func receiveDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {
+        #if os(macOS) && DEBUG
+        guard fixtureDismiss(requested: NativeFixtureKeychainScope.requested, proceed: {
+            configuredDismiss(carrier: carrier, completion: completion)
+        }) else { completion(nil); return }
+        #else
+        configuredDismiss(carrier: carrier, completion: completion)
+        #endif
+    }
+    private nonisolated static func configuredDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {
         guard let carrier, let push = try? RemiPushStore.configured() else { completion(nil); return }
         push.receiveDismiss(carrier: carrier, completion: completion)
     }
@@ -552,16 +680,20 @@ public final class NativeRelayNotifications {
         enabling = false
     }
     private func saveIntents() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(intents.sorted(), forKey: intentKey)
     }
     private func saveDisabledHosts() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(disabledHosts.sorted(), forKey: intentKey + ".disabled")
     }
 
     /// Polls readiness without opening another foreground route. Only actual app use renews.
     private func startAutomaticRegistration() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("automatic")
+        #endif
         automaticTask?.cancel()
         automaticTask = Task { [weak self] in
             while let self, self.foreground, !Task.isCancelled {
@@ -608,6 +740,7 @@ public final class NativeRelayNotifications {
         }
     }
     private func clientID() -> String {
+        guard let preferences else { return UUID().uuidString.lowercased() }
         let key = "remi.native.client-id"
         if let value = preferences.string(forKey: key) { return value }
         let value = UUID().uuidString.lowercased()
@@ -620,6 +753,10 @@ public final class NativeRelayNotifications {
         store.start()
     }
     private func registerWithAPNs(force: Bool = false) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("apns")
+        #endif
         guard force || Date().timeIntervalSince(lastAPNsRegistration ?? .distantPast) >= 30 else { return }
         lastAPNsRegistration = Date()
         #if DEBUG
