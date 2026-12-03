@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createHelloAck, generateId } from '@remi/shared';
 import type { ProfileUsageResponseMessage } from '@remi/shared/protocol.ts';
-import { ProfileUsageState, isUsageWarningTap, routeNotificationTap } from '../../src/lib/profile-usage';
+import { ProfileUsageState, isUsageWarningTap, routeNotificationTap, usageConnectionLabel } from '../../src/lib/profile-usage';
 import { foregroundNotificationTap, foregroundUsageMarker } from '../../src/lib/notifications';
 
 test('capability, pairing, replacement, disconnect and reconnect', () => {
@@ -173,4 +173,14 @@ test('usage warning docs describe the shipped registration routes', () => {
     expect(content).toContain('native receiver (A3)');
     expect(content).not.toContain('No shipped client sends `usageWarning` yet');
   }
+});
+
+test('older machine hello uses the host label and never a relay key', () => {
+  const state = new ProfileUsageState(() => true, () => {});
+  const ack = createHelloAck('old', null);
+  state.hello('192.0.2.1:18900', ack, usageConnectionLabel('direct', 'ws://studio.example:18900/ws?private=ignored', '192.0.2.1:18900'));
+  state.hello('relay:public-key', ack, usageConnectionLabel('relay', null, 'relay:public-key'));
+  expect(state.views().map((view) => view.label)).toEqual(['studio.example', 'Relay machine']);
+  const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
+  expect(app).toContain('usageConnectionLabel(connectionModeRef.current');
 });

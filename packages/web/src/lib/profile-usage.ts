@@ -245,3 +245,12 @@ export function routeNotificationTap(
   if (isUsageWarningTap(data)) openUsage();
   else if (typeof data === 'object' && data !== null && 'sessionId' in data && typeof data.sessionId === 'string') selectSession(data.sessionId);
 }
+
+/** Use the connection's displayed host, never a relay public key or URL path. */
+export function usageConnectionLabel(mode: 'direct' | 'relay' | null | undefined, url: string | null | undefined, connectionId: string): string {
+  if (mode === 'relay' || connectionId.startsWith('relay:')) return 'Relay machine';
+  if (url) {
+    try { return new URL(url).hostname; } catch { /* fall back to the connection's host */ }
+  }
+  return connectionId.replace(/:\d+$/, '') || 'Machine';
+}

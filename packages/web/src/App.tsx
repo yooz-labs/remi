@@ -43,7 +43,7 @@ import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
 import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
-import { ProfileUsageState, routeNotificationTap } from '@/lib/profile-usage';
+import { ProfileUsageState, routeNotificationTap, usageConnectionLabel } from '@/lib/profile-usage';
 import { relayAnswerDirect } from '@/lib/push-answer-relay';
 import {
   FOLLOW_WINDOW_MS,
@@ -585,7 +585,7 @@ function App() {
           helloUsageRegistration(usageCapabilitiesRef.current.get(connectionId), supported, deviceTokenRef.current, pushPrefsRef.current,
             (token, prefs) => { usageSendRef.current(connectionId, createRegisterDeviceToken(token, 'ios', prefs)); });
           usageCapabilitiesRef.current.set(connectionId, supported);
-          usageRef.current?.hello(connectionId, message, connectionId);
+          usageRef.current?.hello(connectionId, message, usageConnectionLabel(connectionModeRef.current?.(connectionId), directConnectionUrlRef.current?.(connectionId), connectionId));
         }
         const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
         const sessionProfilesEnabled = hubSupport(message, ['session_profiles']).supported;
