@@ -71,11 +71,19 @@ struct DirectConnectionDeadlineTests {
         #expect(await states.values.contains(.rejected(reason: "A secure connection can only use a wss:// address.")))
         #expect(await !states.values.contains { if case .reachabilityFailed = $0 { return true }; return false })
         await connection.stop()
-        for code in [URLError.Code.serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .secureConnectionFailed,
-                     .serverCertificateHasBadDate] {
-            #expect(RemiConnection.secureTransportRejectionDescription(URLError(code)) != nil)
+        // Certificate verdicts (-1201 to -1206) and the ATS refusal (-1022) are terminal.
+        for code in [URLError.Code.serverCertificateHasBadDate, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                     .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired,
+                     .appTransportSecurityRequiresSecureConnection] {
+            #expect(RemiConnection.secureTransportRejectionDescription(URLError(code)) != nil, "\(code.rawValue)")
             #expect(!RemiConnection.isDirectReachabilityFailure(URLError(code)))
         }
+        // -1200 is a TLS handshake that did not complete: retried on the same URL with its own text.
+        #expect(RemiConnection.secureTransportRejectionDescription(URLError(.secureConnectionFailed)) == nil)
+        #expect(RemiConnection.isSecureNegotiationFailure(URLError(.secureConnectionFailed)))
+        #expect(!RemiConnection.isSecureNegotiationFailure(URLError(.serverCertificateUntrusted)))
+        // Cancellation (our own close, a deadline) is never a trust verdict.
+        #expect(RemiConnection.secureTransportRejectionDescription(URLError(.cancelled)) == nil)
         #expect(RemiConnection.secureTransportRejectionDescription(URLError(.cannotConnectToHost)) == nil)
         #expect(RemiConnectionConfiguration(url: try #require(URL(string: "wss://relay.example.test/ws")), clientVersion: "t",
             clientId: "t", relayPin: try RelayMachinePin(relayURL: "wss://relay.example.test",

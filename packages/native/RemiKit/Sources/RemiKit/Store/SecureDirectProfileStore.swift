@@ -130,7 +130,7 @@ public struct SecureDirectProfileStore: Sendable {
     static let notReconciledMessage = "Saved secure connections have not been read. Secure machines cannot be added until they are."
     static let duplicateMessage = "This machine is already saved as another secure connection. Forget one of them."
     static let unsignedMessage = "The secure machine answered without signed authentication. Remi did not use this connection."
-    static let unreachableMessage = "Remi could not reach this machine's secure address. Check that it is running with TLS, then use Retry connection. Remi does not fall back to an unencrypted route."
+    static let unreachableMessage = "Remi could not reach this machine's secure address and keeps retrying it. Check that the machine is running with TLS. Remi does not fall back to an unencrypted route."
 
     static func duplicateAddressMessage(_ name: String) -> String {
         "This address is already saved as the secure connection \u{201C}\(name)\u{201D}. Use Retry connection on it, or Forget it before adding it again."

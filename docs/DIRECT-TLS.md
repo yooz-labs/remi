@@ -86,7 +86,9 @@ address may be typed with or without brackets; zone IDs are refused.
 - Session daemons are reached at the same host with `wss://` and must present
   the same machine key.
 - There is no fallback: a certificate, hostname or authentication failure stops
-  the entry, and an unreachable address leaves it unavailable until Retry. No
+  the entry until Retry. An unreachable address, a dropped connection or a TLS
+  handshake that does not complete is retried automatically on the same
+  `wss://` address, with the entry shown as unavailable meanwhile. No
   discovery, recovery probe or relay is used for a secure entry.
 - Secure entries are saved in their own private file in the app container, never
   in the settings older app versions read. If that file cannot be read (damaged,

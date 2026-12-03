@@ -462,6 +462,8 @@ public final class MachineStore {
     var ownedParentRoutes: [MachineEndpoint: MachineEndpoint] { parentByConnection }
     var ownedTerminalRootIDs: [String] { terminalRootStates.keys.map(\.id).sorted() }
     var ownedApprovalPollCount: Int { approvalPollTasks.count }
+    /// Every endpoint this Store opened a connection to, in order (owned tests only).
+    @ObservationIgnored private(set) var ownedDialedEndpoints: [MachineEndpoint] = []
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
     public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
@@ -2799,6 +2801,7 @@ public final class MachineStore {
         }
         connections[endpoint] = connection
         #if DEBUG
+        ownedDialedEndpoints.append(endpoint)
         let session = ownedTestSession
         let beforeChildSignature = ownedBeforeChildSignature
         #endif
@@ -3028,12 +3031,12 @@ public final class MachineStore {
         connectedRoutes.remove(endpoint)
         failedDirectRoutes.insert(endpoint)
         if machines[machineIndex].isSecureProfile {
-            // No fallback: a secure profile has one secure route and no recovery probe (#1641).
-            if machines[machineIndex].status != .connected || machines[machineIndex].endpoint.id == endpoint.id {
-                retireProfileConnections(machineIndex: machineIndex,
-                    reason: "The connection was lost. Delivery may be uncertain; check the session before trying again.")
-                machines[machineIndex].status = .unavailable(reason: SecureDirectProfileStore.unreachableMessage)
-            }
+            // The connection keeps retrying the same wss:// URL with backoff and its states set the
+            // status; a later signed Hello reconnects. No fallback: no other route, discovery,
+            // recovery probe or relay is tried for a secure profile (#1641).
+            let tls = connections[endpoint]?.secureNegotiation.value == true
+            machines[machineIndex].status = .unavailable(reason: tls
+                ? RemiConnection.secureNegotiationDescription : SecureDirectProfileStore.unreachableMessage)
             return
         }
         if machines[machineIndex].durableMachinePublicKey != nil {

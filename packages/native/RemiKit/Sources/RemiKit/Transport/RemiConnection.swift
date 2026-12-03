@@ -33,6 +33,15 @@ final class DirectParentHelloFence: @unchecked Sendable {
     }
 }
 
+/// Set while a secure socket's latest failure was a TLS handshake that did not complete, so the
+/// Store can say so while the connection keeps retrying the same `wss://` URL (#1641).
+final class SecureNegotiationNote: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+    func set(_ value: Bool) { lock.lock(); failed = value; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return failed }
+}
+
 /// A callback can be constructed before its connection, but is bound before start.
 final class DirectParentHelloReference: @unchecked Sendable {
     private let lock = NSLock()
@@ -230,6 +239,7 @@ public actor RemiConnection {
     /// Shared with the owning Store or adoption bridge. Socket transitions
     /// update it inside this actor before callbacks can be queued or delayed.
     nonisolated let directParentHelloFence = DirectParentHelloFence()
+    nonisolated let secureNegotiation = SecureNegotiationNote()
 
     private var configuration: RemiConnectionConfiguration
     private nonisolated let expectedMachineID: String?
@@ -620,6 +630,11 @@ public actor RemiConnection {
                     ))
                     return
                 }
+                // A TLS handshake that did not complete is retried on the same wss:// URL, like an
+                // unreachable address; it is never a reason to try another transport.
+                let secureRetry = configuration.secureTransport && directFailure == nil
+                    && Self.isSecureNegotiationFailure(error)
+                if secureRetry { secureNegotiation.set(true) }
                 if configuration.secureTransport, directFailure == nil,
                    let reason = Self.secureTransportRejectionDescription(error) {
                     // Trust, hostname and signed-admission failures are terminal for a secure
@@ -663,7 +678,7 @@ public actor RemiConnection {
                         return
                     }
                 }
-                if configuration.relayPin == nil && !Self.shouldRetryDirectFailure(
+                if configuration.relayPin == nil && !secureRetry && !Self.shouldRetryDirectFailure(
                     error: error, deadlineUnreachable: directFailure == .unreachable, wasAdmitted: wasAdmitted
                 ) {
                     shouldRun = false
@@ -798,7 +813,9 @@ public actor RemiConnection {
                challenge.serverPublicKey != expected {
                 shouldRun = false
                 closeSocket()
-                transition(to: .rejected(reason: configuration.directRetryPolicy == .recoveryProbe
+                transition(to: .rejected(reason: configuration.secureTransport
+                    ? Self.secureKeyMismatchDescription
+                    : configuration.directRetryPolicy == .recoveryProbe
                     ? "The endpoint public key does not match the saved machine identity."
                     : "The daemon public key does not match the scanned pairing code."))
                 return
@@ -877,6 +894,7 @@ public actor RemiConnection {
                 learnedDirectServerPublicKey = authenticatedServerPublicKey.base64EncodedString()
             }
             applicationAdmitted = true
+            secureNegotiation.set(false)
             if configuration.relayPin != nil { relayAdmittedAt = .now }
             directDeadline?.cancel()
             directDeadline = nil
@@ -1292,8 +1310,18 @@ public actor RemiConnection {
         type.hasPrefix("session_terminal_") || type.hasPrefix("file_fetch_")
     }
 
-    /// A secure socket's failures that are not reachability: certificate trust and hostname,
-    /// TLS negotiation, a plain URL and an unsigned Hello.
+    static let secureKeyMismatchDescription = "The machine's public key does not match the key this secure connection expects. Remi did not sign in."
+    static let secureNegotiationDescription = "The machine's secure address did not complete a TLS handshake. Remi keeps retrying it and never falls back to an unencrypted route."
+
+    /// -1200: TLS did not complete (for example a plaintext listener, or a reset during the
+    /// handshake). Retried on the same URL; not a certificate verdict.
+    static func isSecureNegotiationFailure(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSURLErrorDomain && error.code == URLError.secureConnectionFailed.rawValue
+    }
+
+    /// A secure socket's terminal refusals: a certificate verdict (-1201 to -1206), the ATS
+    /// refusal (-1022), a plain URL and an unsigned Hello. Cancellation and -1200 are not here.
     static func secureTransportRejectionDescription(_ error: any Error) -> String? {
         if let error = error as? RemiConnectionError {
             switch error {
@@ -1304,11 +1332,11 @@ public actor RemiConnection {
         }
         let error = error as NSError
         guard error.domain == NSURLErrorDomain else { return nil }
-        let trust: [URLError.Code] = [.secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+        let trust: [URLError.Code] = [.serverCertificateHasBadDate, .serverCertificateUntrusted,
             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
-            .clientCertificateRequired, .cancelled, .appTransportSecurityRequiresSecureConnection]
+            .clientCertificateRequired, .appTransportSecurityRequiresSecureConnection]
         guard trust.contains(URLError.Code(rawValue: error.code)) else { return nil }
-        return "The machine's certificate is not trusted for this address, or TLS failed. Remi did not connect and does not fall back to an unencrypted route."
+        return "The machine's certificate is not trusted for this address. Remi did not connect and does not fall back to an unencrypted route."
     }
 
     static func isDirectReachabilityFailure(_ error: any Error) -> Bool {

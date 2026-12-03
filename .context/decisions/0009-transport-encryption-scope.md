@@ -50,9 +50,12 @@ Owner decisions J1 and J10 settle its shape.
   present a trusted certificate for the name therefore depends on system trust
   alone.
 - **No downgrade or fallback.** A secure profile never dials `ws://`, a relay, a
-  discovered address or a recovery probe. A trust, hostname or signed-admission
-  failure ends the attempt; a reachability failure leaves the machine
-  unavailable until the person retries. Session daemons the hub names inherit
+  discovered address or a recovery probe. A certificate verdict (URL errors
+  -1201 to -1206), the ATS refusal (-1022), a key mismatch or an unsigned Hello
+  ends the attempt. An unreachable address, a dropped connection or a TLS
+  handshake that did not complete (-1200) is retried by the same connection
+  against the same `wss://` URL with backoff, and the machine shows as
+  unavailable until a signed Hello succeeds again. Session daemons the hub names inherit
   the root's scheme, host and authenticated full machine key, and a child that
   presents a different key is refused before any signature.
 - **Eligibility is evidence only.** `MachineStore.secureDirectAdmission`
