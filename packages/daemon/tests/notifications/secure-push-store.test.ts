@@ -5,8 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { type SecurePushRegistration, createIdentity, relayV2 } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { sanitizePushPreferences, wantsPush } from '../../src/notifications/push-preferences.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
+import { normalizeSecureRegistration } from '../../src/storage/secure-push-subscriptions.ts';
 
 let directory: string;
 let trust: IdentityStore;
@@ -360,3 +362,30 @@ test('secure subscription: actual revoke in another process cannot interleave wi
   expect(fs.existsSync(finished)).toBe(true);
   expect(subscriptions.withCurrentSubscription(snapshot, () => 'late')).toBeNull();
 }, 10000);
+
+test('old subscriptions reload with existing kinds and explicit usage preference survives reenrollment', async () => {
+  const { authority, registration } = await recipient();
+  expect(() =>
+    normalizeSecureRegistration({
+      ...registration,
+      pushPrefs: { usageWarning: 'false' },
+    }),
+  ).toThrow('INVALID_SUBSCRIPTION');
+  for (const prefs of [undefined, true, false]) {
+    expect(
+      await subscriptions.register(authority, {
+        ...registration,
+        ...(prefs !== undefined && { pushPrefs: { usageWarning: prefs } }),
+      }),
+    ).toMatchObject({ success: true });
+    const keys = Object.keys(state().file.subscriptions[0]?.['pushPrefs'] as object);
+    expect(keys).toHaveLength(prefs === undefined ? 4 : 5);
+    const [entry] = new SecurePushStore(directory, trust).listCurrent();
+    if (!entry) throw new Error('missing subscription after reload');
+    const device = { pushPrefs: sanitizePushPreferences(entry.pushPrefs) };
+    expect(wantsPush(device, 'usage_warning')).toBe(prefs === true);
+    expect(wantsPush(device, 'turn_failed')).toBe(true);
+    expect(wantsPush(device, 'question')).toBe(true);
+    expect(entry.pushPrefs?.usageWarning).toBe(prefs);
+  }
+});

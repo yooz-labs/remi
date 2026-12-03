@@ -332,3 +332,24 @@ describe('tokensWanting', () => {
     expect(tokensWanting(map.values(), 'question').map((e) => e.token)).toEqual(['a']);
   });
 });
+
+test('usage warnings require a literal explicit true while all older defaults survive', () => {
+  for (const input of [undefined, {}, { usageWarning: 'true' as unknown as boolean }]) {
+    const prefs = sanitizePushPreferences(input);
+    expect(wantsPush(entry('owned', prefs), 'usage_warning')).toBe(false);
+    for (const kind of [
+      'question',
+      'turn_complete',
+      'harness_denied',
+      'turn_failed',
+      'dismiss',
+    ] as const)
+      expect(wantsPush(entry('owned', prefs), kind)).toBe(true);
+  }
+  for (const usageWarning of [true, false]) {
+    const prefs = sanitizePushPreferences({ usageWarning, turnFailed: false });
+    expect(prefs.usageWarning).toBe(usageWarning);
+    expect(wantsPush(entry('owned', prefs), 'usage_warning')).toBe(usageWarning);
+    expect(wantsPush(entry('owned', prefs), 'turn_failed')).toBe(false);
+  }
+});

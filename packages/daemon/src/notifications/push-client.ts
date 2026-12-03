@@ -101,6 +101,7 @@ export type PushKind =
    *  similar; Claude Code's `StopFailure`, #1153), never a card: nothing
    *  waits for an answer. */
   | 'turn_failed'
+  | 'usage_warning'
   | 'dismiss';
 
 /** Options for sendPushTrigger */

@@ -22,6 +22,7 @@ export interface Profile {
   readonly claude?: ProfileHarness;
   readonly codex?: ProfileHarness;
   readonly revision: string;
+  readonly thresholds?: { readonly warn: number; readonly offer: number };
 }
 export type Profiles =
   | {
@@ -37,7 +38,15 @@ export type Profiles =
       readonly notices: readonly string[];
     };
 
-const LATER = new Set(['warn_percent', 'offer_percent', 'continuation_target']);
+export const DEFAULT_USAGE_THRESHOLDS = Object.freeze({ warn: 90, offer: 95 });
+const LATER = new Set(['continuation_target']);
+
+function usageThreshold(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 50 || value > 99)
+    throw new Error(`${key}: expected an integer from 50 through 99`);
+  return value;
+}
 const PROFILE_KEYS = new Set([
   'label',
   'remote_visible',
@@ -48,6 +57,8 @@ const PROFILE_KEYS = new Set([
   'env',
   'claude',
   'codex',
+  'warn_percent',
+  'offer_percent',
   ...LATER,
 ]);
 const CREDENTIAL_NAME = /(API_KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE_KEY)/i;
@@ -348,6 +359,18 @@ export function parseProfiles(raw: unknown): Profiles {
         label: p['label'] as string,
         remoteVisible,
         remoteSelectable,
+        thresholds: {
+          warn: usageThreshold(
+            p['warn_percent'],
+            `${prefix}.warn_percent`,
+            DEFAULT_USAGE_THRESHOLDS.warn,
+          ),
+          offer: usageThreshold(
+            p['offer_percent'],
+            `${prefix}.offer_percent`,
+            DEFAULT_USAGE_THRESHOLDS.offer,
+          ),
+        },
         ...(harness ? { harness } : {}),
         args,
         folders: dirs,

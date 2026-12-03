@@ -1,0 +1,19 @@
+{
+  "type": "profile_usage_update",
+  "id": "22222222-aaaa-4aaa-aaaa-222222222222",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "profiles": [
+    {
+      "id": "default",
+      "label": "Default sign-in",
+      "refreshSource": null,
+      "billing": "unknown",
+      "windows": [],
+      "ordinaryUsageAllowed": null,
+      "thresholds": {
+        "warn": 90,
+        "offer": 95
+      }
+    }
+  ]
+}

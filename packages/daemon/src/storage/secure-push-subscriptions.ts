@@ -17,13 +17,16 @@ export interface StoredSecurePushSubscription extends SecurePushRegistration {
   readonly authorizationEpoch: string;
   readonly enrollmentEpoch: string;
   readonly subscriptionEpoch: string;
-  readonly pushPrefs: Required<PushPreferences>;
+  readonly pushPrefs: StoredPushPreferences;
   /** Missing only on pre-lease records, migrated under the store lock (#1272). */
   readonly lastSeenAt?: number;
   /** Monotonic expiry; changing the clock/config cannot revive an old epoch (#1272). */
   readonly leaseExpired?: true;
 }
-const PREFS = ['questions', 'turnComplete', 'harnessDenied', 'turnFailed'] as const;
+type StoredPushPreferences = Required<Omit<PushPreferences, 'usageWarning'>> &
+  Pick<PushPreferences, 'usageWarning'>;
+const OLD_PREFS = ['questions', 'turnComplete', 'harnessDenied', 'turnFailed'] as const;
+const PREFS = [...OLD_PREFS, 'usageWarning'] as const;
 const REGISTRATION = ['token', 'environment', 'pushPublicKey', 'keyVersion', 'pushPrefs'];
 const STORED = [
   ...REGISTRATION,
@@ -41,7 +44,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 export function normalizeSecureRegistration(
   value: unknown,
-): SecurePushRegistration & { readonly pushPrefs: Required<PushPreferences> } {
+): SecurePushRegistration & { readonly pushPrefs: StoredPushPreferences } {
   if (
     !record(value) ||
     Object.keys(value).some((key) => !REGISTRATION.includes(key)) ||
@@ -75,6 +78,8 @@ export function normalizeSecureRegistration(
     harnessDenied:
       record(given) && 'harnessDenied' in given ? (given['harnessDenied'] as boolean) : true,
     turnFailed: record(given) && 'turnFailed' in given ? (given['turnFailed'] as boolean) : true,
+    ...(record(given) &&
+      typeof given['usageWarning'] === 'boolean' && { usageWarning: given['usageWarning'] }),
   };
   return Object.freeze({
     token: value['token'],
@@ -104,6 +109,7 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
     )
       throw new Error('format');
     const seen = new Set<string>();
+    const subscriptions: StoredSecurePushSubscription[] = [];
     for (const item of value['subscriptions']) {
       if (
         !record(item) ||
@@ -132,7 +138,7 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
         createHash('sha256').update(publicKey).digest('hex').slice(0, 16) !== item['fingerprint']
       )
         throw new Error('format');
-      normalizeSecureRegistration({
+      const registration = normalizeSecureRegistration({
         token: item['token'],
         environment: item['environment'],
         pushPublicKey: item['pushPublicKey'],
@@ -141,12 +147,14 @@ export function readSecurePushSubscriptions(directory: string): StoredSecurePush
       });
       if (
         !record(item['pushPrefs']) ||
-        Object.keys(item['pushPrefs']).sort().join(',') !== [...PREFS].sort().join(',')
+        ![...OLD_PREFS].every((key) => Object.hasOwn(item['pushPrefs'] as object, key)) ||
+        Object.keys(item['pushPrefs']).length > PREFS.length
       )
         throw new Error('format');
       seen.add(item['publicKey']);
+      subscriptions.push({ ...item, ...registration } as StoredSecurePushSubscription);
     }
-    return value['subscriptions'] as StoredSecurePushSubscription[];
+    return subscriptions;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error('SECURE_PUSH_STORE_ERROR');

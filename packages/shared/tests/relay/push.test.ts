@@ -590,3 +590,44 @@ test('whole signed inner measures multibyte UTF8 exactly at2048 and refuses2049 
   expect(larger.length).toBe(exact.length + 1);
   expect(codeOfSync(() => r.encodeSignedPushContent(content, larger, sig))).toBe('OVERSIZE');
 });
+
+test('usage warnings use the additive alert kind byte and remain sessionless and informational', async () => {
+  const { machine, recipient, content } = await context();
+  const warning = {
+    type: 'informational',
+    actionable: false,
+    sessionId: null,
+    title: 'Work: usage warning',
+    body: 'Codex 5-hour window 97% used',
+  } as const;
+  expect(r.PUSH_KIND_BYTE).toEqual({
+    question: 1,
+    turn_complete: 2,
+    subagent_alert: 3,
+    harness_denied: 4,
+    turn_failed: 5,
+    dismiss: 6,
+    usage_warning: 7,
+  });
+  expect(r.pushClassOf('usage_warning')).toBe('alert');
+  const metadata = { ...content, kind: 'usage_warning' as const, revision: 8 };
+  const sealed = await r.sealPushContent(machine, metadata, warning, r.systemRandom);
+  const opened = await r.openPushContent(
+    recipient,
+    {
+      v: 2,
+      rid: content.rid,
+      collapseId: content.collapseId,
+      sealed: r.b64u(sealed),
+    },
+    {
+      machinePublicKey: content.machinePublicKey,
+      devicePublicKey: content.devicePublicKey,
+      pushPublicKey: content.pushPublicKey,
+      keyVersion: content.keyVersion,
+    },
+    1001,
+  );
+  expect(opened.payload).toEqual(warning);
+  expect(opened.content).toMatchObject({ kind: 'usage_warning', revision: 8 });
+});

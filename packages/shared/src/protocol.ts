@@ -1,3 +1,4 @@
+import { validateProfileLabel } from './profile-label.ts';
 /**
  * Messaging protocol for Remi.
  *
@@ -237,6 +238,10 @@ export interface ProtocolMessageMap {
   recent_repositories_response: RecentRepositoriesResponseMessage;
   session_profiles_request: SessionProfilesRequestMessage;
   session_profiles_response: SessionProfilesResponseMessage;
+  profile_usage_request: ProfileUsageRequestMessage;
+  profile_usage_refresh_request: ProfileUsageRefreshRequestMessage;
+  profile_usage_response: ProfileUsageResponseMessage;
+  profile_usage_update: ProfileUsageUpdateMessage;
   transcript_content: TranscriptContentMessage;
   transcript_load_request: TranscriptLoadRequestMessage;
   transcript_load_complete: TranscriptLoadCompleteMessage;
@@ -404,6 +409,10 @@ export const MESSAGE_DIRECTION = {
   recent_repositories_response: 'd2c',
   session_profiles_request: 'c2d',
   session_profiles_response: 'd2c',
+  profile_usage_request: 'c2d',
+  profile_usage_refresh_request: 'c2d',
+  profile_usage_response: 'd2c',
+  profile_usage_update: 'd2c',
   transcript_content: 'd2c',
   transcript_load_request: 'c2d',
   transcript_load_complete: 'd2c',
@@ -1111,6 +1120,79 @@ export interface SessionProfilesResponseMessage {
   readonly refused?: 'directory_invalid' | 'profiles_invalid' | undefined;
 }
 
+export const PROFILE_USAGE_OUTCOMES = [
+  'refreshed',
+  'reread',
+  'too_soon',
+  'no_live_session',
+  'not_applicable',
+  'timeout',
+  'error',
+] as const;
+export type ProfileUsageOutcome = (typeof PROFILE_USAGE_OUTCOMES)[number];
+export interface ProfileUsageWindow {
+  readonly id: string;
+  readonly lengthMinutes?: number;
+  readonly usedPercent?: number;
+  readonly resetsAt?: number;
+  readonly source: 'claude' | 'codex';
+  readonly observedAt: number;
+}
+export interface ProfileUsageRow {
+  readonly id: string;
+  readonly label: string;
+  readonly refreshSource: 'claude' | 'codex' | null;
+  readonly billing: 'subscription' | 'api_key' | 'unknown' | 'unreported';
+  readonly windows: readonly ProfileUsageWindow[];
+  readonly buckets?: readonly {
+    readonly id: string;
+    readonly windows: readonly ProfileUsageWindow[];
+  }[];
+  readonly ordinaryUsageAllowed?: boolean | null;
+  readonly limitReached?: string | null;
+  readonly plan?: string;
+  readonly planDeclared?: 'subscription';
+  readonly sameAccountAs?: readonly string[];
+  readonly sameAccount?: boolean;
+  readonly accountChangedAt?: number;
+  readonly refreshedAt?: number;
+  readonly thresholds: { readonly warn: number; readonly offer: number };
+}
+export interface ProfileUsageRequestMessage {
+  readonly type: 'profile_usage_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+}
+export interface ProfileUsageRefreshRequestMessage {
+  readonly type: 'profile_usage_refresh_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly profileId: string;
+}
+export interface ProfileUsageResponseMessage {
+  readonly type: 'profile_usage_response';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly profiles: readonly ProfileUsageRow[];
+  readonly refresh?: { readonly id: string; readonly outcome: ProfileUsageOutcome };
+}
+export interface ProfileUsageUpdateMessage {
+  readonly type: 'profile_usage_update';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly profiles: readonly ProfileUsageRow[];
+}
+
+export function createProfileUsageRequest(): ProfileUsageRequestMessage {
+  return { type: 'profile_usage_request', id: generateId(), timestamp: now() };
+}
+export function createProfileUsageRefreshRequest(
+  profileId: string,
+): ProfileUsageRefreshRequestMessage {
+  return { type: 'profile_usage_refresh_request', id: generateId(), timestamp: now(), profileId };
+}
+
 /**
  * One atomic rotation event (#438): the PTY's bound Claude session rotated —
  * the user ran `/clear` or `/resume` inside the PTY, starting a NEW transcript
@@ -1550,6 +1632,7 @@ export interface PushPreferences {
    *  Informational: nothing to answer. Defaults ON, and
    *  `notifications.on_turn_complete = false` does not mute it. */
   readonly turnFailed?: boolean;
+  readonly usageWarning?: boolean;
 }
 
 /** Register a device token for push notifications */
@@ -1759,6 +1842,13 @@ export function deserialize(data: string): ProtocolMessage | null {
     if (!isValidMessage(parsed)) {
       return null;
     }
+    if (
+      parsed.type === 'profile_usage_request' ||
+      parsed.type === 'profile_usage_refresh_request' ||
+      parsed.type === 'profile_usage_response' ||
+      parsed.type === 'profile_usage_update'
+    )
+      return decodeProfileUsage(parsed);
     return parsed;
   } catch {
     return null;
@@ -1805,6 +1895,182 @@ export function hasUniqueRootType(data: string): boolean {
  * test in `packages/shared/tests/protocol-registry.test.ts`: if this ever
  * drops a type, `deserialize` silently returns `null` for it repo-wide.
  */
+const usageUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const usageId = /^(?=.*[a-z])[a-z0-9][a-z0-9-]{0,31}$/;
+const usageWindowId = /^(claude|codex):[a-zA-Z0-9_.:-]{1,82}$/;
+const usageBucketId = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const usageRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const usageNumber = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= Number.MAX_SAFE_INTEGER;
+const usageInteger = (value: unknown): value is number =>
+  usageNumber(value) && Number.isSafeInteger(value);
+const usageToken = (value: unknown, expression: RegExp): value is string =>
+  typeof value === 'string' && expression.test(value);
+const usagePlans = new Set([
+  'free',
+  'go',
+  'plus',
+  'pro',
+  'prolite',
+  'promax',
+  'team',
+  'self_serve_business_prolite',
+  'self_serve_business_usage_based',
+  'business',
+  'ent26',
+  'enterprise_cbp_automation',
+  'enterprise_cbp_usage_based',
+  'enterprise',
+  'edu',
+  'edu_plus',
+  'edu_pro',
+  'sci',
+  'sci_plus',
+  'unknown',
+]);
+const usageReached = new Set([
+  'rate_limit_reached',
+  'workspace_owner_credits_depleted',
+  'workspace_member_credits_depleted',
+  'workspace_owner_usage_limit_reached',
+  'workspace_member_usage_limit_reached',
+]);
+
+function decodeUsageWindow(value: unknown): ProfileUsageWindow | undefined {
+  if (!usageRecord(value)) return;
+  const { id, source, observedAt, usedPercent, lengthMinutes, resetsAt } = value;
+  if (
+    !usageToken(id, usageWindowId) ||
+    (source !== 'claude' && source !== 'codex') ||
+    !id.startsWith(`${source}:`) ||
+    !usageNumber(observedAt)
+  )
+    return;
+  return {
+    id,
+    source,
+    observedAt,
+    ...(usageNumber(usedPercent) && usedPercent <= 100 && { usedPercent }),
+    ...(usageInteger(lengthMinutes) && { lengthMinutes }),
+    ...(usageInteger(resetsAt) && { resetsAt }),
+  };
+}
+function decodeUsageWindows(value: unknown, max: number): ProfileUsageWindow[] | undefined {
+  if (!Array.isArray(value) || value.length > max) return;
+  return value.flatMap((item) => {
+    const window = decodeUsageWindow(item);
+    return window ? [window] : [];
+  });
+}
+function decodeUsageRow(value: unknown): ProfileUsageRow | undefined {
+  if (!usageRecord(value)) return;
+  const {
+    id,
+    label,
+    billing,
+    refreshSource,
+    windows,
+    buckets,
+    thresholds,
+    ordinaryUsageAllowed,
+    limitReached,
+    plan,
+    planDeclared,
+    sameAccountAs,
+    sameAccount,
+    accountChangedAt,
+    refreshedAt,
+  } = value;
+  const decoded = decodeUsageWindows(windows, 4);
+  if (
+    !usageToken(id, usageId) ||
+    typeof label !== 'string' ||
+    validateProfileLabel(label) ||
+    !decoded ||
+    !usageRecord(thresholds) ||
+    !usageInteger(thresholds['warn']) ||
+    !usageInteger(thresholds['offer']) ||
+    thresholds['warn'] < 50 ||
+    thresholds['warn'] > 99 ||
+    thresholds['offer'] < 50 ||
+    thresholds['offer'] > 99 ||
+    (buckets !== undefined && (!Array.isArray(buckets) || buckets.length > 16))
+  )
+    return;
+  return {
+    id,
+    label,
+    windows: decoded,
+    refreshSource: refreshSource === 'claude' || refreshSource === 'codex' ? refreshSource : null,
+    billing:
+      billing === 'subscription' || billing === 'api_key' || billing === 'unreported'
+        ? billing
+        : 'unknown',
+    thresholds: { warn: thresholds['warn'], offer: thresholds['offer'] },
+    ...(Array.isArray(buckets) && {
+      buckets: buckets.flatMap((bucket) => {
+        if (!usageRecord(bucket) || !usageToken(bucket['id'], usageBucketId)) return [];
+        const windows = decodeUsageWindows(bucket['windows'], 2);
+        return windows ? [{ id: bucket['id'], windows }] : [];
+      }),
+    }),
+    ...((typeof ordinaryUsageAllowed === 'boolean' || ordinaryUsageAllowed === null) && {
+      ordinaryUsageAllowed,
+    }),
+    ...((limitReached === null ||
+      (typeof limitReached === 'string' && usageReached.has(limitReached))) && { limitReached }),
+    ...(typeof plan === 'string' && usagePlans.has(plan) && { plan }),
+    ...(planDeclared === 'subscription' && { planDeclared }),
+    ...(Array.isArray(sameAccountAs) &&
+      sameAccountAs.length <= 32 && {
+        sameAccountAs: sameAccountAs.filter((related): related is string =>
+          usageToken(related, usageId),
+        ),
+      }),
+    ...(typeof sameAccount === 'boolean' && { sameAccount }),
+    ...(usageInteger(accountChangedAt) && { accountChangedAt }),
+    ...(usageInteger(refreshedAt) && { refreshedAt }),
+  };
+}
+type ProfileUsageMessage =
+  | ProfileUsageRequestMessage
+  | ProfileUsageRefreshRequestMessage
+  | ProfileUsageResponseMessage
+  | ProfileUsageUpdateMessage;
+function decodeProfileUsage(value: ProfileUsageMessage): ProfileUsageMessage | null {
+  const { type, id, timestamp } = value;
+  if (!usageToken(id, usageUuid) || timestamp.length > 40) return null;
+  const envelope = { id, timestamp };
+  if (type === 'profile_usage_request') return { ...envelope, type };
+  if (type === 'profile_usage_refresh_request')
+    return usageToken(value.profileId, usageId)
+      ? { ...envelope, type, profileId: value.profileId }
+      : null;
+  if (!Array.isArray(value.profiles) || value.profiles.length > 33) return null;
+  const profiles = value.profiles.flatMap((raw) => {
+    const row = decodeUsageRow(raw);
+    return row ? [row] : [];
+  });
+  if (type === 'profile_usage_update') return { ...envelope, type, profiles };
+  if (!usageToken(value.requestId, usageUuid)) return null;
+  const { refresh } = value;
+  return {
+    ...envelope,
+    type,
+    profiles,
+    requestId: value.requestId,
+    ...(usageRecord(refresh) &&
+      usageToken(refresh.id, usageId) &&
+      PROFILE_USAGE_OUTCOMES.includes(refresh.outcome as ProfileUsageOutcome) && {
+        refresh: { id: refresh.id, outcome: refresh.outcome },
+      }),
+  };
+}
+
 const VALID_TYPES: ReadonlySet<string> = new Set(Object.keys(MESSAGE_DIRECTION));
 
 /**

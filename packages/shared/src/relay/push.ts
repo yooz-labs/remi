@@ -40,6 +40,7 @@ export type SecurePushKind =
   | 'subagent_alert'
   | 'harness_denied'
   | 'turn_failed'
+  | 'usage_warning'
   | 'dismiss';
 export type ApnsEnvironment = 'production' | 'sandbox';
 /**
@@ -63,6 +64,7 @@ export const PUSH_KIND_BYTE: Readonly<Record<SecurePushKind, number>> = Object.f
   harness_denied: 4,
   turn_failed: 5,
   dismiss: 6,
+  usage_warning: 7,
 });
 export const APNS_ENVIRONMENT_BYTE: Readonly<Record<ApnsEnvironment, number>> = Object.freeze({
   production: 1,
@@ -400,6 +402,8 @@ export function parsePushPayload(bytes: Uint8Array): SecurePushPayload {
   return payload(json(fromUtf8(bytes), MAX_PUSH_PLAINTEXT));
 }
 function checkPayload(c: PushContentMetadata, p: SecurePushPayload): void {
+  if (c.kind === 'usage_warning' && (p.type !== 'informational' || p.sessionId !== null))
+    malformed();
   if (
     (c.kind === 'dismiss') !== (p.type === 'dismiss') ||
     (p.type === 'question' && c.kind !== 'question')

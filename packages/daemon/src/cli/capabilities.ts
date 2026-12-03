@@ -18,4 +18,8 @@
  *   (`cli/handlers/session-profiles-events.ts`); `create_session_request.profile`
  *   chooses one (`cli/handlers/create-session-events.ts`).
  */
-export const DAEMON_CAPABILITIES: readonly string[] = ['workspaces', 'session_profiles'];
+export const DAEMON_CAPABILITIES: readonly string[] = [
+  'workspaces',
+  'session_profiles',
+  'profile_usage',
+];

@@ -133,6 +133,8 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
+  onProfileUsageRequest: [requestId: UUID, allowed: () => boolean];
+  onProfileUsageRefreshRequest: [requestId: UUID, profileId: string, allowed: () => boolean];
 
   /** Transcript load request received. */
   onTranscriptLoadRequest: [sessionId: string, requestId: UUID];
@@ -195,6 +197,8 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onSessionListRequest',
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
+  'onProfileUsageRequest',
+  'onProfileUsageRefreshRequest',
   'onTranscriptLoadRequest',
   'onCreateSessionRequest',
   'onTerminalResize',
