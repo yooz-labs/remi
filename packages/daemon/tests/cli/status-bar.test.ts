@@ -59,6 +59,15 @@ describe('formatStatusBar', () => {
     ).toBe(`${base} | profile:${'a'.repeat(63)}😀`);
   });
 
+  test('strips terminal controls from repository and branch names', () => {
+    const out = formatStatusBar(
+      mkStatus({ repo: 'repo\x1f\tname', branch: 'de\x1bv\x85' }),
+      NOW_MS,
+    );
+    expect(out).toBe('remi:19924 reponame:dev | no clients | idle');
+    expect(out).not.toContain('\x1b');
+  });
+
   test('idle shows the session status as the state', () => {
     const out = formatStatusBar(mkStatus({ sessionStatus: 'thinking' }), NOW_MS);
     expect(out).toBe('remi:19924 remi:develop | no clients | thinking');

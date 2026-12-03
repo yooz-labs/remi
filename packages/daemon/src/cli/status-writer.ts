@@ -31,6 +31,11 @@ export type RemiSessionStatus = AgentStatus;
  *  written (#1125). */
 export type RemiStatus = SharedRemiStatus & { profileLabel?: string | undefined };
 
+/** Remove terminal controls from local repository and branch display text. */
+export function sanitizeStatusName(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
 /** Local display only: remove terminal and direction controls before bounding by code point. */
 export function sanitizeProfileLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -230,7 +235,14 @@ export class StatusWriter {
     const targetFile = this.deps.getTargetFile();
     const tmpFile = `${targetFile}.tmp`;
     try {
-      fs.writeFileSync(tmpFile, JSON.stringify(this.status));
+      fs.writeFileSync(
+        tmpFile,
+        JSON.stringify({
+          ...this.status,
+          repo: sanitizeStatusName(this.status.repo),
+          branch: sanitizeStatusName(this.status.branch),
+        }),
+      );
       fs.renameSync(tmpFile, targetFile);
       this.errorLogged = false;
     } catch (err) {

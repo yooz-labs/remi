@@ -103,7 +103,16 @@ test('generated script renders safe literal profile labels', () => {
     status['repo'] = '';
     status['branch'] = '';
     expect(run('Day job')).toBe(
-      'remi:19999 : | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+      'remi:19999 | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['branch'] = 'dev';
+    expect(run('Day job')).toBe(
+      'remi:19999 dev | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['repo'] = 're\x1fmi\tname';
+    status['branch'] = 'd\x1fe\x1bv\x85';
+    expect(run('Day job')).toBe(
+      'remi:19999 reminame:dev | no clients | thinking | [Opus] 42% context | profile:Day job\n',
     );
     status['repo'] = 'remi';
     status['branch'] = 'dev';

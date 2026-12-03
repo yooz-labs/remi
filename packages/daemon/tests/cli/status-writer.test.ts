@@ -91,6 +91,25 @@ describe('StatusWriter', () => {
     expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
   });
 
+  test('strips C0, DEL and C1 controls from repository and branch on disk', () => {
+    const writer = new StatusWriter(
+      baseStatus({ repo: 'foo\x1f\tbar', branch: 'de\x1bv\x7f\x85' }),
+      {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+      },
+    );
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8'))).toMatchObject({
+      repo: 'foobar',
+      branch: 'dev',
+    });
+    writer.update({ repo: 'a\x00b', branch: 'c\x9fd' });
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8'))).toMatchObject({ repo: 'ab', branch: 'cd' });
+  });
+
   test('update merges the patch into state', () => {
     const writer = new StatusWriter(baseStatus(), {
       getTargetFile: () => target,

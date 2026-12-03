@@ -128,6 +128,22 @@ test('unreadable built-in comparison returns a path-free error', () => {
 });
 
 describe('profile configuration', () => {
+  test('validates labels when the native well-formedness method is unavailable', () => {
+    const modulePath = path.resolve(import.meta.dir, '../../../shared/src/profile-label.ts');
+    const program = `delete String.prototype.isWellFormed; const {validateProfileLabel} = await import(${JSON.stringify(modulePath)}); console.log(JSON.stringify(['Work 😀', 'Work ' + String.fromCharCode(0xd83d), 'Work ' + String.fromCharCode(0xde00)].map(validateProfileLabel)));`;
+    const child = Bun.spawnSync([process.execPath, '-e', program], {
+      env: { HOME: os.tmpdir(), PATH: '/usr/bin:/bin' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(child.exitCode).toBe(0);
+    expect(JSON.parse(child.stdout.toString())).toEqual([
+      null,
+      'label contains an unpaired surrogate',
+      'label contains an unpaired surrogate',
+    ]);
+  });
+
   test('rejects unpaired UTF-16 surrogates in TOML profile labels', () => {
     const result = config(
       '[profiles.work]\nlabel = "Work \\uD83D"\n[profiles.work.claude]\nexpects = "subscription"\n',
