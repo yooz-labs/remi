@@ -154,6 +154,11 @@ import Testing
         draft.port = 18801
         draft.refuseSecureEndpoint("Already saved")
         #expect(draft.secureRefusal == "Already saved" && !draft.canSubmit)
+        // Dismissing the keyboard writes the same values back; the refusal stays.
+        draft.host = "studio.example.invalid"
+        draft.port = 18801
+        draft.secureTransport = true
+        #expect(draft.secureRefusal == "Already saved" && !draft.canSubmit)
         draft.port = 18802
         #expect(draft.secureRefusal == nil && draft.canSubmit)
         draft.refuseSecureEndpoint("Already saved")

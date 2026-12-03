@@ -28,19 +28,21 @@ public final class AddMachineDraft {
         }
     }
 
+    // A field clears an issue only when its value changes: SwiftUI writes the same text back
+    // when the keyboard is dismissed, which must not clear a refusal the sheet is showing.
     public var host: String = "127.0.0.1" {
-        didSet { clearDirectIssue() }
+        didSet { if oldValue != host { clearDirectIssue() } }
     }
 
     public var port = 18765 {
-        didSet { clearDirectIssue() }
+        didSet { if oldValue != port { clearDirectIssue() } }
     }
 
     /// Direct mode only: create a separately saved secure (WSS) profile instead of a plain one
     /// (#1641, J1). Normal OS certificate and hostname validation applies; there is no pin,
     /// no trust bypass and no fallback to `ws://`. Off by default, so existing callers are unchanged.
     public var secureTransport = false {
-        didSet { clearDirectIssue() }
+        didSet { if oldValue != secureTransport { clearDirectIssue() } }
     }
 
     /// True when secure mode refuses the host text: a secure profile takes only an IPv4 or IPv6
