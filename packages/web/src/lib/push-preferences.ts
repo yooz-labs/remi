@@ -55,6 +55,6 @@ export function helloUsageRegistration(
   send: (token: string, prefs: PushPreferences) => void,
 ): void {
   const previous = capabilities.get(connectionId);
-  if (token && previous !== supported) send(token, legacyPushPreferences(prefs, supported));
+  if (token && (previous === true) !== supported) send(token, legacyPushPreferences(prefs, supported));
   capabilities.set(connectionId, supported);
 }

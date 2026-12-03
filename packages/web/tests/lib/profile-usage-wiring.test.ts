@@ -108,6 +108,9 @@ test('hello re-registers a connected token once when usage support is learned', 
   helloUsageRegistration(capabilities, 'one', true, token, prefs, send);
   expect(registrations).toHaveLength(2);
   helloUsageRegistration(capabilities, 'old', false, token, prefs, send);
+  capabilities.delete('old');
+  helloUsageRegistration(capabilities, 'old', false, token, prefs, send);
+  expect(registrations).toHaveLength(2);
   expect(registrations.filter((item) => item.prefs.usageWarning !== undefined)).toHaveLength(1);
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
   expect(app).toContain('helloUsageRegistration(usageCapabilitiesRef.current, connectionId');
