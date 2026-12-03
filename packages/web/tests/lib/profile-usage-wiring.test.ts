@@ -123,3 +123,17 @@ test('refresh refusal affects its row; list and auth refusals clear the machine'
   state.refuse('two', sent[4].id, 'AUTH_REQUIRED');
   expect(state.views().find((item) => item.connectionId === 'two')).toMatchObject({ supported: false, subscribed: false, profiles: [] });
 });
+
+test('missing refresh result and deadline clear only the matching pending row', async () => {
+  const sent: any[] = []; const state = new ProfileUsageState((_id, message) => { sent.push(message); return true; }, () => {}, 15);
+  const ack = createHelloAck('test', null, { capabilities: ['profile_usage'] });
+  const row = { id: 'work', label: 'Work', billing: 'unknown' as const, refreshSource: 'codex' as const, windows: [], thresholds: { warn: 90, offer: 95 } };
+  state.hello('one', ack, 'One'); state.setOpen(true);
+  const response: ProfileUsageResponseMessage = { type: 'profile_usage_response', id: generateId(), timestamp: new Date().toISOString(), requestId: sent[0].id, profiles: [row] };
+  state.receive('one', response); state.refresh('one', 'work');
+  state.receive('one', { ...response, requestId: sent[1].id });
+  expect(state.views()[0]).toMatchObject({ pending: {}, outcomes: { work: 'error' } });
+  state.hello('two', ack, 'Two'); state.receive('two', { ...response, requestId: sent[2].id }); state.refresh('two', 'work');
+  await Bun.sleep(40);
+  expect(state.views().find((item) => item.connectionId === 'two')).toMatchObject({ pending: {}, outcomes: { work: 'error' } });
+});

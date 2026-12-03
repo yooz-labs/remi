@@ -144,6 +144,12 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
     } as unknown as ProtocolMessage);
     await waitFor(() => render().includes('Future'));
     expect(render()).toContain('Usage unknown');
+    // Unknown refresh outcomes are dropped by the actual shared decoder.
+    state.receive('one', { type: 'profile_usage_update', id: generateId(), timestamp: new Date().toISOString(), profiles: [{ id: 'future', label: 'Future', billing: 'unknown', refreshSource: 'codex', windows: [], thresholds: { warn: 90, offer: 95 } }] });
+    state.refresh('one', 'future');
+    const unknownRefresh = requests.at(-1)!;
+    adapter.sendRaw(connectionId, { type: 'profile_usage_response', id: generateId(), timestamp: new Date().toISOString(), requestId: unknownRefresh.id, profiles: [{ id: 'future', label: 'Future', billing: 'unknown', refreshSource: 'codex', windows: [], thresholds: { warn: 90, offer: 95 } }], refresh: { id: 'future', outcome: 'future_outcome' } } as unknown as ProtocolMessage);
+    await waitFor(() => render().includes('Could not refresh'));
   } finally {
     handler.forget(connectionId);
     client.disconnect();

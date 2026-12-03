@@ -74,7 +74,7 @@ function outcomeText(outcome: string | undefined, row: ProfileUsageRow, now: num
     case 'error':
       return `Could not refresh${age}`;
     default:
-      return '';
+      return outcome ? `Could not refresh${age}` : '';
   }
 }
 export function UsageSection({

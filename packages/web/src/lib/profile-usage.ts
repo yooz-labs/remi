@@ -30,6 +30,7 @@ type Entry = {
   listId: string | null;
   refresh: Map<string, string>;
   subscribed: boolean;
+  timers: Map<string, ReturnType<typeof setTimeout>>;
 };
 type Send = (
   connectionId: string,
@@ -44,9 +45,11 @@ export class ProfileUsageState {
   private open = false;
   private readonly send: Send;
   private readonly changed: () => void;
-  constructor(send: Send, changed: () => void) {
+  private readonly deadlineMs: number;
+  constructor(send: Send, changed: () => void, deadlineMs = 15000) {
     this.send = send;
     this.changed = changed;
+    this.deadlineMs = deadlineMs;
   }
   all(): UsageMachine[] {
     return [...this.entries.values()].map(({ view }) => view);
@@ -61,10 +64,15 @@ export class ProfileUsageState {
     }
     return [...selected.values()];
   }
+  private clearTimers(entry: Entry): void {
+    for (const timer of entry.timers.values()) clearTimeout(timer);
+    entry.timers.clear();
+  }
   setOpen(open: boolean): void {
     if (this.open === open) return;
     this.open = open;
     for (const entry of this.entries.values()) {
+      this.clearTimers(entry);
       entry.refresh.clear();
       entry.listId = null;
       entry.subscribed = false;
@@ -77,11 +85,13 @@ export class ProfileUsageState {
     const support = hubSupport(ack, ['profile_usage']);
     const identity = ack.machine?.id ?? connectionId;
     const previous = this.entries.get(connectionId);
+    if (previous) this.clearTimers(previous);
     const profiles =
       previous?.view.identity === identity && support.supported ? previous.view.profiles : [];
     const entry: Entry = {
       listId: null,
       refresh: new Map(),
+      timers: new Map(),
       subscribed: false,
       view: {
         connectionId,
@@ -111,11 +121,14 @@ export class ProfileUsageState {
     if (!entry || !entry.view.connected) return;
     entry.listId = null;
     entry.subscribed = false;
+    this.clearTimers(entry);
     entry.refresh.clear();
     entry.view = { ...entry.view, connected: false, subscribed: false, pending: {}, outcomes: {} };
     this.changed();
   }
   forget(connectionId: string): void {
+    const entry = this.entries.get(connectionId);
+    if (entry) this.clearTimers(entry);
     if (this.entries.delete(connectionId)) this.changed();
   }
   refresh(connectionId: string, profileId: string): void {
@@ -132,6 +145,13 @@ export class ProfileUsageState {
     const request = createProfileUsageRefreshRequest(profileId);
     if (!this.send(connectionId, request)) return;
     entry.refresh.set(profileId, request.id);
+    entry.timers.set(profileId, setTimeout(() => {
+      if (this.entries.get(connectionId) !== entry || entry.refresh.get(profileId) !== request.id) return;
+      entry.refresh.delete(profileId);
+      entry.timers.delete(profileId);
+      entry.view = { ...entry.view, pending: Object.fromEntries(entry.refresh), outcomes: { ...entry.view.outcomes, [profileId]: 'error' } };
+      this.changed();
+    }, this.deadlineMs));
     entry.view = {
       ...entry.view,
       attemptedAt: { ...entry.view.attemptedAt, [profileId]: Date.now() },
@@ -154,10 +174,16 @@ export class ProfileUsageState {
       } else if (message.refresh && entry.refresh.get(message.refresh.id) === message.requestId) {
         entry.refresh.delete(message.refresh.id);
         outcomes = { ...outcomes, [message.refresh.id]: message.refresh.outcome };
+      } else if (!message.refresh) {
+        const profileId = [...entry.refresh].find(([, id]) => id === message.requestId)?.[0];
+        if (!profileId) return;
+        entry.refresh.delete(profileId);
+        outcomes = { ...outcomes, [profileId]: 'error' };
       } else return;
     } else if (!entry.subscribed) return;
     const ids = new Set(message.profiles.map((profile) => profile.id));
     for (const id of entry.refresh.keys()) if (!ids.has(id)) entry.refresh.delete(id);
+    for (const [id, timer] of entry.timers) if (!entry.refresh.has(id)) { clearTimeout(timer); entry.timers.delete(id); }
     const pending = Object.fromEntries(entry.refresh);
     outcomes = Object.fromEntries(Object.entries(outcomes).filter(([id]) => ids.has(id)));
     entry.view = {
@@ -180,12 +206,15 @@ export class ProfileUsageState {
       const profileId = [...entry.refresh].find(([, id]) => id === requestId)?.[0];
       if (!profileId) return;
       entry.refresh.delete(profileId);
+      clearTimeout(entry.timers.get(profileId));
+      entry.timers.delete(profileId);
       entry.view = { ...entry.view, pending: Object.fromEntries(entry.refresh), outcomes: { ...entry.view.outcomes, [profileId]: 'refused' } };
       this.changed();
       return;
     }
     entry.listId = null;
     entry.subscribed = false;
+    this.clearTimers(entry);
     entry.refresh.clear();
     entry.view = {
       ...entry.view,
