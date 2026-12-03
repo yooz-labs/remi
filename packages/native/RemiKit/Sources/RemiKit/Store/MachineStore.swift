@@ -427,6 +427,9 @@ public final class MachineStore {
     @ObservationIgnored private var secureRevision: UInt64 = 0
     @ObservationIgnored private var secureIncarnationFloor: UInt64 = 0
     @ObservationIgnored private var lastSavedSecureRecords: [SecureDirectProfileRecord]?
+    /// A change that has not reached the file yet; retried on the next reconcile or activation.
+    @ObservationIgnored private var secureSaveDirty = false
+    @ObservationIgnored private var forgottenSecureProfiles: Set<UUID> = []
     #if DEBUG
     /// Owned tests only: lets an owned-CA loopback fixture reach the remaining admission checks.
     /// Release builds have no such switch, and a fixture result is never qualification.
@@ -1859,6 +1862,8 @@ public final class MachineStore {
             outgoingAuthenticatedAuthorities[removedMachine.pairingLifetime] = nil
             for scope in outgoingConsolidatedScopes.keys { outgoingConsolidatedScopes[scope]?.subtract(retired) }
         }
+        // A secure profile forgotten in this session is never re-added from an older file (#1641).
+        if let forgotten = removedMachine?.secureProfile?.id { forgottenSecureProfiles.insert(forgotten) }
         machines.removeAll { state in state.routingRoutes.contains(where: { $0.id == endpoint.id }) }
         for route in configuredRoutes { pushEnabled.remove(route.id) }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
@@ -4277,9 +4282,15 @@ public enum AccountProfileCopy {
 extension MachineStore {
     /// Reads the secure profile file and adds its entries before any of them is dialed. A file
     /// that is torn, foreign, duplicated or conflicting is left as it is and nothing secure is
-    /// dialed or saved; `secureProfileIssue` says so. Calling it again after success does nothing.
+    /// dialed or saved; `secureProfileIssue` says so. Call it at launch and again whenever the
+    /// scene becomes active or protected data becomes available: a failed read is retried, an
+    /// unsaved change is saved, and after another process wrote the file it is read again without
+    /// restoring anything forgotten in this session.
     public func reconcileSecureProfiles(from store: SecureDirectProfileStore) {
-        guard !secureProfilesReconciled else { return }
+        guard !secureProfilesReconciled else {
+            if secureSaveDirty { persistSecureProfiles() }
+            return
+        }
         let snapshot: SecureDirectProfileSnapshot
         do {
             snapshot = try store.load()
@@ -4287,14 +4298,30 @@ extension MachineStore {
             secureProfileIssue = SecureDirectProfileStore.message(for: error)
             return
         }
+        // Three-way merge after another writer: an entry this session did not change since its
+        // last save takes the file's name and policy; one it did change keeps this session's.
+        let base = lastSavedSecureRecords ?? []
+        let current = secureProfileRecords
         secureProfileStore = store
         secureRevision = snapshot.revision
-        secureIncarnationFloor = snapshot.incarnationFloor
+        secureIncarnationFloor = max(secureIncarnationFloor, snapshot.incarnationFloor)
         lastSavedSecureRecords = snapshot.profiles
         secureProfileIssue = nil
         secureProfilesReconciled = true
         for record in snapshot.profiles {
             let endpoint = record.endpoint
+            if forgottenSecureProfiles.contains(record.identity.id) { secureSaveDirty = true; continue }
+            if let index = machines.firstIndex(where: { $0.secureProfile?.id == record.identity.id }) {
+                let mine = current.first { $0.identity == record.identity }
+                if mine == base.first(where: { $0.identity == record.identity }), mine != record {
+                    machines[index].usesConfiguredDisplayName = record.displayName != nil
+                    machines[index].displayName = record.displayName ?? machines[index].endpoint.displayAddress
+                    if machines[index].connectionPreference != record.connectionPreference {
+                        setConnectionPreference(record.connectionPreference, for: machines[index].endpoint)
+                    }
+                }
+                continue
+            }
             guard machineIndex(containing: endpoint) == nil else { continue }
             var state = MachineState(endpoint: endpoint, displayName: record.displayName ?? endpoint.displayAddress,
                 configuredDisplayName: record.displayName != nil)
@@ -4306,6 +4333,7 @@ extension MachineStore {
             machines.append(state)
             if running { startPermittedRoutes(machineIndex: machines.count - 1) }
         }
+        if secureSaveDirty || secureProfileRecords != snapshot.profiles { persistSecureProfiles() }
     }
 
     func nextSecureIncarnation() -> UInt64 {
@@ -4332,17 +4360,21 @@ extension MachineStore {
     public func persistSecureProfiles() -> Bool {
         guard secureProfilesReconciled, let store = secureProfileStore else { return false }
         let records = secureProfileRecords
-        if records == lastSavedSecureRecords { return true }
+        if records == lastSavedSecureRecords { secureSaveDirty = false; return true }
         do {
             let saved = try store.save(records, incarnationFloor: secureIncarnationFloor, expectedRevision: secureRevision)
             secureRevision = saved.revision
             lastSavedSecureRecords = records
+            secureSaveDirty = false
+            secureProfileIssue = nil
             return true
         } catch SecureDirectProfileStore.Failure.staleRevision {
+            secureSaveDirty = true
             secureProfilesReconciled = false
             secureProfileIssue = SecureDirectProfileStore.saveMessage(for: SecureDirectProfileStore.Failure.staleRevision)
             return false
         } catch {
+            secureSaveDirty = true
             secureProfileIssue = SecureDirectProfileStore.saveMessage(for: error)
             return false
         }

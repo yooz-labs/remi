@@ -1,6 +1,7 @@
 import RemiKit
 import RemiUI
 import SwiftUI
+import UIKit
 
 /// A sheet the shell presents over any destination.
 enum PhoneShellSheet: Identifiable {
@@ -48,6 +49,7 @@ struct PhoneLiveRootView: View {
     @State private var relayNotifications = NativeRelayNotifications.shared
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @SceneStorage("remi.phone.sidebarChoice") private var sidebarChoiceStorage = ""
     /// The shell root's width. Until its first geometry pass, an unchosen sidebar uses the narrow default.
     @State private var measuredWindowWidth: CGFloat?
@@ -143,6 +145,13 @@ struct PhoneLiveRootView: View {
         // Secure (WSS) profiles live in their own file, read before any of them is dialed and
         // never written through the legacy store (#1641).
         .task { store.reconcileSecureProfiles(from: .shared) }
+        // Retries a failed read (for example before first unlock) and any unsaved change.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.reconcileSecureProfiles(from: .shared) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            store.reconcileSecureProfiles(from: .shared)
+        }
         .onChange(of: store.secureProfileRecords) { _, _ in
             store.persistSecureProfiles()
         }

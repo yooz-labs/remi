@@ -440,6 +440,61 @@ struct NativeWSSTransportTests {
         #expect(reloaded.profiles.count == 3 && !reloaded.profiles.contains { $0.port == second })
     }
 
+    /// C1: a Forget whose save failed is retried on the next activation, so a relaunch does not
+    /// restore it.
+    @Test func aForgetWhoseSaveFailedIsRetriedBeforeRelaunch() throws {
+        let directory = try ownedDirectory()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let first = try closedLoopbackPort(), second = try closedLoopbackPort()
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let store = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { store.stop() }
+        store.addMachine(.secureDirect(host: "127.0.0.1", port: first))
+        store.addMachine(.secureDirect(host: "127.0.0.1", port: second))
+        #expect(store.persistSecureProfiles())
+        let forgotten = try #require(store.machines.first { $0.endpoint.port == first }?.endpoint)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        #expect(store.removeMachine(forgotten))
+        #expect(!store.persistSecureProfiles(), "The read-only folder makes this save fail")
+        #expect(store.secureProfileIssue?.contains("could not be saved yet") == true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        store.reconcileSecureProfiles(from: secureStore) // the scene became active
+        #expect(store.secureProfileIssue == nil, "A successful retry clears the notice")
+        let relaunched = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { relaunched.stop() }
+        #expect(relaunched.machines.map(\.endpoint.port) == [second], "The forgotten entry is not restored")
+    }
+
+    /// C1: after another process saved first, re-reading the file never restores an entry this
+    /// session forgot, and the pending change is then saved.
+    @Test func aStaleWriterReReadsWithoutRestoringItsForgottenEntry() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try closedLoopbackPort(), second = try closedLoopbackPort()
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let seed = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        seed.addMachine(.secureDirect(host: "127.0.0.1", port: first))
+        seed.addMachine(.secureDirect(host: "127.0.0.1", port: second))
+        #expect(seed.persistSecureProfiles())
+        seed.stop()
+        let mine = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        let other = makeStore(client: ClientIdentity(), directory: directory, session: nil)
+        defer { mine.stop(); other.stop() }
+        #expect(mine.removeMachine(try #require(mine.machines.first { $0.endpoint.port == first }?.endpoint)))
+        other.renameMachine(try #require(other.machines.first { $0.endpoint.port == second }?.endpoint), to: "Renamed")
+        #expect(other.persistSecureProfiles())
+        #expect(!mine.persistSecureProfiles(), "The other process saved first")
+        #expect(!mine.secureProfilesReconciled)
+        mine.reconcileSecureProfiles(from: secureStore)
+        #expect(mine.secureProfilesReconciled && mine.secureProfileIssue == nil)
+        #expect(!mine.machines.contains { $0.endpoint.port == first }, "A forgotten entry is never re-added")
+        let saved = try secureStore.load()
+        #expect(saved.profiles.map(\.port) == [second] && saved.profiles.first?.displayName == "Renamed")
+    }
+
     @Test(arguments: ["127.0.0.1", "::1", "localhost"])
     @MainActor func ownedFixtureAdmitsTheSignedRootAndItsExactChildOverWSS(_ host: String) async throws {
         let client = ClientIdentity()
