@@ -180,11 +180,7 @@ import {
   gateAnswerDeps,
   trackerScreenDeps,
 } from './cli/handlers/input-events.ts';
-import {
-  createProfileUsageHandlers,
-  profileObservation,
-  usageWindows,
-} from './cli/handlers/profile-usage-events.ts';
+import { createProfileUsageHandlers } from './cli/handlers/profile-usage-events.ts';
 import { promptUpDeps } from './cli/handlers/prompt-up.ts';
 import { createRecentRepositoriesHandlers } from './cli/handlers/recent-repositories-events.ts';
 import {
@@ -1112,14 +1108,13 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
 }
 
 import type { CodexUsageSink } from './harness/types.ts';
-import { usageWarningCollapseId, warningWindow } from './notifications/usage-warning.ts';
+import { deliverProfileUsageWarning } from './notifications/profile-usage-warning.ts';
 import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
 import { checkLogin } from './profiles/login-check.ts';
 import type { Profile } from './profiles/profile-config.ts';
-import { DEFAULT_USAGE_THRESHOLDS } from './profiles/profile-config.ts';
 import { profileLaunchEnvironment } from './profiles/profile-env.ts';
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -2699,57 +2694,12 @@ function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
 function pushProfileUsageWarning(id: UUID, source: 'claude' | 'codex'): void {
   const dispatcher = sessionNotifiers.get(id);
   if (!dispatcher) return;
-  const profile = profileMetadata?.profile ?? 'default';
-  try {
-    const policy = currentProfilesStrict();
-    if ('error' in policy || isProfileHidden(profile, policy)) return;
-    const entry = policy.entries[profile];
-    const store = getProfileUsageStore();
-    const claimed = store.claimWarning(profile, () => {
-      const observation = profileObservation(store, profile, entry);
-      const { windows, buckets } = usageWindows(observation, true);
-      const eligible = [...windows, ...buckets.flatMap((bucket) => bucket.windows)].filter(
-        (window) => window.source === source,
-      );
-      const warn = entry?.thresholds?.warn ?? DEFAULT_USAGE_THRESHOLDS.warn;
-      return {
-        windows: eligible,
-        winner: warningWindow(eligible, warn, Math.floor(Date.now() / 1000)),
-        warn,
-      };
-    });
-    if (!claimed || claimed.window.usedPercent === undefined) return;
-    const { window: best, revision } = claimed;
-    const usedPercent = claimed.window.usedPercent;
-    const release = () => store.releaseWarning(profile, best.id, revision);
-    const latest = currentProfilesStrict();
-    if (
-      'error' in latest ||
-      isProfileHidden(profile, latest) ||
-      (latest.entries[profile]?.thresholds?.warn ?? DEFAULT_USAGE_THRESHOLDS.warn) > usedPercent
-    ) {
-      release();
-      return;
-    }
-    const collapseId = usageWarningCollapseId(
-      usageKey(REMI_DIR, store.rootIdentity()),
-      profile,
-      best.id,
-    );
-    void dispatcher
-      .pushUsageWarning({
-        label: latest.entries[profile]?.label ?? 'Default sign-in',
-        window: { ...best, usedPercent },
-        collapseId,
-        revision,
-      })
-      .then((outcome) => {
-        if (outcome === 'failed' || outcome === 'no_channel') release();
-      })
-      .catch(logUsageFailure);
-  } catch (error) {
-    logUsageFailure(error);
-  }
+  void deliverProfileUsageWarning(profileMetadata?.profile ?? 'default', source, {
+    profiles: currentProfilesStrict,
+    store: getProfileUsageStore,
+    key: (store) => usageKey(REMI_DIR, store.rootIdentity()),
+    dispatcher,
+  }).catch(logUsageFailure);
 }
 
 function logUsageFailure(error: unknown): void {

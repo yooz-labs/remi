@@ -5,12 +5,14 @@ import * as path from 'node:path';
 import { type ProfileUsageWindow, createIdentity, generateId, relayV2 } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { NotificationDispatcher } from '../../src/notifications/notification-dispatcher.ts';
+import { deliverProfileUsageWarning } from '../../src/notifications/profile-usage-warning.ts';
 import { DEFAULT_PUSH_PREFERENCES } from '../../src/notifications/push-preferences.ts';
 import { SecurePushContexts } from '../../src/notifications/secure-push-contexts.ts';
 import { SecurePushService } from '../../src/notifications/secure-push-service.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { SecurePushTransport } from '../../src/notifications/secure-push-transport.ts';
 import { usageWarningCollapseId, warningWindow } from '../../src/notifications/usage-warning.ts';
+import type { Profiles } from '../../src/profiles/profile-config.ts';
 import { usageKey } from '../../src/profiles/usage-key.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
@@ -320,5 +322,104 @@ console.log(store.claimWarning('work', () => ({ windows: [window], winner: windo
     for (const child of children) if (child.exitCode === null) child.kill();
     await Promise.all(children.map((child) => child.exited));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('warning delivery retains accepted or uncertain claims and releases refusals or changed policy', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-warning-delivery-'));
+  const registry = new SessionRegistry({ orphanTimeoutMs: 4000 });
+  const store = new UsageStore(root);
+  let calls = 0;
+  let status = 200;
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      await request.json();
+      calls++;
+      return Response.json({}, { status });
+    },
+  });
+  try {
+    const id = generateId();
+    for (const [name, response, recipients, change, sent, retained] of [
+      ['accepted', 200, true, null, 1, true],
+      ['rejected', 400, true, null, 1, false],
+      ['uncertain', 503, true, null, 1, true],
+      ['empty', 200, false, null, 0, false],
+      ['raised', 200, true, 'threshold', 0, false],
+      ['hidden', 200, true, 'hidden', 0, false],
+    ] as const) {
+      calls = 0;
+      status = response;
+      store.mergeClaude(name, 0, { fiveHour: { usedPercentage: 97, capturedAt: Date.now() } });
+      const dispatcher = new NotificationDispatcher(
+        {
+          sessionRegistry: registry,
+          deviceTokens: new Map(
+            recipients
+              ? [
+                  [
+                    id,
+                    {
+                      token: 'owned-fixture',
+                      platform: 'ios',
+                      connectionId: id,
+                      registeredAt: Date.now(),
+                      pushPrefs: { ...DEFAULT_PUSH_PREFERENCES, usageWarning: true },
+                    },
+                  ],
+                ]
+              : [],
+          ),
+          pushConfig: () => ({
+            signalingUrl: server.url.origin,
+            legacyEnabled: true,
+            pushSecret: 'fixture-placeholder',
+            authorityDirectory: root,
+          }),
+          getPrimarySessionId: () => id,
+        },
+        id,
+      );
+      let reads = 0;
+      const profiles = (): Profiles => {
+        const recheck = ++reads > 1;
+        return {
+          notices: [],
+          entries: {
+            [name]: {
+              label: 'Work',
+              args: [],
+              env: {},
+              folders: [],
+              revision: 'fixture',
+              remoteSelectable: false,
+              remoteVisible: !recheck || change !== 'hidden',
+              thresholds: { warn: recheck && change === 'threshold' ? 98 : 90, offer: 99 },
+            },
+          },
+        };
+      };
+      await deliverProfileUsageWarning(name, 'claude', {
+        profiles,
+        store: () => store,
+        key: () => usageKey(root, store.rootIdentity()),
+        dispatcher,
+      });
+      expect(calls, name).toBe(sent);
+      const capturedAt = store.read(name).claude?.fiveHour?.capturedAt ?? 0;
+      const window = { id: 'claude:fiveHour', usedPercent: 97, observedAt: capturedAt };
+      const retry = store.claimWarning(name, () => ({
+        windows: [window],
+        winner: window,
+        warn: 90,
+      }));
+      expect(retry?.revision, name).toBe(retained ? undefined : 2);
+    }
+  } finally {
+    server.stop(true);
+    await registry.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
