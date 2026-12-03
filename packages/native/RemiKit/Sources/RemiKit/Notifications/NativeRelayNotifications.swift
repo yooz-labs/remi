@@ -268,6 +268,9 @@ public final class NativeRelayNotifications {
 
     /// Local categories share the app/NSE publication lease and preserve secure IDs.
     public func mergeLocalNotificationCategories(_ categories: Set<UNNotificationCategory>) async -> Bool {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return false }
+        #endif
         guard let pushStore else { return false }
         return await withCheckedContinuation { continuation in
             pushStore.mergeNotificationCategories(categories) { continuation.resume(returning: $0) }
@@ -275,6 +278,9 @@ public final class NativeRelayNotifications {
     }
 
     public func enable(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { notice = "Notifications are unavailable in a fixture."; return }
+        #endif
         guard foreground, !enabling, let current = store,
               current.persistableEndpoints.contains(endpoint) else {
             notice = "Finish pairing and open Remi before enabling notifications."
@@ -354,6 +360,9 @@ public final class NativeRelayNotifications {
     }
 
     public func revoke(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return }
+        #endif
         guard let current = store, let host = current.machines.first(where: { $0.endpoint == endpoint })?.id else { return }
         machineWillChange(endpoint)
         disabledHosts.insert(host); pendingRevocations.insert(host)
@@ -383,6 +392,9 @@ public final class NativeRelayNotifications {
     }
 
     public func acceptPushToken(_ token: Data) {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return }
+        #endif
         guard !token.isEmpty, token.count <= 256 else { finishToken(nil); return }
         latestToken = token
         finishToken(token)
@@ -461,6 +473,9 @@ public final class NativeRelayNotifications {
     }
 
     public func receiveAction(content: UNNotificationContent, identifier: String) async -> RelayNotificationAnswerOutcome {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return .refused }
+        #endif
         guard !actionInFlight else { return .busy }
         actionInFlight = true
         defer {
@@ -526,6 +541,9 @@ public final class NativeRelayNotifications {
 
     /// No Dpk read or creation is needed for either presentation or quiet dismiss.
     public nonisolated static func allowsPresentation(_ content: UNNotificationContent) -> Bool {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return false }
+        #endif
         guard content.userInfo["remiPush"] != nil,
               let push = try? RemiPushStore.configured() else { return false }
         let preferences = NativeNotificationPreferences.read(from: .standard)
@@ -534,6 +552,9 @@ public final class NativeRelayNotifications {
     }
 
     public nonisolated static func receiveDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { completion(nil); return }
+        #endif
         guard let carrier, let push = try? RemiPushStore.configured() else { completion(nil); return }
         push.receiveDismiss(carrier: carrier, completion: completion)
     }
@@ -562,6 +583,9 @@ public final class NativeRelayNotifications {
 
     /// Polls readiness without opening another foreground route. Only actual app use renews.
     private func startAutomaticRegistration() {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return }
+        #endif
         automaticTask?.cancel()
         automaticTask = Task { [weak self] in
             while let self, self.foreground, !Task.isCancelled {
@@ -620,6 +644,9 @@ public final class NativeRelayNotifications {
         store.start()
     }
     private func registerWithAPNs(force: Bool = false) {
+        #if os(macOS) && DEBUG
+        guard !NativeFixtureKeychainScope.requested else { return }
+        #endif
         guard force || Date().timeIntervalSince(lastAPNsRegistration ?? .distantPast) >= 30 else { return }
         lastAPNsRegistration = Date()
         #if DEBUG

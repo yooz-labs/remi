@@ -116,14 +116,20 @@ public final class RemiPushStore: @unchecked Sendable {
     let categoryLockURL: URL
     #if DEBUG
     public let isOwnedTestStore: Bool
+    private let fixtureIdentifier: String?
     #endif
-    private init(state: NativePushState, keys: NativePushKeyStore, file: URL, owned: Bool = false) {
+    private init(state: NativePushState, keys: NativePushKeyStore, file: URL, owned: Bool = false, fixture: String? = nil) {
         self.state = state; self.keys = keys
         categoryLockURL = file.appendingPathExtension("category-lock")
         #if DEBUG
         isOwnedTestStore = owned
+        fixtureIdentifier = fixture
         #endif
     }
+
+    #if os(macOS) && DEBUG
+    public func matchesFixture(_ scope: NativeFixtureKeychainScope) -> Bool { fixtureIdentifier == scope.identifier }
+    #endif
 
     static func configuredApplicationGroup(bundle: Bundle) throws -> String {
         _ = try configuredAccessGroup("RemiPushAccessGroup", bundle: bundle)
@@ -146,6 +152,19 @@ public final class RemiPushStore: @unchecked Sendable {
     }
 
     public static func configured(bundle: Bundle = .main) throws -> RemiPushStore {
+        #if os(macOS) && DEBUG
+        if let fixture = try NativeFixtureKeychainScope.selected() {
+            guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
+                  let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                throw RemiPushError.unavailable
+            }
+            let directory = root.appendingPathComponent("RemiFixture-" + fixture.identifier, isDirectory: true)
+            try NativePushFileProtection.prepareDirectory(directory)
+            let file = directory.appendingPathComponent("secure-push.sqlite")
+            return try RemiPushStore(state: NativePushState(file: file),
+                keys: NativePushKeyStore.fixture(fixture), file: file, fixture: fixture.identifier)
+        }
+        #endif
         let applicationGroup = try configuredApplicationGroup(bundle: bundle)
         guard let namespace = bundle.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
               ["native-debug", "native-release"].contains(namespace),
