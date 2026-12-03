@@ -89,8 +89,14 @@ address may be typed with or without brackets; zone IDs are refused.
   the entry, and an unreachable address leaves it unavailable until Retry. No
   discovery, recovery probe or relay is used for a secure entry.
 - Secure entries are saved in their own private file in the app container, never
-  in the settings older app versions read. If that file is damaged or changed
-  elsewhere, Remi connects none of its entries and does not overwrite it.
+  in the settings older app versions read. If that file cannot be read (damaged,
+  unsafe permissions, a duplicate entry or a newer format), Remi connects none of
+  its entries and does not overwrite it. The app then offers **Remove saved secure
+  connections**, which moves the file (or a folder with unsafe permissions) aside
+  unchanged inside the app's data and starts with no secure entries; add those
+  machines again. A save that fails is retried when the app becomes active.
+- The same address typed differently (letter case, another IPv6 spelling, or the
+  IPv4-mapped form of an IPv4 address) is one entry; adding it again is refused.
 
 This is source only. No distributed build includes it yet, a positive
 system-trust receipt is pending, and pairing QR codes and mDNS still describe

@@ -50,6 +50,7 @@ struct PhoneLiveRootView: View {
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @State private var confirmingSecureSetAside = false
     @SceneStorage("remi.phone.sidebarChoice") private var sidebarChoiceStorage = ""
     /// The shell root's width. Until its first geometry pass, an unchosen sidebar uses the narrow default.
     @State private var measuredWindowWidth: CGFloat?
@@ -110,13 +111,27 @@ struct PhoneLiveRootView: View {
                 .background(.bar)
             }
             if let issue = store.secureProfileIssue {
-                // Secure entries stay unconnected until their file reads cleanly (#1641).
-                Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
-                    .font(.footnote)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.vertical, RemiTheme.Spacing.xs)
-                    .background(.bar)
+                // A file read failure leaves secure entries unconnected; a save failure is retried (#1641).
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                        .font(.footnote)
+                    if store.secureProfileRecoveryAvailable {
+                        Button("Remove saved secure connections", role: .destructive) { confirmingSecureSetAside = true }
+                            .font(.footnote)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .background(.bar)
+                .confirmationDialog("Remove saved secure connections?", isPresented: $confirmingSecureSetAside,
+                                    titleVisibility: .visible) {
+                    Button("Remove saved secure connections", role: .destructive) {
+                        store.setAsideUnreadableSecureProfiles(from: .shared)
+                    }
+                } message: {
+                    Text("The unreadable file is moved aside, unchanged, inside Remi's app data. Remi starts with no secure connections; add those machines again. Plain connections are not affected.")
+                }
             }
         }
         .onChange(of: layoutMode, initial: true) { _, mode in

@@ -145,12 +145,14 @@ public struct SecureDirectProfileStore: Sendable {
         return "A change to secure connections could not be saved yet. Remi retries when the app becomes active; until it succeeds, a removed entry could come back after a restart."
     }
 
+    static let recoveryHint = "Choose Remove saved secure connections to move the file aside, unchanged, and add those machines again."
+
     /// Plain words for a failed load. Nothing from the file is connected. Never includes file content.
     public static func message(for error: any Error) -> String {
         switch error as? Failure {
-        case .insecurePermissions: "Saved secure connections have unsafe file permissions. Remi will not use them."
-        case .corrupt, .unsupportedVersion: "Saved secure connections could not be read. Remi will not connect them or overwrite the file."
-        case .conflictingIdentity: "Saved secure connections contain a duplicate machine or address. Remi will not connect them."
+        case .insecurePermissions: "Saved secure connections have unsafe file permissions, so none of them are connected. " + recoveryHint
+        case .corrupt, .unsupportedVersion: "Saved secure connections could not be read, so none of them are connected and the file is not overwritten. " + recoveryHint
+        case .conflictingIdentity: "Saved secure connections contain a duplicate machine or address, so none of them are connected. " + recoveryHint
         case .staleRevision: "Saved secure connections were changed elsewhere. Reopen Remi before changing them."
         case .unavailable, nil: "Saved secure connections are unavailable right now. Try again after unlocking the device."
         }
@@ -179,6 +181,52 @@ public struct SecureDirectProfileStore: Sendable {
     /// Reads and validates the committed file. A missing file is the empty store.
     public func load() throws -> SecureDirectProfileSnapshot {
         try withDirectoryLock { try loadLocked() }
+    }
+
+    /// Whether a load failure is about the file itself, which only the person can resolve.
+    /// `unavailable` (for example before first unlock) is retried instead.
+    public static func needsPersonToResolve(_ error: any Error) -> Bool {
+        switch error as? Failure {
+        case .corrupt, .unsupportedVersion, .conflictingIdentity, .insecurePermissions: true
+        default: false
+        }
+    }
+
+    /// The explicit recovery for an unreadable store (#1641): moves the file, or a directory with
+    /// unsafe ownership or permissions, aside under a dated name and returns where it went. The
+    /// content is kept unchanged for inspection and nothing is rewritten. A store that loads
+    /// cleanly is refused, so this never discards readable profiles.
+    @discardableResult
+    public func setAsideUnreadable(now: Date = Date()) throws -> URL {
+        let stamp = Self.stamp(now)
+        var status = stat()
+        if lstat(directory.path, &status) == 0,
+           (status.st_mode & S_IFMT) != S_IFDIR || status.st_uid != getuid() || status.st_mode & 0o077 != 0 {
+            let aside = directory.deletingLastPathComponent()
+                .appendingPathComponent("\(directory.lastPathComponent).unreadable-\(stamp)")
+            guard rename(directory.path, aside.path) == 0 else { throw Failure.unavailable }
+            return aside
+        }
+        return try withDirectoryLock {
+            do {
+                _ = try loadLocked()
+                throw Failure.unavailable
+            } catch let failure as Failure where Self.needsPersonToResolve(failure) {
+                let aside = directory.appendingPathComponent("\(Self.fileName).unreadable-\(stamp)")
+                guard rename(fileURL.path, aside.path) == 0 else { throw Failure.unavailable }
+                let directoryDescriptor = open(directory.path, O_RDONLY | O_CLOEXEC)
+                if directoryDescriptor >= 0 { fsync(directoryDescriptor); close(directoryDescriptor) }
+                return aside
+            }
+        }
+    }
+
+    private static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        return "\(formatter.string(from: date))-\(UUID().uuidString.prefix(8).lowercased())"
     }
 
     /// Commits `profiles` when the file is still at `expectedRevision`, returning the new state.

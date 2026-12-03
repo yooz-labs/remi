@@ -423,6 +423,9 @@ public final class MachineStore {
     /// `reconcileSecureProfiles` has read the file; a file that fails validation stays untouched.
     public private(set) var secureProfilesReconciled = false
     public private(set) var secureProfileIssue: String?
+    /// True when the secure file failed for a reason only the person can resolve; offer
+    /// `setAsideUnreadableSecureProfiles` then (#1641).
+    public private(set) var secureProfileRecoveryAvailable = false
     @ObservationIgnored private var secureProfileStore: SecureDirectProfileStore?
     @ObservationIgnored private var secureRevision: UInt64 = 0
     @ObservationIgnored private var secureIncarnationFloor: UInt64 = 0
@@ -4296,8 +4299,10 @@ extension MachineStore {
             snapshot = try store.load()
         } catch {
             secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            secureProfileRecoveryAvailable = SecureDirectProfileStore.needsPersonToResolve(error)
             return
         }
+        secureProfileRecoveryAvailable = false
         // Three-way merge after another writer: an entry this session did not change since its
         // last save takes the file's name and policy; one it did change keeps this session's.
         let base = lastSavedSecureRecords ?? []
@@ -4334,6 +4339,23 @@ extension MachineStore {
             if running { startPermittedRoutes(machineIndex: machines.count - 1) }
         }
         if secureSaveDirty || secureProfileRecords != snapshot.profiles { persistSecureProfiles() }
+    }
+
+    /// The person's explicit recovery from an unreadable secure file: it is moved aside unchanged
+    /// and Remi starts with no secure entries. Returns false when nothing was moved.
+    @discardableResult
+    public func setAsideUnreadableSecureProfiles(from store: SecureDirectProfileStore) -> Bool {
+        guard !secureProfilesReconciled, secureProfileRecoveryAvailable else { return false }
+        do {
+            try store.setAsideUnreadable()
+        } catch {
+            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            return false
+        }
+        secureProfileRecoveryAvailable = false
+        secureProfileIssue = nil
+        reconcileSecureProfiles(from: store)
+        return secureProfilesReconciled
     }
 
     func nextSecureIncarnation() -> UInt64 {

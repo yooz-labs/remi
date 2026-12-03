@@ -225,6 +225,47 @@ struct NativeWSSTransportTests {
         store.stop()
     }
 
+    /// S2: an unreadable file is moved aside unchanged only when the person asks, and Remi then
+    /// starts with no secure entries. A readable store is never moved.
+    @Test @MainActor func theUnreadableFileIsSetAsideOnlyOnRequest() throws {
+        let directory = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        try secureStore.save([record("192.0.2.7")], incarnationFloor: 1, expectedRevision: 0)
+        #expect(throws: (any Error).self) { try secureStore.setAsideUnreadable() }
+        let torn = try Data(contentsOf: secureStore.fileURL).dropLast(9)
+        try torn.write(to: secureStore.fileURL)
+        let store = MachineStore(profiles: [], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        defer { store.stop() }
+        store.reconcileSecureProfiles(from: secureStore)
+        #expect(store.secureProfileRecoveryAvailable && store.secureProfileIssue?.contains("Remove saved secure connections") == true)
+        #expect(try Data(contentsOf: secureStore.fileURL) == torn, "Nothing is rewritten before the person chooses")
+        #expect(store.setAsideUnreadableSecureProfiles(from: secureStore))
+        let aside = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.contains(".unreadable-") }
+        #expect(aside.count == 1)
+        #expect(try Data(contentsOf: directory.appendingPathComponent(try #require(aside.first))) == torn, "Kept unchanged")
+        #expect(store.secureProfilesReconciled && store.secureProfileIssue == nil && !store.secureProfileRecoveryAvailable)
+        #expect(try secureStore.load() == .empty)
+    }
+
+    @Test @MainActor func aFolderWithUnsafePermissionsIsSetAsideAsAWhole() throws {
+        let parent = try ownedDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let directory = parent.appendingPathComponent("store")
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        try secureStore.save([record("192.0.2.7")], incarnationFloor: 1, expectedRevision: 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        #expect(throws: SecureDirectProfileStore.Failure.insecurePermissions) { try secureStore.load() }
+        let store = MachineStore(profiles: [], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        defer { store.stop() }
+        store.reconcileSecureProfiles(from: secureStore)
+        #expect(store.secureProfileRecoveryAvailable)
+        #expect(store.setAsideUnreadableSecureProfiles(from: secureStore))
+        let names = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+        #expect(names.contains { $0.hasPrefix("store.unreadable-") })
+        #expect(try secureStore.load() == .empty)
+    }
+
     // MARK: - Admission decision
 
     private func observation(rootKey: Data?, childKey: Data?, saved: Data, host: String = "100.64.0.9",
