@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { StatusWriter } from '../../src/cli/status-writer.ts';
 import { buildStatuslineScript, installStatusLine } from '../../src/cli/statusline-installer.ts';
 
 describe('buildStatuslineScript', () => {
@@ -99,6 +100,43 @@ test('generated script renders safe literal profile labels', () => {
     expect(run(42)).toBe(`${base}\n`);
     expect(run('\x1b\t\u202e')).toBe(`${base}\n`);
     expect(run(`${'a'.repeat(63)}\x1b😀z\u2028`)).toBe(`${base} | profile:${'a'.repeat(63)}😀\n`);
+    status['repo'] = '';
+    status['branch'] = '';
+    expect(run('Day job')).toBe(
+      'remi:19999 : | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['repo'] = 'remi';
+    status['branch'] = 'dev';
+    const writer = new StatusWriter(
+      {
+        pid: process.pid,
+        connections: 0,
+        sessionStatus: 'thinking',
+        adapters: [],
+        wsPort: 19999,
+        sessionId: null,
+        repo: 'remi',
+        branch: 'dev',
+      },
+      {
+        getTargetFile: () => path.join(dir, 'status-19999.json'),
+        isEnabled: () => true,
+        writeLog: () => {},
+      },
+    );
+    writer.update({ profileLabel: 'Work \ud83d' });
+    writer.flush();
+    const result = spawnSync('/bin/bash', [script], {
+      input: JSON.stringify({
+        model: { display_name: 'Opus' },
+        context_window: { used_percentage: 42 },
+      }),
+      encoding: 'utf8',
+      cwd: dir,
+      env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', REMI_PORT: '19999', HOME: dir },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(`${base} | profile:Work \n`);
     const literal = `quote'" $HOME \`touch marker\` % \\literal`;
     expect(run(literal)).toBe(`${base} | profile:${literal}\n`);
     expect(fs.existsSync(marker)).toBe(false);

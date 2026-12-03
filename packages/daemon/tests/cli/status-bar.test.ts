@@ -143,6 +143,18 @@ describe('buildBarSequence', () => {
     expect(seq).toContain('abc       '); // 'abc' + 7 spaces = width 10
   });
 
+  test('clips wide and combined text at terminal columns', () => {
+    const prefix = ' | profile:';
+    const text = `${prefix}${'漢'.repeat(64)}`;
+    expect(buildBarSequence(5, 16, text)).toContain(`\x1b[7m${prefix}漢漢 \x1b[0m`);
+  });
+
+  test('does not split an emoji at the column boundary', () => {
+    expect(buildBarSequence(5, 3, 'a😀b')).toContain('\x1b[7ma😀\x1b[0m');
+    expect(buildBarSequence(5, 2, 'a😀b')).toContain('\x1b[7ma \x1b[0m');
+    expect(buildBarSequence(5, 2, 'e\u0301x')).toContain('\x1b[7me\u0301x\x1b[0m');
+  });
+
   test('truncates content longer than the width', () => {
     const seq = buildBarSequence(5, 4, 'abcdefgh');
     expect(seq).toContain('abcd');

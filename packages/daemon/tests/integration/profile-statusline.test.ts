@@ -49,7 +49,7 @@ test('session daemon registers only an isolated profile status line', async () =
       configPath,
       fs.readFileSync(configPath, 'utf8').replace('label="Local"', 'label="Renamed"'),
     );
-    const before = fs.statSync(statusPath).mtimeMs;
+    expect(JSON.parse(fs.readFileSync(statusPath, 'utf8')).connections).toBe(0);
     let socket: WebSocket | undefined;
     for (let attempt = 0; attempt < 100 && !socket; attempt++) {
       const candidate = new WebSocket(`ws://127.0.0.1:${local.port}/ws`);
@@ -65,7 +65,7 @@ test('session daemon registers only an isolated profile status line', async () =
     }
     if (!socket) throw new Error('websocket did not start');
     await pollUntil(
-      () => fs.statSync(statusPath).mtimeMs > before,
+      () => JSON.parse(fs.readFileSync(statusPath, 'utf8')).connections > 0,
       10000,
       'subsequent status write',
     );

@@ -219,8 +219,16 @@ export function formatStatusBar(status: Readonly<RemiStatus>, _nowMs: number): s
  * not touch the region, so the region persists after.
  */
 export function buildBarSequence(row: number, cols: number, text: string): string {
-  const visible = text.length > cols ? text.slice(0, cols) : text;
-  const padded = visible.padEnd(cols, ' ');
+  let visible = '';
+  let width = 0;
+  const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+  for (const { segment } of segments) {
+    const columns = Bun.stringWidth(segment);
+    if (width + columns > cols) break;
+    visible += segment;
+    width += columns;
+  }
+  const padded = visible + ' '.repeat(Math.max(0, cols - width));
   // ESC7     DECSC: save cursor, rendition, charset, origin mode
   // ESC[?6l  DECOM off: absolute addressing, so CUP can reach row `row`
   // ESC[1;Nr DECSTBM: scroll region = rows 1..row-1 (protects the bar row)

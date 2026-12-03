@@ -40,6 +40,7 @@ export function sanitizeProfileLabel(value: unknown): string | undefined {
       return !(
         code <= 0x1f ||
         (code >= 0x7f && code <= 0x9f) ||
+        (code >= 0xd800 && code <= 0xdfff) ||
         code === 0x61c ||
         (code >= 0x200e && code <= 0x200f) ||
         (code >= 0x2028 && code <= 0x202e) ||
@@ -93,7 +94,7 @@ export class StatusWriter {
 
   constructor(initial: RemiStatus, deps: StatusWriterDeps) {
     this.status = { ...initial };
-    const label = sanitizeProfileLabel(initial.profileLabel);
+    const label = initial.mode === 'hub' ? undefined : sanitizeProfileLabel(initial.profileLabel);
     if (label) this.status.profileLabel = label;
     else this.status.profileLabel = undefined;
     this.deps = {
@@ -110,8 +111,9 @@ export class StatusWriter {
   /** Apply a partial patch and schedule a debounced flush. */
   update(patch: Partial<RemiStatus>): void {
     Object.assign(this.status, patch);
-    if ('profileLabel' in patch) {
-      const label = sanitizeProfileLabel(patch.profileLabel);
+    if ('profileLabel' in patch || patch.mode === 'hub') {
+      const label =
+        this.status.mode === 'hub' ? undefined : sanitizeProfileLabel(patch.profileLabel);
       if (label) this.status.profileLabel = label;
       else this.status.profileLabel = undefined;
     }

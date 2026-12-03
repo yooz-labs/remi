@@ -9,6 +9,8 @@ export function validateProfileLabel(value: unknown): string | null {
   if (value !== value.trim() || [...value].length < 1 || [...value].length > 64) {
     return 'label must be trimmed and contain 1 to 64 characters';
   }
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value))
+    return 'label contains an unpaired surrogate';
   if (escapeUnsafeText(value) !== value) return 'label contains unsafe characters';
   return null;
 }

@@ -62,14 +62,33 @@ describe('StatusWriter', () => {
     writer.flush();
     expect(JSON.parse(fs.readFileSync(target, 'utf8')).profileLabel).toBe(`${'a'.repeat(63)}😀`);
     expect(broadcast).toEqual(baseStatus());
-    for (const initial of [baseStatus(), baseStatus({ mode: 'hub' })]) {
-      new StatusWriter(initial, {
+    expect('profileLabel' in (broadcast as object)).toBe(false);
+    writer.update({ profileLabel: 'Work \ud83d' });
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8')).profileLabel).toBe('Work ');
+    for (const initial of [baseStatus(), baseStatus({ mode: 'hub', profileLabel: 'unexpected' })]) {
+      const localWriter = new StatusWriter(initial, {
         getTargetFile: () => target,
         isEnabled: () => true,
         writeLog: () => {},
-      }).flush();
-      expect(JSON.parse(fs.readFileSync(target, 'utf8'))).not.toHaveProperty('profileLabel');
+      });
+      if (initial.mode === 'hub') localWriter.update({ profileLabel: 'also unexpected' });
+      localWriter.flush();
+      expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
     }
+  });
+
+  test('a hub omits a label even when one is supplied and updated', () => {
+    const writer = new StatusWriter(baseStatus({ mode: 'hub', profileLabel: 'initial' }), {
+      getTargetFile: () => target,
+      isEnabled: () => true,
+      writeLog: () => {},
+    });
+    writer.flush();
+    expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
+    writer.update({ profileLabel: 'changed' });
+    writer.flush();
+    expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
   });
 
   test('update merges the patch into state', () => {

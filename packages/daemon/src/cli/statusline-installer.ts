@@ -236,7 +236,7 @@ PROFILE_LABEL=""
 # avoid duplicating the remi fields just above the bar.
 REMI_STATUS_FILE="${escapedRemiDir}/status-\$REMI_PORT.json"
 if [ "\$REMI_STATUS_BAR" != "1" ] && [ -n "\$REMI_PORT" ] && [ -f "\$REMI_STATUS_FILE" ]; then
-  IFS=\$'\\t' read -r S_PID S_CONNS S_STATUS S_REPO S_BRANCH S_ATTACHED S_QUEUED S_LABEL < <(jq -r '[.pid // 0, .connections // 0, .sessionStatus // "unknown", .repo // "", .branch // "", (.attached | if . == null then "unset" else tostring end), .queuedCount // 0, (.profileLabel | if type == "string" then explode | map(select((. > 31) and ((. < 127) or (. > 159)) and . != 1564 and (. < 8206 or . > 8207) and (. < 8232 or . > 8238) and (. < 8294 or . > 8297))) | .[0:64] | implode | @base64 else "" end)] | @tsv' "\$REMI_STATUS_FILE" 2>/dev/null)
+  IFS=\$'\\x1f' read -r S_PID S_CONNS S_STATUS S_REPO S_BRANCH S_ATTACHED S_QUEUED S_LABEL < <(jq -r '[.pid // 0, .connections // 0, .sessionStatus // "unknown", .repo // "", .branch // "", (.attached | if . == null then "unset" else tostring end), .queuedCount // 0, (.profileLabel | if type == "string" then explode | map(select((. > 31) and ((. < 127) or (. > 159)) and (. < 55296 or . > 57343) and . != 1564 and (. < 8206 or . > 8207) and (. < 8232 or . > 8238) and (. < 8294 or . > 8297))) | .[0:64] | implode | @base64 else "" end)] | map([.] | @tsv) | join("\\u001f")' "\$REMI_STATUS_FILE" 2>/dev/null)
   if [ -n "\$S_PID" ] && kill -0 "\$S_PID" 2>/dev/null; then
     # #755: label from the real attach state (exclusive PTY slot + queue), not
     # the raw connection counter (which also counts remi ls / kill / phone
