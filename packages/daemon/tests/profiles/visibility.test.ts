@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { inProcessResumeRefusal } from '../../src/profiles/in-process-resume.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
 import { readProfileSidecar } from '../../src/profiles/session-owner.ts';
@@ -11,9 +12,12 @@ import {
   hiddenDirectory,
   isProfileHidden,
   isProfileSelectable,
+  profileTranscriptPrimary,
+  visibleProfileRoots,
 } from '../../src/profiles/visibility.ts';
 import { SessionProfilesFile } from '../../src/session/session-profiles-file.ts';
 import { SessionStore, type StoredSession } from '../../src/session/session-store.ts';
+import { TranscriptDiscovery } from '../../src/transcript/transcript-discovery.ts';
 
 const entry = (dir: string, extra: Record<string, unknown> = {}) => ({
   label: 'Example',
@@ -146,6 +150,53 @@ test('hidden directories resolve existing symlinks above missing paths', () => {
     expect(hiddenDirectory(path.join(alias, 'missing', 'child'), profiles)).toBe(true);
     expect(hiddenDirectory(path.join(root, 'elsewhere'), profiles)).toBe(false);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shared projects are scanned once and retain built-in attribution', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-projects-'));
+  const logs: string[] = [];
+  configureLogger({ writeLog: (line) => logs.push(line) });
+  try {
+    const builtin = path.join(root, 'builtin');
+    const a = path.join(root, 'a');
+    const b = path.join(root, 'b');
+    fs.mkdirSync(path.join(builtin, 'project'), { recursive: true });
+    fs.mkdirSync(a);
+    fs.mkdirSync(b);
+    fs.symlinkSync(builtin, path.join(a, 'projects'));
+    fs.symlinkSync(builtin, path.join(b, 'projects'));
+    fs.writeFileSync(
+      path.join(builtin, 'project', 'shared-id.jsonl'),
+      '{"type":"user","message":{"role":"user","content":"hi"}}\n',
+    );
+    const profiles = parseProfiles({
+      work: { label: 'Work', claude: { dir: a, expects: 'subscription' } },
+      other: { label: 'Other', claude: { dir: b, expects: 'subscription' } },
+    });
+    const roots = visibleProfileRoots(profiles, profiles, builtin);
+    expect(roots).toEqual([]);
+    const discovery = new TranscriptDiscovery({ projectsDir: builtin, profileRoots: () => roots });
+    expect(discovery.discoverSessions().filter((s) => s.sessionId === 'shared-id')).toHaveLength(1);
+    expect(discovery.profileOfTranscript('shared-id')).toBeUndefined();
+    expect(logs.filter((line) => line.includes('Duplicate'))).toEqual([]);
+    expect(profileTranscriptPrimary(a, 'work', builtin)).toEqual({});
+    const distinct = path.join(root, 'distinct');
+    fs.mkdirSync(path.join(distinct, 'projects'), { recursive: true });
+    fs.unlinkSync(path.join(a, 'projects'));
+    fs.unlinkSync(path.join(b, 'projects'));
+    fs.symlinkSync(path.join(distinct, 'projects'), path.join(a, 'projects'));
+    fs.symlinkSync(path.join(distinct, 'projects'), path.join(b, 'projects'));
+    expect(visibleProfileRoots(profiles, profiles, builtin)).toEqual([
+      { profile: 'work', projectsDir: path.join(a, 'projects') },
+    ]);
+    expect(profileTranscriptPrimary(distinct, 'work', builtin)).toEqual({
+      projectsDir: path.join(distinct, 'projects'),
+      primaryProfile: 'work',
+    });
+  } finally {
+    __resetLoggerForTests();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

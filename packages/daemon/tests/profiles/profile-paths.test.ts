@@ -97,6 +97,8 @@ test('cli uses the same profile status line launch helper at both sites', () => 
     ),
   ).toHaveLength(2);
   expect(source.match(/installStatusLine\(/g) ?? []).toHaveLength(0);
-  expect(source).toContain('primaryProfile: profileMetadata?.profile,');
+  expect(source).toContain(
+    'profileTranscriptPrimary(selectedProfile.claude.dir, profileMetadata?.profile)',
+  );
   expect(source).toContain('...(serveMode && {\n    profileRoots:');
 });
