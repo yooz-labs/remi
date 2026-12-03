@@ -134,6 +134,13 @@ public final class NativeRelayNotifications {
         }
     }
 
+    #if os(macOS) && DEBUG
+    package init(invalidFixtureForTesting: Void) {
+        preferences = nil
+        startupError = "The fixture configuration is unavailable."
+    }
+    #endif
+
     #if DEBUG
     /// The actual cold action caller can run against UUID Keychain/SQLite state.
     /// This entry point never reads configured app groups or standard preferences.
@@ -180,6 +187,7 @@ public final class NativeRelayNotifications {
     /// Called only by an active foreground scene. Existing v2 identities use a
     /// strict read; creation and legacy migration are confined to this boundary.
     public func activate() {
+        guard preferences != nil else { return }
         #if DEBUG
         // Cold owned callers still cannot bootstrap identity or OS configuration.
         guard !ownedTesting || store != nil else { return }
