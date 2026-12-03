@@ -46,7 +46,7 @@ public final class NativeRelayNotifications {
 
     @ObservationIgnored private var pushStore: RemiPushStore?
     @ObservationIgnored private var identityStore: ClientIdentityStore?
-    @ObservationIgnored private let preferences: UserDefaults
+    @ObservationIgnored private let preferences: UserDefaults?
     @ObservationIgnored private var actionInFlight = false
     @ObservationIgnored private var backgroundStore: MachineStore?
     #if DEBUG
@@ -83,8 +83,27 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var permissionTimeout: Task<Void, Never>?
     @ObservationIgnored private var tokenTimeout: Task<Void, Never>?
 
+    #if os(macOS) && DEBUG
+    package static func fixturePreferences(requested: Bool, validate: () throws -> Void,
+                                           open: () -> UserDefaults?) -> UserDefaults? {
+        if requested {
+            do { try validate() } catch { return nil }
+        }
+        return open()
+    }
+    #endif
+
     private init() {
+        #if os(macOS) && DEBUG
+        preferences = Self.fixturePreferences(requested: NativeFixtureKeychainScope.requested,
+            validate: { _ = try NativeFixtureKeychainScope.selected() }, open: { .standard })
+        guard preferences != nil else {
+            startupError = "The fixture configuration is unavailable."
+            return
+        }
+        #else
         preferences = .standard
+        #endif
         do {
             let push = try RemiPushStore.configured()
             pushStore = push
@@ -96,7 +115,7 @@ public final class NativeRelayNotifications {
         } catch {
             startupError = "Device identity is unavailable. Open Remi in the foreground to continue."
         }
-        if let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
+        if let preferences, let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
            ["native-debug", "native-release"].contains(namespace) {
             intentKey = "remi.relay.notification-intent.\(namespace)"
             intents = Set((preferences.stringArray(forKey: intentKey) ?? []).prefix(128))
@@ -199,7 +218,7 @@ public final class NativeRelayNotifications {
                 startupError = "Device identity is unavailable. Remi cannot sign answers with this identity."
             }
         }
-        guard let store else { return }
+        guard let store, let preferences else { return }
         store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         let alreadyStarted = started
         startForegroundStoreIfNeeded()
@@ -256,6 +275,7 @@ public final class NativeRelayNotifications {
     /// Persisted choices are only preferences; existing machine trust and
     /// connection policy remain the authority for each registration.
     public func notificationPreferencesDidChange() {
+        guard let preferences else { return }
         store?.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         // A connected direct host should receive the new snapshot on the next
         // bounded refresh rather than waiting for the normal renewal interval.
@@ -573,11 +593,11 @@ public final class NativeRelayNotifications {
         enabling = false
     }
     private func saveIntents() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(intents.sorted(), forKey: intentKey)
     }
     private func saveDisabledHosts() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(disabledHosts.sorted(), forKey: intentKey + ".disabled")
     }
 
@@ -632,6 +652,7 @@ public final class NativeRelayNotifications {
         }
     }
     private func clientID() -> String {
+        guard let preferences else { return UUID().uuidString.lowercased() }
         let key = "remi.native.client-id"
         if let value = preferences.string(forKey: key) { return value }
         let value = UUID().uuidString.lowercased()

@@ -84,6 +84,14 @@ struct NativeIdentityIsolationTests {
         print("N2 injected identity=10 image=2 push=10 shipping=0")
     }
 
+    @MainActor @Test func invalidFixtureNeverOpensPreferences() {
+        var opens = 0
+        let result = NativeRelayNotifications.fixturePreferences(requested: true,
+            validate: { throw RemiPushError.unavailable }, open: { opens += 1; return nil })
+        #expect(result == nil)
+        #expect(opens == 0)
+    }
+
     @Test func invalidSelectionsRefuseBeforeAnyOperation() throws {
         let id = UUID().uuidString.lowercased()
         let base = "TESTTEAM.live.yooz.remi.fixture.\(id)"
