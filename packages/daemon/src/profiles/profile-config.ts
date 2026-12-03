@@ -337,7 +337,12 @@ export function parseProfiles(raw: unknown): Profiles {
             ? path.resolve(remiHome(), 'p', id, name)
             : absolute(h['dir'], `${prefix}.${name}.dir`);
         const key = `${prefix}.${name}.dir`;
-        const compared = comparisonPath(dir);
+        let compared: string;
+        try {
+          compared = comparisonPath(dir);
+        } catch {
+          throw new Error(`${key}: could not compare the configured directory`);
+        }
         for (const builtin of [name, name === 'claude' ? 'codex' : 'claude'] as const) {
           let comparedDir: string;
           let builtInDir: string;

@@ -850,3 +850,26 @@ test('unreadable built-in roots preserve containment and allow separate profiles
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('inaccessible configured directory gives a path-free field error', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-unreadable-configured-'));
+  const home = path.join(root, 'home');
+  const blocked = path.join(home, 'blocked');
+  fs.mkdirSync(blocked, { recursive: true });
+  fs.chmodSync(blocked, 0o000);
+  try {
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(blocked, 'child'), expects: 'subscription' },
+      },
+    });
+    expect(result).toEqual({
+      error: 'profiles.work.claude.dir: could not compare the configured directory',
+    });
+    expect('error' in result && result.error).not.toContain(root);
+  } finally {
+    fs.chmodSync(blocked, 0o700);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
