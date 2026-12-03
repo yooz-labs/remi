@@ -895,6 +895,31 @@ struct NativeWSSTransportTests {
         }
     }
 
+    /// L1: once the handshake failures stop and the address refuses connections, the status
+    /// says unreachable, not TLS.
+    @Test @MainActor func aLaterPlainUnreachabilityReplacesTheTLSMessage() async throws {
+        try await live { owned in
+            let client = ClientIdentity()
+            let fixture = try await startFixture(owned, "matching", client: client)
+            let directory = try ownedDirectory()
+            owned.directories.append(directory)
+            try SecureDirectProfileStore(directory: directory).save([record("127.0.0.1", port: fixture.plainPort)],
+                incarnationFloor: 1, expectedRevision: 0)
+            let store = owned.keep(makeStore(client: client, directory: directory, session: try ownedSession(fixture)))
+            store.start()
+            let tls = try await waitFor {
+                store.machines.first?.status == .unavailable(reason: RemiConnection.secureNegotiationDescription)
+            }
+            try #require(tls, "A plaintext listener first fails the TLS handshake")
+            await fixture.stop()
+            let unreachable = try await waitFor(15) {
+                store.machines.first?.status == .unavailable(reason: SecureDirectProfileStore.unreachableMessage)
+            }
+            #expect(unreachable, "The refused retry must read as unreachable")
+            expectOnlyWSSDials(store)
+        }
+    }
+
     /// Lets a session be created before the owned CA exists.
     private final class OwnedAnchorBox: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
         private let lock = NSLock()

@@ -634,7 +634,8 @@ public actor RemiConnection {
                 // unreachable address; it is never a reason to try another transport.
                 let secureRetry = configuration.secureTransport && directFailure == nil
                     && Self.isSecureNegotiationFailure(error)
-                if secureRetry { secureNegotiation.set(true) }
+                // Every failed attempt updates the note, so a later plain unreachability reads as such.
+                if configuration.secureTransport { secureNegotiation.set(secureRetry) }
                 if configuration.secureTransport, directFailure == nil,
                    let reason = Self.secureTransportRejectionDescription(error) {
                     // Trust, hostname and signed-admission failures are terminal for a secure
