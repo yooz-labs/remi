@@ -33,6 +33,7 @@ if (
   !['127.0.0.1', '::1'].includes(bindHost ?? '')
 )
   throw new Error('owned arguments required');
+const host = bindHost as string;
 // Metadata only on stdout; source logger output goes to stderr.
 console.log = (...args) => console.error(...args);
 
@@ -140,7 +141,7 @@ function server(role: 'root' | 'child', signer: typeof machine | null) {
   const instance: WebSocketServer = new WebSocketServer(
     {
       port: 0,
-      host: bindHost as string,
+      host,
       tls,
       connection: {
         ...(signer && {
@@ -189,7 +190,7 @@ if (mode === 'pane-bound') {
     padding: 'y'.repeat(70 * 1024),
   };
   const raw = Bun.serve({
-    hostname: bindHost,
+    hostname: host,
     port: 0,
     fetch(request, bunServer) {
       return bunServer.upgrade(request)
@@ -212,7 +213,7 @@ if (mode === 'pane-bound') {
   stops.push(() => raw.stop(true));
 } else if (mode === 'prehello') {
   const raw = Bun.serve({
-    hostname: bindHost,
+    hostname: host,
     port: 0,
     tls,
     fetch(request, bunServer) {
@@ -242,7 +243,7 @@ childPort = child.port;
 stops.push(() => child.stop());
 // A plaintext companion on the same host: a secure profile must never complete a request here.
 const plain = Bun.serve({
-  hostname: bindHost,
+  hostname: host,
   port: 0,
   fetch() {
     stats.plainRequests++;
