@@ -29,21 +29,33 @@ public struct RemiPaneAvailability: Sendable, Equatable {
     public let terminal: RemiPaneState
     public let files: RemiPaneState
 
-    /// `transportBlock` is `PaneTransportPolicy.blockReason` for the machine's route, nil when it can carry them.
+    /// `transportBlock` is `PaneTransportPolicy.blockReason` for the session's route, nil when both panes can run.
     public init(ack: HubSupportAck?, isConnected: Bool, transportBlock: String? = nil) {
-        if let transportBlock {
-            terminal = .unavailable(reason: transportBlock)
-            files = .unavailable(reason: transportBlock)
-            return
+        self.init(ack: ack, isConnected: isConnected, terminalBlock: transportBlock, filesBlock: transportBlock)
+    }
+
+    /// Separate transport/admission blocks let signed direct WSS sessions offer Terminal while keeping Files disabled.
+    public init(
+        ack: HubSupportAck?,
+        isConnected: Bool,
+        terminalBlock: String? = nil,
+        filesBlock: String? = nil
+    ) {
+        let disconnected = "Connect to this machine to see what its sessions can show."
+        if let terminalBlock {
+            terminal = .unavailable(reason: terminalBlock)
+        } else if !isConnected || ack == nil {
+            terminal = .unavailable(reason: disconnected)
+        } else {
+            terminal = Self.state(ack!, .terminalView)
         }
-        guard isConnected, let ack else {
-            let reason = "Connect to this machine to see what its sessions can show."
-            terminal = .unavailable(reason: reason)
-            files = .unavailable(reason: reason)
-            return
+        if let filesBlock {
+            files = .unavailable(reason: filesBlock)
+        } else if !isConnected || ack == nil {
+            files = .unavailable(reason: disconnected)
+        } else {
+            files = Self.state(ack!, .fileDownload)
         }
-        terminal = Self.state(ack, .terminalView)
-        files = Self.state(ack, .fileDownload)
     }
 
     private static func state(_ ack: HubSupportAck, _ capability: HubCapability) -> RemiPaneState {

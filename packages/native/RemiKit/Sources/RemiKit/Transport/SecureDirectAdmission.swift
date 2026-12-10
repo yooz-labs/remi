@@ -1,8 +1,8 @@
 import Foundation
 
-/// Why a session cannot use the secure direct route (#1641). Eligibility is evidence for a
-/// later feature gate only: it enables no pane, image or file family by itself, and
-/// `PaneTransportPolicy.current` still refuses every route.
+/// Why a session cannot use the secure direct route (#1641). Eligibility is one gate only: it
+/// enables no image or file family, and `PaneTransportPolicy.current` permits only
+/// `session_terminal_*` over admitted direct `wss://` routes.
 public enum SecureDirectIneligibility: Error, Sendable, Equatable {
     /// The machine is a plain `ws://` or relay profile, which never grants secure authority.
     case notSecureProfile

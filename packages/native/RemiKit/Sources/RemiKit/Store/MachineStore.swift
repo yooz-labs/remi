@@ -427,10 +427,25 @@ public struct ResolvedQuestionRecord: Sendable, Equatable, Identifiable {
 @MainActor
 @Observable
 public final class MachineStore {
+    struct EndpointHelloRecord: Equatable, Sendable {
+        let generation: UUID
+        let ack: HubSupportAck
+        let harness: String?
+        let harnessSessionId: String?
+        let sessionId: String?
+        let authorityKey: Data?
+    }
+
     public private(set) var machines: [MachineState]
     public private(set) var pairingAttempts: [PairingAttemptState] = []
+    /// Per-endpoint latest verified `hello_ack`, including child session daemons (#1641).
+    var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
     /// One read-only terminal view per session while its pane is open (#1639).
     public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
+    /// Original N1 admission captured when a direct terminal view was opened; revalidated before every read/close.
+    @ObservationIgnored var terminalAdmissions: [MachineSessionKey: SecureDirectAdmission] = [:]
+    /// Per-session serialized pane write tasks so open/read/close never reorder across actor hops.
+    @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
     /// Which routes may carry pane frames. Tests inject another; the app always uses `current`.
@@ -478,7 +493,7 @@ public final class MachineStore {
     var ownedRecoveryCoordinator: MachineRecoveryCoordinator? { recoveryCoordinator }
     func ownedConnectionID(_ endpoint: MachineEndpoint) -> ObjectIdentifier? { connections[endpoint].map(ObjectIdentifier.init) }
     func ownedObserveParentHello(_ endpoint: MachineEndpoint, key: Data?) {
-        _ = directParentHelloFences[endpoint]?.observeHello(key)
+        _ = (directParentHelloFences[endpoint] ?? connections[endpoint]?.directParentHelloFence)?.observeHello(key)
     }
     func ownedParentEpoch(_ endpoint: MachineEndpoint) -> UUID? { directParentHelloFences[endpoint]?.snapshot().0 }
     func ownedResetParentHello(_ endpoint: MachineEndpoint) { _ = directParentHelloFences[endpoint]?.reset() }
@@ -658,6 +673,9 @@ public final class MachineStore {
         didSet {
             // Retire signers synchronously, before the asynchronous socket stop.
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
+                if helloAcksByEndpoint[route]?.generation == oldGeneration {
+                    helloAcksByEndpoint[route] = nil
+                }
                 directParentAuthorities[route] = nil
                 directParentHelloFences[route] = nil
                 if let deferred = deferredDirectChildren.removeValue(forKey: route) {
@@ -673,6 +691,7 @@ public final class MachineStore {
                 for (child, owner) in retired {
                     owner.signingFence.retire()
                     directChildOwners[child] = nil
+                    helloAcksByEndpoint[child] = nil
                 }
             }
         }
@@ -1473,10 +1492,16 @@ public final class MachineStore {
     }
 
     private func retireProfileConnections(machineIndex index: Int, reason: String) {
+        let machineID = machines[index].id
         machines[index].sessionActivity.removeAll()
+        machines[index].helloAck = nil
+        machines[index].capabilities = []
         let roots = Set(machines[index].routingRoutes)
         failedDirectRoutes.subtract(roots)
-        for root in roots { terminalRootStates[root] = nil }
+        for root in roots {
+            terminalRootStates[root] = nil
+            helloAcksByEndpoint[root] = nil
+        }
         let retired = parentByConnection.filter { roots.contains($0.value) }.map(\.key)
         let retiredSet = Set(retired)
         for answer in Array(pendingAnswers.values) where routeBySession[answer.key].map(retiredSet.contains) == true {
@@ -1485,9 +1510,13 @@ public final class MachineStore {
         for (requestID, attempt) in Array(resumeAttemptsByRequest) where roots.contains(attempt.parent) {
             finishResume(requestID: requestID, error: reason)
         }
+        retireTerminalViews { key in
+            key.machineID == machineID || routeBySession[key].map(retiredSet.contains) == true
+        }
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
+            helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
             }
@@ -1523,6 +1552,10 @@ public final class MachineStore {
         }
         let activeConnections = Array(connections.values)
         connectionGenerations.removeAll()
+        helloAcksByEndpoint.removeAll()
+        terminalViews.removeAll()
+        terminalAdmissions.removeAll()
+        paneSendTails.removeAll()
         transcriptRouteGenerations.removeAll()
         relayPairingContexts.removeAll()
         connections.removeAll()
@@ -1603,12 +1636,16 @@ public final class MachineStore {
                 finishResume(requestID: requestID, error: "The pairing connection changed. Check the session before resuming again.")
             }
             for route in affected {
+                helloAcksByEndpoint[route] = nil
                 if let key = brokerKey(route), let generation = connectionGenerations[route] {
                     RelayChannelBroker.shared.retire(key: key, id: generation)
                 }
                 connectionGenerations[route] = nil; parentByConnection[route] = nil
                 connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
                 if let connection = connections.removeValue(forKey: route) { Task { await connection.stop() } }
+            }
+            retireTerminalViews { key in
+                key.machineID == existing.id || routeBySession[key].map(affectedSet.contains) == true
             }
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
@@ -1923,11 +1960,17 @@ public final class MachineStore {
             latestError = nil
         }
         machines.removeAll { state in state.routingRoutes.contains(where: { $0.id == endpoint.id }) }
-        for route in configuredRoutes { pushEnabled.remove(route.id) }
+        for route in configuredRoutes {
+            pushEnabled.remove(route.id)
+            helloAcksByEndpoint[route] = nil
+        }
+        for route in endpoints {
+            helloAcksByEndpoint[route] = nil
+        }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
-        terminalViews = terminalViews.filter { !keyMachineIDs.contains($0.key.machineID) }
+        retireTerminalViews { keyMachineIDs.contains($0.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
@@ -2892,7 +2935,12 @@ public final class MachineStore {
         for answer in Array(pendingAnswers.values) where routeBySession[answer.key].map(retired.contains) == true {
             finishAnswer(answer.id, outcome: "uncertain")
         }
+        let machineID = machines[machineIndex].id
+        retireTerminalViews { key in
+            key.machineID == machineID && routeBySession[key].map(retired.contains) == true
+        }
         for child in children {
+            helloAcksByEndpoint[child] = nil
             if let request = resumeRequestByChild[child], deferredDirectChildren[parent]?[child]?.resumeRequestID != request {
                 finishResume(requestID: request, error: "The machine identity changed. Check the session before resuming again.")
             }
@@ -2988,7 +3036,9 @@ public final class MachineStore {
 
         // A merged profile is a different lifetime. Existing child signers
         // must not survive under its old owner, even when the routes match.
+        retireTerminalViews { $0.machineID == machines[fallbackIndex].id }
         for route in machines[fallbackIndex].routingRoutes {
+            helloAcksByEndpoint[route] = nil
             retireChildrenWithOldAuthority(parent: route, key: nil, retireAll: true, machineIndex: fallbackIndex)
         }
         var target = machines[other]
@@ -3049,7 +3099,14 @@ public final class MachineStore {
         let forbidden = Set(machines[machineIndex].routingRoutes.filter {
             !machines[machineIndex].connectionPreference.permits($0)
         })
-        for route in parentByConnection.filter({ forbidden.contains($0.value) }).map(\.key) {
+        let machineID = machines[machineIndex].id
+        let routes = parentByConnection.filter({ forbidden.contains($0.value) }).map(\.key)
+        let routeSet = Set(routes)
+        retireTerminalViews { key in
+            key.machineID == machineID && routeBySession[key].map(routeSet.contains) == true
+        }
+        for route in routes {
+            helloAcksByEndpoint[route] = nil
             machines[machineIndex].sessionActivity = machines[machineIndex].sessionActivity.filter { $0.value.origin != route }
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
@@ -3075,6 +3132,8 @@ public final class MachineStore {
         // Once direct is authenticated, retire the relay generation before closing it;
         // late relay events therefore cannot duplicate state or operations.
         for relay in machines[machineIndex].routes where relay.relayPin != nil {
+            helloAcksByEndpoint[relay] = nil
+            retireTerminalViews { routeBySession[$0] == relay }
             connectedRoutes.remove(relay)
             guard let connection = connections.removeValue(forKey: relay) else { continue }
             if let key = brokerKey(relay), let generation = connectionGenerations[relay] {
@@ -3148,10 +3207,19 @@ public final class MachineStore {
     }
 
     private func failClosed(_ endpoint: MachineEndpoint, machineIndex: Int, reason: String) {
+        let machineID = machines[machineIndex].id
         machines[machineIndex].status = .unavailable(reason: reason)
         machines[machineIndex].sessionActivity.removeAll()
+        machines[machineIndex].helloAck = nil
+        machines[machineIndex].capabilities = []
+        retireTerminalViews { $0.machineID == machineID }
+        fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)
+        for root in roots {
+            helloAcksByEndpoint[root] = nil
+        }
         for route in parentByConnection.filter({ roots.contains($0.value) }).map(\.key) {
+            helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
             }
@@ -3174,9 +3242,18 @@ public final class MachineStore {
             )
         }
         if case .connected = state {} else {
+            if helloAcksByEndpoint[endpoint]?.generation == generation {
+                helloAcksByEndpoint[endpoint] = nil
+            }
             if profileAdmissions[endpoint]?.generation == generation { profileAdmissions[endpoint] = nil }
             failAccountProfileRequests { $0.endpoint == endpoint && $0.generation == generation }
-            panesConnectionLost(endpoint)
+            switch state {
+            case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
+                let machineID = machines[index].id
+                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            default:
+                panesConnectionLost(endpoint)
+            }
             for key in outgoingByGroup.keys {
                 outgoingByGroup[key]?.connectionLost(endpoint: endpoint, connection: generation)
             }
@@ -3374,13 +3451,34 @@ public final class MachineStore {
             publishPolicy(machineIndex: index)
             retireDisallowedRoutes(machineIndex: index)
             guard machines[index].connectionPreference.permits(parent) else { return }
+            let supportAck = HubSupportAck(acknowledgment)
+            let supportsTerminal = HubSupport.check(supportAck, needs: [.terminalView]).isSupported
+            let previousHello = helloAcksByEndpoint[endpoint]
+            let identityChanged = previousHello.map { prev in
+                prev.authorityKey != authority
+                    || (prev.sessionId != nil && acknowledgment.sessionId != prev.sessionId)
+                    || (prev.harness != nil && acknowledgment.harness != prev.harness)
+                    || (prev.harnessSessionId != nil && acknowledgment.harnessSessionId != prev.harnessSessionId)
+            } ?? false
+            if !supportsTerminal || identityChanged {
+                let machineID = machines[index].id
+                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            }
+            helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
+                generation: generation,
+                ack: supportAck,
+                harness: acknowledgment.harness,
+                harnessSessionId: acknowledgment.harnessSessionId,
+                sessionId: acknowledgment.sessionId,
+                authorityKey: authority
+            )
             if endpoint == parent {
                 routeDidConnect(endpoint, machineIndex: index)
                 machines[index].status = .connected
                 }
             if endpoint == parent && machines[index].endpoint.id == endpoint.id {
                 machines[index].capabilities = acknowledgment.capabilities ?? []
-                machines[index].helloAck = HubSupportAck(acknowledgment)
+                machines[index].helloAck = supportAck
                 profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
@@ -3417,9 +3515,14 @@ public final class MachineStore {
             retireDisallowedRoutes(machineIndex: index)
             guard machines[index].connectionPreference.permits(parent) else { return }
             let activeOrigin = machines[index].endpoint.id == parent.id
+            let machineID = machines[index].id
+            var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
+            for key in terminalViews.keys where key.machineID == machineID {
+                oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
+            }
             if activeOrigin {
                 for session in response.sessions {
-                    let key = MachineSessionKey(machineID: machines[index].id, sessionID: session.sessionId)
+                    let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
                     // Siblings list the same on-disk transcripts. Keep a ready reader so
                     // an unrelated census cannot retrigger the selected history task.
                     if session.source != "daemon", let owner = routeBySession[key],
@@ -3434,6 +3537,18 @@ public final class MachineStore {
                 machines[index].sessions,
                 with: response.sessions
             )
+            for (key, previousBinding) in oldBindings {
+                let currentBinding = attachedBinding(of: machines[index], sessionID: key.sessionID)
+                if currentBinding == nil || currentBinding != previousBinding {
+                    retireTerminalViews { $0 == key }
+                }
+            }
+            if endpoint != parent {
+                let liveSessionIDs = Set(response.sessions.filter { $0.source == "daemon" }.map(\.sessionId))
+                retireTerminalViews { key in
+                    key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
+                }
+            }
             // Every route's own list is census for what it lists: in hub mode the hub lists no
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
             if activeOrigin && currentParentSocket {
@@ -3446,10 +3561,21 @@ public final class MachineStore {
                let ports = response.daemonPorts {
                 // A session daemon the hub no longer names is gone, and so is its evidence.
                 let named = Set(ports)
-                let machineID = machines[index].id
                 sessionProfileRecords = sessionProfileRecords.filter { key, record in
                     key.machineID != machineID || record.origin.host != parent.host
                         || record.origin.port == parent.port || named.contains(record.origin.port)
+                }
+                let retiredChildren = Set(routeBySession.compactMap { key, route in
+                    key.machineID == machineID && route.host == parent.host && route.port != parent.port
+                        && !named.contains(route.port) ? key : nil
+                })
+                if !retiredChildren.isEmpty {
+                    retireTerminalViews { retiredChildren.contains($0) }
+                    for key in retiredChildren {
+                        if let oldRoute = routeBySession.removeValue(forKey: key) {
+                            helloAcksByEndpoint[oldRoute] = nil
+                        }
+                    }
                 }
             }
             if activeOrigin && currentParentSocket {
@@ -3586,7 +3712,7 @@ public final class MachineStore {
                    !routeBySession.values.contains(where: { $0.id == questionEndpointID }) {
                     machines[index].questionConnectionGenerations.removeValue(forKey: questionEndpointID)
                 }
-                terminalViews[killedKey] = nil
+                retireTerminalViews { $0 == killedKey }
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {

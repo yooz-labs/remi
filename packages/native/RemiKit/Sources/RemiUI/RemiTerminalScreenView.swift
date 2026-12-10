@@ -1,5 +1,8 @@
 import RemiKit
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// A read-only, monochrome view of a terminal screen (ADR 0046, #1639).
 ///
@@ -21,9 +24,29 @@ public struct RemiTerminalScreenView: View {
     let presentation: RemiTerminalScreenPresentation
 
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 13
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appResignedActive = false
 
     public init(snapshot: SessionTerminalSnapshot) {
         presentation = RemiTerminalScreenPresentation(snapshot)
+    }
+
+    static func shouldConcealSnapshot(
+        scenePhase: ScenePhase,
+        resignedActive: Bool,
+        runningForPreviews: Bool = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
+    ) -> Bool {
+        #if canImport(UIKit)
+        if resignedActive { return true }
+        if runningForPreviews { return false }
+        return scenePhase != .active
+        #else
+        return false
+        #endif
+    }
+
+    private var isConcealed: Bool {
+        Self.shouldConcealSnapshot(scenePhase: scenePhase, resignedActive: appResignedActive)
     }
 
     private var cellWidth: CGFloat { fontSize * 0.6 }
@@ -31,29 +54,49 @@ public struct RemiTerminalScreenView: View {
     private var font: Font { .system(size: fontSize, design: .monospaced) }
 
     public var body: some View {
-        ScrollView([.horizontal, .vertical]) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(presentation.rows) { row in
-                    rowView(row)
-                        .frame(height: rowHeight, alignment: .leading)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(row.accessibilityLabel)
+        Group {
+            if isConcealed {
+                RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+                    .fill(RemiTheme.Color.surface)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: RemiTheme.Radius.control).stroke(RemiTheme.Color.hairline)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 140)
+                    .accessibilityLabel("Terminal hidden")
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(presentation.rows) { row in
+                            rowView(row)
+                                .frame(height: rowHeight, alignment: .leading)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(row.accessibilityLabel)
+                        }
+                    }
+                    .padding(RemiTheme.Spacing.s)
+                    .frame(minWidth: cellWidth * CGFloat(presentation.columns) + RemiTheme.Spacing.s * 2, alignment: .leading)
+                    .textSelection(.enabled)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+                .overlay {
+                    RoundedRectangle(cornerRadius: RemiTheme.Radius.control).stroke(RemiTheme.Color.hairline)
+                }
+                .contextMenu {
+                    Button("Copy screen", systemImage: "doc.on.doc") { copy(presentation.plainText) }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(presentation.accessibilitySummary)
             }
-            .padding(RemiTheme.Spacing.s)
-            .frame(minWidth: cellWidth * CGFloat(presentation.columns) + RemiTheme.Spacing.s * 2, alignment: .leading)
-            .textSelection(.enabled)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
-        .overlay {
-            RoundedRectangle(cornerRadius: RemiTheme.Radius.control).stroke(RemiTheme.Color.hairline)
+        #if canImport(UIKit)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            appResignedActive = true
         }
-        .contextMenu {
-            Button("Copy screen", systemImage: "doc.on.doc") { copy(presentation.plainText) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            appResignedActive = false
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(presentation.accessibilitySummary)
+        #endif
     }
 
     @ViewBuilder

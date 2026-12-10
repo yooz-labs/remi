@@ -41,9 +41,13 @@ private var unavailableDirectSummary: RemiMachineSummary {
     )
 }
 
-/// Panes as a machine that advertises both capabilities would offer them. The terminal is the
-/// real controller driven by the golden snapshot frame.
-private func previewPanes(terminalOpen: Bool = true, download: FileDownloadFlow? = nil) -> SessionPanes {
+/// Panes as a signed direct WSS machine would offer them (Terminal on, Files disabled). The
+/// terminal is the real controller driven by the golden snapshot frame.
+private func previewPanes(
+    terminalOpen: Bool = true,
+    download: FileDownloadFlow? = nil,
+    allowFilesPreview: Bool = false
+) -> SessionPanes {
     let snapshot = RemiPreviewData.fixtureTerminalSnapshot
     var controller = TerminalViewController(sessionId: snapshot.header.sessionId, makeRequestId: { snapshot.requestId })
     let now = Date(timeIntervalSince1970: 1_792_627_200)
@@ -57,8 +61,12 @@ private func previewPanes(terminalOpen: Bool = true, download: FileDownloadFlow?
     }
     var panes = SessionPanes()
     panes.availability = RemiPaneAvailability(
-        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view", "file_download"]),
-        isConnected: true)
+        ack: HubSupportAck(
+            protocolVersion: .number(1),
+            capabilities: allowFilesPreview ? ["terminal_view", "file_download"] : ["terminal_view"]),
+        isConnected: true,
+        terminalBlock: nil,
+        filesBlock: allowFilesPreview ? nil : "File downloads are not yet enabled in this version of the app.")
     panes.terminal = controller
     panes.download = download
     return panes
@@ -366,12 +374,17 @@ private let inboxThreeProblemMachines = drawerMachines(
 #Preview("Session · Terminal not available") {
     var panes = previewPanes()
     panes.availability = RemiPaneAvailability(
-        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["file_download"]), isConnected: true)
+        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["workspaces"]),
+        isConnected: true,
+        terminalBlock: nil,
+        filesBlock: "File downloads are not yet enabled in this version of the app.")
     return SessionPreview(panes: panes, initialPane: .terminal)
 }
-#Preview("Session · Files pane") { SessionPreview(panes: previewPanes(), initialPane: .files) }
+#Preview("Session · Files pane") { SessionPreview(panes: previewPanes(allowFilesPreview: true), initialPane: .files) }
 #Preview("Session · Files pane · Verified") {
-    SessionPreview(panes: previewPanes(download: RemiFileDownloadPreviewFlows.flow(upTo: 3)), initialPane: .files)
+    SessionPreview(
+        panes: previewPanes(download: RemiFileDownloadPreviewFlows.flow(upTo: 3), allowFilesPreview: true),
+        initialPane: .files)
 }
 #Preview("Session · Notification focus") {
     SessionPreview(initialQuestionID: RemiPreviewData.binaryQuestion.questionID)

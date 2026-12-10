@@ -319,7 +319,11 @@ struct NativeWSSTransportTests {
         var plainChild = observation(rootKey: key, childKey: key, saved: key)
         plainChild.child = .init(endpoint: MachineEndpoint(host: "100.64.0.9", port: 18800), generation: UUID(), epoch: UUID(), admittedKey: key)
         #expect(refusal(plainChild) == .routeNotSecure)
-        #expect(!PaneTransportPolicy.current.directSecureTransport, "N1 enables no pane route")
+        #expect(PaneTransportPolicy.current.directTerminalView
+            && !PaneTransportPolicy.current.directFileDownload
+            && !PaneTransportPolicy.current.relaySemanticChild
+            && !PaneTransportPolicy.current.directSecureTransport,
+            "Direct WSS enables only terminal_view while keeping file downloads and relay panes off")
     }
 
     // MARK: - Live owned fixture

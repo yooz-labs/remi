@@ -1,13 +1,14 @@
 import Foundation
 
-/// Terminal-view and file-download sessions hosted by the store (#1639).
+/// Terminal-view and file-download sessions hosted by the store (#1639, #1641).
 ///
-/// Every entry point checks, in order: the machine is connected; its `hello_ack` advertises the
-/// capability (`HubSupport.check`, never a daemon version); the session's route may carry the
-/// family (`PaneTransportPolicy`); the session reported a conversation id to bind to. Any
-/// failure returns the reason in plain words and sends nothing. Today `PaneTransportPolicy`
-/// blocks every route, so none of this sends a frame; it is built so that a transport can switch
-/// it on in one place.
+/// Every entry point checks, in order: the machine is connected; the session's active route and
+/// socket generation received a `hello_ack` advertising the capability (`HubSupport.check`, never
+/// a daemon version); the route satisfies `PaneTransportPolicy` (direct `wss://` for
+/// `terminal_view`; file downloads and relay panes remain disabled); N1 `SecureDirectAdmission`
+/// admits (or revalidates) the exact root and child sockets under the full machine key; and the
+/// session reported its daemon-owned harness conversation id to bind to. Any failure returns the
+/// reason in plain words and sends nothing.
 extension MachineStore {
     public enum PaneStart: Sendable, Equatable {
         case started
@@ -17,8 +18,11 @@ extension MachineStore {
 
     private struct PaneRoute {
         let key: MachineSessionKey
+        let endpoint: MachineEndpoint
+        let generation: UUID
         let connection: RemiConnection
         let binding: AttachedBinding
+        let admission: SecureDirectAdmission?
     }
 
     private static var monotonicNow: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -33,29 +37,85 @@ extension MachineStore {
         return nil
     }
 
+    /// Snapshot of this session's own route ack, connection readiness, and per-pane transport/admission blocks.
+    public func paneAvailabilityInputs(
+        machineID: String,
+        sessionID: String
+    ) -> (ack: HubSupportAck?, isConnected: Bool, terminalBlock: String?, filesBlock: String?) {
+        guard let machine = machine(withIdentifier: machineID), machine.status == .connected else {
+            return (nil, false, nil, nil)
+        }
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        let route = routeBySession[key]
+        let routeRecord = route.flatMap { endpoint -> EndpointHelloRecord? in
+            guard let generation = connectionGenerations[endpoint],
+                  let record = helloAcksByEndpoint[endpoint],
+                  record.generation == generation
+            else { return nil }
+            return record
+        }
+        let filesReason = PaneTransportPolicy.blockReason(for: route ?? machine.endpoint, needs: .fileDownload)
+            ?? PaneTransportPolicy.fileDownloadDisabledReason
+        let terminalReason = paneBlock(machineID: machineID, sessionID: sessionID, needs: .terminalView)
+        return (routeRecord?.ack, routeRecord != nil, terminalReason, filesReason)
+    }
+
+    func retireTerminalViews(where predicate: (MachineSessionKey) -> Bool) {
+        for key in Array(terminalViews.keys) where predicate(key) {
+            terminalViews[key] = nil
+            terminalAdmissions[key] = nil
+            paneSendTails[key] = nil
+        }
+    }
+
     private enum RouteResult {
         case ready(PaneRoute)
         case blocked(String)
     }
 
     private func paneRoute(machineID: String, sessionID: String, needs capability: HubCapability) -> RouteResult {
-        guard let machine = machine(withIdentifier: machineID), machine.status == .connected,
-            let ack = machine.helloAck
-        else { return .blocked("Connect to this machine to use this view.") }
-        if let message = HubSupport.check(ack, needs: [capability]).message { return .blocked(message) }
-        let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard let route = routeBySession[key], let connection = connections[route] else {
-            return .blocked("This session is not connected.")
+        guard let machine = machine(withIdentifier: machineID), machine.status == .connected else {
+            return .blocked("Connect to this machine to use this view.")
         }
-        if let reason = paneTransportPolicy.reason(for: route) { return .blocked(reason) }
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let route = routeBySession[key],
+              let connection = connections[route],
+              let generation = connectionGenerations[route]
+        else { return .blocked("This session is not connected.") }
+        guard let hello = helloAcksByEndpoint[route], hello.generation == generation else {
+            return .blocked("This session has not finished connecting yet. Try again in a moment.")
+        }
+        if let reason = paneTransportPolicy.reason(for: route, needs: capability) { return .blocked(reason) }
+        if let message = HubSupport.check(hello.ack, needs: [capability]).message { return .blocked(message) }
+        if capability == .terminalView,
+           let ackSessionID = hello.sessionId,
+           !WireGuards.same(ackSessionID, sessionID) {
+            return .blocked("This session route does not match the selected session.")
+        }
+        var verifiedAdmission: SecureDirectAdmission?
+        if route.relayPin == nil {
+            switch secureDirectAdmission(machineID: machine.id, sessionID: sessionID) {
+            case .failure(let ineligibility):
+                return .blocked(ineligibility.unavailableMessage)
+            case .success(let admission):
+                if capability == .terminalView, let existing = terminalAdmissions[key],
+                   let replacement = revalidateSecureDirectAdmission(existing) {
+                    retireTerminalViews { $0 == key }
+                    return .blocked(replacement.unavailableMessage)
+                }
+                verifiedAdmission = admission
+            }
+        }
         guard let binding = attachedBinding(of: machine, sessionID: sessionID) else {
             return .blocked("This session has not reported its conversation yet. Try again in a moment.")
         }
-        return .ready(PaneRoute(key: key, connection: connection, binding: binding))
+        return .ready(PaneRoute(
+            key: key, endpoint: route, generation: generation, connection: connection,
+            binding: binding, admission: verifiedAdmission))
     }
 
     /// The conversation a request names: the daemon's own session, with the harness's own id.
-    private func attachedBinding(of machine: MachineState, sessionID: String) -> AttachedBinding? {
+    func attachedBinding(of machine: MachineState, sessionID: String) -> AttachedBinding? {
         guard let session = machine.sessions.first(where: { $0.sessionId == sessionID && $0.source == "daemon" }),
             let harness = AttachedHarness(rawValue: session.harness ?? "claude")
         else { return nil }
@@ -72,9 +132,14 @@ extension MachineStore {
 
     @discardableResult
     public func openTerminal(machineID: String, sessionID: String) -> PaneStart {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        if terminalViews[key]?.isActive != true {
+            terminalAdmissions[key] = nil
+        }
         switch paneRoute(machineID: machineID, sessionID: sessionID, needs: .terminalView) {
         case .blocked(let reason): return .blocked(reason)
         case .ready(let route):
+            if let admission = route.admission { terminalAdmissions[route.key] = admission }
             var controller = terminalViews[route.key] ?? TerminalViewController(sessionId: sessionID)
             let actions = controller.handle(.open, now: Self.monotonicNow, date: Date())
             terminalViews[route.key] = controller
@@ -85,10 +150,14 @@ extension MachineStore {
 
     public func leaveTerminal(machineID: String, sessionID: String) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard var controller = terminalViews[key] else { return }
+        guard var controller = terminalViews[key] else {
+            terminalAdmissions[key] = nil
+            return
+        }
         let actions = controller.handle(.leave, now: Self.monotonicNow, date: Date())
         terminalViews[key] = controller
         sendTerminal(actions, key: key)
+        terminalAdmissions[key] = nil
     }
 
     public func terminalView(machineID: String, sessionID: String) -> TerminalViewController? {
@@ -102,10 +171,12 @@ extension MachineStore {
         case .blocked:
             // No route can carry a close; the host retires a view with its connection (ADR 0047).
             terminalViews[key]?.markDisconnected()
+            terminalAdmissions[key] = nil
         }
     }
 
     private func sendTerminal(_ actions: [TerminalViewController.Action], route: PaneRoute) {
+        guard !actions.isEmpty else { return }
         let sessionID = route.key.sessionID
         let stamp = Self.stamp()
         var frames: [String] = []
@@ -127,6 +198,7 @@ extension MachineStore {
             }
             guard let frame = try? message.encodedFrame() else {
                 _ = terminalViews[route.key]?.interrupt()
+                terminalAdmissions[route.key] = nil
                 return
             }
             frames.append(frame)
@@ -136,11 +208,20 @@ extension MachineStore {
             return
         }
         let policy = paneTransportPolicy
-        Task { [weak self] in
+        let prior = paneSendTails[route.key]
+        let key = route.key
+        let endpoint = route.endpoint
+        let generation = route.generation
+        paneSendTails[key] = Task { [weak self] in
+            await prior?.value
             for frame in frames {
                 do { try await route.connection.sendEncodedFrame(frame, policy: policy) } catch {
                     // The close a failed send could return cannot go out on a channel that just failed.
-                    await MainActor.run { _ = self?.terminalViews[route.key]?.interrupt() }
+                    await MainActor.run {
+                        guard let self, self.connectionGenerations[endpoint] == generation else { return }
+                        _ = self.terminalViews[key]?.interrupt()
+                        self.terminalAdmissions[key] = nil
+                    }
                     return
                 }
             }
@@ -150,10 +231,27 @@ extension MachineStore {
     func receiveTerminalView(_ message: TerminalViewMessage, from endpoint: MachineEndpoint, machineIndex: Int) {
         guard let sessionID = message.sessionId else { return }
         let key = MachineSessionKey(machineID: machines[machineIndex].id, sessionID: sessionID)
-        // Only the connection a session's requests went out on may answer for it.
-        guard routeBySession[key] == endpoint, var controller = terminalViews[key] else { return }
+        // Only the admitted current socket owning this session may answer for it.
+        guard routeBySession[key] == endpoint,
+              let generation = connectionGenerations[endpoint],
+              let hello = helloAcksByEndpoint[endpoint], hello.generation == generation,
+              HubSupport.check(hello.ack, needs: [.terminalView]).isSupported,
+              paneTransportPolicy.reason(for: endpoint, needs: .terminalView) == nil,
+              var controller = terminalViews[key]
+        else { return }
+        if endpoint.relayPin == nil {
+            guard let admission = terminalAdmissions[key],
+                  revalidateSecureDirectAdmission(admission) == nil
+            else {
+                retireTerminalViews { $0 == key }
+                return
+            }
+        }
         let actions = controller.handle(.message(message), now: Self.monotonicNow, date: Date())
         terminalViews[key] = controller
+        if !controller.isActive {
+            terminalAdmissions[key] = nil
+        }
         sendTerminal(actions, key: key)
     }
 
@@ -238,7 +336,9 @@ extension MachineStore {
     func receiveFileFetch(_ message: FileFetchMessage, from endpoint: MachineEndpoint, machineIndex: Int) {
         guard let sessionID = message.sessionId else { return }
         let key = MachineSessionKey(machineID: machines[machineIndex].id, sessionID: sessionID)
-        guard routeBySession[key] == endpoint else { return }
+        guard routeBySession[key] == endpoint,
+              paneTransportPolicy.reason(for: endpoint, needs: .fileDownload) == nil
+        else { return }
         applyFile(.message(message), key: key)
     }
 
