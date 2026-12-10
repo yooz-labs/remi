@@ -162,7 +162,11 @@ struct PhoneLiveRootView: View {
         .task { store.reconcileSecureProfiles(from: .shared) }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { store.reconcileSecureProfiles(from: .shared) }
+            if phase == .active {
+                store.reconcileSecureProfiles(from: .shared)
+            } else if phase == .background {
+                PhoneBackgroundSuspensionCoordinator.flushPendingProfiles(in: store, notifications: relayNotifications)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             store.reconcileSecureProfiles(from: .shared)

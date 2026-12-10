@@ -44,36 +44,101 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
         let expiresAt: Int64
     }
     enum ContentOutcome: Equatable { case publish, duplicate, dismiss }
+    private let file: URL
     private let maximumMachines: Int
     private let maximumEntries: Int
     private var database: OpaquePointer?
     private let mutationLock: URL
     private let connectionLock = NSRecursiveLock()
+    private var activeLeaseCount = 0
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     init(file: URL, maximumMachines: Int = 32, maximumEntries: Int = 2048) throws {
         guard (1...32).contains(maximumMachines), (1...2048).contains(maximumEntries) else { throw NativePushStateError.invalid }
+        self.file = file
         self.maximumMachines = maximumMachines
         self.maximumEntries = maximumEntries
         guard file.isFileURL else { throw NativePushStateError.unavailable }
+        mutationLock = file.appendingPathExtension("identity-lock")
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        try openDatabaseLocked(verifyMigration: true)
+    }
+    deinit {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        closeDatabaseLocked()
+    }
+
+    var isDatabaseOpen: Bool {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return database != nil
+    }
+
+    var hasActiveIdentityMutationLease: Bool {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return activeLeaseCount > 0
+    }
+
+    /// Runs a non-blocking WAL checkpoint and closes the SQLite handle before
+    /// process suspension so iOS never observes an open App Group descriptor (`0xdead10cc`).
+    func prepareForSuspension() {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        guard let db = database else { return }
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointedFrames)
+        closeDatabaseLocked()
+    }
+
+    func reopenIfNeeded() throws {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        guard database == nil else { return }
+        try openDatabaseLocked(verifyMigration: false)
+    }
+
+    private func closeDatabaseLocked() {
+        guard let db = database else { return }
+        if sqlite3_close(db) != SQLITE_OK {
+            _ = sqlite3_close_v2(db)
+        }
+        database = nil
+    }
+
+    private func openDatabaseLocked(verifyMigration: Bool) throws {
+        guard database == nil else { return }
+        guard file.isFileURL else { throw NativePushStateError.unavailable }
         try NativePushFileProtection.directory(file.deletingLastPathComponent())
         try NativePushFileProtection.file(file)
-        mutationLock = file.appendingPathExtension("identity-lock")
-        let status = sqlite3_open_v2(file.path, &database,
+        var opened: OpaquePointer?
+        let status = sqlite3_open_v2(file.path, &opened,
                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
-        guard status == SQLITE_OK else {
-            if let database { sqlite3_close(database) }
-            database = nil
+        guard status == SQLITE_OK, let opened else {
+            if let opened { sqlite3_close(opened) }
             throw NativePushStateError.unavailable
         }
+        database = opened
         do {
             try NativePushFileProtection.file(file)
-            guard sqlite3_busy_timeout(database, 1000) == SQLITE_OK else { throw NativePushStateError.unavailable }
+            guard sqlite3_busy_timeout(opened, 1000) == SQLITE_OK else { throw NativePushStateError.unavailable }
             try execute("PRAGMA journal_mode=WAL")
             try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-wal"))
             try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-shm"))
             try execute("PRAGMA synchronous=FULL")
-            try transaction {
+            if !verifyMigration {
+                let version = try integer("PRAGMA user_version")
+                let application = try integer("PRAGMA application_id")
+                let generation = try? integer("SELECT generation FROM authority_generation WHERE slot=1")
+                if version == 6 && application == 1380798514, let generation, generation >= 0 {
+                    _ = try currentAuthorityLocked()
+                    return
+                }
+            }
+            try transactionLocked {
                 let version = try integer("PRAGMA user_version")
                 let application = try integer("PRAGMA application_id")
                 if version == 0 && application == 0 {
@@ -118,17 +183,20 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
                     throw NativePushStateError.corrupt
                 }
             }
-            _ = try currentAuthority()
+            _ = try currentAuthorityLocked()
         } catch {
-            if let database { sqlite3_close(database) }
-            database = nil
+            closeDatabaseLocked()
             throw error
         }
     }
-    deinit { if let database { sqlite3_close(database) } }
 
     func currentAuthority() throws -> Authority? {
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
+        return try currentAuthorityLocked()
+    }
+
+    private func currentAuthorityLocked() throws -> Authority? {
         return try statement("SELECT public_key,revision,requires_unlock FROM identity_authority WHERE slot=1") { stmt in
             let status = sqlite3_step(stmt)
             if status == SQLITE_DONE { return nil }
@@ -152,6 +220,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     /// before every effect, so equal public fields cannot hide a replaced lifetime.
     func authorityGeneration() throws -> Int64 {
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
         return try integer("SELECT generation FROM authority_generation WHERE slot=1")
     }
     /// Foreground relay trust comes from verified READY; notification-only trust
@@ -192,6 +261,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     func machineTrust(rid: Data) throws -> MachineTrust? {
         guard rid.count == 16 else { throw NativePushStateError.invalid }
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
         // One SQLite statement sees one consistent cross-process snapshot.
         return try statement("SELECT t.machine_key,t.endpoint,t.device_key,t.identity_revision,t.requires_unlock,t.relay_url,t.notification_relay_url FROM machine_trust t JOIN identity_authority a ON a.slot=1 AND a.public_key=t.device_key AND a.revision=t.identity_revision AND a.requires_unlock=t.requires_unlock JOIN authority_generation g ON g.slot=1 AND g.generation=t.generation WHERE t.rid=?") { stmt in
             try bind(rid, to: stmt, at: 1)
@@ -212,6 +282,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     /// rows remain readable for migration diagnostics, never as action authority.
     func completedMachineTrusts() throws -> [MachineTrust] {
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
         let rids: [Data] = try statement("SELECT rid FROM machine_trust WHERE relay_url IS NOT NULL ORDER BY rid") { stmt in
             var result = [Data]()
             while true {
@@ -226,6 +297,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
 
     func notificationMachineTrusts() throws -> [MachineTrust] {
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
         let rids: [Data] = try statement("SELECT rid FROM machine_trust WHERE relay_url IS NOT NULL OR notification_relay_url IS NOT NULL ORDER BY rid") { stmt in
             var result = [Data]()
             while true {
@@ -409,7 +481,16 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
             close(descriptor)
             throw busy ? NativePushStateError.busy : NativePushStateError.unavailable
         }
+        connectionLock.lock()
+        activeLeaseCount += 1
+        connectionLock.unlock()
         return NativeIdentityMutationLease(state: self, descriptor: descriptor)
+    }
+
+    fileprivate func releaseIdentityMutationLease() {
+        connectionLock.lock()
+        activeLeaseCount = max(0, activeLeaseCount - 1)
+        connectionLock.unlock()
     }
 
     fileprivate func invalidate() throws -> Int64 {
@@ -532,9 +613,12 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
               revision.utf8.count == 36, UUID(uuidString: revision) != nil else { throw NativePushStateError.invalid }
     }
     private func execute(_ sql: String) throws {
-        guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else { throw NativePushStateError.unavailable }
+        guard let database, sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
+            throw NativePushStateError.unavailable
+        }
     }
     private func statement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        guard let database else { throw NativePushStateError.unavailable }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw NativePushStateError.corrupt
@@ -554,6 +638,10 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     }
     private func transaction<T>(_ body: () throws -> T) throws -> T {
         connectionLock.lock(); defer { connectionLock.unlock() }
+        try reopenIfNeeded()
+        return try transactionLocked(body)
+    }
+    private func transactionLocked<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
         do { let result = try body(); try execute("COMMIT"); return result }
         catch { try? execute("ROLLBACK"); throw error }
@@ -586,5 +674,6 @@ final class NativeIdentityMutationLease {
         close(descriptor)
         descriptor = -1
         generation = nil
+        state.releaseIdentityMutationLease()
     }
 }

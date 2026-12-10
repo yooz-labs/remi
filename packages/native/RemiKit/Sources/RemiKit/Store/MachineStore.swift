@@ -490,6 +490,7 @@ public final class MachineStore {
     var ownedApprovalPollCount: Int { approvalPollTasks.count }
     /// Every endpoint this Store opened a connection to, in order (owned tests only).
     @ObservationIgnored private(set) var ownedDialedEndpoints: [MachineEndpoint] = []
+    @ObservationIgnored private(set) var ownedForegroundRecoveryActivationCount = 0
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
     public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
@@ -1418,6 +1419,9 @@ public final class MachineStore {
 
     func foregroundRecoveryActivated() {
         guard running else { return }
+        #if DEBUG
+        ownedForegroundRecoveryActivationCount += 1
+        #endif
         recovery().start()
         recovery().trigger(newEpisode: true)
     }
@@ -1510,6 +1514,40 @@ public final class MachineStore {
     }
 
     private func retireForeground(invalidateAnswers: Bool) {
+        let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers)
+        guard !activeConnections.isEmpty else { return }
+        Task {
+            for connection in activeConnections {
+                await connection.stop()
+            }
+        }
+    }
+
+    /// Retires foreground state synchronously and drains every active socket stop
+    /// concurrently, bounded by `timeout`.
+    public func suspendForegroundConnectionsAndDrain(timeout: Duration = .seconds(3)) async {
+        let activeConnections = retireForegroundState(invalidateAnswers: false)
+        guard !activeConnections.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await withTaskGroup(of: Void.self) { stops in
+                    for connection in activeConnections {
+                        stops.addTask {
+                            await connection.stop()
+                        }
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    @discardableResult
+    private func retireForegroundState(invalidateAnswers: Bool) -> [RemiConnection] {
         pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
         recoveryRequestedLifetimes.removeAll()
@@ -1551,11 +1589,7 @@ public final class MachineStore {
         pendingAnswers.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
-        Task {
-            for connection in activeConnections {
-                await connection.stop()
-            }
-        }
+        return activeConnections
     }
 
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {
@@ -2795,7 +2829,7 @@ public final class MachineStore {
             ? machines[index].durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() : nil)
         let generation = UUID()
         let trustIntent = pushTrustIntents.contains(endpoint)
-        let pushGeneration = try? pushStore?.generation()
+        let pushGeneration: Int64? = (endpoint.relayPin != nil && trustIntent) ? (try? pushStore?.generation()) : nil
         #if DEBUG
         let beforeParentHello = ownedBeforeParentHello
         let beforeParentReconnectState = ownedBeforeParentReconnectState
@@ -2940,8 +2974,15 @@ public final class MachineStore {
         return RelayChannelBroker.key(device: identity.publicKeyRaw, room: RelayCrypto.room(machine))
     }
     private func launchConnection(_ connection: RemiConnection, endpoint: MachineEndpoint, generation: UUID) {
-        guard connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
-        guard let key = brokerKey(endpoint) else { Task { await connection.start() }; return }
+        guard running, connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
+        guard let key = brokerKey(endpoint) else {
+            Task { [weak self] in
+                await connection.startIf { [weak self] in
+                    await self?.connectionIsCurrent(endpoint, generation: generation) == true
+                }
+            }
+            return
+        }
         let adopted = RelayChannelBroker.shared.adopt(key: key, id: generation, connection: connection,
             current: { [weak self] in await self?.connectionIsCurrent(endpoint, generation: generation) == true },
             resume: { [weak self] in await self?.resumeRetiredForeground(endpoint, generation: generation) })
