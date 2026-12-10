@@ -30,7 +30,7 @@ native targets now, not planned behavior.
 | Machine problem rows and recovery notes | No | Yes | Built, not run | Mac sidebar uses `RemiMachineStripPresentation` (problem rows, unique labels for same-named machines, accessibility labels) and `RemiMachineRecoveryState` copy. The recovery actions stay in the sessions column. |
 | Menu bar commands | N/A | N/A | Built, not run | Go menu (Inbox, Next and Previous Needs You, Previous and Next Session, Previous and Next Machine, Reconnect) and Find in Conversation. |
 | Window state restoration | No | Partial | Partial | Mac restores column layout and per-session unsent drafts per window with scene storage; machine and session selection already persisted. The Inbox view itself is not restored. |
-| Read-only terminal view | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has the pane, a strict view controller, and a monochrome screen view (#1639), shown only when the machine advertises `terminal_view` and the route can carry it. No daemon advertises it yet, and the app has no secure transport for it (ADR 0047), so it cannot be used. Mac wiring is not done. |
+| Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | No | The iPhone/iPad screen has the pane, strict controller and monochrome grid (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`, UIKit background concealment) when startup `[daemon.panes].terminal_view = true` (default `false`); relay terminal, file downloads, PTY input and remote resize remain disabled, Mac wiring is not done, and `OG-VIS` / `OG-TRUST` remain pending. |
 | File download by path | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. The app has no signed direct HTTPS/WSS transport (ADR 0045), so it cannot be used. There is no directory browsing in the protocol. Mac wiring is not done. |
 | Diffs | Web has terminal-era surfaces | No | No | Out of scope X5 (#1245). |
 
@@ -108,3 +108,21 @@ Limitations found:
 - Machine recovery actions (retry, approval commands) remain in the sessions column; the
   sidebar only names the state.
 - The `remi pair` QR flow is still iPhone only.
+
+## Direct terminal pane (#1641)
+
+- **Direct-first qualification (`2026-12-10`):** `HubCapability.terminalView` is
+  advertised on attached session daemons (Claude and Codex) only over signed
+  public WSS when `[daemon.panes].terminal_view = true` (default `false`, read
+  at startup only).
+- **Admission and actor guards:** `MachineStore` and `MachinePanes` key every
+  route by endpoint/generation, require a matching-session child `hello_ack`,
+  check N1 `SecureDirectAdmission`, serialize sends, conceal terminal snapshots
+  in UIKit background/resign transitions (`RemiTerminalScreenView`), and retire
+  views on disconnect, capability withdrawal, detach/rebind, Forget or key
+  rotation. `RemiConnection` classifies outgoing frames before any write,
+  refusing plain `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*`
+  and `image_*`.
+- **What remains separate:** UI previews and device visuals (`OG-VIS`), two-machine
+  system-trusted WSS execution (`OG-TRUST`), encrypted relay terminal routing
+  and Mac app wiring remain outside this direct iPhone/iPad change.
