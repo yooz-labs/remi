@@ -9,6 +9,7 @@ import {
   withInterprocessFileLockNonblocking,
 } from '../../src/storage/interprocess-file-lock.ts';
 import type { TerminalSendSlot } from '../../src/terminal/send-slot.ts';
+import { TerminalViewService } from '../../src/terminal/view-service.ts';
 import {
   type TerminalServiceFixture,
   terminalServiceFixture,
@@ -1074,3 +1075,78 @@ for (const change of ['runtime', 'attachment', 'binding'] as const)
     ).toBe(false);
     expect(peer.connection()?.isConnected).toBe(true);
   });
+
+for (const harness of ['claude', 'codex'] as const)
+  test(`isAvailable and startup enabled gate qualify ${harness} on signed WSS and fail closed otherwise`, async () => {
+    const f = await fixture({ harness });
+    const peer = await f.client();
+    let gateEnabled = false;
+    const stableRuntime = {};
+    f.service.close();
+    const gated = new TerminalViewService({
+      identityStore: f.trust,
+      sessions: f.registry,
+      bindings: f.bindings,
+      capture: f.capture,
+      directAdapter: () => f.adapter,
+      runtimeFor: (id) => (id === f.sessionId ? stableRuntime : undefined),
+      enabled: () => gateEnabled,
+    });
+    const peerConnection = peer.connection();
+    if (!peerConnection) throw new Error('Expected actual peer connection');
+    try {
+      expect(gated.isAvailable(peer.id)).toBe(false);
+      gated.handle(peer.id, { kind: 'request', request: peer.open() });
+      await Bun.sleep(40);
+      expect(peer.frames).toEqual([]);
+      expect(views(f)).toHaveLength(0);
+      expect(peerConnection.isConnected).toBe(true);
+
+      gateEnabled = true;
+      expect(gated.isAvailable(peer.id)).toBe(true);
+
+      gated.handle(peer.id, { kind: 'request', request: peer.open() });
+      await until(
+        () => peer.frames.some((frame) => frame.type === 'session_terminal_opened'),
+        'gated service opens when enabled',
+      );
+      const opened = peer.frames.find((frame) => frame.type === 'session_terminal_opened');
+      if (opened?.type !== 'session_terminal_opened') throw new Error('Expected opened frame');
+
+      // Wait until the Open ping/pong receipt settles before retiring via disabled gate.
+      const record = (
+        Reflect.get(gated, 'records') as Map<object, { slot: { busy: boolean } }>
+      ).get(peerConnection);
+      await until(() => !record?.slot.busy, 'gated Open receipt settles');
+
+      // Flipping disabled mid-run withdraws eligibility and retires the view cleanly.
+      gateEnabled = false;
+      expect(gated.isAvailable(peer.id)).toBe(false);
+      gated.handle(peer.id, {
+        kind: 'request',
+        request: peer.read(opened.viewId),
+      });
+      await until(
+        () =>
+          views(f).length === 0 &&
+          !peer.frames.some((frame) => frame.type === 'session_terminal_snapshot'),
+        'disabled gate retires view',
+      );
+      expect(peer.frames.some((frame) => frame.type === 'session_terminal_snapshot')).toBe(false);
+      expect(peerConnection.isConnected).toBe(true);
+
+      // Re-enabling keeps availability governed by live authority; revoking grant flips false.
+      gateEnabled = true;
+      expect(gated.isAvailable(peer.id)).toBe(true);
+      expect(f.trust.removeAuthorizedKey(peer.identity.fingerprint)).toBe(true);
+      expect(gated.isAvailable(peer.id)).toBe(false);
+    } finally {
+      gated.close();
+    }
+  });
+
+test('plain WS peer is always reported unavailable even when startup flag is enabled', async () => {
+  const f = await fixture({ tls: false });
+  const peer = await f.client();
+  expect(f.service.isAvailable(peer.id)).toBe(false);
+});

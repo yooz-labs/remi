@@ -430,7 +430,7 @@ export class Connection {
               createNotificationHostResponse(message.id, { success: false, error: 'UNSUPPORTED' }),
             );
         },
-        // B2 defines syntax only; a secure host route and caller must qualify first (#1612).
+        // Handled by handleTerminalViewFrame before legacy dispatch when TerminalViewService is wired (#1641).
         session_terminal_open: () => this.close('Terminal view unavailable'),
         session_terminal_read: () => this.close('Terminal view unavailable'),
         session_terminal_close: () => this.close('Terminal view unavailable'),

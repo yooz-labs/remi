@@ -60,6 +60,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   notifications: 'manage paired-device background notifications',
   session_profiles: 'list profiles and start a session in a chosen profile',
   profile_usage: 'show or refresh profile usage',
+  terminal_view: 'show the terminal of the attached session',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

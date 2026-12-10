@@ -1,4 +1,4 @@
-/** Signed direct WSS only (#1643); no capability, relay, input or automatic replay. */
+/** Signed direct WSS only (#1643); conditional capability via startup gate (#1641); no relay, input or replay. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
   TerminalViewBinding,
@@ -31,6 +31,8 @@ export interface TerminalViewServiceHost {
   readonly capture: TerminalCaptureHost;
   readonly directAdapter: () => WebSocketAdapter | undefined;
   readonly runtimeFor: (sessionId: string) => object | undefined;
+  /** Startup pane kill switch (#1641); defaults true for standalone fixture callers. */
+  readonly enabled?: () => boolean;
 }
 interface Authority {
   readonly connection: Connection;
@@ -100,6 +102,10 @@ export class TerminalViewService {
     this.timer.unref();
   }
 
+  private get isEnabled(): boolean {
+    return !this.closed && (this.host.enabled?.() ?? true);
+  }
+
   private direct(id: string): Connection | undefined {
     const adapter = this.host.directAdapter();
     return adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
@@ -132,7 +138,7 @@ export class TerminalViewService {
     const context = this.host.capture.contextFor(sessionId);
     const binding = this.host.bindings.getIdentity(sessionId);
     if (
-      this.closed ||
+      !this.isEnabled ||
       !epoch ||
       !identity ||
       identity.proxy ||
@@ -160,6 +166,22 @@ export class TerminalViewService {
       context,
       binding: { harness: binding.harness, harnessSessionId: binding.harnessSessionId },
     };
+  }
+
+  isAvailable(connectionId: string): boolean {
+    try {
+      const connection = this.direct(connectionId);
+      const key = connection ? connectionDeviceKey(connection) : null;
+      const session = this.host.sessions.getSessionForConnection(connectionId);
+      if (!this.isEnabled || !connection || !key || !session) return false;
+      return this.grant(
+        key,
+        (epoch) => this.actor(connection, session.sessionId, epoch) !== null,
+        true,
+      );
+    } catch {
+      return false;
+    }
   }
 
   private current(record: Record, epoch: string | null): TerminalViewRefusalCode | null {
@@ -223,7 +245,13 @@ export class TerminalViewService {
     const request = correlation(ingress);
     const connection = this.direct(connectionId);
     const key = connection && connectionDeviceKey(connection);
-    if (!connection || !key || this.closed) return;
+    if (!connection || !key || !this.isEnabled) {
+      if (connection) {
+        const existing = this.records.get(connection);
+        if (existing) this.retire(existing);
+      }
+      return;
+    }
     let record = this.records.get(connection);
     let grantEntered = false;
     try {
