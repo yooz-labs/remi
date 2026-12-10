@@ -25,7 +25,10 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-web-')));
   const store = new UsageStore(root);
   const at = 1_700_000_000_000;
-  store.mergeClaude('work', 0, { fiveHour: { capturedAt: at, usedPercentage: 20 } });
+  const resetsAtSeconds = Math.floor(at / 1000) + 3660;
+  store.mergeClaude('work', 0, {
+    fiveHour: { capturedAt: at, usedPercentage: 20, resetsAt: resetsAtSeconds },
+  });
   let profiles = parseProfiles({
     work: {
       label: 'Machine only',
@@ -95,7 +98,12 @@ test('real handler replacements and reread pass through WebSocketClient into Usa
     handler.onProfileUsageRequest(connectionId, requests[0]!.id, () => true);
     await waitFor(() => render().includes('Machine only'));
     expect(render()).not.toContain('Secret profile');
+    expect(render()).toContain('20% used');
     expect(render()).toContain('1 min ago');
+    expect(render()).toContain(
+      `Resets ${new Date(resetsAtSeconds * 1000).toLocaleString()} (in 1 hr)`,
+    );
+    expect(render()).not.toContain('no reading since');
     profiles = parseProfiles({ work: { label: 'Machine only', remote_visible: true, claude: { expects: 'subscription', dir: path.join(root, 'work') } }, deny: { label: 'Deny', remote_visible: false, codex: { expects: 'subscription', dir: path.join(root, 'deny') } } });
     state.refresh('one', 'deny');
     await handler.onProfileUsageRefreshRequest(connectionId, requests[1]!.id, 'deny', () => true);
