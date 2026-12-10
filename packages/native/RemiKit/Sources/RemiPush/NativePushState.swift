@@ -126,8 +126,7 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
             try NativePushFileProtection.file(file)
             guard sqlite3_busy_timeout(opened, 1000) == SQLITE_OK else { throw NativePushStateError.unavailable }
             try execute("PRAGMA journal_mode=WAL")
-            try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-wal"))
-            try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-shm"))
+            try protectCompanionFilesLocked()
             try execute("PRAGMA synchronous=FULL")
             if !verifyMigration {
                 let version = try integer("PRAGMA user_version")
@@ -199,7 +198,10 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     private func currentAuthorityLocked() throws -> Authority? {
         return try statement("SELECT public_key,revision,requires_unlock FROM identity_authority WHERE slot=1") { stmt in
             let status = sqlite3_step(stmt)
-            if status == SQLITE_DONE { return nil }
+            if status == SQLITE_DONE {
+                try protectCompanionFilesLocked()
+                return nil
+            }
             guard status == SQLITE_ROW, sqlite3_column_type(stmt, 0) == SQLITE_BLOB,
                   sqlite3_column_bytes(stmt, 0) == 32, let bytes = sqlite3_column_blob(stmt, 0),
                   sqlite3_column_type(stmt, 1) == SQLITE_TEXT else {
@@ -212,8 +214,15 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
             let revision = try self.text(stmt, 1)
             try Self.validate(key, revision)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw NativePushStateError.corrupt }
+            try protectCompanionFilesLocked()
             return Authority(publicKey: key, revision: revision, requiresAppUnlock: protected)
         }
+    }
+
+    private func protectCompanionFilesLocked() throws {
+        try NativePushFileProtection.file(file)
+        try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-wal"))
+        try NativePushFileProtection.file(URL(fileURLWithPath: file.path + "-shm"))
     }
 
     /// Captured by the codec, the effect and the registration coordinator, and rechecked
@@ -643,8 +652,15 @@ final class NativePushState: NativeIdentityAuthorityBarrier {
     }
     private func transactionLocked<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
-        do { let result = try body(); try execute("COMMIT"); return result }
-        catch { try? execute("ROLLBACK"); throw error }
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            try protectCompanionFilesLocked()
+            return result
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 }
 

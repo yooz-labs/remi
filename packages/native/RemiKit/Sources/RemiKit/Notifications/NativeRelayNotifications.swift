@@ -78,6 +78,7 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var activeBackgroundTask: (token: NativeBackgroundTaskToken, epoch: Int)?
     @ObservationIgnored private var graceTask: Task<Void, Never>?
     @ObservationIgnored private var quiesceTask: Task<Void, Never>?
+    @ObservationIgnored private var activeDrain: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var quiesceEpoch: Int?
     @ObservationIgnored private var expirationTriggered = false
     @ObservationIgnored private var pendingForegroundRecovery = false
@@ -168,11 +169,25 @@ public final class NativeRelayNotifications {
     #endif
 
     private func initializeConfiguredStores() {
+        initializeConfiguredStores(
+            loadPushStore: { try RemiPushStore.configured() },
+            service: NativeIdentityRecordStore.defaultService,
+            account: NativeIdentityRecordStore.defaultAccount
+        )
+    }
+
+    package func initializeConfiguredStores(
+        loadPushStore: () throws -> RemiPushStore,
+        service: String,
+        account: String
+    ) {
+        defer {
+            closePushStoreIfSuspended()
+        }
         do {
-            let push = try RemiPushStore.configured()
+            let push = try loadPushStore()
             pushStore = push
-            let identity = ClientIdentityStore(service: NativeIdentityRecordStore.defaultService,
-                account: NativeIdentityRecordStore.defaultAccount, pushStore: push)
+            let identity = ClientIdentityStore(service: service, account: account, pushStore: push)
             identityStore = identity
             // Cold background launches must not migrate, reconcile or create Dpk.
             _ = try identity.loadCurrent()
@@ -187,6 +202,24 @@ public final class NativeRelayNotifications {
             pendingRevocations = disabledHosts
         }
     }
+
+    #if DEBUG
+    package convenience init(ownedColdDefaultsSuite defaultsSuite: String,
+                             loadPushStore: () throws -> RemiPushStore,
+                             service: String, account: String) throws {
+        let prefix = "live.yooz.remi.tests.notifications."
+        guard defaultsSuite.hasPrefix(prefix),
+              UUID(uuidString: String(defaultsSuite.dropFirst(prefix.count))) != nil,
+              let defaults = UserDefaults(suiteName: defaultsSuite) else { throw RemiPushError.invalid }
+        self.init(ownedDefaults: defaults)
+        initializeConfiguredStores(loadPushStore: loadPushStore, service: service, account: account)
+    }
+
+    private init(ownedDefaults: UserDefaults) {
+        preferences = ownedDefaults
+        ownedTesting = true
+    }
+    #endif
 
     #if os(macOS) && DEBUG
     package init(fixtureNotificationsForTesting: Void) {
@@ -227,6 +260,9 @@ public final class NativeRelayNotifications {
         pendingRevocations = disabledHosts
         do { _ = try ownedIdentityStore.loadCurrent() }
         catch { startupError = "The owned device identity is unavailable." }
+        if !foreground {
+            ownedPushStore.prepareForSuspension()
+        }
         if let ownedForegroundEndpoints {
             guard let identity = try ownedIdentityStore.loadCurrent(),
                   ownedForegroundEndpoints.allSatisfy({ endpoint in
@@ -487,7 +523,8 @@ public final class NativeRelayNotifications {
         graceTask = nil
         gracePending = false
         wakeActionWaiters()
-        if quiesceTask == nil {
+        activeDrain?.task.cancel()
+        if quiesceEpoch != epoch {
             beginQuiesce(epoch: epoch, fromExpiration: true)
         }
     }
@@ -503,6 +540,7 @@ public final class NativeRelayNotifications {
                     self.quiesceTask = nil
                     self.quiesceEpoch = nil
                 }
+                self.closePushStoreIfSuspended()
             }
             if !fromExpiration && !self.expirationTriggered && self.actionInFlight {
                 await self.waitForActionToSettle(timeout: self.actionShieldTimeout, epoch: epoch)
@@ -519,7 +557,15 @@ public final class NativeRelayNotifications {
                     let drainTimeout = (fromExpiration || self.expirationTriggered)
                         ? min(self.backgroundDrainTimeout, .milliseconds(500))
                         : self.backgroundDrainTimeout
-                    await store.suspendForegroundConnectionsAndDrain(timeout: drainTimeout)
+                    let drainID = UUID()
+                    let drainTask = Task { @MainActor in
+                        await store.suspendForegroundConnectionsAndDrain(timeout: drainTimeout)
+                    }
+                    self.activeDrain = (drainID, drainTask)
+                    await drainTask.value
+                    if self.activeDrain?.id == drainID {
+                        self.activeDrain = nil
+                    }
                     if !self.foreground, self.suspensionEpoch == epoch {
                         self.onFlushProfiles?(store)
                     }
@@ -535,6 +581,12 @@ public final class NativeRelayNotifications {
                 self.pushStore?.prepareForSuspension()
             }
             self.endBackgroundTask(for: epoch)
+        }
+    }
+
+    private func closePushStoreIfSuspended() {
+        if !foreground && !gracePending && quiesceTask == nil && !actionInFlight {
+            pushStore?.prepareForSuspension()
         }
     }
 
@@ -818,6 +870,7 @@ public final class NativeRelayNotifications {
         guard let carrier = delivery.carrier,
               let value = try? JSONSerialization.jsonObject(with: carrier) else {
             lastBackgroundActionOutcome = .refused
+            closePushStoreIfSuspended()
             return .refused
         }
         let content = UNMutableNotificationContent()
@@ -845,9 +898,7 @@ public final class NativeRelayNotifications {
                 pendingForegroundRecovery = false
                 store.foregroundRecoveryActivated()
             }
-            if !foreground && !gracePending && quiesceTask == nil {
-                pushStore?.prepareForSuspension()
-            }
+            closePushStoreIfSuspended()
         }
         do {
             guard let pushStore, let identityStore, !Task.isCancelled else { throw RemiPushError.unavailable }

@@ -282,6 +282,7 @@ public actor RemiConnection {
     private var initialDirectHelloPending = false
     private var directOpeningCompleted = false
     private var shouldRun = false
+    private var hasStopped = false
     private var relayHandshake: RelayHandshake?
     private var relayChannel: RelayChannel?
     private var relaySecret: Data?
@@ -361,6 +362,7 @@ public actor RemiConnection {
     nonisolated var ownedExpectedMachineID: String? { expectedMachineID }
     var ownedConfiguration: RemiConnectionConfiguration { configuration }
     var ownedCurrentState: RemiConnectionState { state }
+    var ownedShouldRun: Bool { shouldRun }
     /// Owned integration sessions only; production always uses normal URLSession trust.
     func useOwnedTestSession(_ session: URLSession) throws {
         guard !shouldRun else { throw RelayFailure.state }
@@ -422,21 +424,28 @@ public actor RemiConnection {
     }
 
     public func start() {
-        guard !shouldRun else { return }
+        guard !shouldRun, !hasStopped else { return }
         shouldRun = true
         runTask = Task { await run() }
     }
 
     func startIf(_ shouldStart: @Sendable () async -> Bool) async {
         let capturedStopEpoch = stopEpoch
-        guard !shouldRun else { return }
+        guard !shouldRun, !hasStopped else { return }
         guard await shouldStart() else { return }
-        guard !shouldRun, stopEpoch == capturedStopEpoch else { return }
+        guard !shouldRun, !hasStopped, stopEpoch == capturedStopEpoch else { return }
         start()
     }
 
     public func stop() async {
+        await stop(retire: false)
+    }
+
+    package func stop(retire: Bool) async {
         shouldRun = false
+        if retire {
+            hasStopped = true
+        }
         stopEpoch &+= 1
         if let existing = stopTask {
             await awaitStopTask(existing)
@@ -508,6 +517,7 @@ public actor RemiConnection {
     }
 
     private func restart() {
+        guard !hasStopped else { return }
         shouldRun = true
         runTask?.cancel()
         runTask = Task { await run() }

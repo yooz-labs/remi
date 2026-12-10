@@ -1514,26 +1514,35 @@ public final class MachineStore {
     }
 
     private func retireForeground(invalidateAnswers: Bool) {
-        let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers)
+        let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers).connections
         guard !activeConnections.isEmpty else { return }
         Task {
             for connection in activeConnections {
-                await connection.stop()
+                await connection.stop(retire: true)
             }
         }
     }
 
-    /// Retires foreground state synchronously and drains every active socket stop
-    /// concurrently, bounded by `timeout`.
+    /// Retires foreground state synchronously and drains every active socket and
+    /// pairing retirement task concurrently, bounded by `timeout`.
     public func suspendForegroundConnectionsAndDrain(timeout: Duration = .seconds(3)) async {
-        let activeConnections = retireForegroundState(invalidateAnswers: false)
-        guard !activeConnections.isEmpty else { return }
+        let retired = retireForegroundState(invalidateAnswers: false)
+        guard !retired.connections.isEmpty || retired.pairingCancellation != nil else { return }
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 await withTaskGroup(of: Void.self) { stops in
-                    for connection in activeConnections {
+                    for connection in retired.connections {
                         stops.addTask {
-                            await connection.stop()
+                            await connection.stop(retire: true)
+                        }
+                    }
+                    if let pairingCancellation = retired.pairingCancellation {
+                        stops.addTask {
+                            await withTaskCancellationHandler {
+                                await pairingCancellation.value
+                            } onCancel: {
+                                pairingCancellation.cancel()
+                            }
                         }
                     }
                 }
@@ -1547,8 +1556,8 @@ public final class MachineStore {
     }
 
     @discardableResult
-    private func retireForegroundState(invalidateAnswers: Bool) -> [RemiConnection] {
-        pairingCoordinator?.cancel()
+    private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
         recoveryRequestedLifetimes.removeAll()
         for task in approvalPollTasks.values { task.cancel() }
@@ -1589,7 +1598,7 @@ public final class MachineStore {
         pendingAnswers.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
-        return activeConnections
+        return (activeConnections, pairingCancellation)
     }
 
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {

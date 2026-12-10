@@ -126,6 +126,9 @@ private final class OwnedSuspensionPeer: @unchecked Sendable {
     var acceptedConnectionCount: Int {
         lock.lock(); defer { lock.unlock() }; return acceptedCount
     }
+    var publicKeyBase64: String {
+        key.publicKey.rawRepresentation.base64EncodedString()
+    }
 
     func start() async throws -> UInt16 {
         listener.stateUpdateHandler = { [weak self] state in
@@ -406,15 +409,20 @@ private final class TimestampRecorder: @unchecked Sendable {
 private func waitUntil(
     _ description: String,
     timeout: Duration = .seconds(10),
-    _ predicate: () -> Bool
+    _ predicate: @MainActor () async -> Bool
 ) async throws {
     let deadline = ContinuousClock.now.advanced(by: timeout)
-    while !predicate() {
+    while await !predicate() {
         guard ContinuousClock.now < deadline else {
             throw SuspensionPeerError.timedOut(description)
         }
         try await Task.sleep(for: .milliseconds(10))
     }
+}
+
+private func posixPermissions(of url: URL) -> Int? {
+    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    return (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? Int
 }
 
 @MainActor
@@ -465,6 +473,12 @@ struct BackgroundSuspensionTests {
 
         #expect(state.isDatabaseOpen)
         #expect(!openFilePaths(in: directory).isEmpty)
+        #expect(posixPermissions(of: directory) == 0o700)
+        #expect(posixPermissions(of: file) == 0o600)
+        let walFile = URL(fileURLWithPath: file.path + "-wal")
+        let shmFile = URL(fileURLWithPath: file.path + "-shm")
+        #expect(posixPermissions(of: walFile).map { $0 == 0o600 } ?? true)
+        #expect(posixPermissions(of: shmFile).map { $0 == 0o600 } ?? true)
 
         // First call checkpoints WAL and closes all SQLite descriptors on secure-push.sqlite.
         state.prepareForSuspension()
@@ -476,27 +490,86 @@ struct BackgroundSuspensionTests {
         #expect(!state.isDatabaseOpen)
         #expect(openFilePaths(in: directory).isEmpty)
 
-        // Lazy reopen on next access restores authority and generation cleanly.
+        // Lazy reopen on next access restores authority and generation cleanly and protects recreated WAL/SHM files.
         let authority = try state.currentAuthority()
         #expect(state.isDatabaseOpen)
         #expect(authority == .init(publicKey: identity.publicKeyRaw, revision: identity.revision, requiresAppUnlock: false))
         #expect(try state.authorityGeneration() == generation)
+        #expect(posixPermissions(of: directory) == 0o700)
+        #expect(posixPermissions(of: file) == 0o600)
+        #expect(posixPermissions(of: shmFile) == 0o600)
 
-        // Passive WAL checkpoint never blocks even if another connection holds a WAL read transaction.
+        let postReopenLease = try state.acquireIdentityMutation()
+        let nextGeneration = try postReopenLease.invalidateIdentityAuthority()
+        try postReopenLease.installIdentityAuthority(
+            publicKey: identity.publicKeyRaw,
+            revision: identity.revision,
+            requiresAppUnlock: false,
+            generation: nextGeneration
+        )
+        postReopenLease.release()
+        #expect(posixPermissions(of: walFile) == 0o600)
+        #expect(posixPermissions(of: shmFile) == 0o600)
+
+        // Permissive companion modes introduced while open are repaired back to 0o600 by transactions and reads.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: walFile.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: shmFile.path)
+        _ = try state.currentAuthority()
+        #expect(posixPermissions(of: walFile) == 0o600)
+        #expect(posixPermissions(of: shmFile) == 0o600)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: walFile.path)
+        let repairLease = try state.acquireIdentityMutation()
+        _ = try repairLease.invalidateIdentityAuthority()
+        repairLease.release()
+        #expect(posixPermissions(of: walFile) == 0o600)
+
+        // Symlinked companion WAL or DB files are refused on reopen.
+        state.prepareForSuspension()
+        let symlinkTarget = directory.appendingPathComponent("target.txt")
+        try Data("x".utf8).write(to: symlinkTarget)
+        if FileManager.default.fileExists(atPath: walFile.path) {
+            try FileManager.default.removeItem(at: walFile)
+        }
+        try FileManager.default.createSymbolicLink(at: walFile, withDestinationURL: symlinkTarget)
+        #expect(throws: (any Error).self) {
+            try state.reopenIfNeeded()
+        }
+        #expect(!state.isDatabaseOpen)
+        try FileManager.default.removeItem(at: walFile)
+        try FileManager.default.removeItem(at: symlinkTarget)
+        try state.reopenIfNeeded()
+
+        // Symlinked SQLite path is also refused.
+        let symlinkDBDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-x2-symlink-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: symlinkDBDir,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: symlinkDBDir) }
+        let symlinkDB = symlinkDBDir.appendingPathComponent("secure-push.sqlite")
+        try FileManager.default.createSymbolicLink(at: symlinkDB, withDestinationURL: file)
+        #expect(throws: (any Error).self) {
+            _ = try NativePushState(file: symlinkDB)
+        }
+
+        // Passive WAL checkpoint never blocks even if another connection holds an exclusive transaction.
         var external: OpaquePointer?
         #expect(sqlite3_open_v2(file.path, &external, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
-        defer {
-            if let external {
-                _ = sqlite3_exec(external, "COMMIT", nil, nil, nil)
-                _ = sqlite3_close(external)
-            }
-        }
-        #expect(sqlite3_exec(external, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK)
-        #expect(sqlite3_exec(external, "SELECT count(*) FROM authority_generation", nil, nil, nil) == SQLITE_OK)
-
+        #expect(sqlite3_exec(external, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+        let checkpointStart = ContinuousClock.now
         state.prepareForSuspension()
+        let checkpointElapsed = checkpointStart.duration(to: .now)
+        #expect(checkpointElapsed < .seconds(1), "Passive WAL checkpoint must stay non-blocking under busy lock")
         #expect(!state.isDatabaseOpen)
         #expect(!state.hasActiveIdentityMutationLease)
+        if let external {
+            _ = sqlite3_exec(external, "ROLLBACK", nil, nil, nil)
+            _ = sqlite3_close(external)
+        }
+        #expect(openFilePaths(in: directory).isEmpty)
     }
 
     @Test func remiPushStorePrepareForSuspensionAndReopenWorks() throws {
@@ -580,7 +653,7 @@ struct BackgroundSuspensionTests {
 
         store.stop()
         await notifications.waitForBackgroundQuiesce()
-        _ = flushCalls
+        #expect(flushCalls == 1)
     }
 
     @Test func graceExpiryDrainsStopBeforeEndingTaskFlushesProfilesAndClosesSQLite() async throws {
@@ -789,8 +862,10 @@ struct BackgroundSuspensionTests {
         }
         try await gate.waitUntilEntered()
 
-        // Wait past the 50ms grace timeout while receiveAction() is still running.
-        try await Task.sleep(for: .milliseconds(120))
+        // Wait until grace expires into the action shield wait while receiveAction() is still running.
+        try await waitUntil("grace entered shield wait") { !notifications.gracePending }
+        await Task.yield()
+        #expect(!notifications.gracePending)
         #expect(controller.endedTokens.isEmpty, "Grace expiry must shield active receiveAction() before ending task")
         #expect(!store.connectionGenerations.isEmpty, "Foreground connections must remain sheltered until action settles")
         #expect(harness.pushStore.isDatabaseOpen)
@@ -843,8 +918,10 @@ struct BackgroundSuspensionTests {
         }
         try await gate.waitUntilEntered()
 
-        // Grace expires into shield wait, then OS fires expirationHandler.
-        try await Task.sleep(for: .milliseconds(80))
+        // Wait until grace expires into shield wait, then OS fires expirationHandler.
+        try await waitUntil("grace entered shield wait") { !notifications.gracePending }
+        await Task.yield()
+        #expect(!notifications.gracePending)
         #expect(controller.endedTokens.isEmpty)
         controller.triggerLastExpiration()
         await notifications.waitForBackgroundQuiesce()
@@ -1039,17 +1116,22 @@ struct BackgroundSuspensionTests {
         )
         try await connection.configureOneShot()
         await connection.start()
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitUntil("offline connection rejected") {
+            if case .rejected = await connection.ownedCurrentState {
+                return true
+            }
+            return false
+        }
 
         let start = ContinuousClock.now
-        var threwClosed = false
+        var caughtFailure: RelayFailure?
         do {
             try await connection.waitForRelayReady(until: .now.advanced(by: .seconds(20)))
-        } catch {
-            threwClosed = true
+        } catch let failure as RelayFailure {
+            caughtFailure = failure
         }
         let elapsed = start.duration(to: .now)
-        #expect(threwClosed)
+        #expect(caughtFailure == .closed)
         #expect(elapsed < .seconds(2), "waitForRelayReady must not hang for 20s once offline connection already exited")
         await connection.stop()
     }
@@ -1101,6 +1183,212 @@ struct BackgroundSuspensionTests {
         #expect(store.ownedForegroundRecoveryActivationCount == 1)
         #expect(harness.pushStore.isDatabaseOpen, "Returning to foreground keeps push store open for active session")
         store.stop()
+    }
+
+    @Test func coldInitAndEarlyRefusedDeliveryLeaveZeroSQLiteDescriptors() async throws {
+        // 1. Cold store initialization when identity.loadCurrent() throws still closes SQLite via defer.
+        let throwingContext = try OwnedIdentityContext()
+        defer { try? throwingContext.cleanup() }
+        let throwingSuite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: throwingSuite)?.removePersistentDomain(forName: throwingSuite) }
+        let corruptItem: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: throwingContext.service,
+            kSecAttrAccount as String: throwingContext.account,
+            kSecValueData as String: Data("corrupt-identity".utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        #expect(SecItemAdd(corruptItem as CFDictionary, nil) == errSecSuccess)
+
+        let coldThrowing = try NativeRelayNotifications(
+            ownedColdDefaultsSuite: throwingSuite,
+            loadPushStore: {
+                try throwingContext.push.reopenIfNeeded()
+                return throwingContext.push
+            },
+            service: throwingContext.service,
+            account: throwingContext.account
+        )
+        #expect(coldThrowing.startupError != nil)
+        #expect(!coldThrowing.isForeground)
+        #expect(!throwingContext.push.isDatabaseOpen)
+        #expect(openFilePaths(in: throwingContext.directory).isEmpty)
+
+        // 2. Cold store initialization with present Keychain identity closes SQLite cleanly.
+        let context = try OwnedIdentityContext()
+        defer { try? context.cleanup() }
+        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        _ = try context.store.loadOrCreate()
+        let coldValid = try NativeRelayNotifications(
+            ownedColdDefaultsSuite: suite,
+            loadPushStore: {
+                try context.push.reopenIfNeeded()
+                return context.push
+            },
+            service: context.service,
+            account: context.account
+        )
+        #expect(coldValid.startupError == nil)
+        #expect(!context.push.isDatabaseOpen)
+        #expect(openFilePaths(in: context.directory).isEmpty)
+
+        // 3. Early-refused receiveAction(_ delivery:) with nil carrier closes open SQLite before returning.
+        try context.push.reopenIfNeeded()
+        #expect(context.push.isDatabaseOpen)
+        let delivery = NativeRelayActionDelivery(content: UNMutableNotificationContent(), identifier: "YES")
+        let outcome = await coldValid.receiveAction(delivery)
+        #expect(outcome == .refused)
+        #expect(!context.push.isDatabaseOpen)
+        #expect(openFilePaths(in: context.directory).isEmpty)
+    }
+
+    @Test func rapidBackgroundForegroundBackgroundExpiresActiveQuiesceEpochWithoutTokenLeak() async throws {
+        let context = try OwnedIdentityContext()
+        defer { try? context.cleanup() }
+        _ = try context.store.loadOrCreate()
+        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let peer = try OwnedSuspensionPeer()
+        let port = try await peer.start()
+        defer { Task { await peer.stop() } }
+
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: Int(port))
+        let controller = OwnedBackgroundTaskController(backgroundTimeRemaining: 1.0)
+        let notifications = try NativeRelayNotifications(
+            ownedPushStore: context.push,
+            ownedIdentityStore: context.store,
+            defaultsSuite: suite,
+            ownedForegroundEndpoints: [endpoint],
+            ownedNotificationAuthorization: true,
+            ownedAPNsEnvironment: "sandbox"
+        )
+        notifications.backgroundGraceDurationOverride = .seconds(20)
+        notifications.configureBackgroundSuspension(controller: controller)
+        notifications.activate()
+        let store = try #require(notifications.store)
+        try await waitUntil("rapid lifecycle connected") { store.machines.first?.status == .connected }
+        let connection = try #require(store.connections[endpoint])
+
+        let enteredFirstStop = TimestampRecorder()
+        await connection.beforeOwnedStop {
+            enteredFirstStop.record()
+            try await Task.sleep(for: .milliseconds(250))
+        }
+
+        // First background enters quiesce immediately (remaining = 1.0s) and stalls in drain.
+        notifications.background()
+        try await waitUntil("first quiesce entered stop") { enteredFirstStop.invoked }
+        #expect(controller.begunTokens.count == 1)
+
+        // Rapid return to foreground then second background while epoch 1 quiesceTask is still active.
+        controller.backgroundTimeRemaining = 180
+        notifications.activate()
+        #expect(controller.endedTokens.count == 1)
+
+        notifications.background()
+        #expect(controller.begunTokens.count == 2)
+        #expect(notifications.gracePending)
+
+        // OS expires the second background task while epoch 1's quiesceTask is still active.
+        controller.triggerLastExpiration()
+        await notifications.waitForBackgroundQuiesce()
+
+        #expect(!notifications.gracePending)
+        #expect(controller.endedTokens == controller.begunTokens)
+        #expect(!context.push.isDatabaseOpen)
+        #expect(openFilePaths(in: context.directory).isEmpty)
+    }
+
+    @Test func osExpirationMidDrainCancelsStalledDrainWithinBudget() async throws {
+        let context = try OwnedIdentityContext()
+        defer { try? context.cleanup() }
+        _ = try context.store.loadOrCreate()
+        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let peer = try OwnedSuspensionPeer()
+        let port = try await peer.start()
+        defer { Task { await peer.stop() } }
+
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: Int(port))
+        let controller = OwnedBackgroundTaskController(backgroundTimeRemaining: .greatestFiniteMagnitude)
+        let notifications = try NativeRelayNotifications(
+            ownedPushStore: context.push,
+            ownedIdentityStore: context.store,
+            defaultsSuite: suite,
+            ownedForegroundEndpoints: [endpoint],
+            ownedNotificationAuthorization: true,
+            ownedAPNsEnvironment: "sandbox"
+        )
+        notifications.backgroundGraceDurationOverride = .milliseconds(20)
+        notifications.backgroundDrainTimeout = .seconds(3)
+        notifications.configureBackgroundSuspension(controller: controller)
+        notifications.activate()
+        let store = try #require(notifications.store)
+        try await waitUntil("mid-drain expiration connected") { store.machines.first?.status == .connected }
+        let connection = try #require(store.connections[endpoint])
+
+        let enteredStop = TimestampRecorder()
+        await connection.beforeOwnedStop {
+            enteredStop.record()
+            try await Task.sleep(for: .seconds(5))
+        }
+
+        notifications.background()
+        try await waitUntil("entered stalled drain") { enteredStop.invoked }
+        #expect(controller.endedTokens.isEmpty)
+
+        let expiredAt = ContinuousClock.now
+        controller.triggerLastExpiration()
+        await notifications.waitForBackgroundQuiesce()
+        let elapsed = expiredAt.duration(to: .now)
+
+        #expect(elapsed < .milliseconds(500), "OS expiration mid-drain must complete teardown within 500ms")
+        #expect(controller.endedTokens == controller.begunTokens)
+        #expect(await connection.ownedCurrentState == .stopped)
+        #expect(!context.push.isDatabaseOpen)
+        #expect(openFilePaths(in: context.directory).isEmpty)
+    }
+
+    @Test func stoppedConnectionCannotResurrectAndDrainWaitsForPairingCancellation() async throws {
+        // 1. One-way hasStopped refuses late start() calls (such as queued broker adoption).
+        let unreachable = MachineEndpoint(host: "127.0.0.1", port: closedLoopbackPort)
+        let connection = RemiConnection(
+            configuration: .init(url: try #require(unreachable.webSocketURL), clientVersion: "test", clientId: "test"),
+            identity: ClientIdentity(),
+            stateHandler: { _ in },
+            eventHandler: { _ in }
+        )
+        await connection.stop(retire: true)
+        await connection.start()
+        #expect(!(await connection.ownedShouldRun))
+        await Task.yield()
+        #expect(await connection.ownedCurrentState == .stopped)
+
+        // 2. suspendForegroundConnectionsAndDrain cancels and awaits active pairing retirement.
+        let peer = try OwnedSuspensionPeer()
+        let port = try await peer.start()
+        defer { Task { await peer.stop() } }
+
+        let expiry = Int64(Date().timeIntervalSince1970) + 300
+        let nonce = RelayCrypto.b64(Data(repeating: 7, count: 16))
+        let canonical = #"{"v":1,"name":"test-mac","host":"127.0.0.1","port":\#(port),"key":"\#(peer.publicKeyBase64)","nonce":"\#(nonce)","exp":\#(expiry),"proto":1}"#
+        let payload = try PairingPayload(scannedValue: "remi://pair#" + RelayCrypto.b64(Data(canonical.utf8)))
+        let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        let pairingGate = SuspensionAsyncGate()
+        store.ownedBeforePairingAdmission = {
+            await pairingGate.enterAndWait()
+        }
+        let attemptID = store.beginPairing(payload, label: "test-phone")
+        try await pairingGate.waitUntilEntered()
+        #expect(store.connections.isEmpty)
+
+        await store.suspendForegroundConnectionsAndDrain(timeout: .seconds(2))
+        await pairingGate.release()
+        #expect(store.pairingAttempt(id: attemptID)?.phase == .cancelled)
+        #expect(store.connections.isEmpty)
     }
 }
 
