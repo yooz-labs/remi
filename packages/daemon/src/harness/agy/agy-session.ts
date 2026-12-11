@@ -53,6 +53,7 @@ export interface AgyLaunchDeps {
   readonly legacyWriters: () => LegacyWriter[];
   readonly permissionTimeoutSec: (hasLocalTerminal: boolean) => number;
   readonly holdMsForTool: (hasLocalTerminal: boolean, toolName: string) => number;
+  readonly terminalPromptTtlMs?: () => number;
   readonly maxBulletLength: () => number;
   readonly onQuestionResolved: (
     sessionId: UUID,
@@ -194,7 +195,6 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   let hookSeen = false;
   let boundConversationId: string | null = checked.resumeConversationId;
   let turnStartedAtMs: number | null = null;
-  let turnFailedClearedForTurn = false;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
   let reportedStatus: AgentStatus | null = null;
@@ -236,6 +236,9 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     sessionId,
     sessionRegistry: deps.sessionRegistry,
     holdMsForTool: (toolName) => deps.holdMsForTool(ctx.passThrough, toolName),
+    ...(deps.terminalPromptTtlMs !== undefined
+      ? { terminalPromptTtlMs: deps.terminalPromptTtlMs() }
+      : {}),
     present: (question, opts) => messageApi.handleQuestion(question, opts),
     onQuestionResolved: deps.onQuestionResolved,
     onPromptStateChange: (status) => {
@@ -317,20 +320,18 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       if (turnStartedAtMs === null) {
         turnStartedAtMs = Date.now();
       }
-      if (!turnFailedClearedForTurn) {
-        turnFailedClearedForTurn = true;
-        deps.turnEvents?.turnSucceeded(sessionId);
-      }
       baseStatus = 'thinking';
       publishStatus();
     },
     onPostInvocation: () => {
       transcript.flushNow();
+      deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';
       publishStatus();
     },
     onPostToolUse: () => {
       transcript.flushNow();
+      deps.turnEvents?.turnSucceeded(sessionId);
       baseStatus = 'thinking';
       publishStatus();
     },
@@ -343,25 +344,33 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   function handleStop(payload: AgyHookPayload): void {
     if (disposed) return;
+    const reentry = payload.continuationActive === true;
     transcript.flushNow();
-    decisions.handleStop();
+    if (!reentry) {
+      decisions.handleStop();
+    }
 
     const elapsedMs =
       turnStartedAtMs === null ? undefined : Math.max(0, Date.now() - turnStartedAtMs);
-    turnStartedAtMs = null;
-    turnFailedClearedForTurn = false;
+    if (!reentry) {
+      turnStartedAtMs = null;
+    }
 
-    baseStatus = 'idle';
+    baseStatus = reentry ? 'thinking' : 'idle';
     publishStatus();
 
     const turnEvents = deps.turnEvents;
-    if (!turnEvents) return;
+    if (!turnEvents) {
+      if (!reentry) transcript.consumeLatestAssistantMessage();
+      return;
+    }
 
     const termReason =
       typeof payload.terminationReason === 'string' ? payload.terminationReason : '';
     const errText = typeof payload.error === 'string' ? payload.error.trim() : '';
 
     if (termReason === 'ERROR' || errText.length > 0) {
+      if (!reentry) transcript.consumeLatestAssistantMessage();
       turnEvents.turnFailed({
         sessionId,
         ...(termReason ? { error: boundedEscape(termReason, ERROR_CODE_MAX) } : {}),
@@ -372,11 +381,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
 
     if (termReason === 'USER_CANCELED') {
+      if (!reentry) transcript.consumeLatestAssistantMessage();
       turnEvents.turnSucceeded(sessionId);
       return;
     }
 
-    const rawAssistant = transcript.latestAssistantMessage();
+    const rawAssistant = reentry
+      ? transcript.latestAssistantMessage()
+      : transcript.consumeLatestAssistantMessage();
     const lastAssistantMessage =
       rawAssistant !== undefined && rawAssistant.trim().length > 0
         ? pushProse(rawAssistant)
@@ -392,9 +404,11 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         lastAssistantMessage && lastAssistantMessage.trim().length > 0
           ? lastAssistantMessage
           : undefined,
-      reentry: false,
+      reentry,
     });
-    turnEvents.turnSucceeded(sessionId);
+    if (!reentry) {
+      turnEvents.turnSucceeded(sessionId);
+    }
   }
 
   const outputSink: PtyOutputSink = {

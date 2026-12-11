@@ -180,6 +180,55 @@ if (mode === 'lifecycle') {
     error: 'Upstream model quota exhausted',
   });
 
+  // Third turn tests #1226 dedup: PreInvocation -> Stop(ERROR) twice without PostInvocation must only alert once,
+  // then PostInvocation clears turnSucceeded so a later Stop(ERROR) fires again.
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 3,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'ERROR',
+    error: 'Upstream model quota exhausted',
+  });
+
+  // Fourth turn: continuationActive=true reentry preserves turn & does not complete turn yet
+  runCmd(spec.PostInvocation[0].command, {
+    hookEventName: 'PostInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 3,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 1,
+    continuationActive: true,
+    terminationReason: 'NONE',
+  });
+
+  // Fifth turn ends cleanly with empty transcript reply after USER_INPUT (must not reuse prior turn prose)
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 4,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'ERROR',
+    error: 'Upstream model quota exhausted',
+  });
+
   fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
 } else if (mode === 'hold-until-release') {
   while (!fs.existsSync(path.join(d, 'release'))) {
@@ -555,17 +604,22 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     expect(count).toBe(2);
     expect(history.map((h) => h.content)).toEqual(['Build it cleanly', 'All builds succeeded.']);
 
-    await until(() => pushRequests.some((r) => r.kind === 'turn_failed'), 'turn_failed push');
+    await until(
+      () => pushRequests.filter((r) => r.kind === 'turn_failed').length >= 2,
+      'second turn_failed push after PostInvocation reset',
+    );
+    // Stop #2 sent turn_failed #1; retry PreInvocation + Stop(ERROR) #3 stayed deduped (#1226) = still 1;
+    // only after PostInvocation reset did Stop(ERROR) #5 send turn_failed #2!
+    const failedPushes = pushRequests.filter((r) => r.kind === 'turn_failed');
+    expect(failedPushes).toHaveLength(2);
     expect(
-      pushRequests.some(
+      pushRequests.filter(
         (r) => r.kind === 'turn_complete' && r.body?.includes('All builds succeeded.'),
       ),
-    ).toBe(true);
-    expect(
-      pushRequests.some(
-        (r) => r.kind === 'turn_failed' && r.body?.includes('Upstream model quota exhausted'),
-      ),
-    ).toBe(true);
+    ).toHaveLength(1);
+    expect(failedPushes.every((r) => r.body?.includes('Upstream model quota exhausted'))).toBe(
+      true,
+    );
 
     expect(statuses).toContain('thinking');
     expect(statuses).toContain('idle');
@@ -694,6 +748,10 @@ describe('cli.ts agy integration paths', () => {
       '--model',
       'gemini-2.5-pro',
     ]);
+
+    const recentInvalid = await runCli(['agy', '--recent', '-p', 'nope'], workDir, baseEnv);
+    expect(recentInvalid.code).toBe(2);
+    expect(recentInvalid.stderr).toContain('interactive PTY');
 
     const badFlagRes = await runCli(['agy', '-p', 'nope'], workDir, baseEnv);
     expect(badFlagRes.code).toBe(2);

@@ -1089,9 +1089,15 @@ if (isSessionLaunch(parsedArgs) && cliHost) {
 
 // remi new --recent (local): pick directory from recent, chdir, then fall through to wrapper
 if (isSessionLaunch(parsedArgs) && cliRecent && !cliHost) {
-  // A refused Codex argument is refused before the interactive picker, not after it.
+  // A refused Codex/Antigravity argument is refused before the interactive picker, not after it.
   if (harnessId === 'codex') {
     const args = validateCodexArgs(parsedArgs.passthroughArgs);
+    if (!args.ok) {
+      console.error(args.error);
+      process.exit(2);
+    }
+  } else if (harnessId === 'agy') {
+    const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
     if (!args.ok) {
       console.error(args.error);
       process.exit(2);
@@ -3066,6 +3072,7 @@ const agyHarness =
           ),
         holdMsForTool: (hasLocalTerminal, toolName) =>
           permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
+        terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
         maxBulletLength: () => MAX_BULLET_LENGTH,
         onQuestionResolved,
         legacyWriters,

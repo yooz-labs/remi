@@ -256,4 +256,128 @@ describe('AgyTranscriptWatcher and HarnessChat.readHistory', () => {
     const history: TranscriptContentMessage[] = [];
     expect(await watcher.readHistory((m) => history.push(m))).toBe(3);
   });
+
+  test('duplicate PLANNER_RESPONSE step_index never corrupts pendingTools, oversized/unsafe args stay valid JSON, USER_INPUT clears stale prose, and resumed ENOENT bind recovers', async () => {
+    const sent: ProtocolMessage[] = [];
+    const watcher = new AgyTranscriptWatcher({
+      sessionId: generateId(),
+      sendAndRecord: (msg) => sent.push(msg),
+      log: () => {},
+    });
+    watchers.push(watcher);
+
+    const hugeArgs = {
+      CommandLine: `echo "${'x'.repeat(700)}"\x1b[31m`,
+      ExtraControlKey: 'val\x07',
+    };
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        stepLine({
+          step_index: 10,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Turn 1 prose',
+          tool_calls: [{ name: 'run_\x1bcommand', args: hugeArgs }],
+        }),
+        // Duplicate step_index: 10 with different tool_calls must NOT overwrite pendingTools
+        stepLine({
+          step_index: 10,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Duplicate prose',
+          tool_calls: [{ name: 'wrong_tool', args: {} }],
+        }),
+        stepLine({
+          step_index: 11,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'done',
+        }),
+        stepLine({
+          step_index: 12,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          content: '<USER_REQUEST>\nStart turn 2\n</USER_REQUEST>',
+        }),
+        stepLine({
+          step_index: 13,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'ERROR',
+          error: 'bad\x1binput',
+          content: '',
+        }),
+      ].join(''),
+    );
+
+    watcher.bind(transcriptPath);
+    // USER_INPUT cleared Turn 1 prose and step 13 ERROR had no assistant prose
+    expect(watcher.latestAssistantMessage()).toBeUndefined();
+    expect(sent).toHaveLength(4);
+
+    const plannerMsg = sent[0] as TranscriptContentMessage;
+    const toolUse = plannerMsg.contentBlocks?.find((b) => b.type === 'tool_use');
+    expect(toolUse?.toolName).toBe('run_\\u001Bcommand');
+    expect(() => JSON.parse(toolUse?.toolInput ?? '')).not.toThrow();
+    expect((toolUse?.toolInput ?? '').length).toBeLessThanOrEqual(500);
+
+    // Paired with step 10's original tool (`run_\u001Bcommand`), NOT duplicate's `wrong_tool`
+    const genericMsg = sent[1] as TranscriptContentMessage;
+    expect(genericMsg.contentBlocks?.[0]).toMatchObject({
+      type: 'tool_result',
+      toolName: 'run_\\u001Bcommand',
+    });
+
+    const errMsg = sent[3] as TranscriptContentMessage;
+    expect(errMsg.content).toContain('\\u001B');
+
+    // Resumed bind when transcript_full.jsonl does not exist yet (ENOENT): later seed silently
+    const missingResumedPath = path.join(tmpDir, 'missing-resumed', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(missingResumedPath), { recursive: true });
+    const resumedSent: ProtocolMessage[] = [];
+    const resumedWatcher = new AgyTranscriptWatcher({
+      sessionId: generateId(),
+      resumed: true,
+      sendAndRecord: (msg) => resumedSent.push(msg),
+      log: () => {},
+    });
+    watchers.push(resumedWatcher);
+    resumedWatcher.bind(missingResumedPath);
+    expect(resumedSent).toHaveLength(0);
+
+    fs.writeFileSync(
+      missingResumedPath,
+      [
+        stepLine({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Historical line',
+        }),
+      ].join(''),
+    );
+    await resumedWatcher.forceRead();
+    expect(resumedSent).toHaveLength(0);
+    expect(resumedWatcher.latestAssistantMessage()).toBe('Historical line');
+
+    fs.appendFileSync(
+      missingResumedPath,
+      stepLine({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'New line after resume',
+      }),
+    );
+    await resumedWatcher.forceRead();
+    expect(resumedSent).toHaveLength(1);
+    expect((resumedSent[0] as TranscriptContentMessage).content).toBe('New line after resume');
+  });
 });

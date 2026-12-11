@@ -138,9 +138,24 @@ async function main() {
 
   const body = JSON.stringify({ event: effectiveEvent, payload });
   let done = false;
+  let connectTimer = null;
+  let fastTimer = null;
+
+  function clearTimers() {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+    if (fastTimer !== null) {
+      clearTimeout(fastTimer);
+      fastTimer = null;
+    }
+  }
+
   const finishFailSafe = () => {
     if (done) return;
     done = true;
+    clearTimers();
     failSafe(isPreToolUse);
   };
 
@@ -197,32 +212,26 @@ async function main() {
         process.stdout.write(JSON.stringify(parsedResp) + '\\n');
         process.exit(0);
       });
+      res.on('close', () => {
+        if (!done && !res.complete) {
+          finishFailSafe();
+        }
+      });
       res.on('aborted', finishFailSafe);
       res.on('error', finishFailSafe);
     },
   );
 
-  let connectTimer = setTimeout(() => {
+  connectTimer = setTimeout(() => {
     req.destroy();
     finishFailSafe();
   }, CONNECT_TIMEOUT_MS);
-  let fastTimer = isHeldCandidate
+  fastTimer = isHeldCandidate
     ? null
     : setTimeout(() => {
         req.destroy();
         finishFailSafe();
       }, FAST_EVENT_TIMEOUT_MS);
-
-  function clearTimers() {
-    if (connectTimer !== null) {
-      clearTimeout(connectTimer);
-      connectTimer = null;
-    }
-    if (fastTimer !== null) {
-      clearTimeout(fastTimer);
-      fastTimer = null;
-    }
-  }
 
   req.on('socket', (socket) => {
     if (!socket.connecting) {

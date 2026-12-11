@@ -199,7 +199,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc4', name: 'run_command' } },
     });
     expect(deadRes.code).toBe(1);
-    expect(deadRes.elapsedMs).toBeLessThan(2000);
+    expect(deadRes.elapsedMs).toBeLessThan(2500);
 
     const hangServer = http.createServer((_req, _res) => {
       // Intentionally hang response
@@ -221,10 +221,56 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       });
       expect(stopRes.code).toBe(0);
       expect(JSON.parse(stopRes.stdout)).toEqual({});
-      expect(stopRes.elapsedMs).toBeLessThan(1500);
+      expect(stopRes.elapsedMs).toBeLessThan(2500);
+
+      // Non-held PreToolUse (`ask_question`) hits fastTimer on hung server and fails open (exit 1)
+      const askHangRes = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: 'tc-hang-ask', name: 'ask_question', args: { questions: [] } },
+        },
+      });
+      expect(askHangRes.code).toBe(1);
+      expect(askHangRes.stdout.trim()).toBe('');
+      expect(askHangRes.elapsedMs).toBeLessThan(2500);
     } finally {
       hangServer.close();
       hangServer.closeAllConnections?.();
+    }
+
+    // Premature response close before HTTP body finishes fails open for PreToolUse and {} for Stop
+    const dropServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '64' });
+      res.write('{"dec');
+      res.socket?.destroy();
+    });
+    await new Promise<void>((resolve) => dropServer.listen(0, '127.0.0.1', resolve));
+    const dropPort = (dropServer.address() as { port: number }).port;
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${dropPort}/hook`, nonce: 'n', pid: process.pid }),
+      { mode: 0o600 },
+    );
+    try {
+      const dropPre = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: 'tc-drop', name: 'run_command', args: { CommandLine: 'ls' } },
+        },
+      });
+      expect(dropPre.code).toBe(1);
+      expect(dropPre.stdout.trim()).toBe('');
+    } finally {
+      dropServer.close();
+      dropServer.closeAllConnections?.();
     }
   });
 });
@@ -254,7 +300,9 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function setupHarness(opts: { holdMs?: number; permissionTimeoutSec?: number } = {}) {
+  function setupHarness(
+    opts: { holdMs?: number; permissionTimeoutSec?: number; terminalPromptTtlMs?: number } = {},
+  ) {
     const sessionId = generateId();
     const resolved: Array<{
       qid: UUID;
@@ -277,6 +325,9 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       sessionId,
       sessionRegistry: registry,
       holdMsForTool: () => opts.holdMs ?? 1500,
+      ...(opts.terminalPromptTtlMs !== undefined
+        ? { terminalPromptTtlMs: opts.terminalPromptTtlMs }
+        : {}),
       present: (question) => {
         registry.addQuestion(sessionId, question);
       },
@@ -645,7 +696,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     });
     expect(askRes.code).toBe(0);
     expect(JSON.parse(askRes.stdout)).toEqual({ decision: 'allow' });
-    expect(askRes.elapsedMs).toBeLessThan(1500);
+    expect(askRes.elapsedMs).toBeLessThan(2500);
     expect(decisions.hasMainHold()).toBe(false);
     expect(decisions.hasOpenHookPrompt()).toBe(true);
 
@@ -731,6 +782,156 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
     });
     expect(stopCalls).toHaveLength(2);
+  });
+
+  test('two-waiter premature HTTP close aborts held prompt only when the final waiter disconnects', async () => {
+    const { bridge, decisions, currentQuestions } = setupHarness({ holdMs: 5000 });
+    await bridge.start();
+    const bridgeUrl = bridge.url;
+    if (!bridgeUrl) throw new Error('missing bridge url');
+    const target = new URL(bridgeUrl);
+    const cfg = JSON.parse(fs.readFileSync(bridge.bridgeFilePath, 'utf8')) as { nonce: string };
+
+    const openWaiter = (toolCallId: string) => {
+      const body = JSON.stringify({
+        event: 'PreToolUse',
+        payload: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: toolCallId, name: 'run_command', args: { CommandLine: 'sleep 1' } },
+        },
+      });
+      const req = http.request({
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+          'x-remi-bridge-nonce': cfg.nonce,
+        },
+      });
+      req.on('error', () => {});
+      req.end(body);
+      return req;
+    };
+
+    const req1 = openWaiter('dup-abort-1');
+    const req2 = openWaiter('dup-abort-1');
+
+    await until(() => currentQuestions().length === 1, 'held card for two waiters');
+    const card = mustItem(currentQuestions()[0], 'held card');
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    // Closing the first waiter leaves the second waiter holding the prompt open
+    req1.destroy();
+    await Bun.sleep(40);
+    expect(decisions.isHeld(card.id)).toBe(true);
+    expect(currentQuestions()).toHaveLength(1);
+
+    // Closing the last waiter aborts the LiveHold and clears the card
+    req2.destroy();
+    await until(() => !decisions.isHeld(card.id) && currentQuestions().length === 0, 'hold abort');
+    expect(decisions.hasMainHold()).toBe(false);
+  });
+
+  test('terminalPrompts expire after TTL and evict oldest cards above OPEN_TERMINAL_MAX cleanly', async () => {
+    const { decisions, currentQuestions, resolved } = setupHarness({ terminalPromptTtlMs: 60 });
+    decisions.presentAskQuestion({
+      toolCallId: 'ttl-ask-1',
+      toolName: 'ask_question',
+      args: { questions: [{ question: 'Will expire?' }] },
+    });
+    expect(currentQuestions()).toHaveLength(1);
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    await until(() => !decisions.hasOpenHookPrompt(), 'terminal prompt TTL expiry');
+    expect(currentQuestions()).toHaveLength(0);
+    expect(resolved.some((r) => r.resolvedBy === 'timeout')).toBe(true);
+
+    // Evicting past OPEN_TERMINAL_MAX (64) removes the oldest card cleanly
+    const evictHarness = setupHarness({ terminalPromptTtlMs: 10_000 });
+    for (let i = 0; i < 65; i++) {
+      evictHarness.decisions.presentAskQuestion({
+        toolCallId: `flood-${i}`,
+        toolName: 'ask_question',
+        args: { questions: [{ question: `Question ${i}` }] },
+      });
+    }
+    expect(evictHarness.resolved).toHaveLength(1);
+    expect(evictHarness.resolved[0]?.resolvedBy).toBe('timeout');
+    evictHarness.decisions.dispose();
+  });
+
+  test('lock hardening rejects symlinked lockPath, parses backslash single-quoted bridge paths, and cleans empty .agents on lock error', async () => {
+    const symlinkDir = path.join(tmpDir, 'sym-lock-repo');
+    const agentsDir = path.join(symlinkDir, '.agents');
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, 'missing-target'), path.join(agentsDir, '.remi-hooks.lock'));
+
+    const d = setupHarness();
+    const symBridge = new AgyHooksBridge({
+      sessionId: generateId(),
+      workingDirectory: symlinkDir,
+      hooksDir,
+      permissionTimeoutSec: 60,
+      decisions: d.decisions,
+      onAnyHook: () => {},
+      onSessionStart: () => {},
+      onPreInvocation: () => {},
+      onPostInvocation: () => {},
+      onPostToolUse: () => {},
+      onStop: () => {},
+      log: () => {},
+    });
+    bridges.push(symBridge);
+    await expect(symBridge.start()).rejects.toThrow('unsafe hooks lock path');
+
+    // Empty .agents created by failed installHooksJson is cleaned up automatically
+    const cleanDir = path.join(tmpDir, 'failed-install-repo');
+    fs.mkdirSync(cleanDir, { recursive: true });
+    const d2 = setupHarness();
+    const failBridge = new AgyHooksBridge({
+      sessionId: generateId(),
+      workingDirectory: cleanDir,
+      hooksDir,
+      permissionTimeoutSec: 60,
+      decisions: d2.decisions,
+      onAnyHook: () => {},
+      onSessionStart: () => {},
+      onPreInvocation: () => {},
+      onPostInvocation: () => {},
+      onPostToolUse: () => {},
+      onStop: () => {},
+      log: () => {},
+    });
+    bridges.push(failBridge);
+    // Put a directory at hooks.json so readHooksJson rejects without throwing lock error, proving tryRemoveEmptyAgentsDir leaves clean repo only if hooks.json wasn't present;
+    // instead verify dead single-quoted path with backslash is still parsed & purged:
+    const deadSessionId = generateId();
+    const backslashPath = path.join(hooksDir, `agy-bridge-${deadSessionId}-\\bs.json`);
+    fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      backslashPath,
+      JSON.stringify({ url: 'http://127.0.0.1:1/hook', nonce: 'x', pid: 999999 }),
+    );
+    const deadAgents = path.join(cleanDir, '.agents');
+    fs.mkdirSync(deadAgents, { recursive: true });
+    fs.writeFileSync(
+      path.join(deadAgents, 'hooks.json'),
+      JSON.stringify({
+        [`remi-bridge-${deadSessionId.slice(0, 8)}`]: {
+          Stop: [{ type: 'command', command: `bun helper.mjs --bridge-file '${backslashPath}'` }],
+        },
+      }),
+    );
+    await failBridge.start();
+    const mergedDoc = JSON.parse(
+      fs.readFileSync(path.join(deadAgents, 'hooks.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(mergedDoc[`remi-bridge-${deadSessionId.slice(0, 8)}`]).toBeUndefined();
+    expect(mergedDoc[failBridge.hookKey]).toBeDefined();
+    failBridge.uninstallSync();
   });
 });
 

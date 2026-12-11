@@ -184,6 +184,9 @@ export class AgyHooksBridge {
       this.writeBridgeFile(bridgeUrl);
       this.installHooksJson();
     } catch (error) {
+      if (this.createdAgentsDir && !this.installed) {
+        this.tryRemoveEmptyAgentsDir();
+      }
       this.uninstallSync();
       throw error;
     }
@@ -255,53 +258,70 @@ export class AgyHooksBridge {
       }
     }
 
-    this.withHooksLock(() => {
-      const hooksDoc = this.readHooksJson();
-      this.purgeDeadHookKeys(hooksDoc);
+    let locked = false;
+    try {
+      this.withHooksLock(() => {
+        const hooksDoc = this.readHooksJson();
+        this.purgeDeadHookKeys(hooksDoc);
 
-      const cmd = (event: string): string =>
-        buildAgyHookCommand({
-          scriptPath,
-          bridgeFilePath: this.bridgeFilePath,
-          event,
-          ...(this.deps.runtime !== undefined ? { runtime: this.deps.runtime } : {}),
-        });
+        const cmd = (event: string): string =>
+          buildAgyHookCommand({
+            scriptPath,
+            bridgeFilePath: this.bridgeFilePath,
+            event,
+            ...(this.deps.runtime !== undefined ? { runtime: this.deps.runtime } : {}),
+          });
 
-      const heldTimeout = Math.max(this.deps.permissionTimeoutSec, 60);
-      const spec: AgyNamedHookSpec = {
-        SessionStart: [{ type: 'command', command: cmd('SessionStart'), timeout: 5 }],
-        PreInvocation: [{ type: 'command', command: cmd('PreInvocation'), timeout: 1 }],
-        PostInvocation: [{ type: 'command', command: cmd('PostInvocation'), timeout: 1 }],
-        PreToolUse: [
-          {
-            matcher: HELD_PRE_TOOL_MATCHER,
-            hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: heldTimeout }],
-          },
-          {
-            matcher: ASK_QUESTION_MATCHER,
-            hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 5 }],
-          },
-        ],
-        PostToolUse: [
-          {
-            matcher: POST_TOOL_MATCHER,
-            hooks: [{ type: 'command', command: cmd('PostToolUse'), timeout: 5 }],
-          },
-        ],
-        Stop: [{ type: 'command', command: cmd('Stop'), timeout: 5 }],
-      };
+        const heldTimeout = Math.max(this.deps.permissionTimeoutSec, 60);
+        const spec: AgyNamedHookSpec = {
+          SessionStart: [{ type: 'command', command: cmd('SessionStart'), timeout: 5 }],
+          PreInvocation: [{ type: 'command', command: cmd('PreInvocation'), timeout: 1 }],
+          PostInvocation: [{ type: 'command', command: cmd('PostInvocation'), timeout: 1 }],
+          PreToolUse: [
+            {
+              matcher: HELD_PRE_TOOL_MATCHER,
+              hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: heldTimeout }],
+            },
+            {
+              matcher: ASK_QUESTION_MATCHER,
+              hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 5 }],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: POST_TOOL_MATCHER,
+              hooks: [{ type: 'command', command: cmd('PostToolUse'), timeout: 5 }],
+            },
+          ],
+          Stop: [{ type: 'command', command: cmd('Stop'), timeout: 5 }],
+        };
 
-      hooksDoc[this.hookKey] = spec;
-      this.writeHooksJson(hooksDoc);
-      this.installed = true;
-    });
+        hooksDoc[this.hookKey] = spec;
+        this.writeHooksJson(hooksDoc);
+        this.installed = true;
+        locked = true;
+      });
+    } catch (error) {
+      if (!locked && this.createdAgentsDir) {
+        this.tryRemoveEmptyAgentsDir();
+      }
+      throw error;
+    }
   }
 
   private removeHooksJsonKey(): void {
-    if (!fs.existsSync(this.agentsDir)) return;
+    try {
+      const dirStat = fs.lstatSync(this.agentsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error(`Refusing unsafe .agents path: ${this.agentsDir}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+
     let deletedHooksFile = false;
     this.withHooksLock(() => {
-      if (!fs.existsSync(this.hooksJsonPath)) return;
       const hooksDoc = this.readHooksJson();
       if (!Object.hasOwn(hooksDoc, this.hookKey)) return;
       delete hooksDoc[this.hookKey];
@@ -314,40 +334,49 @@ export class AgyHooksBridge {
     });
 
     if (deletedHooksFile && this.createdAgentsDir) {
-      try {
-        const remaining = fs.readdirSync(this.agentsDir);
-        if (remaining.length === 0) {
-          fs.rmdirSync(this.agentsDir);
-        }
-      } catch {
-        // Best-effort repo cleanliness
+      this.tryRemoveEmptyAgentsDir();
+    }
+  }
+
+  private tryRemoveEmptyAgentsDir(): void {
+    try {
+      const dirStat = fs.lstatSync(this.agentsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+      const remaining = fs.readdirSync(this.agentsDir);
+      if (remaining.length === 0) {
+        fs.rmdirSync(this.agentsDir);
       }
+    } catch {
+      // Best-effort repo cleanliness
     }
   }
 
   private withHooksLock(fn: () => void): void {
     const deadline = Date.now() + LOCK_WAIT_BUDGET_MS;
-    let acquired = false;
-    while (!acquired) {
+    const ownerId = randomBytes(12).toString('hex');
+    const noFollow = (fs.constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
+    let lockIdentity: { readonly ino: number; readonly dev: number } | null = null;
+
+    while (lockIdentity === null) {
       try {
         const fd = fs.openSync(
           this.lockPath,
-          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | noFollow,
           0o600,
         );
         try {
-          fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+          lockIdentity = fs.fstatSync(fd);
+          fs.writeSync(fd, JSON.stringify({ pid: process.pid, owner: ownerId, at: Date.now() }));
         } finally {
           fs.closeSync(fd);
         }
-        acquired = true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'EEXIST') throw err;
-        if (this.tryBreakStaleLock()) continue;
         if (Date.now() >= deadline) {
           throw new Error(`Timed out waiting for ${this.lockPath}`);
         }
+        if (this.tryBreakStaleLock()) continue;
         sleepSync(20);
       }
     }
@@ -355,7 +384,15 @@ export class AgyHooksBridge {
       fn();
     } finally {
       try {
-        fs.unlinkSync(this.lockPath);
+        const cur = fs.lstatSync(this.lockPath);
+        if (
+          !cur.isSymbolicLink() &&
+          cur.isFile() &&
+          cur.ino === lockIdentity.ino &&
+          cur.dev === lockIdentity.dev
+        ) {
+          fs.unlinkSync(this.lockPath);
+        }
       } catch {
         // Best effort
       }
@@ -363,35 +400,51 @@ export class AgyHooksBridge {
   }
 
   private tryBreakStaleLock(): boolean {
+    let stat: fs.Stats;
     try {
-      const stat = fs.lstatSync(this.lockPath);
+      stat = fs.lstatSync(this.lockPath);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Refusing unsafe hooks lock path: ${this.lockPath}`);
+    }
+
+    let stale = Date.now() - stat.mtimeMs > STALE_LOCK_AGE_MS;
+    try {
       const content = fs.readFileSync(this.lockPath, 'utf8');
       const parsed = JSON.parse(content) as { pid?: unknown; at?: unknown };
       const ownerPid = typeof parsed.pid === 'number' ? parsed.pid : null;
       const lockedAt = typeof parsed.at === 'number' ? parsed.at : stat.mtimeMs;
       const deadOwner = ownerPid !== null && !isProcessAlive(ownerPid);
-      if (deadOwner || Date.now() - lockedAt > STALE_LOCK_AGE_MS) {
-        fs.unlinkSync(this.lockPath);
-        return true;
-      }
+      stale = deadOwner || Date.now() - lockedAt > STALE_LOCK_AGE_MS;
     } catch {
-      // Lock may have vanished cleanly or be corrupted/stale
-      try {
-        const stat = fs.lstatSync(this.lockPath);
-        if (Date.now() - stat.mtimeMs > STALE_LOCK_AGE_MS) {
-          fs.unlinkSync(this.lockPath);
-          return true;
-        }
-      } catch {
-        return true;
-      }
+      // Malformed/incomplete lock file falls back to mtimeMs staleness window above
     }
-    return false;
+    if (!stale) return false;
+
+    try {
+      const cur = fs.lstatSync(this.lockPath);
+      if (cur.isSymbolicLink() || !cur.isFile()) {
+        throw new Error(`Refusing unsafe hooks lock path: ${this.lockPath}`);
+      }
+      if (cur.ino !== stat.ino || cur.dev !== stat.dev) return false;
+      fs.unlinkSync(this.lockPath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
   }
 
   private readHooksJson(): Record<string, unknown> {
-    if (!fs.existsSync(this.hooksJsonPath)) return {};
-    const stat = fs.lstatSync(this.hooksJsonPath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(this.hooksJsonPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw error;
+    }
     if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new Error(`Refusing unsafe hooks.json path: ${this.hooksJsonPath}`);
     }
@@ -584,6 +637,7 @@ export class AgyHooksBridge {
       return { decision: 'ask' };
     }
 
+    let abortHold: (() => void) | undefined;
     let trackedEntry:
       | {
           promise: Promise<AgyPreToolDecision>;
@@ -595,6 +649,7 @@ export class AgyHooksBridge {
     const decisionPromise = this.deps.decisions.holdPreToolUse(
       { toolCallId: toolCallId ?? '', toolName, args },
       (onAbort) => {
+        abortHold = onAbort;
         if (trackedEntry) {
           trackedEntry.abortTarget = onAbort;
         }
@@ -605,14 +660,18 @@ export class AgyHooksBridge {
           }
           trackedEntry.waiters -= 1;
           if (trackedEntry.waiters <= 0) {
-            onAbort();
+            (trackedEntry.abortTarget ?? abortHold)?.();
           }
         });
       },
     );
 
     if (toolCallId !== null) {
-      trackedEntry = { promise: decisionPromise, waiters: 1 };
+      trackedEntry = {
+        promise: decisionPromise,
+        waiters: 1,
+        ...(abortHold !== undefined ? { abortTarget: abortHold } : {}),
+      };
       this.inFlightPreToolUse.set(toolCallId, trackedEntry);
     }
 
@@ -717,17 +776,16 @@ function rememberMapBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number)
   }
 }
 
+const SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
 function sleepSync(ms: number): void {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    // Tight short spin only during rare concurrent hooks.json lock contention
-  }
+  Atomics.wait(SLEEP_VIEW, 0, 0, ms);
 }
 
 function extractBridgeFilesFromSpec(spec: unknown): string[] {
   const found = new Set<string>();
   const scanCommand = (cmd: string): void => {
-    const match = /--bridge-file\s+('(?:[^'\\]|\\'|'\\'')*'|"(?:[^"\\]|\\.)*"|\S+)/.exec(cmd);
+    const match = /--bridge-file\s+('(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|\S+)/.exec(cmd);
     if (!match?.[1]) return;
     found.add(unquoteShellToken(match[1]));
   };

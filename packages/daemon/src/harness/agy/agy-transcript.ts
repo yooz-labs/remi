@@ -25,6 +25,8 @@ import type { HarnessChat } from '../types.ts';
 
 const POLL_INTERVAL_MS = 1000;
 const TOOL_OUTPUT_MAX = 500;
+const TOOL_ARG_STRING_MAX = 180;
+const TOOL_ARG_MAX_KEYS = 16;
 const MAX_TRACKED_STEPS = 4096;
 
 interface RawAgyToolCall {
@@ -80,6 +82,57 @@ function firstCodePoints(text: string, max: number): string {
   return text.slice(0, end);
 }
 
+function sanitizeArgLeaf(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const points = Array.from(value);
+    const clipped =
+      points.length > TOOL_ARG_STRING_MAX
+        ? `${firstCodePoints(value, TOOL_ARG_STRING_MAX)}...`
+        : value;
+    return escapeUnsafeText(clipped);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return `[Array(${value.length})]`;
+  }
+  if (typeof value === 'object') {
+    return '[Object]';
+  }
+  return escapeUnsafeText(String(value));
+}
+
+function sanitizeToolArgsForJson(args: unknown): string {
+  if (args === undefined || args === null) return '{}';
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    const serialized = JSON.stringify(sanitizeArgLeaf(args));
+    return serialized.length <= TOOL_OUTPUT_MAX ? serialized : JSON.stringify({ _truncated: true });
+  }
+  const entries = Object.entries(args as Record<string, unknown>);
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < entries.length && i < TOOL_ARG_MAX_KEYS; i++) {
+    const pair = entries[i];
+    if (!pair) continue;
+    const [rawKey, rawVal] = pair;
+    const safeKey = escapeUnsafeText(firstCodePoints(rawKey, 64));
+    out[safeKey] = sanitizeArgLeaf(rawVal);
+    if (JSON.stringify(out).length > TOOL_OUTPUT_MAX) {
+      delete out[safeKey];
+      out['_truncated'] = true;
+      if (JSON.stringify(out).length > TOOL_OUTPUT_MAX) {
+        return JSON.stringify({ _truncated: true });
+      }
+      break;
+    }
+  }
+  if (entries.length > TOOL_ARG_MAX_KEYS && out['_truncated'] === undefined) {
+    out['_truncated'] = true;
+  }
+  const finalJson = JSON.stringify(out);
+  return finalJson.length <= TOOL_OUTPUT_MAX ? finalJson : JSON.stringify({ _truncated: true });
+}
+
 interface ConvertedEntry {
   readonly stepIndex: number;
   readonly message: TranscriptContentMessage;
@@ -100,7 +153,11 @@ class StepConverter {
     });
   }
 
-  convert(rawLine: string): ConvertedEntry | null {
+  reset(): void {
+    this.pendingTools = [];
+  }
+
+  convert(rawLine: string, shouldSkip?: (stepIndex: number) => boolean): ConvertedEntry | null {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawLine);
@@ -111,6 +168,9 @@ class StepConverter {
     const step = parsed as RawAgyStep;
 
     if (typeof step.step_index !== 'number' || !Number.isInteger(step.step_index)) {
+      return null;
+    }
+    if (shouldSkip?.(step.step_index)) {
       return null;
     }
 
@@ -152,28 +212,26 @@ class StepConverter {
         if (!call || typeof call !== 'object' || typeof call.name !== 'string' || !call.name) {
           continue;
         }
+        const safeToolName = escapeUnsafeText(call.name);
         const toolUseId = `agy-tool-${step.step_index}-${i}`;
-        const serializedInput =
-          call.args !== undefined
-            ? firstCodePoints(JSON.stringify(call.args), TOOL_OUTPUT_MAX)
-            : '{}';
-        tools.push(call.name);
-        nextPending.push({ id: toolUseId, name: call.name });
+        const serializedInput = sanitizeToolArgsForJson(call.args);
+        tools.push(safeToolName);
+        nextPending.push({ id: toolUseId, name: safeToolName });
         contentBlocks.push({
           type: 'tool_use',
           toolUseId,
-          toolName: call.name,
+          toolName: safeToolName,
           toolInput: serializedInput,
         });
       }
-      if (nextPending.length > 0) {
-        this.pendingTools = nextPending;
-      }
+      this.pendingTools = nextPending;
 
       const hadThinking = typeof step.thinking === 'string' && step.thinking.length > 0;
       const isError = status === 'ERROR';
       const errorText =
-        typeof step.error === 'string' && step.error.trim().length > 0 ? step.error.trim() : '';
+        typeof step.error === 'string' && step.error.trim().length > 0
+          ? escapeUnsafeText(step.error.trim())
+          : '';
       const finalText = text || (isError && errorText ? `Error: ${errorText}` : '');
 
       if (!finalText && contentBlocks.length === 0) {
@@ -315,6 +373,12 @@ export class AgyTranscriptWatcher implements HarnessChat {
     return this.latestAssistantProse ?? undefined;
   }
 
+  consumeLatestAssistantMessage(): string | undefined {
+    const text = this.latestAssistantProse ?? undefined;
+    this.latestAssistantProse = null;
+    return text;
+  }
+
   bind(transcriptPath: string): void {
     if (this.disposed) return;
     const normalized = path.resolve(transcriptPath);
@@ -325,6 +389,7 @@ export class AgyTranscriptWatcher implements HarnessChat {
     this.byteOffset = 0;
     this.seededInitialHistory = false;
     this.emittedSteps.clear();
+    this.liveConverter.reset();
     this.latestAssistantProse = null;
 
     if (this.deps.resumed === true) {
@@ -360,8 +425,8 @@ export class AgyTranscriptWatcher implements HarnessChat {
     for (const line of content.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const converted = converter.convert(trimmed);
-      if (converted === null || seen.has(converted.stepIndex)) continue;
+      const converted = converter.convert(trimmed, (stepIndex) => seen.has(stepIndex));
+      if (converted === null) continue;
       seen.add(converted.stepIndex);
       emit(converted.message);
       count += 1;
@@ -376,12 +441,21 @@ export class AgyTranscriptWatcher implements HarnessChat {
     this.emittedSteps.clear();
   }
 
+  private trackLatestProse(converted: ConvertedEntry): void {
+    if (converted.message.role === 'user') {
+      this.latestAssistantProse = null;
+    }
+    if (converted.assistantProse !== undefined) {
+      this.latestAssistantProse = converted.assistantProse;
+    }
+  }
+
   private seedExistingSteps(filePath: string): void {
     if (this.seededInitialHistory) return;
-    this.seededInitialHistory = true;
     let buf: Buffer;
     try {
       buf = fs.readFileSync(filePath);
+      this.seededInitialHistory = true;
     } catch {
       return;
     }
@@ -392,18 +466,22 @@ export class AgyTranscriptWatcher implements HarnessChat {
     for (const line of text.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const converted = this.liveConverter.convert(trimmed);
+      const converted = this.liveConverter.convert(trimmed, (stepIndex) =>
+        this.emittedSteps.has(stepIndex),
+      );
       if (converted !== null) {
         this.rememberStep(converted.stepIndex);
-        if (converted.assistantProse !== undefined) {
-          this.latestAssistantProse = converted.assistantProse;
-        }
+        this.trackLatestProse(converted);
       }
     }
   }
 
   private readIncremental(): void {
     if (this.disposed || this.boundPath === null) return;
+    if (this.deps.resumed === true && !this.seededInitialHistory) {
+      this.seedExistingSteps(this.boundPath);
+      if (this.seededInitialHistory) return;
+    }
     let fd: number;
     try {
       fd = fs.openSync(this.boundPath, 'r');
@@ -449,12 +527,12 @@ export class AgyTranscriptWatcher implements HarnessChat {
       for (const line of chunk.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        const converted = this.liveConverter.convert(trimmed);
-        if (converted === null || this.emittedSteps.has(converted.stepIndex)) continue;
+        const converted = this.liveConverter.convert(trimmed, (stepIndex) =>
+          this.emittedSteps.has(stepIndex),
+        );
+        if (converted === null) continue;
         this.rememberStep(converted.stepIndex);
-        if (converted.assistantProse !== undefined) {
-          this.latestAssistantProse = converted.assistantProse;
-        }
+        this.trackLatestProse(converted);
         try {
           this.deps.sendAndRecord(converted.message);
         } catch (error) {

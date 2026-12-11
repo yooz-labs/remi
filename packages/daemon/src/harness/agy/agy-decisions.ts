@@ -41,6 +41,7 @@ export interface AgyDecisionsDeps {
   readonly sessionId: UUID;
   readonly sessionRegistry: Pick<SessionRegistry, 'getQuestion' | 'removeQuestion'>;
   readonly holdMsForTool: (toolName: string) => number;
+  readonly terminalPromptTtlMs?: number;
   readonly present: (
     question: Question,
     opts: { readonly held: boolean; readonly answerPath: 'structured' | 'none' },
@@ -59,6 +60,7 @@ export interface AgyDecisionsDeps {
 const DENY_REASON_MAX = 500;
 const CLOSED_MEMORY_MAX = 256;
 const OPEN_TERMINAL_MAX = 64;
+const DEFAULT_TERMINAL_PROMPT_TTL_MS = 90_000;
 
 interface LiveHold {
   readonly kind: 'held';
@@ -73,9 +75,10 @@ interface LiveHold {
 
 interface TerminalPromptEntry {
   readonly kind: 'terminal_only' | 'handback';
-  readonly questionId: UUID | null;
+  questionId: UUID | null;
   readonly toolCallId: string;
   readonly toolName: string;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 export class AgyDecisions implements DecisionChannel {
@@ -225,7 +228,7 @@ export class AgyDecisions implements DecisionChannel {
       // until PostToolUse / Stop confirms `ask_question` finished in the terminal.
       const existing = this.terminalPrompts.get(terminalKey);
       if (existing) {
-        this.terminalPrompts.set(terminalKey, { ...existing, questionId: null });
+        existing.questionId = null;
       }
       this.rememberClosed(questionId);
       return 'closed';
@@ -257,7 +260,7 @@ export class AgyDecisions implements DecisionChannel {
       this.terminalQuestionToKey.delete(questionId);
       const existing = this.terminalPrompts.get(terminalKey);
       if (existing) {
-        this.terminalPrompts.set(terminalKey, { ...existing, questionId: null });
+        existing.questionId = null;
       }
       this.rememberClosed(questionId);
       return;
@@ -309,16 +312,7 @@ export class AgyDecisions implements DecisionChannel {
     const entry = this.terminalPrompts.get(toolCallId);
     if (entry === undefined) return;
     this.terminalPrompts.delete(toolCallId);
-    if (entry.questionId !== null) {
-      this.terminalQuestionToKey.delete(entry.questionId);
-      this.rememberClosed(entry.questionId);
-      this.deps.sessionRegistry.removeQuestion(
-        this.deps.sessionId,
-        entry.questionId,
-        'post_tool_use',
-      );
-      this.safeOnQuestionResolved(entry.questionId, 'answered', 'terminal');
-    }
+    this.cleanupTerminalEntry(entry, 'answered', 'terminal', 'post_tool_use');
     this.syncWaitingState();
   }
 
@@ -375,35 +369,61 @@ export class AgyDecisions implements DecisionChannel {
     this.syncWaitingState();
   }
 
+  private cleanupTerminalEntry(
+    entry: TerminalPromptEntry,
+    reason: 'answered' | 'cancelled',
+    resolvedBy: ResolvedBy | undefined,
+    removeSignal: string,
+  ): number {
+    clearTimeout(entry.timer);
+    if (entry.questionId === null) return 0;
+    this.terminalQuestionToKey.delete(entry.questionId);
+    this.rememberClosed(entry.questionId);
+    this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, entry.questionId, removeSignal);
+    this.safeOnQuestionResolved(entry.questionId, reason, resolvedBy);
+    return 1;
+  }
+
   private dismissTerminalCards(reason: 'answered' | 'cancelled', resolvedBy?: ResolvedBy): number {
     let dismissed = 0;
     for (const [key, entry] of [...this.terminalPrompts.entries()]) {
       this.terminalPrompts.delete(key);
-      if (entry.questionId !== null) {
-        this.terminalQuestionToKey.delete(entry.questionId);
-        this.rememberClosed(entry.questionId);
-        this.deps.sessionRegistry.removeQuestion(
-          this.deps.sessionId,
-          entry.questionId,
-          'terminal_prompt_cleared',
-        );
-        this.safeOnQuestionResolved(entry.questionId, reason, resolvedBy);
-        dismissed += 1;
-      }
+      dismissed += this.cleanupTerminalEntry(entry, reason, resolvedBy, 'terminal_prompt_cleared');
     }
     return dismissed;
   }
 
-  private trackTerminalPrompt(key: string, entry: TerminalPromptEntry): void {
+  private expireTerminalPrompt(key: string): void {
+    if (this.disposed) return;
+    const entry = this.terminalPrompts.get(key);
+    if (entry === undefined) return;
     this.terminalPrompts.delete(key);
-    this.terminalPrompts.set(key, entry);
+    this.cleanupTerminalEntry(entry, 'cancelled', 'timeout', 'terminal_prompt_ttl');
+    this.syncWaitingState();
+  }
+
+  private trackTerminalPrompt(key: string, spec: Omit<TerminalPromptEntry, 'timer'>): void {
+    const previous = this.terminalPrompts.get(key);
+    if (previous !== undefined) {
+      this.terminalPrompts.delete(key);
+      this.cleanupTerminalEntry(previous, 'cancelled', undefined, 'terminal_prompt_replaced');
+    }
+    const rawTtl =
+      this.deps.terminalPromptTtlMs ??
+      Math.max(DEFAULT_TERMINAL_PROMPT_TTL_MS, this.deps.holdMsForTool(spec.toolName));
+    const ttlMs = Math.max(10, rawTtl);
+    const timer = setTimeout(() => {
+      this.expireTerminalPrompt(key);
+    }, ttlMs);
+    timer.unref?.();
+    this.terminalPrompts.set(key, { ...spec, timer });
     if (this.terminalPrompts.size > OPEN_TERMINAL_MAX) {
       const oldestKey = this.terminalPrompts.keys().next().value;
       if (oldestKey !== undefined) {
         const oldest = this.terminalPrompts.get(oldestKey);
         this.terminalPrompts.delete(oldestKey);
-        if (oldest?.questionId !== null && oldest?.questionId !== undefined) {
-          this.terminalQuestionToKey.delete(oldest.questionId);
+        if (oldest !== undefined) {
+          this.cleanupTerminalEntry(oldest, 'cancelled', 'timeout', 'terminal_prompt_evicted');
         }
       }
     }
