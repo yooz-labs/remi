@@ -8,6 +8,7 @@ import { ApprovalNeeded } from './ApprovalNeeded';
  * live under a collapsible "Recent" group.
  */
 
+import { usageConnectionLabel } from '@/lib/profile-usage';
 import { type PillState, sessionPillState } from '@/lib/session-display';
 import type { ConnectionId, ConnectionState, UISession } from '@/types';
 import type { UUID } from '@remi/shared/types.ts';
@@ -25,7 +26,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { SessionCard } from './SessionCard';
 
 interface SessionListProps {
@@ -47,10 +48,25 @@ interface SessionListProps {
   /** Stop (kill) a session from the list (#637). */
   readonly onKillSession?: (sessionId: UUID, connectionId: ConnectionId, label?: string) => void;
   readonly onSettings?: () => void;
+  readonly initialFilter?: FilterId;
+  readonly initialProfileFilter?: string;
+  readonly initialShowRecent?: boolean;
   readonly className?: string;
 }
 
 type FilterId = 'all' | 'asking' | 'working' | 'idle';
+
+interface ProfileFilterOption {
+  readonly key: string;
+  readonly label: string;
+  readonly host: string;
+  readonly displayLabel: string;
+  readonly ariaLabel: string;
+}
+
+export function profileFilterKey(connectionId: string, profileId: string): string {
+  return `${connectionId}\0${profileId}`;
+}
 
 /** Map a pill state to the filter bucket it belongs to. `connecting` and
  *  `offline` fold into `idle` on purpose: they are all non-interactive from
@@ -76,10 +92,14 @@ export function SessionList({
   onOpenNewSession,
   onKillSession,
   onSettings,
+  initialFilter = 'all',
+  initialProfileFilter = 'all',
+  initialShowRecent = false,
   className,
 }: SessionListProps) {
-  const [showRecent, setShowRecent] = useState(false);
-  const [filter, setFilter] = useState<FilterId>('all');
+  const [showRecent, setShowRecent] = useState(initialShowRecent);
+  const [filter, setFilter] = useState<FilterId>(initialFilter);
+  const [profileFilter, setProfileFilter] = useState<string>(initialProfileFilter);
 
   // Active = sessions owned by a running daemon (has a live port behind it).
   // Recent = transcript-discovered sessions with no live daemon.
@@ -93,19 +113,98 @@ export function SessionList({
     return { activeSessions: active, recentSessions: recent };
   }, [sessions]);
 
-  // Per-bucket counts drive the chip badges + attention banner.
+  // Per-bucket counts drive the chip badges + attention banner (never narrowed by profile filter).
   const counts = useMemo(() => {
     const c = { all: activeSessions.length, asking: 0, working: 0, idle: 0 };
     for (const s of activeSessions) c[filterBucket(sessionPillState(s))]++;
     return c;
   }, [activeSessions]);
 
+  const showProfileFilter = useMemo(
+    () => sessions.some((session) => session.profileDisplay === 'card' && session.profile !== undefined),
+    [sessions],
+  );
+
+  const profileOptions = useMemo((): readonly ProfileFilterOption[] => {
+    if (!showProfileFilter) return [];
+    const connectionById = new Map(connections.map((c) => [c.connectionId, c]));
+    const raw = new Map<string, { readonly key: string; readonly label: string; readonly host: string }>();
+    const hostsByLabel = new Map<string, Set<string>>();
+
+    for (const session of sessions) {
+      const profileId = session.profile?.id ?? 'default';
+      const label = session.profile?.label ?? 'Default sign-in';
+      const key = profileFilterKey(session.connectionId, profileId);
+      const connection = connectionById.get(session.connectionId);
+      const host = usageConnectionLabel(connection?.mode, connection?.url, session.connectionId);
+      if (!raw.has(key)) {
+        raw.set(key, { key, label, host });
+      }
+      let hosts = hostsByLabel.get(label);
+      if (!hosts) {
+        hosts = new Set();
+        hostsByLabel.set(label, hosts);
+      }
+      hosts.add(host);
+    }
+
+    return [...raw.values()].map((item) => {
+      const multiHost = (hostsByLabel.get(item.label)?.size ?? 0) > 1;
+      return {
+        ...item,
+        displayLabel: multiHost ? `${item.label} · ${item.host}` : item.label,
+        ariaLabel: multiHost
+          ? `Profile filter, ${item.label} on ${item.host}`
+          : `Profile filter, ${item.label}`,
+      };
+    });
+  }, [showProfileFilter, sessions, connections]);
+
+  const effectiveProfileFilter =
+    showProfileFilter &&
+    profileFilter !== 'all' &&
+    profileOptions.some((option) => option.key === profileFilter)
+      ? profileFilter
+      : 'all';
+
+  useEffect(() => {
+    if (
+      profileFilter !== 'all' &&
+      (!showProfileFilter || !profileOptions.some((option) => option.key === profileFilter))
+    ) {
+      setProfileFilter('all');
+    }
+  }, [profileFilter, showProfileFilter, profileOptions]);
+
+  const selectedProfileOption = profileOptions.find((option) => option.key === effectiveProfileFilter);
+  const profileFilterAriaLabel = selectedProfileOption
+    ? selectedProfileOption.ariaLabel
+    : 'Profile filter, all profiles';
+
   const filteredActive = useMemo(
     () =>
-      filter === 'all'
-        ? activeSessions
-        : activeSessions.filter((s) => filterBucket(sessionPillState(s)) === filter),
-    [activeSessions, filter],
+      activeSessions.filter((s) => {
+        if (filter !== 'all' && filterBucket(sessionPillState(s)) !== filter) return false;
+        if (effectiveProfileFilter !== 'all') {
+          return (
+            profileFilterKey(s.connectionId, s.profile?.id ?? 'default') === effectiveProfileFilter
+          );
+        }
+        return true;
+      }),
+    [activeSessions, filter, effectiveProfileFilter],
+  );
+
+  const filteredRecent = useMemo(
+    () =>
+      effectiveProfileFilter === 'all'
+        ? recentSessions
+        : recentSessions.filter(
+            (s) =>
+              profileFilterKey(s.connectionId, s.profile?.id ?? 'default') ===
+              effectiveProfileFilter,
+          ),
+    [recentSessions, effectiveProfileFilter],
   );
 
   const askingCount = counts.asking;
@@ -313,6 +412,26 @@ export function SessionList({
                 </button>
               );
             })}
+            {showProfileFilter && (
+              <select
+                aria-label={profileFilterAriaLabel}
+                value={effectiveProfileFilter}
+                onChange={(event) => setProfileFilter(event.currentTarget.value)}
+                className={clsx(
+                  'inline-flex shrink-0 rounded-full px-3 py-[7px] text-[13px] font-semibold transition-colors',
+                  effectiveProfileFilter !== 'all'
+                    ? 'bg-[var(--color-text)] text-[var(--color-surface)]'
+                    : 'border border-[var(--color-border)] bg-[var(--color-surface-light)] text-[var(--color-text-secondary)]',
+                )}
+              >
+                <option value="all">All</option>
+                {profileOptions.map((option) => (
+                  <option key={option.key} value={option.key}>
+                    {option.displayLabel}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </>
       )}
@@ -350,7 +469,7 @@ export function SessionList({
                 onDisconnect={onDisconnect}
                 onKill={onKillSession}
                 isResuming={resumingSessionId === session.id}
-                last={i === filteredActive.length - 1 && recentSessions.length === 0}
+                last={i === filteredActive.length - 1 && filteredRecent.length === 0}
               />
             ))}
 
@@ -361,7 +480,7 @@ export function SessionList({
             )}
 
             {/* Recent (transcript-only) sessions */}
-            {filter === 'all' && recentSessions.length > 0 && (
+            {filter === 'all' && filteredRecent.length > 0 && (
               <div className="border-t border-[var(--color-border)]">
                 <button
                   type="button"
@@ -373,10 +492,10 @@ export function SessionList({
                   ) : (
                     <ChevronRight className="size-3.5" />
                   )}
-                  Recent ({recentSessions.length})
+                  Recent ({filteredRecent.length})
                 </button>
                 {showRecent &&
-                  recentSessions.map((session, i) => (
+                  filteredRecent.map((session, i) => (
                     <SessionCard
                       key={session.id}
                       session={session}
@@ -384,7 +503,7 @@ export function SessionList({
                       onClick={() => onSelectSession(session.id)}
                       onResume={onResumeSession}
                       isResuming={resumingSessionId === session.id}
-                      last={i === recentSessions.length - 1}
+                      last={i === filteredRecent.length - 1}
                     />
                   ))}
               </div>

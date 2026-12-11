@@ -9,6 +9,7 @@
 
 import { createInitialProfileSheetState } from '@/lib/profile-sheet-state';
 import type { ProfileSheetAction, ProfileSheetState } from '@/lib/profile-sheet-state';
+import type { ProfileStatusMachine } from '@/lib/profile-status';
 import type { RecentDirectory } from '@remi/shared/protocol.ts';
 import { X } from 'lucide-react';
 import { ProfilePicker } from './ProfilePicker';
@@ -22,6 +23,7 @@ interface NewSessionModalProps {
   readonly directories: readonly RecentDirectory[];
   readonly profilesEnabled?: boolean;
   readonly profileState?: ProfileSheetState;
+  readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onProfileAction?: (action: ProfileSheetAction) => void;
   readonly onRequestProfiles?: (directory: string) => void;
   /** Start a session in the given directory (empty string = home/cwd). */
@@ -37,6 +39,7 @@ export function NewSessionModal({
   directories,
   profilesEnabled = false,
   profileState = createInitialProfileSheetState(),
+  profileStatusMachine,
   onProfileAction = NOOP_PROFILE_ACTION,
   onRequestProfiles,
   onStartSession,
@@ -122,6 +125,7 @@ export function NewSessionModal({
             selectedProfile={profileState.selectedProfile}
             creating={creating}
             error={profileState.createError}
+            profileStatusMachine={profileStatusMachine}
             onSelectProfile={(profileId) =>
               onProfileAction({ type: 'profile-selected', profileId })
             }

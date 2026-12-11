@@ -1,4 +1,6 @@
+import { ProfilesSection } from './ProfilesSection';
 import { UsageSection } from './UsageSection';
+import type { ProfileGuideRequestInput, ProfileStatusMachine } from '@/lib/profile-status';
 import type { UsageMachine } from '@/lib/profile-usage';
 /**
  * SettingsPanel component.
@@ -27,6 +29,12 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 interface SettingsPanelProps {
   readonly usageMachines?: readonly UsageMachine[];
   readonly onUsageRefresh?: (connectionId: string, profileId: string) => void;
+  readonly profileMachines?: readonly ProfileStatusMachine[];
+  readonly onProfileCheck?: (connectionId: string, profileId: string) => void;
+  readonly onProfileRefreshStatus?: (connectionId: string) => void;
+  readonly onProfileRequestSettings?: (connectionId: string, profileId: string) => void;
+  readonly onProfileRequestGuide?: (connectionId: string, input: ProfileGuideRequestInput) => void;
+  readonly onProfileClearGuide?: (connectionId: string) => void;
   readonly open: boolean;
   readonly settings: AppSettings;
   readonly onClose: () => void;
@@ -406,7 +414,21 @@ function SecurePushSection({ onEnable }: { readonly onEnable: () => Promise<void
   );
 }
 
-export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecurePush, usageMachines = [], onUsageRefresh = () => {} }: SettingsPanelProps) {
+export function SettingsPanel({
+  open,
+  settings,
+  onClose,
+  onChange,
+  onEnableSecurePush,
+  usageMachines = [],
+  onUsageRefresh = () => {},
+  profileMachines = [],
+  onProfileCheck = () => {},
+  onProfileRefreshStatus = () => {},
+  onProfileRequestSettings = () => {},
+  onProfileRequestGuide = () => {},
+  onProfileClearGuide,
+}: SettingsPanelProps) {
   // Close on Escape key
   useEffect(() => {
     if (!open) return;
@@ -569,6 +591,15 @@ export function SettingsPanel({ open, settings, onClose, onChange, onEnableSecur
               />
             </div>
           </section>
+
+          <ProfilesSection
+            machines={profileMachines}
+            onCheck={onProfileCheck}
+            onRefreshStatus={onProfileRefreshStatus}
+            onRequestSettings={onProfileRequestSettings}
+            onRequestGuide={onProfileRequestGuide}
+            onClearGuide={onProfileClearGuide}
+          />
 
           <UsageSection machines={usageMachines} onRefresh={onUsageRefresh} />
 

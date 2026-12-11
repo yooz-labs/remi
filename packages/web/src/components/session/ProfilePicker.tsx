@@ -1,5 +1,6 @@
 import { selectableProfileIds } from '@/lib/profile-sheet-state';
 import type { ProfileLookupState } from '@/lib/profile-sheet-state';
+import { type ProfileStatusMachine, claudeProfileSignInWarning } from '@/lib/profile-status';
 import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
 
 interface ProfilePickerProps {
@@ -8,6 +9,7 @@ interface ProfilePickerProps {
   readonly selectedProfile: string | null;
   readonly creating: boolean;
   readonly error: string | null;
+  readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onSelectProfile: (profileId: string) => void;
   readonly onStart: (profileId: string) => void;
 }
@@ -49,6 +51,7 @@ export function ProfilePicker({
   selectedProfile,
   creating,
   error,
+  profileStatusMachine,
   onSelectProfile,
   onStart,
 }: ProfilePickerProps) {
@@ -105,7 +108,10 @@ export function ProfilePicker({
   const refusal = refusalText(response.refused);
   const noDefault = !response.refused && response.default === undefined;
   const defaultCannotStart = !response.refused && response.default !== undefined && !defaultChoice;
-  const canStart = Boolean(!refusal && chosenProfile && !creating);
+  const signInWarning = !refusal
+    ? claudeProfileSignInWarning(profileStatusMachine, chosenProfileId || null)
+    : null;
+  const canStart = Boolean(!refusal && chosenProfile && !creating && !signInWarning);
   const selectionPrompt = noDefault
     ? "This folder's own profile does not accept sessions from your devices. Choose a profile."
     : "This folder's profile cannot start a Claude session here. Choose a profile.";
@@ -146,6 +152,12 @@ export function ProfilePicker({
             : chosenProfileId === defaultChoice?.id
               ? defaultReason(response.default?.source)
               : 'Chosen by you'}
+        </p>
+      )}
+
+      {signInWarning && (
+        <p role="alert" className="pt-2 text-sm text-[var(--color-error)]">
+          {signInWarning}
         </p>
       )}
 
