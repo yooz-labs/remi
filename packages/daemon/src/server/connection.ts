@@ -488,6 +488,45 @@ export class Connection {
           this.sendAck(m.id, 'delivered');
           this.events.onSessionProfilesRequest(m.id, m.directory);
         },
+        profile_status_request: (m) => {
+          if (!this.events.onProfileStatusRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileStatusRequest(m.id);
+        },
+        profile_check_request: (m) => {
+          if (!this.events.onProfileCheckRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileCheckRequest(m.id, m.profileId);
+        },
+        profile_settings_request: (m) => {
+          if (!this.events.onProfileSettingsRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileSettingsRequest(m.id, m.profileId);
+        },
+        profile_guide_request: (m) => {
+          if (!this.events.onProfileGuideRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileGuideRequest(m.id, {
+            action: m.action,
+            ...(m.profileId !== undefined && { profileId: m.profileId }),
+            ...(m.label !== undefined && { label: m.label }),
+            ...(m.harnesses !== undefined && { harnesses: m.harnesses }),
+            ...(m.expects !== undefined && { expects: m.expects }),
+            ...(m.directory !== undefined && { directory: m.directory }),
+          });
+        },
         transcript_load_request: (m) => this.handleTranscriptLoadRequest(m),
         create_session_request: (m) => this.handleCreateSessionRequest(m),
         terminal_resize: (m) => this.handleTerminalResize(m),
