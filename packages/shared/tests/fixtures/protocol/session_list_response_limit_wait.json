@@ -1,0 +1,55 @@
+{
+  "type": "session_list_response",
+  "id": "22222222-aaaa-4aaa-aaaa-222222222222",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "sessions": [
+    {
+      "sessionId": "fixture-session-id",
+      "name": "fixture-host/fixture-project/main",
+      "projectPath": "/Users/fixture/project",
+      "status": "active",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "lastActivity": "2026-01-01T00:00:00.000Z",
+      "messageCount": 3,
+      "model": "yooz-quality",
+      "lastMessage": "Last message preview",
+      "source": "daemon",
+      "canAttach": true,
+      "canResume": false,
+      "claudeSessionId": "fixture-claude-session-id",
+      "harness": "claude",
+      "harnessSessionId": "fixture-claude-session-id",
+      "transcriptPath": "/Users/fixture/transcript.jsonl",
+      "wsPort": 19924,
+      "daemonHost": "fixture-host",
+      "limitWait": {
+        "since": 1767225600000
+      }
+    },
+    {
+      "sessionId": "another-live-fixture",
+      "name": "fixture-host/fixture-project/main",
+      "projectPath": "/Users/fixture/project",
+      "status": "active",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "lastActivity": "2026-01-01T00:00:00.000Z",
+      "messageCount": 3,
+      "model": "yooz-quality",
+      "lastMessage": "Last message preview",
+      "source": "daemon",
+      "canAttach": true,
+      "canResume": false,
+      "claudeSessionId": "fixture-claude-session-id",
+      "harness": "claude",
+      "harnessSessionId": "fixture-claude-session-id",
+      "transcriptPath": "/Users/fixture/transcript.jsonl",
+      "wsPort": 19924,
+      "daemonHost": "fixture-host",
+      "limitWait": {
+        "since": 1767225600000,
+        "continuesAt": 1767236400000
+      }
+    }
+  ],
+  "requestId": "fixture-request-id"
+}

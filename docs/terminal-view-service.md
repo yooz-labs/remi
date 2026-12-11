@@ -1,9 +1,13 @@
 # Signed direct terminal view service (#1643)
 
 This branch implements the existing strict terminal open/read/close contract on
-signed public WSS. The CLI composes the handler, but does not advertise
-`terminal_view`. Encrypted relay adoption and a real shipping caller remain B4;
-the existing native pane source stays available for that integration.
+signed public WSS. The CLI composes the handler and conditionally advertises
+`terminal_view` per connection only on signed public WSS attached session
+daemons (Claude and Codex) when startup `[daemon.panes].terminal_view = true`
+(default `false`; amended in ADR 0047, #1641).
+Encrypted relay adoption remains disabled; the native iPhone/iPad pane source
+connects over direct signed WSS through N1 `SecureDirectAdmission` while file
+download UI/sends, image sends and Mac pane wiring remain disabled.
 Input stays in chat and approval controls. This service has no terminal input,
 resize, attachment, provider or account operation.
 
@@ -284,3 +288,40 @@ actual quiet samples before its header and one afterward. The logger, 40 ms
 thresholds, 2,000 ms child timeout and stream/topology assertions are unchanged.
 Both pinned Bun versions must pass the CI controls; full hosted checks remain
 required before merge. This does not change the backend qualification.
+
+## Native direct terminal pane integration (2026-12-10, #1641)
+
+Following owner decision J2 and ADR 0047's 2026-12-10 amendment, `terminal_view`
+is registered in `PROTOCOL_CAPABILITIES` and conditionally included on an
+attached session's `hello_ack` (`cli.ts`) only on `public-tls` direct signed
+WSS connections when startup `[daemon.panes].terminal_view` is `true` (default
+`false`, validated strictly at startup, never hot-reloaded on `SIGUSR1` or
+placed in `DAEMON_CAPABILITIES`). Hub roots, query mode, plain `ws://`,
+unauthenticated peers, uncommitted Codex bindings and relay connections keep
+`terminal_view` unadvertised and unavailable.
+
+Local source/fixture verification against shipping `entry.ts serve` hubs,
+attached `--daemon` children (`claude` and `codex`), real `WebSocketServer` TLS
+listeners, `Miniflare` Worker + `HubRelay`, and `MachineStore`/`RemiConnection`:
+
+- Both `claude` and `codex` direct signed-WSS sessions pass `open`/`read`
+  (initial marker, alternate-screen transitions, ADR 0047 wide/combining scalar
+  subset, local resize propagation), steady `unchanged`, single-reopen `expired`
+  lifecycle, `close`, grant replacement (`removeMachine` + host-key rotation),
+  Codex detach/rebind, equal session IDs across two independent machines, and
+  CP4 restart rollback (`terminal_view = true` -> `false` retiring old views and
+  reservations).
+- Under active terminal output and read polling on the real service path, held
+  negative decisions (`claude` PermissionRequest No `deny` and `codex`
+  command-approval No `cancel`) consistently finish within the 1,000 ms gate
+  (under 10 ms client wall and under 50 ms server), with 0 PTY stdin bytes,
+  0 remote resize frames, 0 leftover reservations, and 0 persisted/logged
+  terminal markers.
+- `RemiConnection` exercises strict decode for all five terminal and all five
+  file response discriminators, rejects duplicate/escaped/malformed/oversized
+  frames (`paneFrameOversize`), and keeps generic/encoded sends out of plain `ws://`,
+  unsigned `wss://`, relay channels, and `file_fetch_*` routes.
+- Remaining external gates before general rollout: headless/hosted final-head CI
+  with the local relay soak, owner-provisioned `OG-TRUST` two-machine
+  system-trusted WSS run (`PANE_SYSTEM_TRUST=1`), and owner-consented visual
+  acceptance (`OG-VIS`) on phone and iPad.

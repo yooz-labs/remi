@@ -1,6 +1,86 @@
 import CryptoKit
 import Foundation
 
+/// The socket actor updates admission before any callback can be delayed.
+final class DirectParentHelloFence: @unchecked Sendable {
+    enum Admission { case waiting, admitted(Data?) }
+    private let lock = NSLock()
+    private var epoch = UUID()
+    private var admission: Admission = .waiting
+
+    func reset() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        epoch = UUID(); admission = .waiting
+        return epoch
+    }
+    func observeHello(_ key: Data?) -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        admission = .admitted(key)
+        return epoch
+    }
+    func snapshot() -> (UUID, Admission) {
+        lock.lock(); defer { lock.unlock() }
+        return (epoch, admission)
+    }
+    func isCurrent(_ expected: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return epoch == expected
+    }
+    func withAdmission<T>(_ expected: UUID, _ body: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        guard epoch == expected, case .admitted = admission else { throw RelayFailure.closed }
+        return try body()
+    }
+}
+
+/// Set while a secure socket's latest failure was a TLS handshake that did not complete, so the
+/// Store can say so while the connection keeps retrying the same `wss://` URL (#1641).
+final class SecureNegotiationNote: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+    func set(_ value: Bool) { lock.lock(); failed = value; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return failed }
+}
+
+/// A callback can be constructed before its connection, but is bound before start.
+final class DirectParentHelloReference: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: DirectParentHelloFence?
+    func bind(_ fence: DirectParentHelloFence) {
+        lock.lock(); defer { lock.unlock() }
+        precondition(value == nil)
+        value = fence
+    }
+    func snapshot() -> (UUID, DirectParentHelloFence.Admission)? {
+        lock.lock(); let fence = value; lock.unlock()
+        return fence?.snapshot()
+    }
+    func isCurrent(_ epoch: UUID) -> Bool {
+        lock.lock(); let fence = value; lock.unlock()
+        return fence?.isCurrent(epoch) == true
+    }
+}
+
+/// Revocation and synchronous signing share one linearization point. The
+/// lock is never held while waiting on an actor or a network operation.
+final class DirectChildSigningFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var retired = false
+
+    func withSigning<T>(_ sign: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired else { throw RelayFailure.closed }
+        return try sign()
+    }
+
+    func retire() {
+        lock.lock()
+        retired = true
+        lock.unlock()
+    }
+}
+
 public enum DirectRetryPolicy: Sendable, Equatable {
     case runtime
     /// The initial-pairing owner advances candidates only on reachability failure.
@@ -25,6 +105,9 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
     public let directAuthenticationTimeout: Duration
     public let directHelloTimeout: Duration
     public let directRetryPolicy: DirectRetryPolicy
+    /// A secure profile's socket (#1641): only `wss://` is dialed, with the session's normal OS
+    /// certificate and hostname validation, and admission needs a signed Hello on that socket.
+    public let secureTransport: Bool
 
     public init(
         url: URL,
@@ -40,7 +123,8 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         directConnectTimeout: Duration = .seconds(5),
         directAuthenticationTimeout: Duration = .seconds(30),
         directHelloTimeout: Duration = .seconds(5),
-        directRetryPolicy: DirectRetryPolicy = .runtime
+        directRetryPolicy: DirectRetryPolicy = .runtime,
+        secureTransport: Bool = false
     ) {
         self.url = url
         self.clientVersion = clientVersion
@@ -56,6 +140,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
         self.directAuthenticationTimeout = min(.seconds(60), max(.milliseconds(100), directAuthenticationTimeout))
         self.directHelloTimeout = min(.seconds(30), max(.milliseconds(100), directHelloTimeout))
         self.directRetryPolicy = directRetryPolicy
+        self.secureTransport = secureTransport && relayPin == nil
     }
 
     func admittedConfiguration() -> Self {
@@ -63,7 +148,7 @@ public struct RemiConnectionConfiguration: Sendable, Equatable {
             expectedServerFingerprint: expectedServerFingerprint, expectedServerPublicKey: expectedServerPublicKey,
             expectedMachineID: expectedMachineID, relayPin: relayPin,
             directConnectTimeout: directConnectTimeout, directAuthenticationTimeout: directAuthenticationTimeout,
-            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime)
+            directHelloTimeout: directHelloTimeout, directRetryPolicy: .runtime, secureTransport: secureTransport)
     }
 }
 
@@ -92,6 +177,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case sessionViews(SessionViewsMessage)
     case recentRepositories(RecentRepositoriesResponseMessage)
     case createSessionResponse(CreateSessionResponseMessage)
+    /// The answer to a `session_profiles_request` (#1749, #1788).
+    case sessionProfiles(SessionProfilesResponseMessage)
     case resumeSessionResponse(ResumeSessionResponseMessage)
     case killSessionResponse(KillSessionResponseMessage)
     case sessionUpdate(SessionUpdateMessage)
@@ -99,12 +186,13 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case error(ErrorMessage, chatOrigin: UUID? = nil)
     case relayReady
     case answerResult(AnswerResultMessage)
+    /// `chatOrigin` is the authenticated socket that received it, the same rule as `error` (#1818).
+    case userInputResult(UserInputResultMessage, chatOrigin: UUID? = nil)
     case pushRegistration(RelayPushResponse)
     case relayStreamEnded(clean: Bool)
-    /// A strictly decoded `session_terminal_*` answer (ADR 0047). Nothing sends the family until a
-    /// hub advertises `terminal_view`, so none arrives today.
+    /// A strictly decoded `session_terminal_*` answer (ADR 0047).
     case terminalView(TerminalViewMessage)
-    /// A strictly decoded `file_fetch_*` answer (ADR 0045), under the same condition as `terminalView`.
+    /// A strictly decoded `file_fetch_*` answer (ADR 0045). File UI and outgoing requests stay disabled.
     case fileFetch(FileFetchMessage)
     case unsupported(type: String)
 }
@@ -112,7 +200,14 @@ public enum RemiInboundEvent: Sendable, Equatable {
 public enum RemiConnectionError: Error, Sendable, Equatable {
     case nonTextFrame
     case malformedMessage
+    case imageIngressViolation
     case authentication(String)
+    /// A secure profile's socket was asked to dial something other than `wss://` (#1641).
+    case insecureTransport
+    /// A secure profile's peer sent Hello without the signed authentication it requires.
+    case unsignedSecureHello
+    /// A terminal-view or file-fetch frame exceeded its own bound (ADR 0045, 0047).
+    case paneFrameOversize
 }
 
 /// A value minted only by the owning connection for one authenticated child socket.
@@ -154,6 +249,11 @@ public actor RemiConnection {
     public typealias EventHandler = @Sendable (RemiInboundEvent) -> Void
     public typealias ReadyHandler = @Sendable () async throws -> Void
 
+    /// Shared with the owning Store or adoption bridge. Socket transitions
+    /// update it inside this actor before callbacks can be queued or delayed.
+    nonisolated let directParentHelloFence = DirectParentHelloFence()
+    nonisolated let secureNegotiation = SecureNegotiationNote()
+
     private var configuration: RemiConnectionConfiguration
     private nonisolated let expectedMachineID: String?
     private let authenticationRetryHandler: @Sendable (String) -> Void
@@ -161,6 +261,8 @@ public actor RemiConnection {
     private let stateHandler: StateHandler
     private let eventHandler: EventHandler
     private let readyHandler: ReadyHandler?
+    private var childSigningFence: DirectChildSigningFence?
+    private var childParentAdmission: (DirectParentHelloFence, UUID)?
     private var session = URLSession.shared
     private var singleAttempt = false
     private var applicationHello = true
@@ -171,6 +273,7 @@ public actor RemiConnection {
     private var ownedImageFixture = false
     private var ownedImageBeforeSend: (@Sendable () async throws -> Void)?
     private var ownedImageAfterSend: (@Sendable () async throws -> Void)?
+    private var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
     #endif
     private var ready = false
     private var readyWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
@@ -184,8 +287,10 @@ public actor RemiConnection {
     private var pendingAuthentication: PendingAuthentication?
     /// The key that authenticated this direct connection. Relay authority comes from the pin.
     private var authenticatedServerPublicKey: Data?
+    private var learnedDirectServerPublicKey: String?
     private let notificationAuthorityEpoch = RelayRegistrationEpoch()
     private var applicationAdmitted = false
+    private var relayAdmittedAt: ContinuousClock.Instant?
     private var chatSocketID: UUID?
     private var chatSocketAuthenticated = false
     private var imageChildHello: HelloAckMessage?
@@ -248,6 +353,13 @@ public actor RemiConnection {
         singleAttempt = true; applicationHello = false
     }
 
+    func configureChildSigningFence(_ fence: DirectChildSigningFence,
+                                    parent: DirectParentHelloFence?, parentEpoch: UUID?) throws {
+        guard !shouldRun else { throw RelayFailure.state }
+        childSigningFence = fence
+        if let parent, let parentEpoch { childParentAdmission = (parent, parentEpoch) }
+    }
+
     /// The live direct handshake supplies bootstrap authority, never response fields.
     func notificationHostKey() throws -> Data {
         guard configuration.relayPin == nil, applicationAdmitted,
@@ -285,6 +397,9 @@ public actor RemiConnection {
     }
     func beforeOwnedH2(_ callback: @escaping @Sendable () async throws -> Void) throws {
         guard !shouldRun else { throw RelayFailure.state }; ownedBeforeH2 = callback
+    }
+    func beforeOwnedChildSignature(_ callback: @escaping @Sendable () async throws -> Void) throws {
+        guard !shouldRun else { throw RelayFailure.state }; ownedBeforeChildSignature = callback
     }
     #endif
 
@@ -380,36 +495,93 @@ public actor RemiConnection {
 
     /// Sends a frame already encoded and validated by its strict codec (`encodedFrame()` of the
     /// terminal-view and file-fetch families), through the same path as `send`.
-    /// Refused with `PaneTransportBlocked` unless this connection's route may carry the family
-    /// (`PaneTransportPolicy.current`), so no caller can bypass the policy.
+    ///
+    /// Image frames are always refused. `session_terminal_*` requires an admitted direct `wss://`
+    /// connection allowed by `PaneTransportPolicy.current`. `file_fetch_*` and relay routes remain
+    /// blocked in this version of the app.
     public func sendEncodedFrame(_ frame: String) async throws {
         try await sendEncodedFrame(frame, policy: .current)
     }
 
     func sendEncodedFrame(_ frame: String, policy: PaneTransportPolicy) async throws {
-        if let reason = policy.reason(viaRelay: configuration.relayPin != nil) {
-            throw PaneTransportBlocked(reason: reason)
-        }
         let data = Data(frame.utf8)
-        try Self.refuseImageOutsideDedicatedPath(data)
-        try await deliver(data, validateBeforeSend: nil)
+        try await deliver(data, validateBeforeSend: nil, panePolicy: policy, requirePaneFamily: true)
     }
 
+    /// Sends one message after refusing image-family frames and any disallowed pane-family frame
+    /// (`file_fetch_*`, un-admitted/insecure/relay `session_terminal_*`) before the socket is called.
+    /// Outgoing frames are expected to be well-formed JSON from JSONEncoder or WireJSON.serialized().
     public func send<T: Encodable & Sendable>(_ message: T,
         validateBeforeSend: (@Sendable () throws -> Void)? = nil) async throws {
         let data = try encoder.encode(message)
-        try Self.refuseImageOutsideDedicatedPath(data)
         try await deliver(data, validateBeforeSend: validateBeforeSend)
     }
 
-    /// The generic and pane senders do not own image authority, even if a pane policy is
-    /// mistakenly permissive. A future image sender must use its own qualified boundary.
-    private static func refuseImageOutsideDedicatedPath(_ data: Data) throws {
-        let isImage: Bool
-        do { isImage = try ImageIngressPreflight.outgoingIsImage(data) }
+    /// Refuses image-family frames always, file-fetch frames in this version, and terminal-view
+    /// frames outside an admitted, signed direct `wss://` route allowed by `panePolicy`.
+    /// Runs before touching the socket or relay channel so blocked probes write zero wire bytes.
+    private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool) throws {
+        let frameType: String?
+        do { frameType = try OutgoingFrameTypeClassifier.topLevelType(in: data) }
         catch { throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing message type.") }
-        guard !isImage else {
-            throw PaneTransportBlocked(reason: "Image transfers require an authorized secure session.")
+
+        if let frameType, ImageIngressPreflight.isImageType(frameType) {
+            throw PaneTransportBlocked(reason: "Image frames cannot be sent through this connection.")
+        }
+
+        if let frameType, frameType.hasPrefix("file_fetch_") {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)
+            }
+            guard panePolicy.directFileDownload else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.fileDownloadDisabledReason)
+            }
+            guard authenticatedServerPublicKey != nil, applicationAdmitted else {
+                throw PaneTransportBlocked(reason: "File downloads require a signed, admitted connection.")
+            }
+            guard data.count <= FileFetchLimits.frameBytes else {
+                throw PaneTransportBlocked(reason: "File frame exceeds the 64 KiB limit.")
+            }
+            switch try? FileFetchMessage.decode(data) {
+            case .begin, .read, .complete, .cancel: break
+            default:
+                throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing file request.")
+            }
+            return
+        }
+
+        if let frameType, frameType.hasPrefix("session_terminal_") {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)
+            }
+            guard panePolicy.directTerminalView else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.terminalDisabledReason)
+            }
+            guard authenticatedServerPublicKey != nil, applicationAdmitted else {
+                throw PaneTransportBlocked(reason: "Terminal views require a signed, admitted connection.")
+            }
+            guard data.count <= TerminalViewLimits.frameBytes else {
+                throw PaneTransportBlocked(reason: "Terminal frame exceeds the 64 KiB limit.")
+            }
+            switch try? TerminalViewMessage.decode(data) {
+            case .open, .read, .close: break
+            default:
+                throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing terminal request.")
+            }
+            return
+        }
+
+        if requirePaneFamily {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            throw PaneTransportBlocked(reason: "Only verified pane frames can be sent on this path.")
         }
     }
 
@@ -421,6 +593,21 @@ public actor RemiConnection {
         let origin: UUID
         var invoked = false
         init(origin: UUID) { self.origin = origin }
+    }
+
+    /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
+    /// the admitted socket `origin` names (`chatOrigin()`, captured when the caller checked the
+    /// route), fenced exactly as chat is: a replaced or unadmitted socket sends nothing and gives
+    /// `.notInvoked`; a throw after the socket was called gives `.uncertain`.
+    func sendOnce<T: Encodable & Sendable>(_ message: T, origin: UUID) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: origin)
+        do {
+            try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
+            #if DEBUG
+            try await ownedChatSendReturn?()
+            #endif
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
     /// Sends once on the captured socket. A throw after invocation cannot prove non-delivery.
@@ -673,7 +860,12 @@ public actor RemiConnection {
     }
 
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
-                         chatAttempt: ChatAttempt? = nil, imageAttempt: ImageBeginAttempt? = nil) async throws {
+                         chatAttempt: ChatAttempt? = nil, imageAttempt: ImageBeginAttempt? = nil,
+                         panePolicy: PaneTransportPolicy = .current,
+                         requirePaneFamily: Bool = false) async throws {
+        if imageAttempt == nil {
+            try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
+        }
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
             guard imageAttempt == nil else { throw RelayFailure.closed }
@@ -685,6 +877,8 @@ public actor RemiConnection {
                 await prior?.value
                 guard self.socket === socket, let channel = self.relayChannel else { throw RelayFailure.closed }
                 try validateBeforeSend?()
+                // Re-check outgoing frame policy right before sealing in case transport state changed while waiting.
+                try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
                 // A stale local intent is not a failure of this replacement channel. Reject
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
@@ -728,9 +922,12 @@ public actor RemiConnection {
         var attempt = 0
         while shouldRun && !Task.isCancelled {
             attempt += 1
+            if configuration.relayPin == nil { _ = directParentHelloFence.reset() }
             transition(to: .connecting(attempt: attempt))
             do {
                 try await connectAndReceive()
+                // Capture before closeSocket clears the verified Hello and channel.
+                let admittedRelayEpisode = hasHealthyAdmittedRelayEpisode
                 closeSocket()
                 if singleAttempt { shouldRun = false; return }
                 if case .awaitingLocalApproval = state { return }
@@ -740,12 +937,15 @@ public actor RemiConnection {
                     transition(to: .rejected(reason: "The recovery connection ended before admission."))
                     return
                 }
+                if admittedRelayEpisode { attempt = 0 }
             } catch {
                 if !shouldRun || Task.isCancelled { return }
                 if error is CancellationError && directDeadlineFailure == nil { return }
                 let directFailure = directDeadlineFailure
                 // closeSocket() below resets this; a socket lost after admission is not a login failure.
                 let wasAdmitted = applicationAdmitted
+                // Capture the health snapshot before closeSocket clears admission and channel.
+                let admittedRelayEpisode = hasHealthyAdmittedRelayEpisode
                 let authenticationStarted = directOpeningCompleted || pendingAuthentication != nil || authenticatedServerPublicKey != nil
                 if configuration.relayPin != nil {
                     if let channel = relayChannel { eventHandler(.relayStreamEnded(clean: channel.peerEnded && !channel.failed)) }
@@ -753,6 +953,28 @@ public actor RemiConnection {
                     socket?.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
                 }
                 closeSocket()
+                if let connectionError = error as? RemiConnectionError,
+                   connectionError == .imageIngressViolation || connectionError == .paneFrameOversize {
+                    shouldRun = false
+                    transition(to: .rejected(
+                        reason: "The incoming frame was oversized or its type could not be verified safely."
+                    ))
+                    return
+                }
+                // A TLS handshake that did not complete is retried on the same wss:// URL, like an
+                // unreachable address; it is never a reason to try another transport.
+                let secureRetry = configuration.secureTransport && directFailure == nil
+                    && Self.isSecureNegotiationFailure(error)
+                // Every failed attempt updates the note, so a later plain unreachability reads as such.
+                if configuration.secureTransport { secureNegotiation.set(secureRetry) }
+                if configuration.secureTransport, directFailure == nil,
+                   let reason = Self.secureTransportRejectionDescription(error) {
+                    // Trust, hostname and signed-admission failures are terminal for a secure
+                    // profile: no retry, no fallback and no other transport (#1641).
+                    shouldRun = false
+                    transition(to: .rejected(reason: reason))
+                    return
+                }
                 if configuration.relayPin == nil, let reason = Self.directPolicyRejectionDescription(error) {
                     // A local OS-policy refusal is terminal, not evidence that
                     // another transport may bypass the selected layer (#1583).
@@ -775,12 +997,20 @@ public actor RemiConnection {
                     }
                     return
                 }
-                if configuration.relayPin != nil && (!relayEnrolled || attempt >= 5 || error is RelayFailure) {
-                    shouldRun = false
-                    transition(to: .rejected(reason: "The relay connection closed. Pair again if this machine has not been saved."))
-                    return
+                if configuration.relayPin != nil {
+                    // RelayFailure and unenrolled pairing remain terminal. A transport or BYE
+                    // close, including revocation, retries until subsequent refusals reach the cap.
+                    // A transport error inside handle() is wrapped as RelayFailure.malformed (#1741).
+                    let decision = Self.relayRetryDecision(enrolled: relayEnrolled, error: error,
+                        healthyAdmittedEpisode: admittedRelayEpisode, attempt: attempt)
+                    attempt = decision.attempt
+                    if !decision.retry {
+                        shouldRun = false
+                        transition(to: .rejected(reason: "The relay connection closed. Pair again if this machine has not been saved."))
+                        return
+                    }
                 }
-                if configuration.relayPin == nil && !Self.shouldRetryDirectFailure(
+                if configuration.relayPin == nil && !secureRetry && !Self.shouldRetryDirectFailure(
                     error: error, deadlineUnreachable: directFailure == .unreachable, wasAdmitted: wasAdmitted
                 ) {
                     shouldRun = false
@@ -796,14 +1026,24 @@ public actor RemiConnection {
             }
 
             guard shouldRun && !Task.isCancelled else { return }
-            let delay = Self.reconnectDelay(forAttempt: attempt)
-            transition(to: .retrying(attempt: attempt, delaySeconds: delay))
+            // Display value, not budget: a reset still displays the first retry as 1.
+            let retryAttempt = max(1, attempt)
+            let delay = Self.reconnectDelay(forAttempt: retryAttempt)
+            transition(to: .retrying(attempt: retryAttempt, delaySeconds: delay))
             do {
                 try await Task.sleep(for: .seconds(delay))
             } catch {
                 return
             }
         }
+    }
+
+    /// Snapshot only before closeSocket(): applicationAdmitted is set by the verified
+    /// application hello_ack on the live encrypted channel. One-shot RPCs return earlier.
+    private var hasHealthyAdmittedRelayEpisode: Bool {
+        configuration.relayPin != nil && applicationHello && ready && applicationAdmitted
+            && relayChannel != nil && socket != nil
+            && relayAdmittedAt.map { $0.duration(to: .now) >= Self.relayHealthyEpisode } == true
     }
 
     private func connectAndReceive() async throws {
@@ -813,6 +1053,10 @@ public actor RemiConnection {
         }
         pendingAuthentication = nil
         directDeadlineFailure = nil
+        // Checked before any socket exists: a secure profile never dials plain `ws://`.
+        if configuration.secureTransport, configuration.url.scheme?.lowercased() != "wss" {
+            throw RemiConnectionError.insecureTransport
+        }
         let task = session.webSocketTask(with: configuration.url)
         retireChatOrigin()
         socket = task
@@ -849,12 +1093,31 @@ public actor RemiConnection {
 
     private func handle(_ data: Data, on task: URLSessionWebSocketTask) async throws {
         guard socket === task else { throw RelayFailure.closed }
-        // Inspect oversized envelopes before the general decoder can allocate a
-        // large image-family object. This is a protocol violation, not reachability failure:
-        // never use it to trigger a route fallback. URLSession has already received the frame;
-        // the image feature remains blocked until the socket-level resource gate is qualified.
-        do { _ = try ImageIngressPreflight.classify(data) }
-        catch { throw RemiConnectionError.malformedMessage }
+        // Refuse oversized image frames before the general decoder can allocate their fields.
+        // Small image-family frames remain unsupported below and never enable ingress.
+        do {
+            try ImageIngressPreflight.refuseOversizedImage(data)
+        } catch let error as WireFrameError {
+            switch error {
+            case .oversize, .malformedJSON:
+                throw RemiConnectionError.imageIngressViolation
+            case .invalid:
+                throw error
+            }
+        }
+        // Refuse oversized (> 64 KiB) terminal/file pane frames before general JSON decoding.
+        if data.count > WireJSON.maxFrameBytes {
+            do {
+                if let type = try OutgoingFrameTypeClassifier.topLevelType(in: data),
+                   Self.isPaneFrameType(type) {
+                    throw RemiConnectionError.paneFrameOversize
+                }
+            } catch let error as RemiConnectionError {
+                throw error
+            } catch {
+                throw RemiConnectionError.paneFrameOversize
+            }
+        }
         let envelope = try decoder.decode(Envelope.self, from: data)
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
@@ -886,24 +1149,38 @@ public actor RemiConnection {
                     : "The daemon fingerprint does not match the scanned pairing code."))
                 return
             }
-            if let expected = configuration.expectedServerPublicKey,
+            if let expected = configuration.expectedServerPublicKey ?? learnedDirectServerPublicKey,
                challenge.serverPublicKey != expected {
                 shouldRun = false
                 closeSocket()
-                transition(to: .rejected(reason: configuration.directRetryPolicy == .recoveryProbe
+                transition(to: .rejected(reason: configuration.secureTransport
+                    ? Self.secureKeyMismatchDescription
+                    : configuration.directRetryPolicy == .recoveryProbe
                     ? "The endpoint public key does not match the saved machine identity."
                     : "The daemon public key does not match the scanned pairing code."))
                 return
             }
             let authenticationDeadline = try currentDirectAuthenticationDeadline()
             transition(to: .authenticating(serverFingerprint: challenge.serverFingerprint))
-            let (response, pending) = try AuthenticationHandshake.response(
-                to: challenge,
-                identity: identity,
-                expectedServerPublicKey: configuration.expectedServerPublicKey,
-                pairingNonce: configuration.pairingNonce,
-                pairingLabel: configuration.pairingLabel
-            )
+            #if DEBUG
+            if childSigningFence != nil { try await ownedBeforeChildSignature?() }
+            #endif
+            let makeResponse = {
+                try AuthenticationHandshake.response(
+                    to: challenge,
+                    identity: self.identity,
+                    expectedServerPublicKey: self.configuration.expectedServerPublicKey ?? self.learnedDirectServerPublicKey,
+                    pairingNonce: self.configuration.pairingNonce,
+                    pairingLabel: self.configuration.pairingLabel
+                )
+            }
+            let signUnderParentAdmission = {
+                if let (parent, epoch) = self.childParentAdmission {
+                    return try parent.withAdmission(epoch, makeResponse)
+                }
+                return try makeResponse()
+            }
+            let (response, pending) = try childSigningFence.map { try $0.withSigning(signUnderParentAdmission) } ?? signUnderParentAdmission()
             pendingAuthentication = pending
             _ = try currentDirectAuthenticationDeadline()
             armDirectDeadline(task, until: authenticationDeadline, opening: false)
@@ -942,23 +1219,34 @@ public actor RemiConnection {
         case "hello_ack":
             guard pendingAuthentication == nil else { throw AuthenticationHandshakeError.missingPendingChallenge }
             if configuration.relayPin == nil,
-               configuration.expectedServerPublicKey != nil || configuration.expectedServerFingerprint != nil {
+               configuration.expectedServerPublicKey != nil || configuration.expectedServerFingerprint != nil || learnedDirectServerPublicKey != nil {
                 guard authenticatedServerPublicKey != nil else { throw AuthenticationHandshakeError.missingPendingChallenge }
+            }
+            // A secure profile is admitted only by a signed Hello on this socket (#1641): never
+            // by an unauthenticated daemon, and never before authentication completes.
+            if configuration.secureTransport, authenticatedServerPublicKey == nil {
+                throw RemiConnectionError.unsignedSecureHello
             }
             initialDirectHelloPending = false
             let message = try decoder.decode(HelloAckMessage.self, from: data)
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
+            if configuration.relayPin == nil, let authenticatedServerPublicKey {
+                learnedDirectServerPublicKey = authenticatedServerPublicKey.base64EncodedString()
+            }
             applicationAdmitted = true
+            secureNegotiation.set(false)
+            if configuration.relayPin != nil { relayAdmittedAt = .now }
             directDeadline?.cancel()
             directDeadline = nil
             relayDeadline?.cancel()
             relayDeadline = nil
-            transition(to: .connected(sessionId: message.sessionId))
             let authority = configuration.relayPin.flatMap { try? RelayCrypto.unb64($0.machinePublicKey) }
                 ?? authenticatedServerPublicKey
+            if configuration.relayPin == nil { _ = directParentHelloFence.observeHello(authority) }
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
             imageChildHello = message
+            transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
             for buffered in relayHelloBuffer.drain() {
                 guard applicationAdmitted, socket === task else { throw RelayFailure.closed }
@@ -1023,6 +1311,10 @@ public actor RemiConnection {
             eventHandler(.createSessionResponse(
                 try decoder.decode(CreateSessionResponseMessage.self, from: data)
             ))
+        case "session_profiles_response":
+            eventHandler(.sessionProfiles(
+                try decoder.decode(SessionProfilesResponseMessage.self, from: data)
+            ))
         case "resume_session_response":
             eventHandler(.resumeSessionResponse(
                 try decoder.decode(ResumeSessionResponseMessage.self, from: data)
@@ -1046,6 +1338,15 @@ public actor RemiConnection {
             }
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
             eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+        case "user_input_result":
+            let result = try decoder.decode(UserInputResultMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            // An outcome this app does not know is never read as acceptance.
+            if result.outcome == UserInputResultMessage.accepted {
+                eventHandler(.userInputResult(result, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+            } else {
+                eventHandler(.unsupported(type: envelope.type))
+            }
         case "answer_result":
             let result = try decoder.decode(AnswerResultMessage.self, from: data)
             guard AnswerResultWireOutcome(rawValue: result.outcome) != nil else { throw RelayFailure.malformed }
@@ -1069,15 +1370,15 @@ public actor RemiConnection {
             eventHandler(.pushRegistration(result))
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
             "session_terminal_closed", "session_terminal_refused":
-            // The strict codec decides; a frame it refuses is as good as unknown.
-            if let message = try? TerminalViewMessage.decode(data) {
+            // Relay semantic children are disabled (B4); direct routes decode through the strict codec.
+            if configuration.relayPin == nil, let message = try? TerminalViewMessage.decode(data) {
                 eventHandler(.terminalView(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))
             }
         case "file_fetch_accepted", "file_fetch_chunk", "file_fetch_result", "file_fetch_cancel_result",
             "file_fetch_refused":
-            if let message = try? FileFetchMessage.decode(data) {
+            if configuration.relayPin == nil, let message = try? FileFetchMessage.decode(data) {
                 eventHandler(.fileFetch(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))
@@ -1093,7 +1394,9 @@ public actor RemiConnection {
             timestamp: Date().ISO8601Format(),
             clientVersion: configuration.clientVersion,
             clientId: configuration.clientId,
-            deviceId: configuration.deviceId
+            deviceId: configuration.deviceId,
+            // The app consumes user_input_result (#1818); a daemon pushes it only on this request.
+            clientCapabilities: [HubCapability.chatAcceptance.rawValue]
         )
         if configuration.relayPin != nil { try await send(message) }
         else { try await task.send(.data(encoder.encode(message))) }
@@ -1108,6 +1411,7 @@ public actor RemiConnection {
 
     private func closeSocket() {
         retireChatOrigin()
+        if configuration.relayPin == nil, socket != nil { _ = directParentHelloFence.reset() }
         notificationAuthorityEpoch.replace()
         ready = false
         let waiting = readyWaiters; readyWaiters.removeAll()
@@ -1116,6 +1420,7 @@ public actor RemiConnection {
         pendingAuthentication = nil
         authenticatedServerPublicKey = nil
         applicationAdmitted = false
+        relayAdmittedAt = nil
         relayHelloBuffer = RelayHelloBuffer()
         initialDirectHelloPending = false
         directOpeningCompleted = false
@@ -1324,6 +1629,17 @@ public actor RemiConnection {
         stateHandler(newState)
     }
 
+    static let relayHealthyEpisode: Duration = .seconds(30)
+    private static let relayRetryCap = 5
+
+    /// RelayFailure and an unenrolled pairing are terminal even after admission.
+    static func relayRetryDecision(enrolled: Bool, error: any Error,
+                                   healthyAdmittedEpisode: Bool, attempt: Int) -> (retry: Bool, attempt: Int) {
+        guard enrolled, !(error is RelayFailure) else { return (false, attempt) }
+        let nextAttempt = healthyAdmittedEpisode ? 0 : attempt
+        return (nextAttempt < relayRetryCap, nextAttempt)
+    }
+
     public nonisolated static func reconnectDelay(forAttempt attempt: Int) -> Double {
         min(pow(2, Double(max(0, attempt - 1))), 30)
     }
@@ -1355,6 +1671,39 @@ public actor RemiConnection {
         guard error.domain == NSURLErrorDomain,
               error.code == URLError.appTransportSecurityRequiresSecureConnection.rawValue else { return nil }
         return "The OS blocked this direct address (ATS -1022). Use a private LAN or Tailscale address, or an enrolled relay."
+    }
+
+    static func isPaneFrameType(_ type: String) -> Bool {
+        type.hasPrefix("session_terminal_") || type.hasPrefix("file_fetch_")
+    }
+
+    static let secureKeyMismatchDescription = "The machine's public key does not match the key this secure connection expects. Remi did not sign in."
+    static let secureNegotiationDescription = "The machine's secure address did not complete a TLS handshake. Remi keeps retrying it and never falls back to an unencrypted route."
+
+    /// -1200: TLS did not complete (for example a plaintext listener, or a reset during the
+    /// handshake). Retried on the same URL; not a certificate verdict.
+    static func isSecureNegotiationFailure(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSURLErrorDomain && error.code == URLError.secureConnectionFailed.rawValue
+    }
+
+    /// A secure socket's terminal refusals: a certificate verdict (-1201 to -1206), the ATS
+    /// refusal (-1022), a plain URL and an unsigned Hello. Cancellation and -1200 are not here.
+    static func secureTransportRejectionDescription(_ error: any Error) -> String? {
+        if let error = error as? RemiConnectionError {
+            switch error {
+            case .insecureTransport: return "A secure connection can only use a wss:// address."
+            case .unsignedSecureHello: return SecureDirectProfileStore.unsignedMessage
+            default: return nil
+            }
+        }
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { return nil }
+        let trust: [URLError.Code] = [.serverCertificateHasBadDate, .serverCertificateUntrusted,
+            .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+            .clientCertificateRequired, .appTransportSecurityRequiresSecureConnection]
+        guard trust.contains(URLError.Code(rawValue: error.code)) else { return nil }
+        return "The machine's certificate is not trusted for this address. Remi did not connect and does not fall back to an unencrypted route."
     }
 
     static func isDirectReachabilityFailure(_ error: any Error) -> Bool {
@@ -1408,6 +1757,175 @@ public actor RemiConnection {
             "Authentication failed (\(code))."
         case nil:
             "Authentication failed."
+        }
+    }
+}
+
+/// Extracts a frame's top-level `"type"` string without materializing JSON objects or trusting
+/// `"last key wins"` semantics, enforcing valid UTF-8, decoded escape sequences and uniqueness.
+private enum OutgoingFrameTypeClassifier {
+    private static let maxDepth = 512
+    private static let maxTypeBytes = 128
+
+    static func topLevelType(in data: Data) throws -> String? {
+        guard String(validating: data, as: UTF8.self) != nil else { throw WireFrameError.malformedJSON }
+        return try data.withUnsafeBytes { bytes in
+            var scanner = Scanner(bytes: bytes)
+            return try scanner.scan()
+        }
+    }
+
+    private struct Scanner {
+        let bytes: UnsafeRawBufferPointer
+        var index = 0
+
+        mutating func scan() throws -> String? {
+            whitespace()
+            try take(0x7b) // {
+            whitespace()
+            if peek == 0x7d {
+                index += 1
+                whitespace()
+                guard index == bytes.count else { throw WireFrameError.malformedJSON }
+                return nil
+            }
+            var foundType = false
+            var typeValue: String?
+            while true {
+                let key = try string(limit: 8, truncateOnOverflow: false)
+                whitespace()
+                try take(0x3a) // :
+                whitespace()
+                if key == "type" {
+                    guard !foundType else { throw WireFrameError.malformedJSON }
+                    foundType = true
+                    guard peek == 0x22 else { throw WireFrameError.malformedJSON }
+                    typeValue = try string(limit: OutgoingFrameTypeClassifier.maxTypeBytes, truncateOnOverflow: true)
+                } else {
+                    try skipValue()
+                }
+                whitespace()
+                if peek == 0x7d {
+                    index += 1
+                    whitespace()
+                    guard index == bytes.count else { throw WireFrameError.malformedJSON }
+                    return typeValue
+                }
+                try take(0x2c) // ,
+                whitespace()
+            }
+        }
+
+        private var peek: UInt8? { index < bytes.count ? bytes[index] : nil }
+
+        private mutating func take(_ expected: UInt8) throws {
+            guard peek == expected else { throw WireFrameError.malformedJSON }
+            index += 1
+        }
+
+        private mutating func whitespace() {
+            while let byte = peek, byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d { index += 1 }
+        }
+
+        private mutating func string(limit: Int, truncateOnOverflow: Bool = false) throws -> String? {
+            try take(0x22) // "
+            var output: [UInt8] = []
+            var overflowed = false
+            if limit > 0 { output.reserveCapacity(min(limit, 64)) }
+            while let byte = peek {
+                index += 1
+                if byte == 0x22 {
+                    return (overflowed && !truncateOnOverflow) ? nil : String(decoding: output, as: UTF8.self)
+                }
+                guard byte >= 0x20 else { throw WireFrameError.malformedJSON }
+                if byte == 0x5c { // backslash
+                    guard let escaped = peek else { throw WireFrameError.malformedJSON }
+                    index += 1
+                    let decoded: [UInt8]
+                    switch escaped {
+                    case 0x22: decoded = [0x22]
+                    case 0x5c: decoded = [0x5c]
+                    case 0x2f: decoded = [0x2f]
+                    case 0x62: decoded = [0x08]
+                    case 0x66: decoded = [0x0c]
+                    case 0x6e: decoded = [0x0a]
+                    case 0x72: decoded = [0x0d]
+                    case 0x74: decoded = [0x09]
+                    case 0x75:
+                        let scalar = try parseUnicodeEscape()
+                        decoded = Array(String(scalar).utf8)
+                    default: throw WireFrameError.malformedJSON
+                    }
+                    if limit > 0 && !overflowed {
+                        if output.count + decoded.count <= limit { output.append(contentsOf: decoded) }
+                        else { overflowed = true }
+                    }
+                } else if limit > 0 && !overflowed {
+                    if output.count < limit { output.append(byte) }
+                    else { overflowed = true }
+                }
+            }
+            throw WireFrameError.malformedJSON
+        }
+
+        private mutating func hex4() throws -> UInt32 {
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                guard let byte = peek else { throw WireFrameError.malformedJSON }
+                index += 1
+                let digit: UInt32
+                switch byte {
+                case 0x30...0x39: digit = UInt32(byte - 0x30)
+                case 0x41...0x46: digit = UInt32(byte - 0x41 + 10)
+                case 0x61...0x66: digit = UInt32(byte - 0x61 + 10)
+                default: throw WireFrameError.malformedJSON
+                }
+                value = value << 4 | digit
+            }
+            return value
+        }
+
+        private mutating func parseUnicodeEscape() throws -> Unicode.Scalar {
+            let first = try hex4()
+            if (0xD800...0xDBFF).contains(first) {
+                guard index + 1 < bytes.count, bytes[index] == 0x5c, bytes[index + 1] == 0x75 else {
+                    throw WireFrameError.malformedJSON
+                }
+                index += 2
+                let second = try hex4()
+                guard (0xDC00...0xDFFF).contains(second),
+                      let scalar = Unicode.Scalar(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) else {
+                    throw WireFrameError.malformedJSON
+                }
+                return scalar
+            }
+            guard let scalar = Unicode.Scalar(first) else { throw WireFrameError.malformedJSON }
+            return scalar
+        }
+
+        private mutating func skipValue() throws {
+            guard let first = peek else { throw WireFrameError.malformedJSON }
+            if first == 0x22 { _ = try string(limit: 0); return }
+            if first == 0x7b || first == 0x5b {
+                var stack: [UInt8] = [first == 0x7b ? 0x7d : 0x5d]
+                index += 1
+                while let byte = peek {
+                    if byte == 0x22 { _ = try string(limit: 0); continue }
+                    index += 1
+                    if byte == 0x7b || byte == 0x5b {
+                        guard stack.count < OutgoingFrameTypeClassifier.maxDepth else { throw WireFrameError.malformedJSON }
+                        stack.append(byte == 0x7b ? 0x7d : 0x5d)
+                    } else if byte == 0x7d || byte == 0x5d {
+                        guard stack.popLast() == byte else { throw WireFrameError.malformedJSON }
+                        if stack.isEmpty { return }
+                    }
+                }
+                throw WireFrameError.malformedJSON
+            }
+            let start = index
+            while let byte = peek, byte != 0x2c, byte != 0x7d,
+                  byte != 0x20, byte != 0x09, byte != 0x0a, byte != 0x0d { index += 1 }
+            guard index > start else { throw WireFrameError.malformedJSON }
         }
     }
 }

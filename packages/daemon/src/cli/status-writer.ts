@@ -18,7 +18,7 @@
  */
 
 import * as fs from 'node:fs';
-import type { AgentStatus, RemiStatus } from '@remi/shared';
+import type { AgentStatus, RemiStatus as SharedRemiStatus } from '@remi/shared';
 
 /** Session status surfaced in the status file. `starting` now lives in the
  *  shared `AgentStatus` (#576), so this is just an alias kept for callers. */
@@ -26,10 +26,36 @@ export type RemiSessionStatus = AgentStatus;
 
 /** `RemiStatus` moved to @remi/shared (#754) so the daemon can broadcast the
  *  snapshot to clients (`remi_status`) and the attach client can render the
- *  same reserved-row bar. Re-exported for existing daemon-side importers. The
+ *  same reserved-row bar. The optional profile label stays local. The
  *  auto-approve cue it used to carry (`autoApprove`, #560) is no longer
  *  written (#1125). */
-export type { RemiStatus };
+export type RemiStatus = SharedRemiStatus & { profileLabel?: string | undefined };
+
+/** Remove terminal controls from local repository and branch display text. */
+export function sanitizeStatusName(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
+/** Local display only: remove terminal and direction controls before bounding by code point. */
+export function sanitizeProfileLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const safe = Array.from(value)
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return !(
+        code <= 0x1f ||
+        (code >= 0x7f && code <= 0x9f) ||
+        (code >= 0xd800 && code <= 0xdfff) ||
+        code === 0x61c ||
+        (code >= 0x200e && code <= 0x200f) ||
+        (code >= 0x2028 && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069)
+      );
+    })
+    .slice(0, 64)
+    .join('');
+  return safe || undefined;
+}
 
 export interface StatusWriterDeps {
   /** Returns the path to write to. Called on every flush so caller can swap files at runtime. */
@@ -73,6 +99,9 @@ export class StatusWriter {
 
   constructor(initial: RemiStatus, deps: StatusWriterDeps) {
     this.status = { ...initial };
+    const label = initial.mode === 'hub' ? undefined : sanitizeProfileLabel(initial.profileLabel);
+    if (label) this.status.profileLabel = label;
+    else this.status.profileLabel = undefined;
     this.deps = {
       ...deps,
       debounceMs: deps.debounceMs ?? 300,
@@ -87,6 +116,12 @@ export class StatusWriter {
   /** Apply a partial patch and schedule a debounced flush. */
   update(patch: Partial<RemiStatus>): void {
     Object.assign(this.status, patch);
+    if ('profileLabel' in patch || patch.mode === 'hub') {
+      const label =
+        this.status.mode === 'hub' ? undefined : sanitizeProfileLabel(patch.profileLabel);
+      if (label) this.status.profileLabel = label;
+      else this.status.profileLabel = undefined;
+    }
     this.schedule();
   }
 
@@ -185,10 +220,11 @@ export class StatusWriter {
     // disconnect / auto-promotion site. `refresh()` polls the same pull so an
     // attach that changes nothing else still reaches the bar and the clients.
     this.pullAttachState();
-    // #754: clients get the same debounced snapshot the disk gets, regardless
-    // of whether the file write itself is enabled.
+    // #754: clients get the debounced shared fields regardless of whether the
+    // file write is enabled; the profile label remains local.
     try {
-      this.deps.broadcast?.(this.status);
+      const { profileLabel: _localLabel, ...sharedStatus } = this.status;
+      this.deps.broadcast?.(sharedStatus);
     } catch (err) {
       if (!this.broadcastErrorLogged) {
         this.deps.writeLog(`[error] Status broadcast failed: ${err}`);
@@ -199,7 +235,14 @@ export class StatusWriter {
     const targetFile = this.deps.getTargetFile();
     const tmpFile = `${targetFile}.tmp`;
     try {
-      fs.writeFileSync(tmpFile, JSON.stringify(this.status));
+      fs.writeFileSync(
+        tmpFile,
+        JSON.stringify({
+          ...this.status,
+          repo: sanitizeStatusName(this.status.repo),
+          branch: sanitizeStatusName(this.status.branch),
+        }),
+      );
       fs.renameSync(tmpFile, targetFile);
       this.errorLogged = false;
     } catch (err) {

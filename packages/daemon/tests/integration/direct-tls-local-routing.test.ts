@@ -5,13 +5,16 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, sep } from 'node:path';
 import {
+  type HelloAckMessage,
   type ProtocolMessage,
   createAuthResponse,
   createHello,
   createIdentity,
+  createPing,
   createSessionListRequest,
   createSessionListResponse,
   deserialize,
+  encodeTerminalViewFrame,
   fromBase64,
   serialize,
   sign,
@@ -811,3 +814,115 @@ test('a missing TLS record makes one legacy attempt; a failed mapped target neve
     releaseLocalDaemonEndpoint(record, f.home);
   }
 }, 25000);
+
+test('hub never advertises terminal_view even when enabled while signed WSS attached child does and query mode does not', async () => {
+  const f = fixture();
+  f.config = `${f.config}\n[daemon.panes]\nterminal_view = true\n`;
+  installOnce(f);
+  const h = await hub(f);
+  const hubAck = await (async () => {
+    const peer = await publicPeer(f, h.port);
+    return peer.received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
+  })();
+  expect(hubAck?.capabilities).not.toContain('terminal_view');
+
+  const childWork = join(f.work, 'terminal-child');
+  fs.mkdirSync(childWork);
+  const newSession = spawn(
+    f,
+    ['new', '--host', '127.0.0.1', '--port', String(h.port), '--dir', childWork],
+    true,
+  );
+  await poll(
+    () => live(f).some((entry) => status(f, entry.wsPort)?.attached === true),
+    'terminal child attached',
+  );
+  const child = live(f)[0];
+  if (!child) throw new Error('owned child missing');
+  newSession.proc.terminal?.write('\x02d');
+  expect(await exited(newSession)).toBe(0);
+
+  // Query mode on child never attaches and never receives terminal_view capability.
+  const queryPeer = await publicPeer(f, child.wsPort);
+  const queryAck = queryPeer.received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
+  expect(queryAck?.capabilities).not.toContain('terminal_view');
+
+  // Attached signed WSS peer on child advertises terminal_view and serves open/read/close.
+  const identity = await unlockIdentity(await createIdentity());
+  await new IdentityStore(f.home).addAuthorizedKey(identity.publicKeyRaw, 'child attached peer');
+  const ws = new WebSocket(`wss://127.0.0.1:${child.wsPort}/ws`, { tls: { ca: f.ca } } as never);
+  sockets.push(ws);
+  const received: ProtocolMessage[] = [];
+  const store = new IdentityStore(f.home);
+  ws.onmessage = async (event) => {
+    const raw = String(event.data);
+    const parsed = JSON.parse(raw) as ProtocolMessage;
+    received.push(parsed);
+    if (parsed.type === 'auth_challenge' && parsed.serverPublicKey === store.load()?.publicKey) {
+      ws.send(
+        serialize(
+          createAuthResponse(
+            identity.publicKeyRaw,
+            await sign(identity.privateKey, fromBase64(parsed.challenge)),
+            identity.fingerprint,
+          ),
+        ),
+      );
+    } else if (parsed.type === 'auth_result' && parsed.success) {
+      ws.send(serialize(createHello('owned attached direct', '1')));
+    }
+  };
+  await poll(() => received.some((m) => m.type === 'hello_ack'), 'attached child hello_ack');
+  const childAck = received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
+  expect(childAck?.capabilities).toContain('terminal_view');
+  expect(childAck?.sessionId).toBe(child.sessionId);
+
+  const openId = randomUUID();
+  ws.send(
+    encodeTerminalViewFrame({
+      type: 'session_terminal_open',
+      id: openId,
+      timestamp: new Date().toISOString(),
+      sessionId: child.sessionId,
+      binding: { harness: 'claude', harnessSessionId: childAck?.harnessSessionId ?? '' },
+    }),
+  );
+  await poll(
+    () =>
+      received.some(
+        (m) =>
+          m.type === 'session_terminal_opened' &&
+          (m as { requestId?: string }).requestId === openId,
+      ),
+    'child terminal opened',
+  );
+  const opened = received.find(
+    (m) =>
+      m.type === 'session_terminal_opened' && (m as { requestId?: string }).requestId === openId,
+  ) as { viewId: string };
+  const closeId = randomUUID();
+  ws.send(
+    encodeTerminalViewFrame({
+      type: 'session_terminal_close',
+      id: closeId,
+      timestamp: new Date().toISOString(),
+      sessionId: child.sessionId,
+      viewId: opened.viewId,
+    }),
+  );
+  await poll(
+    () =>
+      received.some(
+        (m) =>
+          m.type === 'session_terminal_closed' &&
+          (m as { requestId?: string }).requestId === closeId,
+      ),
+    'child terminal closed',
+  );
+  const ping = createPing();
+  ws.send(serialize(ping));
+  await poll(
+    () => received.some((m) => m.type === 'pong' && m.pingId === ping.id),
+    'attached child ordinary ping stays live',
+  );
+}, 45000);

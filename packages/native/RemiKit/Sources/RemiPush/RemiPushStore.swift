@@ -116,14 +116,20 @@ public final class RemiPushStore: @unchecked Sendable {
     let categoryLockURL: URL
     #if DEBUG
     public let isOwnedTestStore: Bool
+    private let fixtureIdentifier: String?
     #endif
-    private init(state: NativePushState, keys: NativePushKeyStore, file: URL, owned: Bool = false) {
+    private init(state: NativePushState, keys: NativePushKeyStore, file: URL, owned: Bool = false, fixture: String? = nil) {
         self.state = state; self.keys = keys
         categoryLockURL = file.appendingPathExtension("category-lock")
         #if DEBUG
         isOwnedTestStore = owned
+        fixtureIdentifier = fixture
         #endif
     }
+
+    #if os(macOS) && DEBUG
+    public func matchesFixture(_ scope: NativeFixtureKeychainScope) -> Bool { fixtureIdentifier == scope.identifier }
+    #endif
 
     static func configuredApplicationGroup(bundle: Bundle) throws -> String {
         _ = try configuredAccessGroup("RemiPushAccessGroup", bundle: bundle)
@@ -146,6 +152,15 @@ public final class RemiPushStore: @unchecked Sendable {
     }
 
     public static func configured(bundle: Bundle = .main) throws -> RemiPushStore {
+        #if os(macOS) && DEBUG
+        if let fixture = try NativeFixtureKeychainScope.selected() {
+            guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
+                  let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                throw RemiPushError.unavailable
+            }
+            return try configured(fixture: fixture, root: root)
+        }
+        #endif
         let applicationGroup = try configuredApplicationGroup(bundle: bundle)
         guard let namespace = bundle.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
               ["native-debug", "native-release"].contains(namespace),
@@ -160,6 +175,17 @@ public final class RemiPushStore: @unchecked Sendable {
                 account: "p256-seal-key-v2.\(namespace)", accessGroup: group),
             file: directory.appendingPathComponent("secure-push.sqlite"))
     }
+
+    #if os(macOS) && DEBUG
+    package static func configured(fixture: NativeFixtureKeychainScope, root: URL,
+                                   operations: NativeKeychainOperations = .system) throws -> RemiPushStore {
+        let directory = root.appendingPathComponent("RemiFixture-" + fixture.identifier, isDirectory: true)
+        try NativePushFileProtection.prepareDirectory(directory)
+        let file = directory.appendingPathComponent("secure-push.sqlite")
+        return try RemiPushStore(state: NativePushState(file: file),
+            keys: NativePushKeyStore.fixture(fixture, operations: operations), file: file, fixture: fixture.identifier)
+    }
+    #endif
 
     public static func configuredAccessGroup(_ name: String, bundle: Bundle = .main) throws -> String {
         guard ["RemiIdentityAccessGroup", "RemiPushAccessGroup"].contains(name),
@@ -225,13 +251,14 @@ public final class RemiPushStore: @unchecked Sendable {
         guard notification.owner == owner else { throw RemiPushError.changed }
         try NativePushEffect(state: state, keys: keys, now: { now }).recheck(notification.prepared)
     }
-    public func allowsPresentation(_ content: UNNotificationContent) -> Bool {
+    public func allowsPresentation(_ content: UNNotificationContent, policy: NativePushAlertPolicy = .all) -> Bool {
         do {
             guard let carrier = content.userInfo["remiPush"], JSONSerialization.isValidJSONObject(carrier) else { return false }
             let opened = try open(carrier: JSONSerialization.data(withJSONObject: carrier))
             guard opened.kind != .dismiss, Data(content.title.utf8) == Data(opened.title.utf8),
                   Data(content.body.utf8) == Data(opened.body.utf8), content.subtitle.isEmpty else { return false }
             try recheck(opened)
+            guard policy.permits(kind: opened.prepared.push.record.kind) else { return false }
             // Verified alerts can intentionally have no actions when publication
             // fails or the signed shape/protection policy requires the app.
             if content.categoryIdentifier.isEmpty { return true }

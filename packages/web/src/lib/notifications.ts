@@ -16,6 +16,23 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { isNative } from './platform';
 
+export function foregroundUsageMarker(data: unknown): { route: 'usage' } | undefined {
+  return typeof data === 'object' && data !== null && 'kind' in data && data.kind === 'usage_warning'
+    ? { route: 'usage' }
+    : undefined;
+}
+
+export function foregroundNotificationTap(extra: unknown): { kind: 'usage_warning' } | null {
+  return typeof extra === 'object' && extra !== null && 'route' in extra && extra.route === 'usage'
+    ? { kind: 'usage_warning' }
+    : null;
+}
+
+/** Deliver a plain remote push tap using the same data the native plugin received. */
+export function dispatchPushDefaultTap(data: Record<string, string>, dispatch: (detail: Record<string, string>) => void): void {
+  dispatch(data);
+}
+
 let localPermissionGranted = false;
 let soundEnabled = true;
 /** Use timestamp-based IDs to avoid collisions across app restarts */
@@ -63,6 +80,13 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
       console.warn('[Notifications] Push registration failed:', err.error);
     });
 
+    await LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
+      const detail = foregroundNotificationTap(action.notification.extra);
+      if (detail) {
+        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail }));
+      }
+    });
+
     // Handle incoming push notifications (when app is in foreground)
     await PushNotifications.addListener('pushNotificationReceived', (notification) => {
       // Show as local notification since the app is in foreground
@@ -74,6 +98,7 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
               body: notification.body ?? 'Your agent needs attention',
               id: nextNotificationId(),
               schedule: { at: new Date() },
+              ...(foregroundUsageMarker(notification.data) ? { extra: foregroundUsageMarker(notification.data) } : {}),
               ...(soundEnabled ? { sound: 'default' } : {}),
             },
           ],
@@ -106,7 +131,7 @@ export async function initNotifications(onToken?: TokenCallback): Promise<boolea
         }
       } else {
         // Default tap (notification body) — navigate to session
-        document.dispatchEvent(new CustomEvent('push-notification-tap', { detail: data }));
+        dispatchPushDefaultTap(data, (detail) => document.dispatchEvent(new CustomEvent('push-notification-tap', { detail })));
       }
     });
   } catch (err) {

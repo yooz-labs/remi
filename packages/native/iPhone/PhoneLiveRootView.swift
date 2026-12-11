@@ -1,6 +1,7 @@
 import RemiKit
 import RemiUI
 import SwiftUI
+import UIKit
 
 /// A sheet the shell presents over any destination.
 enum PhoneShellSheet: Identifiable {
@@ -25,10 +26,14 @@ enum PhoneShellSheet: Identifiable {
     }
 }
 
+private struct PhoneQuestionNotificationInput: Equatable {
+    let currentQuestionIDsBySession: [String: Set<String>]
+    let snapshotsBySession: [String: MachineQuestionConnectionSnapshot]
+}
+
 struct PhoneLiveRootView: View {
     let store: MachineStore
-    @State private var knownQuestionIDs: Set<String> = []
-    @State private var notificationBaselineEstablished = false
+    @State private var questionNotificationPolicyState = RemiQuestionNotificationPolicy.State()
     @State private var questionFeedbackTrigger = 0
     @State private var answerFeedbackTrigger = 0
     @State private var notificationRouter = PhoneNotificationRouter.shared
@@ -44,9 +49,11 @@ struct PhoneLiveRootView: View {
     @State private var relayNotifications = NativeRelayNotifications.shared
     @AppStorage(PhonePreferenceKey.haptics) private var hapticsEnabled = true
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    /// The sidebar's visibility at regular width; the Mac column helpers remember the
-    /// visible layout while it is hidden.
-    @State private var columnLayout = RemiMacColumnLayout(visibility: .all, expandedVisibility: .all)
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var confirmingSecureSetAside = false
+    @SceneStorage("remi.phone.sidebarChoice") private var sidebarChoiceStorage = ""
+    /// The shell root's width. Until its first geometry pass, an unchosen sidebar uses the narrow default.
+    @State private var measuredWindowWidth: CGFloat?
 
     private var layoutMode: RemiLayoutMode {
         RemiLayoutMode.resolve(horizontalSizeClass: horizontalSizeClass)
@@ -54,13 +61,17 @@ struct PhoneLiveRootView: View {
 
     private var chrome: RemiShellChrome { RemiShellChrome.resolve(mode: layoutMode) }
 
+    private var sidebarPlacement: RemiSidebarPlacement {
+        RemiSidebarPlacement(
+            windowWidth: measuredWindowWidth,
+            explicitChoice: RemiSidebarPlacement.ExplicitChoice(storageValue: sidebarChoiceStorage)
+        )
+    }
+
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
-            get: { columnLayout.visibility },
-            set: { visibility in
-                let expanded = visibility == .detailOnly ? columnLayout.expandedVisibility : visibility
-                columnLayout = RemiMacColumnLayout(visibility: visibility, expandedVisibility: expanded)
-            }
+            get: { sidebarPlacement.visibility },
+            set: { recordSidebarChoice(requestedVisibility: $0) }
         )
     }
 
@@ -70,6 +81,11 @@ struct PhoneLiveRootView: View {
         let sessions = allSessions
         let machines = machineSummaries
         return rootLayout(sessions: sessions, machines: machines)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWindowWidth = width
+        }
         // A row's long-press menu is drawn here, above the drawer and the detail pane, so it can
         // open beside its row whichever column the row is in.
         .environment(\.projectMenu, $projectMenu)
@@ -94,6 +110,29 @@ struct PhoneLiveRootView: View {
                 .padding(.vertical, RemiTheme.Spacing.xs)
                 .background(.bar)
             }
+            if let issue = store.secureProfileIssue {
+                // A file read failure leaves secure entries unconnected; a save failure is retried (#1641).
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                        .font(.footnote)
+                    if store.secureProfileRecoveryAvailable {
+                        Button("Remove saved secure connections", role: .destructive) { confirmingSecureSetAside = true }
+                            .font(.footnote)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .background(.bar)
+                .confirmationDialog("Remove saved secure connections?", isPresented: $confirmingSecureSetAside,
+                                    titleVisibility: .visible) {
+                    Button("Remove saved secure connections", role: .destructive) {
+                        store.setAsideUnreadableSecureProfiles(from: .shared)
+                    }
+                } message: {
+                    Text("The unreadable file is moved aside, unchanged, inside Remi's app data. Remi starts with no secure connections; add those machines again. Plain connections are not affected.")
+                }
+            }
         }
         .onChange(of: layoutMode, initial: true) { _, mode in
             shell.layoutModeChanged(to: mode)
@@ -117,6 +156,19 @@ struct PhoneLiveRootView: View {
         .onChange(of: store.persistableProfiles) { _, profiles in
             MachineConfigurationStore.shared.saveProfiles(profiles)
             relayNotifications.reconcileEndpoints()
+        }
+        // Secure (WSS) profiles live in their own file, read before any of them is dialed and
+        // never written through the legacy store (#1641).
+        .task { store.reconcileSecureProfiles(from: .shared) }
+        // Retries a failed read (for example before first unlock) and any unsaved change.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.reconcileSecureProfiles(from: .shared) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            store.reconcileSecureProfiles(from: .shared)
+        }
+        .onChange(of: store.secureProfileRecords) { _, _ in
+            store.persistSecureProfiles()
         }
         .onChange(of: relayNotifications.presentsRelayNotification, initial: true) { _, presents in
             if presents {
@@ -150,15 +202,14 @@ struct PhoneLiveRootView: View {
         .sensoryFeedback(.impact(weight: .medium), trigger: answerFeedbackTrigger) { _, _ in
             hapticsEnabled
         }
-        .onChange(of: activeQuestionIDs, initial: true) { oldValue, newValue in
-            guard notificationBaselineEstablished else {
-                knownQuestionIDs = newValue
-                notificationBaselineEstablished = true
-                return
-            }
-            let removed = knownQuestionIDs.subtracting(newValue)
-            PhoneNotificationCoordinator.remove(ids: Array(removed))
-            for id in newValue.subtracting(knownQuestionIDs) {
+        .onChange(of: questionNotificationInput, initial: true) { _, input in
+            let update = RemiQuestionNotificationPolicy.update(
+                state: questionNotificationPolicyState,
+                currentQuestionIDsBySession: input.currentQuestionIDsBySession,
+                snapshotsBySession: input.snapshotsBySession
+            )
+            PhoneNotificationCoordinator.remove(ids: Array(update.identitiesToRemove))
+            for id in update.identitiesToPost {
                 guard let question = allQuestions.first(where: { $0.id == id }),
                       let destination = destination(forQuestionIdentity: id)
                 else { continue }
@@ -173,10 +224,10 @@ struct PhoneLiveRootView: View {
                     )
                 }
             }
-            if !newValue.subtracting(knownQuestionIDs).isEmpty {
+            if !update.identitiesToPost.isEmpty {
                 questionFeedbackTrigger += 1
             }
-            knownQuestionIDs = newValue
+            questionNotificationPolicyState = update.state
         }
         .onChange(of: notificationRouter.destination) { _, destination in
             guard destination != nil else { return }
@@ -287,10 +338,20 @@ struct PhoneLiveRootView: View {
 
     private func toggleSidebar() {
         if chrome.usesSidebar {
-            columnLayout = columnLayout.togglingNavigation()
+            let currentVisibility = sidebarPlacement.visibility
+            let requestedVisibility: NavigationSplitViewVisibility = currentVisibility == .detailOnly ? .all : .detailOnly
+            recordSidebarChoice(requestedVisibility: requestedVisibility)
         } else {
             shell.toggleDrawer()
         }
+    }
+
+    private func recordSidebarChoice(requestedVisibility: NavigationSplitViewVisibility) {
+        guard let choice = RemiSidebarPlacement.choiceToRecord(
+            requestedVisibility: requestedVisibility,
+            currentVisibility: sidebarPlacement.visibility
+        ) else { return }
+        sidebarChoiceStorage = choice.storageValue
     }
 
     private func shellContent(sessions: [RemiSessionSummary], machines: [RemiMachineSummary]) -> some View {
@@ -303,7 +364,7 @@ struct PhoneLiveRootView: View {
                 .toolbar {
                     if chrome.showsMenuButton {
                         ToolbarItem(placement: .topBarLeading) { menuButton }
-                    } else if chrome.showsSidebarToggle(sidebarHidden: columnLayout.visibility == .detailOnly) {
+                    } else if chrome.showsSidebarToggle(sidebarHidden: sidebarPlacement.visibility == .detailOnly) {
                         // Only while the sidebar shows. Once it is hidden the split view adds
                         // its own toggle to this bar, and drawing ours as well gave two
                         // sidebar icons side by side (iPad and iPhone Duo).
@@ -314,9 +375,10 @@ struct PhoneLiveRootView: View {
     }
 
     /// The sidebar toggle for while the sidebar shows, drawn here because the sidebar's own bar
-    /// is hidden and the system adds no toggle then. It is driven by the same column layout the
-    /// keyboard shortcut uses. When the sidebar is hidden the system's toggle appears in this
-    /// bar by itself (checked on iPad and on iPhone Duo), so this one steps aside.
+    /// is hidden and the system adds no toggle then. It follows the same recorded sidebar choice
+    /// and visibility as the keyboard shortcut through `sidebarPlacement` and `recordSidebarChoice`.
+    /// When the sidebar is hidden the system's toggle appears in this bar by itself (checked on
+    /// iPad and on iPhone Duo), so this one steps aside.
     private var sidebarToggleButton: some View {
         Button {
             toggleSidebar()
@@ -471,6 +533,7 @@ struct PhoneLiveRootView: View {
                 machineLabels: RemiMachineStripPresentation.uniqueLabels(for: machineSummaries),
                 preferredMachineID: machineID,
                 preferredRepository: repository,
+                store: store,
                 onCreate: createSession
             )
         case .pairing:
@@ -506,7 +569,14 @@ struct PhoneLiveRootView: View {
                 onDone: { activeSheet = nil },
                 pairingContent: { close in pairingScreen(onDone: close) },
                 notificationStates: store.pairedNotificationStates,
-                onRevokeNotifications: relayNotifications.revoke
+                onRevokeNotifications: relayNotifications.revoke,
+                profiles: PhoneMachineProfilesEntry(
+                    note: { state in
+                        if case .incapable(let message) = store.accountProfileSupport(machineID: state.id) { return message }
+                        return nil
+                    },
+                    content: { state in AnyView(RemiMachineProfilesView(store: store, machineID: state.id)) }
+                )
             )
             .presentationSizing(.form)
         }
@@ -520,6 +590,7 @@ struct PhoneLiveRootView: View {
                 machineStates: store.machines,
                 pairingAttempts: store.pairingAttempts,
                 onCancelPairing: store.cancelPairing,
+                secureAddressConflict: secureAddressConflict,
                 onAddMachine: addMachine
             )
             .toolbar {
@@ -552,8 +623,7 @@ struct PhoneLiveRootView: View {
                 name: machine.displayName,
                 address: machine.endpoint.displayAddress,
                 reachability: reachability(machine.status),
-                transport: machine.endpoint.relayPin != nil ? .relay :
-                    machine.endpoint.host == "127.0.0.1" ? .local : .direct,
+                transport: .of(machine),
                 sessionCount: machine.activeSessions.count,
                 openQuestionCount: machine.questions.count
             )
@@ -593,7 +663,9 @@ struct PhoneLiveRootView: View {
                         : store.resumeErrorsBySession[ResumeSessionKey(
                         machineID: machine.id,
                         sessionID: session.sessionId
-                    )]
+                    )],
+                    profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
+                        machineID: machine.id, sessionID: session.sessionId))
                 )
             }
         }
@@ -616,16 +688,35 @@ struct PhoneLiveRootView: View {
         return active + resolved
     }
 
-    private var activeQuestionIDs: Set<String> {
-        Set(store.machines.flatMap { machine in
-            machine.questions.map { message in
-                RemiQuestionCardModel.identity(
-                    machineID: machine.id,
-                    sessionID: message.sessionId,
-                    questionID: message.question.id
-                )
+    private var questionNotificationInput: PhoneQuestionNotificationInput {
+        var currentQuestionIDsBySession: [String: Set<String>] = [:]
+        var snapshotsBySession: [String: MachineQuestionConnectionSnapshot] = [:]
+
+        for machine in store.machines {
+            let sessionIDs = Set(machine.activeSessions.map(\.sessionId))
+                .union(machine.questions.map(\.sessionId))
+            for sessionID in sessionIDs {
+                let session = questionNotificationSession(machineID: machine.id, sessionID: sessionID)
+                currentQuestionIDsBySession[session] = []
+                if let snapshot = machine.currentQuestionSnapshot(for: sessionID) {
+                    snapshotsBySession[session] = snapshot
+                }
             }
-        })
+
+            for message in machine.questions {
+                let session = questionNotificationSession(machineID: machine.id, sessionID: message.sessionId)
+                currentQuestionIDsBySession[session, default: []].insert(message.question.id)
+            }
+        }
+
+        return PhoneQuestionNotificationInput(
+            currentQuestionIDsBySession: currentQuestionIDsBySession,
+            snapshotsBySession: snapshotsBySession
+        )
+    }
+
+    private func questionNotificationSession(machineID: String, sessionID: String) -> String {
+        "\(machineID)|\(sessionID)"
     }
 
     private func questions(machineID: String, sessionID sessionId: String) -> [RemiQuestionCardModel] {
@@ -734,18 +825,13 @@ struct PhoneLiveRootView: View {
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            let state: RemiOutgoingState = switch $0.delivery {
-            case .sending: .sending
-            case .handedOff: .handedOff
-            case .refused: .refused
-            case .uncertain: .uncertain
-            }
-            return RemiTranscriptEntry.pending(id: $0.presentationID, text: $0.content, state: state)
+            RemiTranscriptEntry(outgoing: $0)
         }
     }
 
     private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        (store.transcriptsBySession[store.sessionKey(machineID: machineID, sessionID: sessionID)] ?? []).compactMap { message in
+        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
+        return (store.transcriptsBySession[key]?.entries ?? []).compactMap { message in
             let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !content.isEmpty {
                 return message.role == "user"
@@ -778,7 +864,7 @@ struct PhoneLiveRootView: View {
             sessionId: sessionId,
             questionId: questionId,
             answer: value,
-            claudeSessionId: rawQuestion(machineID: machineID, questionId)?.claudeSessionId
+            claudeSessionId: rawQuestion(machineID: machineID, sessionID: sessionId, questionID: questionId)?.claudeSessionId
         )
     }
 
@@ -794,7 +880,7 @@ struct PhoneLiveRootView: View {
             sessionId: sessionId,
             questionId: questionId,
             answer: "",
-            claudeSessionId: rawQuestion(machineID: machineID, questionId)?.claudeSessionId,
+            claudeSessionId: rawQuestion(machineID: machineID, sessionID: sessionId, questionID: questionId)?.claudeSessionId,
             selections: values.compactMap { value in
                 guard let questionIndex = Int(value.stepID) else { return nil }
                 return AnswerSelection(
@@ -813,7 +899,7 @@ struct PhoneLiveRootView: View {
             sessionId: sessionId,
             questionId: questionId,
             answer: "",
-            claudeSessionId: rawQuestion(machineID: machineID, questionId)?.claudeSessionId,
+            claudeSessionId: rawQuestion(machineID: machineID, sessionID: sessionId, questionID: questionId)?.claudeSessionId,
             cancel: true
         )
     }
@@ -834,10 +920,18 @@ struct PhoneLiveRootView: View {
             // Same reason as a paired machine: do not let a filter hide the new one.
             shell.clearFilter()
             relayNotifications.machineWillChange(endpoint)
+            if endpoint.secure { store.reconcileSecureProfiles(from: .shared) }
             store.addMachine(endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+            store.persistSecureProfiles()
             return nil
         }
+    }
+
+    /// Read after the secure file is reconciled, so an entry another process saved counts too.
+    private func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        store.reconcileSecureProfiles(from: .shared)
+        return store.secureAddressConflict(endpoint)
     }
 
     private func removeMachine(_ machineID: String) {
@@ -845,6 +939,7 @@ struct PhoneLiveRootView: View {
         relayNotifications.machineWillChange(machine.endpoint)
         if store.removeMachine(machine.endpoint) { relayNotifications.didForget(machine.endpoint) }
         MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+        store.persistSecureProfiles()
     }
 
     private func createSession(
@@ -869,8 +964,8 @@ struct PhoneLiveRootView: View {
         store.resumeSession(on: machine.endpoint, sessionId: sessionID)
     }
 
-    private func rawQuestion(machineID: String, _ id: String) -> QuestionMessage? {
-        store.machine(withIdentifier: machineID)?.questions.first { $0.question.id == id }
+    private func rawQuestion(machineID: String, sessionID: String, questionID: String) -> QuestionMessage? {
+        store.machine(withIdentifier: machineID)?.question(sessionID: sessionID, questionID: questionID)
     }
 
     private func destination(forQuestionIdentity id: String) -> RemiNavigationDestination? {
@@ -963,16 +1058,17 @@ struct PhoneLiveRootView: View {
         }
     }
 
-    /// The terminal and files panes this session's machine can serve, from its `hello_ack` (#1639).
+    /// The terminal and files panes this session's route can serve (#1639, #1641).
     private func panes(for session: RemiSessionSummary) -> SessionPanes {
-        let machine = store.machine(withIdentifier: session.machineID)
         let machineID = session.machineID
         let sessionID = session.id
+        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
         return SessionPanes(
             availability: RemiPaneAvailability(
-                ack: machine?.helloAck,
-                isConnected: machine?.status == .connected,
-                transportBlock: machine.flatMap { PaneTransportPolicy.blockReason(for: $0.endpoint) }),
+                ack: inputs.ack,
+                isConnected: inputs.isConnected,
+                terminalBlock: inputs.terminalBlock,
+                filesBlock: inputs.filesBlock),
             terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
             download: store.fileDownload(machineID: machineID, sessionID: sessionID),
             openTerminal: { store.openTerminal(machineID: machineID, sessionID: sessionID) },

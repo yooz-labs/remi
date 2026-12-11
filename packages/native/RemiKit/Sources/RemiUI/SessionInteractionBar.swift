@@ -28,7 +28,15 @@ enum RemiComposerSubmission {
 /// The image action currently explains its unavailable state; it grants no picker or send
 /// authority. A future transfer owner must replace it only after the secure route is qualified.
 struct RemiImageAttachmentNotice {
-    static let message = "Image attachments are not available yet. Secure image transfer is still being prepared."
+    static let message = "Image attachments are not available in this version of the app."
+
+    static func isOffered(for state: RemiSessionInteractionState) -> Bool {
+        if case .liveMain = state { return isOffered(isLiveMain: true) }
+        return isOffered(isLiveMain: false)
+    }
+
+    static func isOffered(isLiveMain: Bool) -> Bool { isLiveMain }
+
     private(set) var isPresented = false
 
     mutating func explain() { isPresented = true }
@@ -62,7 +70,7 @@ struct RemiImageAttachmentButton: View {
         .foregroundStyle(.secondary)
         .accessibilityLabel("Image attachments unavailable")
         .accessibilityHint("Shows why image attachments are unavailable")
-        .help("Image attachments are not available yet")
+        .help(RemiImageAttachmentNotice.message)
         .alert("Image attachments unavailable", isPresented: Binding(
             get: { notice.isPresented },
             set: { if !$0 { notice.dismiss() } }
@@ -90,6 +98,8 @@ public struct RemiSessionInteractionBar: View {
     private let state: RemiSessionInteractionState
     private let onSend: (String) async -> Bool
     private let onInterrupt: (() -> Void)?
+    private let atLatest: Bool
+    private let onJumpToLatest: (() -> Void)?
     @State private var isSending = false
     @State private var sendFailed = false
     /// Counts failures, so a second one restarts the notice's timer.
@@ -102,11 +112,15 @@ public struct RemiSessionInteractionBar: View {
     public init(
         draft: Binding<String>,
         state: RemiSessionInteractionState,
+        atLatest: Bool = true,
+        onJumpToLatest: (() -> Void)? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) {
         _draft = draft
         self.state = state
+        self.atLatest = atLatest
+        self.onJumpToLatest = onJumpToLatest
         self.onSend = onSend
         self.onInterrupt = onInterrupt
     }
@@ -122,10 +136,14 @@ public struct RemiSessionInteractionBar: View {
                         text: $draft,
                         promptWaiting: promptWaiting,
                         isSending: isSending,
+                        atLatest: atLatest,
+                        onJumpToLatest: onJumpToLatest,
                         onSend: sendDraft,
                         onInterrupt: onInterrupt
                     ) {
-                        RemiImageAttachmentButton()
+                        if RemiImageAttachmentNotice.isOffered(for: state) {
+                            RemiImageAttachmentButton()
+                        }
                     }
                     if sendFailed {
                         RemiFeedbackBanner(
@@ -221,6 +239,8 @@ public extension View {
     func remiSessionInteractionBar(
         draft: Binding<String>,
         state: RemiSessionInteractionState,
+        atLatest: Bool = true,
+        onJumpToLatest: (() -> Void)? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) -> some View {
@@ -229,6 +249,8 @@ public extension View {
                 RemiSessionInteractionBar(
                     draft: draft,
                     state: state,
+                    atLatest: atLatest,
+                    onJumpToLatest: onJumpToLatest,
                     onSend: onSend,
                     onInterrupt: onInterrupt
                 )

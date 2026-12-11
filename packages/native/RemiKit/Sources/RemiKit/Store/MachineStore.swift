@@ -8,10 +8,15 @@ import RemiPush
 public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
     public var id: String {
         if let relayPin { return "relay:\(relayPin.machinePublicKey)@\(relayPin.relayURL)" }
-        return "\(host):\(port)"
+        // A secure profile is a separate entry from a plain one at the same address (#1641, J1).
+        return secure ? "wss:\(host):\(port)" : "\(host):\(port)"
     }
 
-    public var displayAddress: String { relayPin?.relayURL ?? "\(host):\(port)" }
+    public var displayAddress: String {
+        if let relayPin { return relayPin.relayURL }
+        guard secure else { return "\(host):\(port)" }
+        return host.contains(":") ? "wss://[\(host)]:\(port)" : "wss://\(host):\(port)"
+    }
 
     public let host: String
     public let port: Int
@@ -24,6 +29,9 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
     /// Ephemeral display label sent with a pairing claim. Deliberately excluded from persistence.
     public let pairingLabel: String?
     public let relayPin: RelayMachinePin?
+    /// A direct WSS route of a separately saved secure profile (#1641). It is never encoded in
+    /// the legacy endpoint format, so no legacy writer can save it back as plain `ws://`.
+    public let secure: Bool
     let relayPairingSecret: Data?
     let relayPairingExpiresAt: UInt64?
 
@@ -34,7 +42,8 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         expectedPublicKey: String? = nil,
         pairingNonce: String? = nil,
         pairingLabel: String? = nil,
-        relayPin: RelayMachinePin? = nil
+        relayPin: RelayMachinePin? = nil,
+        secure: Bool = false
     ) {
         self.host = host
         self.port = port
@@ -43,8 +52,14 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         self.pairingNonce = pairingNonce
         self.pairingLabel = pairingLabel
         self.relayPin = relayPin
+        self.secure = secure && relayPin == nil
         relayPairingSecret = nil
         relayPairingExpiresAt = nil
+    }
+
+    /// A secure direct route. Its URL is always `wss://`; normal OS trust decides the certificate.
+    public static func secureDirect(host: String, port: Int, expectedPublicKey: String? = nil) -> MachineEndpoint {
+        MachineEndpoint(host: host, port: port, expectedPublicKey: expectedPublicKey, secure: true)
     }
 
     /// Explicit opt-in token. Its secret is memory-only and never encoded into configuration.
@@ -61,11 +76,18 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         pairingNonce = nil
         pairingLabel = nil
         relayPin = relayToken.pin
+        secure = false
         relayPairingSecret = relayToken.secret
         relayPairingExpiresAt = relayToken.expiresAt
     }
 
     public var webSocketURL: URL? {
+        if secure {
+            // A secure URL is built only from a validated literal or DNS name; anything
+            // else (a zone ID, a path or userinfo character) yields no URL and no dial.
+            guard (1...65535).contains(port), let literal = SecureDirectHost.urlHost(host) else { return nil }
+            return URL(string: "wss://\(literal):\(port)/ws")
+        }
         if host.contains(":") {
             return URL(string: "ws://[\(host)]:\(port)/ws")
         }
@@ -77,9 +99,14 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         return components.url
     }
 
+    /// The session daemon a hub names by port keeps the hub's host and transport (#1641).
+    func sessionChild(port: Int) -> MachineEndpoint {
+        MachineEndpoint(host: host, port: port, secure: secure)
+    }
+
     var withoutPairingContext: MachineEndpoint {
         MachineEndpoint(host: host, port: port, expectedFingerprint: expectedFingerprint,
-            expectedPublicKey: expectedPublicKey, relayPin: relayPin)
+            expectedPublicKey: expectedPublicKey, relayPin: relayPin, secure: secure)
     }
 
     /// Address ownership is textual/numeric normalization, never DNS resolution.
@@ -96,7 +123,7 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         } else {
             normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         }
-        return "\(normalized):\(port)"
+        return secure ? "wss:\(normalized):\(port)" : "\(normalized):\(port)"
     }
 
     var publicConfiguration: MachineEndpoint {
@@ -117,11 +144,19 @@ public struct MachineEndpoint: Codable, Sendable, Hashable, Identifiable {
         pairingNonce = nil
         pairingLabel = nil
         relayPin = try values.decodeIfPresent(RelayMachinePin.self, forKey: .relayPin)
+        // The legacy format cannot describe a secure route; it decodes as the plain route it is.
+        secure = false
         relayPairingSecret = nil
         relayPairingExpiresAt = nil
     }
 
+    /// Refuses a secure route: the legacy format has no transport field, and writing one would
+    /// let any reader, including an older app, restore it as plain `ws://` (#1641).
     public func encode(to encoder: Encoder) throws {
+        guard !secure else {
+            throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath,
+                debugDescription: "A secure direct route is saved only in the secure profile store."))
+        }
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(host, forKey: .host)
         try values.encode(port, forKey: .port)
@@ -137,6 +172,20 @@ public enum MachineConnectionStatus: Sendable, Equatable {
     case waitingForApproval(fingerprint: String)
     case waitingForRelayConfirmation(fingerprint: String)
     case unavailable(reason: String?)
+}
+
+/// The first authoritative pending-question set received on an attach-confirmed session connection.
+/// Later question snapshots in the same connection reflect live changes and do not move the baseline.
+public struct MachineQuestionConnectionSnapshot: Sendable, Equatable {
+    public let endpointID: String
+    public let generation: UUID
+    public let questionIDs: Set<String>
+}
+
+/// Connection endpoint state needed to reject snapshots from retired sockets.
+struct MachineQuestionConnectionGeneration: Sendable, Equatable {
+    let generation: UUID
+    let hasAttachState: Bool
 }
 
 public struct MachineState: Sendable, Equatable, Identifiable {
@@ -172,6 +221,28 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     var policyOwner = MachineConnectionPolicyFence.shared.makeOwner()
     /// Forget/recreate is a new authority lifetime even when the full pin is identical.
     let pairingLifetime = UUID()
+    /// Set only for a separately saved secure profile (#1641, J1). Such a profile holds only
+    /// secure direct routes; plain, relay and discovered routes never join it.
+    public internal(set) var secureProfile: SecureDirectProfileIdentity?
+    public var isSecureProfile: Bool { secureProfile != nil }
+    /// False while the entry is stopped for a reason a retry cannot fix, such as a secure entry
+    /// for an address of this device or a conflicting secure record (#1641).
+    public var allowsConnectionRetry: Bool { configurationIssue == nil }
+
+    /// The route choices that can apply to this entry. A secure entry has only its own direct
+    /// `wss://` routes, so it offers Automatic and the layers of those routes, never Relay (#1641).
+    public var applicableConnectionPreferences: [MachineConnectionPreference] {
+        guard isSecureProfile else { return MachineConnectionPreference.allCases }
+        let layers = Set(routes.map(\.connectionLayer))
+        return MachineConnectionPreference.allCases.filter { preference in
+            switch preference {
+            case .automatic: true
+            case .localOnly: layers.contains(.local)
+            case .tailscaleOnly: layers.contains(.tailscale)
+            case .relayOnly: false
+            }
+        }
+    }
     var configurationIssue: String?
     public var status: MachineConnectionStatus
     public var sessionConnectionIssue: String?
@@ -186,13 +257,39 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         sessionActivity[session.sessionId]?.status ?? session.status
     }
     public var hasLoadedSessions: Bool
+    /// Questions are unique by (`sessionId`, `question.id`); different sessions may reuse an id (#1732).
     public var questions: [QuestionMessage]
+    /// Active generation for every socket endpoint, including endpoints with no questions yet.
+    var questionConnectionGenerations: [String: MachineQuestionConnectionGeneration]
+    /// First attach-confirmed pending set for each session connection generation.
+    var questionConnectionSnapshots: [String: MachineQuestionConnectionSnapshot]
     public var capabilities: [String]
     /// The protocol version and capabilities of the latest `hello_ack` from this machine's active
     /// route (#1639). Nil until one arrives; decide with `HubSupport.check`, never by daemon version.
     public internal(set) var helloAck: HubSupportAck?
     public var harnesses: [String]
     public var activeSessions: [DiscoverableSession] { sessions.filter { $0.source == "daemon" } }
+
+    /// Looks up by both session and question id because sessions may reuse an id (#1732).
+    public func question(sessionID: String, questionID: String) -> QuestionMessage? {
+        questionIndex(sessionID: sessionID, questionID: questionID).map { questions[$0] }
+    }
+
+    /// Returns an attach-time snapshot only while its originating socket generation is current
+    /// and that generation's hello_ack confirmed a real session attach. Query and legacy sessions
+    /// without attach state fail closed for local question notifications.
+    public func currentQuestionSnapshot(for sessionID: String) -> MachineQuestionConnectionSnapshot? {
+        guard let snapshot = questionConnectionSnapshots[sessionID],
+              let connection = questionConnectionGenerations[snapshot.endpointID],
+              connection.generation == snapshot.generation,
+              connection.hasAttachState
+        else { return nil }
+        return snapshot
+    }
+
+    func questionIndex(sessionID: String, questionID: String) -> Int? {
+        questions.firstIndex { $0.sessionId == sessionID && $0.question.id == questionID }
+    }
 
     public init(endpoint: MachineEndpoint, displayName: String, configuredDisplayName: Bool = false) {
         self.endpoint = endpoint
@@ -205,6 +302,8 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         sessions = []
         hasLoadedSessions = false
         questions = []
+        questionConnectionGenerations = [:]
+        questionConnectionSnapshots = [:]
         capabilities = []
         harnesses = ["claude"]
     }
@@ -248,8 +347,13 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     }
 
 
+    /// A route may join this profile only when its transport class matches (#1641).
+    func admitsRoute(_ route: MachineEndpoint) -> Bool {
+        isSecureProfile ? route.secure && route.relayPin == nil : !route.secure
+    }
+
     mutating func addRoute(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), !routes.contains(where: { $0.id == route.id }) else { return }
         routes.append(route)
         routes.sort { ($0.relayPin == nil ? 0 : 1) < ($1.relayPin == nil ? 0 : 1) }
     }
@@ -260,24 +364,25 @@ public struct MachineState: Sendable, Equatable, Identifiable {
     }
 
     mutating func appendPairingHint(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), !routes.contains(where: { $0.id == route.id }) else { return }
         // Admission preserves the first route's navigation identity (#1574).
         routes.append(route)
     }
 
     mutating func replaceRoute(_ route: MachineEndpoint) {
-        guard let index = routes.firstIndex(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), let index = routes.firstIndex(where: { $0.id == route.id }) else { return }
         routes[index] = route
         if endpoint.id == route.id { endpoint = route }
     }
 
     mutating func activate(_ route: MachineEndpoint) {
-        guard routingRoutes.contains(where: { $0.id == route.id }) else { return }
+        guard admitsRoute(route), routingRoutes.contains(where: { $0.id == route.id }) else { return }
         endpoint = route
     }
 
     mutating func installDiscoveredRoute(_ route: MachineEndpoint) {
-        guard !routes.contains(where: { $0.id == route.id }), !discoveredRoutes.contains(where: { $0.id == route.id }) else { return }
+        // Discovery and recovery never add a route to a secure profile (#1641).
+        guard !isSecureProfile, admitsRoute(route), !routes.contains(where: { $0.id == route.id }), !discoveredRoutes.contains(where: { $0.id == route.id }) else { return }
         if discoveredRoutes.count == LocalDiscoveryLimits.candidatesPerProfile {
             discoveredRoutes.remove(at: discoveredRoutes.firstIndex(where: { $0.id != endpoint.id }) ?? 0)
         }
@@ -322,16 +427,64 @@ public struct ResolvedQuestionRecord: Sendable, Equatable, Identifiable {
 @MainActor
 @Observable
 public final class MachineStore {
+    struct EndpointHelloRecord: Equatable, Sendable {
+        let generation: UUID
+        let ack: HubSupportAck
+        let harness: String?
+        let harnessSessionId: String?
+        let sessionId: String?
+        let authorityKey: Data?
+    }
+
     public private(set) var machines: [MachineState]
     public private(set) var pairingAttempts: [PairingAttemptState] = []
+    /// Per-endpoint latest verified `hello_ack`, including child session daemons (#1641).
+    var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
     /// One read-only terminal view per session while its pane is open (#1639).
     public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
+    /// Original N1 admission captured when a direct terminal view was opened; revalidated before every read/close.
+    @ObservationIgnored var terminalAdmissions: [MachineSessionKey: SecureDirectAdmission] = [:]
+    /// Live controller lifetime token so an old failed send cannot interrupt a reopened view (#1641).
+    @ObservationIgnored var terminalViewEpochs: [MachineSessionKey: UUID] = [:]
+    /// Outstanding `session_terminal_open` request id while the controller is `.opening` (#1641).
+    @ObservationIgnored var activeTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
+    /// An abandoned `open` request id after leaving while `.opening`, awaiting `.opened`/`.refused` (#1641).
+    @ObservationIgnored var abandonedTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
+    /// Per-session serialized pane write tasks so open/read/close never reorder across actor hops.
+    @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
     /// Which routes may carry pane frames. Tests inject another; the app always uses `current`.
     @ObservationIgnored var paneTransportPolicy = PaneTransportPolicy.current
     /// Receives each pane frame instead of the connection, so tests can read what would be sent.
     @ObservationIgnored var paneFrameSender: (@MainActor (String) -> Void)?
+    /// The separately saved secure profiles (#1641, J1). Nothing secure is added or saved until
+    /// `reconcileSecureProfiles` has read the file; a file that fails validation stays untouched.
+    public private(set) var secureProfilesReconciled = false
+    public private(set) var secureProfileIssue: String?
+    /// True when the secure file failed for a reason only the person can resolve; offer
+    /// `setAsideUnreadableSecureProfiles` then (#1641).
+    public private(set) var secureProfileRecoveryAvailable = false
+    @ObservationIgnored private var secureProfileStore: SecureDirectProfileStore?
+    @ObservationIgnored private var secureRevision: UInt64 = 0
+    @ObservationIgnored private var secureIncarnationFloor: UInt64 = 0
+    @ObservationIgnored private var lastSavedSecureRecords: [SecureDirectProfileRecord]?
+    /// A change that has not reached the file yet; retried on the next reconcile or activation.
+    @ObservationIgnored private var secureSaveDirty = false
+    @ObservationIgnored private var forgottenSecureProfiles: Set<UUID> = []
+    @ObservationIgnored private var secureConflicts: Set<UUID> = []
+    @ObservationIgnored private var secureConflictIssue: String?
+    @ObservationIgnored private var secureReloadAfterConflict = false
+    /// The secure entries a shown duplicate refusal names; removing one clears that refusal.
+    @ObservationIgnored private var secureDuplicateNotice: (message: String, profiles: Set<UUID>)?
+    #if DEBUG
+    /// Owned tests only: lets an owned-CA loopback fixture reach the remaining admission checks.
+    /// Release builds have no such switch, and a fixture result is never qualification.
+    @ObservationIgnored var ownedSecureFixtureAdmissionControl = false
+    /// Owned tests only: lets a store without an owned session dial the loopback TLS fixture, to
+    /// prove that normal OS trust refuses the owned CA. Release builds have no such switch.
+    @ObservationIgnored var ownedLoopbackDialControl = false
+    #endif
     @ObservationIgnored private var pairingCoordinator: PairingAttemptCoordinator?
     @ObservationIgnored private var pairingOriginLifetime: UUID?
     @ObservationIgnored private var recoveryCoordinator: MachineRecoveryCoordinator?
@@ -340,17 +493,27 @@ public final class MachineStore {
     @ObservationIgnored var ownedBeforePairingAdmission: (@MainActor () async -> Void)?
     var ownedPairingCoordinator: PairingAttemptCoordinator? { pairingCoordinator }
     @ObservationIgnored var ownedBeforeRecoveryAdmission: (@MainActor () async -> Void)?
+    @ObservationIgnored var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
+    @ObservationIgnored var ownedBeforeParentHello: (@Sendable () async -> Void)?
+    @ObservationIgnored var ownedBeforeParentReconnectState: (@Sendable () async -> Void)?
     var ownedRecoveryCoordinator: MachineRecoveryCoordinator? { recoveryCoordinator }
     func ownedConnectionID(_ endpoint: MachineEndpoint) -> ObjectIdentifier? { connections[endpoint].map(ObjectIdentifier.init) }
+    func ownedObserveParentHello(_ endpoint: MachineEndpoint, key: Data?) {
+        _ = (directParentHelloFences[endpoint] ?? connections[endpoint]?.directParentHelloFence)?.observeHello(key)
+    }
+    func ownedParentEpoch(_ endpoint: MachineEndpoint) -> UUID? { directParentHelloFences[endpoint]?.snapshot().0 }
+    func ownedResetParentHello(_ endpoint: MachineEndpoint) { _ = directParentHelloFences[endpoint]?.reset() }
     private(set) var ownedSessionListReceipts: Set<String> = []
     func ownedRequestSessions(_ endpoint: MachineEndpoint) -> String? { requestSessions(from: endpoint) }
     var ownedSessionRoutes: [MachineSessionKey: MachineEndpoint] { routeBySession }
     var ownedParentRoutes: [MachineEndpoint: MachineEndpoint] { parentByConnection }
     var ownedTerminalRootIDs: [String] { terminalRootStates.keys.map(\.id).sorted() }
     var ownedApprovalPollCount: Int { approvalPollTasks.count }
+    /// Every endpoint this Store opened a connection to, in order (owned tests only).
+    @ObservationIgnored private(set) var ownedDialedEndpoints: [MachineEndpoint] = []
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
-    public private(set) var transcriptsBySession: [MachineSessionKey: [TranscriptContentMessage]] = [:]
+    public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     private var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
     @ObservationIgnored private var outgoingLabels: [OutgoingGroupID: (key: MachineSessionKey, machine: String, session: String)] = [:]
@@ -394,9 +557,62 @@ public final class MachineStore {
     public private(set) var transcriptsLoading: Set<MachineSessionKey> = []
     /// A missing receipt cannot establish delivery. Tests shorten this local display deadline.
     @ObservationIgnored var outgoingUncertaintyDelay: Duration = .seconds(15)
+    /// How long a message sent to a daemon that lists `chat_acceptance` reads as in progress
+    /// before it is shown as uncertain (#1818). Claude reports a prompt it submits within a
+    /// fraction of a second when it is idle, but a message typed while Claude works waits for the
+    /// turn to take it, so this is longer than the receipt deadline above. After it the row
+    /// carries the same warning as any unconfirmed message, and a later result still clears it.
+    /// Tests shorten it.
+    public nonisolated static let acceptanceWait: Duration = .seconds(45)
+    @ObservationIgnored var outgoingAcceptanceDelay: Duration = MachineStore.acceptanceWait
+    /// The socket generation of each endpoint whose `hello_ack` listed `chat_acceptance`. A
+    /// generation that is no longer current never matches an origin, so nothing is cleared (#1818).
+    /// Known corner: over a relay one endpoint carries every session's connection, a capable
+    /// child's ack and an incapable sibling's share this one flag, so a message to the incapable
+    /// sibling reads "Sending to agent" for `acceptanceWait` and then shows the uncertain warning.
+    /// That is the cost of the flag being per endpoint, not per session; it never claims acceptance.
+    @ObservationIgnored private var chatAcceptanceGenerations: [MachineEndpoint: UUID] = [:]
+    /// The user transcript entries each session's client has received, in arrival order, for matching
+    /// an accepted message to its own entry (#1818). Bounded; display reconciliation only.
+    @ObservationIgnored private var userArrivals: [MachineSessionKey: UserEntryArrivals] = [:]
     public private(set) var sessionViewsBySession: [MachineSessionKey: [SessionViewMeta]] = [:]
     public private(set) var recentRepositoriesByMachine: [String: [RecentRepository]] = [:]
-    public private(set) var latestError: ErrorMessage?
+    /// The profile each session is known to run in (#1788), from the machine's current census,
+    /// or from its create result or attach until a census lists it. Never from a guess.
+    public private(set) var sessionProfileRecords: [MachineSessionKey: SessionProfileRecord] = [:]
+    /// Per machine (`MachineState.id`): whether a profile other than the default is shared.
+    public private(set) var accountProfileSharing: [String: AccountProfileSharing] = [:]
+    /// The socket generation and admission whose `hello_ack` set each route's `helloAck` (#1788).
+    /// A new admission on the same connection (a reconnect) gets a new id, so a lookup or create
+    /// bound to the old one can never match.
+    @ObservationIgnored var profileAdmissions: [MachineEndpoint: AccountProfileAdmission] = [:]
+    @ObservationIgnored var pendingProfileLookups: [String: PendingAccountProfileLookup] = [:]
+    @ObservationIgnored var pendingProfileCreates: [String: PendingAccountProfileCreate] = [:]
+    /// Bounded waits for a lookup and a profile create. Tests shorten them.
+    @ObservationIgnored var profileLookupTimeout: Duration = .seconds(15)
+    /// Longer than the hub's 60-second git deadline for a new worktree, so a slow create is not
+    /// reported uncertain while the hub is still working on it.
+    @ObservationIgnored var profileCreateTimeout: Duration = .seconds(90)
+    /// Profile creates that ended uncertain (timed out or lost), so a late reply is attributed to
+    /// that create: it never raises the legacy banner and never reports a second success.
+    @ObservationIgnored var uncertainProfileCreates: [String: AccountProfileRoute] = [:]
+    @ObservationIgnored var uncertainProfileCreateOrder: [String] = []
+    /// How many uncertain create ids are kept; the oldest is forgotten first. Tests shrink it.
+    @ObservationIgnored var uncertainProfileCreateLimit = 64
+    /// Machines (`MachineState.id`) with a profile create that may have started a session the
+    /// person has not checked yet. Kept here, not in a sheet, so a reopened sheet starts blocked;
+    /// cleared by the acknowledgment, a new admission, or removing the machine.
+    public private(set) var uncertainProfileCreateMachines: Set<String> = []
+    #if DEBUG
+    /// Receives each profile lookup and create frame instead of the connection, and answers what
+    /// the socket did with it, so tests drive the real state path without a socket.
+    @ObservationIgnored var profileFrameSender: (@MainActor (Data) -> RemiConnection.ChatSendResult)?
+    #endif
+    public private(set) var latestError: ErrorMessage? {
+        didSet { if latestError == nil { latestErrorScope = nil } }
+    }
+    /// The machine whose socket sent `latestError`, so removing that machine withdraws it (#1641).
+    @ObservationIgnored private var latestErrorScope: (lifetime: UUID, route: MachineEndpoint)?
     public private(set) var latestOperationError: String?
     /// Identifies the transient error on screen, so its timer clears that one and not a newer one.
     private var transientOperationErrorToken = UUID()
@@ -417,6 +633,7 @@ public final class MachineStore {
     @ObservationIgnored private var pushEnabled: Set<String> = []
     @ObservationIgnored private var suspendedRelayRooms: Set<Data> = []
     @ObservationIgnored private var tokenRegistration: (token: String, environment: String)?
+    @ObservationIgnored private(set) var notificationPreferences = NativeNotificationPreferences()
     @ObservationIgnored private let registrationEpoch = RelayRegistrationEpoch()
     @ObservationIgnored private let answerEpoch = RelayRegistrationEpoch()
     @ObservationIgnored private let presentationEpoch = RelayRegistrationEpoch()
@@ -436,7 +653,55 @@ public final class MachineStore {
     @ObservationIgnored private var approvalPollTasks: [MachineEndpoint: Task<Void, Never>] = [:]
     /// Injectable so tests can use a short interval; production always uses the standard policy.
     @ObservationIgnored var approvalPollPolicy = ApprovalPollPolicy.standard
-    @ObservationIgnored private(set) var connectionGenerations: [MachineEndpoint: UUID] = [:]
+    private struct DirectParentAuthority {
+        let generation: UUID
+        let lifetime: UUID
+        let key: String
+    }
+    private struct DirectChildOwner {
+        let parent: MachineEndpoint
+        let parentGeneration: UUID
+        let lifetime: UUID
+        let key: String?
+        let parentEpoch: UUID?
+        let signingFence: DirectChildSigningFence
+    }
+    private struct DeferredDirectChild {
+        let epoch: UUID
+        let lifetime: UUID
+        let resumeRequestID: String?
+    }
+    @ObservationIgnored private var directParentAuthorities: [MachineEndpoint: DirectParentAuthority] = [:]
+    @ObservationIgnored private var directChildOwners: [MachineEndpoint: DirectChildOwner] = [:]
+    @ObservationIgnored private var directParentHelloFences: [MachineEndpoint: DirectParentHelloFence] = [:]
+    @ObservationIgnored private var deferredDirectChildren: [MachineEndpoint: [MachineEndpoint: DeferredDirectChild]] = [:]
+    @ObservationIgnored private(set) var connectionGenerations: [MachineEndpoint: UUID] = [:] {
+        didSet {
+            // Retire signers synchronously, before the asynchronous socket stop.
+            for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
+                if helloAcksByEndpoint[route]?.generation == oldGeneration {
+                    helloAcksByEndpoint[route] = nil
+                }
+                directParentAuthorities[route] = nil
+                directParentHelloFences[route] = nil
+                if let deferred = deferredDirectChildren.removeValue(forKey: route) {
+                    for child in deferred.keys {
+                        if let request = resumeRequestByChild[child] {
+                            finishResume(requestID: request, error: "The machine connection changed. Check the session before resuming again.")
+                        }
+                    }
+                }
+                let retired = directChildOwners.filter {
+                    $0.key == route || ($0.value.parent == route && $0.value.parentGeneration == oldGeneration)
+                }
+                for (child, owner) in retired {
+                    owner.signingFence.retire()
+                    directChildOwners[child] = nil
+                    helloAcksByEndpoint[child] = nil
+                }
+            }
+        }
+    }
     @ObservationIgnored private var relayPairingContexts: [MachineEndpoint: (Data, UInt64?)] = [:]
     @ObservationIgnored private var parentByConnection: [MachineEndpoint: MachineEndpoint] = [:]
     @ObservationIgnored private var connectedRoutes: Set<MachineEndpoint> = []
@@ -452,7 +717,7 @@ public final class MachineStore {
     /// replaying a long conversation is one UI update and not one per message. This holds for a
     /// refresh of an already-shown transcript too: live entries wait for the load to end, and a
     /// lost completion ends at the load timeout.
-    @ObservationIgnored private var transcriptStaging: [MachineSessionKey: [TranscriptContentMessage]] = [:]
+    @ObservationIgnored private var transcriptStaging: [MachineSessionKey: RemiOrderedTranscript] = [:]
     /// The connection generation a live session's transcript was completely loaded on. Only a
     /// session of the machine's own daemon (listed with source "daemon") is recorded: the daemon
     /// sends that session's new entries to every connected client, so the kept text stays current
@@ -475,20 +740,35 @@ public final class MachineStore {
     #if DEBUG
     /// Replaces a route's connection generation, as a reconnect does.
     func ownedReplaceConnectionGeneration(_ route: MachineEndpoint) { connectionGenerations[route] = UUID() }
+    /// Registers a session connection under its machine's route, as a hub's `daemonPorts` do.
+    @discardableResult
+    func ownedAdoptChild(_ child: MachineEndpoint, parent: MachineEndpoint) -> UUID {
+        let generation = UUID()
+        connectionGenerations[child] = generation
+        parentByConnection[child] = parent
+        return generation
+    }
+    func ownedTranscriptStagingIdentity(for key: MachineSessionKey) -> ObjectIdentifier? {
+        transcriptStaging[key].map(ObjectIdentifier.init)
+    }
     /// Replaces the wire send of a transcript request, so a timer test does not depend on a live hub.
     @ObservationIgnored var ownedTranscriptSend: (@MainActor (TranscriptLoadRequestMessage) async throws -> Void)?
     @ObservationIgnored var ownedBeforeLocalAnswerSend: (@Sendable () async throws -> Void)?
+    @ObservationIgnored var ownedSuppressConnectionStart = false
     #endif
     @ObservationIgnored private var answerTimeoutTasks: [String: Task<Void, Never>] = [:]
 
     /// Pending relay pairings are not durable trust. Both app roots save this list after READY.
+    /// Legacy routes only. A secure profile is saved in `SecureDirectProfileStore` (#1641).
     public var persistableEndpoints: [MachineEndpoint] {
-        machines.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) }
+        machines.filter { !$0.isSecureProfile }.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) && !$0.secure }
     }
 
 
+    /// Legacy profiles only: the legacy writer never receives a secure profile, so no app,
+    /// current or older, can save one back as plain `ws://` (#1641, J1).
     public var persistableProfiles: [MachineRouteProfile] {
-        machines.map { machine in
+        machines.filter { !$0.isSecureProfile }.map { machine in
             MachineRouteProfile(
                 machineID: machine.durableMachineID,
                 routes: machine.routes.filter { !pendingRelayIDs.contains($0.id) },
@@ -627,7 +907,7 @@ public final class MachineStore {
             guard let trust = try pushStore.machine(room: room) else { throw RemiPushError.changed }
             let registered = try await PairedNotificationRegistration.register(pin: pin, identity: identity,
                 pushStore: pushStore, token: tokenRegistration.token, environment: tokenRegistration.environment,
-                renewExpired: continueAfterInactivity, validate: {
+                renewExpired: continueAfterInactivity, pushPreferences: notificationPreferences, validate: {
                     try validate()
                     try validateConnection()
                     guard try pushStore.machine(room: room) == trust else { throw RemiPushError.changed }
@@ -718,6 +998,19 @@ public final class MachineStore {
         } catch { return false }
     }
 
+    /// A preference update invalidates older in-flight registrations and uses only
+    /// currently enabled relay channels. Direct hosts are refreshed by the owner.
+    public func updateNotificationPreferences(_ preferences: NativeNotificationPreferences) {
+        guard notificationPreferences != preferences else { return }
+        notificationPreferences = preferences
+        registrationEpoch.replace()
+        for endpoint in machines.map(\.endpoint) where pushEnabled.contains(endpoint.id) {
+            if let generation = connectionGenerations[endpoint] {
+                Task { await registerRelayToken(on: endpoint, generation: generation) }
+            }
+        }
+    }
+
     /// OS delegates provide the token; environment is resolved from actual runtime
     /// entitlements before this call. No bundle-name or configuration inference.
     public func updateRelayPushToken(_ token: Data, environment: String) {
@@ -748,6 +1041,7 @@ public final class MachineStore {
                 timestamp: Date().ISO8601Format(), token: tokenRegistration.token, environment: tokenRegistration.environment,
                 pushPublicKey: RelayCrypto.b64(recipient.publicKey), keyVersion: recipient.keyVersion)
             request.renewExpired = pushRenewalIntents.remove(endpoint) != nil
+            request.pushPrefs = notificationPreferences
             let response = try await connection.exchange(request, id: request.id,
                 expected: .push(type: "secure_push_register_response", keyVersion: recipient.keyVersion),
                 until: .now.advanced(by: .seconds(10)), validate: validate)
@@ -1035,8 +1329,13 @@ public final class MachineStore {
                     connection: connection, generation: generation, hello: hello, key: key)
             }, forward: { [weak self] callback, adoption in
                 switch callback {
-                case .state(let state): self?.receive(state, from: adoption.endpoint, generation: adoption.generation)
-                case .event(let event): self?.receive(event, from: adoption.endpoint, generation: adoption.generation)
+                case .state(let state):
+                    if let epoch = adoption.callbackEpoch, self?.directParentHelloFences[adoption.endpoint]?.isCurrent(epoch) != true { return }
+                    self?.receive(state, from: adoption.endpoint, generation: adoption.generation)
+                case .event(let event):
+                    if case .hello = event, let epoch = adoption.callbackEpoch,
+                       self?.directParentHelloFences[adoption.endpoint]?.isCurrent(epoch) != true { return }
+                    self?.receive(event, from: adoption.endpoint, generation: adoption.generation, callbackEpoch: adoption.callbackEpoch)
                 case .authenticationRetry: break
                 }
             }, resume: { [weak self] adoption in
@@ -1057,6 +1356,7 @@ public final class MachineStore {
             })
         #if DEBUG
         coordinator.ownedBeforeAdmission = { [weak self] in await self?.ownedBeforeRecoveryAdmission?() }
+        coordinator.ownedBeforeAdoptedReconnectState = { [weak self] in await self?.ownedBeforeParentReconnectState?() }
         #endif
         recoveryCoordinator = coordinator
         return coordinator
@@ -1065,7 +1365,8 @@ public final class MachineStore {
     func recoveryTargets() -> [MachineRecoveryTarget] {
         guard running else { return [] }
         return machines.compactMap { machine in
-            guard machine.configurationIssue == nil, machine.needsRouteRecovery else { return nil }
+            // Recovery and discovery probes dial plain routes; a secure profile is never probed (#1641).
+            guard !machine.isSecureProfile, machine.configurationIssue == nil, machine.needsRouteRecovery else { return nil }
             if machine.status == .connecting, !recoveryRequestedLifetimes.contains(machine.pairingLifetime) { return nil }
             if pairingOriginLifetime == machine.pairingLifetime,
                pairingAttempts.last?.phase.isTerminal == false { return nil }
@@ -1131,6 +1432,7 @@ public final class MachineStore {
         connections[admitted] = connection
         connectionGenerations[admitted] = generation
         parentByConnection[admitted] = admitted
+        if admitted.relayPin == nil { directParentHelloFences[admitted] = connection.directParentHelloFence }
         if hadConnection {
             latestOperationNotice = "The connection changed. Pending answers, Cancel, chat and session requests may be uncertain. Check the current session before trying again."
         }
@@ -1170,9 +1472,11 @@ public final class MachineStore {
     /// outstanding operation. Retire generations before closing the sockets.
     public func setConnectionPreference(_ preference: MachineConnectionPreference, for endpoint: MachineEndpoint) {
         guard let index = machineIndex(containing: endpoint) else { return }
+        // A secure entry accepts only a choice that applies to its own wss:// routes (#1641).
+        guard machines[index].applicableConnectionPreferences.contains(preference) else { return }
         if machines[index].connectionPreference != preference,
            pairingOriginLifetime == machines[index].pairingLifetime { pairingCoordinator?.cancel() }
-        if let id = machines[index].policyMachineID {
+        if !machines[index].isSecureProfile, let id = machines[index].policyMachineID {
             MachineConnectionPolicyFence.shared.publish(preference, machineID: id,
                 owner: machines[index].policyOwner, explicit: true)
         }
@@ -1195,10 +1499,16 @@ public final class MachineStore {
     }
 
     private func retireProfileConnections(machineIndex index: Int, reason: String) {
+        let machineID = machines[index].id
         machines[index].sessionActivity.removeAll()
+        machines[index].helloAck = nil
+        machines[index].capabilities = []
         let roots = Set(machines[index].routingRoutes)
         failedDirectRoutes.subtract(roots)
-        for root in roots { terminalRootStates[root] = nil }
+        for root in roots {
+            terminalRootStates[root] = nil
+            helloAcksByEndpoint[root] = nil
+        }
         let retired = parentByConnection.filter { roots.contains($0.value) }.map(\.key)
         let retiredSet = Set(retired)
         for answer in Array(pendingAnswers.values) where routeBySession[answer.key].map(retiredSet.contains) == true {
@@ -1207,9 +1517,13 @@ public final class MachineStore {
         for (requestID, attempt) in Array(resumeAttemptsByRequest) where roots.contains(attempt.parent) {
             finishResume(requestID: requestID, error: reason)
         }
+        retireTerminalViews { key in
+            key.machineID == machineID || routeBySession[key].map(retiredSet.contains) == true
+        }
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
+            helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
             }
@@ -1245,6 +1559,14 @@ public final class MachineStore {
         }
         let activeConnections = Array(connections.values)
         connectionGenerations.removeAll()
+        helloAcksByEndpoint.removeAll()
+        terminalViews.removeAll()
+        terminalAdmissions.removeAll()
+        terminalViewEpochs.removeAll()
+        activeTerminalOpenRequestIDs.removeAll()
+        abandonedTerminalOpenRequestIDs.removeAll()
+        for task in paneSendTails.values { task.cancel() }
+        paneSendTails.removeAll()
         transcriptRouteGenerations.removeAll()
         relayPairingContexts.removeAll()
         connections.removeAll()
@@ -1271,6 +1593,8 @@ public final class MachineStore {
         for task in answerTimeoutTasks.values { task.cancel() }
         answerTimeoutTasks.removeAll()
         pendingAnswers.removeAll()
+        profileAdmissions.removeAll()
+        failAccountProfileRequests { _ in true }
         Task {
             for connection in activeConnections {
                 await connection.stop()
@@ -1279,6 +1603,16 @@ public final class MachineStore {
     }
 
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {
+        // One secure entry per address, compared after normalization (case, IPv6 spelling,
+        // IPv4-mapped form), never by DNS. A second entry is refused, not merged (#1641).
+        if endpoint.secure, let message = secureAddressConflict(endpoint) {
+            latestOperationError = message
+            if let id = machines.first(where: { $0.secureProfile != nil && $0.routes.contains {
+                $0.pairingAddressIdentity == endpoint.pairingAddressIdentity } })?.secureProfile?.id {
+                secureDuplicateNotice = (message, [id])
+            }
+            return
+        }
         running = true
         recoveryCoordinator?.invalidate()
         defer { recoveryCoordinator?.trigger(newEpisode: true) }
@@ -1299,7 +1633,8 @@ public final class MachineStore {
             let replacement = endpoint.relayPin == nil ? MachineEndpoint(host: endpoint.host, port: endpoint.port,
                 expectedFingerprint: oldRoute.expectedFingerprint ?? endpoint.expectedFingerprint,
                 expectedPublicKey: expected ?? endpoint.expectedPublicKey,
-                pairingNonce: endpoint.pairingNonce, pairingLabel: endpoint.pairingLabel) : endpoint.publicConfiguration
+                pairingNonce: endpoint.pairingNonce, pairingLabel: endpoint.pairingLabel,
+                secure: endpoint.secure) : endpoint.publicConfiguration
             // Re-pairing refreshes a rendezvous, preserving policy and trust.
             let preference = existing.connectionPreference
             setConnectionPreference(preference, for: oldRoute)
@@ -1312,12 +1647,16 @@ public final class MachineStore {
                 finishResume(requestID: requestID, error: "The pairing connection changed. Check the session before resuming again.")
             }
             for route in affected {
+                helloAcksByEndpoint[route] = nil
                 if let key = brokerKey(route), let generation = connectionGenerations[route] {
                     RelayChannelBroker.shared.retire(key: key, id: generation)
                 }
                 connectionGenerations[route] = nil; parentByConnection[route] = nil
                 connectedRoutes.remove(route); failedDirectRoutes.remove(route); terminalRootStates[route] = nil
                 if let connection = connections.removeValue(forKey: route) { Task { await connection.stop() } }
+            }
+            retireTerminalViews { key in
+                key.machineID == existing.id || routeBySession[key].map(affectedSet.contains) == true
             }
             routeBySession = routeBySession.filter { !affectedSet.contains($0.value) }
             machines[index].replaceRoute(replacement)
@@ -1337,11 +1676,21 @@ public final class MachineStore {
             relayPairingContexts[publicEndpoint] = (secret, endpoint.relayPairingExpiresAt)
             pushTrustIntents.insert(publicEndpoint)
         }
-        machines.append(MachineState(
+        var added = MachineState(
             endpoint: publicEndpoint,
             displayName: displayName ?? endpoint.displayAddress,
             configuredDisplayName: displayName != nil
-        ))
+        )
+        if endpoint.secure {
+            // A new secure entry is a new profile with a new incarnation (#1641). It is never
+            // merged into a plain profile, and it is saved only in the secure profile store.
+            guard secureProfilesReconciled else {
+                latestOperationError = SecureDirectProfileStore.notReconciledMessage
+                return
+            }
+            added.secureProfile = SecureDirectProfileIdentity(id: UUID(), incarnation: nextSecureIncarnation())
+        }
+        machines.append(added)
         publishPolicy(machineIndex: machines.count - 1)
         connect(publicEndpoint, parent: publicEndpoint)
     }
@@ -1437,13 +1786,19 @@ public final class MachineStore {
                         authority: authority, origin: origin, preference: preference)
                 }, forward: { [weak self] callback, adoption in
                     switch callback {
-                    case .state(let state): self?.receive(state, from: adoption.endpoint, generation: adoption.generation)
-                    case .event(let event): self?.receive(event, from: adoption.endpoint, generation: adoption.generation)
+                    case .state(let state):
+                        if let epoch = adoption.callbackEpoch, self?.directParentHelloFences[adoption.endpoint]?.isCurrent(epoch) != true { return }
+                        self?.receive(state, from: adoption.endpoint, generation: adoption.generation)
+                    case .event(let event):
+                        if case .hello = event, let epoch = adoption.callbackEpoch,
+                           self?.directParentHelloFences[adoption.endpoint]?.isCurrent(epoch) != true { return }
+                        self?.receive(event, from: adoption.endpoint, generation: adoption.generation, callbackEpoch: adoption.callbackEpoch)
                     case .authenticationRetry: break
                     }
                 })
             #if DEBUG
             coordinator.ownedBeforeAdmission = ownedBeforePairingAdmission
+            coordinator.ownedBeforeAdoptedReconnectState = { [weak self] in await self?.ownedBeforeParentReconnectState?() }
             #endif
             pairingCoordinator = coordinator
             publishPairing(.init(id: id, address: nil, layer: nil, phase: .connecting))
@@ -1481,6 +1836,7 @@ public final class MachineStore {
         connections[endpoint] = connection
         connectionGenerations[endpoint] = generation
         parentByConnection[endpoint] = endpoint
+        if endpoint.relayPin == nil { directParentHelloFences[endpoint] = connection.directParentHelloFence }
         let adoption = PairingAdoption(endpoint: endpoint, generation: generation, profileID: machines[index].id)
         receive(.hello(hello, authorityPublicKey: authority), from: endpoint, generation: generation)
         recovery().start()
@@ -1581,7 +1937,7 @@ public final class MachineStore {
                 return false
             }
         }
-        if let removedMachine, let id = removedMachine.policyMachineID {
+        if let removedMachine, !removedMachine.isSecureProfile, let id = removedMachine.policyMachineID {
             MachineConnectionPolicyFence.shared.remove(machineID: id, owner: removedMachine.policyOwner)
         }
         for route in configuredRoutes {
@@ -1593,19 +1949,50 @@ public final class MachineStore {
             outgoingAuthenticatedAuthorities[removedMachine.pairingLifetime] = nil
             for scope in outgoingConsolidatedScopes.keys { outgoingConsolidatedScopes[scope]?.subtract(retired) }
         }
+        // A secure profile forgotten in this session is never re-added from an older file (#1641).
+        if let forgotten = removedMachine?.secureProfile?.id {
+            forgottenSecureProfiles.insert(forgotten)
+            // A refusal that names the removed entry no longer applies.
+            if let notice = secureDuplicateNotice, notice.profiles.contains(forgotten) {
+                if latestOperationError == notice.message { latestOperationError = nil }
+                secureDuplicateNotice = nil
+            }
+            // Forgetting the entry in conflict lets the file's version be read again.
+            if secureConflicts.remove(forgotten) != nil, secureConflicts.isEmpty {
+                secureConflictIssue = nil
+                secureProfilesReconciled = false
+                secureReloadAfterConflict = true
+                secureSaveDirty = true
+            }
+        }
+        // An error a removed machine's socket sent is withdrawn with the machine (#1641).
+        if let removedMachine, let scope = latestErrorScope, scope.lifetime == removedMachine.pairingLifetime
+            || removedMachine.routingRoutes.contains(scope.route) {
+            latestError = nil
+        }
         machines.removeAll { state in state.routingRoutes.contains(where: { $0.id == endpoint.id }) }
-        for route in configuredRoutes { pushEnabled.remove(route.id) }
+        for route in configuredRoutes {
+            pushEnabled.remove(route.id)
+            helloAcksByEndpoint[route] = nil
+        }
+        for route in endpoints {
+            helloAcksByEndpoint[route] = nil
+        }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
-        terminalViews = terminalViews.filter { !keyMachineIDs.contains($0.key.machineID) }
+        retireTerminalViews { keyMachineIDs.contains($0.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
+        userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptStaging = transcriptStaging.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptLoadedOn = transcriptLoadedOn.filter { !keyMachineIDs.contains($0.key.machineID) }
         sessionViewsBySession = sessionViewsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
+        sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
+        forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
+        accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
         return true
     }
 
@@ -1645,7 +2032,7 @@ public final class MachineStore {
     public func retryConnection(for endpoint: MachineEndpoint) {
         guard let index = machineIndex(containing: endpoint) else { return }
         guard machines[index].configurationIssue == nil else { return }
-        if machines[index].durableMachinePublicKey != nil {
+        if machines[index].durableMachinePublicKey != nil, !machines[index].isSecureProfile {
             if connections[endpoint] != nil { retryFailedChildren(of: endpoint) }
             recoveryCoordinator?.invalidate()
             for route in machines[index].routingRoutes { terminalRootStates[route] = nil }
@@ -1762,20 +2149,27 @@ public final class MachineStore {
         transcriptLoadTimers.removeValue(forKey: key)?.task.cancel()
         transcriptKeyByRequest = transcriptKeyByRequest.filter { $0.value != key }
         // What arrived is shown even when the load did not finish; only a complete one counts as cached.
-        if let staged = transcriptStaging.removeValue(forKey: key) { transcriptsBySession[key] = staged }
+        if let staged = transcriptStaging.removeValue(forKey: key) {
+            let transcript: RemiOrderedTranscript
+            if let published = transcriptsBySession[key] {
+                transcript = published
+                // Merge only after replay so the published transcript remains visible in flight.
+                for message in staged { transcript.apply(message) }
+            } else {
+                // A first load can transfer its staged instance without applying every entry again.
+                transcript = staged
+            }
+            // Store the transcript so Observation publishes it: the staged instance on a first load,
+            // otherwise the already published reference again, which copies nothing.
+            transcriptsBySession[key] = transcript
+            reconcileAcceptedOutgoing(for: key)
+        }
         transcriptLoadStartedOn[key] = nil
         if completed, let route = routeBySession[key], let generation = connectionGenerations[route],
            isLiveSession(key) {
             transcriptLoadedOn[key] = generation
         }
         transcriptsLoading.remove(key)
-    }
-
-    /// An entry replaces the one with its id (and moves to the end, where a streaming update belongs),
-    /// or is added.
-    private static func apply(_ message: TranscriptContentMessage, to transcript: inout [TranscriptContentMessage]) {
-        transcript.removeAll { $0.entryUuid == message.entryUuid }
-        transcript.append(message)
     }
 
     /// Whether the key is a session of its machine's own daemon (listed with source "daemon").
@@ -1875,30 +2269,29 @@ public final class MachineStore {
     }
 
     public func localQuestionNotification(for destination: RemiNavigationDestination) -> LocalQuestionNotificationPlan? {
-        guard let machine = machine(withIdentifier: destination.machineID),
+        guard let questionID = destination.questionID,
+              let machine = machine(withIdentifier: destination.machineID),
               machine.status == .connected, machine.endpoint.relayPin == nil,
               let route = routeBySession[sessionKey(machineID: machine.id, sessionID: destination.sessionID)], route.relayPin == nil,
               parentByConnection[route] == machine.endpoint,
               let generation = connectionGenerations[route],
-              let current = machine.questions.first(where: {
-                  $0.sessionId == destination.sessionID && $0.question.id == destination.questionID &&
-                      $0.question.agentId == destination.agentID
-              }) else { return nil }
+              let current = machine.question(sessionID: destination.sessionID, questionID: questionID),
+              current.question.agentId == destination.agentID else { return nil }
         return LocalQuestionNotificationPlan(machineID: machine.id, message: current, generation: generation)
     }
 
     public func answerLocalNotification(_ plan: LocalQuestionNotificationPlan,
                                         identifier: String) async -> LocalNotificationAnswerOutcome {
         let destination = plan.destination
-        guard !Task.isCancelled,
+        guard let questionID = destination.questionID,
+              !Task.isCancelled,
               let machine = machine(withIdentifier: destination.machineID),
               machine.status == .connected, machine.endpoint.relayPin == nil,
               let route = routeBySession[sessionKey(machineID: machine.id, sessionID: destination.sessionID)], route.relayPin == nil,
               parentByConnection[route] == machine.endpoint,
               let generation = connectionGenerations[route], let connection = connections[route],
-              let current = machine.questions.first(where: {
-                  $0.sessionId == destination.sessionID && $0.question.id == destination.questionID
-              }), let value = plan.answerValue(identifier: identifier, current: current,
+              let current = machine.question(sessionID: destination.sessionID, questionID: questionID),
+              let value = plan.answerValue(identifier: identifier, current: current,
                     machineID: machine.id, generation: generation) else { return .refused }
         guard localNotificationAnswers.count < 8, !localNotificationAnswers.contains(destination) else { return .busy }
         localNotificationAnswers.insert(destination)
@@ -1979,6 +2372,14 @@ public final class MachineStore {
         switch result {
         case .handedOff:
             outgoingByGroup[groupID]?.markHandedOff(id: messageID, origin: origin)
+            if let message = outgoingByGroup[groupID]?.message(id: messageID, origin: origin),
+               message.awaitsAcceptance, message.delivery == .handedOff {
+                let delay = outgoingAcceptanceDelay
+                Task { [weak self] in
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    self?.outgoingByGroup[groupID]?.markUncertain(id: messageID, origin: origin)
+                }
+            }
         case .uncertain:
             outgoingByGroup[groupID]?.markUncertain(id: messageID, origin: origin)
         case .notInvoked:
@@ -2046,24 +2447,147 @@ public final class MachineStore {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
-        let retained = outgoingItems(in: quotaScopes(containing: scope), sessionID: key.sessionID).count
+        let related = quotaScopes(containing: scope)
+        makeRoomForOutgoing(groupID: groupID, scopes: related, sessionID: key.sessionID)
+        let retained = outgoingItems(in: related, sessionID: key.sessionID).count
         guard outgoingCount < Self.outgoingRowLimit, retained < OutgoingMessages.limit,
               outgoingByGroup[groupID] != nil || outgoingByGroup.count < Self.outgoingSessionLimit else { return false }
-        guard outgoingByGroup[groupID, default: OutgoingMessages()].add(id: id, content: content, origin: origin, groupID: groupID) else { return false }
+        // Only a connection that listed `chat_acceptance` will be told Claude's answer (#1818).
+        let awaitsAcceptance = chatAcceptanceGenerations[origin.endpoint] == origin.connection
+        guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
+            id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
+            arrivalAtSend: userArrivals[key]?.count ?? 0) else { return false }
         if outgoingLabels[groupID] == nil {
             outgoingLabels[groupID] = (key, machine?.displayName ?? key.machineID,
                 machine?.sessions.first { $0.sessionId == key.sessionID }?.name ?? key.sessionID)
         }
+        // The receipt deadline covers the wait for the transport handoff. A message that was handed
+        // to a daemon that reports acceptance is then governed by the longer acceptance wait,
+        // armed at the handoff (`recordOutgoingSendResult`), so the 15 seconds never cuts it short.
         let delay = outgoingUncertaintyDelay
         Task { [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
-            self?.outgoingByGroup[groupID]?.markUncertain(id: id, origin: origin)
+            guard let self else { return }
+            if let message = self.outgoingByGroup[groupID]?.message(id: id, origin: origin),
+               message.awaitsAcceptance, message.delivery == .handedOff { return }
+            self.outgoingByGroup[groupID]?.markUncertain(id: id, origin: origin)
         }
         return true
     }
 
     public func dismissOutgoing(groupID: OutgoingGroupID, messageID: String) {
         outgoingByGroup[groupID]?.dismiss(id: messageID)
+        retireOutgoingGroupIfEmpty(groupID)
+    }
+
+    /// How far a transcript entry's own clock may precede the app's when it is matched to a message
+    /// sent from here. The entry is stamped by the agent's machine and the message by this device;
+    /// a larger skew leaves an accepted bubble until it is dismissed, which is harmless.
+    nonisolated static let acceptedClockSkew: TimeInterval = 120
+
+    private static let fractionalISO8601: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let plainISO8601 = ISO8601DateFormatter()
+    private static func parseISO8601(_ text: String) -> Date? {
+        fractionalISO8601.date(from: text) ?? plainISO8601.date(from: text)
+    }
+
+    /// Removes this session's accepted messages that the transcript now shows: a user entry with the
+    /// same text, stamped no earlier than the message was created (less clock skew). This is display
+    /// reconciliation only, not a delivery claim: acceptance already came from a Claude signal, and
+    /// matching text proves nothing about delivery (#1710). Without a loaded transcript nothing
+    /// matches and the message stays as an accepted bubble until dismissed or the session ends.
+    private func reconcileAcceptedOutgoing(for key: MachineSessionKey) {
+        guard var arrivals = userArrivals[key], !arrivals.entries.isEmpty else { return }
+        var rows: [(group: OutgoingGroupID, message: OutgoingMessage)] = []
+        for groupID in outgoingByGroup.keys where outgoingLabels[groupID]?.key == key {
+            rows += (outgoingByGroup[groupID]?.acceptedMessages ?? []).map { (groupID, $0) }
+        }
+        rows.sort { $0.message.createdAt < $1.message.createdAt }
+        var retired: [OutgoingGroupID: Set<String>] = [:]
+        for (groupID, message) in rows {
+            let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let earliest = message.createdAt.addingTimeInterval(-Self.acceptedClockSkew)
+            // The entry must be one the client first received after this message was tracked, and
+            // each entry shows one message, the oldest accepted first, so neither an earlier
+            // identical prompt nor one entry for two identical messages can retire a row early.
+            guard let entry = arrivals.entries.firstIndex(where: {
+                !$0.consumed && $0.sequence > message.arrivalAtSend && $0.text == text
+                    && $0.createdAt.map { $0 >= earliest } == true
+            }) else { continue }
+            arrivals.entries[entry].consumed = true
+            retired[groupID, default: []].insert(message.id)
+        }
+        userArrivals[key] = arrivals
+        for (groupID, ids) in retired {
+            outgoingByGroup[groupID]?.removeAccepted(ids: ids)
+            retireOutgoingGroupIfEmpty(groupID)
+        }
+    }
+
+    /// The session is gone: its accepted messages were proven delivered and have nothing left to show.
+    private func dropAcceptedOutgoing(for key: MachineSessionKey) {
+        for groupID in Array(outgoingByGroup.keys) where outgoingLabels[groupID]?.key == key {
+            outgoingByGroup[groupID]?.removeAccepted { _ in true }
+            retireOutgoingGroupIfEmpty(groupID)
+        }
+    }
+
+    /// Whether one more message fits under the three bounds: this session's retained rows, all rows,
+    /// and the number of sessions with rows.
+    private func outgoingFits(_ groups: [OutgoingGroupID: OutgoingMessages], groupID: OutgoingGroupID,
+                              scopes: Set<OutgoingProfileScope>, sessionID: String) -> Bool {
+        let live = groups.filter { !$0.value.items.isEmpty }
+        let total = live.values.reduce(0) { $0 + $1.items.count }
+        let retained = live.filter { scopes.contains($0.key.profile) && $0.key.sessionID == sessionID }
+            .values.reduce(0) { $0 + $1.items.count }
+        return total < Self.outgoingRowLimit && retained < OutgoingMessages.limit
+            && (live[groupID] != nil || live.count < Self.outgoingSessionLimit)
+    }
+
+    /// An accepted message is given up only when that makes a new send fit: a send that would still
+    /// be refused by unsettled rows, or by another bound, evicts nothing (#1818). The eviction is
+    /// planned on a copy and committed only if the copy fits.
+    private func makeRoomForOutgoing(groupID: OutgoingGroupID, scopes: Set<OutgoingProfileScope>, sessionID: String) {
+        guard !outgoingFits(outgoingByGroup, groupID: groupID, scopes: scopes, sessionID: sessionID) else { return }
+        var plan = outgoingByGroup
+        // Oldest accepted message among `plan`'s groups that `qualifies`, removed from the plan.
+        func evict(_ qualifies: (OutgoingGroupID, OutgoingMessages) -> Bool) -> Bool {
+            let oldest = plan.compactMap { id, messages in
+                qualifies(id, messages) ? messages.oldestAcceptedAt.map { (id, $0) } : nil
+            }.min { $0.1 < $1.1 }
+            guard let (id, _) = oldest else { return false }
+            plan[id]?.evictOldestAccepted()
+            return true
+        }
+        // Each pass fixes one bound; at most three bounds exist.
+        for _ in 0..<3 where !outgoingFits(plan, groupID: groupID, scopes: scopes, sessionID: sessionID) {
+            let live = plan.filter { !$0.value.items.isEmpty }
+            let retained = live.filter { scopes.contains($0.key.profile) && $0.key.sessionID == sessionID }
+                .values.reduce(0) { $0 + $1.items.count }
+            let total = live.values.reduce(0) { $0 + $1.items.count }
+            let evicted: Bool
+            if retained >= OutgoingMessages.limit {
+                evicted = evict { id, _ in scopes.contains(id.profile) && id.sessionID == sessionID }
+            } else if total >= Self.outgoingRowLimit {
+                evicted = evict { _, _ in true }
+            } else {
+                // The session bound: only a session whose last row is accepted frees a slot.
+                evicted = evict { _, messages in messages.items.count == 1 }
+            }
+            if !evicted { return }
+        }
+        guard outgoingFits(plan, groupID: groupID, scopes: scopes, sessionID: sessionID) else { return }
+        let before = outgoingByGroup
+        outgoingByGroup = plan
+        for id in before.keys where before[id]?.items.count != plan[id]?.items.count { retireOutgoingGroupIfEmpty(id) }
+    }
+
+    /// A group with no message left is forgotten, whether its last message was dismissed or accepted.
+    private func retireOutgoingGroupIfEmpty(_ groupID: OutgoingGroupID) {
         if outgoingByGroup[groupID]?.items.isEmpty == true {
             outgoingByGroup[groupID] = nil
             outgoingLabels[groupID] = nil
@@ -2191,11 +2715,126 @@ public final class MachineStore {
         }
     }
 
+    /// What a successful create does on the machine, whichever sheet asked (#1788 keeps these).
+    private func applyCreateSuccess(_ response: CreateSessionResponseMessage, parent: MachineEndpoint) {
+        latestOperationNotice = response.notice
+        if parent.relayPin != nil { requestSessions(from: parent) }
+        else if let port = response.port {
+            if port == parent.port { latestOperationError = childAddressCollision }
+            else {
+                connect(parent.sessionChild(port: port), parent: parent)
+                requestSessions(from: parent)
+            }
+        }
+    }
+
+    private func childOwnedByCurrentParent(_ child: MachineEndpoint, parent: MachineEndpoint, index: Int) -> Bool {
+        guard let owner = directChildOwners[child], let parentGeneration = connectionGenerations[parent] else { return false }
+        if let fence = directParentHelloFences[parent] {
+            let snapshot = fence.snapshot()
+            guard case .admitted = snapshot.1, owner.parentEpoch == snapshot.0 else { return false }
+        }
+        return owner.parent == parent && owner.parentGeneration == parentGeneration &&
+            owner.lifetime == machines[index].pairingLifetime
+    }
+
+    private let childAddressCollision = "This session address is already in use by another machine. Refresh or reconnect that machine before trying again."
+
+    private func childDeferredByAnotherParent(_ child: MachineEndpoint, parent: MachineEndpoint) -> Bool {
+        deferredDirectChildren.contains { owner, pending in
+            owner != parent && pending.keys.contains(where: { $0.id == child.id })
+        }
+    }
+
+    private func enqueueDeferredChild(_ child: MachineEndpoint, parent: MachineEndpoint, epoch: UUID) {
+        guard let index = machineIndex(containing: parent) else { return }
+        if childDeferredByAnotherParent(child, parent: parent) {
+            latestOperationError = childAddressCollision
+            if let request = resumeRequestByChild[child], resumeAttemptsByRequest[request]?.parent == parent {
+                finishResume(requestID: request, error: childAddressCollision)
+            }
+            return
+        }
+        var pending = deferredDirectChildren[parent, default: [:]]
+        if pending.count >= 256 && pending[child] == nil {
+            let reason = "Too many session connections are waiting for the machine. Refresh its session list."
+            latestOperationError = reason
+            if let request = resumeRequestByChild[child] { finishResume(requestID: request, error: reason) }
+        } else {
+            if let old = pending[child],
+               (old.epoch != epoch || old.lifetime != machines[index].pairingLifetime),
+               let request = old.resumeRequestID {
+                finishResume(requestID: request, error: "The machine connection changed. Check the session before resuming again.")
+            }
+            pending[child] = DeferredDirectChild(epoch: epoch, lifetime: machines[index].pairingLifetime,
+                resumeRequestID: resumeRequestByChild[child])
+            deferredDirectChildren[parent] = pending
+        }
+    }
+
+    private func deferChildWhileParentAwaitsHello(_ child: MachineEndpoint, parent: MachineEndpoint) -> Bool {
+        guard let fence = directParentHelloFences[parent] else { return false }
+        let snapshot = fence.snapshot()
+        guard case .waiting = snapshot.1 else { return false }
+        enqueueDeferredChild(child, parent: parent, epoch: snapshot.0)
+        return true
+    }
+
     private func connect(_ endpoint: MachineEndpoint, parent: MachineEndpoint) {
         guard running, let index = machineIndex(containing: parent),
               machines[index].configurationIssue == nil,
               machines[index].connectionPreference.permits(parent),
-              connections[endpoint] == nil, let url = endpoint.webSocketURL else { return }
+              let url = endpoint.webSocketURL else { return }
+        let isDirectChild = endpoint != parent && parent.relayPin == nil && endpoint.relayPin == nil
+        // A secure profile dials only its own secure routes, and a plain one never dials WSS (#1641).
+        guard endpoint.secure == parent.secure, machines[index].admitsRoute(parent) else { return }
+        if let refusal = SecureDirectIneligibility.routeRefusal(for: parent), !ownedLoopbackFixture {
+            // A saved secure entry for this device's own address is stopped before any socket:
+            // no dial, no retry and no other route (#1641).
+            retireTerminalViews { $0.machineID == machines[index].id }
+            machines[index].configurationIssue = refusal.unavailableMessage
+            machines[index].status = .unavailable(reason: refusal.unavailableMessage)
+            return
+        }
+        if isDirectChild && childDeferredByAnotherParent(endpoint, parent: parent) {
+            latestOperationError = childAddressCollision
+            return
+        }
+        if isDirectChild && deferChildWhileParentAwaitsHello(endpoint, parent: parent) { return }
+        let occupied = isDirectChild ? connections.keys.first(where: { $0.id == endpoint.id }) :
+            (connections[endpoint] == nil ? nil : endpoint)
+        if let occupied {
+            if isDirectChild && !childOwnedByCurrentParent(occupied, parent: parent, index: index) {
+                latestOperationError = childAddressCollision
+            }
+            return
+        }
+        let parentGeneration = isDirectChild ? connectionGenerations[parent] : nil
+        if isDirectChild && parentGeneration == nil { return }
+        var parentAuthority = directParentAuthorities[parent].flatMap { authority in
+            authority.generation == parentGeneration && authority.lifetime == machines[index].pairingLifetime ? authority.key : nil
+        }
+        var parentEpoch: UUID?
+        if isDirectChild, let helloFence = directParentHelloFences[parent] {
+            let snapshot = helloFence.snapshot()
+            switch snapshot.1 {
+            case .waiting:
+                enqueueDeferredChild(endpoint, parent: parent, epoch: snapshot.0)
+                return
+            case .admitted(let key):
+                if let key, let saved = machines[index].durableMachinePublicKey,
+                   (try? RelayCrypto.unb64(saved)) != key {
+                    failClosed(parent, machineIndex: index, reason: "The machine public key does not match the saved identity.")
+                    return
+                }
+                parentAuthority = key?.base64EncodedString()
+                parentEpoch = snapshot.0
+            }
+        }
+        // A secure child is signed only under its root's authenticated full key.
+        if isDirectChild && endpoint.secure && parentAuthority == nil { return }
+        let childFence = isDirectChild ? DirectChildSigningFence() : nil
+        let childParentFence = isDirectChild ? directParentHelloFences[parent] : nil
         if let pin = endpoint.relayPin, let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
            suspendedRelayRooms.contains(room) { return }
         let pairing = relayPairingContexts.removeValue(forKey: endpoint)
@@ -2205,11 +2844,24 @@ public final class MachineStore {
             }
             return
         }
+        // A secure root that has authenticated once is pinned to that full key on every later
+        // socket, so it never signs a challenge from another key (#1641).
+        let rootExpectedKey = endpoint.expectedPublicKey ?? (endpoint.secure
+            ? machines[index].durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() : nil)
         let generation = UUID()
         let trustIntent = pushTrustIntents.contains(endpoint)
         let pushGeneration = try? pushStore?.generation()
+        #if DEBUG
+        let beforeParentHello = ownedBeforeParentHello
+        let beforeParentReconnectState = ownedBeforeParentReconnectState
+        #endif
         connectionGenerations[endpoint] = generation
         parentByConnection[endpoint] = parent
+        let parentHelloReference = endpoint == parent && endpoint.relayPin == nil ? DirectParentHelloReference() : nil
+        if let childFence, let parentGeneration {
+            directChildOwners[endpoint] = DirectChildOwner(parent: parent, parentGeneration: parentGeneration,
+                lifetime: machines[index].pairingLifetime, key: parentAuthority, parentEpoch: parentEpoch, signingFence: childFence)
+        }
         let connection = RemiConnection(
             configuration: RemiConnectionConfiguration(
                 url: url,
@@ -2217,12 +2869,13 @@ public final class MachineStore {
                 clientId: clientId,
                 deviceId: clientId,
                 expectedServerFingerprint: endpoint.expectedFingerprint,
-                expectedServerPublicKey: endpoint.expectedPublicKey,
+                expectedServerPublicKey: isDirectChild ? parentAuthority : rootExpectedKey,
                 pairingNonce: endpoint.pairingNonce,
                 pairingLabel: endpoint.pairingLabel,
                 expectedMachineID: machineIndex(containing: parent)
                     .flatMap { machines[$0].durableMachineID },
-                relayPin: endpoint.relayPin
+                relayPin: endpoint.relayPin,
+                secureTransport: endpoint.secure
             ),
             identity: identity,
             relayPairingSecret: pairing?.0,
@@ -2232,23 +2885,114 @@ public final class MachineStore {
                     explicit: trustIntent, ledgerGeneration: pushGeneration)
             },
             stateHandler: { [weak self] state in
+                let epoch = parentHelloReference?.snapshot()?.0
                 Task { @MainActor [weak self] in
+                    #if DEBUG
+                    if endpoint == parent {
+                        switch state {
+                        case .reachabilityFailed, .retrying: await beforeParentReconnectState?()
+                        default: break
+                        }
+                    }
+                    #endif
+                    if let epoch, parentHelloReference?.isCurrent(epoch) != true { return }
                     self?.receive(state, from: endpoint, generation: generation)
                 }
             },
             eventHandler: { [weak self] event in
+                let epoch = parentHelloReference?.snapshot()?.0
                 Task { @MainActor [weak self] in
-                    self?.receive(event, from: endpoint, generation: generation)
+                    #if DEBUG
+                    if endpoint == parent, case .hello = event { await beforeParentHello?() }
+                    #endif
+                    if case .hello = event, let epoch, parentHelloReference?.isCurrent(epoch) != true { return }
+                    self?.receive(event, from: endpoint, generation: generation, callbackEpoch: epoch)
                 }
             }
         )
+        if let parentHelloReference {
+            parentHelloReference.bind(connection.directParentHelloFence)
+            directParentHelloFences[endpoint] = connection.directParentHelloFence
+        }
         connections[endpoint] = connection
         #if DEBUG
+        ownedDialedEndpoints.append(endpoint)
         let session = ownedTestSession
-        Task { if let session { try? await connection.useOwnedTestSession(session) }; launchConnection(connection, endpoint: endpoint, generation: generation) }
-        #else
-        launchConnection(connection, endpoint: endpoint, generation: generation)
+        let beforeChildSignature = ownedBeforeChildSignature
         #endif
+        Task {
+            if let childFence {
+                do { try await connection.configureChildSigningFence(childFence,
+                    parent: childParentFence, parentEpoch: parentEpoch) }
+                catch { await connection.stop(); return }
+            }
+            #if DEBUG
+            if let session { try? await connection.useOwnedTestSession(session) }
+            if childFence != nil, let beforeChildSignature {
+                do { try await connection.beforeOwnedChildSignature(beforeChildSignature) }
+                catch { await connection.stop(); return }
+            }
+            #endif
+            launchConnection(connection, endpoint: endpoint, generation: generation)
+        }
+    }
+
+    private func retireChildrenWithOldAuthority(parent: MachineEndpoint, key: String?, parentEpoch: UUID? = nil,
+                                                retireAll: Bool = false, machineIndex: Int) {
+        let children = directChildOwners.filter {
+            $0.value.parent == parent && (retireAll || $0.value.key != key || (parentEpoch != nil && $0.value.parentEpoch != parentEpoch))
+        }.map(\.key)
+        guard !children.isEmpty else { return }
+        let retired = Set(children)
+        for answer in Array(pendingAnswers.values) where routeBySession[answer.key].map(retired.contains) == true {
+            finishAnswer(answer.id, outcome: "uncertain")
+        }
+        let machineID = machines[machineIndex].id
+        retireTerminalViews { key in
+            key.machineID == machineID && routeBySession[key].map(retired.contains) == true
+        }
+        for child in children {
+            helloAcksByEndpoint[child] = nil
+            if let request = resumeRequestByChild[child], deferredDirectChildren[parent]?[child]?.resumeRequestID != request {
+                finishResume(requestID: request, error: "The machine identity changed. Check the session before resuming again.")
+            }
+            if let generation = connectionGenerations[child] {
+                for group in outgoingByGroup.keys {
+                    outgoingByGroup[group]?.connectionLost(endpoint: child, connection: generation)
+                }
+            }
+            connectionGenerations[child] = nil
+            parentByConnection[child] = nil
+            failedChildConnections.remove(child)
+            if let connection = connections.removeValue(forKey: child) { Task { await connection.stop() } }
+        }
+        machines[machineIndex].sessionActivity = machines[machineIndex].sessionActivity.filter { !retired.contains($0.value.origin) }
+        routeBySession = routeBySession.filter { !retired.contains($0.value) }
+        transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
+    }
+
+    private func resumeDeferredChildren(parent: MachineEndpoint, machineIndex: Int) {
+        guard let deferred = deferredDirectChildren.removeValue(forKey: parent) else { return }
+        for (child, intent) in deferred {
+            guard directParentHelloFences[parent]?.isCurrent(intent.epoch) == true,
+                  machines[machineIndex].pairingLifetime == intent.lifetime else {
+                let reason = "The machine connection changed. Refresh its session list before trying again."
+                latestOperationError = reason
+                if let request = intent.resumeRequestID { finishResume(requestID: request, error: reason) }
+                continue
+            }
+            if let request = intent.resumeRequestID, resumeAttemptsByRequest[request] == nil { continue }
+            if let request = intent.resumeRequestID,
+               let occupied = connections.keys.first(where: { $0.id == child.id }) {
+                guard childOwnedByCurrentParent(occupied, parent: parent, index: machineIndex) else {
+                    finishResume(requestID: request, error: childAddressCollision)
+                    continue
+                }
+                requestSessions(from: occupied)
+            } else {
+                connect(child, parent: parent)
+            }
+        }
     }
 
     private func brokerKey(_ endpoint: MachineEndpoint) -> String? {
@@ -2257,6 +3001,9 @@ public final class MachineStore {
     }
     private func launchConnection(_ connection: RemiConnection, endpoint: MachineEndpoint, generation: UUID) {
         guard connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
+        #if DEBUG
+        if ownedSuppressConnectionStart { return }
+        #endif
         guard let key = brokerKey(endpoint) else { Task { await connection.start() }; return }
         let adopted = RelayChannelBroker.shared.adopt(key: key, id: generation, connection: connection,
             current: { [weak self] in await self?.connectionIsCurrent(endpoint, generation: generation) == true },
@@ -2278,20 +3025,37 @@ public final class MachineStore {
     }
 
     private func publishPolicy(machineIndex index: Int) {
-        guard machines[index].configurationIssue == nil, let id = machines[index].policyMachineID else { return }
+        // A secure profile has no relay route and never shares the relay policy fence (#1641).
+        guard !machines[index].isSecureProfile,
+              machines[index].configurationIssue == nil, let id = machines[index].policyMachineID else { return }
         MachineConnectionPolicyFence.shared.publish(machines[index].connectionPreference,
             machineID: id, owner: machines[index].policyOwner)
     }
 
     /// Grouping is reached only after RemiConnection has verified the descriptor
     /// against this route's authenticated key (#1531). Names and addresses never enter it.
-    @discardableResult
+    /// Returns nil when the route was refused as a duplicate secure identity.
     private func consolidateRoute(_ endpoint: MachineEndpoint, parent: MachineEndpoint,
-                                  descriptor: MachineDescriptor, fallbackIndex: Int) -> Int {
+                                  descriptor: MachineDescriptor, fallbackIndex: Int) -> Int? {
+        // Secure and plain entries for one machine stay separate (#1641, J1). Two secure entries
+        // for one machine key are a duplicate identity, refused rather than merged.
+        let secure = machines[fallbackIndex].isSecureProfile
         guard let other = machines.firstIndex(where: {
             $0.durableMachineID == descriptor.id && !$0.routes.contains(where: { $0.id == endpoint.id })
+                && $0.isSecureProfile == secure
         }), other != fallbackIndex else { return fallbackIndex }
+        if secure {
+            refuseDuplicateSecureProfile(machineIndex: fallbackIndex, parent: parent)
+            return nil
+        }
 
+        // A merged profile is a different lifetime. Existing child signers
+        // must not survive under its old owner, even when the routes match.
+        retireTerminalViews { $0.machineID == machines[fallbackIndex].id }
+        for route in machines[fallbackIndex].routingRoutes {
+            helloAcksByEndpoint[route] = nil
+            retireChildrenWithOldAuthority(parent: route, key: nil, retireAll: true, machineIndex: fallbackIndex)
+        }
         var target = machines[other]
         let source = machines[fallbackIndex]
         if let sourceKey = outgoingAuthenticatedAuthorities[source.pairingLifetime],
@@ -2327,7 +3091,10 @@ public final class MachineStore {
         }
         target.sessions = mergeSessions(target.sessions, with: source.sessions)
         target.sessionActivity.merge(source.sessionActivity) { current, _ in current }
-        for question in source.questions where !target.questions.contains(where: { $0.question.id == question.question.id }) {
+        for question in source.questions where target.questionIndex(
+            sessionID: question.sessionId,
+            questionID: question.question.id
+        ) == nil {
             target.questions.append(question)
         }
         if endpoint == parent, target.connectionPreference.permits(endpoint),
@@ -2347,7 +3114,14 @@ public final class MachineStore {
         let forbidden = Set(machines[machineIndex].routingRoutes.filter {
             !machines[machineIndex].connectionPreference.permits($0)
         })
-        for route in parentByConnection.filter({ forbidden.contains($0.value) }).map(\.key) {
+        let machineID = machines[machineIndex].id
+        let routes = parentByConnection.filter({ forbidden.contains($0.value) }).map(\.key)
+        let routeSet = Set(routes)
+        retireTerminalViews { key in
+            key.machineID == machineID && routeBySession[key].map(routeSet.contains) == true
+        }
+        for route in routes {
+            helloAcksByEndpoint[route] = nil
             machines[machineIndex].sessionActivity = machines[machineIndex].sessionActivity.filter { $0.value.origin != route }
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
@@ -2373,6 +3147,8 @@ public final class MachineStore {
         // Once direct is authenticated, retire the relay generation before closing it;
         // late relay events therefore cannot duplicate state or operations.
         for relay in machines[machineIndex].routes where relay.relayPin != nil {
+            helloAcksByEndpoint[relay] = nil
+            retireTerminalViews { routeBySession[$0] == relay }
             connectedRoutes.remove(relay)
             guard let connection = connections.removeValue(forKey: relay) else { continue }
             if let key = brokerKey(relay), let generation = connectionGenerations[relay] {
@@ -2388,6 +3164,15 @@ public final class MachineStore {
         guard endpoint.relayPin == nil else { return }
         connectedRoutes.remove(endpoint)
         failedDirectRoutes.insert(endpoint)
+        if machines[machineIndex].isSecureProfile {
+            // The connection keeps retrying the same wss:// URL with backoff and its states set the
+            // status; a later signed Hello reconnects. No fallback: no other route, discovery,
+            // recovery probe or relay is tried for a secure profile (#1641).
+            let tls = connections[endpoint]?.secureNegotiation.value == true
+            machines[machineIndex].status = .unavailable(reason: tls
+                ? RemiConnection.secureNegotiationDescription : SecureDirectProfileStore.unreachableMessage)
+            return
+        }
         if machines[machineIndex].durableMachinePublicKey != nil {
             // A configured authentication/approval stop survives later socket
             // failures. Discovery cannot reinterpret it as permission to fall back.
@@ -2437,10 +3222,19 @@ public final class MachineStore {
     }
 
     private func failClosed(_ endpoint: MachineEndpoint, machineIndex: Int, reason: String) {
+        let machineID = machines[machineIndex].id
         machines[machineIndex].status = .unavailable(reason: reason)
         machines[machineIndex].sessionActivity.removeAll()
+        machines[machineIndex].helloAck = nil
+        machines[machineIndex].capabilities = []
+        retireTerminalViews { $0.machineID == machineID }
+        fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)
+        for root in roots {
+            helloAcksByEndpoint[root] = nil
+        }
         for route in parentByConnection.filter({ roots.contains($0.value) }).map(\.key) {
+            helloAcksByEndpoint[route] = nil
             if let key = brokerKey(route), let generation = connectionGenerations[route] {
                 RelayChannelBroker.shared.retire(key: key, id: generation)
             }
@@ -2455,8 +3249,26 @@ public final class MachineStore {
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let index = machineIndex(containing: parent)
         else { return }
+        if case .connected = state {
+            // A new socket generation invalidates the previous attach snapshot before child-state handling can return.
+            machines[index].questionConnectionGenerations[endpoint.id] = .init(
+                generation: generation,
+                hasAttachState: false
+            )
+        }
         if case .connected = state {} else {
-            panesConnectionLost(endpoint)
+            if helloAcksByEndpoint[endpoint]?.generation == generation {
+                helloAcksByEndpoint[endpoint] = nil
+            }
+            if profileAdmissions[endpoint]?.generation == generation { profileAdmissions[endpoint] = nil }
+            failAccountProfileRequests { $0.endpoint == endpoint && $0.generation == generation }
+            switch state {
+            case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
+                let machineID = machines[index].id
+                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            default:
+                panesConnectionLost(endpoint)
+            }
             for key in outgoingByGroup.keys {
                 outgoingByGroup[key]?.connectionLost(endpoint: endpoint, connection: generation)
             }
@@ -2470,6 +3282,17 @@ public final class MachineStore {
                 for session in machines[index].activeSessions where
                     routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: session.sessionId)] == endpoint {
                     machines[index].sessionActivity[session.sessionId] = .init(status: "idle", origin: endpoint)
+                }
+                // The session's own connection ended (it exited, or its daemon went away): the
+                // accepted messages were proven delivered and have no transcript left to show them
+                // in, so they go, as they do when the session is killed (#1818).
+                for key in Array(routeBySession.keys) where routeBySession[key] == endpoint && key.machineID == machines[index].id {
+                    dropAcceptedOutgoing(for: key)
+                }
+                // While the machine itself stays connected, a session daemon whose socket ends
+                // takes its profile evidence with it (#1788). An offline machine keeps its last census.
+                if machines[index].status == .connected {
+                    forgetSessionProfiles(from: endpoint, machineIndex: index)
                 }
             }
         }
@@ -2547,12 +3370,13 @@ public final class MachineStore {
         }
     }
 
-    func receive(_ event: RemiInboundEvent, from endpoint: MachineEndpoint, generation: UUID) {
+    func receive(_ event: RemiInboundEvent, from endpoint: MachineEndpoint, generation: UUID, callbackEpoch: UUID? = nil) {
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let initialIndex = machineIndex(containing: parent)
         else { return }
 
         var index = initialIndex
+        let currentParentSocket = callbackEpoch.map { directParentHelloFences[parent]?.isCurrent($0) == true } ?? true
 
         if machines[index].machineDescriptor != nil,
            machines[index].endpoint.id != parent.id {
@@ -2584,12 +3408,57 @@ public final class MachineStore {
                   pending.sessionId == result.sessionId, pending.questionId == result.questionId else { return }
             finishAnswer(result.requestId, outcome: result.outcome)
         case .hello(let acknowledgment, let authority):
+            // Set only when listed: a relay carries a hub's ack and a child's on one endpoint.
+            if acknowledgment.capabilities?.contains(where: {
+                WireGuards.same($0, HubCapability.chatAcceptance.rawValue)
+            }) == true {
+                chatAcceptanceGenerations[endpoint] = generation
+            }
+            if let connection = machines[index].questionConnectionGenerations[endpoint.id],
+               connection.generation == generation {
+                // Query and legacy acks lack attachState, so a later live snapshot cannot seed a baseline.
+                machines[index].questionConnectionGenerations[endpoint.id] = .init(
+                    generation: generation,
+                    hasAttachState: acknowledgment.attachState == "attached" || acknowledgment.attachState == "queued"
+                )
+            }
             outgoingAuthenticatedAuthorities[machines[index].pairingLifetime] = authority
             _ = ensureOutgoingScope(for: machines[index])
             if endpoint == parent { connectedRoutes.insert(endpoint) }
             if let descriptor = acknowledgment.machine {
-                index = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index)
+                guard let merged = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index) else { return }
+                index = merged
                 machines[index].apply(descriptor)
+            }
+            if machines[index].isSecureProfile {
+                // Signed Hello on this socket is required; an unsigned one never reaches here
+                // (RemiConnection refuses it), and a key held by another secure entry is a duplicate.
+                guard let authority else {
+                    failClosed(parent, machineIndex: index, reason: SecureDirectProfileStore.unsignedMessage)
+                    return
+                }
+                let encoded = RelayCrypto.b64(authority)
+                if machines.indices.contains(where: { $0 != index && machines[$0].isSecureProfile
+                    && machines[$0].durableMachinePublicKey == encoded }) {
+                    refuseDuplicateSecureProfile(machineIndex: index, parent: parent)
+                    return
+                }
+            }
+            if endpoint == parent, parent.relayPin == nil, let authority {
+                if let saved = machines[index].durableMachinePublicKey,
+                   (try? RelayCrypto.unb64(saved)) != authority {
+                    failClosed(parent, machineIndex: index, reason: "The machine public key does not match the saved identity.")
+                    return
+                }
+                let key = authority.base64EncodedString()
+                directParentAuthorities[parent] = DirectParentAuthority(generation: generation,
+                    lifetime: machines[index].pairingLifetime, key: key)
+                retireChildrenWithOldAuthority(parent: parent, key: key,
+                    parentEpoch: directParentHelloFences[parent]?.snapshot().0, machineIndex: index)
+            } else if endpoint == parent, parent.relayPin == nil {
+                directParentAuthorities[parent] = nil
+                retireChildrenWithOldAuthority(parent: parent, key: nil,
+                    parentEpoch: directParentHelloFences[parent]?.snapshot().0, machineIndex: index)
             }
             if let authority { machines[index].bindAuthenticatedPublicKey(authority) }
             outgoingAuthenticatedAuthorities[machines[index].pairingLifetime] = authority
@@ -2597,13 +3466,40 @@ public final class MachineStore {
             publishPolicy(machineIndex: index)
             retireDisallowedRoutes(machineIndex: index)
             guard machines[index].connectionPreference.permits(parent) else { return }
+            let supportAck = HubSupportAck(acknowledgment)
+            let supportsTerminal = HubSupport.check(supportAck, needs: [.terminalView]).isSupported
+            let previousHello = helloAcksByEndpoint[endpoint]
+            let identityChanged = previousHello.map { prev in
+                prev.authorityKey != authority
+                    || prev.sessionId != acknowledgment.sessionId
+                    || prev.harness != acknowledgment.harness
+                    || prev.harnessSessionId != acknowledgment.harnessSessionId
+            } ?? false
+            if !supportsTerminal || identityChanged {
+                let machineID = machines[index].id
+                retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            }
+            helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
+                generation: generation,
+                ack: supportAck,
+                harness: acknowledgment.harness,
+                harnessSessionId: acknowledgment.harnessSessionId,
+                sessionId: acknowledgment.sessionId,
+                authorityKey: authority
+            )
             if endpoint == parent {
                 routeDidConnect(endpoint, machineIndex: index)
                 machines[index].status = .connected
                 }
             if endpoint == parent && machines[index].endpoint.id == endpoint.id {
                 machines[index].capabilities = acknowledgment.capabilities ?? []
-                machines[index].helloAck = HubSupportAck(acknowledgment)
+                machines[index].helloAck = supportAck
+                profileAdmissions[endpoint] = AccountProfileAdmission(generation: generation, id: UUID())
+                // A new admission starts from no evidence; its census and lookups supply it again.
+                accountProfileSharing[machines[index].id] = nil
+                let admittedMachine = machines[index].id
+                sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
+                forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? ["claude"]
                 if machines[index].capabilities.contains("workspaces") {
                     requestRecentRepositories(from: endpoint)
@@ -2613,32 +3509,42 @@ public final class MachineStore {
                let attempt = resumeAttemptsByRequest[requestID] {
                 let sessionID = attempt.resolvedSessionID ?? acknowledgment.sessionId
                     ?? attempt.requestedSessionID
-                routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = endpoint
+                assignSessionRoute(endpoint, for: MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
                 completeResume(requestID: requestID, sessionID: sessionID)
             }
+            if endpoint != parent, let sessionID = acknowledgment.sessionId, let profile = acknowledgment.profile {
+                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, origin: endpoint)
+            }
+            if endpoint == parent { resumeDeferredChildren(parent: parent, machineIndex: index) }
             requestSessions(from: endpoint)
         case .sessions(let response):
             #if DEBUG
             if ownedSessionListReceipts.count < 128 { ownedSessionListReceipts.insert(response.requestId) }
             #endif
             if let descriptor = response.machine {
-                index = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index)
+                guard let merged = consolidateRoute(endpoint, parent: parent, descriptor: descriptor, fallbackIndex: index) else { return }
+                index = merged
                 machines[index].apply(descriptor)
             }
             publishPolicy(machineIndex: index)
             retireDisallowedRoutes(machineIndex: index)
             guard machines[index].connectionPreference.permits(parent) else { return }
             let activeOrigin = machines[index].endpoint.id == parent.id
+            let machineID = machines[index].id
+            var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
+            for key in Set(terminalViews.keys).union(abandonedTerminalOpenRequestIDs.keys) where key.machineID == machineID {
+                oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
+            }
             if activeOrigin {
                 for session in response.sessions {
-                    let key = MachineSessionKey(machineID: machines[index].id, sessionID: session.sessionId)
+                    let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
                     // Siblings list the same on-disk transcripts. Keep a ready reader so
                     // an unrelated census cannot retrigger the selected history task.
                     if session.source != "daemon", let owner = routeBySession[key],
                        let ready = transcriptRouteGenerations[key], connectionGenerations[owner] == ready {
                         continue
                     }
-                    routeBySession[key] = endpoint
+                    assignSessionRoute(endpoint, for: key)
                     transcriptRouteGenerations[key] = generation
                 }
             }
@@ -2646,15 +3552,53 @@ public final class MachineStore {
                 machines[index].sessions,
                 with: response.sessions
             )
+            for (key, previousBinding) in oldBindings {
+                let currentBinding = attachedBinding(of: machines[index], sessionID: key.sessionID)
+                if currentBinding == nil || currentBinding != previousBinding {
+                    retireTerminalViews { $0 == key }
+                }
+            }
+            if endpoint != parent {
+                let liveSessionIDs = Set(response.sessions.filter { $0.source == "daemon" }.map(\.sessionId))
+                retireTerminalViews { key in
+                    key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
+                }
+            }
+            // Every route's own list is census for what it lists: in hub mode the hub lists no
+            // sessions and each session daemon lists its own (#1788, J10 finding V1).
+            if activeOrigin && currentParentSocket {
+                applyProfileCensus(response.sessions, from: endpoint, machineIndex: index)
+            }
             if endpoint == parent && activeOrigin {
                 machines[index].hasLoadedSessions = true
             }
-            if activeOrigin {
-                for port in response.daemonPorts ?? [] where port != parent.port && parent.relayPin == nil {
-                    connect(MachineEndpoint(host: parent.host, port: port), parent: parent)
+            if endpoint == parent && activeOrigin && currentParentSocket, parent.relayPin == nil,
+               let ports = response.daemonPorts {
+                // A session daemon the hub no longer names is gone, and so is its evidence.
+                let named = Set(ports)
+                sessionProfileRecords = sessionProfileRecords.filter { key, record in
+                    key.machineID != machineID || record.origin.host != parent.host
+                        || record.origin.port == parent.port || named.contains(record.origin.port)
+                }
+                let retiredChildren = Set(routeBySession.compactMap { key, route in
+                    key.machineID == machineID && route.host == parent.host && route.port != parent.port
+                        && !named.contains(route.port) ? key : nil
+                })
+                if !retiredChildren.isEmpty {
+                    retireTerminalViews { retiredChildren.contains($0) }
+                    for key in retiredChildren {
+                        if let oldRoute = routeBySession.removeValue(forKey: key) {
+                            helloAcksByEndpoint[oldRoute] = nil
+                        }
+                    }
                 }
             }
-            if let requestID = resumeRequestByChild[endpoint],
+            if activeOrigin && currentParentSocket {
+                for port in response.daemonPorts ?? [] where port != parent.port && parent.relayPin == nil {
+                    connect(parent.sessionChild(port: port), parent: parent)
+                }
+            }
+            if currentParentSocket, let requestID = resumeRequestByChild[endpoint],
                let attempt = resumeAttemptsByRequest[requestID] {
                 let sessionID = attempt.resolvedSessionID ?? attempt.requestedSessionID
                 if response.sessions.contains(where: { $0.sessionId == sessionID }) {
@@ -2663,9 +3607,17 @@ public final class MachineStore {
                 }
             }
         case .question(let message):
-            routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)] = endpoint
-            machines[index].questions.removeAll { $0.question.id == message.question.id }
-            machines[index].questions.append(message)
+            assignSessionRoute(
+                endpoint,
+                for: MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId))
+            if let existingIndex = machines[index].questionIndex(
+                sessionID: message.sessionId,
+                questionID: message.question.id
+            ) {
+                machines[index].questions[existingIndex] = message
+            } else {
+                machines[index].questions.append(message)
+            }
             let resolvedID = Self.resolvedQuestionID(
                 machineID: machines[index].id,
                 sessionID: message.sessionId,
@@ -2676,6 +3628,17 @@ public final class MachineStore {
         case .questionResolved(let message):
             resolveQuestion(message, machineIndex: index, machineID: machines[index].id)
         case .questionSnapshot(let snapshot):
+            let previousSnapshot = machines[index].questionConnectionSnapshots[snapshot.sessionId]
+            if previousSnapshot?.generation != generation || previousSnapshot?.endpointID != endpoint.id {
+                machines[index].questionConnectionSnapshots[snapshot.sessionId] = MachineQuestionConnectionSnapshot(
+                    endpointID: endpoint.id,
+                    generation: generation,
+                    questionIDs: Set(snapshot.questionIds)
+                )
+            }
+            assignSessionRoute(
+                endpoint,
+                for: MachineSessionKey(machineID: machines[index].id, sessionID: snapshot.sessionId))
             machines[index] = Self.reconcilingQuestionSnapshot(
                 in: machines[index],
                 sessionId: snapshot.sessionId,
@@ -2683,14 +3646,22 @@ public final class MachineStore {
             )
         case .transcript(let message):
             let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
+            if message.role == "user" {
+                userArrivals[key, default: UserEntryArrivals()].note(
+                    uuid: message.entryUuid, text: message.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                    createdAt: Self.parseISO8601(message.message.createdAt))
+            }
             if transcriptsLoading.contains(key) {
-                var staged = transcriptStaging[key] ?? transcriptsBySession[key] ?? []
-                Self.apply(message, to: &staged)
-                transcriptStaging[key] = staged
+                let transcript = transcriptStaging[key] ?? RemiOrderedTranscript()
+                transcript.apply(message)
+                transcriptStaging[key] = transcript
             } else {
-                var transcript = transcriptsBySession[key, default: []]
-                Self.apply(message, to: &transcript)
+                let transcript = transcriptsBySession[key] ?? RemiOrderedTranscript()
+                transcript.apply(message)
+                // Store the transcript so Observation publishes the change: a new instance when none
+                // was published, otherwise the published reference again, which copies nothing.
                 transcriptsBySession[key] = transcript
+                if message.role == "user" { reconcileAcceptedOutgoing(for: key) }
             }
         case .sessionViews(let message):
             sessionViewsBySession[MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)] = message.subagents.sorted {
@@ -2699,24 +3670,34 @@ public final class MachineStore {
             }
             for subagent in message.subagents {
                 let key = MachineSessionKey(machineID: machines[index].id, sessionID: subagent.agentId)
-                routeBySession[key] = endpoint
+                assignSessionRoute(endpoint, for: key)
                 transcriptRouteGenerations[key] = generation
             }
         case .recentRepositories(let response):
             guard endpoint == parent else { return }
             recentRepositoriesByMachine[machines[index].id] = response.repositories
         case .createSessionResponse(let response):
+            if receiveProfileCreateResponse(response, from: endpoint, generation: generation,
+                                            parent: parent, machineIndex: index,
+                                            currentParentSocket: currentParentSocket) { return }
+            guard currentParentSocket else {
+                latestOperationError = "The connection changed while creating the session. Refresh the session list before trying again."
+                return
+            }
             if response.success {
-                latestOperationNotice = response.notice
-                if parent.relayPin != nil { requestSessions(from: parent) }
-                else if let port = response.port {
-                    connect(MachineEndpoint(host: parent.host, port: port), parent: parent)
-                    requestSessions(from: parent)
-                }
+                applyCreateSuccess(response, parent: parent)
             } else if !response.success {
                 latestOperationError = "Could not create session: \(response.error ?? "Unknown daemon error")"
             }
+        case .sessionProfiles(let response):
+            receiveProfileLookupResponse(response, from: endpoint, generation: generation,
+                                         machineIndex: index, currentParentSocket: currentParentSocket)
         case .resumeSessionResponse(let response):
+            guard currentParentSocket else {
+                finishResume(requestID: response.requestId,
+                    error: "The connection changed while resuming. Refresh the session list before trying again.")
+                return
+            }
             handleResumeResponse(response, from: endpoint, parent: parent)
         case .killSessionResponse(let response):
             guard let killedKey = sessionByKillRequest.removeValue(forKey: response.requestId) else {
@@ -2732,18 +3713,41 @@ public final class MachineStore {
                     }
                 }
                 let sessionId = killedKey.sessionID
+                let questionEndpointID = machines[index].questionConnectionSnapshots[sessionId]?.endpointID
+                    ?? routeBySession[killedKey]?.id
                 machines[index].sessions.removeAll { $0.sessionId == sessionId }
+                sessionProfileRecords[killedKey] = nil
                 machines[index].sessionActivity[sessionId] = nil
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
+                machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
                 transcriptsBySession[killedKey] = nil
+                dropAcceptedOutgoing(for: killedKey)
+                userArrivals[killedKey] = nil
                 transcriptRouteGenerations[killedKey] = nil
                 sessionViewsBySession[killedKey] = nil
                 routeBySession[killedKey] = nil
-                terminalViews[killedKey] = nil
+                if let questionEndpointID,
+                   !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
+                   !routeBySession.values.contains(where: { $0.id == questionEndpointID }) {
+                    machines[index].questionConnectionGenerations.removeValue(forKey: questionEndpointID)
+                }
+                retireTerminalViews { $0 == killedKey }
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {
                 latestOperationError = "Could not exit session: \(response.error ?? "Unknown daemon error")"
+            }
+        case .userInputResult(let result, let socket):
+            // The same origin rule as an error naming a message: only the authenticated socket
+            // that sent it can settle it (#1818).
+            guard let socket else { break }
+            let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
+            for groupID in outgoingByGroup.keys where groupID.sessionID == result.sessionId {
+                if outgoingByGroup[groupID]?.receive(result, sessionID: result.sessionId, origin: origin) == true,
+                   let key = outgoingLabels[groupID]?.key {
+                    // The transcript may already show it; otherwise it waits for the entry.
+                    reconcileAcceptedOutgoing(for: key)
+                }
             }
         case .error(let error, let socket):
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
@@ -2754,7 +3758,10 @@ public final class MachineStore {
             }
             // A hub announcing that it is closing is expected, not an error: the machine's own
             // offline row says what the person needs to know (#1603).
-            if !Self.isExpectedClosure(error) { latestError = error }
+            if !Self.isExpectedClosure(error) {
+                latestError = error
+                latestErrorScope = (machines[index].pairingLifetime, parentByConnection[endpoint] ?? endpoint)
+            }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
             if error.code == "AUTH_REQUIRED" {
                 let requestIDs = resumeAttemptsByRequest.compactMap { requestID, attempt in
@@ -2821,13 +3828,25 @@ public final class MachineStore {
         requestSessions(from: parent)
         guard let port = response.port else {
             let machineID = machine(withIdentifier: parent.id)?.id ?? parent.id
-            routeBySession[MachineSessionKey(machineID: machineID, sessionID: sessionID)] = endpoint
+            assignSessionRoute(endpoint, for: MachineSessionKey(machineID: machineID, sessionID: sessionID))
             completeResume(requestID: response.requestId, sessionID: sessionID)
             return
         }
 
-        let child = MachineEndpoint(host: parent.host, port: port)
+        let child = parent.sessionChild(port: port)
+        if childDeferredByAnotherParent(child, parent: parent) {
+            finishResume(requestID: response.requestId, error: childAddressCollision)
+            return
+        }
         resumeRequestByChild[child] = response.requestId
+        if deferChildWhileParentAwaitsHello(child, parent: parent) { return }
+        if let occupied = connections.keys.first(where: { $0.id == child.id }),
+           let index = machineIndex(containing: parent),
+           !childOwnedByCurrentParent(occupied, parent: parent, index: index) {
+            latestOperationError = childAddressCollision
+            finishResume(requestID: response.requestId, error: childAddressCollision)
+            return
+        }
         if connections[child] == nil {
             connect(child, parent: parent)
         } else {
@@ -2875,8 +3894,8 @@ public final class MachineStore {
     ) -> [MachineState] {
         states.map { state in
             var state = state
-            state.questions.removeAll {
-                $0.sessionId == sessionId && $0.question.id == questionId
+            while let questionIndex = state.questionIndex(sessionID: sessionId, questionID: questionId) {
+                state.questions.remove(at: questionIndex)
             }
             return state
         }
@@ -2887,12 +3906,16 @@ public final class MachineStore {
         machineIndex: Int,
         machineID: String
     ) {
-        guard let message = machines[machineIndex].questions.first(where: {
-            $0.sessionId == resolution.sessionId && $0.question.id == resolution.questionId
-        }) else { return }
-
-        machines[machineIndex].questions.removeAll {
-            $0.sessionId == resolution.sessionId && $0.question.id == resolution.questionId
+        guard let questionIndex = machines[machineIndex].questionIndex(
+            sessionID: resolution.sessionId,
+            questionID: resolution.questionId
+        ) else { return }
+        let message = machines[machineIndex].questions[questionIndex]
+        while let questionIndex = machines[machineIndex].questionIndex(
+            sessionID: resolution.sessionId,
+            questionID: resolution.questionId
+        ) {
+            machines[machineIndex].questions.remove(at: questionIndex)
         }
         let id = Self.resolvedQuestionID(
             machineID: machineID,
@@ -2977,6 +4000,29 @@ public final class MachineStore {
     }
 }
 
+/// User transcript entries a session's client received, in arrival order. An entry is first seen
+/// once, even when the daemon re-sends it as an update, and retires at most one accepted message.
+private struct UserEntryArrivals {
+    struct Entry {
+        let uuid: String
+        let sequence: Int
+        let text: String
+        let createdAt: Date?
+        var consumed = false
+    }
+
+    static let limit = 256
+    private(set) var count = 0
+    var entries: [Entry] = []
+
+    mutating func note(uuid: String, text: String, createdAt: Date?) {
+        guard !entries.contains(where: { $0.uuid == uuid }) else { return }
+        count += 1
+        entries.append(Entry(uuid: uuid, sequence: count, text: text, createdAt: createdAt))
+        if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
+    }
+}
+
 /// An answer awaiting its receipt, with the machine it was sent to.
 private struct PendingAnswer {
     let machineID: String
@@ -2991,4 +4037,702 @@ private struct ResumeAttempt {
     let parent: MachineEndpoint
     let requestedSessionID: String
     var resolvedSessionID: String?
+}
+
+// MARK: - Account profiles (#1788, ADR 0051 A5)
+
+/// One admission of a route: a reconnect on the same connection is a new admission.
+struct AccountProfileAdmission: Equatable {
+    let generation: UUID
+    let id: UUID
+}
+
+/// The admitted, active machine route a profile lookup or create is bound to. Two values are
+/// equal only for the same machine lifetime, route, connection generation and admission.
+public struct AccountProfileRoute: Sendable, Equatable {
+    public let machineID: String
+    public let endpoint: MachineEndpoint
+    let lifetime: UUID
+    let generation: UUID
+    let admission: UUID
+}
+
+/// Whether a machine can take a profile lookup or a create in a chosen profile right now.
+public enum AccountProfileSupport: Sendable, Equatable {
+    case capable(AccountProfileRoute)
+    /// The admitted route's `hello_ack` lacks `session_profiles`; `message` is `HubSupport`'s.
+    case incapable(message: String)
+    /// No admitted, active route: offline, connecting, or still waiting for its hello.
+    case unavailable
+
+    public var route: AccountProfileRoute? {
+        if case .capable(let route) = self { return route }
+        return nil
+    }
+}
+
+public enum AccountProfileLookupFailure: Sendable, Equatable {
+    /// The request never reached the socket.
+    case notSent
+    /// The connection or its admission changed before the answer arrived.
+    case connectionLost
+    case timedOut
+
+    public var message: String {
+        switch self {
+        case .notSent: AccountProfileCopy.lookupFailed
+        case .connectionLost: AccountProfileCopy.connectionClosed
+        case .timedOut: AccountProfileCopy.lookupTimedOut
+        }
+    }
+}
+
+public enum AccountProfileLookupOutcome: Sendable, Equatable {
+    case response(SessionProfilesResponseMessage)
+    case failed(AccountProfileLookupFailure)
+}
+
+public struct AccountProfileLookupTicket: Sendable, Equatable {
+    public let requestID: String
+    public let route: AccountProfileRoute
+    /// Nil asks about the machine's home directory.
+    public let directory: String?
+}
+
+public enum AccountProfileCreateOutcome: Sendable, Equatable {
+    /// The matching success. The session id is the machine's, when it sent one.
+    case created(sessionID: String?)
+    /// The machine's own refusal text, unescaped; the view escapes it.
+    case refused(String)
+    /// Proven not to have reached the socket; nothing was started.
+    case notSent
+    /// The request may have reached the machine before the connection was lost or the wait ended.
+    case uncertain
+    /// The route changed before sending; nothing was sent.
+    case routeChanged
+}
+
+/// Where a session's profile record came from. Only a census is authoritative.
+public struct SessionProfileRecord: Sendable, Equatable {
+    public enum Source: Sendable, Equatable { case census, createResult, attach }
+    /// Nil when the census lists the session without a profile: the default, or a hidden one.
+    public let profile: SessionProfileRef?
+    public let source: Source
+    /// The route that reported it: the session daemon whose list, hello or create port named it.
+    public let origin: MachineEndpoint
+}
+
+/// Whether a machine shares a profile other than the default, from its lookups. Census, create
+/// and attach evidence is read from `sessionProfileRecords`.
+public struct AccountProfileSharing: Sendable, Equatable {
+    public var byLookup = false
+}
+
+/// What the badge of one session may say, from the machine's current capability and evidence.
+public struct SessionProfileEvidence: Sendable, Equatable {
+    public let capable: Bool
+    public let sharesNondefault: Bool
+    public let profile: SessionProfileRef?
+
+    public init(capable: Bool, sharesNondefault: Bool, profile: SessionProfileRef?) {
+        self.capable = capable
+        self.sharesNondefault = sharesNondefault
+        self.profile = profile
+    }
+
+    public static let hidden = SessionProfileEvidence(capable: false, sharesNondefault: false, profile: nil)
+}
+
+/// Holds an answer that arrives before its caller has installed the request: a send that fails
+/// at once answers synchronously, before the caller has its ticket (#1788).
+@MainActor
+public final class AccountProfileReplyGate<Outcome: Sendable> {
+    private var target: ((Outcome) -> Void)?
+    private var early: Outcome?
+
+    public init() {}
+
+    public func deliver(_ outcome: Outcome) {
+        if let target { target(outcome) } else { early = outcome }
+    }
+
+    public func install(_ target: @escaping (Outcome) -> Void) {
+        self.target = target
+        if let early {
+            self.early = nil
+            target(early)
+        }
+    }
+}
+
+struct PendingAccountProfileLookup {
+    let route: AccountProfileRoute
+    let onResult: @MainActor (AccountProfileLookupOutcome) -> Void
+    let timeout: Task<Void, Never>?
+}
+
+struct PendingAccountProfileCreate {
+    let route: AccountProfileRoute
+    let onResult: @MainActor (AccountProfileCreateOutcome) -> Void
+    let timeout: Task<Void, Never>?
+}
+
+extension MachineStore {
+    /// Whether `machineID` can take a profile lookup or create now, read from the live store:
+    /// the active route must be connected and admitted, and its current `hello_ack` must list
+    /// `session_profiles` (`HubSupport.check`).
+    public func accountProfileSupport(machineID: String) -> AccountProfileSupport {
+        guard let machine = machine(withIdentifier: machineID) else { return .unavailable }
+        let endpoint = machine.endpoint
+        guard machine.status == .connected, let generation = connectionGenerations[endpoint],
+              connections[endpoint] != nil, let admission = profileAdmissions[endpoint],
+              admission.generation == generation, let ack = machine.helloAck
+        else { return .unavailable }
+        let support = HubSupport.check(ack, needs: [HubCapability.sessionProfiles])
+        guard support.isSupported else { return .incapable(message: support.message ?? "") }
+        return .capable(AccountProfileRoute(machineID: machine.id, endpoint: endpoint,
+            lifetime: machine.pairingLifetime, generation: generation, admission: admission.id))
+    }
+
+    /// Whether the machine's latest admitted `hello_ack` lists `session_profiles`. Session surfaces
+    /// show no profile UI without it (ADR 0051 A5, PR #1835).
+    public func sessionProfilesCapable(_ machine: MachineState) -> Bool {
+        machine.helloAck.map { HubSupport.check($0, needs: [HubCapability.sessionProfiles]).isSupported } ?? false
+    }
+
+    /// The evidence a session's profile badge is drawn from. Hidden without the capability.
+    /// Badges read the machine's latest admitted hello and last known census, so an offline
+    /// machine's sessions keep the labels last seen; the picker and a profile create need the
+    /// live, admitted route (`accountProfileSupport`), never this.
+    public func sessionProfileEvidence(machineID: String, sessionID: String) -> SessionProfileEvidence {
+        guard let machine = machine(withIdentifier: machineID), sessionProfilesCapable(machine) else { return .hidden }
+        let key = MachineSessionKey(machineID: machine.id, sessionID: sessionID)
+        return SessionProfileEvidence(capable: true, sharesNondefault: sharesNondefaultProfile(machine),
+            profile: sessionProfileRecords[key]?.profile)
+    }
+
+    /// A profile other than the default is evidenced by a successful lookup, or by any current
+    /// record: a session's census entry, or its create result or attach no census has replaced.
+    public func sharesNondefaultProfile(_ machine: MachineState) -> Bool {
+        if accountProfileSharing[machine.id]?.byLookup == true { return true }
+        return sessionProfileRecords.contains { key, record in
+            key.machineID == machine.id && record.profile.map { $0.id != AccountProfileID.builtInDefault } == true
+        }
+    }
+
+    /// Asks the machine which profiles a device may start a session in, for `directory` (nil is
+    /// the home directory). Nil when the machine cannot take the request now: nothing was sent.
+    /// `onResult` runs once, on the main actor, for the matching reply, a failure or the timeout.
+    @discardableResult
+    public func requestAccountProfiles(
+        machineID: String,
+        directory: String?,
+        onResult: @escaping @MainActor (AccountProfileLookupOutcome) -> Void
+    ) -> AccountProfileLookupTicket? {
+        guard let route = accountProfileSupport(machineID: machineID).route else { return nil }
+        let request = SessionProfilesRequestMessage(id: UUID().uuidString.lowercased(),
+            timestamp: Date().ISO8601Format(), directory: directory)
+        let timeout = profileLookupTimeout
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.finishProfileLookup(request.id, .failed(.timedOut)) }
+        }
+        pendingProfileLookups[request.id] = PendingAccountProfileLookup(route: route, onResult: onResult, timeout: timer)
+        sendProfileFrame(request, on: route) { [weak self] result in
+            switch result {
+            case .handedOff: break
+            case .notInvoked: self?.finishProfileLookup(request.id, .failed(.notSent))
+            // A lookup changes nothing on the machine, so an unknown send is simply lost.
+            case .uncertain: self?.finishProfileLookup(request.id, .failed(.connectionLost))
+            }
+        }
+        return AccountProfileLookupTicket(requestID: request.id, route: route, directory: directory)
+    }
+
+    /// Sends one create in `profileID` on `route`, only while `route` is still the machine's
+    /// current capable route. Never replayed: `onResult` reports the matching reply, the machine's
+    /// refusal, or uncertainty when the request may have reached the machine. Returns the request id.
+    @discardableResult
+    public func createSessionInProfile(
+        _ submission: NewSessionDraft.Submission,
+        profileID: String,
+        route: AccountProfileRoute,
+        onResult: @escaping @MainActor (AccountProfileCreateOutcome) -> Void
+    ) -> String? {
+        guard accountProfileSupport(machineID: route.machineID) == .capable(route) else {
+            onResult(.routeChanged)
+            return nil
+        }
+        let request = CreateSessionRequestMessage(
+            id: UUID().uuidString.lowercased(),
+            timestamp: Date().ISO8601Format(),
+            directory: submission.directory,
+            harness: submission.harness,
+            args: submission.arguments.isEmpty ? nil : submission.arguments,
+            workspace: submission.workspace,
+            profile: profileID
+        )
+        let timeout = profileCreateTimeout
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.finishProfileCreate(request.id, .uncertain) }
+        }
+        pendingProfileCreates[request.id] = PendingAccountProfileCreate(route: route, onResult: onResult, timeout: timer)
+        sendProfileFrame(request, on: route) { [weak self] result in
+            switch result {
+            case .handedOff: break
+            case .notInvoked: self?.finishProfileCreate(request.id, .notSent)
+            case .uncertain: self?.finishProfileCreate(request.id, .uncertain)
+            }
+        }
+        return request.id
+    }
+
+    /// Whether a profile create on this machine may have started a session nobody checked yet.
+    public func profileCreateIsUncertain(machineID: String) -> Bool {
+        guard let machine = machine(withIdentifier: machineID) else { return false }
+        return uncertainProfileCreateMachines.contains(machine.id)
+    }
+
+    /// The person checked the session list: Create is offered again on this machine.
+    public func acknowledgeUncertainProfileCreate(machineID: String) {
+        guard let machine = machine(withIdentifier: machineID) else { return }
+        uncertainProfileCreateMachines.remove(machine.id)
+    }
+
+    func forgetUncertainProfileCreates(machineIDs: Set<String>) {
+        uncertainProfileCreateMachines.subtract(machineIDs)
+        uncertainProfileCreates = uncertainProfileCreates.filter { !machineIDs.contains($0.value.machineID) }
+        uncertainProfileCreateOrder.removeAll { uncertainProfileCreates[$0] == nil }
+    }
+
+    private func sendProfileFrame<T: Encodable & Sendable>(
+        _ message: T,
+        on route: AccountProfileRoute,
+        completion: @escaping @MainActor (RemiConnection.ChatSendResult) -> Void
+    ) {
+        #if DEBUG
+        if let profileFrameSender {
+            guard let data = try? JSONEncoder().encode(message) else { completion(.notInvoked); return }
+            completion(profileFrameSender(data))
+            return
+        }
+        #endif
+        guard let connection = connections[route.endpoint] else { completion(.notInvoked); return }
+        Task {
+            // Bind the send to the socket admitted when the route is checked, as chat does.
+            guard let origin = await connection.chatOrigin(),
+                  connections[route.endpoint] === connection,
+                  accountProfileSupport(machineID: route.machineID) == .capable(route)
+            else {
+                completion(.notInvoked)
+                return
+            }
+            let result = await connection.sendOnce(message, origin: origin)
+            completion(result)
+        }
+    }
+
+    private func finishProfileLookup(_ requestID: String, _ outcome: AccountProfileLookupOutcome) {
+        guard let pending = pendingProfileLookups.removeValue(forKey: requestID) else { return }
+        pending.timeout?.cancel()
+        pending.onResult(outcome)
+    }
+
+    private func finishProfileCreate(_ requestID: String, _ outcome: AccountProfileCreateOutcome) {
+        guard let pending = pendingProfileCreates.removeValue(forKey: requestID) else { return }
+        pending.timeout?.cancel()
+        if outcome == .uncertain {
+            uncertainProfileCreates[requestID] = pending.route
+            uncertainProfileCreateOrder.append(requestID)
+            while uncertainProfileCreateOrder.count > uncertainProfileCreateLimit {
+                uncertainProfileCreates[uncertainProfileCreateOrder.removeFirst()] = nil
+            }
+            uncertainProfileCreateMachines.insert(pending.route.machineID)
+        }
+        pending.onResult(outcome)
+    }
+
+    /// Fails every pending profile request whose route matches: a lookup as lost, a create as
+    /// uncertain, because it may already have reached the machine.
+    func failAccountProfileRequests(where matches: (AccountProfileRoute) -> Bool) {
+        for (id, pending) in pendingProfileLookups where matches(pending.route) {
+            finishProfileLookup(id, .failed(.connectionLost))
+        }
+        for (id, pending) in pendingProfileCreates where matches(pending.route) {
+            finishProfileCreate(id, .uncertain)
+        }
+    }
+
+    func receiveProfileLookupResponse(
+        _ response: SessionProfilesResponseMessage,
+        from endpoint: MachineEndpoint,
+        generation: UUID,
+        machineIndex index: Int,
+        currentParentSocket: Bool
+    ) {
+        // Only the socket the lookup went out on may answer it; anything else is ignored.
+        guard let pending = pendingProfileLookups[response.requestId],
+              pending.route.endpoint == endpoint, pending.route.generation == generation,
+              pending.route.machineID == machines[index].id
+        else { return }
+        guard currentParentSocket, accountProfileSupport(machineID: pending.route.machineID) == .capable(pending.route) else {
+            finishProfileLookup(response.requestId, .failed(.connectionLost))
+            return
+        }
+        // A refusal is no evidence either way; within one admission a lookup's evidence stays.
+        if response.offersNondefaultProfile {
+            accountProfileSharing[machines[index].id, default: AccountProfileSharing()].byLookup = true
+        }
+        finishProfileLookup(response.requestId, .response(response))
+    }
+
+    /// Handles a create reply that answers a profile create. False when it answers none, so the
+    /// legacy path handles it as before.
+    func receiveProfileCreateResponse(
+        _ response: CreateSessionResponseMessage,
+        from endpoint: MachineEndpoint,
+        generation: UUID,
+        parent: MachineEndpoint,
+        machineIndex index: Int,
+        currentParentSocket: Bool
+    ) -> Bool {
+        if let route = uncertainProfileCreates[response.requestId], route.endpoint == endpoint,
+           route.generation == generation, route.machineID == machines[index].id {
+            // A late reply to a create already reported uncertain: the session list shows the
+            // outcome; the sheet is not told again and no banner is raised.
+            uncertainProfileCreates[response.requestId] = nil
+            uncertainProfileCreateOrder.removeAll { $0 == response.requestId }
+            if response.success, currentParentSocket {
+                applyCreateSuccess(response, parent: parent)
+                if let sessionID = response.sessionId, let profile = response.profile {
+                    noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult,
+                        origin: createdOrigin(response, parent: parent))
+                }
+            }
+            return true
+        }
+        guard let pending = pendingProfileCreates[response.requestId],
+              pending.route.endpoint == endpoint, pending.route.generation == generation,
+              pending.route.machineID == machines[index].id
+        else { return false }
+        guard currentParentSocket, accountProfileSupport(machineID: pending.route.machineID) == .capable(pending.route) else {
+            finishProfileCreate(response.requestId, .uncertain)
+            return true
+        }
+        if response.success {
+            applyCreateSuccess(response, parent: parent)
+            if let sessionID = response.sessionId, let profile = response.profile {
+                noteSessionProfile(profile, machineIndex: index, sessionID: sessionID, source: .createResult,
+                    origin: createdOrigin(response, parent: parent))
+            }
+            finishProfileCreate(response.requestId, .created(sessionID: response.sessionId))
+        } else {
+            // Shown in the sheet, not as a second, global banner.
+            finishProfileCreate(response.requestId, .refused(response.error ?? AccountProfileCopy.genericRefusal))
+        }
+        return true
+    }
+
+    /// Records a session's profile from its attach or create result, unless a census has listed
+    /// that session: a census is authoritative, and a late or cached ref never overrides it.
+    func noteSessionProfile(_ profile: SessionProfileRef, machineIndex index: Int, sessionID: String,
+                            source: SessionProfileRecord.Source = .attach, origin: MachineEndpoint) {
+        let key = MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)
+        if sessionProfileRecords[key]?.source == .census { return }
+        sessionProfileRecords[key] = SessionProfileRecord(profile: profile, source: source, origin: origin)
+    }
+
+    /// Drops every record a route reported, when that route's session daemon has gone.
+    func forgetSessionProfiles(from endpoint: MachineEndpoint, machineIndex index: Int) {
+        let machineID = machines[index].id
+        sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != machineID || $0.value.origin != endpoint }
+    }
+
+    /// The session daemon a create result names: the child on the returned port, or the parent
+    /// itself (a relay, or a daemon that runs the session).
+    private func createdOrigin(_ response: CreateSessionResponseMessage, parent: MachineEndpoint) -> MachineEndpoint {
+        guard parent.relayPin == nil, let port = response.port, port != parent.port else { return parent }
+        return parent.sessionChild(port: port)
+    }
+
+    /// A route's own list replaces the record of each daemon session it lists, an absent ref
+    /// included. A transcript-only entry never replaces a record, since another daemon may own it.
+    func applyProfileCensus(_ sessions: [DiscoverableSession], from endpoint: MachineEndpoint, machineIndex index: Int) {
+        let machineID = machines[index].id
+        let listed = Set(sessions.map(\.sessionId))
+        // A record this route reported (census, create or attach) goes once it stops listing it.
+        sessionProfileRecords = sessionProfileRecords.filter { key, record in
+            key.machineID != machineID || record.origin != endpoint || listed.contains(key.sessionID)
+        }
+        for session in sessions {
+            let key = MachineSessionKey(machineID: machineID, sessionID: session.sessionId)
+            if session.source != "daemon", sessionProfileRecords[key] != nil { continue }
+            sessionProfileRecords[key] = SessionProfileRecord(profile: session.profile, source: .census, origin: endpoint)
+        }
+    }
+}
+
+/// Copy shared by the profile picker, the create flow and the read-only list (web PR #1835).
+public enum AccountProfileCopy {
+    public static let genericRefusal = "The machine refused this request."
+    public static let chooseRequired = "Choose a profile first."
+    public static let lookupFailed = "Unable to load profiles from this machine."
+    public static let connectionClosed = "The connection to this machine closed. Try again."
+    public static let lookupTimedOut = "This machine did not answer in time. Try again."
+    public static let uncertainCreate = "The connection was lost after the request was sent, so the machine may have started this session. Check the session list before you try again."
+    public static let notSent = "The request could not be sent. Nothing was started. Try again."
+    public static let routeChanged = "The connection to this machine changed. The profile is being checked again; try again when it is ready."
+    public static let defaultSignIn = "Default sign-in"
+    public static let changedNote = "This profile's settings changed after the session started; the session keeps the settings it started with"
+    public static let guideTitle = "How a new session picks a profile"
+    public static let guideURL = URL(string: "https://docs.yooz.live/tools/remi/guides/profiles#how-a-new-session-picks-a-profile")!
+}
+
+// MARK: - Secure direct profiles (#1641)
+
+extension MachineStore {
+    /// Reads the secure profile file and adds its entries before any of them is dialed. A file
+    /// that is torn, foreign, duplicated or conflicting is left as it is and nothing secure is
+    /// dialed or saved; `secureProfileIssue` says so. Call it at launch and again whenever the
+    /// scene becomes active or protected data becomes available: a failed read is retried, an
+    /// unsaved change is saved, and after another process wrote the file it is read again without
+    /// restoring anything forgotten in this session.
+    public func reconcileSecureProfiles(from store: SecureDirectProfileStore) {
+        guard !secureProfilesReconciled else {
+            if secureSaveDirty { persistSecureProfiles() }
+            return
+        }
+        let snapshot: SecureDirectProfileSnapshot
+        do {
+            snapshot = try store.load()
+        } catch {
+            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            secureProfileRecoveryAvailable = SecureDirectProfileStore.needsPersonToResolve(error)
+            return
+        }
+        secureProfileRecoveryAvailable = false
+        // Three-way merge after another writer, field by field against this session's last save.
+        let base = lastSavedSecureRecords ?? []
+        let current = secureProfileRecords
+        secureProfileStore = store
+        secureRevision = snapshot.revision
+        secureIncarnationFloor = max(secureIncarnationFloor, snapshot.incarnationFloor)
+        lastSavedSecureRecords = snapshot.profiles
+        secureProfileIssue = nil
+        secureProfilesReconciled = true
+        let fileIDs = Set(snapshot.profiles.map(\.identity.id))
+        // M1: an entry this session saved and has not changed since, now missing from the file,
+        // was forgotten by the other writer. It is forgotten here too, never written back.
+        for mine in current where !fileIDs.contains(mine.identity.id) && base.contains(mine) {
+            if let endpoint = machines.first(where: { $0.secureProfile?.id == mine.identity.id })?.endpoint {
+                removeMachine(endpoint)
+            }
+        }
+        for record in snapshot.profiles {
+            let endpoint = record.endpoint
+            if forgottenSecureProfiles.contains(record.identity.id) { secureSaveDirty = true; continue }
+            if let index = machines.firstIndex(where: { $0.secureProfile?.id == record.identity.id }) {
+                let mine = current.first { $0.identity == record.identity }
+                let old = base.first { $0.identity == record.identity }
+                if mine?.displayName == old?.displayName, mine?.displayName != record.displayName {
+                    machines[index].usesConfiguredDisplayName = record.displayName != nil
+                    machines[index].displayName = record.displayName ?? machines[index].endpoint.displayAddress
+                }
+                if mine?.connectionPreference == old?.connectionPreference,
+                   machines[index].connectionPreference != record.connectionPreference {
+                    setConnectionPreference(record.connectionPreference, for: machines[index].endpoint)
+                }
+                // M2: an authenticated machine key is never dropped or replaced by a merge.
+                switch (mine?.machinePublicKey, record.machinePublicKey) {
+                case (nil, let file?):
+                    if let key = Data(base64Encoded: file) { machines[index].bindAuthenticatedPublicKey(key) }
+                case (let here?, let file?) where here != file:
+                    holdSecureConflict(machineIndex: index, reason: SecureDirectProfileStore.keyConflictMessage(machines[index].displayName))
+                default: break
+                }
+                continue
+            }
+            // A record new to this session must not duplicate a current entry's address or key.
+            if let index = machines.firstIndex(where: { machine in
+                guard machine.isSecureProfile, let route = machine.routes.first else { return false }
+                let key = machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString()
+                return route.pairingAddressIdentity == endpoint.pairingAddressIdentity
+                    || (key != nil && key == record.machinePublicKey)
+            }) {
+                holdSecureConflict(machineIndex: index, reason: SecureDirectProfileStore.collisionMessage(machines[index].displayName))
+                continue
+            }
+            guard machineIndex(containing: endpoint) == nil else { continue }
+            var state = MachineState(endpoint: endpoint, displayName: record.displayName ?? endpoint.displayAddress,
+                configuredDisplayName: record.displayName != nil)
+            state.secureProfile = record.identity
+            state.connectionPreference = record.connectionPreference
+            if let encoded = record.machinePublicKey, let key = Data(base64Encoded: encoded) {
+                state.bindAuthenticatedPublicKey(key)
+            }
+            machines.append(state)
+            if running { startPermittedRoutes(machineIndex: machines.count - 1) }
+        }
+        if !secureConflicts.isEmpty {
+            secureProfileIssue = secureConflictIssue
+        } else if secureSaveDirty || secureProfileRecords != snapshot.profiles {
+            persistSecureProfiles()
+        }
+    }
+
+    /// A conflict between this session and the file: the entry is stopped (nothing is dialed for
+    /// it), no save runs, and the file is left as the other writer wrote it until the person
+    /// Forgets the entry here (#1641).
+    private func holdSecureConflict(machineIndex index: Int, reason: String) {
+        guard let id = machines[index].secureProfile?.id else { return }
+        secureConflicts.insert(id)
+        secureConflictIssue = reason
+        failClosed(machines[index].endpoint, machineIndex: index, reason: reason)
+        machines[index].configurationIssue = reason
+        secureProfileIssue = reason
+    }
+
+    /// The person's explicit recovery from an unreadable secure file: it is moved aside unchanged
+    /// and Remi starts with no secure entries. Returns false when nothing was moved.
+    @discardableResult
+    public func setAsideUnreadableSecureProfiles(from store: SecureDirectProfileStore) -> Bool {
+        guard !secureProfilesReconciled, secureProfileRecoveryAvailable else { return false }
+        do {
+            try store.setAsideUnreadable()
+        } catch {
+            secureProfileIssue = SecureDirectProfileStore.message(for: error)
+            return false
+        }
+        secureProfileRecoveryAvailable = false
+        secureProfileIssue = nil
+        reconcileSecureProfiles(from: store)
+        return secureProfilesReconciled
+    }
+
+    func nextSecureIncarnation() -> UInt64 {
+        secureIncarnationFloor += 1
+        return secureIncarnationFloor
+    }
+
+    /// What the secure file should hold now. Observe it to save changes, as the legacy profiles are.
+    public var secureProfileRecords: [SecureDirectProfileRecord] {
+        machines.compactMap { machine in
+            guard let identity = machine.secureProfile, let route = machine.routes.first, route.secure else { return nil }
+            let name = machine.usesConfiguredDisplayName && !machine.displayName.isEmpty
+                && machine.displayName.utf8.count <= 256 ? machine.displayName : nil
+            // The file keeps the wire's standard base64; the store's durable form is base64url.
+            let key = machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString()
+            return SecureDirectProfileRecord(identity: identity, host: route.host, port: route.port, displayName: name,
+                connectionPreference: machine.connectionPreference, machinePublicKey: key)
+        }
+    }
+
+    /// Commits the secure records when they changed. A newer file written elsewhere is never
+    /// overwritten: the store stops saving and reports the conflict.
+    @discardableResult
+    public func persistSecureProfiles() -> Bool {
+        if !secureProfilesReconciled, secureReloadAfterConflict, let store = secureProfileStore {
+            // The conflicting entry was forgotten: read the file again and save what remains.
+            secureReloadAfterConflict = false
+            reconcileSecureProfiles(from: store)
+            return secureProfilesReconciled && !secureSaveDirty
+        }
+        guard secureProfilesReconciled, let store = secureProfileStore else { return false }
+        guard secureConflicts.isEmpty else {
+            secureSaveDirty = true
+            secureProfileIssue = secureConflictIssue
+            return false
+        }
+        let records = secureProfileRecords
+        if records == lastSavedSecureRecords { secureSaveDirty = false; return true }
+        do {
+            let saved = try store.save(records, incarnationFloor: secureIncarnationFloor, expectedRevision: secureRevision)
+            secureRevision = saved.revision
+            lastSavedSecureRecords = records
+            secureSaveDirty = false
+            secureProfileIssue = nil
+            return true
+        } catch SecureDirectProfileStore.Failure.staleRevision {
+            secureSaveDirty = true
+            secureProfilesReconciled = false
+            secureProfileIssue = SecureDirectProfileStore.saveMessage(for: SecureDirectProfileStore.Failure.staleRevision)
+            return false
+        } catch {
+            secureSaveDirty = true
+            secureProfileIssue = SecureDirectProfileStore.saveMessage(for: error)
+            return false
+        }
+    }
+
+    func refuseDuplicateSecureProfile(machineIndex index: Int, parent: MachineEndpoint) {
+        failClosed(parent, machineIndex: index, reason: SecureDirectProfileStore.duplicateMessage)
+        machines[index].configurationIssue = SecureDirectProfileStore.duplicateMessage
+        latestOperationError = SecureDirectProfileStore.duplicateMessage
+        if let id = machines[index].secureProfile?.id {
+            secureDuplicateNotice = (SecureDirectProfileStore.duplicateMessage, [id])
+        }
+    }
+
+    /// The refusal for adding `endpoint` as a secure entry when its address, after
+    /// normalization (case, IPv6 spelling, IPv4-mapped form, never DNS), is already saved as a
+    /// secure entry; nil when it may be added. The Add sheet checks it before submitting.
+    public func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        guard endpoint.secure, let existing = machines.first(where: { machine in
+            machine.isSecureProfile && machine.routes.contains { $0.pairingAddressIdentity == endpoint.pairingAddressIdentity }
+        }) else { return nil }
+        return SecureDirectProfileStore.duplicateAddressMessage(existing.displayName)
+    }
+
+    /// Owned tests run their TLS fixture on loopback with an owned CA; only they may dial it.
+    private var ownedLoopbackFixture: Bool {
+        #if DEBUG
+        ownedTestSession != nil || ownedLoopbackDialControl
+        #else
+        false
+        #endif
+    }
+
+    /// Admits one session on a secure profile, or says why it cannot be. It enables nothing.
+    public func secureDirectAdmission(machineID: String, sessionID: String) -> Result<SecureDirectAdmission, SecureDirectIneligibility> {
+        guard let observed = secureObservation(machineID: machineID, sessionID: sessionID) else { return .failure(.profileChanged) }
+        return SecureDirectAdmissionDecision.evaluate(observed)
+    }
+
+    /// Nil while the admission still holds on the same profile, sockets and key; the reason otherwise.
+    public func revalidateSecureDirectAdmission(_ admission: SecureDirectAdmission) -> SecureDirectIneligibility? {
+        switch secureDirectAdmission(machineID: admission.machineID, sessionID: admission.sessionID) {
+        case .failure(let reason): return reason
+        case .success(let current): return current == admission ? nil : .replaced
+        }
+    }
+
+    private func secureObservation(machineID: String, sessionID: String) -> SecureDirectObservation? {
+        guard let machine = machines.first(where: { $0.id == machineID }) else { return nil }
+        func socket(_ endpoint: MachineEndpoint) -> SecureDirectObservation.Socket? {
+            guard let generation = connectionGenerations[endpoint], let connection = connections[endpoint] else { return nil }
+            let (epoch, admission) = connection.directParentHelloFence.snapshot()
+            guard case .admitted(let key) = admission else {
+                return .init(endpoint: endpoint, generation: generation, epoch: epoch, admittedKey: nil)
+            }
+            return .init(endpoint: endpoint, generation: generation, epoch: epoch, admittedKey: key)
+        }
+        let root = machine.endpoint
+        let rootSocket = parentByConnection[root] == root && machine.status == .connected ? socket(root) : nil
+        let child = routeBySession[MachineSessionKey(machineID: machine.id, sessionID: sessionID)]
+        let owner = child.flatMap { directChildOwners[$0] }
+        var observation = SecureDirectObservation(profile: machine.secureProfile, machineID: machine.id, sessionID: sessionID,
+            lifetime: machine.pairingLifetime, configurationIssue: machine.configurationIssue != nil,
+            savedKey: machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) },
+            root: rootSocket, child: child.flatMap { parentByConnection[$0] == root ? socket($0) : nil },
+            childParent: owner?.parent, childParentGeneration: owner?.parentGeneration, childExpectedKey: owner?.key,
+            fixtureTrust: false)
+        #if DEBUG
+        observation.fixtureTrust = ownedTestSession != nil && !ownedSecureFixtureAdmissionControl
+        observation.loopbackPermittedForOwnedFixture = ownedSecureFixtureAdmissionControl
+        #endif
+        return observation
+    }
 }

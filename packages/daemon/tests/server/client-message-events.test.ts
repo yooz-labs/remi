@@ -38,6 +38,13 @@ const GOLDEN_KEYS = [
   'onBulletExpandRequest',
   'onSessionListRequest',
   'onRecentRepositoriesRequest',
+  'onSessionProfilesRequest',
+  'onProfileStatusRequest',
+  'onProfileCheckRequest',
+  'onProfileSettingsRequest',
+  'onProfileGuideRequest',
+  'onProfileUsageRequest',
+  'onProfileUsageRefreshRequest',
   'onTranscriptLoadRequest',
   'onCreateSessionRequest',
   'onTerminalResize',
@@ -95,9 +102,9 @@ test('the file download semantic event crosses the actual generic pick/bind forw
 });
 
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 22 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(22);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(22);
+  test('has exactly 29 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(29);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(29);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {

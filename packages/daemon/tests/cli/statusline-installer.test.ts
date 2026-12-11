@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { StatusWriter } from '../../src/cli/status-writer.ts';
 import { buildStatuslineScript, installStatusLine } from '../../src/cli/statusline-installer.ts';
 
 describe('buildStatuslineScript', () => {
@@ -51,6 +53,105 @@ describe('buildStatuslineScript', () => {
     // legacy fallback stays for pre-#755 status files
     expect(script).toContain('client(s)');
   });
+});
+
+test('generated script renders safe literal profile labels', () => {
+  expect(
+    spawnSync('/bin/bash', ['-c', 'command -v jq'], {
+      env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
+    }).status,
+  ).toBe(0);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-display-'));
+  try {
+    const script = path.join(dir, 'statusline.sh');
+    fs.writeFileSync(script, buildStatuslineScript(dir));
+    const marker = path.join(dir, 'marker');
+    const base = 'remi:19999 remi:dev | no clients | thinking | [Opus] 42% context';
+    const status: Record<string, unknown> = {
+      pid: process.pid,
+      connections: 0,
+      sessionStatus: 'thinking',
+      repo: 'remi',
+      branch: 'dev',
+    };
+    const run = (label: unknown, suppressed = false) => {
+      status['profileLabel'] = label;
+      fs.writeFileSync(path.join(dir, 'status-19999.json'), JSON.stringify(status));
+      const result = spawnSync('/bin/bash', [script], {
+        input: JSON.stringify({
+          model: { display_name: 'Opus' },
+          context_window: { used_percentage: 42 },
+        }),
+        encoding: 'utf8',
+        cwd: dir,
+        env: {
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          REMI_PORT: '19999',
+          REMI_STATUS_BAR: suppressed ? '1' : '0',
+          HOME: dir,
+        },
+      });
+      expect(result.status).toBe(0);
+      return result.stdout;
+    };
+    expect(run('Day job')).toBe(`${base} | profile:Day job\n`);
+    expect(run(undefined)).toBe(`${base}\n`);
+    expect(run('Day job', true)).toBe('[Opus] 42% context\n');
+    expect(run(42)).toBe(`${base}\n`);
+    expect(run('\x1b\t\u202e')).toBe(`${base}\n`);
+    expect(run(`${'a'.repeat(63)}\x1b😀z\u2028`)).toBe(`${base} | profile:${'a'.repeat(63)}😀\n`);
+    status['repo'] = '';
+    status['branch'] = '';
+    expect(run('Day job')).toBe(
+      'remi:19999 | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['branch'] = 'dev';
+    expect(run('Day job')).toBe(
+      'remi:19999 dev | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['repo'] = 're\x1fmi\tname';
+    status['branch'] = 'd\x1fe\x1bv\x85';
+    expect(run('Day job')).toBe(
+      'remi:19999 reminame:dev | no clients | thinking | [Opus] 42% context | profile:Day job\n',
+    );
+    status['repo'] = 'remi';
+    status['branch'] = 'dev';
+    const writer = new StatusWriter(
+      {
+        pid: process.pid,
+        connections: 0,
+        sessionStatus: 'thinking',
+        adapters: [],
+        wsPort: 19999,
+        sessionId: null,
+        repo: 'remi',
+        branch: 'dev',
+      },
+      {
+        getTargetFile: () => path.join(dir, 'status-19999.json'),
+        isEnabled: () => true,
+        writeLog: () => {},
+      },
+    );
+    writer.update({ profileLabel: 'Work \ud83d' });
+    writer.flush();
+    const result = spawnSync('/bin/bash', [script], {
+      input: JSON.stringify({
+        model: { display_name: 'Opus' },
+        context_window: { used_percentage: 42 },
+      }),
+      encoding: 'utf8',
+      cwd: dir,
+      env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', REMI_PORT: '19999', HOME: dir },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(`${base} | profile:Work \n`);
+    const literal = `quote'" $HOME \`touch marker\` % \\literal`;
+    expect(run(literal)).toBe(`${base} | profile:${literal}\n`);
+    expect(fs.existsSync(marker)).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe('installStatusLine', () => {

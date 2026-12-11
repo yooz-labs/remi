@@ -33,6 +33,8 @@ export type {
   SessionSource,
   DiscoverableSessionStatus,
   DiscoverableSession,
+  ProfileLimitWait,
+  SessionProfileRef,
   MachineDescriptor,
   SessionGitWorkspace,
 } from './types.ts';
@@ -76,6 +78,8 @@ export type {
   StructuredAgentOutputMessage,
   UserInputMessage,
   AckMessage,
+  UserInputResultMessage,
+  UserInputResultOutcome,
   EditMessage,
   QuestionMessage,
   AnswerMessage,
@@ -95,6 +99,36 @@ export type {
   SessionListRequestMessage,
   RecentRepositoriesRequestMessage,
   RecentRepositoriesResponseMessage,
+  SessionProfilesRequestMessage,
+  SessionProfilesResponseMessage,
+  ProfileLoginState,
+  ProfileLoginSource,
+  ProfileLoginReason,
+  ProfileStatusHarness,
+  ProfileStatusEntry,
+  ProfileStatusRefusal,
+  ProfileStatusRequestMessage,
+  ProfileCheckRequestMessage,
+  ProfileStatusResponseMessage,
+  ProfileSettingsHarness,
+  ProfileSettingsClaudeRules,
+  ProfileSettingsCodexRules,
+  ProfileSettingsRules,
+  ProfileSettingsRulesError,
+  ProfileSettingsRequestMessage,
+  ProfileSettingsResponseMessage,
+  ProfileGuideAction,
+  ProfileGuideStep,
+  ProfileGuideRefusal,
+  ProfileGuideRequestMessage,
+  ProfileGuideResponseMessage,
+  ProfileUsageOutcome,
+  ProfileUsageRequestMessage,
+  ProfileUsageRefreshRequestMessage,
+  ProfileUsageResponseMessage,
+  ProfileUsageRow,
+  ProfileUsageUpdateMessage,
+  ProfileUsageWindow,
   RecentRepository,
   SessionListResponseMessage,
   TranscriptContentMessage,
@@ -149,6 +183,11 @@ export {
   createStructuredAgentOutput,
   createUserInput,
   createAck,
+  createUserInputResult,
+  hasUniqueRootType,
+  sanitizeClientCapabilities,
+  MAX_CLIENT_CAPABILITIES,
+  MAX_CLIENT_CAPABILITY_LENGTH,
   createEdit,
   createPing,
   createPong,
@@ -173,6 +212,18 @@ export {
   createSessionListResponse,
   createRecentRepositoriesRequest,
   createRecentRepositoriesResponse,
+  createSessionProfilesRequest,
+  createProfileStatusRequest,
+  createProfileCheckRequest,
+  createProfileStatusResponse,
+  createProfileSettingsRequest,
+  createProfileSettingsResponse,
+  createProfileGuideRequest,
+  createProfileGuideResponse,
+  createProfileUsageRequest,
+  createProfileUsageRefreshRequest,
+  PROFILE_USAGE_OUTCOMES,
+  createSessionProfilesResponse,
   createTranscriptContent,
   createTranscriptLoadRequest,
   createTranscriptLoadComplete,
@@ -293,7 +344,12 @@ export {
 } from './pairing.ts';
 // The protocol version and capabilities on hello_ack (#1237, ADR 0035)
 export type { HubSupport, HubSupportAck } from './protocol-version.ts';
-export { hubSupport, PROTOCOL_CAPABILITIES, PROTOCOL_VERSION } from './protocol-version.ts';
+export {
+  CHAT_ACCEPTANCE_CAPABILITY,
+  hubSupport,
+  PROTOCOL_CAPABILITIES,
+  PROTOCOL_VERSION,
+} from './protocol-version.ts';
 
 // Ed25519 admission defense shared by direct auth and relay (#873).
 export { isSmallOrderPublicKey } from './ed25519-public-key.ts';
@@ -344,3 +400,6 @@ export {
   decodeTerminalViewFrame,
   encodeTerminalViewFrame,
 } from './terminal-view.ts';
+
+export { PROFILE_EMAIL_REFUSAL, validateProfileLabel } from './profile-label.ts';
+export { PROFILE_PATH_MARKER, replaceLocalPaths } from './profile-paths.ts';

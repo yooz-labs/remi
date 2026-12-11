@@ -190,8 +190,11 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let isResuming: Bool
     public let resumeIdentity: String?
     public let resumeError: String?
+    /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
+    public let profileBadge: RemiSessionProfileBadge?
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil) {
+        self.profileBadge = profileBadge
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID
@@ -215,8 +218,66 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     }
 }
 
+/// What a session shows of its profile (ADR 0051 A5, A14), from `SessionProfileEvidence`.
+/// One presentation for every row, tile and header on iPhone, iPad and Mac. Text only: a
+/// profile never gets a color, because the one accent means "needs you".
+public struct RemiSessionProfileBadge: Sendable, Equatable {
+    /// The row and Board tile badge; nil while the machine shares only the default (Q3).
+    public let rowText: String?
+    /// The session header's text: the label, or "Default sign-in".
+    public let headerText: String
+    /// "Profile Work", or "Profile Work, removed".
+    public let accessibilityLabel: String
+    /// The A5 note when the profile's settings changed after the session started.
+    public let changedNote: String?
+
+    /// Nil when the machine lacks `session_profiles`: no profile UI on session surfaces.
+    public init?(evidence: SessionProfileEvidence) {
+        guard evidence.capable else { return nil }
+        let label: String
+        let removed: Bool
+        if let profile = evidence.profile {
+            label = Self.oneLine(profile.label)
+            removed = profile.state == .removed
+            changedNote = profile.state == .changed ? AccountProfileCopy.changedNote : nil
+        } else {
+            // A census entry without a ref is the default or a hidden profile; neither is named.
+            label = AccountProfileCopy.defaultSignIn
+            removed = false
+            changedNote = nil
+        }
+        let shown = removed ? "\(label) (removed)" : label
+        headerText = shown
+        rowText = evidence.sharesNondefault ? shown : nil
+        accessibilityLabel = removed ? "Profile \(label), removed" : "Profile \(label)"
+    }
+
+    /// Escaped for display, newlines and tabs included, since a badge is one line.
+    public static func oneLine(_ text: String) -> String {
+        RemiDisplayText.escape(text)
+            .replacingOccurrences(of: "\n", with: "\\u000A")
+            .replacingOccurrences(of: "\t", with: "\\u0009")
+    }
+}
+
 public enum RemiMachineReachability: Sendable, Equatable { case connected, connecting, unreachable, waitingForApproval }
-public enum RemiTransport: String, Sendable, Equatable { case local, direct, relay }
+public enum RemiTransport: String, Sendable, Equatable {
+    case local, direct, relay
+    /// A separately saved secure (WSS) entry (#1641): only `wss://`, with normal OS certificate checks.
+    case secure
+
+    /// How a phone machine row labels its entry. A secure entry is never shown as plain direct.
+    public static func of(_ machine: MachineState) -> RemiTransport {
+        if machine.isSecureProfile { return .secure }
+        if machine.endpoint.relayPin != nil { return .relay }
+        return machine.endpoint.host == "127.0.0.1" ? .local : .direct
+    }
+
+    /// The short label a machine row shows.
+    public var badgeTitle: String {
+        self == .secure ? "Secure (WSS)" : rawValue.uppercased()
+    }
+}
 
 public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
     public let id: String
@@ -251,24 +312,36 @@ public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
     }
 }
 
-/// A local delivery outcome. None of these states proves harness acceptance (#1710).
+/// A local delivery outcome. Only `accepted` proves harness acceptance (#1818), and it is never
+/// shown: an accepted message leaves the pending list because the transcript shows it. Every
+/// other state is the best the app knows, and none of them proves acceptance (#1710).
 public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
-    case sending, handedOff, refused, uncertain
+    case sending, handedOff, awaitingAgent, accepted, refused, uncertain
     public static let retentionNotice = "Available while Remi is running; copy before closing."
 
-    public init(delivery: OutgoingMessage.Delivery) {
+    public init(delivery: OutgoingMessage.Delivery, awaitsAcceptance: Bool = false) {
         self = switch delivery {
         case .sending: .sending
-        case .handedOff: .handedOff
+        // A daemon that lists chat_acceptance is expected to report Claude's answer, so the
+        // unconfirmed message is in progress, not a warning. Without it, or after the wait, the
+        // warning copy stays (#1818).
+        case .handedOff: awaitsAcceptance ? .awaitingAgent : .handedOff
+        case .accepted: .accepted
         case .refused: .refused
         case .uncertain: .uncertain
         }
+    }
+
+    public init(message: OutgoingMessage) {
+        self.init(delivery: message.delivery, awaitsAcceptance: message.awaitsAcceptance)
     }
 
     public var title: String {
         switch self {
         case .sending: "Sending"
         case .handedOff: "Handed to connection"
+        case .awaitingAgent: "Sending to agent"
+        case .accepted: "Accepted by agent"
         case .refused: "Message refused"
         case .uncertain: "Delivery uncertain"
         }
@@ -278,9 +351,21 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         switch self {
         case .sending: "Waiting for the connection."
         case .handedOff: "Agent acceptance is unconfirmed. Check the session before sending again."
+        case .awaitingAgent: "Waiting for Claude to confirm it took the message."
+        case .accepted: "Claude confirmed it took this message."
         case .refused: "The daemon refused this input. Inspect the terminal or waiting prompt before sending again."
         case .uncertain: "Some or all input may have arrived. Inspect the terminal and conversation before sending again."
         }
+    }
+}
+
+extension RemiTranscriptEntry {
+    /// A message you sent, as the conversation draws it. One Claude accepted is an ordinary sent
+    /// bubble (#1818); every other state is pending, with what is known about it.
+    public init(outgoing message: OutgoingMessage) {
+        self = message.delivery == .accepted
+            ? .user(id: message.presentationID, text: message.content)
+            : .pending(id: message.presentationID, text: message.content, state: RemiOutgoingState(message: message))
     }
 }
 

@@ -34,6 +34,10 @@ struct MacLiveRootView: View {
     @State private var pairingAttemptID: UUID?
     @State private var pendingMachineRemoval: MachineState?
     @State private var notificationRouter = MacNotificationRouter.shared
+    @State private var notificationPermission = MacNotificationPermission.shared
+    @State private var dismissedNotificationPermission = false
+    @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
+    @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
     @State private var notificationDestination: RemiNavigationDestination?
     @State private var pendingResume: ResumeSessionKey?
     @State private var relayNotifications = NativeRelayNotifications.shared
@@ -192,7 +196,11 @@ struct MacLiveRootView: View {
                                     sessionId: session.id,
                                     questionId: questionId,
                                     answer: value,
-                                    claudeSessionId: rawQuestion(id: questionId)?.claudeSessionId
+                                    claudeSessionId: rawQuestion(
+                                        machineID: session.machineID,
+                                        sessionID: session.id,
+                                        questionID: questionId
+                                    )?.claudeSessionId
                                 )
                             },
                             onSubmit: { questionId, selections in
@@ -201,7 +209,11 @@ struct MacLiveRootView: View {
                                     sessionId: session.id,
                                     questionId: questionId,
                                     answer: "",
-                                    claudeSessionId: rawQuestion(id: questionId)?.claudeSessionId,
+                                    claudeSessionId: rawQuestion(
+                                        machineID: session.machineID,
+                                        sessionID: session.id,
+                                        questionID: questionId
+                                    )?.claudeSessionId,
                                     selections: selections.compactMap { selection in
                                         guard let questionIndex = Int(selection.stepID) else { return nil }
                                         return AnswerSelection(
@@ -218,7 +230,11 @@ struct MacLiveRootView: View {
                                     sessionId: session.id,
                                     questionId: questionId,
                                     answer: "",
-                                    claudeSessionId: rawQuestion(id: questionId)?.claudeSessionId,
+                                    claudeSessionId: rawQuestion(
+                                        machineID: session.machineID,
+                                        sessionID: session.id,
+                                        questionID: questionId
+                                    )?.claudeSessionId,
                                     cancel: true
                                 )
                             },
@@ -269,6 +285,7 @@ struct MacLiveRootView: View {
         // Split columns can paint beneath a root safe-area inset on Mac (#1141).
         VStack(spacing: 0) {
             feedbackBanner
+            notificationPermissionBanner
             if store.outgoingCount > 0 {
                 HStack {
                     Spacer()
@@ -283,6 +300,7 @@ struct MacLiveRootView: View {
         .task {
             restoreColumnLayout()
             reconcileNavigation()
+            await notificationPermission.refresh()
         }
         .task(id: GraceWindow(connectedAt: connectedAt, tick: graceTick)) {
             let now = Date()
@@ -335,7 +353,8 @@ struct MacLiveRootView: View {
             pruneDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { flushDrafts() }
+            if phase == .active { Task { await notificationPermission.refresh() } }
+            else { flushDrafts() }
         }
         // Command-Q may end the process without scenePhase leaving active.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
@@ -440,7 +459,8 @@ struct MacLiveRootView: View {
                 machines: sessionCreationMachines,
                 recentRepositories: store.recentRepositoriesByMachine,
                 preferredMachineID: newSessionMachineID,
-                preferredRepository: newSessionRepository
+                preferredRepository: newSessionRepository,
+                store: store
             ) { endpoint, directory, harness, args, workspace in
                 store.createSession(
                     on: endpoint,
@@ -471,6 +491,20 @@ struct MacLiveRootView: View {
             Button("Cancel", role: .cancel) { pendingMachineRemoval = nil }
         } message: {
             Text("Remi will forget this endpoint and its cached conversations on this Mac. Sessions on the machine keep running.")
+        }
+    }
+
+    @ViewBuilder private var notificationPermissionBanner: some View {
+        if !dismissedNotificationPermission, questionNotifications || turnCompleteNotifications,
+           notificationPermission.access == .notDetermined || notificationPermission.access == .denied {
+            MacNotificationPermissionBanner(
+                denied: notificationPermission.access == .denied,
+                onEnable: {
+                    if notificationPermission.access == .denied { notificationPermission.openSystemSettings() }
+                    else { Task { await notificationPermission.request() } }
+                },
+                onDismiss: { dismissedNotificationPermission = true }
+            )
         }
     }
 
@@ -627,8 +661,7 @@ struct MacLiveRootView: View {
     }
 
     private func rawQuestion(machineID: String, sessionID: String, questionID: String) -> QuestionMessage? {
-        store.machine(withIdentifier: machineID)?.questions
-            .first { $0.sessionId == sessionID && $0.question.id == questionID }
+        store.machine(withIdentifier: machineID)?.question(sessionID: sessionID, questionID: questionID)
     }
 
     private func answerFromInbox(machineID: String, sessionID: String, questionID: String, value: String) {
@@ -1029,7 +1062,9 @@ struct MacLiveRootView: View {
                     : store.resumeErrorsBySession[ResumeSessionKey(
                     machineID: machine.id,
                     sessionID: session.sessionId
-                )]
+                )],
+                    profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
+                        machineID: machine.id, sessionID: session.sessionId))
             )
         }
     }
@@ -1143,26 +1178,21 @@ struct MacLiveRootView: View {
     }
 
     private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
-        (store.transcriptsBySession[store.sessionKey(machineID: machineID, sessionID: sessionID)] ?? [])
+        let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
+        return (store.transcriptsBySession[key]?.entries ?? [])
             .compactMap(transcriptEntry)
     }
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            let state: RemiOutgoingState = switch $0.delivery {
-            case .sending: .sending
-            case .handedOff: .handedOff
-            case .refused: .refused
-            case .uncertain: .uncertain
-            }
-            return RemiTranscriptEntry.pending(id: $0.presentationID, text: $0.content, state: state)
+            RemiTranscriptEntry(outgoing: $0)
         }
     }
 
     /// The latest of a session's conversation, for its tile on the board.
     private func boardEntries(_ session: RemiSessionSummary) -> [RemiTranscriptEntry] {
-        let confirmed = (store.transcriptsBySession[store.sessionKey(machineID: session.machineID, sessionID: session.id)] ?? [])
-            .suffix(60)
+        let key = store.sessionKey(machineID: session.machineID, sessionID: session.id)
+        let confirmed = (store.transcriptsBySession[key]?.suffix(60) ?? [])
             .compactMap(transcriptEntry)
         return confirmed + pendingEntries(machineID: session.machineID, sessionID: session.id)
     }
@@ -1183,10 +1213,6 @@ struct MacLiveRootView: View {
             name: tool.toolName ?? "Tool",
             summary: String(summary.prefix(240))
         )
-    }
-
-    private func rawQuestion(id: String) -> QuestionMessage? {
-        selectedMachine?.questions.first { $0.question.id == id }
     }
 
     private func answerPath(_ value: QuestionAnswerPath?) -> RemiAnswerPath? {
@@ -1762,6 +1788,15 @@ private struct MacCompactSessionRow: View {
                 }
                 .foregroundStyle(.secondary)
 
+                // Its own line: a short label shows whole, a long one is cut at its end.
+                if let profile = session.profileBadge?.rowText {
+                    Text(verbatim: profile)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.tail)
+                }
+
                 if let resumeError = session.resumeError {
                     Text(resumeError)
                         .font(.caption)
@@ -1793,6 +1828,7 @@ private struct MacCompactSessionRow: View {
 
     private var accessibilityLabel: String {
         var parts = [session.name, session.harness, statusLabel]
+        if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
         if let lastMessage = session.lastMessage, !lastMessage.isEmpty {
             parts.append(lastMessage)
         }
@@ -2313,12 +2349,14 @@ private struct MacLiveNewSessionSheet: View {
     let onCreate: (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
 
     @State private var draft: NewSessionDraft
+    @FocusState private var repositoryFocused: Bool
 
     init(
         machines: [MachineState],
         recentRepositories: [String: [RecentRepository]],
         preferredMachineID: String? = nil,
         preferredRepository: String? = nil,
+        store: MachineStore? = nil,
         onCreate: @escaping (MachineEndpoint, String, String, [String], WorkspaceRequest?) -> Void
     ) {
         self.machines = machines
@@ -2328,7 +2366,8 @@ private struct MacLiveNewSessionSheet: View {
             machines: machines,
             recentRepositoriesByMachine: recentRepositories,
             preferredMachineID: preferredMachineID,
-            preferredRepository: preferredRepository
+            preferredRepository: preferredRepository,
+            store: store
         )
         _draft = State(initialValue: initialDraft)
     }
@@ -2356,7 +2395,7 @@ private struct MacLiveNewSessionSheet: View {
                     }
 
                     if !draft.recentRepositories.isEmpty {
-                        Picker("Recent repository", selection: $draft.repository) {
+                        Picker("Recent repository", selection: recentRepositorySelection) {
                             Text("Choose a repository").tag("")
                             ForEach(draft.recentRepositories) { item in
                                 Text("\(item.name) — \(item.repository)").tag(item.repository)
@@ -2365,6 +2404,8 @@ private struct MacLiveNewSessionSheet: View {
                     }
 
                     TextField(draft.workspaceCapable ? "Repository" : "Existing directory", text: $draft.repository)
+                        .focused($repositoryFocused)
+                        .onSubmit { draft.commitDestination() }
                 } header: {
                     Label("Location", systemImage: "desktopcomputer")
                 }
@@ -2392,14 +2433,35 @@ private struct MacLiveNewSessionSheet: View {
                             Text(NewSessionDraft.harnessName(value)).tag(value)
                         }
                     }
+                    if draft.usesProfiles {
+                        RemiNewSessionProfileRows(draft: draft)
+                    }
                     TextField("Model (optional)", text: $draft.model)
                 } header: {
                     Label("Agent", systemImage: "sparkles")
                 }
             }
             .formStyle(.grouped)
+            .disabled(draft.isCreatingInProfile)
+            .onChange(of: repositoryFocused) { _, focused in
+                if !focused { draft.commitDestination() }
+            }
+            .onChange(of: draft.profileSupport.route) { _, _ in draft.profileRouteChanged() }
+            .onChange(of: draft.profileCreated) { _, created in
+                if created { dismiss() }
+            }
+            .onDisappear { draft.closeProfileFlow() }
+            .onChange(of: draft.profileCreateResultRevision) { _, _ in RemiProfileCreateResult.announce(draft) }
 
             Divider()
+
+            // Beside Create, so a refusal is in view where the person acted.
+            if draft.profileCreateMessage != nil {
+                RemiProfileCreateResult(draft: draft)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.top, RemiTheme.Spacing.s)
+            }
 
             // Cancel and Create stay side by side; the summary gives way (it truncates) before
             // they do. At accessibility sizes the summary takes its own line above them.
@@ -2443,10 +2505,10 @@ private struct MacLiveNewSessionSheet: View {
                     Text("Complete the required fields")
                         .font(.subheadline.weight(.semibold))
                 }
-                Text(summaryText)
+                Text(verbatim: summaryText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .truncationMode(.middle)
             }
         }
@@ -2454,11 +2516,24 @@ private struct MacLiveNewSessionSheet: View {
     }
 
     private var summaryText: String {
-        [
+        var parts = [
             draft.selectedMachine?.displayName ?? String(localized: "Unavailable"),
             draft.destinationSummary,
             NewSessionDraft.harnessName(draft.harness),
-        ].joined(separator: " · ")
+        ]
+        if draft.usesProfiles {
+            parts.append(draft.selectedProfile.map { "Profile " + RemiSessionProfileBadge.oneLine($0.label) }
+                ?? "Profile not chosen")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// A recent repository is a committed destination: it is looked up at once.
+    private var recentRepositorySelection: Binding<String> {
+        Binding(get: { draft.repository }, set: {
+            draft.repository = $0
+            draft.commitDestination()
+        })
     }
 
     private var actionButtons: some View {
@@ -2470,7 +2545,12 @@ private struct MacLiveNewSessionSheet: View {
     }
 
     private var createButton: some View {
-        Button("Create") {
+        Button(draft.isCreatingInProfile ? "Creating…" : "Create") {
+            // A capable machine's sheet stays open until the matching result; a refusal keeps the draft.
+            if draft.usesProfiles {
+                draft.createInProfile()
+                return
+            }
             guard let submission = draft.submission else { return }
             onCreate(
                 submission.endpoint,

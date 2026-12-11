@@ -3,7 +3,6 @@
 import CryptoKit
 import Foundation
 import Security
-import LocalAuthentication
 import RemiPush
 
 protocol NativeIdentityAuthorityBarrier {
@@ -99,26 +98,26 @@ enum NativeIdentityRecordStore {
     }
 
     static func loadOrCreate(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, service: String = defaultService, account: String = defaultAccount,
-                             operations: NativeKeychainOperations = .system) throws -> ClientIdentity {
-        if let identity = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations) { return identity }
+                             operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity {
+        if let identity = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration) { return identity }
         let fresh = ClientIdentity(privateKey: .init())
         do { try persist(fresh, expected: .absent, service: service, account: account, updating: false, accessGroup: accessGroup, operations: operations, authority: authority) }
         catch NativeIdentityError.keychain(errSecDuplicateItem) {
             // A concurrent first creation won. Use its durable identity, never overwrite it.
-            guard let winner = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations) else { throw NativeIdentityError.changed }
+            guard let winner = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration) else { throw NativeIdentityError.changed }
             return winner
         }
         return fresh
     }
 
     static func load(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, service: String = defaultService, account: String = defaultAccount,
-                     operations: NativeKeychainOperations = .system) throws -> ClientIdentity? {
+                     operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity? {
         let data: Data
         do {
             guard let stored = try read(accessGroup: accessGroup, service: service, account: account, operations: operations) else {
                 #if os(macOS)
                 // Foreground only. Cold signers never inspect the legacy slot.
-                if let accessGroup, let legacy = try readLegacy(service: service, account: account, operations: operations) {
+                if allowLegacyMigration, let accessGroup, let legacy = try readLegacy(service: service, account: account, operations: operations) {
                     let identity = legacy.count == 32
                         ? ClientIdentity(privateKey: try .init(rawRepresentation: legacy))
                         : try JSONDecoder().decode(Record.self, from: legacy).identity()
@@ -164,9 +163,9 @@ enum NativeIdentityRecordStore {
     /// the caller presents its exact revision after a human chose replacement.
     static func importIdentity(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, pkcs8: Data, publicKey: Data, replacing revision: String? = nil, requiresAppUnlock: Bool = false,
                                service: String = defaultService, account: String = defaultAccount,
-                             operations: NativeKeychainOperations = .system) throws -> ClientIdentity {
+                             operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity {
         let key = try Ed25519PKCS8.decode(pkcs8, publicKey: publicKey)
-        let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations)
+        let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration)
         if let existing, existing.publicKeyRaw == publicKey,
            existing.requiresAppUnlock || !requiresAppUnlock { return existing }
         if let existing {
@@ -181,8 +180,8 @@ enum NativeIdentityRecordStore {
 
     static func requireAppUnlock(authority: NativeIdentityAuthorityBarrier, accessGroup: String?, revision: String, publicKey: Data,
                                  service: String = defaultService, account: String = defaultAccount,
-                             operations: NativeKeychainOperations = .system) throws -> ClientIdentity {
-        guard let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations),
+                             operations: NativeKeychainOperations = .system, allowLegacyMigration: Bool = true) throws -> ClientIdentity {
+        guard let existing = try load(authority: authority, accessGroup: accessGroup, service: service, account: account, operations: operations, allowLegacyMigration: allowLegacyMigration),
               existing.revision == revision, existing.publicKeyRaw == publicKey else { throw NativeIdentityError.changed }
         if existing.requiresAppUnlock { return existing }
         let protected = ClientIdentity(privateKey: existing.privateKey, requiresAppUnlock: true)
@@ -219,12 +218,7 @@ enum NativeIdentityRecordStore {
         try read(query: query(accessGroup: accessGroup, service: service, account: account), operations: operations)
     }
     private static func read(query: [String: Any], operations: NativeKeychainOperations) throws -> Data? {
-        var q = query
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        q[kSecUseAuthenticationContext as String] = context
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        let q = NativeKeychainReadContext.readQuery(query)
         var result: AnyObject?
         let status = operations.copyMatching(q as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }

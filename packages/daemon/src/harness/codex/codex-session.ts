@@ -1,3 +1,4 @@
+import type { StoredSession } from '../../session/session-store.ts';
 /**
  * The Codex launch behind the harness seam (epic #1175; phase 3 #1177 launched
  * it and reported its status, phase 4 #1178 added the approvals, phase 6 #1180
@@ -71,7 +72,13 @@ import {
   isClaudeRecord,
 } from '../../session/session-store.ts';
 import { shellQuote } from '../../session/shell-quote.ts';
-import type { DecisionChannel, HarnessLaunchContext, HarnessSession } from '../types.ts';
+import type {
+  CodexUsageSink,
+  DecisionChannel,
+  HarnessLaunchContext,
+  HarnessSession,
+} from '../types.ts';
+import { createAccountUsage } from './account-usage.ts';
 import { AppServerClient, type AppServerClientOptions } from './app-server-client.ts';
 import { parseResolved } from './approval-cards.ts';
 import { CodexAsyncQuestions } from './async-questions.ts';
@@ -88,6 +95,9 @@ import type { ThreadStatus } from './thread-protocol.ts';
 import { ThreadClaimedError, ThreadTracker, type ThreadTrackerDeps } from './thread-tracker.ts';
 
 export interface CodexLaunchDeps {
+  usage?: CodexUsageSink;
+  profileMetadata?: Pick<StoredSession, 'profile' | 'profileSnapshot'>;
+  completeEnv?: boolean;
   sessionRegistry: SessionRegistry;
   sessionStore: SessionStore;
   bindingStore: SessionBindingStore;
@@ -169,8 +179,12 @@ export function codexLaunchRefusal(error: unknown): { message: string; exitCode:
  * one shell word, so pasting the line cannot run anything else (a thread id is a UUID by
  * the time it is stored, but it is printed from a file, so it is quoted anyway).
  */
-export function codexResumeCommand(projectPath: string, threadId: string): string {
-  return `cd ${shellQuote(projectPath)} && remi codex resume ${shellQuote(threadId)}`;
+export function codexResumeCommand(
+  projectPath: string,
+  threadId: string,
+  profile?: string,
+): string {
+  return `cd ${shellQuote(projectPath)} && remi codex ${profile ? `--remi-profile ${shellQuote(profile)} ` : ''}resume ${shellQuote(threadId)}`;
 }
 
 /** What the launch prints so nobody learns the hazard from a lost session id (see the file header). */
@@ -322,6 +336,7 @@ export function createCodexSession(
       startedAt: new Date().toISOString(),
       exitedAt: null,
       exitCode: null,
+      ...deps.profileMetadata,
     });
   } catch (error) {
     // Another session took the thread between the check above and this write: a refusal,
@@ -359,6 +374,8 @@ export function createCodexSession(
   let spawnedAt: number | null = null;
   const startupSink: PtyOutputSink = {
     process: (text) => {
+      // #1773: PTY output is activity while the app-server binding is starting.
+      messageApi.noteWorkEvent({ type: 'activity' });
       if (!ctx.passThrough && !identified) startupOutput.push(text);
     },
     // Runs when the PTY exits. A stop remi asked for (the registry no longer holds the session) or a
@@ -463,6 +480,7 @@ export function createCodexSession(
         if (version !== undefined) log(`app-server ${version}`);
         link.tracker?.handleReady();
       } else if (event.type === 'disconnected') {
+        usage?.disconnected();
         chatEpoch = {};
         clearTimeout(stableTimer);
         dropDescendantStatuses();
@@ -471,6 +489,9 @@ export function createCodexSession(
         link.tracker?.handleDisconnected();
         armWatchdog();
       } else if (event.type === 'notification') {
+        usage?.notification(event.method, event.params);
+        // #1773: app-server notifications are Codex's session activity stream.
+        messageApi.noteWorkEvent({ type: 'activity' });
         link.tracker?.handleNotification(event.method, event.params);
         link.asyncQuestions?.handleNotification(event.method, event.params);
         turns?.handleNotification(event.method, event.params);
@@ -485,6 +506,7 @@ export function createCodexSession(
       }
     },
   );
+  const usage = deps.usage ? createAccountUsage(client, deps.usage, log) : undefined;
   const decisions = new CodexDecisions({
     sessionId,
     sessionDirectory: cwd.directory,
@@ -524,13 +546,27 @@ export function createCodexSession(
   });
   // How each turn of the session's own thread ended (`turn/completed`), reported to the daemon's sink.
   const turns =
-    deps.turnEvents === undefined
+    deps.turnEvents === undefined && usage === undefined
       ? undefined
       : createCodexTurns({
           sessionId,
-          sink: deps.turnEvents,
+          // Turn deduplication also drives usage when no notification sink is configured.
+          sink: deps.turnEvents ?? {
+            turnCompleted: () => {},
+            turnFailed: () => {},
+            turnSucceeded: () => {},
+          },
           threadRole: (threadId) => link.tracker?.role(threadId) ?? null,
           log,
+          onMainTurnCompleted: () => {
+            if (usage)
+              void usage
+                .turnCompleted()
+                .then((current) => {
+                  if (current) deps.usage?.onTurnReadSettled?.(sessionId);
+                })
+                .catch(() => log('usage turn observer unavailable'));
+          },
         });
   const tracker = new ThreadTracker({
     client,
@@ -607,9 +643,13 @@ export function createCodexSession(
     // Live chat items are held from the moment the request is sent, not from its success: the
     // app-server may write an item right behind the response, in one chunk, and the client hands
     // over every frame of a chunk before a callback of the response runs.
-    onAttaching: () => chat.attaching(),
+    onAttaching: () => {
+      usage?.disconnected();
+      chat.attaching();
+    },
     onAttachFailed: () => chat.attachFailed(),
     onAttached: () => {
+      usage?.attached();
       try {
         decisions.handleReattached();
       } finally {
@@ -691,7 +731,11 @@ export function createCodexSession(
       passThrough: ctx.passThrough,
       // Codex's inline mode manages its own scroll regions; the reserved status row was built for Claude's.
       reservedRows: 0,
-      launch: { command: 'codex', childEnv: {} },
+      launch: {
+        command: 'codex',
+        childEnv: deps.completeEnv ? deps.env() : {},
+        completeEnv: deps.completeEnv ?? false,
+      },
     },
   );
 
@@ -699,6 +743,7 @@ export function createCodexSession(
     pty,
     decisions: decisionChannel,
     chat,
+    ...(usage && { usage: { billing: usage.billing, read: usage.read } }),
     structuredChat: {
       context: () => chatContext()?.epoch ?? null,
       submit: (request, guard, commit) =>
@@ -718,6 +763,7 @@ export function createCodexSession(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      usage?.close();
       chatEpoch = {};
       textWriter.close();
       questionWriter.close();

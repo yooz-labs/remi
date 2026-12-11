@@ -90,11 +90,13 @@ export interface NotificationHookInput extends HookCommonInput {
    * Binary confirms `notification_type` is drawn from a wider set than this
    * file tracked before #886. A dedicated docs-table resource inside the
    * 2.1.220 binary (tab-separated `path:"notification_type",values:[...]`)
-   * lists exactly these 8: permission_prompt, idle_prompt, auth_success,
+   * lists these 8: permission_prompt, idle_prompt, auth_success,
    * elicitation_dialog, elicitation_complete, elicitation_response,
    * agent_needs_input, agent_completed. Widened to that full 8 here — the
    * original 4 are unchanged so existing `=== 'permission_prompt'` etc.
    * comparisons (hook-event-bridge.ts) keep typechecking.
+   * The documented quota_auto_resume types were added in Claude Code 2.1.234
+   * and are included here for the usage observer (ADR 0049 V10).
    *
    * NOT included: `computer_use_enter`/`computer_use_exit`/`push_notification`/
    * `worker_permission_prompt`/`chrome_permission_prompt`/
@@ -109,6 +111,9 @@ export interface NotificationHookInput extends HookCommonInput {
     | 'permission_prompt'
     | 'idle_prompt'
     | 'auth_success'
+    | 'quota_auto_resume_fired'
+    | 'quota_auto_resume_stale'
+    | 'quota_auto_resume_disabled'
     | 'elicitation_dialog'
     | 'elicitation_complete'
     | 'elicitation_response'

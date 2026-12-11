@@ -35,6 +35,9 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     public let machineId: String?
     /// The harness's own id for the session (#1179); equals `claudeSessionId` for Claude, omitted while unknown.
     public var harnessSessionId: String?
+    /// The session's visible configured profile (#1749); absent for the default, a hidden one, or
+    /// a daemon without `session_profiles`.
+    public var profile: SessionProfileRef?
 }
 
 /// `{ "type": "session_list_response", ... }`: the sessions a machine has.

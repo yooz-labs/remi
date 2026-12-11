@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import Security
-import LocalAuthentication
 
 enum NativePushKeyError: Error { case keychain(OSStatus) }
 
@@ -30,13 +29,20 @@ final class NativePushKeyStore {
     private let accessGroup: String?
     private let operations: NativeKeychainOperations
     private let now: () -> Date
+    private let allowLegacyMigration: Bool
     /// Versions travel as JavaScript numbers and 64-bit capsule fields.
     private static let maximumVersion = 9_007_199_254_740_991
     init(service: String, account: String, accessGroup: String?, operations: NativeKeychainOperations = .system,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init, allowLegacyMigration: Bool = true) {
         self.service = service; self.account = account; self.accessGroup = accessGroup; self.operations = operations
-        self.now = now
+        self.now = now; self.allowLegacyMigration = allowLegacyMigration
     }
+    #if os(macOS) && DEBUG
+    static func fixture(_ scope: NativeFixtureKeychainScope, operations: NativeKeychainOperations = .system) -> NativePushKeyStore {
+        NativePushKeyStore(service: scope.push.service, account: scope.push.account,
+            accessGroup: scope.push.accessGroup, operations: operations, allowLegacyMigration: false)
+    }
+    #endif
     private struct Record: Codable {
         let version: Int
         let privateDER: Data
@@ -58,12 +64,7 @@ final class NativePushKeyStore {
         try read(query: query)
     }
     private func read(query: [String: Any]) throws -> Data? {
-        var request = query
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        request[kSecUseAuthenticationContext as String] = context
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        let request = NativeKeychainReadContext.readQuery(query)
         var result: CFTypeRef?
         let status = operations.copyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -106,7 +107,7 @@ final class NativePushKeyStore {
     func loadOrCreate() throws -> Key {
         if let existing = try load() { return existing }
         #if os(macOS)
-        if accessGroup != nil {
+        if accessGroup != nil && allowLegacyMigration {
             var legacy = query
             legacy.removeValue(forKey: kSecAttrAccessGroup as String)
             legacy[kSecUseDataProtectionKeychain as String] = false

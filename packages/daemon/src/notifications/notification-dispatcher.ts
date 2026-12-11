@@ -33,6 +33,7 @@ import {
   turnFailedCollapseId,
   turnFailureKey,
 } from './turn-failed.ts';
+import { type UsageWarning, buildUsageWarningText } from './usage-warning.ts';
 
 export interface PushConfig extends LegacyPushPolicy {
   /**
@@ -344,7 +345,7 @@ export type PushFn = typeof sendPushTrigger;
  * The outcome of attempting to deliver a question's notification (epic #603
  * Phase 1), returned by `maybePush`. Before #1125 the permission gate raced it
  * to decide whether a held hook kept blocking Claude. A hold since #1126 has
- * a fixed deadline instead (`[prompts] hold_seconds`) and never waits on
+ * a fixed per-tool deadline instead (#1837) and never waits on
  * delivery, so this is diagnostic only:
  *   - `in_app`     a client is attached and no registered recipient has an enabled
  *                  push channel; the question remains reachable in-app.
@@ -697,7 +698,7 @@ export class NotificationDispatcher {
    * Alert push telling the user a prompt must be answered in the terminal
    * (#1126), never a card: no category, no options, nothing to answer from
    * the lock screen, and nothing registered in-app. Its reasons:
-   *   - `hold_deadline`: a held prompt waited `[prompts] hold_seconds` with no
+   *   - `hold_deadline`: a held prompt reached its configured per-tool deadline with no
    *     answer (or reached Claude's hook timeout), so remi released its hold;
    *     Claude's dialog is still up (the #733 handoff, restored for held
    *     hooks).
@@ -775,6 +776,58 @@ export class NotificationDispatcher {
         },
       );
     }
+  }
+
+  /** Send a profile warning without a session address on either transport. */
+  async pushUsageWarning(input: UsageWarning): Promise<DeliveryOutcome> {
+    const pending = this.deliverUsageWarning(input);
+    inFlightDeliveries.add(pending);
+    try {
+      return await pending;
+    } finally {
+      inFlightDeliveries.delete(pending);
+    }
+  }
+
+  private async deliverUsageWarning(input: UsageWarning): Promise<DeliveryOutcome> {
+    this.deps.refreshDeviceTokens?.();
+    const cfg = this.deps.pushConfig();
+    const text = buildUsageWarningText(input.label, input.window);
+    const wanting = legacyChannelOpen(cfg)
+      ? tokensWanting(this.deps.deviceTokens.values(), 'usage_warning')
+      : [];
+    const perToken: Promise<DeliveryOutcome>[] = wanting.map(async ({ token }) => {
+      try {
+        await this.pushFn(cfg.signalingUrl, token, {
+          ...text,
+          ...legacyPushFields(cfg),
+          questionId: input.collapseId,
+          kind: 'usage_warning',
+        });
+        return 'pushed';
+      } catch (error) {
+        if (isLegacyPushRetired(error)) return 'no_channel';
+        if (
+          !(error instanceof LegacyPushError) ||
+          error.code === 'LEGACY_PUSH_UNCERTAIN' ||
+          (error.status !== undefined && error.status >= 500 && !error.tokenInvalid)
+        )
+          return 'uncertain';
+        if (error.tokenInvalid) this.deps.pruneToken?.(token);
+        return 'failed';
+      }
+    });
+    const secure = this.deps.securePush;
+    if (secure)
+      perToken.push(
+        secure.send({
+          kind: 'usage_warning',
+          logicalId: input.collapseId,
+          warning: { collapseId: input.collapseId, revision: input.revision },
+          ...text,
+        }),
+      );
+    return fanoutOutcome(await Promise.all(perToken));
   }
 
   /**

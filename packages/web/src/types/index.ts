@@ -5,7 +5,7 @@
  */
 
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
-import type { HarnessId } from '@remi/shared';
+import type { HarnessId, SessionProfileRef } from '@remi/shared';
 import type { QuestionResolvedMessage } from '@remi/shared/protocol.ts';
 import type { AgentStatus, MessageState, Timestamp, UUID } from '@remi/shared/types.ts';
 
@@ -82,8 +82,10 @@ export interface ConnectionState {
   /** Ephemeral browser receiver owned by this concrete connection. */
   readonly browserLinks?: import('@/lib/browser-links').BrowserLinksState;
   /** Independently owned child browser receivers on the encrypted machine channel. */
-  readonly relayBrowserLinks?: readonly { readonly sessionId: string;
-    readonly state: import('@/lib/browser-links').BrowserLinksState }[];
+  readonly relayBrowserLinks?: readonly {
+    readonly sessionId: string;
+    readonly state: import('@/lib/browser-links').BrowserLinksState;
+  }[];
   /** Private local download state; available only from this connection's scoped hello. */
   readonly fileDownloadState?: import('@/lib/file-download').FileDownloadState;
   readonly fileDownloadSessionId?: UUID | null;
@@ -138,7 +140,10 @@ export interface UIMessage {
   /** Text may be in the terminal but Enter was withheld; never retry blindly (#1488). */
   readonly inputMayBePartial?: boolean;
   /** Structured submission is distinct from a transport receipt or model completion. */
-  readonly chatSubmission?: { readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain'; readonly label: string };
+  readonly chatSubmission?: {
+    readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain';
+    readonly label: string;
+  };
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;
@@ -205,6 +210,10 @@ export interface UISession {
    * only a harness other than Claude is labeled (`harnessLabel`).
    */
   readonly harness?: HarnessId;
+  /** Visible configured profile associated with this session, when present. */
+  readonly profile?: SessionProfileRef;
+  /** Whether the profile identity belongs on the card, header, or neither. */
+  readonly profileDisplay?: 'hidden' | 'header' | 'card';
   /** Current harness thread, kept separate from the Claude-specific identity. */
   readonly harnessSessionId?: string | null;
   /**
@@ -332,6 +341,7 @@ export interface AppSettings {
   /** Push when a turn ends on an API error such as a usage or rate limit
    *  (#1153). On by default; independent of "Turn complete". */
   readonly notifyTurnFailed: boolean;
+  readonly notifyUsageWarnings: boolean;
   readonly sound: boolean;
   readonly autoReconnect: boolean;
   readonly showTimestamps: boolean;
@@ -357,6 +367,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notifyTurnComplete: true,
   notifyHarnessDenied: true,
   notifyTurnFailed: true,
+  notifyUsageWarnings: true,
   sound: true,
   autoReconnect: true,
   showTimestamps: true,

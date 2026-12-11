@@ -1,6 +1,6 @@
 # ADR 0047: Strict normalized terminal-view frames
 
-**Status:** accepted wire; host, authority, transport and caller integration pending
+**Status:** accepted wire; amended 2026-12-10 for gated signed direct WSS advertisement (#1641); relay terminal and file downloads remain off
 **Date:** 2026-10-22
 **Owner:** Yahya
 
@@ -98,3 +98,44 @@ behavior, not authority, leases, transport or native cell/font parity.
 `packages/shared/tests/fixtures/terminal-view/vectors.json`.
 The actual screen-to-codec test constructs `BoundedScreen` and uses the
 shipping serializer/deserializer; it is not an end-to-end terminal caller.
+
+## Amendment: gated direct public signed-WSS advertisement (2026-12-10, #1641)
+
+Following owner decision J2 (2026-12-02), this amendment narrows the runtime
+advertisement restriction above so an attached session daemon running over
+signed public direct WSS may advertise `terminal_view` on its per-connection
+`hello_ack` for a qualified harness (`claude` or `codex`) when the operator opts
+in at daemon startup via `[daemon.panes].terminal_view = true` (default
+`false`, read once at startup and fail closed on invalid configuration).
+
+Every original protocol, ownership, privacy and safety bound in ADR 0046,
+ADR 0047 and ADR 0048 remains unchanged:
+
+- Eight exact wire shapes, 240 x 60 maximum geometry, 32 KiB aggregate UTF-8
+  screen text, 64 KiB raw frames and parser queue, eight operations, 500 ms
+  server read floor (1 s native read spacing), five-minute leases, 1/2/4/8
+  view quotas, 4 MiB per model, eight models and 32 MiB per home.
+- No PTY input and no remote resize (`stdinBytes = 0`, `remoteResizes = 0`).
+- `terminal_view` is never added to `DAEMON_CAPABILITIES`: hub roots, query
+  endpoints, plain `ws://`, unsigned/unauthenticated connections, mismatched
+  child session acks, uncommitted Codex bindings and relay connections never
+  advertise or admit it.
+- On the native client, `RemiPaneAvailability` checks each session's own
+  admitted child route `hello_ack` and `PaneTransportPolicy.current`, N1
+  `SecureDirectAdmission` validates and revalidates root/child ownership and key
+  pinning across `MachineStore` and `MachinePanes`, and `RemiConnection`
+  enforces outgoing frame classification at the actor boundary before any byte
+  touches the socket or relay channel.
+- File download UI and sends, image sends, relay pane operations, Mac pane
+  wiring and the `file_fetch_*` / relay controls remain disabled.
+- Terminal lines remain in bounded memory only, never persisted or logged, and
+  concealed in iOS/iPadOS UIKit app-switcher snapshots when inactive or
+  entering the background. Active screens are retired on leave, non-expiry
+  refusal, capability withdrawal, detach/rebind, identity/binding change,
+  key rotation, Forget, auth rejection/approval wait, `stop()`, or
+  `suspendForegroundConnections()`; transient disconnects (`.interrupted`) and
+  lease timeout after the single reopen attempt (`.expired`) retain the dimmed
+  last snapshot in memory until cleared by one of those actions or a fresh
+  `openTerminal`.
+- Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
+  verification remain separate explicit owner gates.

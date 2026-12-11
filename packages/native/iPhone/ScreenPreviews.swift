@@ -41,9 +41,13 @@ private var unavailableDirectSummary: RemiMachineSummary {
     )
 }
 
-/// Panes as a machine that advertises both capabilities would offer them. The terminal is the
-/// real controller driven by the golden snapshot frame.
-private func previewPanes(terminalOpen: Bool = true, download: FileDownloadFlow? = nil) -> SessionPanes {
+/// Panes as a signed direct WSS machine would offer them (Terminal on, Files disabled). The
+/// terminal is the real controller driven by the golden snapshot frame.
+private func previewPanes(
+    terminalOpen: Bool = true,
+    download: FileDownloadFlow? = nil,
+    allowFilesPreview: Bool = false
+) -> SessionPanes {
     let snapshot = RemiPreviewData.fixtureTerminalSnapshot
     var controller = TerminalViewController(sessionId: snapshot.header.sessionId, makeRequestId: { snapshot.requestId })
     let now = Date(timeIntervalSince1970: 1_792_627_200)
@@ -57,8 +61,12 @@ private func previewPanes(terminalOpen: Bool = true, download: FileDownloadFlow?
     }
     var panes = SessionPanes()
     panes.availability = RemiPaneAvailability(
-        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["terminal_view", "file_download"]),
-        isConnected: true)
+        ack: HubSupportAck(
+            protocolVersion: .number(1),
+            capabilities: allowFilesPreview ? ["terminal_view", "file_download"] : ["terminal_view"]),
+        isConnected: true,
+        terminalBlock: nil,
+        filesBlock: allowFilesPreview ? nil : "File downloads are not yet enabled in this version of the app.")
     panes.terminal = controller
     panes.download = download
     return panes
@@ -194,6 +202,24 @@ private struct PairingPreview: View {
     draft.mode = .relay
     draft.relayToken = "expired-token"
     _ = draft.makeEndpoint()
+    return draft
+}
+
+/// A secure (WSS) entry for a certificate hostname; `.invalid` never resolves (#1641).
+@MainActor private var secureDirectDraft: AddMachineDraft {
+    let draft = AddMachineDraft()
+    draft.secureTransport = true
+    draft.host = "studio.example.invalid"
+    draft.port = 18_799
+    return draft
+}
+
+/// Secure mode refuses host text that a certificate cannot match.
+@MainActor private var rejectedSecureDraft: AddMachineDraft {
+    let draft = AddMachineDraft()
+    draft.secureTransport = true
+    draft.host = "fe80::1%en0"
+    draft.port = 18_799
     return draft
 }
 
@@ -348,12 +374,17 @@ private let inboxThreeProblemMachines = drawerMachines(
 #Preview("Session · Terminal not available") {
     var panes = previewPanes()
     panes.availability = RemiPaneAvailability(
-        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["file_download"]), isConnected: true)
+        ack: HubSupportAck(protocolVersion: .number(1), capabilities: ["workspaces"]),
+        isConnected: true,
+        terminalBlock: nil,
+        filesBlock: "File downloads are not yet enabled in this version of the app.")
     return SessionPreview(panes: panes, initialPane: .terminal)
 }
-#Preview("Session · Files pane") { SessionPreview(panes: previewPanes(), initialPane: .files) }
+#Preview("Session · Files pane") { SessionPreview(panes: previewPanes(allowFilesPreview: true), initialPane: .files) }
 #Preview("Session · Files pane · Verified") {
-    SessionPreview(panes: previewPanes(download: RemiFileDownloadPreviewFlows.flow(upTo: 3)), initialPane: .files)
+    SessionPreview(
+        panes: previewPanes(download: RemiFileDownloadPreviewFlows.flow(upTo: 3), allowFilesPreview: true),
+        initialPane: .files)
 }
 #Preview("Session · Notification focus") {
     SessionPreview(initialQuestionID: RemiPreviewData.binaryQuestion.questionID)
@@ -408,6 +439,12 @@ private let inboxThreeProblemMachines = drawerMachines(
 #Preview("Pairing · Dark") { PairingPreview().preferredColorScheme(.dark) }
 #Preview("Pairing · Accessibility") { PairingPreview().environment(\.dynamicTypeSize, .accessibility5) }
 #Preview("Pairing · Relay error") { PairingPreview(draft: rejectedRelayDraft) }
+#Preview("Pairing · Secure WSS") { PairingPreview(draft: secureDirectDraft) }
+#Preview("Pairing · Secure WSS · Dark") { PairingPreview(draft: secureDirectDraft).preferredColorScheme(.dark) }
+#Preview("Pairing · Secure WSS · Accessibility") {
+    PairingPreview(draft: secureDirectDraft).environment(\.dynamicTypeSize, .accessibility5)
+}
+#Preview("Pairing · Secure WSS host error") { PairingPreview(draft: rejectedSecureDraft) }
 
 #Preview("First Run · Light") { FirstRunPreview().preferredColorScheme(.light) }
 #Preview("First Run · Dark") { FirstRunPreview().preferredColorScheme(.dark) }
@@ -415,18 +452,25 @@ private let inboxThreeProblemMachines = drawerMachines(
 
 // MARK: Wide, landscape and narrow canvases (#1629)
 
-/// The regular-width shell as `PhoneLiveRootView` builds it: the drawer content as a
-/// sidebar beside the session. A preview cannot change its window's real size class, so
-/// this one shows the sidebar only where the canvas is regular for real (an iPhone Max in
-/// landscape); elsewhere the system collapses the split view, as it does in the app.
+/// These fixed canvases are window widths with a forced regular size class. Sidebar visibility
+/// comes from `RemiSidebarPlacement`, and the split style matches the shell's `.balanced` style.
 private struct RegularShellPreview: View {
+    let windowWidth: CGFloat
+    let windowHeight: CGFloat
     @State private var state = PhoneShellState(destination: .session(PhoneSessionRoute(
         machineKey: RemiPreviewData.primarySession.machineID,
         sessionID: RemiPreviewData.primarySession.id
     )))
+    @State private var columnVisibility: NavigationSplitViewVisibility
+
+    init(windowWidth: CGFloat, windowHeight: CGFloat) {
+        self.windowWidth = windowWidth
+        self.windowHeight = windowHeight
+        _columnVisibility = State(initialValue: RemiSidebarPlacement(windowWidth: windowWidth).visibility)
+    }
 
     var body: some View {
-        NavigationSplitView {
+        let splitView = NavigationSplitView(columnVisibility: $columnVisibility) {
             PhoneDrawerView(
                 sessions: RemiPreviewData.sessions,
                 machines: RemiPreviewData.machines,
@@ -450,8 +494,11 @@ private struct RegularShellPreview: View {
         } detail: {
             SessionPreview()
         }
-        .navigationSplitViewStyle(.balanced)
-        .environment(\.horizontalSizeClass, .regular)
+
+        splitView
+            .navigationSplitViewStyle(.balanced)
+            .environment(\.horizontalSizeClass, .regular)
+            .frame(width: windowWidth, height: windowHeight)
     }
 }
 
@@ -477,8 +524,13 @@ private struct RegularShellPreview: View {
     InboxPreview(questions: inboxSeveralCards, sessions: RemiPreviewData.sessions, machines: RemiPreviewData.machines)
         .frame(width: 320)
 }
-#Preview("Shell · Regular sidebar", traits: .landscapeLeft) { RegularShellPreview() }
-#Preview("Shell · Regular sidebar · Dark", traits: .landscapeLeft) {
-    RegularShellPreview().preferredColorScheme(.dark)
+#Preview("Shell, 744 pt") { RegularShellPreview(windowWidth: 744, windowHeight: 1_133) }
+#Preview("Shell, 1032 pt") { RegularShellPreview(windowWidth: 1_032, windowHeight: 1_376) }
+#Preview("Shell, 1376 pt") { RegularShellPreview(windowWidth: 1_376, windowHeight: 1_032) }
+#Preview("Shell, 1194 pt", traits: .landscapeLeft) {
+    RegularShellPreview(windowWidth: 1_194, windowHeight: 834)
+}
+#Preview("Shell, 1194 pt, dark", traits: .landscapeLeft) {
+    RegularShellPreview(windowWidth: 1_194, windowHeight: 834).preferredColorScheme(.dark)
 }
 #endif

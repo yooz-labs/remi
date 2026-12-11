@@ -37,6 +37,7 @@ import {
   isStructuredChatCandidate,
   isTerminalViewCandidate,
   now,
+  sanitizeClientCapabilities,
   serialize,
 } from '@remi/shared';
 import type {
@@ -146,6 +147,8 @@ export interface ConnectionConfig {
    * identity (#1179), so it never reaches a client in production.
    */
   readonly skipHelloAck?: boolean;
+  /** Full peer grant, supplied only by the authenticated hub relay. */
+  readonly profileUsageRelayCurrent?: () => boolean;
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
@@ -179,6 +182,7 @@ export class Connection {
   private resumeSessionId: UUID | null = null;
   private _mode: 'query' | undefined = undefined;
   private deviceId: string | null = null;
+  private clientCapabilities: readonly string[] = [];
   private readonly _peerAddress: string | null;
   private readonly relayChatAuthority: SecurePushAuthority | null;
   /** Authenticated client fingerprint from the Ed25519 challenge-response
@@ -199,9 +203,13 @@ export class Connection {
   // `packages/web`'s stricter-in-other-ways / laxer-here tsconfig checks
   // this file too via the conformance tests (ADR 0014, #946), and the flag
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
-  private readonly config: Omit<Required<ConnectionConfig>, 'skipHelloAck' | 'authenticator'> & {
+  private readonly config: Omit<
+    Required<ConnectionConfig>,
+    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent'
+  > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
+    profileUsageRelayCurrent?: () => boolean;
   };
   private readonly events: Partial<ConnectionEvents>;
   private readonly messageTracker: MessageIdTracker;
@@ -238,6 +246,9 @@ export class Connection {
         (config.authenticator ? DEFAULT_AUTH_CONNECTION_TIMEOUT : DEFAULT_CONNECTION_TIMEOUT),
       skipHelloAck: config.skipHelloAck ?? false,
       authenticator: config.authenticator,
+      ...(config.profileUsageRelayCurrent && {
+        profileUsageRelayCurrent: config.profileUsageRelayCurrent,
+      }),
     };
 
     // Set connection timeout (applies to both auth and hello phases)
@@ -283,6 +294,15 @@ export class Connection {
   /** Stable per-device identifier from the client's hello, if sent (#662). */
   get connectionDeviceId(): string | null {
     return this.deviceId;
+  }
+
+  /**
+   * The optional pushed features this client's hello asked for (#1818), such as
+   * `chat_acceptance`. Empty for a client that sent none (an older one). Bounded and
+   * string-only: it is a request for messages, never an authority.
+   */
+  get connectionClientCapabilities(): readonly string[] {
+    return this.clientCapabilities;
   }
 
   /** Authenticated client fingerprint, if this connection completed the
@@ -410,7 +430,7 @@ export class Connection {
               createNotificationHostResponse(message.id, { success: false, error: 'UNSUPPORTED' }),
             );
         },
-        // B2 defines syntax only; a secure host route and caller must qualify first (#1612).
+        // Handled by handleTerminalViewFrame before legacy dispatch when TerminalViewService is wired (#1641).
         session_terminal_open: () => this.close('Terminal view unavailable'),
         session_terminal_read: () => this.close('Terminal view unavailable'),
         session_terminal_close: () => this.close('Terminal view unavailable'),
@@ -448,6 +468,65 @@ export class Connection {
         bullet_expand_request: (m) => this.handleBulletExpandRequest(m),
         session_list_request: (m) => this.handleSessionListRequest(m),
         recent_repositories_request: (m) => this.handleRecentRepositoriesRequest(m),
+        profile_usage_request: (m) => {
+          if (this.admitProfileUsage(m.id))
+            this.events.onProfileUsageRequest?.(m.id, this.profileUsageAllowed);
+        },
+        profile_usage_refresh_request: (m) => {
+          if (this.admitProfileUsage(m.id))
+            void this.events.onProfileUsageRefreshRequest?.(
+              m.id,
+              m.profileId,
+              this.profileUsageAllowed,
+            );
+        },
+        session_profiles_request: (m) => {
+          if (!this.events.onSessionProfilesRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onSessionProfilesRequest(m.id, m.directory);
+        },
+        profile_status_request: (m) => {
+          if (!this.events.onProfileStatusRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileStatusRequest(m.id);
+        },
+        profile_check_request: (m) => {
+          if (!this.events.onProfileCheckRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileCheckRequest(m.id, m.profileId);
+        },
+        profile_settings_request: (m) => {
+          if (!this.events.onProfileSettingsRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileSettingsRequest(m.id, m.profileId);
+        },
+        profile_guide_request: (m) => {
+          if (!this.events.onProfileGuideRequest) {
+            this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${m.type}`);
+            return;
+          }
+          this.sendAck(m.id, 'delivered');
+          this.events.onProfileGuideRequest(m.id, {
+            action: m.action,
+            ...(m.profileId !== undefined && { profileId: m.profileId }),
+            ...(m.label !== undefined && { label: m.label }),
+            ...(m.harnesses !== undefined && { harnesses: m.harnesses }),
+            ...(m.expects !== undefined && { expects: m.expects }),
+            ...(m.directory !== undefined && { directory: m.directory }),
+          });
+        },
         transcript_load_request: (m) => this.handleTranscriptLoadRequest(m),
         create_session_request: (m) => this.handleCreateSessionRequest(m),
         terminal_resize: (m) => this.handleTerminalResize(m),
@@ -884,6 +963,7 @@ export class Connection {
     this.resumeSessionId = message.resumeSessionId ?? null;
     this._mode = message.mode === 'query' ? 'query' : undefined;
     this.deviceId = message.deviceId ?? null;
+    this.clientCapabilities = sanitizeClientCapabilities(message.clientCapabilities);
     this.state = 'connected';
 
     // Send hello ack (unless skipHelloAck is set, which lets daemon handle it)
@@ -1077,6 +1157,28 @@ export class Connection {
 
   private sendError(code: string, message: string): void {
     this.send(createError(code, message));
+  }
+
+  private readonly profileUsageAllowed = (): boolean => {
+    if (this.state !== 'connected' || this._mode === 'query') return false;
+    if (this.config.profileUsageRelayCurrent) return this.config.profileUsageRelayCurrent();
+    return (
+      this.listenerTransport !== 'private-control' &&
+      this.authenticatedPublicKey !== null &&
+      this.authenticatedFingerprint !== null &&
+      this.checkAuthorization()
+    );
+  };
+
+  private admitProfileUsage(requestId: UUID): boolean {
+    if (!this.profileUsageAllowed()) {
+      this.send(
+        createError('AUTH_REQUIRED', 'Paired profile usage connection required', { requestId }),
+      );
+      return false;
+    }
+    this.sendAck(requestId, 'delivered');
+    return true;
   }
 
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */

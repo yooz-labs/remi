@@ -74,14 +74,19 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
 - **The drawer's actions** are New session, Add machine and Preferences: New session plus two icon buttons.
   At accessibility text sizes they collapse to New session and one More menu that holds Add machine and Preferences, because three stacked labeled buttons would take a large share of the screen.
 - **The drawer is a custom container** built on the system edge-pan recognizer and system materials, not web-style chrome (principle 4).
-- **Lock screen:** a notification's buttons follow the daemon's push categories (root AGENTS.md, "Notification channel"), which choose by meaning: Yes and No; Yes, "Yes, always" (an always-allow rule, which needs an unlocked device) and No; or the options of another card with two to four choices and no standing grant, a single-question, single-select AskUserQuestion included. Every other card has no buttons and opens the app: one with `detail`, a "for this session" mode grant, a plan approval, a terminal-only card.
+- **Lock screen:** a notification's buttons follow the daemon's push categories ([Question Detection and Notifications](../../docs/agent-reference/questions-and-notifications.md), "Notification channels (APNS push, plus iPhone local question notifications)"), which choose by meaning: Yes and No; Yes, "Yes, always" (an always-allow rule, which needs an unlocked device) and No; or the options of another card with two to four choices and no standing grant, a single-question, single-select AskUserQuestion included. Every other card has no buttons and opens the app: one with `detail`, a "for this session" mode grant, a plan approval, a terminal-only card.
 - **Pairing:** lead with scanning the short-lived code from `remi pair`, then show the endpoint, pinned daemon fingerprint, expiry and explicit terminal-approval requirement before connecting. Manual host/port and `remi authorize` remain the fallback. The scanner, confirmation and fallback states use one focused card with generous spacing and one primary action, not a dense setup form.
 
 ## Panes: terminal and files
 
-- **Status today: no pane is shown.**
-  No hub advertises `terminal_view` or `file_download` yet, and this app has no secure transport (a signed WSS connection, or the relay's encrypted child) that ADR 0045 and ADR 0047 require for these frames.
-  The panes are built and tested but hidden; they appear only when a hub advertises the capability and the app can reach it over a route that may carry the frames.
+- **Status today: direct terminal offered only behind startup opt-in over signed WSS; files and relay panes stay hidden.**
+  `[daemon.panes].terminal_view` defaults to `false`; when set to `true` at
+  daemon startup on a signed public WSS machine, attached Claude and Codex
+  child sessions advertise `terminal_view` through their per-route `hello_ack`
+  and N1 `SecureDirectAdmission`, while UIKit hides the terminal view before
+  app-switcher background capture. Plain `ws://`, unauthenticated TLS, hub
+  roots, relay connections, `file_download` UI/sends, image sends, PTY input
+  and remote resize stay hidden and blocked.
 - A session has panes beyond chat: a read-only terminal and a file download.
   When offered, each is in the session actions menu and in a segmented switcher.
   With none offered, no switcher and no menu entries are drawn, as before.

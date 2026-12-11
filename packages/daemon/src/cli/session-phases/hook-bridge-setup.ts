@@ -138,6 +138,13 @@ export function terminalNoticeReason(
 const SLOW_TOOL_MS = 5_000;
 
 export interface HookBridgeDeps {
+  usage?: {
+    notification(type: string): void;
+    stop(): void;
+    rateLimit(): void;
+    rotate(): void;
+  };
+  withholdTranscriptPath: boolean;
   sessionRegistry: SessionRegistry;
   bindingStore: SessionBindingStore;
   liveSessionsRegistry: SessionRegistryFile;
@@ -205,10 +212,12 @@ export interface HookBridgeDeps {
    */
   subagentAlerts?: SubagentAlertSink;
   /**
-   * How long a binary prompt's hook is held for a phone answer, in ms
-   * (`[prompts] hold_seconds`, #1126). Required: see `AutoApproveGateDeps.holdMs`.
+   * Hold duration in ms or the per-tool selector used in production (#1837);
+   * see `AutoApproveGateDeps.holdMs`.
    */
-  holdMs: number;
+  holdMs: number | ((toolName: string) => number);
+  /** Short post-handback terminal-prompt window. */
+  terminalPromptMs: number;
   /** The registered PermissionRequest hook timeout, in ms (#1126). See
    *  `AutoApproveGateDeps.hookTimeoutMs`. Required, so no session silently
    *  treats Claude's own timeout as a terminal No. */
@@ -240,6 +249,16 @@ export interface HookBridgeDeps {
    * Throw-safe here.
    */
   pushTurnFailed?: (sessionId: UUID, input: StopFailureHookInput) => void;
+  /**
+   * Confirms a sent chat message to its sender once Claude reports the prompt it typed (#1818).
+   * Called from the `UserPromptSubmit` listener for an admitted main-agent prompt only, so it
+   * must stay cheap. Absent (tests, callers without chat) confirms nothing.
+   */
+  chatAcceptance?: {
+    promptSubmitted(sessionId: UUID, prompt: string): boolean;
+    queuedCommand?(sessionId: UUID, prompt: string, timestamp: unknown, uuid: string): boolean;
+    forget(sessionId: UUID): void;
+  };
   /**
    * Clear the `turn_failed` notice this session may have pushed (#1153): the
    * quiet dismissal sharing its collapse key, fired on the next main-agent
@@ -298,8 +317,8 @@ export interface SessionGateHandle {
    *  Forwards to `AutoApproveGate.hasMainHold`. */
   hasMainHold: () => boolean;
   /** Is a hook-backed dialog this gate knows about (or may be) on screen:
-   *  a live main hold, or a prompt waiting in the terminal younger than the
-   *  session's hold length (#1126)? Forwards to
+   *  a live main hold, or a prompt handed to the terminal less than
+   *  `[prompts] hold_seconds` ago (#1837)? Forwards to
    *  `AutoApproveGate.hasOpenHookPrompt`; read by `promptUpDeps` (#1155). */
   hasOpenHookPrompt: () => boolean;
   /** A bare Escape reached the terminal through remi (#1155): resolve the
@@ -652,6 +671,7 @@ export function setupHookBridge(
       // suppressed for hooked sessions.
       onHeldEscalate: (questionId, answerPath) => tracker.pushHeldHook(questionId, answerPath),
       holdMs: deps.holdMs,
+      terminalPromptMs: deps.terminalPromptMs,
       hookTimeoutMs: deps.hookTimeoutMs,
       // #1126: a held prompt was released to the terminal without an answer
       // (its deadline, Claude's hook timeout, an ambiguous signal, `remi
@@ -746,10 +766,19 @@ export function setupHookBridge(
       transcriptWatchers,
       transcriptFallbackTimers,
       transcriptDiscovery,
+      onQueuedCommand: (id, prompt, timestamp, uuid) => {
+        deps.chatAcceptance?.queuedCommand?.(id, prompt, timestamp, uuid);
+      },
+      withholdTranscriptPath: deps.withholdTranscriptPath,
       messageApi,
       sendAndRecord,
       currentPort,
       onRotation: () => {
+        try {
+          deps.usage?.rotate();
+        } catch {
+          logError('[Profiles] Usage observation unavailable');
+        }
         // The pre-#453 restart branch's injected side effects: drop any hook
         // record stashed before the rotation so the new session's first PTY
         // prompt cannot merge stale option labels, and dismiss + drop the
@@ -824,6 +853,8 @@ export function setupHookBridge(
   hookServer.on('PreToolUse', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
+    // #1773: admitted tool hooks are activity heartbeats, including subagents.
+    messageApi.noteWorkEvent({ type: 'activity' });
     if (isSubagentEvent(input)) {
       // #763: an agent-tagged PreToolUse means that agent's pending
       // permission resolved without a PTY render we could pair (the
@@ -894,6 +925,8 @@ export function setupHookBridge(
   hookServer.on('PostToolUse', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
+    // #1773: a completed tool call refreshes the busy-state bound.
+    messageApi.noteWorkEvent({ type: 'activity' });
     // #891: PostToolUse now carries duration_ms. No dedicated tool-activity
     // tracker/UI exists to put it in yet (the epic notes a live view needs
     // Q6's bus) -- this only stops discarding the signal that is actually
@@ -972,6 +1005,13 @@ export function setupHookBridge(
       log(`[Hooks] Dropped post-SessionEnd Notification: type=${input.notification_type}`);
       return;
     }
+    if (!isSubagentEvent(input)) {
+      try {
+        deps.usage?.notification(input.notification_type);
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
     // Phase 4 (#419): subagent notifications previously dropped here
     // based on agent_id presence. Now we forward; QuestionPresenceTracker
     // gates the push by PTY presence. A hot-switched subagent view that
@@ -1019,7 +1059,20 @@ export function setupHookBridge(
   hookServer.on('Stop', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
-    if (!input.stop_hook_active && !isSubagentEvent(input)) tracker.onAgentTurnEnded();
+    if (!isSubagentEvent(input)) {
+      try {
+        deps.usage?.stop();
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
+    // The main agent's turn ended (not a stop-hook re-entry, not a subagent).
+    const mainTurnEnded = !input.stop_hook_active && !isSubagentEvent(input);
+    if (mainTurnEnded) {
+      // #1773: closes the keep-awake turn opened by UserPromptSubmit.
+      messageApi.noteWorkEvent({ type: 'turn-close' });
+      tracker.onAgentTurnEnded();
+    }
     // #711: mainOnly -- Stop fires whenever the LEAD agent idles, even while
     // teammates (subagent/agent_id-tagged permission escalations) are still
     // running. A wholesale cancelStale here resolved every teammate's
@@ -1028,7 +1081,7 @@ export function setupHookBridge(
     autoApproveGate.cancelStale('Stop', { mainOnly: true });
     // #1153: a turn that finished well supersedes an earlier "Claude stopped"
     // notice. Not for a stop-hook re-entry (the turn is still going).
-    if (!input.stop_hook_active && !isSubagentEvent(input)) dismissTurnFailedNotice();
+    if (mainTurnEnded) dismissTurnFailedNotice();
     // #1200: #891's completion text now reaches the notification sink through
     // cli.ts's onTurnStop listener. Diagnostics record only the operation,
     // never its private text or session id; truncating a message does not
@@ -1045,6 +1098,10 @@ export function setupHookBridge(
     // sync here — the binder is the single source of truth.
     binder.onSessionEnd(input);
     if (!binder.admits(input)) return;
+    // #1773: SessionEnd also fires on /clear and /resume with the PTY and the
+    // daemon alive, so it closes the turn (handleSessionEnd below sets idle)
+    // and a later turn can hold again. Only the session's dispose ends the hold for good.
+    messageApi.noteWorkEvent({ type: 'turn-close' });
     autoApproveGate.cancelStale('SessionEnd', { resolvedBy: 'harness' });
     handlers.onSessionEnd?.(input);
   });
@@ -1059,6 +1116,14 @@ export function setupHookBridge(
   hookServer.on('StopFailure', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
+    if (!isSubagentEvent(input) && input.error === 'rate_limit') {
+      try {
+        deps.usage?.rateLimit();
+      } catch {
+        logError('[Profiles] Usage observation unavailable');
+      }
+    }
+    if (!isSubagentEvent(input)) messageApi.noteWorkEvent({ type: 'turn-close' });
     // A turn that ended on an API error (usage or rate limit, authentication,
     // and similar; #1153). Claude ignores the hook's answer, so this is NOT a
     // question: the bridge sets the status to idle (main agent only) and
@@ -1268,11 +1333,22 @@ export function setupHookBridge(
   hookServer.on('UserPromptSubmit', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input) || isSubagentEvent(input)) return;
+    // #1773: Claude can reason without a tool event or a busy status change.
+    messageApi.noteWorkEvent({ type: 'turn-open' });
     // #1126: the user typed a new prompt, so the main agent is not waiting
     // on a permission dialog any more. Closes a main prompt that was
     // answered No in the terminal after its hold was released (that fires
     // no hook at all), so its open entry cannot outlive the turn.
     autoApproveGate.cancelStale('UserPromptSubmit', { mainOnly: true });
+    // #1818: Claude's own report that it submitted this prompt confirms the chat message the
+    // daemon typed with exactly this text, if one is waiting. A terminal-typed prompt matches
+    // nothing. A failure here must never reach the hook response.
+    try {
+      if (typeof input.prompt === 'string')
+        deps.chatAcceptance?.promptSubmitted(sessionId, input.prompt);
+    } catch (err) {
+      logError(`[Hooks] chat acceptance failed: ${errorToString(err)}`);
+    }
     // A new prompt does NOT clear a "Claude stopped" notice (#1226): at a
     // usage limit every prompt fails too, and clearing here re-alerted the
     // phone on each retry. The next main-agent tool call or `Stop` clears it.
@@ -1297,6 +1373,7 @@ export function setupHookBridge(
     admits: (input: HookInput) => binder.admits(input),
     closeBinder: () => {
       binder.close();
+      deps.chatAcceptance?.forget(sessionId);
       // Drop the per-session PermissionRequest resolver (#496) so a stale
       // closure (over this session's gate/tracker) can't fire after teardown.
       hookServer.setPermissionResolver(null);

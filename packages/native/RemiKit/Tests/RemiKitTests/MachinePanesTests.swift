@@ -19,6 +19,7 @@ struct MachinePanesTests {
 
     @MainActor struct Fixture {
         let store: MachineStore
+        let directory: URL?
         let origin: MachineEndpoint
         let machine: String
         let childA: MachineEndpoint
@@ -35,6 +36,11 @@ struct MachinePanesTests {
 
         func decodedTerminal() throws -> [TerminalViewMessage] { sent.frames.compactMap { try? TerminalViewMessage.decode($0) } }
         func decodedFile() throws -> [FileFetchMessage] { sent.frames.compactMap { try? FileFetchMessage.decode($0) } }
+
+        func cleanup() {
+            store.stop()
+            if let directory { try? FileManager.default.removeItem(at: directory) }
+        }
     }
 
     private static func descriptor() throws -> [String: Any] {
@@ -58,20 +64,36 @@ struct MachinePanesTests {
         return s
     }
 
-    /// A connected machine with two daemon sessions on two child routes, and a permissive policy.
+    /// A connected signed WSS machine with two daemon sessions on two child routes.
     private func fixture(
-        capabilities: [String] = ["terminal_view", "file_download"], permissive: Bool = true,
+        capabilities: [String] = ["terminal_view", "file_download"],
+        rootCapabilities: [String]? = nil,
+        secure: Bool = true,
+        allowFileDownloads: Bool = false,
+        useFrameSink: Bool = true,
         a: [String: Any] = [:]
     ) throws -> Fixture {
-        let origin = MachineEndpoint(host: "192.0.2.50", port: 28050)
-        let store = MachineStore(endpoints: [origin], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-panes-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let origin = MachineEndpoint(host: "192.0.2.50", port: 28050, secure: secure)
+        let store = MachineStore(profiles: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        if secure {
+            store.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: directory))
+        }
+        store.ownedSuppressConnectionStart = true
         store.start()
+        store.addMachine(origin)
         let generation = try #require(store.connectionGenerations[origin])
         let ack: HelloAckMessage = try Self.frame([
-            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1, "capabilities": capabilities,
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "capabilities": rootCapabilities ?? capabilities,
             "machine": try Self.descriptor(),
         ])
-        store.receive(.hello(ack), from: origin, generation: generation)
+        // This suite enters at the post-verification Store seam; the matching
+        // socket-authentication controls run in NativeWSSTransportTests and DirectTerminalPaneSourceTests.
+        let authority = Data(repeating: 9, count: 32)
+        store.ownedObserveParentHello(origin, key: authority)
+        store.receive(.hello(ack, authorityPublicKey: authority), from: origin, generation: generation)
         store.receive(.connected(sessionId: nil), from: origin, generation: generation)
         let list: SessionListResponse = try Self.frame([
             "type": "session_list_response", "requestId": "list",
@@ -82,22 +104,32 @@ struct MachinePanesTests {
             "daemonPorts": [28051, 28052], "machine": try Self.descriptor(),
         ])
         store.receive(.sessions(list), from: origin, generation: generation)
-        // A session daemon's own traffic (a question, a transcript) routes its session to that
-        // connection; the test sets the same routes directly.
+        let childA = origin.sessionChild(port: 28051)
+        let childB = origin.sessionChild(port: 28052)
         let machineID = try #require(store.machines.first?.id)
-        for (port, session) in [(28051, Self.sessionA), (28052, Self.sessionB)] {
-            store.routeBySession[store.sessionKey(machineID: machineID, sessionID: session)] =
-                MachineEndpoint(host: origin.host, port: port)
+        for (child, session) in [(childA, Self.sessionA), (childB, Self.sessionB)] {
+            let childGeneration = try #require(store.connectionGenerations[child])
+            store.ownedObserveParentHello(child, key: authority)
+            let childAck: HelloAckMessage = try Self.frame([
+                "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+                "sessionId": session, "capabilities": capabilities,
+                "machine": try Self.descriptor(),
+            ])
+            store.receive(.hello(childAck, authorityPublicKey: authority), from: child, generation: childGeneration)
+            store.receive(.connected(sessionId: session), from: child, generation: childGeneration)
+            store.routeBySession[store.sessionKey(machineID: machineID, sessionID: session)] = child
         }
         let sent = Sent()
-        if permissive {
-            store.paneTransportPolicy = PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: true)
+        if allowFileDownloads {
+            store.paneTransportPolicy = PaneTransportPolicy(
+                directTerminalView: true, directFileDownload: true, relaySemanticChild: false)
+        }
+        if useFrameSink {
             store.paneFrameSender = { sent.frames.append($0) }
         }
         return Fixture(
-            store: store, origin: origin, machine: try #require(store.machines.first?.id),
-            childA: MachineEndpoint(host: origin.host, port: 28051), childB: MachineEndpoint(host: origin.host, port: 28052),
-            sent: sent)
+            store: store, directory: directory, origin: origin, machine: machineID,
+            childA: childA, childB: childB, sent: sent)
     }
 
     private func terminalHeader(_ id: String = "00000000-0000-4000-8000-000000000001", session: String = sessionA) -> WireHeader {
@@ -114,13 +146,13 @@ struct MachinePanesTests {
 
     @Test func sessionListKeepsTheHarnessSessionId() throws {
         let f = try fixture(a: ["harnessSessionId": "h-a"])
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         #expect(f.store.machines.first?.sessions.first { $0.sessionId == Self.sessionA }?.harnessSessionId == "h-a")
     }
 
     @Test func machineWithoutTheCapabilityIsToldToUpdate() throws {
-        let f = try fixture(capabilities: ["workspaces"])
-        defer { f.store.stop() }
+        let f = try fixture(capabilities: ["workspaces"], allowFileDownloads: true)
+        defer { f.cleanup() }
         guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
             Issue.record("started")
             return
@@ -135,24 +167,60 @@ struct MachinePanesTests {
         #expect(f.store.terminalViews.isEmpty && f.store.fileDownloads.isEmpty && f.sent.frames.isEmpty)
     }
 
-    @Test func advertisedCapabilityIsBlockedByTheRealPolicyOnARealRoute() throws {
-        let f = try fixture(permissive: false)
-        defer { f.store.stop() }
-        #expect(f.store.routeBySession[f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)] == f.childA)
+    @Test func currentPolicyAdmitsWSSOnlyForTerminalAndBlocksPlainWSAndFileDownload() throws {
+        let secure = try fixture()
+        defer { secure.cleanup() }
+        #expect(secure.store.routeBySession[secure.store.sessionKey(machineID: secure.machine, sessionID: Self.sessionA)] == secure.childA)
+        #expect(secure.store.openTerminal(machineID: secure.machine, sessionID: Self.sessionA) == .started)
         #expect(
-            f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA)
-                == .blocked(PaneTransportPolicy.current.reason(viaRelay: false)!))
+            secure.store.beginFileDownload(machineID: secure.machine, sessionID: Self.sessionA, path: "a.txt")
+                == .blocked(PaneTransportPolicy.current.reason(for: secure.childA, needs: .fileDownload)!))
+        #expect(secure.store.fileDownloads.isEmpty)
+
+        let plain = try fixture(secure: false, useFrameSink: false)
+        defer { plain.cleanup() }
         #expect(
-            f.store.beginFileDownload(machineID: f.machine, sessionID: Self.sessionA, path: "a.txt")
-                == .blocked(PaneTransportPolicy.current.reason(viaRelay: false)!))
-        #expect(f.store.terminalViews.isEmpty && f.store.fileDownloads.isEmpty)
+            plain.store.openTerminal(machineID: plain.machine, sessionID: Self.sessionA)
+                == .blocked(PaneTransportPolicy.current.reason(for: plain.childA, needs: .terminalView)!))
+        #expect(
+            plain.store.beginFileDownload(machineID: plain.machine, sessionID: Self.sessionA, path: "a.txt")
+                == .blocked(PaneTransportPolicy.current.reason(for: plain.childA, needs: .fileDownload)!))
+        #expect(plain.store.terminalViews.isEmpty && plain.store.fileDownloads.isEmpty)
+    }
+
+    @Test func hubOnlyCapabilityDoesNotAdmitAChildWithoutIt() throws {
+        let f = try fixture(capabilities: ["workspaces"], rootCapabilities: ["terminal_view"])
+        defer { f.cleanup() }
+        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
+            Issue.record("hub ack must not unlock child terminal")
+            return
+        }
+        #expect(reason.contains("cannot show the terminal of the attached session"))
+        #expect(f.store.terminalViews.isEmpty && f.sent.frames.isEmpty)
+    }
+
+    @Test func mismatchedChildSessionAckIsBlocked() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let wrongAck: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "sessionId": Self.sessionB, "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(wrongAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
+            Issue.record("wrong session ack must block")
+            return
+        }
+        #expect(reason.contains("does not match"))
+        #expect(f.store.terminalViews.isEmpty)
     }
 
     // MARK: Binding
 
     @Test func claudeFallsBackToClaudeSessionId() throws {
         let f = try fixture()
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().first else { Issue.record("no open"); return }
         #expect(open.binding == AttachedBinding(harness: .claude, harnessSessionId: "claude-a"))
@@ -161,7 +229,7 @@ struct MachinePanesTests {
 
     @Test func harnessSessionIdWinsAndCodexUsesIt() throws {
         let f = try fixture(a: ["harness": "codex", "harnessSessionId": "codex-1", "claudeSessionId": NSNull()])
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().first else { Issue.record("no open"); return }
         #expect(open.binding == AttachedBinding(harness: .codex, harnessSessionId: "codex-1"))
@@ -169,7 +237,7 @@ struct MachinePanesTests {
 
     @Test func codexWithoutAHarnessSessionIdDoesNotBorrowClaudesId() throws {
         let f = try fixture(a: ["harness": "codex", "claudeSessionId": "claude-a"])
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
             Issue.record("started"); return
         }
@@ -179,7 +247,7 @@ struct MachinePanesTests {
 
     @Test func aSessionThatIsNotDaemonOwnedHasNoBinding() throws {
         let f = try fixture(a: ["source": "transcript"])
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         // Give it a route anyway, so the binding is the check that stops it.
         f.store.routeBySession[f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)] = f.childA
         guard case .blocked(let reason) = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
@@ -192,7 +260,7 @@ struct MachinePanesTests {
 
     @Test func terminalOpensReadsAndClosesThroughRealFrames() throws {
         let f = try fixture()
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
 
@@ -212,14 +280,57 @@ struct MachinePanesTests {
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.screen == nil)
     }
 
+    @Test func capabilityWithdrawalAndBindingChangeRemoveOldScreens() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
+        try f.deliver(.terminalView(openedFor(open)), from: f.childA)
+        guard case .read(let read)? = try f.decodedTerminal().last else { Issue.record("no read"); return }
+        let snapshot = SessionTerminalSnapshot(
+            header: terminalHeader(), requestId: read.header.id, viewId: Self.view, revision: 2, columns: 10, rows: 1,
+            lines: ["live line"], cursor: nil)
+        try f.deliver(.terminalView(.snapshot(snapshot)), from: f.childA)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.screen?.lines == ["live line"])
+
+        // Capability withdrawal drops the view and clears the cached screen immediately.
+        let withdrawn: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "sessionId": Self.sessionA, "capabilities": ["workspaces"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(withdrawn, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA) == nil)
+
+        // Restore capability, reopen, then rotate binding in session_list_response.
+        let restored: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "sessionId": Self.sessionA, "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(restored, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.isActive == true)
+        let rotatedList: SessionListResponse = try Self.frame([
+            "type": "session_list_response", "requestId": "list-rotated",
+            "sessions": [
+                Self.session(Self.sessionA, port: 28051, ["claudeSessionId": "claude-rotated", "harness": "claude"]),
+            ],
+            "daemonPorts": [28051, 28052], "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.sessions(rotatedList), from: f.childA)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA) == nil)
+    }
+
     @Test func blockedLeaveSendsNothingAndLeavesNothingBehind() throws {
         let f = try fixture()
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         _ = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA)
         guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
         try f.deliver(.terminalView(openedFor(open)), from: f.childA)
         let before = f.sent.frames.count
-        f.store.paneTransportPolicy = .current  // the route stops qualifying
+        f.store.paneTransportPolicy = PaneTransportPolicy(
+            directTerminalView: false, directFileDownload: false, relaySemanticChild: false)
         f.store.leaveTerminal(machineID: f.machine, sessionID: Self.sessionA)
         #expect(f.sent.frames.count == before)  // nothing could go out; the host retires the view with the connection
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .closed)
@@ -227,7 +338,7 @@ struct MachinePanesTests {
 
     @Test func framesFromTheWrongEndpointAreDropped() throws {
         let f = try fixture()
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         _ = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA)
         guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
         let framesBefore = f.sent.frames.count
@@ -243,7 +354,7 @@ struct MachinePanesTests {
 
     @Test func unsolicitedFramesWithoutAViewAreIgnored() throws {
         let f = try fixture()
-        defer { f.store.stop() }
+        defer { f.cleanup() }
         let snapshot = SessionTerminalSnapshot(
             header: terminalHeader(), requestId: "00000000-0000-4000-8000-000000000002", viewId: Self.view, revision: 1,
             columns: 4, rows: 1, lines: ["x"], cursor: nil)
@@ -265,8 +376,8 @@ struct MachinePanesTests {
     }
 
     @Test func fileDownloadSendsBeginReadCompleteAndNeverExposesPartials() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         let begin = try download(f)
         #expect(begin.relativePath == "src/report.txt")
         #expect(begin.binding == AttachedBinding(harness: .claude, harnessSessionId: "claude-a"))
@@ -299,8 +410,8 @@ struct MachinePanesTests {
     }
 
     @Test func cancelSendsCancelAndDiscardCancelsARunningDownload() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         let begin = try download(f)
         f.store.cancelFileDownload(machineID: f.machine, sessionID: Self.sessionA)
         guard case .cancel(let cancel)? = try f.decodedFile().last else { Issue.record("no cancel"); return }
@@ -315,8 +426,8 @@ struct MachinePanesTests {
     }
 
     @Test func aRunningDownloadBlocksASecondAndBadPathsSendNothing() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         #expect(f.store.beginFileDownload(machineID: f.machine, sessionID: Self.sessionA, path: "a\\b") == .invalidPath(.unsafeCharacter))
         #expect(f.sent.frames.isEmpty)
         _ = try download(f)
@@ -327,8 +438,8 @@ struct MachinePanesTests {
     }
 
     @Test func offerForAnotherFileEndsTheDownloadAndCancels() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         let begin = try download(f)
         let data = Data([1, 2, 3])
         try f.deliver(.fileFetch(.accepted(FileFetchAccepted(
@@ -341,8 +452,8 @@ struct MachinePanesTests {
     }
 
     @Test func fileFramesFromTheWrongEndpointAreDropped() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         let begin = try download(f)
         let data = Data([1])
         let offer = FileFetchMessage.accepted(FileFetchAccepted(
@@ -357,16 +468,21 @@ struct MachinePanesTests {
     // MARK: Connection loss and cleanup
 
     @Test func lostSessionConnectionInterruptsTheViewAndDiscardsTheDownload() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         _ = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA)
         _ = try download(f)
         try f.deliver(.fileFetch(.refused(FileFetchRefused(
             header: terminalHeader(), requestId: "00000000-0000-4000-8000-000000000009", operation: .read, code: .busy))),
             from: f.childA)  // unrelated; changes nothing
         let framesBefore = f.sent.frames.count
-        // A connection other than the session's does not disturb it.
-        try f.deliver(.hello(try Self.frame(["type": "hello_ack", "serverVersion": "1"])), from: f.childB)
+        // A signed event on another session's connection does not disturb session A's view.
+        let otherHello: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1", "protocolVersion": 1,
+            "sessionId": Self.sessionB, "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(otherHello, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childB)
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .opening)
 
         f.store.receive(.stopped, from: f.childA, generation: try f.generation(f.childA))
@@ -374,11 +490,16 @@ struct MachinePanesTests {
         #expect(f.store.fileDownload(machineID: f.machine, sessionID: Self.sessionA)?.status
             == .failed(FileDownloadFlow.text(for: .disconnected)))
         #expect(f.sent.frames.count == framesBefore)  // a dead connection sends no close or cancel
+
+        // An unsigned Hello on any socket of a secure profile fails closed and drops terminal views.
+        let unsignedHello: HelloAckMessage = try Self.frame(["type": "hello_ack", "serverVersion": "1"])
+        try f.deliver(.hello(unsignedHello, authorityPublicKey: nil), from: f.childB)
+        #expect(f.store.terminalViews.isEmpty)
     }
 
     @Test func removingTheMachineDropsViewsAndPartialDownloads() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         _ = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA)
         _ = try download(f)
         #expect(!f.store.terminalViews.isEmpty && !f.store.fileDownloads.isEmpty)
@@ -387,8 +508,8 @@ struct MachinePanesTests {
     }
 
     @Test func aKilledSessionDropsItsViewAndDownloadButNotAnotherSessions() throws {
-        let f = try fixture()
-        defer { f.store.stop() }
+        let f = try fixture(allowFileDownloads: true)
+        defer { f.cleanup() }
         for session in [Self.sessionA, Self.sessionB] {
             _ = f.store.openTerminal(machineID: f.machine, sessionID: session)
         }
@@ -405,14 +526,118 @@ struct MachinePanesTests {
 
     @Test func sendFailureOnARealConnectionInterruptsInsteadOfHanging() async throws {
         // No injected sink: the real connection is not open, so the send throws and the view is interrupted.
-        let f = try fixture()
-        defer { f.store.stop() }
-        f.store.paneFrameSender = nil
+        let f = try fixture(useFrameSink: false)
+        defer { f.cleanup() }
         #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
         for _ in 0..<50 where f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .opening {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .interrupted)
+    }
+
+    @Test func paneBlockAndAvailabilityAreReadOnlyAndHonorInjectedPolicy() throws {
+        let f = try fixture(useFrameSink: true)
+        defer { f.cleanup() }
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
+        let baseline = f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA)
+        #expect(baseline.filesBlock == PaneTransportPolicy.fileDownloadDisabledReason)
+
+        f.store.paneTransportPolicy = PaneTransportPolicy(
+            directTerminalView: true, directFileDownload: true, relaySemanticChild: false)
+        let overridden = f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA)
+        #expect(overridden.filesBlock == nil)
+
+        // Simulate revoked admission on an active view: read-only checks report blocked WITHOUT mutating store state.
+        let staleProfile = SecureDirectProfileIdentity(id: UUID(), incarnation: 99)
+        let staleAdmission = SecureDirectAdmission(
+            profile: staleProfile, machineID: f.machine, sessionID: Self.sessionA,
+            root: f.origin, child: f.childA, machinePublicKey: Data(repeating: 1, count: 32),
+            lifetime: UUID(), rootGeneration: UUID(), childGeneration: UUID(),
+            rootEpoch: UUID(), childEpoch: UUID())
+        f.store.terminalAdmissions[key] = staleAdmission
+
+        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView) != nil)
+        #expect(f.store.paneAvailabilityInputs(machineID: f.machine, sessionID: Self.sessionA).terminalBlock != nil)
+        #expect(f.store.terminalViews[key] != nil, "Read-only pane probes must not mutate terminalViews")
+
+        // A state-mutating tick revalidates active admissions and retires the view cleanly.
+        f.store.tickPanes()
+        #expect(f.store.terminalViews[key] == nil)
+        #expect(f.store.terminalAdmissions[key] == nil)
+    }
+
+    @Test func missingSessionIdOrHelloBindingMismatchBlocksTerminalView() throws {
+        let f = try fixture(a: ["harness": "codex", "harnessSessionId": "codex-new", "claudeSessionId": NSNull()])
+        defer { f.cleanup() }
+
+        // Missing sessionId in hello_ack must fail closed for .terminalView.
+        let missingSessionAck: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(missingSessionAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView)?.contains("does not match") == true)
+
+        // hello_ack reporting an older harnessSessionId than session_list_response blocks until synchronized.
+        let staleThreadAck: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "sessionId": Self.sessionA, "harness": "codex", "harnessSessionId": "codex-old",
+            "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(staleThreadAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView)?.contains("syncing") == true)
+        guard case .blocked = f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) else {
+            Issue.record("Mismatched hello harnessSessionId must block")
+            return
+        }
+
+        // Once hello_ack agrees with attachedBinding, open succeeds, then sessionId -> nil retires it.
+        let syncedAck: HelloAckMessage = try Self.frame([
+            "type": "hello_ack", "serverVersion": "1.0.0", "protocolVersion": 1,
+            "sessionId": Self.sessionA, "harness": "codex", "harnessSessionId": "codex-new",
+            "capabilities": ["terminal_view"],
+            "machine": try Self.descriptor(),
+        ])
+        try f.deliver(.hello(syncedAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.isActive == true)
+
+        try f.deliver(.hello(missingSessionAck, authorityPublicKey: Data(repeating: 9, count: 32)), from: f.childA)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA) == nil)
+    }
+
+    @Test func leaveDuringOpeningRetainsAdmissionAndRetireCancelsOldSendTask() async throws {
+        let f = try fixture(useFrameSink: true)
+        defer { f.cleanup() }
+        let key = f.store.sessionKey(machineID: f.machine, sessionID: Self.sessionA)
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        guard case .open(let open)? = try f.decodedTerminal().last else { Issue.record("no open"); return }
+
+        // Leaving during .opening preserves admission until late .opened produces .close.
+        f.store.leaveTerminal(machineID: f.machine, sessionID: Self.sessionA)
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .closed)
+        #expect(f.store.terminalAdmissions[key] != nil)
+        #expect(f.store.abandonedTerminalOpenRequestIDs[key] == open.header.id)
+
+        try f.deliver(.terminalView(openedFor(open)), from: f.childA)
+        guard case .close(let close)? = try f.decodedTerminal().last else { Issue.record("no abandoned close"); return }
+        #expect(close.viewId == Self.view)
+        #expect(f.store.terminalAdmissions[key] == nil)
+        #expect(f.store.abandonedTerminalOpenRequestIDs[key] == nil)
+
+        // A cancelled/stale send task from a retired controller lifetime cannot interrupt a newly opened view.
+        f.store.paneFrameSender = nil
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        let firstTask = try #require(f.store.paneSendTails[key])
+        f.store.retireTerminalViews { $0 == key }
+        #expect(firstTask.isCancelled)
+        f.store.paneFrameSender = { f.sent.frames.append($0) }
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        await firstTask.value
+        #expect(f.store.terminalView(machineID: f.machine, sessionID: Self.sessionA)?.state == .opening)
     }
 }
 #endif

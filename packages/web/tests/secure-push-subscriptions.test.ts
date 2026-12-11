@@ -182,3 +182,23 @@ test('a token change while the ticket is validated sends nothing for that ticket
     expect(sent.map((message) => message.token), 'A ticket validated for an old token is never sent').toEqual([second.token]);
   } finally { requests.closed(); await client.close(); }
 }, 30000);
+
+test('warning preference changes are distinct but never sent to the unverified sealed receiver', async () => {
+  const sent: SecurePushRegisterRequestMessage[] = [];
+  const { client, requests } = await pairedRequests(sent);
+  const outcomes = new Mailbox<SecurePushOutcome>();
+  const metadata = await nativeMetadata();
+  const subscriptions = new SecurePushSubscriptions({
+    prepare: async () => ({ metadata, validate: async () => {} }),
+    register: (_id, registration) => requests.registerPush(registration),
+  }, (_id, outcome) => outcomes.push(outcome));
+  const target = { connectionId: 'relay:warning', machinePublicKey: 'warning' };
+  try {
+    for (const prefs of [PREFS, { ...PREFS, usageWarning: false }, { ...PREFS, usageWarning: true }]) {
+      subscriptions.sync([target], prefs);
+      expect(await outcomes.next()).toEqual(ANSWERED);
+    }
+    expect(sent).toHaveLength(3);
+    for (const request of sent) expect(request.pushPrefs?.usageWarning).toBeUndefined();
+  } finally { requests.closed(); await client.close(); }
+}, 30000);

@@ -2,13 +2,23 @@ import RemiKit
 import RemiUI
 import SwiftUI
 
-/// The phone's landing view: every active session as a card, in the density the person chose
-/// (compact, medium or long, like a mail list). A card can be typed into in place, a long press
-/// previews the conversation, and the cards that need the person come first.
+/// The phone's landing view: every active session as a card. The toolbar sets one density for every
+/// card; from two columns, a card's own menu can override it until the toolbar or "Reset card sizes"
+/// is used. A long press previews the conversation, and the cards that need the person come first.
 ///
 /// The list never reorders while you are writing: with a field focused or a draft waiting,
 /// every card keeps its place, and the order refreshes when you stop.
 struct PhoneBoardScreen: View {
+    private struct CardResizeDrag: Equatable {
+        let startSize: RemiTileSize
+        var previewSize: RemiTileSize
+        let startSpan: Int
+        var previewSpan: Int
+        let columnWidth: CGFloat
+        let columnCount: Int
+        let topCorner: Bool
+    }
+
     let sessions: [RemiSessionSummary]
     let machines: [RemiMachineSummary]
     /// Machines that are connected and have loaded their session list. Only these, once they
@@ -33,24 +43,61 @@ struct PhoneBoardScreen: View {
     let onManageMachines: () -> Void
     let onDismissError: () -> Void
     let onDismissNotice: () -> Void
+    /// Preview and test seed used only when no board state has been stored.
+    var initialBoard: RemiBoardState? = nil
 
     @AppStorage("remi.phone.board") private var boardStorage = ""
     @AppStorage("remi.phone.board.density") private var densityStorage = RemiTileSize.regular.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var board = RemiBoardState()
+    /// One entry per claimed card resize drag; captured on its first callback and removed when it ends or is invalidated.
+    @State private var cardResizeDrags: [String: CardResizeDrag] = [:]
     @State private var boardLoaded = false
     @State private var interactions: [String: Date] = [:]
     @State private var drafts: [String: String] = [:]
+    /// Per-card send feedback, kept outside the replaceable one-column and multi-column tile trees.
+    @State private var tileSendStates: [String: RemiBoardTileSendState] = [:]
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
+    /// The sole resolved column state; starts narrow so the first frame keeps the one-column stack.
+    @State private var columnLayout = RemiBoardColumns.resolve(paneWidth: 0)
     /// When each loaded machine entered `loadedMachines`, for the settling grace period.
     @State private var loadedAt: [String: Date] = [:]
     @State private var graceTick = 0
     @FocusState private var focus: String?
+    /// The single pending-focus task shared by `focusNext` and `columnLayoutDidChange`.
     @State private var focusTask: Task<Void, Never>?
+    /// Focus captured immediately before `columnLayout` changes, before the composer observer can clear it.
+    @State private var focusBeforeColumnChange: String?
 
     private var density: RemiTileSize { RemiTileSize.phoneDensity(stored: densityStorage) }
+
+    private func effectiveSize(for session: RemiSessionSummary) -> RemiTileSize {
+        RemiTileSize.effectivePhoneSize(
+            toolbarDensity: density,
+            explicitSize: board.explicitSize(for: RemiBoardOrder.key(for: session)),
+            columnCount: columnLayout.columnCount
+        )
+    }
+
+    private func displayedSize(for session: RemiSessionSummary) -> RemiTileSize {
+        let presentation = RemiBoardCardPresentation(columnCount: columnLayout.columnCount)
+        guard presentation.isMultiColumn,
+              let drag = cardResizeDrags[RemiBoardOrder.key(for: session)]
+        else { return effectiveSize(for: session) }
+        return drag.previewSize
+    }
+
+    private func displayedSpan(for session: RemiSessionSummary) -> Int {
+        let count = columnLayout.columnCount
+        guard RemiBoardCardPresentation(columnCount: count).isMultiColumn else { return 1 }
+        if let drag = cardResizeDrags[RemiBoardOrder.key(for: session)] {
+            return min(max(drag.previewSpan, 1), count)
+        }
+        return min(max(board.span(for: RemiBoardOrder.key(for: session)), 1), count)
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { timeline in
@@ -72,6 +119,10 @@ struct PhoneBoardScreen: View {
             // The composers are gone in Compact; do not leave the keyboard waiting for one.
             if !size.showsComposer { focus = nil }
         }
+        .onChange(of: composerKeys) { _, keys in
+            if let focusedKey = focus, !keys.contains(focusedKey) { focus = nil }
+        }
+        .onChange(of: columnLayout.columnCount) { _, _ in columnLayoutDidChange() }
         .onAppear(perform: loadBoard)
         .onChange(of: sessions.map(RemiBoardOrder.key(for:))) { pruneBoard() }
         .onChange(of: loadedMachines, initial: true) { _, ids in
@@ -93,9 +144,9 @@ struct PhoneBoardScreen: View {
         }
     }
 
-    /// Forgets pins and sizes of sessions a settled machine no longer lists, and drafts and
-    /// interactions of sessions that are gone. Every session counts as live here, finished ones
-    /// too, so showing them again finds their pins. Saves only when something was removed.
+    /// Forgets pins, sizes and spans of sessions a settled machine no longer lists, plus stale resize
+    /// drags, drafts, send states, and interactions. Finished sessions still count as live so their pins remain.
+    /// Saves only when persisted Board state was removed.
     private func pruneBoard() {
         let live = Set(sessions.map(RemiBoardOrder.key(for:)))
         let now = Date()
@@ -103,6 +154,8 @@ struct PhoneBoardScreen: View {
             RemiLastThreads.isSettled(connectedAt: loadedAt[$0], now: now)
         })
         if board.prune(live: live, connectedMachines: settled) { saveBoard() }
+        cardResizeDrags = cardResizeDrags.filter { live.contains($0.key) }
+        tileSendStates = RemiBoardOrder.keeping(tileSendStates, live: live, settledMachines: settled)
         drafts = RemiBoardOrder.keeping(drafts, live: live, settledMachines: settled)
         interactions = RemiBoardOrder.keeping(interactions, live: live, settledMachines: settled)
     }
@@ -112,9 +165,10 @@ struct PhoneBoardScreen: View {
     private func content(now: Date) -> some View {
         let ordered = arranged(now: now)
         let order = ordered.map(RemiBoardOrder.key(for:))
-        // The cursor goes only to a tile with a working composer, and in the compact density
-        // there are none.
-        let liveOrder = density.showsComposer ? ordered.filter(\.isLive).map(RemiBoardOrder.key(for:)) : []
+        // The cursor goes only to live tiles whose displayed size has a working composer.
+        let liveOrder = ordered
+            .filter { $0.isLive && displayedSize(for: $0).showsComposer }
+            .map(RemiBoardOrder.key(for:))
         return ScrollViewReader { reader in
             boardScroll(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)
         }
@@ -124,35 +178,110 @@ struct PhoneBoardScreen: View {
     private func boardScroll(
         ordered: [RemiSessionSummary], order: [String], liveOrder: [String], reader: ScrollViewProxy
     ) -> some View {
-        ScrollView {
-            LazyVStack(spacing: RemiTheme.Spacing.s) {
-                if let errorMessage {
-                    RemiFeedbackBanner(message: errorMessage, tone: .error, onDismiss: onDismissError)
+        return ScrollView {
+            if !RemiBoardCardPresentation(columnCount: columnLayout.columnCount).isMultiColumn {
+                singleColumnStack(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)
+            } else {
+                multipleColumnStack(
+                    ordered: ordered,
+                    order: order,
+                    liveOrder: liveOrder,
+                    reader: reader,
+                    columnLayout: columnLayout
+                )
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            let resolved = RemiBoardColumns.resolve(
+                paneWidth: width,
+                previousColumnCount: columnLayout.columnCount
+            )
+            if resolved.columnCount != columnLayout.columnCount {
+                // Capture first because the composerKeys observer may clear focus for the new layout.
+                focusBeforeColumnChange = focus
+            }
+            if resolved != columnLayout { columnLayout = resolved }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    /// Shared feedback, machine, filter and empty-state rows for both stack variants.
+    @ViewBuilder
+    private func boardHeader(isEmpty: Bool) -> some View {
+        if let errorMessage {
+            RemiFeedbackBanner(message: errorMessage, tone: .error, onDismiss: onDismissError)
+        }
+        if let noticeMessage {
+            RemiFeedbackBanner(message: noticeMessage, tone: .information, onDismiss: onDismissNotice)
+        }
+        PhoneMachineProblemRows(machines: machines, onManage: onManageMachines)
+        // With no machine there is nothing to filter; the first screen is the way to add one.
+        if !machines.isEmpty { chips }
+        if isEmpty { emptyState }
+    }
+
+    /// The pre-columns stack, kept unchanged for one column by `handoff/ipad-board.md`.
+    private func singleColumnStack(
+        ordered: [RemiSessionSummary], order: [String], liveOrder: [String], reader: ScrollViewProxy
+    ) -> some View {
+        LazyVStack(spacing: RemiTheme.Spacing.s) {
+            boardHeader(isEmpty: ordered.isEmpty)
+            if !ordered.isEmpty {
+                ForEach(ordered) { session in
+                    tile(session, order: order, liveOrder: liveOrder, reader: reader)
+                        .id(RemiBoardOrder.key(for: session))
                 }
-                if let noticeMessage {
-                    RemiFeedbackBanner(message: noticeMessage, tone: .information, onDismiss: onDismissNotice)
-                }
-                PhoneMachineProblemRows(machines: machines, onManage: onManageMachines)
-                // With no machine there is nothing to filter; the first screen is the way to add one.
-                if !machines.isEmpty { chips }
-                if ordered.isEmpty {
-                    emptyState
-                } else {
+            }
+        }
+        .padding(RemiTheme.Spacing.m)
+        .remiReadableScrollColumn()
+        .animation(RemiTheme.Motion.standard, value: order)
+    }
+
+    /// Uses a full-pane header and a centered card group without the readable-column cap. Its one
+    /// flat tile tree keeps a card's identity when placement moves it between columns.
+    private func multipleColumnStack(
+        ordered: [RemiSessionSummary],
+        order: [String],
+        liveOrder: [String],
+        reader: ScrollViewProxy,
+        columnLayout: RemiBoardColumns
+    ) -> some View {
+        let heights = ordered.map { displayedSize(for: $0).phoneCardHeight }
+        let placements = RemiBoardColumns.placements(
+            itemCount: ordered.count,
+            columnCount: columnLayout.columnCount,
+            heights: heights,
+            spans: ordered.map { displayedSpan(for: $0) }
+        )
+        return LazyVStack(spacing: RemiTheme.Spacing.s) {
+            boardHeader(isEmpty: ordered.isEmpty)
+            if !ordered.isEmpty {
+                RemiBoardColumnsLayout(
+                    placements: placements,
+                    columnCount: columnLayout.columnCount,
+                    columnWidth: columnLayout.cardWidth,
+                    spacing: RemiBoardColumns.spacing
+                ) {
                     ForEach(ordered) { session in
                         tile(session, order: order, liveOrder: liveOrder, reader: reader)
                             .id(RemiBoardOrder.key(for: session))
                     }
                 }
+                .frame(width: columnLayout.groupWidth, alignment: .top)
+                .frame(maxWidth: .infinity)
             }
-            .padding(RemiTheme.Spacing.m)
-            .remiReadableScrollColumn()
-            .animation(RemiTheme.Motion.standard, value: order)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .padding(.vertical, RemiTheme.Spacing.m)
+        .padding(.horizontal, RemiBoardColumns.margin)
+        .animation(RemiTheme.Motion.standard, value: order)
     }
 
     /// Moves the cursor to the next live tile: scrolls it into view first, because a lazy stack
-    /// has not built a tile that is off screen, then focuses it once it exists.
+    /// has not built a tile that is off screen, then focuses it once it exists. A layout change
+    /// can cancel this pending target and reassert the prior focused card; focus is not lost.
     private func focusNext(after key: String, in liveOrder: [String], reader: ScrollViewProxy) {
         guard let next = RemiBoardOrder.next(after: key, in: liveOrder) else { return }
         reader.scrollTo(next, anchor: .center)
@@ -164,16 +293,37 @@ struct PhoneBoardScreen: View {
         }
     }
 
+    /// Clears resize previews, restores focus only when the new layout has that composer, and clears it otherwise.
+    private func columnLayoutDidChange() {
+        cardResizeDrags = [:]
+        let key = RemiBoardTileStateRules.focusAfterLayoutChange(
+            focusedKey: focusBeforeColumnChange,
+            composerKeys: composerKeys
+        )
+        focusBeforeColumnChange = nil
+        focusTask?.cancel()
+        guard let key else {
+            focus = nil
+            return
+        }
+        focusTask = Task {
+            guard (try? await Task.sleep(for: .milliseconds(60))) != nil else { return }
+            guard composerKeys.contains(key) else { return }
+            guard focus == nil || focus == key else { return }
+            focus = key
+        }
+    }
+
     private var filtered: [RemiSessionSummary] {
         RemiBoardOrder.visible(
             sessions, machineID: machineFilter, onlyNeedsYou: onlyNeedsYou, showFinished: showFinished
         )
     }
 
-    /// The tiles on screen that have a working composer: none in the compact density, which
-    /// hides the composers. A draft left anywhere else must not freeze the order.
+    /// The tiles on screen that have a working composer. A draft in a compact row must not freeze
+    /// the order, while a draft in any visible composer still does.
     private var composerKeys: Set<String> {
-        density.showsComposer ? Set(filtered.filter(\.isLive).map(RemiBoardOrder.key(for:))) : []
+        Set(filtered.filter { $0.isLive && displayedSize(for: $0).showsComposer }.map(RemiBoardOrder.key(for:)))
     }
 
     private func arranged(now: Date) -> [RemiSessionSummary] {
@@ -189,14 +339,16 @@ struct PhoneBoardScreen: View {
         _ session: RemiSessionSummary, order: [String], liveOrder: [String], reader: ScrollViewProxy
     ) -> some View {
         let key = RemiBoardOrder.key(for: session)
+        let size = displayedSize(for: session)
         let waiting = questions.first {
             $0.machineID == session.machineID && $0.sessionID == session.id && $0.state == .pending
         }
         let entries = transcript(session)
+        let presentation = RemiBoardCardPresentation(columnCount: columnLayout.columnCount)
         return RemiBoardTile(
             session: session,
             tileKey: key,
-            size: density,
+            size: size,
             isPinned: board.isPinned(key),
             entries: entries,
             draft: Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 }),
@@ -210,6 +362,11 @@ struct PhoneBoardScreen: View {
                     focusNext(after: key, in: liveOrder, reader: reader)
                 }
                 return sent
+            },
+            onSetSize: { selectedSize in
+                board.setSize(selectedSize, for: key)
+                if selectedSize == .row && focus == key { focus = nil }
+                saveBoard()
             },
             onTogglePin: {
                 if board.isPinned(key) {
@@ -227,20 +384,186 @@ struct PhoneBoardScreen: View {
                     onCancel: { onCancel(card.machineID, card.sessionID, card.questionID) }
                 )
             },
-            extras: RemiBoardTileExtras(sizeChoices: [], height: density == .large ? 440 : 240) {
-                AnyView(RemiBoardPreview(session: session, entries: entries))
+            extras: RemiBoardTileExtras(
+                sizeChoices: presentation.sizeChoices,
+                height: size.phoneCardHeight,
+                preview: { AnyView(RemiBoardPreview(session: session, entries: entries)) },
+                growsToContent: presentation.growsToContent,
+                cornerResize: cornerResize(for: session, key: key, presentation: presentation)
+            ),
+            sendState: sendStateBinding(for: key)
+        )
+    }
+
+    /// Binds transient send feedback by key and ignores late failure completions for pruned entries.
+    private func sendStateBinding(for key: String) -> Binding<RemiBoardTileSendState> {
+        Binding(
+            get: { tileSendStates[key] ?? RemiBoardTileSendState() },
+            set: { state in
+                tileSendStates = RemiBoardTileStateRules.storing(state, forKey: key, in: tileSendStates)
             }
         )
+    }
+
+    private func cornerResize(
+        for session: RemiSessionSummary,
+        key: String,
+        presentation: RemiBoardCardPresentation
+    ) -> RemiBoardCornerResize? {
+        guard presentation.isMultiColumn else { return nil }
+        return RemiBoardCornerResize(
+            widthTitle: RemiBoardCardResize.widthTitle(for: displayedSpan(for: session)),
+            onDragChanged: { translation, topCorner in
+                updateCardResizePreview(
+                    for: key,
+                    startingAt: effectiveSize(for: session),
+                    startingSpan: displayedSpan(for: session),
+                    translation: translation,
+                    topCorner: topCorner
+                )
+            },
+            onDragEnded: { translation, topCorner in
+                finishCardResize(
+                    for: key,
+                    translation: translation,
+                    topCorner: topCorner
+                )
+            },
+            onDragCancelled: { topCorner in cancelCardResize(for: key, topCorner: topCorner) },
+            onStep: { spanDirection, sizeDirection in
+                stepCardResize(
+                    for: session,
+                    key: key,
+                    spanDirection: spanDirection,
+                    sizeDirection: sizeDirection
+                )
+            }
+        )
+    }
+
+    private func updateCardResizePreview(
+        for key: String,
+        startingAt fallbackSize: RemiTileSize,
+        startingSpan fallbackSpan: Int,
+        translation: CGSize,
+        topCorner: Bool
+    ) -> Bool {
+        let activeDrag = cardResizeDrags[key]
+        if let activeDrag, activeDrag.topCorner != topCorner { return false }
+        var drag = activeDrag ?? CardResizeDrag(
+            startSize: fallbackSize,
+            previewSize: fallbackSize,
+            startSpan: fallbackSpan,
+            previewSpan: fallbackSpan,
+            columnWidth: columnLayout.cardWidth,
+            columnCount: columnLayout.columnCount,
+            topCorner: topCorner
+        )
+        guard drag.topCorner == topCorner else { return false }
+        let next = RemiBoardCardResize.adjustment(
+            startingAt: drag.startSize,
+            span: drag.startSpan,
+            translation: translation,
+            topCorner: topCorner,
+            columnWidth: drag.columnWidth,
+            spacing: RemiBoardColumns.spacing,
+            columnCount: drag.columnCount
+        )
+        guard next.size != drag.previewSize || next.span != drag.previewSpan else {
+            if activeDrag == nil { cardResizeDrags[key] = drag }
+            return true
+        }
+        drag.previewSize = next.size
+        drag.previewSpan = next.span
+        withAnimation(reduceMotion ? nil : RemiTheme.Motion.standard) {
+            cardResizeDrags[key] = drag
+        }
+        return true
+    }
+
+    private func finishCardResize(
+        for key: String,
+        translation: CGSize,
+        topCorner: Bool
+    ) {
+        guard let drag = cardResizeDrags[key], drag.topCorner == topCorner else { return }
+        let final = RemiBoardCardResize.adjustment(
+            startingAt: drag.startSize,
+            span: drag.startSpan,
+            translation: translation,
+            topCorner: topCorner,
+            columnWidth: drag.columnWidth,
+            spacing: RemiBoardColumns.spacing,
+            columnCount: drag.columnCount
+        )
+        let sizeChanged = final.size != drag.startSize
+        let spanChanged = final.span != drag.startSpan
+        withAnimation(reduceMotion ? nil : RemiTheme.Motion.standard) {
+            cardResizeDrags[key] = nil
+            if sizeChanged { board.setSize(final.size, for: key) }
+            if spanChanged { board.setSpan(final.span, for: key) }
+            if final.size == .row && focus == key { focus = nil }
+        }
+        if sizeChanged || spanChanged { saveBoard() }
+    }
+
+    private func cancelCardResize(for key: String, topCorner: Bool) {
+        guard let drag = cardResizeDrags[key], drag.topCorner == topCorner else { return }
+        withAnimation(reduceMotion ? nil : RemiTheme.Motion.standard) {
+            cardResizeDrags[key] = nil
+        }
+    }
+
+    private func stepCardResize(
+        for session: RemiSessionSummary,
+        key: String,
+        spanDirection: Int,
+        sizeDirection: Int
+    ) {
+        guard cardResizeDrags[key] == nil else { return }
+        let currentSize = displayedSize(for: session)
+        let nextSize = RemiBoardCardResize.step(from: currentSize, direction: sizeDirection)
+        let currentSpan = displayedSpan(for: session)
+        let nextSpan = RemiBoardCardResize.step(
+            span: currentSpan,
+            direction: spanDirection,
+            columnCount: columnLayout.columnCount
+        )
+        let sizeChanged = nextSize != currentSize
+        let spanChanged = nextSpan != currentSpan
+        guard sizeChanged || spanChanged else { return }
+        withAnimation(reduceMotion ? nil : RemiTheme.Motion.standard) {
+            if sizeChanged { board.setSize(nextSize, for: key) }
+            if spanChanged { board.setSpan(nextSpan, for: key) }
+            if nextSize == .row && focus == key { focus = nil }
+        }
+        saveBoard()
     }
 
     // MARK: chrome
 
     private var densityMenu: some View {
         Menu {
-            Picker("Card size", selection: Binding(get: { density }, set: { densityStorage = $0.rawValue })) {
+            Picker("Card size", selection: Binding(get: { density }, set: { size in
+                board.clearSizes()
+                saveBoard()
+                densityStorage = size.rawValue
+            })) {
                 ForEach(RemiTileSize.phoneDensities, id: \.self) { size in
                     Text(size.densityTitle).tag(size)
                 }
+            }
+            if RemiBoardCardPresentation(columnCount: columnLayout.columnCount).isMultiColumn,
+               board.hasExplicitSizes || board.hasExplicitSpans
+            {
+                Button("Reset card sizes and widths", systemImage: "arrow.counterclockwise") {
+                    board.clearSizes()
+                    board.clearSpans()
+                    saveBoard()
+                }
+                .help(
+                    "The toolbar size sets every card. Reset removes per-card sizes and widths."
+                )
             }
         } label: {
             Label("Card size", systemImage: "rectangle.grid.1x2")
@@ -348,7 +671,8 @@ struct PhoneBoardScreen: View {
     private func loadBoard() {
         guard !boardLoaded else { return }
         boardLoaded = true
-        board = RemiBoardState(storage: boardStorage)
+        let storedBoard = RemiBoardState(storage: boardStorage)
+        board = storedBoard == RemiBoardState() ? (initialBoard ?? storedBoard) : storedBoard
     }
 
     private func saveBoard() { boardStorage = board.storageValue }
@@ -361,33 +685,99 @@ private struct GraceWindow: Hashable {
     let tick: Int
 }
 
-#Preview("Board") {
-    NavigationStack {
-        PhoneBoardScreen(
-            sessions: RemiPreviewData.sessions,
-            machines: RemiPreviewData.machines,
-            loadedMachines: [],
-            questions: [],
-            errorMessage: nil,
-            noticeMessage: nil,
-            transcript: { _ in
-                [
-                    .user(id: "u", text: "Run the suite and fix whatever fails."),
-                    .agent(id: "a", text: "All tests pass. Opening the pull request next."),
-                ]
-            },
-            onAnswer: { _, _, _, _ in },
-            onSubmit: { _, _, _, _ in },
-            onCancel: { _, _, _ in },
-            onOpen: { _ in },
-            onSend: { _, _ in true },
-            canCreateSession: true,
-            onNewSession: {},
-            onPresentPairing: {},
-            onPresentPreferences: {},
-            onManageMachines: {},
-            onDismissError: {},
-            onDismissNotice: {}
+@MainActor private func boardPreviewScreen(mixedSizes: Bool = false) -> some View {
+    let templates = RemiPreviewData.sessions.filter(\.isLive)
+    let sessions = (0..<8).map { index in
+        let template = templates[index % templates.count]
+        return RemiSessionSummary(
+            id: "board-preview-\(index + 1)",
+            machineID: template.machineID,
+            machineIdentityID: template.machineIdentityID,
+            machineName: template.machineName,
+            name: "\(template.name) \(index + 1)",
+            harness: template.harness,
+            project: template.project,
+            projectPath: template.projectPath,
+            lastActivity: template.lastActivity,
+            status: template.status,
+            lastMessage: template.lastMessage,
+            openQuestionCount: template.openQuestionCount,
+            isLive: true,
+            canTerminate: template.canTerminate
         )
     }
+    var previewBoard = RemiBoardState()
+    if mixedSizes {
+        previewBoard.setSize(.large, for: RemiBoardOrder.key(for: sessions[0]))
+        previewBoard.setSize(.row, for: RemiBoardOrder.key(for: sessions[1]))
+        previewBoard.setSize(.regular, for: RemiBoardOrder.key(for: sessions[2]))
+    }
+    return PhoneBoardScreen(
+        sessions: sessions,
+        machines: RemiPreviewData.machines,
+        loadedMachines: [],
+        questions: [],
+        errorMessage: nil,
+        noticeMessage: nil,
+        transcript: { _ in
+            [
+                .user(id: "u", text: "Run the suite and fix whatever fails."),
+                .agent(id: "a", text: "All tests pass. Opening the pull request next."),
+            ]
+        },
+        onAnswer: { _, _, _, _ in },
+        onSubmit: { _, _, _, _ in },
+        onCancel: { _, _, _ in },
+        onOpen: { _ in },
+        onSend: { _, _ in true },
+        canCreateSession: true,
+        onNewSession: {},
+        onPresentPairing: {},
+        onPresentPreferences: {},
+        onManageMachines: {},
+        onDismissError: {},
+        onDismissNotice: {},
+        initialBoard: mixedSizes ? previewBoard : nil
+    )
+}
+
+#Preview("Board") {
+    NavigationStack {
+        boardPreviewScreen()
+    }
+}
+
+#Preview("Board, 466 pt pane") {
+    NavigationStack {
+        boardPreviewScreen()
+    }
+    .frame(width: 466)
+}
+
+#Preview("Board, 744 pt pane") {
+    NavigationStack {
+        boardPreviewScreen()
+    }
+    .frame(width: 744)
+}
+
+#Preview("Board, 1032 pt pane") {
+    NavigationStack {
+        boardPreviewScreen()
+    }
+    .frame(width: 1_032)
+}
+
+#Preview("Board, 1032 pt pane, mixed sizes") {
+    NavigationStack {
+        boardPreviewScreen(mixedSizes: true)
+    }
+    .frame(width: 1_032)
+}
+
+#Preview("Board, 1376 pt pane") {
+    NavigationStack {
+        boardPreviewScreen()
+    }
+    .frame(width: 1_376)
 }
