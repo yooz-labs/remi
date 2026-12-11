@@ -79,9 +79,14 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
 
 ## Panes: terminal and files
 
-- **Status today: no pane is shown.**
-  No hub advertises `terminal_view` or `file_download` yet, and this app has no secure transport (a signed WSS connection, or the relay's encrypted child) that ADR 0045 and ADR 0047 require for these frames.
-  The panes are built and tested but hidden; they appear only when a hub advertises the capability and the app can reach it over a route that may carry the frames.
+- **Status today: direct terminal offered only behind startup opt-in over signed WSS; files and relay panes stay hidden.**
+  `[daemon.panes].terminal_view` defaults to `false`; when set to `true` at
+  daemon startup on a signed public WSS machine, attached Claude and Codex
+  child sessions advertise `terminal_view` through their per-route `hello_ack`
+  and N1 `SecureDirectAdmission`, while UIKit hides the terminal view before
+  app-switcher background capture. Plain `ws://`, unauthenticated TLS, hub
+  roots, relay connections, `file_download` UI/sends, image sends, PTY input
+  and remote resize stay hidden and blocked.
 - A session has panes beyond chat: a read-only terminal and a file download.
   When offered, each is in the session actions menu and in a segmented switcher.
   With none offered, no switcher and no menu entries are drawn, as before.

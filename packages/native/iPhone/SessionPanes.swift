@@ -73,6 +73,12 @@ struct TerminalPane: View {
                 panes.tick()
             }
         }
+        .onChange(of: panes.availability.terminal.isAvailable) { _, available in
+            if !available {
+                startIssue = nil
+                panes.leaveTerminal()
+            }
+        }
         .onDisappear { panes.leaveTerminal() }
     }
 

@@ -57,4 +57,50 @@ describe('SettingsPanel notification toggles (#1153)', () => {
       expect(toggleState(html, label)).toBe('true');
     }
   });
+
+  test('omits Profiles when no machine is connected and coexists with Usage when connected', () => {
+    const withoutMachines = render(DEFAULT_SETTINGS);
+    expect(withoutMachines).not.toContain('id="settings-profiles"');
+    expect(withoutMachines).toContain('id="settings-usage"');
+
+    const withMachines = renderToStaticMarkup(
+      <SettingsPanel
+        open
+        settings={DEFAULT_SETTINGS}
+        onClose={() => {}}
+        onChange={() => {}}
+        profileMachines={[
+          {
+            connectionId: 'studio:18765',
+            identity: 'studio',
+            label: 'Studio',
+            hub: true,
+            connected: true,
+            capabilityState: 'supported',
+            loaded: true,
+            profiles: [
+              {
+                id: 'default',
+                label: 'Default sign-in',
+                isDefault: true,
+                selectable: true,
+                harnesses: [],
+              },
+            ],
+            fallbackProfiles: [],
+            pendingChecks: {},
+            checkErrors: {},
+            pendingSettings: {},
+            settingsByProfile: {},
+            settingsErrors: {},
+            guidePending: false,
+          },
+        ]}
+      />,
+    );
+    expect(withMachines).toContain('id="settings-profiles"');
+    expect(withMachines).toContain('id="settings-usage"');
+    expect(withMachines).toContain('>Profiles</h3>');
+    expect(withMachines).toContain('>Usage</h3>');
+  });
 });

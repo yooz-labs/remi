@@ -175,7 +175,12 @@ private struct GenericImageFrame: Encodable, Sendable {
                                     sessionId: peer.sessionID)
             let binding = AttachedBinding(harness: .claude, harnessSessionId: "09a9e195-b1af-4bd5-b9bf-e64855b16d36")
             let terminal = try TerminalViewMessage.open(SessionTerminalOpen(header: header, binding: binding)).encodedFrame()
-            try await client.sendEncodedFrame(terminal, policy: PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: false))
+            do {
+                try await client.sendEncodedFrame(terminal, policy: PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: false))
+                Issue.record("Plain ws:// terminal frame must be refused even when policy enables direct transport")
+            } catch is PaneTransportBlocked {
+                // Expected: unencrypted ws:// never carries terminal frames.
+            }
             try await client.send(SessionListRequestMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format()))
             let deadline = clock.now.advanced(by: eventWaitTimeout)
             while clock.now < deadline {
@@ -185,7 +190,7 @@ private struct GenericImageFrame: Encodable, Sendable {
             #expect(await observations.snapshot().sessions)
             #expect(peer.snapshot().images == 0)
             #expect(peer.snapshot().inputs == 1)
-            #expect(peer.snapshot().terminals == 1)
+            #expect(peer.snapshot().terminals == 0)
             await client.stop()
         } catch {
             await connection?.stop(); #expect(await peer.stop()); throw error

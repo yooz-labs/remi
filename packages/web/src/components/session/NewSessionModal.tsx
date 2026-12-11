@@ -9,6 +9,7 @@
 
 import { createInitialProfileSheetState } from '@/lib/profile-sheet-state';
 import type { ProfileSheetAction, ProfileSheetState } from '@/lib/profile-sheet-state';
+import type { ProfileStatusMachine } from '@/lib/profile-status';
 import { harnessLabel } from '@/lib/session-display';
 import type { HarnessId } from '@remi/shared';
 import type { RecentDirectory } from '@remi/shared/protocol.ts';
@@ -28,6 +29,7 @@ interface NewSessionModalProps {
   readonly onSelectHarness?: (harness: HarnessId) => void;
   readonly profilesEnabled?: boolean;
   readonly profileState?: ProfileSheetState;
+  readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onProfileAction?: (action: ProfileSheetAction) => void;
   readonly onRequestProfiles?: (directory: string) => void;
   /** Start a session in the given directory (empty string = home/cwd). */
@@ -59,6 +61,7 @@ export function NewSessionModal({
   onSelectHarness,
   profilesEnabled = false,
   profileState = createInitialProfileSheetState(),
+  profileStatusMachine,
   onProfileAction = NOOP_PROFILE_ACTION,
   onRequestProfiles,
   onStartSession,
@@ -202,6 +205,7 @@ export function NewSessionModal({
             selectedProfile={profileState.selectedProfile}
             creating={creating}
             error={profileState.createError}
+            profileStatusMachine={profileStatusMachine}
             onSelectProfile={(profileId) =>
               onProfileAction({ type: 'profile-selected', profileId })
             }

@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.2-dev.13'; // REMI_COMPILED_VERSION
+      return '0.9.2-dev.15'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.2-dev.13'; // REMI_COMPILED_VERSION
+    return '0.9.2-dev.15'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -1401,6 +1401,8 @@ try {
 const configAuth = remiConfig.auth.enabled;
 const authEnabled = cliAuth ?? configAuth !== false;
 const publicWsScheme = daemonTls ? 'wss' : 'ws';
+// Startup-only pane gate (#1641): SIGUSR1 config reload never toggles it mid-run.
+const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
 
 // ---------------------------------------------------------------------------
 // Config (merge: CLI flags > env vars > config file > built-in defaults)
@@ -1535,11 +1537,17 @@ const terminalViewService: { current?: TerminalViewService } = {};
 let browserSessionHost: BrowserLinkSessionHost | undefined;
 let fileDownloadSessionHost: FileDownloadSessionHost | undefined;
 const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
-const capabilitiesForConnection = (id: UUID): readonly string[] => [
+const capabilitiesForConnection = (
+  id: UUID,
+  options?: { terminalView?: boolean },
+): readonly string[] => [
   ...DAEMON_CAPABILITIES,
   ...(serveMode ? HUB_CAPABILITIES : []),
   ...(fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
   ...(browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
+  ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
+    ? ['terminal_view']
+    : []),
   ...(imageStagingService?.isAvailable(id)
     ? [IMAGE_STAGING_CAPABILITY, ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : [])]
     : []),
@@ -1651,9 +1659,12 @@ const bindingStore = new SessionBindingStore(
         afterCommit: (id, expected, mirrorVerified) => {
           browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
           fileDownloadSessionHost?.afterClaudeCommit(id, expected, mirrorVerified);
+          if (terminalViewEnabled && expected && mirrorVerified) scheduleTerminalReadiness(id);
         },
-        afterHarnessIdentityCommit: (id, harness, expected, committed) =>
-          fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed),
+        afterHarnessIdentityCommit: (id, harness, expected, committed) => {
+          fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed);
+          if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
+        },
       }
     : undefined,
 );
@@ -2376,6 +2387,7 @@ async function createNewSession(
     try {
       await session.start();
       fileDownloadSessionHost?.started(sessionId);
+      if (terminalViewEnabled) scheduleTerminalReadiness(sessionId);
     } catch (err) {
       try {
         sessionStore.markExited(sessionId, null);
@@ -3443,6 +3455,16 @@ async function waitForBrowserStartup(id: UUID): Promise<boolean> {
   return browserSessionHost.waitForConnection(id, adapter, relayTrust, relayChildAuthority);
 }
 
+const pendingTerminalReadiness = new Set<UUID>();
+function scheduleTerminalReadiness(sessionId: UUID): void {
+  if (!terminalViewEnabled || serveMode || !daemonTls || !authEnabled) return;
+  if (pendingTerminalReadiness.has(sessionId)) return;
+  pendingTerminalReadiness.add(sessionId);
+  queueMicrotask(() => {
+    pendingTerminalReadiness.delete(sessionId);
+    publishSessionReadiness(sessionId, 'terminal_view');
+  });
+}
 function publishDownloadReadiness(sessionId: UUID): void {
   publishSessionReadiness(sessionId, 'file_download');
 }
@@ -3483,9 +3505,14 @@ function withReadinessGrant<T>(
 /** Refresh only an attached original actor with current service-specific readiness. */
 function publishSessionReadiness(
   sessionId: UUID,
-  feature: 'file_download' | 'browser_links',
+  feature: 'file_download' | 'browser_links' | 'terminal_view',
 ): void {
-  const owner = feature === 'browser_links' ? browserSessionHost : fileDownloadSessionHost;
+  const owner =
+    feature === 'browser_links'
+      ? browserSessionHost
+      : feature === 'file_download'
+        ? fileDownloadSessionHost
+        : terminalCaptureHost;
   const context = owner?.contextFor(sessionId);
   const session = sessionRegistry.getSession(sessionId);
   const adapter = registry.getAdapter('websocket');
@@ -3495,26 +3522,33 @@ function publishSessionReadiness(
       const connection = adapter.getDirectConnection(id);
       const key = connection ? connectionDeviceKey(connection) : null;
       const attachment = sessionRegistry.getAttachmentToken(id);
-      if (
-        !connection?.isConnected ||
-        (!connection.structuredChatProxyAuthority &&
-          connection.connectionListenerTransport !== 'public-tls') ||
-        !key ||
-        !attachment
-      )
-        continue;
+      const transportAllowed =
+        feature === 'terminal_view'
+          ? connection?.connectionListenerTransport === 'public-tls' &&
+            !connection.structuredChatProxyAuthority
+          : Boolean(
+              connection?.structuredChatProxyAuthority ||
+                connection?.connectionListenerTransport === 'public-tls',
+            );
+      if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
       const original = withReadinessGrant(
         key,
         (grant) => {
           const actor = connectionDeviceIdentityInsideLock(connection, grant, relayChildAuthority);
-          return actor && grant ? { ...actor, grant } : null;
+          if (!actor || !grant) return null;
+          if (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, grant))
+            return null;
+          return { ...actor, grant };
         },
         true,
       );
       const current = currentOwnedSession();
-      const capabilities = capabilitiesForConnection(id);
-      if (!original || current?.sessionId !== sessionId || !capabilities.includes(feature))
-        continue;
+      if (!original || current?.sessionId !== sessionId) continue;
+      const capabilities = capabilitiesForConnection(
+        id,
+        feature === 'terminal_view' ? { terminalView: true } : undefined,
+      );
+      if (!capabilities.includes(feature)) continue;
       const message = createConnectionHello(
         {
           machine: machineDescriptor,
@@ -3544,7 +3578,8 @@ function publishSessionReadiness(
           sessionRegistry.getAttachmentToken(id) !== attachment ||
           owner.contextFor(sessionId) !== context ||
           identity?.harness !== current.identity.harness ||
-          identity.harnessSessionId !== current.identity.harnessSessionId
+          identity.harnessSessionId !== current.identity.harnessSessionId ||
+          (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
         )
           return;
         sendToConnection(id, message);
@@ -3999,6 +4034,7 @@ terminalViewService.current = new TerminalViewService({
     return adapter instanceof WebSocketAdapter ? adapter : undefined;
   },
   runtimeFor: (id) => harnessSessions.get(id),
+  enabled: () => terminalViewEnabled,
 });
 const wsAdapter = new WebSocketAdapter(websocketConfigFor(PORT), sharedEvents);
 registry.register(wsAdapter);

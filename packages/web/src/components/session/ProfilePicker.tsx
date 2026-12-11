@@ -1,5 +1,6 @@
 import { selectableProfileIds } from '@/lib/profile-sheet-state';
 import type { ProfileLookupState } from '@/lib/profile-sheet-state';
+import { type ProfileStatusMachine, claudeProfileSignInWarning } from '@/lib/profile-status';
 import { harnessLabel } from '@/lib/session-display';
 import type { HarnessId } from '@remi/shared';
 import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
@@ -11,6 +12,7 @@ interface ProfilePickerProps {
   readonly selectedProfile: string | null;
   readonly creating: boolean;
   readonly error: string | null;
+  readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onSelectProfile: (profileId: string) => void;
   readonly onStart: (profileId: string) => void;
 }
@@ -61,6 +63,7 @@ export function ProfilePicker({
   selectedProfile,
   creating,
   error,
+  profileStatusMachine,
   onSelectProfile,
   onStart,
 }: ProfilePickerProps) {
@@ -118,7 +121,11 @@ export function ProfilePicker({
   const noEligibleProfiles = !response.refused && profiles.length === 0;
   const noDefault = !response.refused && response.default === undefined;
   const defaultCannotStart = !response.refused && response.default !== undefined && !defaultChoice;
-  const canStart = Boolean(!refusal && chosenProfile && !creating);
+  const signInWarning =
+    harness === 'claude' && !refusal
+      ? claudeProfileSignInWarning(profileStatusMachine, chosenProfileId || null)
+      : null;
+  const canStart = Boolean(!refusal && chosenProfile && !creating && !signInWarning);
   const harnessTitle = harnessDisplayTitle(harness);
   const harnessPhrase = `${indefiniteArticle(harnessTitle)} ${harnessTitle}`;
   const selectionPrompt = noEligibleProfiles
@@ -163,6 +170,12 @@ export function ProfilePicker({
             : chosenProfileId === defaultChoice?.id
               ? defaultReason(response.default?.source)
               : 'Chosen by you'}
+        </p>
+      )}
+
+      {signInWarning && (
+        <p role="alert" className="pt-2 text-sm text-[var(--color-error)]">
+          {signInWarning}
         </p>
       )}
 

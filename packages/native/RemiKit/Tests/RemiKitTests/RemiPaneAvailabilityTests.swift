@@ -84,6 +84,17 @@ struct RemiPaneAvailabilityTests {
         #expect(panes.state(for: .chat) == .available)
         #expect(panes.state(for: .files).isAvailable == false)
     }
+
+    @Test func terminalCanBeOfferedWhileFilesStayBlockedOnDirectWSS() {
+        let panes = RemiPaneAvailability(
+            ack: ack(["terminal_view", "file_download"]),
+            isConnected: true,
+            terminalBlock: nil,
+            filesBlock: "File downloads are not yet enabled.")
+        #expect(panes.terminal == .available)
+        #expect(panes.files == .unavailable(reason: "File downloads are not yet enabled."))
+        #expect(panes.offeredPanes == [.chat, .terminal])
+    }
 }
 
 #if DEBUG

@@ -5,7 +5,10 @@ This standalone B3a component implements the home quotas from the approved
 The original standalone phase added no production constructor or capture observer.
 [B3b (#1620)](terminal-capture.md) now composes model reservations with launch-time
 capture; the [signed service](terminal-view-service.md) implements direct WSS handlers.
-Capability advertisement and qualified pane integration remain pending.
+Per ADR 0047 (2026-12-10 amendment, #1641), direct signed public WSS
+sessions conditionally advertise `terminal_view` when startup
+`[daemon.panes].terminal_view = true` (default `false`), reusing these exact
+reservations and quotas; encrypted relay terminal routing remains disabled.
 
 ## Counted resources
 

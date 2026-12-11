@@ -1131,16 +1131,17 @@ struct PhoneLiveRootView: View {
         return store.transcriptRouteGeneration(machineID: session.machineID, sessionID: conversationID)
     }
 
-    /// The terminal and files panes this session's machine can serve, from its `hello_ack` (#1639).
+    /// The terminal and files panes this session's route can serve (#1639, #1641).
     private func panes(for session: RemiSessionSummary) -> SessionPanes {
-        let machine = store.machine(withIdentifier: session.machineID)
         let machineID = session.machineID
         let sessionID = session.id
+        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
         return SessionPanes(
             availability: RemiPaneAvailability(
-                ack: machine?.helloAck,
-                isConnected: machine?.status == .connected,
-                transportBlock: machine.flatMap { PaneTransportPolicy.blockReason(for: $0.endpoint) }),
+                ack: inputs.ack,
+                isConnected: inputs.isConnected,
+                terminalBlock: inputs.terminalBlock,
+                filesBlock: inputs.filesBlock),
             terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
             download: store.fileDownload(machineID: machineID, sessionID: sessionID),
             openTerminal: { store.openTerminal(machineID: machineID, sessionID: sessionID) },
