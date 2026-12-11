@@ -201,6 +201,74 @@ describe('buildProfileGuideResponse', () => {
         },
       ),
     ).toMatchObject({ refused: 'in_use' });
+
+    // list, login, rename, add with directory, and profiles_invalid
+    const listGuide = guide({ action: 'list' });
+    expect(listGuide.refused).toBeUndefined();
+    expect(listGuide.steps).toEqual([
+      { text: 'List configured profiles and sign-in state.', command: 'remi profile ls' },
+    ]);
+
+    const multiProfiles = parseProfiles({
+      dual: {
+        label: 'Dual',
+        claude: { dir: visibleDir, expects: 'api_key' },
+        codex: { dir: hiddenDir, expects: 'subscription' },
+      },
+    });
+    const loginGuide = buildProfileGuideResponse(
+      generateId(),
+      { action: 'login', profileId: 'dual' },
+      multiProfiles,
+    );
+    expect(loginGuide.refused).toBeUndefined();
+    expect(loginGuide.steps).toHaveLength(2);
+    expect(loginGuide.steps?.[0]?.command).toBe('remi profile login dual --harness claude');
+    expect(loginGuide.steps?.[0]?.text).toContain('Console sign-in without an API key');
+    expect(loginGuide.steps?.[1]?.command).toBe('remi profile login dual --harness codex');
+
+    const renameGuide = guide({ action: 'rename', profileId: 'work', label: "Work 'Two'" });
+    expect(renameGuide.refused).toBeUndefined();
+    expect(renameGuide.steps).toEqual([
+      {
+        text: 'Rename the profile label in configuration. Existing sessions keep the same profile id.',
+        command: `remi profile rename work --label 'Work '\\''Two'\\'''`,
+      },
+    ]);
+
+    const claudeDirGuide = guide({
+      action: 'add',
+      profileId: 'personal',
+      label: 'Personal Space',
+      harnesses: ['claude'],
+      directory: '~/my claude',
+    });
+    expect(claudeDirGuide.refused).toBeUndefined();
+    expect(claudeDirGuide.steps?.[0]?.command).toBe(
+      `remi profile add personal --label 'Personal Space' --claude-dir '~/my claude'`,
+    );
+
+    const codexDirGuide = guide({
+      action: 'add',
+      profileId: 'codex-only',
+      label: 'CodexOnly',
+      harnesses: ['codex'],
+      directory: '/tmp/codex-dir',
+    });
+    expect(codexDirGuide.refused).toBeUndefined();
+    expect(codexDirGuide.steps?.[0]?.command).toBe(
+      'remi profile add codex-only --label CodexOnly --codex-dir /tmp/codex-dir',
+    );
+
+    expect(
+      buildProfileGuideResponse(generateId(), { action: 'list' }, { error: 'broken config' }),
+    ).toEqual({
+      type: 'profile_guide_response',
+      id: expect.any(String),
+      timestamp: expect.any(String),
+      requestId: expect.any(String),
+      refused: 'profiles_invalid',
+    });
   });
 
   test('executing returned add guide commands with a remi shim makes the profile selectable in profile_status', async () => {

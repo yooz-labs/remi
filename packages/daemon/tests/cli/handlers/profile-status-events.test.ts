@@ -399,5 +399,274 @@ expects = "gateway_key"
     });
     await brokenHandlers.onProfileStatusRequest(generateId(), generateId());
     expect(brokenList[0]).toMatchObject({ refused: 'profiles_invalid', profiles: [] });
+
+    // profile_check_request('default') answers with built-in default and spawns zero probes
+    const defaultCheckReplies: ProtocolMessage[] = [];
+    const defaultProbeLog = path.join(f.root, 'default-check-probes.log');
+    process.env['FAKE_PROBE_LOG'] = defaultProbeLog;
+    const defaultHandlers = createProfileStatusHandlers({
+      profiles: () => builtinDefaultProfiles,
+      send: (_id, m) => {
+        defaultCheckReplies.push(m);
+        return true;
+      },
+    });
+    const reqDefault = createProfileCheckRequest('default');
+    await defaultHandlers.onProfileCheckRequest(generateId(), reqDefault.id, 'default');
+    expect(defaultCheckReplies[0]).toMatchObject({
+      type: 'profile_status_response',
+      requestId: reqDefault.id,
+      profiles: [
+        {
+          id: 'default',
+          label: 'Default sign-in',
+          isDefault: true,
+          selectable: true,
+          harnesses: [],
+        },
+      ],
+    });
+    expect(fs.existsSync(defaultProbeLog)).toBe(false);
+
+    const nonDefaultReplies: ProtocolMessage[] = [];
+    const nonDefaultHandlers = createProfileStatusHandlers({
+      profiles: () => parsed,
+      send: (_id, m) => {
+        nonDefaultReplies.push(m);
+        return true;
+      },
+    });
+    const reqNonDefault = createProfileCheckRequest('default');
+    await nonDefaultHandlers.onProfileCheckRequest(generateId(), reqNonDefault.id, 'default');
+    expect(nonDefaultReplies[0]).toMatchObject({
+      profiles: [{ id: 'default', isDefault: false, selectable: true, harnesses: [] }],
+    });
+  });
+
+  test('real filesystem error paths return unknown/error and keep paths out of scheduler logs', async () => {
+    const f = setupFixture();
+    const savedPath = process.env['PATH'];
+    const savedLog = process.env['FAKE_PROBE_LOG'];
+    process.env['PATH'] = `${f.bin}:/usr/bin:/bin`;
+    process.env['FAKE_PROBE_LOG'] = f.probeLog;
+
+    const badTomlCodex = path.join(f.root, 'bad-toml-codex');
+    const unreadableCodex = path.join(f.root, 'unreadable-codex');
+    const badJsonClaude = path.join(f.root, 'bad-json-claude');
+    for (const dir of [badTomlCodex, unreadableCodex, badJsonClaude]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(badTomlCodex, 'config.toml'), 'invalid = [');
+    const unreadableTomlPath = path.join(unreadableCodex, 'config.toml');
+    fs.writeFileSync(unreadableTomlPath, 'model_provider = "openai"\n');
+    fs.chmodSync(unreadableTomlPath, 0o000);
+
+    fs.writeFileSync(
+      path.join(f.bin, 'claude'),
+      `#!/bin/sh
+printf '%s\\n' "claude:$CLAUDE_CONFIG_DIR" >> "$FAKE_PROBE_LOG"
+case "$CLAUDE_CONFIG_DIR" in
+  */bad-json-claude) printf 'not-json' ;;
+  *) printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+
+    cleanups.push(() => {
+      try {
+        fs.chmodSync(unreadableTomlPath, 0o600);
+      } catch {}
+      if (savedPath === undefined) Reflect.deleteProperty(process.env, 'PATH');
+      else process.env['PATH'] = savedPath;
+      if (savedLog === undefined) Reflect.deleteProperty(process.env, 'FAKE_PROBE_LOG');
+      else process.env['FAKE_PROBE_LOG'] = savedLog;
+      fs.rmSync(f.root, { recursive: true, force: true });
+    });
+
+    fs.writeFileSync(
+      f.configPath,
+      `[profiles.badtoml]
+label = "BadToml"
+[profiles.badtoml.claude]
+dir = ${JSON.stringify(f.dirs.signedIn)}
+expects = "subscription"
+[profiles.badtoml.codex]
+dir = ${JSON.stringify(badTomlCodex)}
+expects = "subscription"
+[profiles.unreadable]
+label = "Unreadable"
+[profiles.unreadable.codex]
+dir = ${JSON.stringify(unreadableCodex)}
+expects = "subscription"
+[profiles.badjson]
+label = "BadJson"
+[profiles.badjson.claude]
+dir = ${JSON.stringify(badJsonClaude)}
+expects = "subscription"
+`,
+    );
+
+    const logs: string[] = [];
+    const replies: ProtocolMessage[] = [];
+    const handlers = createProfileStatusHandlers({
+      profiles: () => currentProfilesStrict(f.configPath),
+      scheduler: createCheckScheduler({ log: (line) => logs.push(line) }),
+      send: (_id, msg) => {
+        replies.push(msg);
+        return true;
+      },
+      log: (line) => logs.push(line),
+    });
+
+    const req = createProfileStatusRequest();
+    await handlers.onProfileStatusRequest(generateId(), req.id);
+    const res = replies.find((m) => m.type === 'profile_status_response' && m.requestId === req.id);
+    if (res?.type !== 'profile_status_response') throw new Error('expected status response');
+    const byId = Object.fromEntries(res.profiles.map((p) => [p.id, p]));
+
+    expect(byId['badtoml']?.harnesses).toEqual([
+      expect.objectContaining({ harness: 'claude', login: 'unknown', reason: 'error' }),
+      expect.objectContaining({ harness: 'codex', login: 'unknown', reason: 'error' }),
+    ]);
+    expect(byId['unreadable']?.harnesses).toEqual([
+      expect.objectContaining({ harness: 'codex', login: 'unknown', reason: 'error' }),
+    ]);
+    expect(byId['badjson']?.harnesses).toEqual([
+      expect.objectContaining({ harness: 'claude', login: 'unknown', reason: 'error' }),
+    ]);
+
+    expect(logs.some((line) => line.includes('unparsable status output'))).toBe(true);
+    expect(logs.some((line) => line.includes('Could not read the Codex configuration'))).toBe(true);
+    for (const line of logs) {
+      expect(line).not.toContain(f.root);
+      expect(line).not.toContain(badTomlCodex);
+      expect(line).not.toContain(unreadableCodex);
+      expect(line).not.toContain(badJsonClaude);
+    }
+  });
+
+  test('revision change invalidates cache inside interval, and mid-check changes handle hide and stale results safely', async () => {
+    const f = setupFixture();
+    const savedPath = process.env['PATH'];
+    const savedLog = process.env['FAKE_PROBE_LOG'];
+    process.env['PATH'] = `${f.bin}:/usr/bin:/bin`;
+    process.env['FAKE_PROBE_LOG'] = f.probeLog;
+    cleanups.push(() => {
+      if (savedPath === undefined) Reflect.deleteProperty(process.env, 'PATH');
+      else process.env['PATH'] = savedPath;
+      if (savedLog === undefined) Reflect.deleteProperty(process.env, 'FAKE_PROBE_LOG');
+      else process.env['FAKE_PROBE_LOG'] = savedLog;
+      fs.rmSync(f.root, { recursive: true, force: true });
+    });
+
+    const writeConfig = (extra = '') => {
+      fs.writeFileSync(
+        f.configPath,
+        `[profiles]
+check_interval_seconds = 60
+[profiles.work]
+label = "Work"
+${extra}[profiles.work.claude]
+dir = ${JSON.stringify(f.dirs.signedIn)}
+expects = "subscription"
+`,
+      );
+    };
+    writeConfig();
+
+    const replies: ProtocolMessage[] = [];
+    const handlers = createProfileStatusHandlers({
+      profiles: () => currentProfilesStrict(f.configPath),
+      scheduler: createCheckScheduler(),
+      send: (_id, msg) => {
+        replies.push(msg);
+        return true;
+      },
+    });
+    const connId = generateId();
+
+    const r1 = createProfileCheckRequest('work');
+    await handlers.onProfileCheckRequest(connId, r1.id, 'work');
+    expect(fs.readFileSync(f.probeLog, 'utf8').trim().split('\n')).toHaveLength(1);
+
+    const r2 = createProfileCheckRequest('work');
+    await handlers.onProfileCheckRequest(connId, r2.id, 'work');
+    expect(fs.readFileSync(f.probeLog, 'utf8').trim().split('\n')).toHaveLength(1);
+
+    // Changing args changes revision and invalidates the interval cache.
+    writeConfig('args = ["--model", "opus"]\n');
+    const r3 = createProfileCheckRequest('work');
+    await handlers.onProfileCheckRequest(connId, r3.id, 'work');
+    expect(fs.readFileSync(f.probeLog, 'utf8').trim().split('\n')).toHaveLength(2);
+
+    // Hiding the profile mid-check returns unknown_profile rather than leaking results.
+    const startedGate = path.join(f.root, 'probe-started');
+    const releaseGate = path.join(f.root, 'probe-release');
+    fs.writeFileSync(
+      path.join(f.bin, 'claude'),
+      `#!/bin/sh
+printf '%s\\n' "claude:$CLAUDE_CONFIG_DIR" >> "$FAKE_PROBE_LOG"
+: > ${JSON.stringify(startedGate)}
+i=0
+while [ ! -e ${JSON.stringify(releaseGate)} ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+`,
+      { mode: 0o700 },
+    );
+    writeConfig('args = ["--model", "sonnet"]\n');
+    const hideReq = createProfileCheckRequest('work');
+    const hidePromise = handlers.onProfileCheckRequest(connId, hideReq.id, 'work');
+    const waitStart = Date.now();
+    while (!fs.existsSync(startedGate) && Date.now() - waitStart < 3000) {
+      await Bun.sleep(20);
+    }
+    expect(fs.existsSync(startedGate)).toBe(true);
+    writeConfig('remote_visible = false\nargs = ["--model", "sonnet"]\n');
+    fs.writeFileSync(releaseGate, '');
+    await hidePromise;
+    expect(
+      replies.find((m) => m.type === 'profile_status_response' && m.requestId === hideReq.id),
+    ).toMatchObject({ refused: 'unknown_profile', profiles: [] });
+
+    // Changing config on both passes of onProfileCheckRequest never attaches stale harnesses.
+    let readCount = 0;
+    const revConfigs = [
+      parseConfigText(
+        `[profiles.work]\nlabel = "Rev0"\nargs = ["--r0"]\n[profiles.work.claude]\ndir = ${JSON.stringify(f.dirs.signedIn)}\nexpects = "gateway_key"\n`,
+      ).config.profiles,
+      parseConfigText(
+        `[profiles.work]\nlabel = "Rev1"\nargs = ["--r1"]\n[profiles.work.claude]\ndir = ${JSON.stringify(f.dirs.signedIn)}\nexpects = "gateway_key"\n`,
+      ).config.profiles,
+      parseConfigText(
+        `[profiles.work]\nlabel = "Rev2"\nargs = ["--r2"]\n[profiles.work.claude]\ndir = ${JSON.stringify(f.dirs.signedIn)}\nexpects = "gateway_key"\n`,
+      ).config.profiles,
+    ];
+    const churnReplies: ProtocolMessage[] = [];
+    const churnHandlers = createProfileStatusHandlers({
+      profiles: () => {
+        const idx = Math.min(readCount, revConfigs.length - 1);
+        readCount++;
+        return revConfigs[idx] as Exclude<(typeof revConfigs)[number], { error: string }>;
+      },
+      send: (_id, msg) => {
+        churnReplies.push(msg);
+        return true;
+      },
+    });
+    const churnReq = createProfileCheckRequest('work');
+    await churnHandlers.onProfileCheckRequest(connId, churnReq.id, 'work');
+    const churnRes = churnReplies.find(
+      (m) => m.type === 'profile_status_response' && m.requestId === churnReq.id,
+    );
+    expect(churnRes).toMatchObject({
+      type: 'profile_status_response',
+      requestId: churnReq.id,
+      profiles: [
+        {
+          id: 'work',
+          label: 'Rev2',
+          harnesses: [],
+        },
+      ],
+    });
   });
 });

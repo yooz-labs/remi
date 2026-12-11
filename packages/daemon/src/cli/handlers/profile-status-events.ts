@@ -158,6 +158,7 @@ export function createProfileStatusHandlers(deps: {
 
         let current: Exclude<Profiles, { error: string }> = initial;
         let harnesses: readonly ProfileStatusHarness[] = [];
+        let lastCheckedRevision: string | undefined;
         for (let pass = 0; pass < 2; pass++) {
           const target = current.entries[profileId];
           if (!target || isProfileHidden(profileId, current)) {
@@ -169,6 +170,7 @@ export function createProfileStatusHandlers(deps: {
             intervalMs: profileCheckIntervalSeconds(current) * 1000,
             timeoutMs: profileCheckTimeoutSeconds(current) * 1000,
           });
+          lastCheckedRevision = checkedRevision;
           const after = deps.profiles();
           if ('error' in after) {
             deps.send(connectionId, createProfileStatusResponse(requestId, [], 'profiles_invalid'));
@@ -198,7 +200,7 @@ export function createProfileStatusHandlers(deps: {
               label: profile.label,
               isDefault: defaultVisible && defaultId === profileId,
               selectable: isProfileSelectable(profileId, current),
-              harnesses,
+              harnesses: lastCheckedRevision === profile.revision ? harnesses : [],
             },
           ]),
         );

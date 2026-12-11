@@ -252,4 +252,36 @@ ${suffix}`,
       fs.existsSync(path.join(f.remi, 'p', 'shared', 'claude', '.remi-shared-entries.json')),
     ).toBe(true);
   });
+
+  test('add and rename accept --label values starting with -- and --label=..., and add rejects reserved/invalid ids upfront', () => {
+    const f = mkFixture();
+
+    for (const [badId, expectedErr] of [
+      ['check_interval_seconds', 'profiles: invalid profile id'],
+      ['check_timeout_seconds', 'profiles: invalid profile id'],
+      ['default', 'profiles.default: reserved for the built-in profile and machine default'],
+    ] as const) {
+      const bad = f.run('add', badId, '--claude');
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain(expectedErr);
+      expect(fs.existsSync(f.configPath)).toBe(false);
+      expect(fs.existsSync(path.join(f.remi, 'p', badId))).toBe(false);
+    }
+
+    const dashAdd = f.run('add', 'dash-one', '--label', '--work', '--claude');
+    expect(dashAdd.code).toBe(0);
+    expect(f.run('show', 'dash-one').out).toContain('label: --work');
+
+    const eqAdd = f.run('add', 'dash-two', '--label=--two', '--claude');
+    expect(eqAdd.code).toBe(0);
+    expect(f.run('show', 'dash-two').out).toContain('label: --two');
+
+    const dashRename = f.run('rename', 'dash-one', '--label', '--renamed');
+    expect(dashRename.code).toBe(0);
+    expect(dashRename.out.trim()).toBe('Profile dash-one is now labeled --renamed.');
+
+    const eqRename = f.run('rename', 'dash-two', '--label=--eq-renamed');
+    expect(eqRename.code).toBe(0);
+    expect(eqRename.out.trim()).toBe('Profile dash-two is now labeled --eq-renamed.');
+  });
 });

@@ -117,10 +117,22 @@ expects = "subscription"
   expect(daemonAck?.capabilities).toContain('profile_usage');
   expect(daemonAck?.capabilities).not.toContain('profile_status');
 
-  const daemonStatusReq = createProfileStatusRequest();
-  daemonConn.ws.send(serialize(daemonStatusReq));
+  const daemonRequests = [
+    createProfileStatusRequest(),
+    createProfileCheckRequest('work'),
+    createProfileSettingsRequest('work'),
+    createProfileGuideRequest({ action: 'list' }),
+  ];
+  for (const req of daemonRequests) {
+    daemonConn.ws.send(serialize(req));
+  }
   await pollUntil(
-    () => daemonConn.received.some((m) => m.type === 'error' && m.code === 'UNKNOWN_MESSAGE'),
+    () =>
+      daemonRequests.every((req) =>
+        daemonConn.received.some(
+          (m) => m.type === 'error' && m.code === 'UNKNOWN_MESSAGE' && m.message.includes(req.type),
+        ),
+      ),
     5_000,
     'UNKNOWN_MESSAGE on session daemon',
   );

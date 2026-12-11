@@ -68,6 +68,7 @@ async function statuses(
       ),
   );
 }
+const VALUE_OPTIONS = ['--label', '--expects', '--claude-dir', '--codex-dir', '--harness'];
 function argsOptions(
   args: readonly string[],
 ): { positional: string[]; values: Record<string, string>; switches: Set<string> } | undefined {
@@ -79,10 +80,20 @@ function argsOptions(
     if (arg === '--claude' || arg === '--codex' || arg === '--fresh') {
       if (switches.has(arg)) return undefined;
       switches.add(arg);
-    } else if (['--label', '--expects', '--claude-dir', '--codex-dir', '--harness'].includes(arg)) {
-      if (values[arg] !== undefined || args[i + 1] === undefined || args[i + 1]?.startsWith('--'))
+    } else if (VALUE_OPTIONS.includes(arg)) {
+      if (
+        values[arg] !== undefined ||
+        args[i + 1] === undefined ||
+        (arg !== '--label' && args[i + 1]?.startsWith('--'))
+      ) {
         return undefined;
+      }
       values[arg] = args[++i] as string;
+    } else if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      const name = arg.slice(0, eq);
+      if (!VALUE_OPTIONS.includes(name) || values[name] !== undefined) return undefined;
+      values[name] = arg.slice(eq + 1);
     } else if (arg.startsWith('-')) return undefined;
     else positional.push(arg);
   }
@@ -217,6 +228,18 @@ function add(args: readonly string[], configPath: string, io: IO): number {
           ? 'The --expects option must be subscription or api_key.'
           : '--fresh requires a generated harness directory.',
     );
+    return 1;
+  }
+  if (id === 'default') {
+    io.err('profiles.default: reserved for the built-in profile and machine default');
+    return 1;
+  }
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) {
+    io.err('profiles: invalid profile id');
+    return 1;
+  }
+  if (!/[a-z]/.test(id)) {
+    io.err('profiles: invalid profile id: a profile id must contain a letter');
     return 1;
   }
   // Validate the id before interpolating it into TOML.
