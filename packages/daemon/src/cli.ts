@@ -244,7 +244,7 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
-import { validateAgyArgs } from './harness/agy/agy-args.ts';
+import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
@@ -3092,6 +3092,12 @@ const HELD_CLAUDE_CLIENT_TEXT =
   'That Claude session is already open in a live remi session on the host.';
 const AMBIGUOUS_THREAD_CLIENT_TEXT =
   "That Codex thread cannot be resumed from here: the host's records of it are ambiguous.";
+const AGY_LEGACY_WRITER_CLIENT_TEXT =
+  "An older remi is running on the host and would erase the Antigravity session id from its sessions file, so an Antigravity session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.";
+const HELD_AGY_CONVERSATION_CLIENT_TEXT =
+  'That Antigravity conversation is already open in a live remi session on the host.';
+const AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT =
+  "That Antigravity conversation cannot be resumed from here: the host's records of it are ambiguous.";
 
 // The harnesses a `create_session_request` may name (#1179), and what each allows: advertised on
 // every hello_ack (`harnesses`) and checked before anything is spawned. Built here because the
@@ -3155,6 +3161,52 @@ const harnessRegistry = new HarnessRegistry({
         client: HELD_THREAD_CLIENT_TEXT,
         detail: `a resume of the Codex thread ending ${ending} was refused: it is open in remi session ${held.remiSessionId.slice(0, 8)} (port ${held.port})`,
       };
+    },
+  },
+  agy: {
+    command: 'agy',
+    validateRemoteArgs: validateAgyRemoteArgs,
+    headlessNotice: ({ sessionId, port }) =>
+      [
+        'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
+        `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at).`,
+      ].join('\n'),
+    launchRefusal: ({ resumeThreadId }) => {
+      const writers = legacyWriters();
+      if (writers.length > 0) {
+        const detail = writers
+          .map(
+            (w) =>
+              `pid ${w.pid} (${w.source}, ${w.version ?? 'no version recorded'}), recorded in ${w.file ?? 'an entry remi cannot name'}`,
+          )
+          .join('; ');
+        return {
+          client: AGY_LEGACY_WRITER_CLIENT_TEXT,
+          detail: `older remi running: ${detail}`,
+        };
+      }
+      if (resumeThreadId === null) return null;
+      try {
+        const holder = sessionStore
+          .list()
+          .find(
+            (s) =>
+              s.harness === 'agy' &&
+              s.harnessSessionId?.toLowerCase() === resumeThreadId &&
+              s.exitedAt === null,
+          );
+        if (holder === undefined) return null;
+        return {
+          client: HELD_AGY_CONVERSATION_CLIENT_TEXT,
+          detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
+        };
+      } catch (error) {
+        if (!(error instanceof AmbiguousSessionIdentityError)) throw error;
+        return {
+          client: AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT,
+          detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: the session store holds more than one active record of it`,
+        };
+      }
     },
   },
 });

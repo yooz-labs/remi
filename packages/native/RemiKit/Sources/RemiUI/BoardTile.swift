@@ -607,7 +607,7 @@ public struct RemiBoardTile<Question: View>: View {
     // MARK: look
 
     private var subtitle: String {
-        [session.machineName, session.project, session.harness == "claude" ? nil : session.harness,
+        [session.machineName, session.project, RemiHarnessDisplay.tileSubtitleName(session.harness),
          session.profileBadge?.rowText]
             .compactMap { $0 }
             .joined(separator: " · ")

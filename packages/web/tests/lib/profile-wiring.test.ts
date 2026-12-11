@@ -125,6 +125,44 @@ describe('App profile wiring', () => {
     });
   });
 
+  test('sendNewSessionRequest sends harness agy with and without profiles enabled', () => {
+    const frames: ProtocolMessage[] = [];
+    const send = (frame: ProtocolMessage) => {
+      frames.push(frame);
+      return true;
+    };
+    sendNewSessionRequest(
+      { protocolVersion: 1, capabilities: ['session_profiles'] },
+      send,
+      '/tmp/project',
+      { profile: 'default', harness: 'agy' },
+    );
+    expect(frames[0]).toMatchObject({
+      type: 'create_session_request',
+      directory: '/tmp/project',
+      harness: 'agy',
+      profile: 'default',
+    });
+
+    frames.length = 0;
+    sendNewSessionRequest({ protocolVersion: 1, capabilities: [] }, send, '/tmp/project', {
+      profile: 'default',
+      harness: 'agy',
+    });
+    expect(frames[0]).toMatchObject({
+      type: 'create_session_request',
+      directory: '/tmp/project',
+      harness: 'agy',
+    });
+    expect(frames[0]).not.toHaveProperty('profile');
+  });
+
+  test('App wires hello_ack.harnesses and selectedHarness into NewSessionModal', () => {
+    expect(caseBlock('hello_ack')).toContain('message.harnesses');
+    expect(APP_SOURCE).toContain('harnesses={newSessionHarnesses}');
+    expect(APP_SOURCE).toContain('selectedHarness={profileSheetState.selectedHarness}');
+  });
+
   test('the App validates a profile create before calling requestNewSession', () => {
     const start = APP_SOURCE.slice(
       APP_SOURCE.indexOf('const handleStartSessionInDir = useCallback('),
@@ -160,5 +198,34 @@ describe('App profile wiring', () => {
     );
     expect(result).toEqual({ allowed: false });
     expect(frames).toEqual([]);
+  });
+
+  test('canStartCreate authorizes agy with default profile when selectedHarness is agy', () => {
+    const requestId = generateId();
+    const response: SessionProfilesResponseMessage = {
+      type: 'session_profiles_response',
+      id: generateId(),
+      timestamp: now(),
+      requestId,
+      profiles: [
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
+        { id: 'work', label: 'Work', harnesses: ['claude'] },
+      ],
+      default: { id: 'default', source: 'built_in' },
+    };
+    let state = profileSheetReducer(createInitialProfileSheetState(true, 'agy'), {
+      type: 'directory-selected',
+      directory: '/tmp/project',
+    });
+    state = profileSheetReducer(state, {
+      type: 'lookup-started',
+      directory: '/tmp/project',
+      requestId,
+      connectionId: 'host:19200',
+    });
+    state = profileSheetReducer(state, { type: 'lookup-response', response });
+    expect(state.selectedProfile).toBe('default');
+    expect(canStartCreate(state, '/tmp/project', 'default', 'agy')).toBe(true);
+    expect(canStartCreate(state, '/tmp/project', 'work', 'agy')).toBe(false);
   });
 });

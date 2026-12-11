@@ -1,7 +1,7 @@
 /**
  * NewSessionModal component.
  *
- * Bottom-sheet for starting a new Claude Code session. Replaces the old
+ * Bottom-sheet for starting a new agent session. Replaces the old
  * window.prompt path-entry (#638): shows recent project directories (from the
  * daemon's session history) with a one-tap start, plus a custom-path input.
  * Mirrors ConnectModal's sheet styling.
@@ -9,8 +9,11 @@
 
 import { createInitialProfileSheetState } from '@/lib/profile-sheet-state';
 import type { ProfileSheetAction, ProfileSheetState } from '@/lib/profile-sheet-state';
+import { harnessLabel } from '@/lib/session-display';
+import type { HarnessId } from '@remi/shared';
 import type { RecentDirectory } from '@remi/shared/protocol.ts';
 import { X } from 'lucide-react';
+import { useState } from 'react';
 import { ProfilePicker } from './ProfilePicker';
 import { RecentProjects } from './RecentProjects';
 
@@ -20,37 +23,79 @@ interface NewSessionModalProps {
   readonly loading?: boolean;
   readonly onClose: () => void;
   readonly directories: readonly RecentDirectory[];
+  readonly harnesses?: readonly HarnessId[];
+  readonly selectedHarness?: HarnessId;
+  readonly onSelectHarness?: (harness: HarnessId) => void;
   readonly profilesEnabled?: boolean;
   readonly profileState?: ProfileSheetState;
   readonly onProfileAction?: (action: ProfileSheetAction) => void;
   readonly onRequestProfiles?: (directory: string) => void;
   /** Start a session in the given directory (empty string = home/cwd). */
-  readonly onStartSession: (directory: string, profileId?: string) => void;
+  readonly onStartSession: (directory: string, profileId?: string, harness?: HarnessId) => void;
 }
 
 const NOOP_PROFILE_ACTION = (_action: ProfileSheetAction) => {};
+
+function uniqueHarnesses(harnesses: readonly HarnessId[] | undefined): HarnessId[] {
+  if (!harnesses || harnesses.length === 0) return [];
+  return [...new Set(harnesses)];
+}
+
+function defaultHarnessFor(harnesses: readonly HarnessId[]): HarnessId {
+  return harnesses.includes('claude') ? 'claude' : (harnesses[0] ?? 'claude');
+}
+
+function harnessOptionLabel(harness: HarnessId): string {
+  return harnessLabel(harness) ?? 'Claude Code';
+}
 
 export function NewSessionModal({
   open,
   loading = false,
   onClose,
   directories,
+  harnesses,
+  selectedHarness,
+  onSelectHarness,
   profilesEnabled = false,
   profileState = createInitialProfileSheetState(),
   onProfileAction = NOOP_PROFILE_ACTION,
   onRequestProfiles,
   onStartSession,
 }: NewSessionModalProps) {
+  const advertisedHarnesses = uniqueHarnesses(harnesses);
+  const fallbackHarness = defaultHarnessFor(advertisedHarnesses);
+  const [uncontrolledHarness, setUncontrolledHarness] = useState<HarnessId | null>(null);
+
   if (!open) return null;
 
   const creating = profileState.create.status === 'pending';
   const lookup = profileState.lookup;
   const selectedDirectory = profileState.selectedDirectory;
+  const requestedHarness =
+    selectedHarness ??
+    (onSelectHarness
+      ? profileState.selectedHarness
+      : (uncontrolledHarness ?? profileState.selectedHarness));
+  const activeHarness =
+    advertisedHarnesses.length > 0 && !advertisedHarnesses.includes(requestedHarness)
+      ? fallbackHarness
+      : requestedHarness;
+
+  const selectHarness = (next: HarnessId) => {
+    if (creating) return;
+    if (onSelectHarness) {
+      onSelectHarness(next);
+    } else {
+      setUncontrolledHarness(next);
+      onProfileAction({ type: 'harness-selected', harness: next });
+    }
+  };
 
   const chooseDirectory = (directory: string) => {
     if (creating) return;
     if (!profilesEnabled) {
-      onStartSession(directory);
+      onStartSession(directory, undefined, activeHarness);
       return;
     }
     onProfileAction({ type: 'directory-selected', directory });
@@ -85,9 +130,43 @@ export function NewSessionModal({
           </button>
         </div>
 
-        <p className="px-5 pb-1 text-[13px] leading-snug text-[var(--color-text-secondary)]">
-          Pick a recent project or enter a path to start Claude Code there.
+        <p className="px-5 pb-2 text-[13px] leading-snug text-[var(--color-text-secondary)]">
+          Pick a recent project or enter a path to start {harnessOptionLabel(activeHarness)} there.
         </p>
+
+        {advertisedHarnesses.length >= 2 && (
+          <div className="px-5 pb-2 pt-1">
+            <p className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
+              Harness
+            </p>
+            <div
+              role="radiogroup"
+              aria-label="Harness"
+              className="flex gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-light)] p-1"
+            >
+              {advertisedHarnesses.map((item) => {
+                const active = item === activeHarness;
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={creating}
+                    onClick={() => selectHarness(item)}
+                    className={
+                      active
+                        ? 'flex-1 rounded-md bg-[var(--color-primary)] px-2.5 py-1.5 text-xs font-semibold text-[var(--color-accent-ink)] disabled:opacity-50'
+                        : 'flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text)] disabled:opacity-50'
+                    }
+                  >
+                    {harnessOptionLabel(item)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {loading ? (
           <p className="px-5 pt-2 text-[13px] text-[var(--color-text-muted)]">
@@ -118,6 +197,7 @@ export function NewSessionModal({
         {profilesEnabled && selectedDirectory !== null && (
           <ProfilePicker
             directory={selectedDirectory}
+            harness={activeHarness}
             lookup={lookup}
             selectedProfile={profileState.selectedProfile}
             creating={creating}
@@ -125,7 +205,7 @@ export function NewSessionModal({
             onSelectProfile={(profileId) =>
               onProfileAction({ type: 'profile-selected', profileId })
             }
-            onStart={(profileId) => onStartSession(selectedDirectory, profileId)}
+            onStart={(profileId) => onStartSession(selectedDirectory, profileId, activeHarness)}
           />
         )}
       </div>

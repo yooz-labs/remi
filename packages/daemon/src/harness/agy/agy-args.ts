@@ -14,6 +14,15 @@ export type AgyArgsResult =
     }
   | { readonly ok: false; readonly error: string };
 
+/** Structural match for `RemoteArgsResult` (`harness/registry.ts`), keeping `harness/agy/` boundary-clean. */
+export type AgyRemoteArgsResult =
+  | {
+      readonly ok: true;
+      readonly args: string[];
+      readonly resumeThreadId: string | null;
+    }
+  | { readonly ok: false; readonly error: string };
+
 /** Lowercase-normalized UUID shape for `agy --conversation` / `-r` / `--resume`. */
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -236,6 +245,117 @@ export function validateAgyArgs(args: readonly string[]): AgyArgsResult {
   }
 
   return { ok: true, args: out, resumeConversationId };
+}
+
+const REMOTE_MAX_ARGS = 16;
+const REMOTE_MAX_ARG_LENGTH = 256;
+const REMOTE_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/;
+const REMOTE_EFFORT_VALUES: ReadonlySet<string> = new Set([
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+function remoteRefuse(error: string): AgyRemoteArgsResult {
+  return { ok: false, error };
+}
+
+/**
+ * Validate arguments of an Antigravity (`agy`) session requested over the wire
+ * (default-deny, ADR 0033). Allowed at most once per slot:
+ * - `--model <name>`
+ * - `--effort <none|low|medium|high|xhigh|max>`
+ * - `--mode plan` (strictly `plan` only: remote requests may only tighten posture)
+ * - `--conversation <uuid>` / `-r <uuid>` / `--resume <uuid>` (lowercased as `resumeThreadId`)
+ *
+ * Strictly refuses `--agent`, `--dangerously-skip-permissions`, `--settings`, `--add-dir`,
+ * `-c`/`--continue`, `-p`/`--print`/`--prompt`, `--remote-control`, `--remote-agent`,
+ * positional prompts, `=value` forms, and any unknown flag. Total over any input.
+ */
+export function validateAgyRemoteArgs(args: unknown): AgyRemoteArgsResult {
+  if (!Array.isArray(args)) return remoteRefuse('remote agy arguments must be an array');
+  if (args.length > REMOTE_MAX_ARGS) {
+    return remoteRefuse(`remote agy arguments: at most ${REMOTE_MAX_ARGS} are allowed`);
+  }
+  for (const arg of args) {
+    if (typeof arg !== 'string') return remoteRefuse('remote agy arguments must be strings');
+    if (arg.length > REMOTE_MAX_ARG_LENGTH) {
+      return remoteRefuse(`remote agy arguments: at most ${REMOTE_MAX_ARG_LENGTH} characters each`);
+    }
+    if (arg.includes('\0')) return remoteRefuse('remote agy arguments must not contain NUL');
+  }
+  const tokens = args as readonly string[];
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let resumeThreadId: string | null = null;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] as string;
+    const value = tokens[i + 1];
+
+    if (token === '--mode' || token.startsWith('--mode=')) {
+      const modeValue = token.startsWith('--mode=') ? token.slice('--mode='.length) : value;
+      if (token.startsWith('--mode=') || modeValue !== 'plan') {
+        return remoteRefuse(
+          "remote agy arguments: --mode is not allowed except `--mode plan` (a remote request can tighten the host's posture, never loosen it)",
+        );
+      }
+      if (seen.has('mode')) return remoteRefuse('remote agy arguments: mode given twice');
+      seen.add('mode');
+      out.push('--mode', 'plan');
+      i++;
+      continue;
+    }
+
+    let slot: string;
+    let shown: string;
+    switch (token) {
+      case '--model':
+        slot = 'model';
+        if (value === undefined || !REMOTE_MODEL_PATTERN.test(value)) {
+          return remoteRefuse('remote agy arguments: --model needs a model name');
+        }
+        shown = value;
+        break;
+      case '--effort':
+        slot = 'effort';
+        if (value === undefined || !REMOTE_EFFORT_VALUES.has(value)) {
+          return remoteRefuse(
+            'remote agy arguments: --effort must be one of none, low, medium, high, xhigh, max',
+          );
+        }
+        shown = value;
+        break;
+      case '--conversation':
+      case '--resume':
+      case '-r':
+        slot = 'resume';
+        if (value === undefined || !UUID_PATTERN.test(value)) {
+          return remoteRefuse(`remote agy arguments: ${token} needs a conversation id (a UUID)`);
+        }
+        shown = value.toLowerCase();
+        resumeThreadId = shown;
+        break;
+      case '--continue':
+      case '-c':
+        return remoteRefuse(
+          `remote agy arguments: ${token} is not allowed; a remote request resumes a conversation by its id (--conversation <uuid>)`,
+        );
+      default:
+        return remoteRefuse(`remote agy arguments: ${JSON.stringify(token)} is not allowed`);
+    }
+
+    if (seen.has(slot)) return remoteRefuse(`remote agy arguments: ${slot} given twice`);
+    seen.add(slot);
+    out.push(token, shown);
+    i++;
+  }
+
+  return { ok: true, args: out, resumeThreadId };
 }
 
 /** Resolve and validate the session working directory via `realpathSync`. */

@@ -11,6 +11,7 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { HarnessId } from '@remi/shared';
 import { ChatHeader } from '../../src/components/chat/ChatHeader';
+import { ChatView } from '../../src/components/chat/ChatView';
 import { SessionCard } from '../../src/components/session/SessionCard';
 import { harnessLabel } from '../../src/lib/session-display';
 import type { ConnectionId, UISession } from '../../src/types';
@@ -111,5 +112,31 @@ describe.each([
 
   test('a Codex session differs from a Claude one by the label and nothing else', () => {
     expect(render('codex').replace(CHIP, '')).toBe(render('claude'));
+  });
+});
+
+describe('ChatView ImageUpload visibility by harness', () => {
+  const renderChat = (harness?: HarnessId): string =>
+    renderToStaticMarkup(
+      <ChatView
+        session={session(harness)}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        imageUpload={{
+          enabled: true,
+          state: { phase: 'idle' },
+          onSelect: () => {},
+          onCancel: () => {},
+          onDismiss: () => {},
+        }}
+      />,
+    );
+
+  test('renders ImageUpload for Claude and legacy sessions, and hides it for agy and codex', () => {
+    expect(renderChat(undefined)).toContain('Upload an image');
+    expect(renderChat('claude')).toContain('Upload an image');
+    expect(renderChat('agy')).not.toContain('Upload an image');
+    expect(renderChat('codex')).not.toContain('Upload an image');
   });
 });

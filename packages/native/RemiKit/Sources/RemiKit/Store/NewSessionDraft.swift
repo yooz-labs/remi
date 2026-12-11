@@ -137,10 +137,11 @@ public final class NewSessionDraft {
         )
     }
 
-    public static func harnessName(_ harness: String) -> String {
-        switch harness {
+    nonisolated public static func harnessName(_ harness: String) -> String {
+        switch harness.lowercased() {
         case "claude": "Claude Code"
         case "codex": "Codex"
+        case "agy": "Antigravity"
         default: harness.capitalized
         }
     }

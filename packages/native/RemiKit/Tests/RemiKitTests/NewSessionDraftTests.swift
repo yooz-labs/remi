@@ -126,6 +126,28 @@ import Testing
         #expect(draft.destinationSummary == "Branch required for new worktree")
     }
 
+    @Test func agyHarnessDisplaysAntigravityAndSubmitsSelectedHarness() throws {
+        #expect(NewSessionDraft.harnessName("claude") == "Claude Code")
+        #expect(NewSessionDraft.harnessName("codex") == "Codex")
+        #expect(NewSessionDraft.harnessName("agy") == "Antigravity")
+
+        var studio = MachineState(
+            endpoint: MachineEndpoint(host: "studio", port: 18765),
+            displayName: "Studio"
+        )
+        studio.harnesses = ["claude", "codex", "agy"]
+        let draft = NewSessionDraft(
+            machines: [studio],
+            recentRepositoriesByMachine: [
+                studio.id: [RecentRepository(repository: "/src/remi", name: "remi", lastUsedAt: "now")],
+            ]
+        )
+        #expect(draft.availableHarnesses == ["claude", "codex", "agy"])
+        draft.harness = "agy"
+        let submission = try #require(draft.submission)
+        #expect(submission.harness == "agy")
+    }
+
     private func makeDraft(
         emptyHarnesses: Bool = false,
         includeSecondWorkspaceMachine: Bool = false

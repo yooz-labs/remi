@@ -40,7 +40,7 @@ public struct RemiSessionRow: View {
                 }
 
                 HStack {
-                    Text(session.harness).font(.caption2.weight(.semibold)).textCase(.uppercase)
+                    Text(RemiHarnessDisplay.name(session.harness)).font(.caption2.weight(.semibold)).textCase(.uppercase)
                     if session.canResume {
                         Text(storedSessionLabel)
                             .font(.caption2.weight(.semibold))

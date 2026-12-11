@@ -6,6 +6,7 @@ import {
   UUID_PATTERN,
   resolveAgyWorkingDirectory,
   validateAgyArgs,
+  validateAgyRemoteArgs,
 } from '../../../src/harness/agy/agy-args.ts';
 
 const SAMPLE_UUID = 'ABCDEF12-3456-7890-ABCD-EF1234567890';
@@ -211,5 +212,131 @@ describe('resolveAgyWorkingDirectory', () => {
     const notDir = resolveAgyWorkingDirectory(filePath);
     expect(notDir.ok).toBe(false);
     if (!notDir.ok) expect(notDir.error).toContain('not a directory');
+  });
+});
+
+describe('validateAgyRemoteArgs', () => {
+  const remoteOk = (args: unknown) => {
+    const res = validateAgyRemoteArgs(args);
+    if (!res.ok) throw new Error(`expected ok, got: ${res.error}`);
+    return res;
+  };
+  const remoteRefused = (args: unknown): string => {
+    const res = validateAgyRemoteArgs(args);
+    if (res.ok) throw new Error(`expected refusal, got ${JSON.stringify(res.args)}`);
+    return res.error;
+  };
+
+  test('accepts empty arguments and allowed remote slots', () => {
+    expect(remoteOk([])).toEqual({ ok: true, args: [], resumeThreadId: null });
+    expect(
+      remoteOk([
+        '--model',
+        'gemini-2.5-pro:v1[a]-_b',
+        '--effort',
+        'high',
+        '--mode',
+        'plan',
+        '--conversation',
+        SAMPLE_UUID,
+      ]),
+    ).toEqual({
+      ok: true,
+      args: [
+        '--model',
+        'gemini-2.5-pro:v1[a]-_b',
+        '--effort',
+        'high',
+        '--mode',
+        'plan',
+        '--conversation',
+        SAMPLE_UUID.toLowerCase(),
+      ],
+      resumeThreadId: SAMPLE_UUID.toLowerCase(),
+    });
+  });
+
+  test('accepts every valid --effort value and all three resume flag spellings with lowercased UUID', () => {
+    for (const effort of ['none', 'low', 'medium', 'high', 'xhigh', 'max']) {
+      expect(remoteOk(['--effort', effort]).args).toEqual(['--effort', effort]);
+    }
+    for (const flag of ['--conversation', '--resume', '-r']) {
+      expect(remoteOk([flag, SAMPLE_UUID])).toEqual({
+        ok: true,
+        args: [flag, SAMPLE_UUID.toLowerCase()],
+        resumeThreadId: SAMPLE_UUID.toLowerCase(),
+      });
+    }
+  });
+
+  test('restricts --mode strictly to plan ONLY (never accept-edits or auto)', () => {
+    expect(remoteOk(['--mode', 'plan']).args).toEqual(['--mode', 'plan']);
+    for (const bad of [
+      ['--mode', 'accept-edits'],
+      ['--mode', 'auto'],
+      ['--mode', 'PLAN'],
+      ['--mode', ''],
+      ['--mode'],
+      ['--mode=plan'],
+      ['--mode=accept-edits'],
+      ['--mode=auto'],
+    ]) {
+      expect(remoteRefused(bad), JSON.stringify(bad)).toContain('--mode');
+    }
+  });
+
+  test('refuses --agent, dangerous/host flags, continue, print, remote-control, positionals, =value, and unknowns', () => {
+    for (const bad of [
+      ['--agent', 'research'],
+      ['--agent'],
+      ['--dangerously-skip-permissions'],
+      ['--settings', '{}'],
+      ['--add-dir', '/tmp'],
+      ['-c'],
+      ['--continue'],
+      ['-p', 'hi'],
+      ['--print', 'hi'],
+      ['--prompt', 'hi'],
+      ['--remote-control'],
+      ['--remote-agent'],
+      ['--model=gemini-2.5-pro'],
+      ['--effort=high'],
+      [`--conversation=${SAMPLE_UUID}`],
+      [`-r${SAMPLE_UUID}`],
+      ['--sandbox'],
+      ['-i', 'hello'],
+      ['--prompt-interactive', 'hello'],
+      ['--project', '/tmp'],
+      ['--log-file', '/tmp/a.log'],
+      ['--', '--model', 'x'],
+      ['acp'],
+      ['positional prompt'],
+      ['--unknown'],
+    ]) {
+      expect(remoteRefused(bad), JSON.stringify(bad)).toContain('not allowed');
+    }
+  });
+
+  test('refuses duplicate slots, malformed model/effort/UUID values, bounds, and non-array inputs', () => {
+    expect(remoteRefused(['--model', 'a', '--model', 'b'])).toContain('twice');
+    expect(remoteRefused(['--effort', 'low', '--effort', 'high'])).toContain('twice');
+    expect(remoteRefused(['--mode', 'plan', '--mode', 'plan'])).toContain('twice');
+    expect(remoteRefused(['--conversation', SAMPLE_UUID, '-r', SECOND_UUID])).toContain('twice');
+
+    expect(remoteRefused(['--model', '-bad'])).toContain('--model');
+    expect(remoteRefused(['--model', 'a'.repeat(65)])).toContain('--model');
+    expect(remoteRefused(['--model'])).toContain('--model');
+    expect(remoteRefused(['--effort', 'ultra'])).toContain('--effort');
+    expect(remoteRefused(['--conversation', 'not-a-uuid'])).toContain('UUID');
+    expect(remoteRefused(['-r', `${SAMPLE_UUID}x`])).toContain('UUID');
+
+    expect(remoteRefused(new Array(17).fill('--mode'))).toContain('at most 16');
+    expect(remoteRefused(['--model', 'a'.repeat(257)])).toContain('at most 256');
+    expect(remoteRefused(['--model', 'a\0b'])).toContain('NUL');
+
+    for (const nonArray of [undefined, null, 'x', 7, {}, { length: 1, 0: '--mode' }, [1]]) {
+      expect(() => validateAgyRemoteArgs(nonArray)).not.toThrow();
+      expect(typeof remoteRefused(nonArray)).toBe('string');
+    }
   });
 });

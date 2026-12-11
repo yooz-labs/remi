@@ -173,6 +173,23 @@ describe('createRemoteSession sends a harness only to a daemon that offers it (#
     ]);
   });
 
+  test('an agy request reaches a daemon that lists agy and is refused otherwise', async () => {
+    offered = ['claude', 'agy'];
+    const result = await create('agy', ['--model', 'gemini-2.5-pro', '--mode', 'plan']);
+    expect(result).toEqual({ sessionId: SESSION, port });
+    expect(requests).toEqual([
+      {
+        directory: '/work/project',
+        extra: { harness: 'agy', args: ['--model', 'gemini-2.5-pro', '--mode', 'plan'] },
+      },
+    ]);
+
+    requests = [];
+    offered = ['claude', 'codex'];
+    await expect(create('agy')).rejects.toThrow('does not offer agy');
+    expect(requests).toEqual([]);
+  });
+
   test('a daemon that lists no harnesses (an older one) is never sent a harness: it would start Claude', async () => {
     offered = undefined;
     await expect(create('codex')).rejects.toThrow('does not offer codex');

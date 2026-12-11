@@ -102,6 +102,31 @@ struct PendingQuestionPresentationTests {
         #expect(model.terminalOnly)
     }
 
+    @Test func agyHarnessRendersAsAntigravityAcrossPresentationHelpers() throws {
+        #expect(RemiHarnessDisplay.name("claude") == "Claude Code")
+        #expect(RemiHarnessDisplay.name("codex") == "Codex")
+        #expect(RemiHarnessDisplay.name("agy") == "Antigravity")
+        #expect(RemiHarnessDisplay.tileSubtitleName("claude") == nil)
+        #expect(RemiHarnessDisplay.tileSubtitleName("agy") == "Antigravity")
+
+        var machine = MachineState(
+            endpoint: MachineEndpoint(host: "studio.local", port: 18765),
+            displayName: "Studio"
+        )
+        machine.sessions = [try session(
+            id: "session-agy",
+            name: "Antigravity work",
+            project: "/Users/me/remi",
+            harness: "agy"
+        )]
+        machine.questions = [try question(id: "q-agy", sessionID: "session-agy")]
+
+        let item = try #require(
+            RemiPendingQuestionPresentation.groups(machines: [machine]).first?.items.first
+        )
+        #expect(item.harnessName == "Antigravity")
+    }
+
     private func session(id: String, name: String, project: String, harness: String) throws -> DiscoverableSession {
         let object: [String: Any] = [
             "sessionId": id,
