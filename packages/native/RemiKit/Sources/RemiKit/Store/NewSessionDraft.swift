@@ -146,6 +146,12 @@ public final class NewSessionDraft {
         }
     }
 
+    private static func harnessArticlePhrase(for harness: String) -> String {
+        let name = harnessName(harness)
+        let startsWithVowel = name.first.map { "aeiouAEIOU".contains($0) } ?? false
+        return "\(startsWithVowel ? "an" : "a") \(name)"
+    }
+
     var trimmedRepository: String {
         repository.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -214,7 +220,7 @@ extension NewSessionDraft {
         guard case .ready(_, let response) = profileLookup else { return nil }
         if let refusal = response.refusal { return refusal.text }
         if eligibleProfiles.isEmpty {
-            return "No profile this machine offers can start a \(Self.harnessName(harness)) session here."
+            return "No profile this machine offers can start \(Self.harnessArticlePhrase(for: harness)) session here."
         }
         if let selected = selectedProfile {
             if profileChosenByPerson { return "Chosen by you" }
@@ -231,7 +237,7 @@ extension NewSessionDraft {
         if response.defaultProfile == nil {
             return "This folder's own profile does not accept sessions from your devices. Choose a profile."
         }
-        return "This folder's profile cannot start a \(Self.harnessName(harness)) session here. Choose a profile."
+        return "This folder's profile cannot start \(Self.harnessArticlePhrase(for: harness)) session here. Choose a profile."
     }
 
     /// What blocks a profile create, for the person. Nil when Create can proceed.

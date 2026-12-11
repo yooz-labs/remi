@@ -26,12 +26,14 @@ import type {
   HelloAckMessage,
   ProtocolMessage,
   RecentRepositoriesResponseMessage,
+  ResumeSessionResponseMessage,
   SessionListResponseMessage,
   WorkspaceRequest,
 } from '@remi/shared/protocol.ts';
 import {
   createCreateSessionRequest,
   createRecentRepositoriesRequest,
+  createResumeSessionRequest,
   createSessionListRequest,
   serialize,
 } from '@remi/shared/protocol.ts';
@@ -983,6 +985,40 @@ describe('a hub creating a session for a harness (#1179)', () => {
       10000,
       'the hub log to name the agy holder',
     );
+
+    // Hub refuses resume_session_request naming a stored agy record without spawning a child.
+    const storedAgyRemiId = crypto.randomUUID();
+    new SessionStore(path.join(r.hub.home, '.remi', 'sessions.json')).save({
+      remiSessionId: storedAgyRemiId,
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: '019abcde-1111-7222-8333-444455557777',
+      projectPath: r.hub.work,
+      port: 19996,
+      pid: null,
+      startedAt: new Date().toISOString(),
+      exitedAt: new Date().toISOString(),
+      exitCode: 0,
+    });
+    const resumeClient = await connectAndHello(r.hub.port);
+    try {
+      const resumeReq = createResumeSessionRequest(storedAgyRemiId);
+      resumeClient.ws.send(serialize(resumeReq));
+      const isResumeResp = (m: ProtocolMessage): m is ResumeSessionResponseMessage =>
+        m.type === 'resume_session_response' && m.requestId === resumeReq.id;
+      await pollUntil(
+        () => resumeClient.received.some(isResumeResp),
+        10000,
+        'the hub to answer resume_session_request for stored agy record',
+      );
+      const resumeResp = resumeClient.received.find(isResumeResp);
+      expect(resumeResp?.success).toBe(false);
+      expect(resumeResp?.error).toBe(
+        'That session ran under another harness and cannot be resumed from here.',
+      );
+    } finally {
+      resumeClient.ws.close();
+    }
 
     // Live remi older than the identity shim refuses remote agy launch.
     const legacyPid = Bun.spawn(['sleep', '60'], { timeout: 65_000 });
