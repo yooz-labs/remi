@@ -202,12 +202,13 @@ describe('a Claude daemon on the wire (#1179)', () => {
     try {
       const ack = received.find((m): m is HelloAckMessage => m.type === 'hello_ack');
       expect(ack?.protocolVersion).toBe(1);
-      // A Claude daemon with its hook server also lists chat_acceptance (#1818).
+      // A Claude daemon with its hook server also lists chat_acceptance (#1818) and session_compaction (#1751).
       expect(ack?.capabilities).toEqual([
         'workspaces',
         'session_profiles',
         'profile_usage',
         'chat_acceptance',
+        'session_compaction',
       ]);
     } finally {
       ws.close();

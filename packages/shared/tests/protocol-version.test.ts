@@ -37,7 +37,11 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'profile_usage',
       'profile_status',
       'terminal_view',
+      'session_compaction',
     ]);
+    expect(PROTOCOL_CAPABILITIES['session_compaction']).toBe(
+      'compact the attached session on its current account',
+    );
     expect(PROTOCOL_CAPABILITIES['image_insertion']).toBe(
       'add an image to the attached Claude draft',
     );

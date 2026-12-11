@@ -34,6 +34,7 @@ const GOLDEN_KEYS = [
   'onNativeAnswer',
   'onNotificationHostRequest',
   'onUserInput',
+  'onCompactRequest',
   'onAnswer',
   'onBulletExpandRequest',
   'onSessionListRequest',
@@ -102,9 +103,9 @@ test('the file download semantic event crosses the actual generic pick/bind forw
 });
 
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 29 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(29);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(29);
+  test('has exactly 30 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(30);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(30);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {

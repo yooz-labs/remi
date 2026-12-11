@@ -74,6 +74,9 @@ import {
 import { shellQuote } from '../../session/shell-quote.ts';
 import type {
   CodexUsageSink,
+  CompactionGuardResult,
+  CompactionOutcome,
+  CompactionRequest,
   DecisionChannel,
   HarnessLaunchContext,
   HarnessSession,
@@ -139,6 +142,8 @@ export interface CodexLaunchDeps {
   startupFailureWindowMs?: number;
   tracker?: Pick<ThreadTrackerDeps, 'retryMs' | 'ambiguityMs' | 'noIdentityMs'>;
   decisions?: Pick<CodexDecisionsDeps, 'replayWindowMs' | 'disconnectGraceMs' | 'confirmMs'>;
+  /** Override the default 60,000 ms compaction confirmation timeout (tests). */
+  compactTimeoutMs?: number;
 }
 
 /** A launch remi refuses, with the exit code `cli.ts` ends with (2 for arguments, 1 otherwise). */
@@ -451,6 +456,35 @@ export function createCodexSession(
     }, deps.linkWatchdogMs ?? DEFAULT_LINK_WATCHDOG_MS);
   };
 
+  const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
+  let activeCompaction: {
+    readonly threadId: string;
+    settle: (outcome: CompactionOutcome) => void;
+    cancel: () => void;
+  } | null = null;
+  const handleCompactionNotification = (method: string, params: unknown): void => {
+    const waiter = activeCompaction;
+    if (!waiter || typeof params !== 'object' || params === null) return;
+    const record = params as Record<string, unknown>;
+    const threadId = record['threadId'];
+    if (typeof threadId !== 'string') return;
+    if (link.tracker?.role(threadId) !== 'main' || threadId !== waiter.threadId) return;
+    if (method === 'item/completed') {
+      const item = record['item'];
+      if (
+        typeof item === 'object' &&
+        item !== null &&
+        (item as Record<string, unknown>)['type'] === 'contextCompaction'
+      ) {
+        waiter.settle({ outcome: 'completed' });
+      }
+      return;
+    }
+    if (method === 'thread/compacted') {
+      waiter.settle({ outcome: 'completed' });
+    }
+  };
+
   const client = new AppServerClient(
     {
       socketPath: () => {
@@ -496,6 +530,7 @@ export function createCodexSession(
         link.asyncQuestions?.handleNotification(event.method, event.params);
         turns?.handleNotification(event.method, event.params);
         chat.handleNotification(event.method, event.params);
+        handleCompactionNotification(event.method, event.params);
         if (event.method === 'serverRequest/resolved') {
           const resolved = parseResolved(event.params);
           if (resolved !== null) decisions.handleResolved(resolved);
@@ -626,6 +661,11 @@ export function createCodexSession(
       startupOutput.clear();
       statuses.clear();
       if (rotating) {
+        activeCompaction?.settle({
+          outcome: 'failed',
+          code: 'unavailable',
+          reason: 'Session rotated to a new thread before compaction completed.',
+        });
         // The old thread's cards are not this session's any more, and must not be answered.
         // The harness moved to a new thread (#1235).
         decisions.forceRelease('the session moved to a new thread', 'harness');
@@ -753,6 +793,93 @@ export function createCodexSession(
           commit,
         ),
     },
+    compact: async (
+      request: CompactionRequest,
+      guard: (phase: 'text' | 'enter') => CompactionGuardResult,
+    ): Promise<CompactionOutcome> => {
+      if (
+        disposed ||
+        !pty.isRunning ||
+        client.state !== 'ready' ||
+        trackedId === null ||
+        tracker.role(trackedId) !== 'main'
+      ) {
+        return {
+          outcome: 'refused',
+          code: 'unavailable',
+          reason: 'Codex session is not ready for compaction.',
+        };
+      }
+      if (activeCompaction !== null) {
+        return {
+          outcome: 'refused',
+          code: 'already_running',
+          reason: 'A compaction is already in progress for this session.',
+        };
+      }
+      const precheck = guard('text');
+      if (!precheck.ok) {
+        return { outcome: 'refused', code: precheck.code, reason: precheck.reason };
+      }
+      if (decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true) {
+        return {
+          outcome: 'refused',
+          code: 'prompt_up',
+          reason:
+            'A prompt or approval is waiting in this session; answer or dismiss it before compacting.',
+        };
+      }
+      const targetThreadId = trackedId;
+      let resolveWaiter!: (outcome: CompactionOutcome) => void;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const waiterPromise = new Promise<CompactionOutcome>((resolve) => {
+        resolveWaiter = resolve;
+      });
+      const cleanupWaiter = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (activeCompaction === waiter) activeCompaction = null;
+      };
+      const waiter = {
+        threadId: targetThreadId,
+        settle: (outcome: CompactionOutcome) => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+          resolveWaiter(outcome);
+        },
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          cleanupWaiter();
+        },
+      };
+      activeCompaction = waiter;
+      try {
+        await client.request('thread/compact/start', { threadId: targetThreadId });
+      } catch {
+        waiter.cancel();
+        return {
+          outcome: 'failed',
+          code: 'rejected',
+          reason: 'Codex rejected the compaction request.',
+        };
+      }
+      if (!settled) {
+        const timeoutMs = request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
+        timer = setTimeout(() => {
+          waiter.settle({
+            outcome: 'not_confirmed',
+            reason: 'Compaction was not confirmed within 60 seconds; the session was left as is.',
+          });
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      return waiterPromise;
+    },
     acceptsTypedChat: false,
     start: async () => {
       spawnedAt = performance.now();
@@ -763,6 +890,11 @@ export function createCodexSession(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      activeCompaction?.settle({
+        outcome: 'failed',
+        code: 'unavailable',
+        reason: 'Session closed before compaction completed.',
+      });
       usage?.close();
       chatEpoch = {};
       textWriter.close();

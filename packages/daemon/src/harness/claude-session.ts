@@ -41,7 +41,7 @@
  * policy at each launch).
  */
 
-import { errorToString } from '@remi/shared';
+import { MAX_COMPACT_INSTRUCTIONS_LENGTH, boundedEscape, errorToString } from '@remi/shared';
 import type { Question, ResolvedBy, UUID } from '@remi/shared';
 
 import { hasLiveQuestionOnScreen } from '../api/live-questions.ts';
@@ -79,6 +79,9 @@ import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import type {
+  CompactionGuardResult,
+  CompactionOutcome,
+  CompactionRequest,
   DecisionChannel,
   DecisionScreen,
   HarnessLaunchContext,
@@ -142,6 +145,8 @@ export interface ClaudeLaunchDeps {
   sessionNotifiers: Map<UUID, NotificationDispatcher>;
   /** TLS-only preparation; ownership is registered before this awaited operation (#1170). */
   prepareBrowser?: (sessionId: UUID, bindingId: string) => Promise<BrowserLinkLaunch>;
+  /** Override the default 60,000 ms PostCompact confirmation timeout (tests). */
+  compactTimeoutMs?: number;
 }
 
 /**
@@ -277,6 +282,12 @@ export async function createClaudeSession(
   let closeBinder: (() => void) | null = null;
   let browserLaunch: BrowserLinkLaunch | undefined;
   let usage: ReturnType<NonNullable<ClaudeLaunchDeps['usageFor']>>;
+  const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
+  const MAX_COMPACT_SUMMARY_CHARS = 32 * 1024;
+  let activeCompaction: {
+    settle: (outcome: CompactionOutcome) => void;
+    cancel: () => void;
+  } | null = null;
 
   // PTY output parser: streamStatusOnly suppresses regular agent content (comes
   // from transcript). Tool-output errors (e.g. "OAuth token revoked") bypass the
@@ -449,6 +460,18 @@ export async function createClaudeSession(
           // reason until a later main Stop clears it (`turn-failed.ts`, #1226).
           pushTurnFailed,
           dismissTurnFailed,
+          onPostCompact: (event) => {
+            const waiter = activeCompaction;
+            if (!waiter) return;
+            const summary =
+              typeof event.compactSummary === 'string' && event.compactSummary.length > 0
+                ? boundedEscape(event.compactSummary, MAX_COMPACT_SUMMARY_CHARS)
+                : undefined;
+            waiter.settle({
+              outcome: 'completed',
+              ...(summary !== undefined && { summary }),
+            });
+          },
           ...(chatAcceptance && { chatAcceptance }),
         },
         {
@@ -490,7 +513,14 @@ export async function createClaudeSession(
           },
           flush: () => outputProcessor.flush(),
         },
-        ...(browserLaunch && { onConsumerEnded: browserLaunch.consumerEnded }),
+        onConsumerEnded: () => {
+          activeCompaction?.settle({
+            outcome: 'failed',
+            code: 'unavailable',
+            reason: 'Session exited before compaction completed.',
+          });
+          browserLaunch?.consumerEnded();
+        },
         wsPort: deps.wsPort(),
         sendMessage,
         cleanup,
@@ -526,9 +556,140 @@ export async function createClaudeSession(
     );
 
     browserLaunch?.attach(ptySession);
+    const compact = launchHookServer
+      ? async (
+          request: CompactionRequest,
+          guard: (phase: 'text' | 'enter') => CompactionGuardResult,
+        ): Promise<CompactionOutcome> => {
+          if (disposed || !ptySession.isRunning) {
+            return {
+              outcome: 'refused',
+              code: 'unavailable',
+              reason: 'Session is not running.',
+            };
+          }
+          if (activeCompaction !== null) {
+            return {
+              outcome: 'refused',
+              code: 'already_running',
+              reason: 'A compaction is already in progress for this session.',
+            };
+          }
+          let command = '/compact';
+          if (request.instructions !== undefined) {
+            if (request.instructions.length > MAX_COMPACT_INSTRUCTIONS_LENGTH) {
+              return {
+                outcome: 'refused',
+                code: 'rejected',
+                reason: 'Compaction instructions exceed the 2000-character limit.',
+              };
+            }
+            if (/[\r\n]/.test(request.instructions)) {
+              return {
+                outcome: 'refused',
+                code: 'rejected',
+                reason: 'Compaction instructions must be a single line.',
+              };
+            }
+            if (/[\x00-\x1f\x7f]/.test(request.instructions)) {
+              return {
+                outcome: 'refused',
+                code: 'rejected',
+                reason: 'Compaction instructions contain unsupported control characters.',
+              };
+            }
+            const trimmed = request.instructions.trim();
+            if (trimmed.length > 0) command = `/compact ${trimmed}`;
+          }
+          const precheck = guard('text');
+          if (!precheck.ok) {
+            return { outcome: 'refused', code: precheck.code, reason: precheck.reason };
+          }
+          let resolveWaiter!: (outcome: CompactionOutcome) => void;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let settled = false;
+          const waiterPromise = new Promise<CompactionOutcome>((resolve) => {
+            resolveWaiter = resolve;
+          });
+          const cleanupWaiter = () => {
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+            if (activeCompaction === waiter) activeCompaction = null;
+          };
+          const waiter = {
+            settle: (outcome: CompactionOutcome) => {
+              if (settled) return;
+              settled = true;
+              cleanupWaiter();
+              resolveWaiter(outcome);
+            },
+            cancel: () => {
+              if (settled) return;
+              settled = true;
+              cleanupWaiter();
+            },
+          };
+          activeCompaction = waiter;
+
+          let guardRefusal: { code: CompactionOutcome['code']; reason: string } | null = null;
+          let enteredTextPhase = false;
+          try {
+            await ptySession.submitInput(command, (phase) => {
+              if (disposed || !ptySession.isRunning) {
+                guardRefusal = {
+                  code: 'unavailable',
+                  reason: 'Session is no longer running.',
+                };
+                return false;
+              }
+              const check = guard(phase);
+              if (!check.ok) {
+                guardRefusal = { code: check.code, reason: check.reason };
+                return false;
+              }
+              if (phase === 'text') enteredTextPhase = true;
+              return true;
+            });
+          } catch {
+            waiter.cancel();
+            return {
+              outcome: 'failed',
+              code: 'input_not_delivered',
+              reason: enteredTextPhase
+                ? 'Compaction command was not fully submitted; check the terminal before retrying.'
+                : 'Compaction command could not be delivered to the terminal.',
+            };
+          }
+          if (guardRefusal !== null) {
+            const refused: { code: CompactionOutcome['code']; reason: string } = guardRefusal;
+            waiter.cancel();
+            return {
+              outcome: 'refused',
+              ...(refused.code !== undefined && { code: refused.code }),
+              reason: refused.reason,
+            };
+          }
+          if (!settled) {
+            const timeoutMs =
+              request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
+            timer = setTimeout(() => {
+              waiter.settle({
+                outcome: 'not_confirmed',
+                reason:
+                  'Compaction was not confirmed within 60 seconds; the session was left as is.',
+              });
+            }, timeoutMs);
+            timer.unref?.();
+          }
+          return waiterPromise;
+        }
+      : undefined;
     return {
       pty: ptySession,
       decisions,
+      ...(compact !== undefined && { compact }),
       ...(usage && {
         usage: {
           read: async (deadline: number, current: () => boolean) =>
@@ -558,6 +719,11 @@ export async function createClaudeSession(
       dispose: () => {
         if (disposed) return;
         disposed = true;
+        activeCompaction?.settle({
+          outcome: 'failed',
+          code: 'unavailable',
+          reason: 'Session closed before compaction completed.',
+        });
         try {
           usage?.dispose();
         } catch {

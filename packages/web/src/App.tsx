@@ -2026,6 +2026,11 @@ function App() {
       case 'user_input_result':
         break;
 
+      // #1751: session compaction wire messages (UI sheet ships separately in A4).
+      case 'compact_request':
+      case 'compact_result':
+        break;
+
       // Keep-alive, both directions. lib/websocket-client.ts's own
       // `handleMessage` already auto-replies pong to an inbound ping before
       // forwarding it up, and both ping and pong double as proof-of-life for

@@ -31,6 +31,12 @@ const UPDATE_MACHINE = 'Update remi on that machine and restart it.';
 export const CHAT_ACCEPTANCE_CAPABILITY = 'chat_acceptance';
 
 /**
+ * The capability name of `compact_request` / `compact_result` (#1751). It is also the
+ * literal key in {@link PROTOCOL_CAPABILITIES}.
+ */
+export const SESSION_COMPACTION_CAPABILITY = 'session_compaction';
+
+/**
  * Every capability a daemon may list in `hello_ack.capabilities`, with what a
  * daemon that lists it does, phrased to follow "cannot" in a message to the
  * person. A capability names an additive feature a client cannot see in the
@@ -62,6 +68,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   profile_usage: 'show or refresh profile usage',
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
+  session_compaction: 'compact the attached session on its current account',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

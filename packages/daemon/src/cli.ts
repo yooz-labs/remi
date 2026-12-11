@@ -127,6 +127,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
+  SESSION_COMPACTION_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   boundedEscape,
   generateId,
@@ -164,6 +165,7 @@ import { runUnstickCommand } from './cli/cmd-unstick.ts';
 import { PID_FILE, PROFILE_REFUSED_EXIT_CODE, readPidFileLive } from './cli/daemon-manager.ts';
 import { DetachScanner } from './cli/detach-scanner.ts';
 import { ChatAcceptanceTracker } from './cli/handlers/chat-acceptance.ts';
+import { createCompactEventHandlers } from './cli/handlers/compact-events.ts';
 import {
   type ConnectionHandlers,
   createConnectionHandlers,
@@ -1111,7 +1113,7 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
 
 import type { CodexUsageSink } from './harness/types.ts';
 import { deliverProfileUsageWarning } from './notifications/profile-usage-warning.ts';
-import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
+import { ClaudeLimitWait, hasClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
@@ -1509,6 +1511,10 @@ const capabilitiesForConnection = (
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
+  // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
+  ...(!serveMode && (harnessId !== 'claude' || hookServer !== null)
+    ? [SESSION_COMPACTION_CAPABILITY]
+    : []),
   ...(notificationHostService?.isAvailable(id) ? ['notifications'] : []),
 ];
 function securePushForSession(sessionId: UUID): SecureSessionPush | undefined {
@@ -3597,6 +3603,57 @@ let sharedEvents = {
   onProfileUsageRefreshRequest: profileUsageHandlers.onProfileUsageRefreshRequest,
   ...trivialHandlers,
   ...inputHandlers,
+  ...(!serveMode && {
+    onCompactRequest: createCompactEventHandlers({
+      sessionRegistry,
+      bindingStore,
+      harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
+      ...promptUpWiring,
+      isLimitWait: (sessionId) => {
+        if (harnessId === 'claude') {
+          const context = terminalCaptureHost.contextFor(sessionId);
+          const frame = context?.borrow() ?? null;
+          if (frame) {
+            try {
+              if (hasClaudeLimitWait(frame.snapshot)) return true;
+            } finally {
+              frame.release();
+            }
+          }
+          try {
+            const record = sessionStore.findByRemiSessionId(sessionId);
+            const binding =
+              bindingStore.getIdentity(sessionId)?.harnessSessionId ??
+              bindingStore.get(sessionId)?.claudeSessionId;
+            if (binding) {
+              const profile = record?.profile ?? 'default';
+              if (currentProfileLimitWait(sessionId, profile, binding) !== undefined) return true;
+            }
+          } catch {
+            // Fall through if profile wait metadata cannot be read.
+          }
+          return false;
+        }
+        if (harnessId === 'codex') {
+          try {
+            const record = sessionStore.findByRemiSessionId(sessionId);
+            const profile = record?.profile ?? 'default';
+            const codex = getProfileUsageStore().readForProfile(profile, {}).codex.observation;
+            if (
+              codex?.ordinaryUsageAllowed?.value === false ||
+              codex?.rateLimitReachedType?.value != null
+            ) {
+              return true;
+            }
+          } catch {
+            // Fall through if usage store cannot be read.
+          }
+        }
+        return false;
+      },
+      send: sendToConnection,
+    }).onCompactRequest,
+  }),
   onNativeAnswer: (_connectionId: UUID, message: import('@remi/shared').NativeAnswerMessage) =>
     nativeAnswerLedger?.answer(message) ?? Promise.resolve('stale' as const),
   onLocalPushForward: (request: Request) =>
