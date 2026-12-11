@@ -190,10 +190,9 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case userInputResult(UserInputResultMessage, chatOrigin: UUID? = nil)
     case pushRegistration(RelayPushResponse)
     case relayStreamEnded(clean: Bool)
-    /// A strictly decoded `session_terminal_*` answer (ADR 0047). Nothing sends the family until a
-    /// hub advertises `terminal_view`, so none arrives today.
+    /// A strictly decoded `session_terminal_*` answer (ADR 0047).
     case terminalView(TerminalViewMessage)
-    /// A strictly decoded `file_fetch_*` answer (ADR 0045), under the same condition as `terminalView`.
+    /// A strictly decoded `file_fetch_*` answer (ADR 0045). File UI and outgoing requests stay disabled.
     case fileFetch(FileFetchMessage)
     case unsupported(type: String)
 }
@@ -461,23 +460,22 @@ public actor RemiConnection {
     }
 
     /// Sends a frame already encoded and validated by its strict codec (`encodedFrame()` of the
-    /// terminal-view and file-fetch families), through the same path as `send`. Image-family
-    /// frames are refused before the socket is called.
-    /// Refused with `PaneTransportBlocked` unless this connection's route may carry the family
-    /// (`PaneTransportPolicy.current`), so no caller can bypass the policy.
+    /// terminal-view and file-fetch families), through the same path as `send`.
+    ///
+    /// Image frames are always refused. `session_terminal_*` requires an admitted direct `wss://`
+    /// connection allowed by `PaneTransportPolicy.current`. `file_fetch_*` and relay routes remain
+    /// blocked in this version of the app.
     public func sendEncodedFrame(_ frame: String) async throws {
         try await sendEncodedFrame(frame, policy: .current)
     }
 
     func sendEncodedFrame(_ frame: String, policy: PaneTransportPolicy) async throws {
-        if let reason = policy.reason(viaRelay: configuration.relayPin != nil) {
-            throw PaneTransportBlocked(reason: reason)
-        }
         let data = Data(frame.utf8)
-        try await deliver(data, validateBeforeSend: nil)
+        try await deliver(data, validateBeforeSend: nil, panePolicy: policy, requirePaneFamily: true)
     }
 
-    /// Sends one message after refusing image-family frames before the socket is called.
+    /// Sends one message after refusing image-family frames and any disallowed pane-family frame
+    /// (`file_fetch_*`, un-admitted/insecure/relay `session_terminal_*`) before the socket is called.
     /// Outgoing frames are expected to be well-formed JSON from JSONEncoder or WireJSON.serialized().
     public func send<T: Encodable & Sendable>(_ message: T,
         validateBeforeSend: (@Sendable () throws -> Void)? = nil) async throws {
@@ -485,14 +483,71 @@ public actor RemiConnection {
         try await deliver(data, validateBeforeSend: validateBeforeSend)
     }
 
-    /// The generic and pane senders do not own image authority, even if a pane policy is
-    /// mistakenly permissive. A future image sender must use its own qualified boundary.
-    private static func refuseImageFrames(_ data: Data) throws {
-        let isImage: Bool
-        do { isImage = try ImageIngressPreflight.outgoingIsImage(data) }
+    /// Refuses image-family frames always, file-fetch frames in this version, and terminal-view
+    /// frames outside an admitted, signed direct `wss://` route allowed by `panePolicy`.
+    /// Runs before touching the socket or relay channel so blocked probes write zero wire bytes.
+    private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool) throws {
+        let frameType: String?
+        do { frameType = try OutgoingFrameTypeClassifier.topLevelType(in: data) }
         catch { throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing message type.") }
-        guard !isImage else {
+
+        if let frameType, ImageIngressPreflight.isImageType(frameType) {
             throw PaneTransportBlocked(reason: "Image frames cannot be sent through this connection.")
+        }
+
+        if let frameType, frameType.hasPrefix("file_fetch_") {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)
+            }
+            guard panePolicy.directFileDownload else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.fileDownloadDisabledReason)
+            }
+            guard authenticatedServerPublicKey != nil, applicationAdmitted else {
+                throw PaneTransportBlocked(reason: "File downloads require a signed, admitted connection.")
+            }
+            guard data.count <= FileFetchLimits.frameBytes else {
+                throw PaneTransportBlocked(reason: "File frame exceeds the 64 KiB limit.")
+            }
+            switch try? FileFetchMessage.decode(data) {
+            case .begin, .read, .complete, .cancel: break
+            default:
+                throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing file request.")
+            }
+            return
+        }
+
+        if let frameType, frameType.hasPrefix("session_terminal_") {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            guard configuration.secureTransport, configuration.url.scheme?.lowercased() == "wss" else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.insecureDirectReason)
+            }
+            guard panePolicy.directTerminalView else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.terminalDisabledReason)
+            }
+            guard authenticatedServerPublicKey != nil, applicationAdmitted else {
+                throw PaneTransportBlocked(reason: "Terminal views require a signed, admitted connection.")
+            }
+            guard data.count <= TerminalViewLimits.frameBytes else {
+                throw PaneTransportBlocked(reason: "Terminal frame exceeds the 64 KiB limit.")
+            }
+            switch try? TerminalViewMessage.decode(data) {
+            case .open, .read, .close: break
+            default:
+                throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing terminal request.")
+            }
+            return
+        }
+
+        if requirePaneFamily {
+            guard configuration.relayPin == nil else {
+                throw PaneTransportBlocked(reason: PaneTransportPolicy.relayBlockedReason)
+            }
+            throw PaneTransportBlocked(reason: "Only verified pane frames can be sent on this path.")
         }
     }
 
@@ -539,8 +594,10 @@ public actor RemiConnection {
     }
 
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
-                         chatAttempt: ChatAttempt? = nil) async throws {
-        try Self.refuseImageFrames(data)
+                         chatAttempt: ChatAttempt? = nil,
+                         panePolicy: PaneTransportPolicy = .current,
+                         requirePaneFamily: Bool = false) async throws {
+        try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
             guard relayChannel != nil, !relayClosing, pendingSends < 64 else { throw RelayFailure.closed }
@@ -551,6 +608,8 @@ public actor RemiConnection {
                 await prior?.value
                 guard self.socket === socket, let channel = self.relayChannel else { throw RelayFailure.closed }
                 try validateBeforeSend?()
+                // Re-check outgoing frame policy right before sealing in case transport state changed while waiting.
+                try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
                 // A stale local intent is not a failure of this replacement channel. Reject
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
@@ -774,12 +833,20 @@ public actor RemiConnection {
                 throw error
             }
         }
-        let envelope = try decoder.decode(Envelope.self, from: data)
-        // A pane frame has its own bound; it closes the socket rather than reaching the strict
-        // codec, while the transcript and other frames keep the socket's existing ceiling.
-        if Self.isPaneFrameType(envelope.type), data.count > WireJSON.maxFrameBytes {
-            throw RemiConnectionError.paneFrameOversize
+        // Refuse oversized (> 64 KiB) terminal/file pane frames before general JSON decoding.
+        if data.count > WireJSON.maxFrameBytes {
+            do {
+                if let type = try OutgoingFrameTypeClassifier.topLevelType(in: data),
+                   Self.isPaneFrameType(type) {
+                    throw RemiConnectionError.paneFrameOversize
+                }
+            } catch let error as RemiConnectionError {
+                throw error
+            } catch {
+                throw RemiConnectionError.paneFrameOversize
+            }
         }
+        let envelope = try decoder.decode(Envelope.self, from: data)
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
         }
@@ -1006,15 +1073,15 @@ public actor RemiConnection {
             eventHandler(.pushRegistration(result))
         case "session_terminal_opened", "session_terminal_snapshot", "session_terminal_unchanged",
             "session_terminal_closed", "session_terminal_refused":
-            // The strict codec decides; a frame it refuses is as good as unknown.
-            if let message = try? TerminalViewMessage.decode(data) {
+            // Relay semantic children are disabled (B4); direct routes decode through the strict codec.
+            if configuration.relayPin == nil, let message = try? TerminalViewMessage.decode(data) {
                 eventHandler(.terminalView(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))
             }
         case "file_fetch_accepted", "file_fetch_chunk", "file_fetch_result", "file_fetch_cancel_result",
             "file_fetch_refused":
-            if let message = try? FileFetchMessage.decode(data) {
+            if configuration.relayPin == nil, let message = try? FileFetchMessage.decode(data) {
                 eventHandler(.fileFetch(message))
             } else {
                 eventHandler(.unsupported(type: envelope.type))
@@ -1391,6 +1458,175 @@ public actor RemiConnection {
             "Authentication failed (\(code))."
         case nil:
             "Authentication failed."
+        }
+    }
+}
+
+/// Extracts a frame's top-level `"type"` string without materializing JSON objects or trusting
+/// `"last key wins"` semantics, enforcing valid UTF-8, decoded escape sequences and uniqueness.
+private enum OutgoingFrameTypeClassifier {
+    private static let maxDepth = 512
+    private static let maxTypeBytes = 128
+
+    static func topLevelType(in data: Data) throws -> String? {
+        guard String(validating: data, as: UTF8.self) != nil else { throw WireFrameError.malformedJSON }
+        return try data.withUnsafeBytes { bytes in
+            var scanner = Scanner(bytes: bytes)
+            return try scanner.scan()
+        }
+    }
+
+    private struct Scanner {
+        let bytes: UnsafeRawBufferPointer
+        var index = 0
+
+        mutating func scan() throws -> String? {
+            whitespace()
+            try take(0x7b) // {
+            whitespace()
+            if peek == 0x7d {
+                index += 1
+                whitespace()
+                guard index == bytes.count else { throw WireFrameError.malformedJSON }
+                return nil
+            }
+            var foundType = false
+            var typeValue: String?
+            while true {
+                let key = try string(limit: 8, truncateOnOverflow: false)
+                whitespace()
+                try take(0x3a) // :
+                whitespace()
+                if key == "type" {
+                    guard !foundType else { throw WireFrameError.malformedJSON }
+                    foundType = true
+                    guard peek == 0x22 else { throw WireFrameError.malformedJSON }
+                    typeValue = try string(limit: OutgoingFrameTypeClassifier.maxTypeBytes, truncateOnOverflow: true)
+                } else {
+                    try skipValue()
+                }
+                whitespace()
+                if peek == 0x7d {
+                    index += 1
+                    whitespace()
+                    guard index == bytes.count else { throw WireFrameError.malformedJSON }
+                    return typeValue
+                }
+                try take(0x2c) // ,
+                whitespace()
+            }
+        }
+
+        private var peek: UInt8? { index < bytes.count ? bytes[index] : nil }
+
+        private mutating func take(_ expected: UInt8) throws {
+            guard peek == expected else { throw WireFrameError.malformedJSON }
+            index += 1
+        }
+
+        private mutating func whitespace() {
+            while let byte = peek, byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d { index += 1 }
+        }
+
+        private mutating func string(limit: Int, truncateOnOverflow: Bool = false) throws -> String? {
+            try take(0x22) // "
+            var output: [UInt8] = []
+            var overflowed = false
+            if limit > 0 { output.reserveCapacity(min(limit, 64)) }
+            while let byte = peek {
+                index += 1
+                if byte == 0x22 {
+                    return (overflowed && !truncateOnOverflow) ? nil : String(decoding: output, as: UTF8.self)
+                }
+                guard byte >= 0x20 else { throw WireFrameError.malformedJSON }
+                if byte == 0x5c { // backslash
+                    guard let escaped = peek else { throw WireFrameError.malformedJSON }
+                    index += 1
+                    let decoded: [UInt8]
+                    switch escaped {
+                    case 0x22: decoded = [0x22]
+                    case 0x5c: decoded = [0x5c]
+                    case 0x2f: decoded = [0x2f]
+                    case 0x62: decoded = [0x08]
+                    case 0x66: decoded = [0x0c]
+                    case 0x6e: decoded = [0x0a]
+                    case 0x72: decoded = [0x0d]
+                    case 0x74: decoded = [0x09]
+                    case 0x75:
+                        let scalar = try parseUnicodeEscape()
+                        decoded = Array(String(scalar).utf8)
+                    default: throw WireFrameError.malformedJSON
+                    }
+                    if limit > 0 && !overflowed {
+                        if output.count + decoded.count <= limit { output.append(contentsOf: decoded) }
+                        else { overflowed = true }
+                    }
+                } else if limit > 0 && !overflowed {
+                    if output.count < limit { output.append(byte) }
+                    else { overflowed = true }
+                }
+            }
+            throw WireFrameError.malformedJSON
+        }
+
+        private mutating func hex4() throws -> UInt32 {
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                guard let byte = peek else { throw WireFrameError.malformedJSON }
+                index += 1
+                let digit: UInt32
+                switch byte {
+                case 0x30...0x39: digit = UInt32(byte - 0x30)
+                case 0x41...0x46: digit = UInt32(byte - 0x41 + 10)
+                case 0x61...0x66: digit = UInt32(byte - 0x61 + 10)
+                default: throw WireFrameError.malformedJSON
+                }
+                value = value << 4 | digit
+            }
+            return value
+        }
+
+        private mutating func parseUnicodeEscape() throws -> Unicode.Scalar {
+            let first = try hex4()
+            if (0xD800...0xDBFF).contains(first) {
+                guard index + 1 < bytes.count, bytes[index] == 0x5c, bytes[index + 1] == 0x75 else {
+                    throw WireFrameError.malformedJSON
+                }
+                index += 2
+                let second = try hex4()
+                guard (0xDC00...0xDFFF).contains(second),
+                      let scalar = Unicode.Scalar(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) else {
+                    throw WireFrameError.malformedJSON
+                }
+                return scalar
+            }
+            guard let scalar = Unicode.Scalar(first) else { throw WireFrameError.malformedJSON }
+            return scalar
+        }
+
+        private mutating func skipValue() throws {
+            guard let first = peek else { throw WireFrameError.malformedJSON }
+            if first == 0x22 { _ = try string(limit: 0); return }
+            if first == 0x7b || first == 0x5b {
+                var stack: [UInt8] = [first == 0x7b ? 0x7d : 0x5d]
+                index += 1
+                while let byte = peek {
+                    if byte == 0x22 { _ = try string(limit: 0); continue }
+                    index += 1
+                    if byte == 0x7b || byte == 0x5b {
+                        guard stack.count < OutgoingFrameTypeClassifier.maxDepth else { throw WireFrameError.malformedJSON }
+                        stack.append(byte == 0x7b ? 0x7d : 0x5d)
+                    } else if byte == 0x7d || byte == 0x5d {
+                        guard stack.popLast() == byte else { throw WireFrameError.malformedJSON }
+                        if stack.isEmpty { return }
+                    }
+                }
+                throw WireFrameError.malformedJSON
+            }
+            let start = index
+            while let byte = peek, byte != 0x2c, byte != 0x7d,
+                  byte != 0x20, byte != 0x09, byte != 0x0a, byte != 0x0d { index += 1 }
+            guard index > start else { throw WireFrameError.malformedJSON }
         }
     }
 }

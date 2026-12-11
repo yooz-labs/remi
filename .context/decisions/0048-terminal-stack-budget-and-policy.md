@@ -1,6 +1,6 @@
 # ADR 0048: Versioned accounting for the complete terminal stack
 
-**Status:** accepted budget; source, lease and compiled qualification recorded; merge gates in PR #1655
+**Status:** accepted budget; source, lease and compiled qualification recorded in PR #1655; conditional signed direct WSS advertisement behind `[daemon.panes].terminal_view` (default false) added in #1641 without changing any quota, bound or relay refusal
 **Date:** 2026-10-23
 **Owner:** Yahya
 

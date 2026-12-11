@@ -5,10 +5,12 @@ import {
   type FileDownloadMessage,
   type HelloAckMessage,
   type ProtocolMessage,
+  type TerminalViewMessage,
   createAuthResponse,
   createHello,
   createIdentity,
   decodeFileDownloadFrame,
+  decodeTerminalViewFrame,
   fromBase64,
   serialize,
   sign,
@@ -27,6 +29,7 @@ export async function fileDownloadCliFixture(
     known?: boolean;
     tls?: boolean;
     relay?: 'flag' | 'config' | 'off';
+    panes?: { readonly terminalView?: boolean };
     mode?: 'daemon' | 'wrapper';
     command?: readonly string[];
     projectName?: string;
@@ -207,6 +210,8 @@ export async function fileDownloadCliFixture(
       options.tls === false ? files.config.replace(files.tlsTable, '') : files.config;
     if (options.relay === 'config' || options.relay === 'off')
       configuration = configuration.replace('relay=false', 'relay=true');
+    if (options.panes?.terminalView !== undefined)
+      configuration += `\n[daemon.panes]\nterminal_view = ${options.panes.terminalView}\n`;
     fs.writeFileSync(files.configPath, configuration);
     const agents = installFakeAgents(files.directory, { [harness]: true });
     completedArgv = join(agents.codexDir, 'argv');
@@ -350,6 +355,7 @@ await new Promise<void>((resolve)=>{
       sockets.add(ws);
       const received: ProtocolMessage[] = [];
       const frames: FileDownloadMessage[] = [];
+      const terminalFrames: TerminalViewMessage[] = [];
       let failed = false;
       ws.onerror = () => {
         failed = true;
@@ -360,6 +366,8 @@ await new Promise<void>((resolve)=>{
         received.push(message);
         const frame = decodeFileDownloadFrame(raw);
         if (frame) frames.push(frame);
+        const terminal = decodeTerminalViewFrame(raw);
+        if (terminal) terminalFrames.push(terminal);
         if (message.type === 'auth_challenge') {
           if (message.serverPublicKey !== trust.load()?.publicKey) {
             failed = true;
@@ -392,7 +400,7 @@ await new Promise<void>((resolve)=>{
         if (!message) throw new Error('Owned current hello absent');
         return message;
       };
-      return { ws, received, frames, hello };
+      return { ws, received, frames, terminalFrames, hello };
     }
     return {
       files,

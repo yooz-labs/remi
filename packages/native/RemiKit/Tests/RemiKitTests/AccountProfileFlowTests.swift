@@ -526,6 +526,7 @@ struct AccountProfileFlowTests {
         #expect(draft.profileLookup == .failed(directory: "/src/remi", message: AccountProfileCopy.lookupTimedOut))
         #expect(!draft.canCreate)
         peer.answersLookups = true
+        store.profileLookupTimeout = .seconds(5)
         draft.retryProfileLookup()
         try await eventually { draft.selectedProfileID != nil }
         #expect(draft.selectedProfileID == "default")
