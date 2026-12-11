@@ -298,6 +298,44 @@ struct PaneConnectionDecodeTests {
         await fixture.stop()
     }
 
+    @Test(arguments: ["session_terminal_snapshot", "file_fetch_chunk"])
+    func oversizedEscapedPaneFramePreflightsBeforeEnvelopeDecode(_ type: String) async throws {
+        let client = ClientIdentity()
+        let fixture = try await FixtureIPC(mode: "decode-probe", client: client)
+        do {
+            let childAPort = try #require(fixture.meta["childAPort"] as? Int)
+            let publicKey = try #require(fixture.meta["publicKey"] as? String)
+            let caPath = try #require(fixture.meta["caPath"] as? String)
+            let session = try Self.ownedSession(caPath: caPath)
+            defer { session.invalidateAndCancel() }
+
+            let recorder = ConnectionRecorder()
+            let connection = RemiConnection(
+                configuration: .init(
+                    url: try #require(URL(string: "wss://127.0.0.1:\(childAPort)/ws")),
+                    clientVersion: "test", clientId: "oversize-escaped-client",
+                    expectedServerPublicKey: publicKey, secureTransport: true),
+                identity: client,
+                stateHandler: { state in Task { await recorder.state(state) } },
+                eventHandler: { event in Task { await recorder.event(event) } })
+            try await connection.useOwnedTestSession(session)
+            await connection.start()
+            try #require(await waitUntil { await recorder.snapshot().admitted })
+
+            let oversizedEscaped = #"{"padding":"\#(String(repeating: "z", count: 70_000))","ty\u0070e":"\#(type)"}"#
+            _ = try await fixture.command(["cmd": "send_inbound", "target": "childA", "raw": oversizedEscaped])
+            try #require(await waitUntil { await recorder.snapshot().rejected != nil })
+            let snap = await recorder.snapshot()
+            #expect(snap.rejected == "The incoming frame was oversized or its type could not be verified safely.")
+            #expect(snap.terminals.isEmpty && snap.files.isEmpty)
+            await connection.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+        await fixture.stop()
+    }
+
     @Test func wrongSourceAndStaleResponsesAreDroppedAtStoreBoundary() async throws {
         let client = ClientIdentity()
         let fixture = try await FixtureIPC(mode: "decode-probe", client: client)

@@ -392,7 +392,19 @@ test('enabled [daemon.panes].terminal_view still withholds capability and refuse
   }
 }, 30000);
 
-test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capability and retires views cleanly (CP4)', async () => {
+async function withDirectTlsDaemon(
+  extraArgs: readonly string[],
+  body: (ctx: {
+    files: ReturnType<typeof directTlsFixture>;
+    boot: (terminalView: boolean) => Promise<Bun.Subprocess>;
+    connectPeer: (options?: { auth?: boolean }) => Promise<{
+      ws: WebSocket;
+      received: Record<string, unknown>[];
+      ack: HelloAckMessage;
+    }>;
+    stopDaemon: (proc: Bun.Subprocess) => Promise<void>;
+  }) => Promise<void>,
+) {
   const files = directTlsFixture();
   const agents = installFakeAgents(files.userHome, { claude: true });
   const env = { ...files.env, ...agents.env };
@@ -403,7 +415,7 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
   const trust = new IdentityStore(files.home);
   await trust.generate();
   const clientIdentity = await createIdentity();
-  await trust.addAuthorizedKey(clientIdentity.publicKey, 'cp4 rollback test');
+  await trust.addAuthorizedKey(clientIdentity.publicKey, 'cli-panes-test');
   const unlocked = await unlockIdentity(clientIdentity);
   const sockets: WebSocket[] = [];
   let proc: Bun.Subprocess | undefined;
@@ -424,6 +436,7 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
         '--no-mdns',
         '--no-relay',
         '--no-telegram',
+        ...extraArgs,
       ],
       { cwd: files.work, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
     );
@@ -444,14 +457,18 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
     return p;
   }
 
-  async function connectPeer() {
+  async function connectPeer(options: { auth?: boolean } = {}) {
+    const auth = options.auth ?? true;
     const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, { tls: { ca: files.ca } } as never);
     sockets.push(ws);
     const received: Record<string, unknown>[] = [];
+    ws.onopen = () => {
+      if (!auth) ws.send(serialize(createHello(crypto.randomUUID(), 'no-auth-peer')));
+    };
     ws.onmessage = async (event) => {
       const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
       received.push(msg);
-      if (msg['type'] === 'auth_challenge') {
+      if (auth && msg['type'] === 'auth_challenge') {
         ws.send(
           serialize(
             createAuthResponse(
@@ -461,11 +478,11 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
             ),
           ),
         );
-      } else if (msg['type'] === 'auth_result' && msg['success']) {
-        ws.send(serialize(createHello(crypto.randomUUID(), 'cp4 rollback peer')));
+      } else if (auth && msg['type'] === 'auth_result' && msg['success']) {
+        ws.send(serialize(createHello(crypto.randomUUID(), 'cli-panes-peer')));
       }
     };
-    await until(() => received.some((m) => m['type'] === 'hello_ack'), 'cp4 hello_ack', 15000);
+    await until(() => received.some((m) => m['type'] === 'hello_ack'), 'peer hello_ack', 15000);
     const ack = received.find((m) => m['type'] === 'hello_ack') as unknown as HelloAckMessage;
     return { ws, received, ack };
   }
@@ -478,6 +495,19 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
   }
 
   try {
+    await body({ files, boot, connectPeer, stopDaemon });
+  } finally {
+    for (const ws of sockets) ws.close();
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await Promise.race([proc.exited, Bun.sleep(3000)]);
+    }
+    files.cleanup();
+  }
+}
+
+test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capability and retires views cleanly (CP4)', async () => {
+  await withDirectTlsDaemon([], async ({ files, boot, connectPeer, stopDaemon }) => {
     const p1 = await boot(true);
     const peer1 = await connectPeer();
     expect(peer1.ack.capabilities).toContain('terminal_view');
@@ -546,12 +576,98 @@ test('disabling [daemon.panes].terminal_view and restarting withdraws Hello capa
     expect(readReservedViews(files.home)).toHaveLength(0);
     peer2.ws.close();
     await stopDaemon(p2);
-  } finally {
-    for (const ws of sockets) ws.close();
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await Promise.race([proc.exited, Bun.sleep(3000)]);
-    }
-    files.cleanup();
-  }
+  });
 }, 45000);
+
+test.each([false, true] as const)(
+  'SIGUSR1 config reload leaves startup [daemon.panes].terminal_view=%s unchanged mid-run',
+  async (initialFlag) => {
+    await withDirectTlsDaemon([], async ({ files, boot, connectPeer, stopDaemon }) => {
+      const p = await boot(initialFlag);
+      const peer1 = await connectPeer();
+      expect(Boolean(peer1.ack.capabilities?.includes('terminal_view'))).toBe(initialFlag);
+
+      // Flip config on disk and trigger SIGUSR1 reload; running daemon keeps startup posture.
+      fs.writeFileSync(
+        files.configPath,
+        `${files.config}\n[daemon.panes]\nterminal_view = ${!initialFlag}\n`,
+      );
+      p.kill('SIGUSR1');
+      await Bun.sleep(150);
+
+      const peer2 = await connectPeer();
+      expect(Boolean(peer2.ack.capabilities?.includes('terminal_view'))).toBe(initialFlag);
+      const openId = randomUUID();
+      peer2.ws.send(
+        encodeTerminalViewFrame({
+          type: 'session_terminal_open',
+          id: openId,
+          timestamp: new Date().toISOString(),
+          sessionId: peer2.ack.sessionId as string,
+          binding: {
+            harness: 'claude',
+            harnessSessionId: peer2.ack.harnessSessionId as string,
+          },
+        }),
+      );
+      if (initialFlag) {
+        await until(
+          () =>
+            peer2.received.some(
+              (m) => m['type'] === 'session_terminal_opened' && m['requestId'] === openId,
+            ),
+          'SIGUSR1 keeps initially enabled terminal_view active until restart',
+        );
+      } else {
+        const ping = createPing();
+        peer2.ws.send(serialize(ping));
+        await until(
+          () => peer2.received.some((m) => m['type'] === 'pong' && m['pingId'] === ping.id),
+          'SIGUSR1 keeps initially disabled terminal_view inactive',
+        );
+        await Bun.sleep(60);
+        expect(peer2.received.some((m) => String(m['type']).startsWith('session_terminal_'))).toBe(
+          false,
+        );
+        expect(readReservedViews(files.home)).toHaveLength(0);
+      }
+      peer1.ws.close();
+      peer2.ws.close();
+      await stopDaemon(p);
+    });
+  },
+  30000,
+);
+
+test('--no-auth with TLS and [daemon.panes].terminal_view = true refuses terminal_view and ingress', async () => {
+  await withDirectTlsDaemon(['--no-auth'], async ({ files, boot, connectPeer, stopDaemon }) => {
+    const p = await boot(true);
+    const peer = await connectPeer({ auth: false });
+    expect(peer.ack.capabilities).not.toContain('terminal_view');
+    peer.ws.send(
+      encodeTerminalViewFrame({
+        type: 'session_terminal_open',
+        id: randomUUID(),
+        timestamp: new Date().toISOString(),
+        sessionId: peer.ack.sessionId as string,
+        binding: {
+          harness: 'claude',
+          harnessSessionId: peer.ack.harnessSessionId ?? 'noauth-binding',
+        },
+      }),
+    );
+    const ping = createPing();
+    peer.ws.send(serialize(ping));
+    await until(
+      () => peer.received.some((m) => m['type'] === 'pong' && m['pingId'] === ping.id),
+      'no-auth TLS peer stays alive without terminal_view',
+    );
+    await Bun.sleep(60);
+    expect(peer.received.some((m) => String(m['type']).startsWith('session_terminal_'))).toBe(
+      false,
+    );
+    expect(readReservedViews(files.home)).toHaveLength(0);
+    peer.ws.close();
+    await stopDaemon(p);
+  });
+}, 30000);

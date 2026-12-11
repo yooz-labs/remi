@@ -1104,6 +1104,19 @@ for (const harness of ['claude', 'codex'] as const)
 
       gateEnabled = true;
       expect(gated.isAvailable(peer.id)).toBe(true);
+      const clientKey = peerConnection.connectionClientPublicKey;
+      if (!clientKey) throw new Error('Expected connected client public key');
+      expect(
+        f.trust.withAuthorizationEpochNonblocking(
+          clientKey,
+          (epoch) => {
+            expect(gated.isAvailable(peer.id)).toBe(false);
+            expect(gated.isAvailable(peer.id, null)).toBe(false);
+            return gated.isAvailable(peer.id, epoch);
+          },
+          true,
+        ),
+      ).toBe(true);
 
       gated.handle(peer.id, { kind: 'request', request: peer.open() });
       await until(

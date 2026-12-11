@@ -444,6 +444,12 @@ public final class MachineStore {
     public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
     /// Original N1 admission captured when a direct terminal view was opened; revalidated before every read/close.
     @ObservationIgnored var terminalAdmissions: [MachineSessionKey: SecureDirectAdmission] = [:]
+    /// Live controller lifetime token so an old failed send cannot interrupt a reopened view (#1641).
+    @ObservationIgnored var terminalViewEpochs: [MachineSessionKey: UUID] = [:]
+    /// Outstanding `session_terminal_open` request id while the controller is `.opening` (#1641).
+    @ObservationIgnored var activeTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
+    /// An abandoned `open` request id after leaving while `.opening`, awaiting `.opened`/`.refused` (#1641).
+    @ObservationIgnored var abandonedTerminalOpenRequestIDs: [MachineSessionKey: String] = [:]
     /// Per-session serialized pane write tasks so open/read/close never reorder across actor hops.
     @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
@@ -748,6 +754,7 @@ public final class MachineStore {
     /// Replaces the wire send of a transcript request, so a timer test does not depend on a live hub.
     @ObservationIgnored var ownedTranscriptSend: (@MainActor (TranscriptLoadRequestMessage) async throws -> Void)?
     @ObservationIgnored var ownedBeforeLocalAnswerSend: (@Sendable () async throws -> Void)?
+    @ObservationIgnored var ownedSuppressConnectionStart = false
     #endif
     @ObservationIgnored private var answerTimeoutTasks: [String: Task<Void, Never>] = [:]
 
@@ -1555,6 +1562,10 @@ public final class MachineStore {
         helloAcksByEndpoint.removeAll()
         terminalViews.removeAll()
         terminalAdmissions.removeAll()
+        terminalViewEpochs.removeAll()
+        activeTerminalOpenRequestIDs.removeAll()
+        abandonedTerminalOpenRequestIDs.removeAll()
+        for task in paneSendTails.values { task.cancel() }
         paneSendTails.removeAll()
         transcriptRouteGenerations.removeAll()
         relayPairingContexts.removeAll()
@@ -2780,6 +2791,7 @@ public final class MachineStore {
         if let refusal = SecureDirectIneligibility.routeRefusal(for: parent), !ownedLoopbackFixture {
             // A saved secure entry for this device's own address is stopped before any socket:
             // no dial, no retry and no other route (#1641).
+            retireTerminalViews { $0.machineID == machines[index].id }
             machines[index].configurationIssue = refusal.unavailableMessage
             machines[index].status = .unavailable(reason: refusal.unavailableMessage)
             return
@@ -2989,6 +3001,9 @@ public final class MachineStore {
     }
     private func launchConnection(_ connection: RemiConnection, endpoint: MachineEndpoint, generation: UUID) {
         guard connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
+        #if DEBUG
+        if ownedSuppressConnectionStart { return }
+        #endif
         guard let key = brokerKey(endpoint) else { Task { await connection.start() }; return }
         let adopted = RelayChannelBroker.shared.adopt(key: key, id: generation, connection: connection,
             current: { [weak self] in await self?.connectionIsCurrent(endpoint, generation: generation) == true },
@@ -3456,9 +3471,9 @@ public final class MachineStore {
             let previousHello = helloAcksByEndpoint[endpoint]
             let identityChanged = previousHello.map { prev in
                 prev.authorityKey != authority
-                    || (prev.sessionId != nil && acknowledgment.sessionId != prev.sessionId)
-                    || (prev.harness != nil && acknowledgment.harness != prev.harness)
-                    || (prev.harnessSessionId != nil && acknowledgment.harnessSessionId != prev.harnessSessionId)
+                    || prev.sessionId != acknowledgment.sessionId
+                    || prev.harness != acknowledgment.harness
+                    || prev.harnessSessionId != acknowledgment.harnessSessionId
             } ?? false
             if !supportsTerminal || identityChanged {
                 let machineID = machines[index].id
@@ -3494,7 +3509,7 @@ public final class MachineStore {
                let attempt = resumeAttemptsByRequest[requestID] {
                 let sessionID = attempt.resolvedSessionID ?? acknowledgment.sessionId
                     ?? attempt.requestedSessionID
-                routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: sessionID)] = endpoint
+                assignSessionRoute(endpoint, for: MachineSessionKey(machineID: machines[index].id, sessionID: sessionID))
                 completeResume(requestID: requestID, sessionID: sessionID)
             }
             if endpoint != parent, let sessionID = acknowledgment.sessionId, let profile = acknowledgment.profile {
@@ -3517,7 +3532,7 @@ public final class MachineStore {
             let activeOrigin = machines[index].endpoint.id == parent.id
             let machineID = machines[index].id
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
-            for key in terminalViews.keys where key.machineID == machineID {
+            for key in Set(terminalViews.keys).union(abandonedTerminalOpenRequestIDs.keys) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -3529,7 +3544,7 @@ public final class MachineStore {
                        let ready = transcriptRouteGenerations[key], connectionGenerations[owner] == ready {
                         continue
                     }
-                    routeBySession[key] = endpoint
+                    assignSessionRoute(endpoint, for: key)
                     transcriptRouteGenerations[key] = generation
                 }
             }
@@ -3592,7 +3607,9 @@ public final class MachineStore {
                 }
             }
         case .question(let message):
-            routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)] = endpoint
+            assignSessionRoute(
+                endpoint,
+                for: MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId))
             if let existingIndex = machines[index].questionIndex(
                 sessionID: message.sessionId,
                 questionID: message.question.id
@@ -3619,7 +3636,9 @@ public final class MachineStore {
                     questionIDs: Set(snapshot.questionIds)
                 )
             }
-            routeBySession[MachineSessionKey(machineID: machines[index].id, sessionID: snapshot.sessionId)] = endpoint
+            assignSessionRoute(
+                endpoint,
+                for: MachineSessionKey(machineID: machines[index].id, sessionID: snapshot.sessionId))
             machines[index] = Self.reconcilingQuestionSnapshot(
                 in: machines[index],
                 sessionId: snapshot.sessionId,
@@ -3651,7 +3670,7 @@ public final class MachineStore {
             }
             for subagent in message.subagents {
                 let key = MachineSessionKey(machineID: machines[index].id, sessionID: subagent.agentId)
-                routeBySession[key] = endpoint
+                assignSessionRoute(endpoint, for: key)
                 transcriptRouteGenerations[key] = generation
             }
         case .recentRepositories(let response):
@@ -3809,7 +3828,7 @@ public final class MachineStore {
         requestSessions(from: parent)
         guard let port = response.port else {
             let machineID = machine(withIdentifier: parent.id)?.id ?? parent.id
-            routeBySession[MachineSessionKey(machineID: machineID, sessionID: sessionID)] = endpoint
+            assignSessionRoute(endpoint, for: MachineSessionKey(machineID: machineID, sessionID: sessionID))
             completeResume(requestID: response.requestId, sessionID: sessionID)
             return
         }

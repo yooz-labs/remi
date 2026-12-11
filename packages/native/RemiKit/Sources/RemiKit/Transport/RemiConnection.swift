@@ -833,12 +833,20 @@ public actor RemiConnection {
                 throw error
             }
         }
-        let envelope = try decoder.decode(Envelope.self, from: data)
-        // A pane frame has its own bound; it closes the socket rather than reaching the strict
-        // codec, while the transcript and other frames keep the socket's existing ceiling.
-        if Self.isPaneFrameType(envelope.type), data.count > WireJSON.maxFrameBytes {
-            throw RemiConnectionError.paneFrameOversize
+        // Refuse oversized (> 64 KiB) terminal/file pane frames before general JSON decoding.
+        if data.count > WireJSON.maxFrameBytes {
+            do {
+                if let type = try OutgoingFrameTypeClassifier.topLevelType(in: data),
+                   Self.isPaneFrameType(type) {
+                    throw RemiConnectionError.paneFrameOversize
+                }
+            } catch let error as RemiConnectionError {
+                throw error
+            } catch {
+                throw RemiConnectionError.paneFrameOversize
+            }
         }
+        let envelope = try decoder.decode(Envelope.self, from: data)
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
         }

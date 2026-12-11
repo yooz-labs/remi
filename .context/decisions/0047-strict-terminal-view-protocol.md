@@ -128,9 +128,14 @@ ADR 0047 and ADR 0048 remains unchanged:
   touches the socket or relay channel.
 - File download UI and sends, image sends, relay pane operations, Mac pane
   wiring and the `file_fetch_*` / relay controls remain disabled.
-- Terminal lines remain in bounded memory only, cleared on leave, refusal,
-  capability withdrawal, detach/rebind, key rotation, Forget and disconnect,
-  never persisted or logged, and concealed in iOS/iPadOS UIKit app-switcher
-  snapshots when inactive or entering the background.
+- Terminal lines remain in bounded memory only, never persisted or logged, and
+  concealed in iOS/iPadOS UIKit app-switcher snapshots when inactive or
+  entering the background. Active screens are retired on leave, non-expiry
+  refusal, capability withdrawal, detach/rebind, identity/binding change,
+  key rotation, Forget, auth rejection/approval wait, `stop()`, or
+  `suspendForegroundConnections()`; transient disconnects (`.interrupted`) and
+  lease timeout after the single reopen attempt (`.expired`) retain the dimmed
+  last snapshot in memory until cleared by one of those actions or a fresh
+  `openTerminal`.
 - Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
   verification remain separate explicit owner gates.

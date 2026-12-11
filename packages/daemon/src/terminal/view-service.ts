@@ -168,12 +168,15 @@ export class TerminalViewService {
     };
   }
 
-  isAvailable(connectionId: string): boolean {
+  isAvailable(connectionId: string, heldEpoch?: string | null): boolean {
     try {
       const connection = this.direct(connectionId);
       const key = connection ? connectionDeviceKey(connection) : null;
       const session = this.host.sessions.getSessionForConnection(connectionId);
       if (!this.isEnabled || !connection || !key || !session) return false;
+      if (heldEpoch !== undefined) {
+        return this.actor(connection, session.sessionId, heldEpoch) !== null;
+      }
       return this.grant(
         key,
         (epoch) => this.actor(connection, session.sessionId, epoch) !== null,

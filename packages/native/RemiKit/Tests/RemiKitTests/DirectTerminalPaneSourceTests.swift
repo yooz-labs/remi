@@ -160,12 +160,83 @@ struct DirectTerminalPaneSourceTests {
         return URLSession(configuration: .ephemeral, delegate: OwnedMultiCATrust(anchors: certs), delegateQueue: nil)
     }
 
+    private actor CommandChannel {
+        private let input: FileHandle
+        private let output: FileHandle
+        private var buffer = Data()
+        private var tail: Task<Void, Never>?
+
+        init(input: FileHandle, output: FileHandle) {
+            self.input = input
+            self.output = output
+        }
+
+        func initialLineData() async throws -> Data {
+            try await serialized(writeData: nil)
+        }
+
+        func sendLineData(_ writeData: Data) async throws -> Data {
+            try await serialized(writeData: writeData)
+        }
+
+        // Serialize concurrent callers (e.g. pumpTask + test commands) so replies never swap.
+        private func serialized(writeData: Data?) async throws -> Data {
+            let prior = tail
+            let job = Task<Data, Error> {
+                await prior?.value
+                if let writeData {
+                    try input.write(contentsOf: writeData)
+                }
+                return try await readLine()
+            }
+            tail = Task { _ = try? await job.value }
+            return try await job.value
+        }
+
+        private func readLine() async throws -> Data {
+            while true {
+                if let newline = buffer.firstIndex(of: 10) {
+                    let line = Data(buffer[..<newline])
+                    buffer.removeSubrange(...newline)
+                    return line
+                }
+                let handle = output
+                let chunk = try await Task.detached { () throws -> Data in
+                    try withExtendedLifetime(handle) {
+                        var chunkBuffer = [UInt8](repeating: 0, count: 4096)
+                        while true {
+                            let count = Darwin.read(handle.fileDescriptor, &chunkBuffer, chunkBuffer.count)
+                            if count > 0 {
+                                return Data(chunkBuffer[..<count])
+                            }
+                            if count == 0 {
+                                return Data()
+                            }
+                            if errno == EINTR {
+                                continue
+                            }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    }
+                }.value
+                if chunk.isEmpty {
+                    guard !buffer.isEmpty else { throw CocoaError(.fileReadUnknown) }
+                    let rest = buffer
+                    buffer.removeAll()
+                    return rest
+                }
+                buffer.append(chunk)
+            }
+        }
+    }
+
     @MainActor
     private final class FixtureIPC {
         let process: Process
         let input: Pipe
         let output: Pipe
         let folder: URL
+        private let channel: CommandChannel
         var meta: [String: Any]
 
         init(mode: String, client: ClientIdentity, options: [String: Any] = [:]) async throws {
@@ -180,28 +251,22 @@ struct DirectTerminalPaneSourceTests {
             p.environment?["TMPDIR"] = dir.path
             p.standardInput = inp; p.standardOutput = out; p.standardError = FileHandle.standardError
             _ = fcntl(inp.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-            self.process = p; self.input = inp; self.output = out; self.folder = dir; self.meta = [:]
+            let commandChannel = CommandChannel(input: inp.fileHandleForWriting, output: out.fileHandleForReading)
+            self.process = p; self.input = inp; self.output = out; self.folder = dir; self.channel = commandChannel; self.meta = [:]
             try p.run()
-            let line = try await Self.readLine(out.fileHandleForReading)
-            self.meta = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            self.meta = try Self.decodeJSONObject(await commandChannel.initialLineData())
         }
 
-        static func readLine(_ handle: FileHandle) async throws -> Data {
-            try await Task.detached {
-                var line = Data()
-                for try await byte in handle.bytes {
-                    if byte == 10 { break }
-                    line.append(byte)
-                }
-                return line
-            }.value
+        private static func decodeJSONObject(_ line: Data) throws -> [String: Any] {
+            guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return object
         }
 
         func command(_ payload: [String: Any]) async throws -> [String: Any] {
             let data = try JSONSerialization.data(withJSONObject: payload) + Data([10])
-            try input.fileHandleForWriting.write(contentsOf: data)
-            let line = try await Self.readLine(output.fileHandleForReading)
-            return try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            return try Self.decodeJSONObject(await channel.sendLineData(data))
         }
 
         func stop() async {
@@ -770,10 +835,17 @@ struct DirectTerminalPaneSourceTests {
             #expect(decision == (harness == "claude" ? "deny" : "cancel"))
             #expect(wallMs <= 1000.0, "Held No took \(wallMs) ms, exceeding 1,000 ms gate")
 
+            await pumpTask.value
             store.leaveTerminal(machineID: machineID, sessionID: sessionID)
+            try #require(await waitUntil {
+                let s = try await fixture.command(["cmd": "stats", "markers": [marker, "LIVE_LOAD_"]])
+                return (s["reservedViews"] as? Int) == 0
+            })
             let stats = try await fixture.command(["cmd": "stats", "markers": [marker, "LIVE_LOAD_"]])
             #expect(stats["stdinBytes"] as? Int == 0)
             #expect(stats["remoteResizes"] as? Int == 0)
+            #expect(stats["reservedViews"] as? Int == 0)
+            #expect((stats["leaks"] as? [String])?.isEmpty == true)
         }
     }
 

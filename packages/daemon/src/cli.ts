@@ -1484,11 +1484,16 @@ const terminalViewService: { current?: TerminalViewService } = {};
 let browserSessionHost: BrowserLinkSessionHost | undefined;
 let fileDownloadSessionHost: FileDownloadSessionHost | undefined;
 const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
-const capabilitiesForConnection = (id: UUID): readonly string[] => [
+const capabilitiesForConnection = (
+  id: UUID,
+  options?: { terminalView?: boolean },
+): readonly string[] => [
   ...DAEMON_CAPABILITIES,
   ...(fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
   ...(browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
-  ...(terminalViewService.current?.isAvailable(id) ? ['terminal_view'] : []),
+  ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
+    ? ['terminal_view']
+    : []),
   ...(imageStagingService?.isAvailable(id)
     ? [IMAGE_STAGING_CAPABILITY, ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : [])]
     : []),
@@ -3370,14 +3375,20 @@ function publishSessionReadiness(
         key,
         (grant) => {
           const actor = connectionDeviceIdentityInsideLock(connection, grant, relayChildAuthority);
-          return actor && grant ? { ...actor, grant } : null;
+          if (!actor || !grant) return null;
+          if (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, grant))
+            return null;
+          return { ...actor, grant };
         },
         true,
       );
       const current = currentOwnedSession();
-      const capabilities = capabilitiesForConnection(id);
-      if (!original || current?.sessionId !== sessionId || !capabilities.includes(feature))
-        continue;
+      if (!original || current?.sessionId !== sessionId) continue;
+      const capabilities = capabilitiesForConnection(
+        id,
+        feature === 'terminal_view' ? { terminalView: true } : undefined,
+      );
+      if (!capabilities.includes(feature)) continue;
       const message = createConnectionHello(
         {
           machine: machineDescriptor,
@@ -3407,7 +3418,8 @@ function publishSessionReadiness(
           sessionRegistry.getAttachmentToken(id) !== attachment ||
           owner.contextFor(sessionId) !== context ||
           identity?.harness !== current.identity.harness ||
-          identity.harnessSessionId !== current.identity.harnessSessionId
+          identity.harnessSessionId !== current.identity.harnessSessionId ||
+          (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
         )
           return;
         sendToConnection(id, message);

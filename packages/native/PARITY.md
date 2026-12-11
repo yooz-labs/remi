@@ -118,11 +118,12 @@ Limitations found:
 - **Admission and actor guards:** `MachineStore` and `MachinePanes` key every
   route by endpoint/generation, require a matching-session child `hello_ack`,
   check N1 `SecureDirectAdmission`, serialize sends, conceal terminal snapshots
-  in UIKit background/resign transitions (`RemiTerminalScreenView`), and retire
-  views on disconnect, capability withdrawal, detach/rebind, Forget or key
-  rotation. `RemiConnection` classifies outgoing frames before any write,
-  refusing plain `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*`
-  and `image_*`.
+  in UIKit background/resign transitions (`RemiTerminalScreenView`), keep the
+  last dimmed screen in memory only on transient disconnect or expiry, and
+  clear/retire views on leave, non-expiry refusal, capability withdrawal,
+  detach/rebind, auth rejection, Forget, suspension or key rotation.
+  `RemiConnection` classifies outgoing frames before any write, refusing plain
+  `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*` and `image_*`.
 - **What remains separate:** UI previews and device visuals (`OG-VIS`), two-machine
   system-trusted WSS execution (`OG-TRUST`), encrypted relay terminal routing
   and Mac app wiring remain outside this direct iPhone/iPad change.
