@@ -47,7 +47,6 @@ import {
 } from '../../../../daemon/tests/helpers/codex-threads';
 import { installFakeAgents } from '../../../../daemon/tests/helpers/fake-agent-clis';
 import { FakeAppServer, socketDir } from '../../../../daemon/tests/helpers/fake-app-server';
-import { startWorker } from '../../../../signaling/tests/e2e/harness';
 
 const [mode, clientKey, rawOptions] = process.argv.slice(2);
 if (!mode || !clientKey) {
@@ -1175,7 +1174,111 @@ Bun.serve({
     }
   } else if (mode === 'relay') {
     // Real Cloudflare Worker harness + shipping HubRelay + live session with terminal_view = true configured.
-    const worker = await startWorker();
+    const startRelayWorker = async (): Promise<{
+      wsUrl: string;
+      stop(): Promise<void>;
+    }> => {
+      const { startWorker } = await import('../../../../signaling/tests/e2e/harness');
+      try {
+        return await startWorker();
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code !== 'ERR_VALIDATION') throw error;
+        const signalingRoot = resolve(import.meta.dir, '../../../../signaling');
+        const cfg = Bun.TOML.parse(await Bun.file(join(signalingRoot, 'wrangler.toml')).text()) as {
+          compatibility_date: string;
+          vars?: Record<string, string>;
+          durable_objects: { bindings: { name: string; class_name: string }[] };
+          migrations: { new_sqlite_classes?: string[] }[];
+        };
+        const sqlite = new Set(cfg.migrations.flatMap((m) => m.new_sqlite_classes ?? []));
+        const built = await Bun.build({
+          entrypoints: [join(signalingRoot, 'tests/e2e/test-entry.ts')],
+          target: 'browser',
+          format: 'esm',
+        });
+        const output = built.outputs[0];
+        if (!built.success || !output) throw new Error(built.logs.join('\n'));
+        const script = await output.text();
+        const durableObjects = Object.fromEntries(
+          cfg.durable_objects.bindings.map((b) => [
+            b.name,
+            { className: b.class_name, useSQLite: sqlite.has(b.class_name) },
+          ]),
+        );
+        let mfSpecifier = 'miniflare';
+        try {
+          mfSpecifier = Bun.resolveSync('miniflare', signalingRoot);
+        } catch {
+          // Fall back to bare specifier when Bun auto-installs miniflare outside signaling/node_modules.
+        }
+        const mfMod = (await import(mfSpecifier)) as unknown as {
+          Miniflare: new (
+            opts: Record<string, unknown>,
+          ) => {
+            ready: Promise<URL>;
+            dispose(): Promise<void>;
+          };
+          convertV4MiniflareOptions?: (opts: Record<string, unknown>) => Record<string, unknown>;
+        };
+        const mfOptions =
+          typeof mfMod.convertV4MiniflareOptions === 'function'
+            ? mfMod.convertV4MiniflareOptions({
+                modules: true,
+                script,
+                compatibilityDate: cfg.compatibility_date,
+                bindings: { ...cfg.vars },
+                durableObjects,
+                port: 0,
+              })
+            : {
+                port: 0,
+                workers: [
+                  {
+                    config: {
+                      name: '',
+                      compatibilityDate: cfg.compatibility_date,
+                      manifest: {
+                        mainModule: 'index.mjs',
+                        modulesRoot: signalingRoot,
+                        modules: { 'index.mjs': { type: 'esm', contents: script } },
+                      },
+                      env: {
+                        ...Object.fromEntries(
+                          Object.entries(cfg.vars ?? {}).map(([k, v]) => [
+                            k,
+                            { type: 'text', value: v },
+                          ]),
+                        ),
+                        ...Object.fromEntries(
+                          cfg.durable_objects.bindings.map((b) => [
+                            b.name,
+                            { type: 'durable-object', worker: '', exportName: b.class_name },
+                          ]),
+                        ),
+                      },
+                      exports: Object.fromEntries(
+                        cfg.durable_objects.bindings.map((b) => [
+                          b.class_name,
+                          {
+                            type: 'durable-object',
+                            storage: sqlite.has(b.class_name) ? 'sqlite' : 'kv',
+                          },
+                        ]),
+                      ),
+                    },
+                  },
+                ],
+              };
+        const mf = new mfMod.Miniflare(mfOptions);
+        const url = String(await mf.ready).replace(/\/$/, '');
+        return {
+          wsUrl: url.replace(/^http/, 'ws'),
+          stop: () => mf.dispose(),
+        };
+      }
+    };
+    const worker = await startRelayWorker();
     cleanups.push(() => worker.stop());
     const trust = new IdentityStore(home);
     await trust.generate();
