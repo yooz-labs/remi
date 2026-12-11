@@ -23,3 +23,6 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
   'session_profiles',
   'profile_usage',
 ];
+
+/** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
+export const HUB_CAPABILITIES: readonly string[] = ['profile_status'];

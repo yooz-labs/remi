@@ -1,0 +1,14 @@
+{
+  "type": "profile_settings_response",
+  "id": "9160a91e-a56a-486e-9918-e2cc7c5fca48",
+  "timestamp": "2026-12-10T23:38:19.135Z",
+  "requestId": "fixture-request-id",
+  "profileId": "default",
+  "harnesses": [],
+  "args": [],
+  "envCount": 0,
+  "folderCount": 0,
+  "isMachineDefault": true,
+  "visible": true,
+  "selectable": true
+}

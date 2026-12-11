@@ -1,0 +1,94 @@
+{
+  "type": "profile_status_response",
+  "id": "b38b78d9-e1d5-485c-b309-9ec0ea0c8d83",
+  "timestamp": "2026-12-10T23:38:19.134Z",
+  "requestId": "fixture-request-id",
+  "profiles": [
+    {
+      "id": "default",
+      "label": "Default sign-in",
+      "isDefault": false,
+      "selectable": true,
+      "harnesses": []
+    },
+    {
+      "id": "work",
+      "label": "Work",
+      "isDefault": true,
+      "selectable": true,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "subscription",
+          "login": "signed_in",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        },
+        {
+          "harness": "codex",
+          "expects": "subscription",
+          "login": "signed_out",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "helper",
+      "label": "Helper",
+      "isDefault": false,
+      "selectable": false,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "subscription",
+          "login": "not_own_login",
+          "source": "apiKeyHelper",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        },
+        {
+          "harness": "codex",
+          "expects": "subscription",
+          "login": "unknown",
+          "reason": "harness_missing",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "slow",
+      "label": "Slow",
+      "isDefault": false,
+      "selectable": true,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "subscription",
+          "login": "unknown",
+          "reason": "timeout",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "custom",
+      "label": "Custom",
+      "isDefault": false,
+      "selectable": true,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "gateway_key",
+          "login": "unknown",
+          "reason": "not_checked",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        },
+        {
+          "harness": "codex",
+          "expects": "subscription",
+          "login": "unknown",
+          "reason": "error",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    }
+  ]
+}

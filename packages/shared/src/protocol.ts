@@ -238,6 +238,13 @@ export interface ProtocolMessageMap {
   recent_repositories_response: RecentRepositoriesResponseMessage;
   session_profiles_request: SessionProfilesRequestMessage;
   session_profiles_response: SessionProfilesResponseMessage;
+  profile_status_request: ProfileStatusRequestMessage;
+  profile_check_request: ProfileCheckRequestMessage;
+  profile_status_response: ProfileStatusResponseMessage;
+  profile_settings_request: ProfileSettingsRequestMessage;
+  profile_settings_response: ProfileSettingsResponseMessage;
+  profile_guide_request: ProfileGuideRequestMessage;
+  profile_guide_response: ProfileGuideResponseMessage;
   profile_usage_request: ProfileUsageRequestMessage;
   profile_usage_refresh_request: ProfileUsageRefreshRequestMessage;
   profile_usage_response: ProfileUsageResponseMessage;
@@ -409,6 +416,13 @@ export const MESSAGE_DIRECTION = {
   recent_repositories_response: 'd2c',
   session_profiles_request: 'c2d',
   session_profiles_response: 'd2c',
+  profile_status_request: 'c2d',
+  profile_check_request: 'c2d',
+  profile_status_response: 'd2c',
+  profile_settings_request: 'c2d',
+  profile_settings_response: 'd2c',
+  profile_guide_request: 'c2d',
+  profile_guide_response: 'd2c',
   profile_usage_request: 'c2d',
   profile_usage_refresh_request: 'c2d',
   profile_usage_response: 'd2c',
@@ -1118,6 +1132,155 @@ export interface SessionProfilesResponseMessage {
   readonly default?: { id: string; source: 'folder' | 'machine_default' | 'built_in' } | undefined;
   /** Set, with an empty `profiles`, for a directory a create refuses or a configuration error. */
   readonly refused?: 'directory_invalid' | 'profiles_invalid' | undefined;
+}
+
+export type ProfileLoginState = 'signed_in' | 'signed_out' | 'not_own_login' | 'unknown';
+export type ProfileLoginSource =
+  | 'ANTHROPIC_API_KEY'
+  | 'apiKeyHelper'
+  | '/login managed key'
+  | 'configDirectory'
+  | 'other';
+export type ProfileLoginReason = 'harness_missing' | 'timeout' | 'not_checked' | 'error';
+
+export interface ProfileStatusHarness {
+  readonly harness: HarnessId;
+  readonly expects: string;
+  readonly login: ProfileLoginState;
+  readonly source?: ProfileLoginSource | undefined;
+  readonly reason?: ProfileLoginReason | undefined;
+  readonly checkedAt?: string | undefined;
+}
+
+export interface ProfileStatusEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly isDefault: boolean;
+  readonly selectable: boolean;
+  readonly harnesses: readonly ProfileStatusHarness[];
+}
+
+export type ProfileStatusRefusal = 'unknown_profile' | 'profiles_invalid';
+
+/** Request sign-in status for every remotely visible profile (#1816 / #1749, capability `profile_status`). */
+export interface ProfileStatusRequestMessage {
+  readonly type: 'profile_status_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+}
+
+/** Re-run effective-login check for one profile (rate-limited per profile and revision). */
+export interface ProfileCheckRequestMessage {
+  readonly type: 'profile_check_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly profileId: string;
+}
+
+export interface ProfileStatusResponseMessage {
+  readonly type: 'profile_status_response';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly profiles: readonly ProfileStatusEntry[];
+  readonly refused?: ProfileStatusRefusal | undefined;
+}
+
+export interface ProfileSettingsHarness {
+  readonly harness: HarnessId;
+  readonly expects: string;
+}
+
+export interface ProfileSettingsClaudeRules {
+  readonly allow: readonly string[];
+  readonly ask: readonly string[];
+  readonly deny: readonly string[];
+  readonly hookCounts: Readonly<Record<string, number>>;
+}
+
+export interface ProfileSettingsCodexRules {
+  readonly approvalPolicy?: string | undefined;
+  readonly sandboxMode?: string | undefined;
+  readonly modelProvider?: string | undefined;
+}
+
+export interface ProfileSettingsRules {
+  readonly claude?: ProfileSettingsClaudeRules | undefined;
+  readonly codex?: ProfileSettingsCodexRules | undefined;
+}
+
+export interface ProfileSettingsRulesError {
+  readonly claude?: 'missing' | 'invalid' | undefined;
+  readonly codex?: 'missing' | 'invalid' | undefined;
+}
+
+/** Request read-only settings and harness rules for one remotely visible profile. */
+export interface ProfileSettingsRequestMessage {
+  readonly type: 'profile_settings_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly profileId: string;
+}
+
+export interface ProfileSettingsResponseMessage {
+  readonly type: 'profile_settings_response';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly profileId: string;
+  readonly defaultHarness?: HarnessId | undefined;
+  readonly harnesses: readonly ProfileSettingsHarness[];
+  readonly args: readonly string[];
+  readonly envCount: number;
+  readonly folderCount: number;
+  readonly isMachineDefault: boolean;
+  readonly visible: boolean;
+  readonly selectable: boolean;
+  readonly rules?: ProfileSettingsRules | undefined;
+  readonly rulesError?: ProfileSettingsRulesError | undefined;
+  readonly rulesTruncated?: true | undefined;
+  readonly refused?: ProfileStatusRefusal | undefined;
+}
+
+export type ProfileGuideAction = 'add' | 'login' | 'rename' | 'remove' | 'list';
+
+export interface ProfileGuideStep {
+  readonly text: string;
+  readonly command?: string | undefined;
+}
+
+export type ProfileGuideRefusal =
+  | 'id_invalid'
+  | 'id_taken'
+  | 'label_email'
+  | 'label_invalid'
+  | 'unknown_profile'
+  | 'in_use'
+  | 'machine_default'
+  | 'directory_invalid'
+  | 'request_invalid'
+  | 'profiles_invalid';
+
+/** Validate guide inputs and return exact terminal commands without changing configuration. */
+export interface ProfileGuideRequestMessage {
+  readonly type: 'profile_guide_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly action: ProfileGuideAction;
+  readonly profileId?: string | undefined;
+  readonly label?: string | undefined;
+  readonly harnesses?: readonly HarnessId[] | undefined;
+  readonly expects?: string | undefined;
+  readonly directory?: string | undefined;
+}
+
+export interface ProfileGuideResponseMessage {
+  readonly type: 'profile_guide_response';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly steps?: readonly ProfileGuideStep[] | undefined;
+  readonly refused?: ProfileGuideRefusal | undefined;
 }
 
 export const PROFILE_USAGE_OUTCOMES = [
@@ -2720,6 +2883,103 @@ export function createSessionProfilesResponse(
     profiles,
     ...(defaultProfile !== undefined && { default: defaultProfile }),
     ...(refused !== undefined && { refused }),
+  };
+}
+
+export function createProfileStatusRequest(): ProfileStatusRequestMessage {
+  return {
+    type: 'profile_status_request',
+    id: generateId(),
+    timestamp: now(),
+  };
+}
+
+export function createProfileCheckRequest(profileId: string): ProfileCheckRequestMessage {
+  return {
+    type: 'profile_check_request',
+    id: generateId(),
+    timestamp: now(),
+    profileId,
+  };
+}
+
+export function createProfileStatusResponse(
+  requestId: UUID,
+  profiles: readonly ProfileStatusEntry[],
+  refused?: ProfileStatusRefusal,
+): ProfileStatusResponseMessage {
+  return {
+    type: 'profile_status_response',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    profiles,
+    ...(refused !== undefined && { refused }),
+  };
+}
+
+export function createProfileSettingsRequest(profileId: string): ProfileSettingsRequestMessage {
+  return {
+    type: 'profile_settings_request',
+    id: generateId(),
+    timestamp: now(),
+    profileId,
+  };
+}
+
+export function createProfileSettingsResponse(
+  requestId: UUID,
+  fields: Omit<ProfileSettingsResponseMessage, 'type' | 'id' | 'timestamp' | 'requestId'>,
+): ProfileSettingsResponseMessage {
+  return {
+    type: 'profile_settings_response',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    profileId: fields.profileId,
+    ...(fields.defaultHarness !== undefined && { defaultHarness: fields.defaultHarness }),
+    harnesses: fields.harnesses,
+    args: fields.args,
+    envCount: fields.envCount,
+    folderCount: fields.folderCount,
+    isMachineDefault: fields.isMachineDefault,
+    visible: fields.visible,
+    selectable: fields.selectable,
+    ...(fields.rules !== undefined && { rules: fields.rules }),
+    ...(fields.rulesError !== undefined && { rulesError: fields.rulesError }),
+    ...(fields.rulesTruncated !== undefined && { rulesTruncated: fields.rulesTruncated }),
+    ...(fields.refused !== undefined && { refused: fields.refused }),
+  };
+}
+
+export function createProfileGuideRequest(
+  options: Omit<ProfileGuideRequestMessage, 'type' | 'id' | 'timestamp'>,
+): ProfileGuideRequestMessage {
+  return {
+    type: 'profile_guide_request',
+    id: generateId(),
+    timestamp: now(),
+    action: options.action,
+    ...(options.profileId !== undefined && { profileId: options.profileId }),
+    ...(options.label !== undefined && { label: options.label }),
+    ...(options.harnesses !== undefined && { harnesses: options.harnesses }),
+    ...(options.expects !== undefined && { expects: options.expects }),
+    ...(options.directory !== undefined && { directory: options.directory }),
+  };
+}
+
+export function createProfileGuideResponse(
+  requestId: UUID,
+  outcome:
+    | { readonly steps: readonly ProfileGuideStep[] }
+    | { readonly refused: ProfileGuideRefusal },
+): ProfileGuideResponseMessage {
+  return {
+    type: 'profile_guide_response',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    ...('steps' in outcome ? { steps: outcome.steps } : { refused: outcome.refused }),
   };
 }
 

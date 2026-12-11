@@ -1,0 +1,40 @@
+{
+  "type": "profile_settings_response",
+  "id": "86f37e96-60fd-4f7f-a214-ea7ac798ecd9",
+  "timestamp": "2026-12-10T23:38:19.134Z",
+  "requestId": "fixture-request-id",
+  "profileId": "work",
+  "defaultHarness": "claude",
+  "harnesses": [
+    {
+      "harness": "claude",
+      "expects": "subscription"
+    },
+    {
+      "harness": "codex",
+      "expects": "subscription"
+    }
+  ],
+  "args": ["--add-dir=<path>"],
+  "envCount": 1,
+  "folderCount": 2,
+  "isMachineDefault": true,
+  "visible": true,
+  "selectable": true,
+  "rules": {
+    "claude": {
+      "allow": ["Read(<path>)", "Bash(npm run test)"],
+      "ask": ["Bash(cat <path>)"],
+      "deny": ["Edit(<path>)"],
+      "hookCounts": {
+        "PreToolUse": 2,
+        "Stop": 1
+      }
+    },
+    "codex": {
+      "approvalPolicy": "on-request",
+      "sandboxMode": "workspace-write",
+      "modelProvider": "openai"
+    }
+  }
+}

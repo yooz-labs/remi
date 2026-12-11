@@ -2055,6 +2055,13 @@ function App() {
         usageRef.current?.receive(connectionId, message);
         break;
       case 'session_profiles_request':
+      case 'profile_status_request':
+      case 'profile_check_request':
+      case 'profile_status_response':
+      case 'profile_settings_request':
+      case 'profile_settings_response':
+      case 'profile_guide_request':
+      case 'profile_guide_response':
         break;
 
       case 'session_profiles_response': {
