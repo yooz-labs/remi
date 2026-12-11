@@ -870,3 +870,156 @@ describe('the one hooks/ module Codex may import (#1178)', () => {
     expect(importers.map((f) => relative(SRC, f))).toEqual(['harness/codex/approval-cards.ts']);
   });
 });
+
+/**
+ * Antigravity's side of the seam (Card A1): standalone adapter with ZERO `hooks/`,
+ * `auto-approve/`, `transcript/`, or `parser/` imports; only `cli.ts` may import it.
+ */
+const AGY_DIR = 'harness/agy';
+const AGY_IMPORTERS = ['cli.ts'] as const;
+
+const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: string }> = [
+  {
+    target: 'harness/types',
+    why: 'the harness contract: Harness, HarnessLaunchContext, HarnessSession',
+  },
+  {
+    target: 'harness/decision',
+    why: 'HeldAnswer, AnswerValidity, HeldAnswerOutcome, applyAnswerCommit',
+  },
+  {
+    target: 'cli/session-phases/pty-session-setup',
+    why: 'createPtySessionForSession neutral PTY spawn',
+  },
+  { target: 'session/session-store', why: 'SessionStore and StoredSession records' },
+  { target: 'session/shell-quote', why: 'shellQuote for hook commands and resume command lines' },
+  {
+    target: 'session/session-binding-store',
+    why: 'SessionBindingStore.preAssign and updateHarnessIdentity',
+  },
+  {
+    target: 'session/session-registry',
+    why: 'SessionRegistry eviction guard and question removal',
+  },
+  { target: 'session/session-registry-file', why: 'SessionRegistryFile for neutral PTY setup' },
+  { target: 'session/legacy-writers', why: 'LegacyWriter and older-daemon gate' },
+  { target: 'session/process-alive', why: 'isProcessAlive for stale bridge/hooks lock purge' },
+  { target: 'api/message-api', why: 'MessageAPI structured bullets for transcript conversion' },
+  {
+    target: 'notifications/turn-events',
+    why: 'TurnEventSink type-only import for Stop notifications',
+  },
+];
+
+const AGY_TYPE_ONLY = ['notifications/turn-events'] as const;
+
+function agyFiles(): string[] {
+  return (readdirSync(join(SRC, AGY_DIR), { recursive: true }) as string[])
+    .filter((entry) => /\.ts$/.test(entry))
+    .map((entry) => join(SRC, AGY_DIR, entry));
+}
+
+const isAgyTarget = (bare: string): boolean => bare === AGY_DIR || bare.startsWith(`${AGY_DIR}/`);
+
+function agyImports(fileName: string, source: string): string[] {
+  const out = new Set<string>();
+  for (const { text } of moduleSpecifiers(fileName, source)) {
+    const target = daemonTarget(text, fileName);
+    if (target === null) continue;
+    const bare = stripExtension(target);
+    if (bare === AGY_DIR) out.add(`${bare}/index.ts`);
+    else if (isAgyTarget(bare)) out.add(target);
+  }
+  return [...out];
+}
+
+function agyViolations(fileName: string, source: string): string[] {
+  const out = new Set<string>();
+  for (const { text } of moduleSpecifiers(fileName, source)) {
+    if (text.startsWith('node:') || text === '@remi/shared' || text.startsWith('@remi/shared/'))
+      continue;
+    const target = daemonTarget(text, fileName);
+    if (target === null) {
+      out.add(text);
+      continue;
+    }
+    const bare = stripExtension(target);
+    if (isAgyTarget(bare)) continue;
+    if (AGY_MAY_IMPORT.some((entry) => entry.target === bare)) continue;
+    out.add(target);
+  }
+  return [...out];
+}
+
+function agyTypeOnlyViolations(fileName: string, source: string): string[] {
+  const out = new Set<string>();
+  for (const { text, typeOnly } of moduleSpecifiers(fileName, source)) {
+    if (typeOnly) continue;
+    const target = daemonTarget(text, fileName);
+    if (target === null) continue;
+    const bare = stripExtension(target);
+    if ((AGY_TYPE_ONLY as readonly string[]).includes(bare)) out.add(bare);
+  }
+  return [...out];
+}
+
+describe('Antigravity modules and everything else stay apart (Card A1)', () => {
+  test('the scan covers real Agy files, and allowlist entries name real modules', () => {
+    const names = agyFiles().map((f) => relative(SRC, f));
+    for (const expected of [
+      'agy',
+      'agy-session',
+      'agy-args',
+      'agy-hooks',
+      'agy-hook-bridge',
+      'agy-decisions',
+      'agy-tool-summary',
+      'agy-transcript',
+    ]) {
+      expect(names, expected).toContain(`${AGY_DIR}/${expected}.ts`);
+    }
+    for (const { target } of AGY_MAY_IMPORT) {
+      expect(existsSync(join(SRC, `${target}.ts`)), target).toBe(true);
+    }
+  });
+
+  test('no module under harness/agy/ imports anything off the allowlist (and never hooks/, auto-approve/, transcript/, parser/)', () => {
+    const offences: string[] = [];
+    for (const file of agyFiles()) {
+      for (const target of agyViolations(file, readFileSync(file, 'utf8'))) {
+        offences.push(`${relative(SRC, file)} -> ${target}`);
+      }
+    }
+    expect(offences).toEqual([]);
+    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('hooks/'))).toBe(false);
+    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('auto-approve/'))).toBe(false);
+    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('transcript/'))).toBe(false);
+    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('parser/'))).toBe(false);
+  });
+
+  test('type-only entries of AGY_MAY_IMPORT are imported only as types', () => {
+    const offences: string[] = [];
+    for (const file of agyFiles()) {
+      for (const target of agyTypeOnlyViolations(file, readFileSync(file, 'utf8'))) {
+        offences.push(`${relative(SRC, file)} -> ${target}`);
+      }
+    }
+    expect(offences).toEqual([]);
+  });
+
+  test('no module outside harness/agy/ and cli.ts imports harness/agy/', () => {
+    const offences: string[] = [];
+    for (const file of allSourceFiles()) {
+      if (
+        isAgyTarget(stripExtension(file)) ||
+        (AGY_IMPORTERS as readonly string[]).includes(file)
+      ) {
+        continue;
+      }
+      for (const target of agyImports(join(SRC, file), readFileSync(join(SRC, file), 'utf8'))) {
+        offences.push(`${file} -> ${target}`);
+      }
+    }
+    expect(offences).toEqual([]);
+  });
+});

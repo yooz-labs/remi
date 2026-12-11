@@ -1,0 +1,320 @@
+/**
+ * Standalone command-bridge helper installed into `<REMI_DIR>/hooks/` and invoked by
+ * `<cwd>/.agents/hooks.json`.
+ *
+ * Designed as one zero-dependency ESM script so both `bun run` dev launches and compiled
+ * `dist/remi` single-file executables (`BUN_BE_BUN=1`) run the exact same file on disk.
+ *
+ * Invariant (`agy 1.5.28` A0): if `--bridge-file` or the Remi hook server is missing,
+ * corrupt, unreachable, or returns a non-decision on `PreToolUse`, exit `1` (fail open),
+ * NEVER `{}` with exit `0` (which fails closed and denies all matched tools). Non-holding
+ * hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) always
+ * write `{}` and exit `0` within <= 500 ms.
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { shellQuote } from '../../session/shell-quote.ts';
+
+export const AGY_HOOK_BRIDGE_FILENAME = 'agy-hook-bridge.mjs';
+
+/**
+ * Single source of truth for the on-disk `.agents/hooks.json` command helper.
+ * Compatible with Bun, `BUN_BE_BUN=1 dist/remi`, and Node >= 18 using built-in `node:fs` + `node:http`.
+ */
+export const AGY_HOOK_BRIDGE_SCRIPT = `'use strict';
+import fs from 'node:fs';
+import http from 'node:http';
+
+const PRE_TOOL_DECISIONS = new Set(['allow', 'deny', 'ask', 'force_ask']);
+const CONNECT_TIMEOUT_MS = 400;
+const FAST_EVENT_TIMEOUT_MS = 450;
+const MAX_STDIN_BYTES = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 256 * 1024;
+
+function parseCliArgs(argv) {
+  let bridgeFile = null;
+  let event = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--bridge-file' && argv[i + 1]) {
+      bridgeFile = argv[i + 1];
+      i++;
+    } else if (arg === '--event' && argv[i + 1]) {
+      event = argv[i + 1];
+      i++;
+    }
+  }
+  return { bridgeFile, event };
+}
+
+function readStdin(maxBytes) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    process.stdin.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (total + buf.length > maxBytes) {
+        settled = true;
+        resolve('');
+        return;
+      }
+      total += buf.length;
+      chunks.push(buf);
+    });
+    process.stdin.on('end', finish);
+    process.stdin.on('error', () => {
+      if (settled) return;
+      settled = true;
+      resolve('');
+    });
+  });
+}
+
+function failSafe(isPreToolUse) {
+  if (isPreToolUse) {
+    process.exit(1);
+  }
+  process.stdout.write('{}\\n');
+  process.exit(0);
+}
+
+async function main() {
+  const { bridgeFile, event } = parseCliArgs(process.argv.slice(2));
+  const rawStdin = await readStdin(MAX_STDIN_BYTES);
+
+  let payload = {};
+  if (rawStdin.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawStdin);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed;
+      }
+    } catch {
+      payload = {};
+    }
+  }
+
+  const effectiveEvent = event || (typeof payload.hookEventName === 'string' ? payload.hookEventName : '');
+  const isPreToolUse = effectiveEvent === 'PreToolUse';
+  const toolName =
+    payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall.name : undefined;
+  const isHeldCandidate =
+    isPreToolUse &&
+    (toolName === 'run_command' || toolName === 'write_file' || toolName === 'edit_file');
+
+  if (!bridgeFile) {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(bridgeFile, 'utf8'));
+  } catch {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  if (!config || typeof config.url !== 'string' || typeof config.nonce !== 'string') {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  let target;
+  try {
+    target = new URL(config.url);
+  } catch {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  const body = JSON.stringify({ event: effectiveEvent, payload });
+  let done = false;
+  const finishFailSafe = () => {
+    if (done) return;
+    done = true;
+    failSafe(isPreToolUse);
+  };
+
+  const req = http.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+        'x-remi-bridge-nonce': config.nonce,
+      },
+    },
+    (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        if (done) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_RESPONSE_BYTES) {
+          req.destroy();
+          finishFailSafe();
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on('end', () => {
+        if (done) return;
+        clearTimers();
+        if (res.statusCode !== 200) {
+          finishFailSafe();
+          return;
+        }
+        let parsedResp;
+        try {
+          parsedResp = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          finishFailSafe();
+          return;
+        }
+        if (!parsedResp || typeof parsedResp !== 'object' || Array.isArray(parsedResp)) {
+          finishFailSafe();
+          return;
+        }
+        if (isPreToolUse && !PRE_TOOL_DECISIONS.has(parsedResp.decision)) {
+          finishFailSafe();
+          return;
+        }
+        done = true;
+        process.stdout.write(JSON.stringify(parsedResp) + '\\n');
+        process.exit(0);
+      });
+      res.on('aborted', finishFailSafe);
+      res.on('error', finishFailSafe);
+    },
+  );
+
+  let connectTimer = setTimeout(() => {
+    req.destroy();
+    finishFailSafe();
+  }, CONNECT_TIMEOUT_MS);
+  let fastTimer = isHeldCandidate
+    ? null
+    : setTimeout(() => {
+        req.destroy();
+        finishFailSafe();
+      }, FAST_EVENT_TIMEOUT_MS);
+
+  function clearTimers() {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+    if (fastTimer !== null) {
+      clearTimeout(fastTimer);
+      fastTimer = null;
+    }
+  }
+
+  req.on('socket', (socket) => {
+    if (!socket.connecting) {
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      return;
+    }
+    socket.once('connect', () => {
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    });
+  });
+
+  req.on('error', () => {
+    clearTimers();
+    finishFailSafe();
+  });
+
+  req.end(body);
+}
+
+main().catch(() => process.exit(1));
+`;
+
+/** Resolve the runtime invocation prefix so hooks work from both `bun run` and compiled `dist/remi`. */
+export function resolveAgyBridgeRuntime(
+  execPath: string = process.execPath,
+  isCompiled: boolean = typeof Bun !== 'undefined' && Bun.main.startsWith('/$bunfs/'),
+): { readonly envPrefix: string; readonly executable: string } {
+  return {
+    envPrefix: isCompiled ? 'BUN_BE_BUN=1' : '',
+    executable: execPath,
+  };
+}
+
+/** Ensure `<hooksDir>` exists with mode `0700` (not symlinked) and materialize `agy-hook-bridge.mjs` (`0700`). */
+export function ensureAgyHookBridgeScript(hooksDir: string): string {
+  ensurePrivateHooksDir(hooksDir);
+  const scriptPath = path.join(hooksDir, AGY_HOOK_BRIDGE_FILENAME);
+  const existing = safeReadFile(scriptPath);
+  if (existing !== AGY_HOOK_BRIDGE_SCRIPT) {
+    const tmpPath = path.join(
+      hooksDir,
+      `.${AGY_HOOK_BRIDGE_FILENAME}.tmp-${process.pid}-${Date.now()}`,
+    );
+    fs.writeFileSync(tmpPath, AGY_HOOK_BRIDGE_SCRIPT, { mode: 0o700 });
+    fs.chmodSync(tmpPath, 0o700);
+    fs.renameSync(tmpPath, scriptPath);
+  }
+  return scriptPath;
+}
+
+/** Create or tighten `<REMI_DIR>/hooks` to `0o700`, refusing symlinks. */
+export function ensurePrivateHooksDir(hooksDir: string): void {
+  fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(hooksDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing unsafe hooks directory: ${hooksDir}`);
+  }
+  fs.chmodSync(hooksDir, 0o700);
+}
+
+function safeReadFile(filePath: string): string | null {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Build the shell-quoted hook command string placed inside `<cwd>/.agents/hooks.json`. */
+export function buildAgyHookCommand(params: {
+  readonly scriptPath: string;
+  readonly bridgeFilePath: string;
+  readonly event: string;
+  readonly runtime?: { readonly envPrefix: string; readonly executable: string };
+}): string {
+  const runtime = params.runtime ?? resolveAgyBridgeRuntime();
+  const parts = [
+    ...(runtime.envPrefix ? [runtime.envPrefix] : []),
+    shellQuote(runtime.executable),
+    shellQuote(params.scriptPath),
+    '--bridge-file',
+    shellQuote(params.bridgeFilePath),
+    '--event',
+    shellQuote(params.event),
+  ];
+  return parts.join(' ');
+}

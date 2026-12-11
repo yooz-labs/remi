@@ -1,0 +1,461 @@
+/**
+ * Antigravity (`agy`) permission & question decision channel behind `DecisionChannel`.
+ *
+ * - Side-effect `PreToolUse` (`run_command|write_file|edit_file`) holds until either
+ *   the phone answers (`allow`/`deny`), the Remi hold deadline fires (`{"decision":"ask"}`),
+ *   the hook client aborts, or `forceRelease` / `dispose` ends the hold (`{"decision":"ask"}`).
+ * - `ask_question` emits a `terminalOnly` (`answerPath: 'none'`, `cancelDismissesOnly: true`)
+ *   notification card and immediately returns `{"decision":"allow"}` while staying tracked
+ *   open in `hasOpenHookPrompt()` until `PostToolUse`, `Stop`, `noteTerminalEscape`, or
+ *   `forceRelease` clears it.
+ * - Nothing is ever typed into an `agy` PTY for a permission or card answer; `answerHeld`
+ *   returns `'closed'` (never `'unknown'`) for closed or unrecognized card ids.
+ */
+
+import { boundedEscape, generateId } from '@remi/shared';
+import type { AgentStatus, Question, ResolvedBy, UUID } from '@remi/shared';
+
+import type { SessionRegistry } from '../../session/session-registry.ts';
+import {
+  type AnswerCommit,
+  type AnswerValidity,
+  type HeldAnswer,
+  type HeldAnswerOutcome,
+  applyAnswerCommit,
+} from '../decision.ts';
+import type { DecisionChannel } from '../types.ts';
+import { buildAgyPermissionCardContent, formatAgyAskQuestionCard } from './agy-tool-summary.ts';
+
+export type AgyPreToolDecision =
+  | { readonly decision: 'allow' }
+  | { readonly decision: 'deny'; readonly reason: string }
+  | { readonly decision: 'ask' };
+
+export interface AgyPreToolUseInput {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
+export interface AgyDecisionsDeps {
+  readonly sessionId: UUID;
+  readonly sessionRegistry: Pick<SessionRegistry, 'getQuestion' | 'removeQuestion'>;
+  readonly holdMsForTool: (toolName: string) => number;
+  readonly present: (
+    question: Question,
+    opts: { readonly held: boolean; readonly answerPath: 'structured' | 'none' },
+  ) => void;
+  readonly onQuestionResolved: (
+    sessionId: UUID,
+    questionId: UUID,
+    reason: 'answered' | 'cancelled',
+    resolvedBy?: ResolvedBy,
+  ) => void;
+  readonly onPromptStateChange: (status: AgentStatus | null) => void;
+  readonly onDecisionApplied?: (decision: AgyPreToolDecision) => void;
+  readonly log: (message: string) => void;
+}
+
+const DENY_REASON_MAX = 500;
+const CLOSED_MEMORY_MAX = 256;
+const OPEN_TERMINAL_MAX = 64;
+
+interface LiveHold {
+  readonly kind: 'held';
+  readonly questionId: UUID;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly resolve: (decision: AgyPreToolDecision) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly deadlineAtMs: number;
+  settled: boolean;
+}
+
+interface TerminalPromptEntry {
+  readonly kind: 'terminal_only' | 'handback';
+  readonly questionId: UUID | null;
+  readonly toolCallId: string;
+  readonly toolName: string;
+}
+
+export class AgyDecisions implements DecisionChannel {
+  private readonly liveHolds = new Map<UUID, LiveHold>();
+  private readonly terminalPrompts = new Map<string, TerminalPromptEntry>();
+  private readonly terminalQuestionToKey = new Map<UUID, string>();
+  private readonly closedIds = new Set<UUID>();
+  private disposed = false;
+
+  constructor(private readonly deps: AgyDecisionsDeps) {}
+
+  answerValidity(questionId: UUID): AnswerValidity {
+    const hold = this.liveHolds.get(questionId);
+    const question = this.deps.sessionRegistry.getQuestion(this.deps.sessionId, questionId);
+    if (
+      this.disposed ||
+      hold === undefined ||
+      hold.settled ||
+      question === null ||
+      question.isAnswered ||
+      question.terminalOnly === true
+    ) {
+      return { kind: 'closed' };
+    }
+    return { kind: 'deadline', expiresAtMs: hold.deadlineAtMs };
+  }
+
+  /** Hold a side-effect `PreToolUse` (`run_command`, `write_file`, `edit_file`) for phone choice. */
+  holdPreToolUse(
+    input: AgyPreToolUseInput,
+    attachAbort: (onAbort: () => void) => void,
+  ): Promise<AgyPreToolDecision> {
+    if (this.disposed) return Promise.resolve({ decision: 'ask' });
+
+    const questionId = generateId();
+    const content = buildAgyPermissionCardContent(input.toolName, input.args);
+    const holdMs = Math.max(1000, this.deps.holdMsForTool(input.toolName));
+    const deadlineAtMs = Date.now() + holdMs;
+
+    const question: Question = {
+      id: questionId,
+      text: content.text,
+      ...(content.detail !== undefined ? { detail: content.detail } : {}),
+      options: [
+        { label: 'Yes', value: '1', isRecommended: true, isYes: true, isNo: false },
+        { label: 'No', value: '2', isRecommended: false, isYes: false, isNo: true },
+      ],
+      allowsFreeText: false,
+      isAnswered: false,
+      source: 'permission_request',
+      kind: 'permission',
+      pendingLabel: content.pendingLabel,
+    };
+
+    return new Promise<AgyPreToolDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        this.releaseHoldToTerminal(questionId, 'timeout');
+      }, holdMs);
+      timer.unref?.();
+
+      const entry: LiveHold = {
+        kind: 'held',
+        questionId,
+        toolCallId: input.toolCallId,
+        toolName: input.toolName,
+        resolve,
+        timer,
+        deadlineAtMs,
+        settled: false,
+      };
+      this.liveHolds.set(questionId, entry);
+
+      try {
+        this.deps.present(question, { held: true, answerPath: 'structured' });
+      } catch (error) {
+        clearTimeout(timer);
+        this.liveHolds.delete(questionId);
+        entry.settled = true;
+        this.deps.log(
+          `[Agy] could not present permission card (${error instanceof Error ? error.name : typeof error})`,
+        );
+        resolve({ decision: 'ask' });
+        return;
+      }
+
+      attachAbort(() => {
+        this.abortHold(questionId);
+      });
+
+      this.syncWaitingState();
+    });
+  }
+
+  /**
+   * Present an informational `terminalOnly` card for `ask_question` and return `allow`
+   * immediately so `agy`'s interactive prompt renders at the terminal while `hasOpenHookPrompt()`
+   * stays true until `PostToolUse` or `Stop` clears it.
+   */
+  presentAskQuestion(input: AgyPreToolUseInput): AgyPreToolDecision {
+    if (this.disposed) return { decision: 'allow' };
+    const questionId = generateId();
+    const formatted = formatAgyAskQuestionCard(input.args);
+
+    const question: Question = {
+      id: questionId,
+      text: formatted.text,
+      options: [],
+      allowsFreeText: false,
+      isAnswered: false,
+      source: 'permission_request',
+      kind: 'permission',
+      terminalOnly: true,
+      cancelDismissesOnly: true,
+      pendingLabel: formatted.pendingLabel,
+    };
+
+    const key = input.toolCallId || `ask:${questionId}`;
+    this.trackTerminalPrompt(key, {
+      kind: 'terminal_only',
+      questionId,
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+    });
+    this.terminalQuestionToKey.set(questionId, key);
+
+    try {
+      this.deps.present(question, { held: false, answerPath: 'none' });
+    } catch (error) {
+      this.terminalPrompts.delete(key);
+      this.terminalQuestionToKey.delete(questionId);
+      this.deps.log(
+        `[Agy] could not present ask_question card (${error instanceof Error ? error.name : typeof error})`,
+      );
+      return { decision: 'allow' };
+    }
+
+    this.syncWaitingState();
+    return { decision: 'allow' };
+  }
+
+  answerHeld(questionId: UUID, answer: HeldAnswer, commit?: AnswerCommit): HeldAnswerOutcome {
+    const terminalKey = this.terminalQuestionToKey.get(questionId);
+    if (terminalKey !== undefined) {
+      if (answer.kind !== 'cancel') return 'refused';
+      this.terminalQuestionToKey.delete(questionId);
+      // Cancel clears the phone card only while keeping the open terminal prompt guard
+      // until PostToolUse / Stop confirms `ask_question` finished in the terminal.
+      const existing = this.terminalPrompts.get(terminalKey);
+      if (existing) {
+        this.terminalPrompts.set(terminalKey, { ...existing, questionId: null });
+      }
+      this.rememberClosed(questionId);
+      return 'closed';
+    }
+
+    const hold = this.liveHolds.get(questionId);
+    if (hold === undefined || hold.settled || this.disposed) {
+      return 'closed';
+    }
+
+    const mapped = mapHeldAnswerToAgyDecision(answer);
+    if (mapped === null) {
+      return 'refused';
+    }
+
+    const committed = applyAnswerCommit(() => this.settleHold(hold, mapped), commit);
+    if (committed.kind === 'refused') {
+      return 'authority-refused';
+    }
+
+    this.deps.onDecisionApplied?.(mapped);
+    this.syncWaitingState();
+    return 'resolved';
+  }
+
+  retireQuestion(questionId: UUID): void {
+    const terminalKey = this.terminalQuestionToKey.get(questionId);
+    if (terminalKey !== undefined) {
+      this.terminalQuestionToKey.delete(questionId);
+      const existing = this.terminalPrompts.get(terminalKey);
+      if (existing) {
+        this.terminalPrompts.set(terminalKey, { ...existing, questionId: null });
+      }
+      this.rememberClosed(questionId);
+      return;
+    }
+
+    const hold = this.liveHolds.get(questionId);
+    if (hold !== undefined) {
+      this.settleHold(hold, { decision: 'ask' });
+      this.syncWaitingState();
+    }
+  }
+
+  isHeld(questionId: UUID): boolean {
+    const hold = this.liveHolds.get(questionId);
+    return hold !== undefined && !hold.settled;
+  }
+
+  hasMainHold(): boolean {
+    return this.liveHolds.size > 0;
+  }
+
+  hasOpenHookPrompt(): boolean {
+    return this.liveHolds.size > 0 || this.terminalPrompts.size > 0;
+  }
+
+  noteTerminalEscape(): void {
+    if (this.terminalPrompts.size === 0) return;
+    this.dismissTerminalCards('cancelled', 'terminal');
+    this.syncWaitingState();
+  }
+
+  forceRelease(reason: string): { resolved: number } {
+    let resolved = 0;
+
+    for (const hold of [...this.liveHolds.values()]) {
+      this.settleHold(hold, { decision: 'ask' });
+      this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, hold.questionId, reason);
+      this.safeOnQuestionResolved(hold.questionId, 'cancelled');
+      resolved += 1;
+    }
+
+    resolved += this.dismissTerminalCards('cancelled');
+    this.syncWaitingState();
+    return { resolved };
+  }
+
+  handlePostToolUse(toolCallId: string): void {
+    if (!toolCallId) return;
+    const entry = this.terminalPrompts.get(toolCallId);
+    if (entry === undefined) return;
+    this.terminalPrompts.delete(toolCallId);
+    if (entry.questionId !== null) {
+      this.terminalQuestionToKey.delete(entry.questionId);
+      this.rememberClosed(entry.questionId);
+      this.deps.sessionRegistry.removeQuestion(
+        this.deps.sessionId,
+        entry.questionId,
+        'post_tool_use',
+      );
+      this.safeOnQuestionResolved(entry.questionId, 'answered', 'terminal');
+    }
+    this.syncWaitingState();
+  }
+
+  handleStop(): void {
+    if (this.terminalPrompts.size === 0 && this.liveHolds.size === 0) return;
+    for (const hold of [...this.liveHolds.values()]) {
+      this.settleHold(hold, { decision: 'ask' });
+      this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, hold.questionId, 'stop');
+      this.safeOnQuestionResolved(hold.questionId, 'cancelled', 'harness');
+    }
+    this.dismissTerminalCards('cancelled', 'harness');
+    this.syncWaitingState();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.forceRelease('session disposed');
+    this.closedIds.clear();
+  }
+
+  private settleHold(hold: LiveHold, decision: AgyPreToolDecision): boolean {
+    if (hold.settled) return false;
+    hold.settled = true;
+    clearTimeout(hold.timer);
+    this.liveHolds.delete(hold.questionId);
+    this.rememberClosed(hold.questionId);
+    hold.resolve(decision);
+    return true;
+  }
+
+  private releaseHoldToTerminal(questionId: UUID, resolvedBy: ResolvedBy): void {
+    const hold = this.liveHolds.get(questionId);
+    if (hold === undefined || hold.settled) return;
+    const key = hold.toolCallId || `handback:${questionId}`;
+    this.trackTerminalPrompt(key, {
+      kind: 'handback',
+      questionId: null,
+      toolCallId: hold.toolCallId,
+      toolName: hold.toolName,
+    });
+    this.settleHold(hold, { decision: 'ask' });
+    this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, questionId, 'hold_deadline');
+    this.safeOnQuestionResolved(questionId, 'cancelled', resolvedBy);
+    this.syncWaitingState();
+  }
+
+  private abortHold(questionId: UUID): void {
+    const hold = this.liveHolds.get(questionId);
+    if (hold === undefined || hold.settled) return;
+    this.settleHold(hold, { decision: 'ask' });
+    this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, questionId, 'hook_aborted');
+    this.safeOnQuestionResolved(questionId, 'cancelled');
+    this.syncWaitingState();
+  }
+
+  private dismissTerminalCards(reason: 'answered' | 'cancelled', resolvedBy?: ResolvedBy): number {
+    let dismissed = 0;
+    for (const [key, entry] of [...this.terminalPrompts.entries()]) {
+      this.terminalPrompts.delete(key);
+      if (entry.questionId !== null) {
+        this.terminalQuestionToKey.delete(entry.questionId);
+        this.rememberClosed(entry.questionId);
+        this.deps.sessionRegistry.removeQuestion(
+          this.deps.sessionId,
+          entry.questionId,
+          'terminal_prompt_cleared',
+        );
+        this.safeOnQuestionResolved(entry.questionId, reason, resolvedBy);
+        dismissed += 1;
+      }
+    }
+    return dismissed;
+  }
+
+  private trackTerminalPrompt(key: string, entry: TerminalPromptEntry): void {
+    this.terminalPrompts.delete(key);
+    this.terminalPrompts.set(key, entry);
+    if (this.terminalPrompts.size > OPEN_TERMINAL_MAX) {
+      const oldestKey = this.terminalPrompts.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.terminalPrompts.get(oldestKey);
+        this.terminalPrompts.delete(oldestKey);
+        if (oldest?.questionId !== null && oldest?.questionId !== undefined) {
+          this.terminalQuestionToKey.delete(oldest.questionId);
+        }
+      }
+    }
+  }
+
+  private rememberClosed(questionId: UUID): void {
+    this.closedIds.add(questionId);
+    if (this.closedIds.size > CLOSED_MEMORY_MAX) {
+      const oldest = this.closedIds.values().next().value;
+      if (oldest !== undefined) this.closedIds.delete(oldest);
+    }
+  }
+
+  private safeOnQuestionResolved(
+    questionId: UUID,
+    reason: 'answered' | 'cancelled',
+    resolvedBy?: ResolvedBy,
+  ): void {
+    try {
+      this.deps.onQuestionResolved(this.deps.sessionId, questionId, reason, resolvedBy);
+    } catch (error) {
+      this.deps.log(
+        `[Agy] onQuestionResolved failed (${error instanceof Error ? error.name : typeof error})`,
+      );
+    }
+  }
+
+  private syncWaitingState(): void {
+    if (this.disposed) return;
+    this.deps.onPromptStateChange(this.hasOpenHookPrompt() ? 'waiting' : null);
+  }
+}
+
+function mapHeldAnswerToAgyDecision(answer: HeldAnswer): AgyPreToolDecision | null {
+  switch (answer.kind) {
+    case 'option': {
+      const { option, message } = answer;
+      if (option.isYes && !option.isNo) return { decision: 'allow' };
+      if (option.isNo && !option.isYes) {
+        const clean =
+          typeof message === 'string' && message.trim().length > 0
+            ? boundedEscape(message.trim(), DENY_REASON_MAX)
+            : 'Denied from Remi';
+        return { decision: 'deny', reason: clean };
+      }
+      return null;
+    }
+    case 'cancel':
+      return { decision: 'deny', reason: 'Denied from Remi' };
+    case 'text':
+    case 'selections':
+    case 'ambiguous':
+      return null;
+  }
+}

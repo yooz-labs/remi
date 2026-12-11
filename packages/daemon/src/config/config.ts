@@ -207,7 +207,7 @@ export interface FeaturesConfig {
 
 /** #1473: the CLI's session launch default; wire/store omission still means Claude. */
 export interface HarnessConfig {
-  readonly default: 'claude' | 'codex';
+  readonly default: 'claude' | 'codex' | 'agy';
 }
 
 /** Complete Remi configuration */
@@ -523,8 +523,10 @@ function validateHarnessTable(table: unknown, configPath: string): void {
     throw new Error(`Invalid harness in ${configPath}: only default is supported`);
   }
   const value = (table as Record<string, unknown>)['default'];
-  if (value !== undefined && value !== 'claude' && value !== 'codex') {
-    throw new Error(`Invalid harness.default in ${configPath}: expected "claude" or "codex"`);
+  if (value !== undefined && value !== 'claude' && value !== 'codex' && value !== 'agy') {
+    throw new Error(
+      `Invalid harness.default in ${configPath}: expected "claude", "codex" or "agy"`,
+    );
   }
 }
 
@@ -830,7 +832,7 @@ export function generateDefaultConfig(): string {
 # expects = "subscription"
 
 [harness]
-# CLI session launches only; remi claude/remi codex and --harness override this.
+# CLI session launches only; remi claude/remi codex/remi agy and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
 
 [awake]

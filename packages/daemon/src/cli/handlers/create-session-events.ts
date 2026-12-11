@@ -409,7 +409,11 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       }
       const configured = 'entries' in profiles ? profiles.entries[chosen] : undefined;
       const harness = isHarnessId(extra?.harness) ? extra.harness : 'claude';
-      if (chosen !== 'default' && configured && (harness === 'opencode' || !configured[harness]))
+      if (
+        chosen !== 'default' &&
+        configured &&
+        (harness === 'opencode' || harness === 'agy' || !configured[harness])
+      )
         return { ok: false, error: 'This profile does not configure that harness.' };
       if (workspaceRequest.workspace?.worktree !== undefined && resumes(request.spawnArgs)) {
         log('Session start refused: a resume into a new worktree; nothing spawned');

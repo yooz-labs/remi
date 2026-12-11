@@ -244,6 +244,13 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { validateAgyArgs } from './harness/agy/agy-args.ts';
+import {
+  agyLaunchRefusal,
+  agyOlderRemiNotice,
+  agyResumeCommand,
+} from './harness/agy/agy-session.ts';
+import { AgyHarness } from './harness/agy/agy.ts';
 import { validateClaudeRemoteArgs } from './harness/claude-args.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
@@ -546,6 +553,8 @@ const hasConfiguredProfiles =
   !('error' in remiConfig.profiles) && Object.keys(remiConfig.profiles.entries).length > 0;
 const CLAUDE_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).";
+const AGY_RESUME_ONLY =
+  "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).";
 let resumeRecord: StoredSession | null = null;
 {
   // `--host` sends only what follows `--`. `--resume` is remi's own flag, so `parseArgs` consumes it
@@ -557,19 +566,27 @@ let resumeRecord: StoredSession | null = null;
   const refusal =
     resumeWithHost && harnessId === 'codex'
       ? 'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>'
-      : resumeWithHost
-        ? 'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>'
-        : harnessId !== 'claude' && harnessId !== 'codex'
-          ? `This build has no ${harnessId} adapter.`
-          : harnessId !== 'claude' && serveMode
-            ? 'The hub hosts no session of its own, so it takes no --harness.'
-            : harnessId === 'codex' &&
-                cliResume !== undefined &&
-                (parsedArgs.harness === 'codex' ||
-                  cliSubcommand === 'codex' ||
-                  !hasConfiguredProfiles)
-              ? CLAUDE_RESUME_ONLY
-              : null;
+      : resumeWithHost && harnessId === 'agy'
+        ? 'remi: --resume is not sent to a remote host; for Antigravity put -r after --: remi agy --host <host> -- -r <conversation id>'
+        : resumeWithHost
+          ? 'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>'
+          : harnessId !== 'claude' && harnessId !== 'codex' && harnessId !== 'agy'
+            ? `This build has no ${harnessId} adapter.`
+            : harnessId !== 'claude' && serveMode
+              ? 'The hub hosts no session of its own, so it takes no --harness.'
+              : harnessId === 'codex' &&
+                  cliResume !== undefined &&
+                  (parsedArgs.harness === 'codex' ||
+                    cliSubcommand === 'codex' ||
+                    !hasConfiguredProfiles)
+                ? CLAUDE_RESUME_ONLY
+                : harnessId === 'agy' &&
+                    cliResume !== undefined &&
+                    (parsedArgs.harness === 'agy' ||
+                      cliSubcommand === 'agy' ||
+                      !hasConfiguredProfiles)
+                  ? AGY_RESUME_ONLY
+                  : null;
   if (refusal !== null) {
     console.error(refusal);
     process.exit(2);
@@ -926,6 +943,8 @@ if (cliShowSessions) {
       // the current directory, so the line changes into the session's own.
       if (s.harness === 'codex' && s.exitedAt !== null && recordedId) {
         console.log(`      resume: ${codexResumeCommand(s.projectPath, recordedId, s.profile)}`);
+      } else if (s.harness === 'agy' && s.exitedAt !== null && recordedId) {
+        console.log(`      resume: ${agyResumeCommand(s.projectPath, recordedId, s.profile)}`);
       }
     }
     if (filter === 'running') {
@@ -1198,6 +1217,24 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
       }
     }
   }
+  if (!resumeRecord && harnessId === 'agy') {
+    const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
+    if (args.ok && args.resumeConversationId) {
+      try {
+        resumeRecord =
+          new SessionStore()
+            .list()
+            .find(
+              (s) =>
+                s.harness === 'agy' &&
+                s.harnessSessionId?.toLowerCase() === args.resumeConversationId,
+            ) ?? null;
+      } catch (error) {
+        if (hasConfiguredProfiles) refuseProfile(errorToString(error));
+        log(`Could not read resume records: ${errorToString(error)}`);
+      }
+    }
+  }
   let resumeProfile: string | undefined;
   if (resumeRecord) {
     const checked = validateResumeProfile(
@@ -1244,11 +1281,14 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
     if (!selectedProfile) refuseProfile(`Unknown profile ${resolution.id}. Run remi profile ls.`);
     const explicitHarness =
       parsedArgs.harness ??
-      (cliSubcommand === 'codex' || cliSubcommand === 'claude' ? cliSubcommand : undefined);
+      (cliSubcommand === 'codex' || cliSubcommand === 'claude' || cliSubcommand === 'agy'
+        ? cliSubcommand
+        : undefined);
     harnessId =
       cliResume !== undefined
         ? 'claude'
         : (explicitHarness ?? selectedProfile.harness ?? remiConfig.harness.default);
+    if (harnessId === 'agy') refuseProfile(`Profile ${resolution.id} does not configure agy.`);
     if (harnessId !== 'claude' && harnessId !== 'codex')
       refuseProfile(`This build has no ${harnessId} adapter.`);
     const spec = selectedProfile[harnessId];
@@ -1307,8 +1347,8 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
     };
     updateRemiStatus({ profileLabel: selectedProfile.label });
     if (harnessId === 'claude') claudeArgs.unshift(...selectedProfile.args);
-  } else if (cliResume !== undefined && harnessId === 'codex') {
-    console.error(CLAUDE_RESUME_ONLY);
+  } else if (cliResume !== undefined && (harnessId === 'codex' || harnessId === 'agy')) {
+    console.error(harnessId === 'codex' ? CLAUDE_RESUME_ONLY : AGY_RESUME_ONLY);
     process.exit(2);
   }
 }
@@ -2045,6 +2085,11 @@ process.on('exit', () => {
   awakeWiring.disposeAll();
   if (hookConfigManager) {
     hookConfigManager.uninstallSync();
+  }
+  if (harnessId === 'agy') {
+    for (const session of harnessSessions.values()) {
+      session.dispose();
+    }
   }
 });
 
@@ -2999,7 +3044,35 @@ const codexHarness =
         log,
       })
     : undefined;
-const harness: Harness = codexHarness ?? claudeHarness;
+const agyHarness =
+  harnessId === 'agy'
+    ? new AgyHarness({
+        hooksDir: path.join(REMI_DIR, 'hooks'),
+        sessionRegistry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry,
+        currentPort: () => PORT,
+        wsPort: () => remiStatus.wsPort,
+        cleanup,
+        turnEvents,
+        env: () => launchEnvironment ?? process.env,
+        ...(launchEnvironment && { completeEnv: true }),
+        ...(profileMetadata && { profileMetadata }),
+        permissionTimeoutSec: (hasLocalTerminal) =>
+          Math.max(
+            permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,
+            60,
+          ),
+        holdMsForTool: (hasLocalTerminal, toolName) =>
+          permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
+        maxBulletLength: () => MAX_BULLET_LENGTH,
+        onQuestionResolved,
+        legacyWriters,
+        log,
+      })
+    : undefined;
+const harness: Harness = codexHarness ?? agyHarness ?? claudeHarness;
 
 /** What a remote requester is told when the older-daemon gate refuses a Codex session (G8): no pid, no file. */
 const LEGACY_WRITER_CLIENT_TEXT =
@@ -3111,6 +3184,26 @@ if (codexHarness) {
   }
   codexLaunchArgs = preflight.args;
   console.error(olderRemiNotice());
+}
+let agyLaunchArgs: string[] = [];
+if (agyHarness) {
+  const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
+  if (loose.length > 0) {
+    console.error(
+      `remi agy --daemon takes its Antigravity arguments after \`--\`; not recognized: ${loose.join(' ')}`,
+    );
+    process.exit(2);
+  }
+  const preflight = agyHarness.preflight(
+    cliDaemonMode ? parsedArgs.explicitArgs : claudeArgs,
+    process.cwd(),
+  );
+  if (!preflight.ok) {
+    console.error(preflight.message);
+    process.exit(preflight.exitCode);
+  }
+  agyLaunchArgs = preflight.args;
+  console.error(agyOlderRemiNotice());
 }
 
 const sessionHandlers: SessionHandlers = createSessionHandlers({
@@ -4168,7 +4261,10 @@ installProcessGuards({ logError, onFatal: cleanup });
 // In wrapper mode the terminal provides the PATH, but resolveShellPath
 // merges (never drops existing entries) so it's safe to call, and ensures
 // remote session creation works even after the terminal is detached (SIGHUP).
-resolveShellPath({ log, error: logError }, harnessId === 'codex' ? 'codex' : 'claude');
+resolveShellPath(
+  { log, error: logError },
+  harnessId === 'codex' ? 'codex' : harnessId === 'agy' ? 'agy' : 'claude',
+);
 
 if (cliDaemonMode) {
   console.log(serveMode ? 'Starting Remi hub...' : 'Starting Remi daemon...');
@@ -4484,16 +4580,17 @@ if (cliDaemonMode) {
         ptyMessageFanout,
         harnessId === 'codex'
           ? codexLaunchArgs
-          : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+          : harnessId === 'agy'
+            ? agyLaunchArgs
+            : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
       );
     } catch (err) {
       const msg = errorToString(err);
       console.error(`Failed to create session: ${msg}`);
       liveSessionsRegistry.unregister(sessionId);
       await registry.stopAll();
-      // A Codex launch the harness refuses after the preflight passed (an older remi that started
-      // in between, a race for a thread) keeps its own exit code.
-      process.exit(codexLaunchRefusal(err)?.exitCode ?? 1);
+      // A Codex or Antigravity launch the harness refuses after the preflight passed keeps its own exit code.
+      process.exit(codexLaunchRefusal(err)?.exitCode ?? agyLaunchRefusal(err)?.exitCode ?? 1);
     }
 
     const managedSession = sessionRegistry.getSession(sessionId);
@@ -4757,17 +4854,16 @@ if (cliDaemonMode) {
       sessionId,
       workingDirectory,
       ptyMessageFanout,
-      harnessId === 'codex' ? codexLaunchArgs : claudeArgs,
+      harnessId === 'codex' ? codexLaunchArgs : harnessId === 'agy' ? agyLaunchArgs : claudeArgs,
       true, // pass-through mode
       reservedRows,
     );
   } catch (err) {
-    if (harnessId !== 'codex') throw err;
-    // A Codex launch that fails after boot (a refusal the preflight could not see, a race for
-    // a thread, a `codex` that is not installed) used to die as an unhandled rejection with its
+    if (harnessId !== 'codex' && harnessId !== 'agy') throw err;
+    // A Codex/Antigravity launch that fails after boot used to die as an unhandled rejection with its
     // text in the log: a wrapper's console is redirected there. Say it on the real stderr, with
     // the refusal's own exit code.
-    const refusal = codexLaunchRefusal(err);
+    const refusal = harnessId === 'codex' ? codexLaunchRefusal(err) : agyLaunchRefusal(err);
     const message = refusal ? refusal.message : `Failed to create session: ${errorToString(err)}`;
     try {
       fs.writeSync(2, `${message}\n`);

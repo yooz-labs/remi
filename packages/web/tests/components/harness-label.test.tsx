@@ -34,14 +34,16 @@ const card = (harness?: HarnessId): string =>
 const header = (harness?: HarnessId): string =>
   renderToStaticMarkup(<ChatHeader session={session(harness)} />);
 
-/** The one label chip, which is all a Codex session may add. */
+/** The one label chip, which is all a non-Claude session may add. */
 const CHIP = /<span class="[^"]*">Codex<\/span>/;
+const AGY_CHIP = /<span class="[^"]*">Antigravity<\/span>/;
 
 describe('harnessLabel', () => {
   test('names a harness other than Claude, and nothing for Claude or no harness', () => {
     expect(harnessLabel(undefined)).toBeNull();
     expect(harnessLabel('claude')).toBeNull();
     expect(harnessLabel('codex')).toBe('Codex');
+    expect(harnessLabel('agy')).toBe('Antigravity');
     expect(harnessLabel('opencode')).toBe('OpenCode');
   });
 });
@@ -73,6 +75,7 @@ describe('harnessLabel for a harness this build does not know (G13)', () => {
   test('the known harnesses are unchanged', () => {
     expect(label('claude')).toBeNull();
     expect(label('codex')).toBe('Codex');
+    expect(label('agy')).toBe('Antigravity');
     expect(label('opencode')).toBe('OpenCode');
     expect(label(undefined)).toBeNull();
   });
@@ -94,6 +97,10 @@ describe.each([
 ])('%s', (_name, render) => {
   test('a Codex session shows its label', () => {
     expect(render('codex')).toMatch(CHIP);
+  });
+
+  test('an Antigravity session shows its label', () => {
+    expect(render('agy')).toMatch(AGY_CHIP);
   });
 
   test('a Claude session, and one with no harness, is exactly what it was: no label, identical markup', () => {
