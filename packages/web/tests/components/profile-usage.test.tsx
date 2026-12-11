@@ -1,10 +1,12 @@
 import { expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ProfileUsageRow } from '@remi/shared/protocol.ts';
+import type { ProfileUsageResponseMessage, ProfileUsageRow } from '@remi/shared/protocol.ts';
+import goldenUsageResponse from '../../../shared/tests/fixtures/protocol/profile_usage_response.json';
 import { UsageSection } from '../../src/components/settings/UsageSection';
 import type { UsageMachine } from '../../src/lib/profile-usage';
 
 const now = 1_800_000_000_000;
+const nowSeconds = Math.floor(now / 1000);
 const row: ProfileUsageRow = {
   id: 'work',
   label: 'Work',
@@ -17,7 +19,7 @@ const row: ProfileUsageRow = {
       source: 'codex',
       usedPercent: 91.2,
       observedAt: now - 60000,
-      resetsAt: now + 3600000,
+      resetsAt: nowSeconds + 3600,
       lengthMinutes: 300,
     },
   ],
@@ -49,11 +51,12 @@ test('machines stay separate and numbers have source, age, reset and thresholds'
     '91% used',
     'Reported by Codex',
     '1 min ago',
-    'Resets',
+    `Resets ${new Date((nowSeconds + 3600) * 1000).toLocaleString()} (in 1 hr)`,
     'Warning at 90%, offer at 95%',
     'per machine',
   ])
     expect(html).toContain(text);
+  expect(html).not.toContain('no reading since');
   expect(html).toContain('break-words');
 });
 test('expired, unknown, unreported, billed, blocked, account changed and escaped buckets', () => {
@@ -61,7 +64,7 @@ test('expired, unknown, unreported, billed, blocked, account changed and escaped
     ...row,
     ordinaryUsageAllowed: false,
     accountChangedAt: now - 1000,
-    windows: [{ ...row.windows[0]!, resetsAt: now - 1 }],
+    windows: [{ ...row.windows[0]!, resetsAt: nowSeconds - 1 }],
     buckets: [{ id: '<unsafe>', windows: [] }],
   };
   const html = render([
@@ -90,7 +93,7 @@ test('expired, unknown, unreported, billed, blocked, account changed and escaped
     },
   ]);
   for (const text of [
-    'no reading since',
+    `Reset at ${new Date((nowSeconds - 1) * 1000).toLocaleString()}; no reading since`,
     'Blocked by Codex',
     'account under this profile changed',
     '&lt;unsafe&gt;',
@@ -129,4 +132,30 @@ test('cooldown, retained reading ages, and null permission are explicit', () => 
     expect(render([{ ...machine, outcomes: { work: outcome } }])).toContain('the numbers are from 1 min ago');
   }
   expect(render([{ ...machine, outcomes: { work: 'unexpected' } }])).toContain('Could not refresh');
+});
+
+test('golden fixture Unix-seconds resetsAt renders future countdown and expires at reset time', () => {
+  const fixture = goldenUsageResponse as unknown as ProfileUsageResponseMessage;
+  const resetsAtSeconds = fixture.profiles[0]!.windows[0]!.resetsAt!;
+  const observedAtMs = fixture.profiles[0]!.windows[0]!.observedAt;
+  const fixtureMachine: UsageMachine = {
+    ...machine,
+    profiles: fixture.profiles,
+  };
+  const activeHtml = renderToStaticMarkup(
+    <UsageSection machines={[fixtureMachine]} onRefresh={() => {}} now={observedAtMs} />,
+  );
+  expect(activeHtml).toContain('90% used');
+  expect(activeHtml).toContain(
+    `Resets ${new Date(resetsAtSeconds * 1000).toLocaleString()} (in 3 hr)`,
+  );
+  expect(activeHtml).not.toContain('no reading since');
+
+  const expiredHtml = renderToStaticMarkup(
+    <UsageSection machines={[fixtureMachine]} onRefresh={() => {}} now={resetsAtSeconds * 1000} />,
+  );
+  expect(expiredHtml).toContain(
+    `Reset at ${new Date(resetsAtSeconds * 1000).toLocaleString()}; no reading since`,
+  );
+  expect(expiredHtml).not.toContain('90% used');
 });

@@ -35,6 +35,8 @@ export type Profiles =
   | {
       readonly entries: Readonly<Record<string, Profile>>;
       readonly default?: string;
+      readonly checkIntervalSeconds?: number;
+      readonly checkTimeoutSeconds?: number;
       readonly notices: readonly string[];
     };
 
@@ -43,6 +45,23 @@ export function builtinProfileRoot(name: 'claude' | 'codex'): string {
 }
 
 export const DEFAULT_USAGE_THRESHOLDS = Object.freeze({ warn: 90, offer: 95 });
+export const MIN_CHECK_SECONDS = 1;
+export const DEFAULT_CHECK_INTERVAL_SECONDS = 15;
+export const MAX_CHECK_INTERVAL_SECONDS = 3600;
+export const DEFAULT_CHECK_TIMEOUT_SECONDS = 10;
+export const MAX_CHECK_TIMEOUT_SECONDS = 120;
+
+export function profileCheckIntervalSeconds(profiles: Profiles): number {
+  return 'entries' in profiles
+    ? (profiles.checkIntervalSeconds ?? DEFAULT_CHECK_INTERVAL_SECONDS)
+    : DEFAULT_CHECK_INTERVAL_SECONDS;
+}
+
+export function profileCheckTimeoutSeconds(profiles: Profiles): number {
+  return 'entries' in profiles
+    ? (profiles.checkTimeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS)
+    : DEFAULT_CHECK_TIMEOUT_SECONDS;
+}
 const LATER = new Set(['continuation_target']);
 
 function usageThreshold(value: unknown, key: string, fallback: number): number {
@@ -231,12 +250,46 @@ export function parseProfiles(raw: unknown): Profiles {
     const root = table(raw, 'profiles');
     if (root['default'] !== undefined && typeof root['default'] !== 'string')
       throw new Error('profiles.default: reserved for the built-in profile and machine default');
-    const ids = Object.keys(root).filter((key) => key !== 'default');
+    const notices: string[] = [];
+    const resolveTiming = (
+      key: 'check_interval_seconds' | 'check_timeout_seconds',
+      max: number,
+      fallback: number,
+    ): number | undefined => {
+      const value = root[key];
+      if (value === undefined) return undefined;
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        notices.push(
+          `profiles.${key}: expected ${MIN_CHECK_SECONDS} to ${max} seconds; using ${fallback}`,
+        );
+        return fallback;
+      }
+      const clamped = Math.min(max, Math.max(MIN_CHECK_SECONDS, Math.round(value)));
+      if (clamped !== value) {
+        notices.push(
+          `profiles.${key}: expected ${MIN_CHECK_SECONDS} to ${max} seconds; using ${clamped}`,
+        );
+      }
+      return clamped;
+    };
+    const checkIntervalSeconds = resolveTiming(
+      'check_interval_seconds',
+      MAX_CHECK_INTERVAL_SECONDS,
+      DEFAULT_CHECK_INTERVAL_SECONDS,
+    );
+    const checkTimeoutSeconds = resolveTiming(
+      'check_timeout_seconds',
+      MAX_CHECK_TIMEOUT_SECONDS,
+      DEFAULT_CHECK_TIMEOUT_SECONDS,
+    );
+    const ids = Object.keys(root).filter(
+      (key) =>
+        key !== 'default' && key !== 'check_interval_seconds' && key !== 'check_timeout_seconds',
+    );
     if (ids.length > 32) throw new Error('profiles: at most 32 profiles');
     const entries: Record<string, Profile> = Object.create(null);
     const folders = new Set<string>();
     const harnessDirs = new Map<string, string>();
-    const notices: string[] = [];
     let homeCase: boolean | undefined;
     const homeCaseInsensitive = (): boolean => {
       if (homeCase === undefined) {
@@ -420,6 +473,8 @@ export function parseProfiles(raw: unknown): Profiles {
     return {
       entries,
       ...(typeof root['default'] === 'string' ? { default: root['default'] } : {}),
+      ...(checkIntervalSeconds !== undefined && { checkIntervalSeconds }),
+      ...(checkTimeoutSeconds !== undefined && { checkTimeoutSeconds }),
       notices,
     };
   } catch (err) {

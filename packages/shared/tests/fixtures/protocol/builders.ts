@@ -49,6 +49,13 @@ import {
   createKillSessionResponse,
   createPing,
   createPong,
+  createProfileCheckRequest,
+  createProfileGuideRequest,
+  createProfileGuideResponse,
+  createProfileSettingsRequest,
+  createProfileSettingsResponse,
+  createProfileStatusRequest,
+  createProfileStatusResponse,
   createQuestion,
   createQuestionResolved,
   createQuestionSnapshot,
@@ -562,6 +569,77 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
       [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
     ),
+  profile_status_request: () => createProfileStatusRequest(),
+  profile_check_request: () => createProfileCheckRequest('work'),
+  profile_status_response: () =>
+    createProfileStatusResponse(REQUEST_ID, [
+      {
+        id: 'default',
+        label: 'Default sign-in',
+        isDefault: false,
+        selectable: true,
+        harnesses: [],
+      },
+      {
+        id: 'work',
+        label: 'Work',
+        isDefault: true,
+        selectable: true,
+        harnesses: [
+          {
+            harness: 'claude',
+            expects: 'subscription',
+            login: 'signed_in',
+            checkedAt: FIXED_TIME,
+          },
+          {
+            harness: 'codex',
+            expects: 'subscription',
+            login: 'signed_in',
+            checkedAt: FIXED_TIME,
+          },
+        ],
+      },
+    ]),
+  profile_settings_request: () => createProfileSettingsRequest('work'),
+  profile_settings_response: () =>
+    createProfileSettingsResponse(REQUEST_ID, {
+      profileId: 'work',
+      defaultHarness: 'claude',
+      harnesses: [
+        { harness: 'claude', expects: 'subscription' },
+        { harness: 'codex', expects: 'api_key' },
+      ],
+      args: ['--model', 'sonnet'],
+      envCount: 1,
+      folderCount: 2,
+      isMachineDefault: true,
+      visible: true,
+      selectable: true,
+    }),
+  profile_guide_request: () =>
+    createProfileGuideRequest({
+      action: 'add',
+      profileId: 'work',
+      label: 'Work',
+      harnesses: ['claude'],
+      expects: 'subscription',
+    }),
+  profile_guide_response: () =>
+    createProfileGuideResponse(REQUEST_ID, {
+      steps: [
+        { text: 'Add profile work.', command: 'remi profile add work --label Work --claude' },
+        {
+          text: 'Sign in to Claude Code for profile work.',
+          command: 'remi profile login work --harness claude',
+        },
+        {
+          text: 'Allow devices to start sessions in profile work.',
+          command: 'remi profile remote work selectable',
+        },
+        { text: 'Verify the profile and its sign-in status.', command: 'remi profile ls' },
+      ],
+    }),
   recent_repositories_response: () =>
     createRecentRepositoriesResponse(
       [
@@ -794,6 +872,196 @@ const variants: Record<
   session_profiles_response_refused: {
     type: 'session_profiles_response',
     build: () => createSessionProfilesResponse(REQUEST_ID, [], undefined, 'profiles_invalid'),
+  },
+  profile_status_response_states: {
+    type: 'profile_status_response',
+    build: () =>
+      createProfileStatusResponse(REQUEST_ID, [
+        {
+          id: 'default',
+          label: 'Default sign-in',
+          isDefault: false,
+          selectable: true,
+          harnesses: [],
+        },
+        {
+          id: 'work',
+          label: 'Work',
+          isDefault: true,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'signed_in',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'signed_out',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'helper',
+          label: 'Helper',
+          isDefault: false,
+          selectable: false,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'not_own_login',
+              source: 'apiKeyHelper',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'harness_missing',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'slow',
+          label: 'Slow',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'timeout',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'custom',
+          label: 'Custom',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'gateway_key',
+              login: 'unknown',
+              reason: 'not_checked',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'error',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+      ]),
+  },
+  profile_status_response_unknown_expects: {
+    type: 'profile_status_response',
+    build: () =>
+      createProfileStatusResponse(REQUEST_ID, [
+        {
+          id: 'default',
+          label: 'Default sign-in',
+          isDefault: true,
+          selectable: true,
+          harnesses: [],
+        },
+        {
+          id: 'gateway',
+          label: 'Gateway',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'gateway_key',
+              login: 'unknown',
+              reason: 'not_checked',
+            },
+          ],
+        },
+      ]),
+  },
+  profile_status_response_refused: {
+    type: 'profile_status_response',
+    build: () => createProfileStatusResponse(REQUEST_ID, [], 'profiles_invalid'),
+  },
+  profile_settings_response_rules: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'work',
+        defaultHarness: 'claude',
+        harnesses: [
+          { harness: 'claude', expects: 'subscription' },
+          { harness: 'codex', expects: 'subscription' },
+        ],
+        args: ['--add-dir=<path>'],
+        envCount: 1,
+        folderCount: 2,
+        isMachineDefault: true,
+        visible: true,
+        selectable: true,
+        rules: {
+          claude: {
+            allow: ['Read(<path>)', 'Bash(npm run test)'],
+            ask: ['Bash(cat <path>)'],
+            deny: ['Edit(<path>)'],
+            hookCounts: { PreToolUse: 2, Stop: 1 },
+          },
+          codex: {
+            approvalPolicy: 'on-request',
+            sandboxMode: 'workspace-write',
+            modelProvider: 'openai',
+          },
+        },
+      }),
+  },
+  profile_settings_response_rules_error: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'work',
+        harnesses: [
+          { harness: 'claude', expects: 'subscription' },
+          { harness: 'codex', expects: 'subscription' },
+        ],
+        args: [],
+        envCount: 0,
+        folderCount: 0,
+        isMachineDefault: false,
+        visible: true,
+        selectable: false,
+        rulesError: { claude: 'invalid', codex: 'missing' },
+      }),
+  },
+  profile_settings_response_default: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'default',
+        harnesses: [],
+        args: [],
+        envCount: 0,
+        folderCount: 0,
+        isMachineDefault: true,
+        visible: true,
+        selectable: true,
+      }),
+  },
+  profile_guide_response_refused: {
+    type: 'profile_guide_response',
+    build: () => createProfileGuideResponse(REQUEST_ID, { refused: 'in_use' }),
   },
   // A client that asks for optional pushed messages (#1818). The registry `hello` golden stays the
   // older client's hello without the field, which every daemon must keep accepting.

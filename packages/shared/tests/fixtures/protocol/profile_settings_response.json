@@ -1,0 +1,24 @@
+{
+  "type": "profile_settings_response",
+  "id": "6af25b53-eccc-4bc0-b70c-8f885d9cd3d8",
+  "timestamp": "2026-12-10T23:38:19.124Z",
+  "requestId": "fixture-request-id",
+  "profileId": "work",
+  "defaultHarness": "claude",
+  "harnesses": [
+    {
+      "harness": "claude",
+      "expects": "subscription"
+    },
+    {
+      "harness": "codex",
+      "expects": "api_key"
+    }
+  ],
+  "args": ["--model", "sonnet"],
+  "envCount": 1,
+  "folderCount": 2,
+  "isMachineDefault": true,
+  "visible": true,
+  "selectable": true
+}

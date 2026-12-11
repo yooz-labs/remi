@@ -22,13 +22,14 @@ function WindowRow({
         : w.lengthMinutes
           ? `${w.lengthMinutes}-minute`
           : 'Usage window';
-  const expired = w.resetsAt !== undefined && w.resetsAt <= now;
+  const resetsAtMs = w.resetsAt === undefined ? undefined : w.resetsAt * 1000;
+  const expired = resetsAtMs !== undefined && resetsAtMs <= now;
   return (
     <div className="min-w-0 break-words">
       <p>
         {name}:{' '}
         {expired
-          ? `Reset at ${localTime(w.resetsAt!)}; no reading since`
+          ? `Reset at ${localTime(resetsAtMs)}; no reading since`
           : w.usedPercent === undefined
             ? 'Usage unknown'
             : `${Math.round(w.usedPercent)}% used`}
@@ -42,9 +43,9 @@ function WindowRow({
       </p>
       {!expired && (
         <p>
-          {w.resetsAt === undefined
+          {resetsAtMs === undefined
             ? 'Reset time unknown'
-            : `Resets ${localTime(w.resetsAt)} (in ${usageAge(now, w.resetsAt)})`}
+            : `Resets ${localTime(resetsAtMs)} (in ${usageAge(now, resetsAtMs)})`}
         </p>
       )}
     </div>
