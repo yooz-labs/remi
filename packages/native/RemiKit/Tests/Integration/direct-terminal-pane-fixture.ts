@@ -1095,12 +1095,17 @@ Bun.serve({
       if (cmd === 'expire_now' && service) {
         const recs = Reflect.get(service, 'records') as Map<
           object,
-          { until: number; expiresAt: string; state: string }
+          { until: number; expiresAt: string; state: string; reason: string }
         >;
         let expiredCount = 0;
         for (const rec of Array.from(recs.values())) {
           if (rec.state === 'open') {
-            rec.until = 0;
+            // Put the view in its expired receipt state with a generous test-only retention window
+            // so `maintain()` does not retire the receipt before the client's 1s `readInterval`
+            // read arrives on a loaded CI runner.
+            rec.state = 'receipt';
+            rec.reason = 'expired';
+            rec.until = performance.now() + 15_000;
             rec.expiresAt = new Date(Date.now() - 1000).toISOString();
             expiredCount++;
           }

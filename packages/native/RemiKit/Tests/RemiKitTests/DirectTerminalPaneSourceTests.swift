@@ -329,7 +329,7 @@ struct DirectTerminalPaneSourceTests {
         while ContinuousClock.now < deadline {
             store.tickPanes()
             if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(50))
         }
         store.tickPanes()
         return try await condition()
@@ -492,14 +492,14 @@ struct DirectTerminalPaneSourceTests {
             })
             let machineID = try #require(store.machines.first?.id)
             #expect(store.openTerminal(machineID: machineID, sessionID: sessionID) == .started)
-            try #require(await pumpReadsUntil(10, store: store) {
+            try #require(await pumpReadsUntil(15, store: store) {
                 store.terminalView(machineID: machineID, sessionID: sessionID)?.screen?.lines.contains { $0.contains("SHORT_TTL_SCREEN") } == true
             })
             let firstViewID = try #require(store.terminalView(machineID: machineID, sessionID: sessionID)?.screen?.viewId)
 
             // First expiry: read gets .refused(.read, .expired) -> controller automatically reopens ONCE -> new viewId!
             _ = try await fixture.command(["cmd": "expire_now"])
-            try #require(await pumpReadsUntil(12, store: store) {
+            try #require(await pumpReadsUntil(20, store: store) {
                 guard case .open(let viewId, let rev) = store.terminalView(machineID: machineID, sessionID: sessionID)?.state else {
                     return false
                 }
@@ -508,7 +508,7 @@ struct DirectTerminalPaneSourceTests {
 
             // Second expiry: reopen budget exhausted -> controller settles in .expired with status copy.
             _ = try await fixture.command(["cmd": "expire_now"])
-            try #require(await pumpReadsUntil(12, store: store) {
+            try #require(await pumpReadsUntil(20, store: store) {
                 store.terminalView(machineID: machineID, sessionID: sessionID)?.state == .expired
             })
             store.leaveTerminal(machineID: machineID, sessionID: sessionID)

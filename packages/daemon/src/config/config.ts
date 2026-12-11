@@ -28,10 +28,15 @@ export interface DaemonPanesConfig {
   readonly terminal_view: boolean;
 }
 
+const DEFAULT_DAEMON_PANES: DaemonPanesConfig = {
+  // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
+  terminal_view: false,
+};
+
 /** Daemon settings (restart required to apply changes) */
 export interface DaemonConfig {
   readonly tls: DaemonTlsConfig | null;
-  readonly panes: DaemonPanesConfig;
+  readonly panes?: DaemonPanesConfig;
   readonly hub_auto_start: boolean;
   readonly base_port: number;
   readonly port_range: number;
@@ -245,10 +250,6 @@ export const DEFAULT_CONFIG: RemiConfig = {
   },
   daemon: {
     tls: null,
-    panes: {
-      // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
-      terminal_view: false,
-    },
     hub_auto_start: true,
     base_port: DAEMON_BASE_PORT,
     port_range: DAEMON_PORT_RANGE,
@@ -353,10 +354,14 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
 
   const rawDaemon = partial['daemon'] as Record<string, unknown> | undefined;
   const mergedDaemon = mergeSection(base.daemon, rawDaemon);
-  mergedDaemon.panes = mergeSection(
-    base.daemon.panes,
-    rawDaemon?.['panes'] as Record<string, unknown> | undefined,
-  );
+  if (rawDaemon && 'panes' in rawDaemon) {
+    mergedDaemon.panes = mergeSection(
+      base.daemon.panes ?? DEFAULT_DAEMON_PANES,
+      rawDaemon['panes'] as Record<string, unknown> | undefined,
+    );
+  } else if (base.daemon.panes !== undefined) {
+    mergedDaemon.panes = { ...base.daemon.panes };
+  }
 
   return {
     profiles: parseProfiles(partial['profiles']),
@@ -731,7 +736,8 @@ function validateDaemonPanesTable(table: unknown): void {
 export function assertDaemonPanesConfig(
   value: unknown,
   configPath: string = CONFIG_PATH,
-): asserts value is DaemonPanesConfig {
+): asserts value is DaemonPanesConfig | undefined {
+  if (value === undefined) return;
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error(`PANES_CONFIG_INVALID: daemon.panes in ${configPath} must be a table`);
   }
@@ -939,9 +945,9 @@ allowed_origins = []
 # certificate_file = "certificates/server.pem"
 # private_key_file = "certificates/server.key"
 
-[daemon.panes]
+# [daemon.panes]
 # Signed direct WSS read-only terminal pane (restart required). Kept off by default (#1641).
-terminal_view = ${DEFAULT_CONFIG.daemon.panes.terminal_view}
+# terminal_view = ${DEFAULT_DAEMON_PANES.terminal_view}
 
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
@@ -1066,7 +1072,7 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   );
   lines.push('');
   lines.push('[daemon.panes]');
-  lines.push(`  terminal_view = ${config.daemon.panes.terminal_view}`);
+  lines.push(`  terminal_view = ${config.daemon.panes?.terminal_view ?? false}`);
   lines.push('');
   lines.push('[network]');
   lines.push(`  mdns = ${config.network.mdns}`);

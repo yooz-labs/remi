@@ -25,17 +25,15 @@ afterEach(() => {
 
 describe('[daemon.panes] configuration (#1641)', () => {
   test('defaults to terminal_view = false when omitted or empty and round-trips safely', () => {
-    expect(DEFAULT_CONFIG.daemon.panes).toEqual({ terminal_view: false });
-    expect(loadConfig(path.join(TEST_DIR, 'absent.toml')).daemon.panes).toEqual({
-      terminal_view: false,
-    });
+    expect(DEFAULT_CONFIG.daemon.panes).toBeUndefined();
+    expect(loadConfig(path.join(TEST_DIR, 'absent.toml')).daemon.panes).toBeUndefined();
 
     fs.writeFileSync(TEST_CONFIG, '[daemon.panes]\n');
     expect(loadConfig(TEST_CONFIG).daemon.panes).toEqual({ terminal_view: false });
 
     const generated = generateDefaultConfig();
-    expect(generated).toContain('[daemon.panes]');
-    expect(generated).toContain('terminal_view = false');
+    expect(generated).toContain('# [daemon.panes]');
+    expect(generated).toContain('# terminal_view = false');
     fs.writeFileSync(TEST_CONFIG, generated);
     const roundtripped = loadConfig(TEST_CONFIG);
     expect(roundtripped).toEqual(DEFAULT_CONFIG);

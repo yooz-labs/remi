@@ -1349,7 +1349,7 @@ const configAuth = remiConfig.auth.enabled;
 const authEnabled = cliAuth ?? configAuth !== false;
 const publicWsScheme = daemonTls ? 'wss' : 'ws';
 // Startup-only pane gate (#1641): SIGUSR1 config reload never toggles it mid-run.
-const terminalViewEnabled = remiConfig.daemon.panes.terminal_view;
+const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
 
 // ---------------------------------------------------------------------------
 // Config (merge: CLI flags > env vars > config file > built-in defaults)
