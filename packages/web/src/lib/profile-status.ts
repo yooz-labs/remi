@@ -91,7 +91,11 @@ interface Entry {
   checkRequests: Map<string, PendingRequest>;
   settingsRequests: Map<string, PendingRequest>;
   guideRequest: PendingGuideRequest | null;
+  timers: Map<string, ReturnType<typeof setTimeout>>;
 }
+
+const SEND_FAILED_MESSAGE = 'Could not send request to this machine.';
+const REQUEST_TIMEOUT_MESSAGE = 'Request timed out.';
 
 /** Relay child hellos share their hub's connection id and do not replace machine status. */
 export function shouldTrackProfileStatusHello(
@@ -183,7 +187,10 @@ export function formatCheckedAge(checkedAt: string | undefined, now: number): st
   return `Checked ${days} d ago`;
 }
 
-export function formatProfileGuideRefusal(refused: ProfileGuideRefusal | string, host: string): string {
+export function formatProfileGuideRefusal(
+  refused: ProfileGuideRefusal | string,
+  host: string,
+): string {
   switch (refused) {
     case 'label_email':
       return PROFILE_EMAIL_REFUSAL;
@@ -262,10 +269,35 @@ export class ProfileStatusState {
   private open = false;
   private readonly send: Send;
   private readonly changed: () => void;
+  private readonly deadlineMs: number;
 
-  constructor(send: Send, changed: () => void) {
+  constructor(send: Send, changed: () => void, deadlineMs = 15_000) {
     this.send = send;
     this.changed = changed;
+    this.deadlineMs = deadlineMs;
+  }
+
+  private clearTimer(entry: Entry, key: string): void {
+    const timer = entry.timers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      entry.timers.delete(key);
+    }
+  }
+
+  private clearTimers(entry: Entry): void {
+    for (const timer of entry.timers.values()) clearTimeout(timer);
+    entry.timers.clear();
+  }
+
+  private scheduleTimer(entry: Entry, key: string, onExpire: () => void): void {
+    this.clearTimer(entry, key);
+    const timer = setTimeout(() => {
+      entry.timers.delete(key);
+      if (this.entries.get(entry.view.connectionId) !== entry) return;
+      onExpire();
+    }, this.deadlineMs);
+    entry.timers.set(key, timer);
   }
 
   all(): ProfileStatusMachine[] {
@@ -276,9 +308,20 @@ export class ProfileStatusState {
     return this.entries.get(connectionId)?.view;
   }
 
+  /** Resolve the hub view matching a target connection or its machine identity; never returns a child daemon. */
+  hubForConnection(connectionId: string): ProfileStatusMachine | undefined {
+    const direct = this.entries.get(connectionId)?.view;
+    if (direct?.hub) return direct;
+    const identity = direct?.identity;
+    if (!identity) return undefined;
+    const hubs = this.all().filter((view) => view.identity === identity && view.hub);
+    return hubs.find((view) => view.connected) ?? hubs[0];
+  }
+
   views(): ProfileStatusMachine[] {
     const selected = new Map<string, ProfileStatusMachine>();
-    const rank = (view: ProfileStatusMachine) => (view.connected ? 2 : 0) + (view.hub ? 1 : 0);
+    // Prefer hub over child unconditionally for the same machine identity, then connected over offline.
+    const rank = (view: ProfileStatusMachine) => (view.hub ? 2 : 0) + (view.connected ? 1 : 0);
     for (const item of this.all()) {
       const previous = selected.get(item.identity);
       if (!previous || rank(item) > rank(previous)) selected.set(item.identity, item);
@@ -289,9 +332,20 @@ export class ProfileStatusState {
   setOpen(open: boolean): void {
     if (this.open === open) return;
     this.open = open;
-    if (open) {
-      for (const entry of this.entries.values()) {
-        if (!entry.view.connected) continue;
+    for (const entry of this.entries.values()) {
+      this.clearTimers(entry);
+      entry.listRequest = null;
+      entry.fallbackListRequest = null;
+      entry.checkRequests.clear();
+      entry.settingsRequests.clear();
+      entry.guideRequest = null;
+      entry.view = {
+        ...entry.view,
+        pendingChecks: {},
+        pendingSettings: {},
+        guidePending: false,
+      };
+      if (open && entry.view.connected) {
         if (entry.view.capabilityState === 'supported') {
           this.sendStatusRequest(entry);
         } else if (entry.view.capabilityState === 'status_unavailable') {
@@ -317,6 +371,7 @@ export class ProfileStatusState {
         : undefined;
     const identity = ack.machine?.id ?? connectionId;
     const previous = this.entries.get(connectionId);
+    if (previous) this.clearTimers(previous);
     const epoch = (previous?.epoch ?? 0) + 1;
     const keepCached = previous?.view.identity === identity;
     const entry: Entry = {
@@ -326,6 +381,7 @@ export class ProfileStatusState {
       checkRequests: new Map(),
       settingsRequests: new Map(),
       guideRequest: null,
+      timers: new Map(),
       view: {
         connectionId,
         identity,
@@ -334,7 +390,8 @@ export class ProfileStatusState {
         connected: true,
         capabilityState,
         ...(unsupportedMessage !== undefined && { unsupportedMessage }),
-        loaded: keepCached && capabilityState === 'supported' ? previous.view.loaded : false,
+        // Reconnect always marks loaded false while keeping cached rows so ensureLoaded/setOpen refreshes.
+        loaded: false,
         profiles: keepCached && capabilityState === 'supported' ? previous.view.profiles : [],
         fallbackProfiles:
           keepCached && capabilityState === 'status_unavailable'
@@ -369,12 +426,14 @@ export class ProfileStatusState {
       return;
     }
     this.sendStatusRequest(entry);
+    this.changed();
   }
 
   refreshStatus(connectionId: string): void {
     const entry = this.entries.get(connectionId);
     if (!entry || !entry.view.connected || entry.view.capabilityState !== 'supported') return;
     this.sendStatusRequest(entry);
+    this.changed();
   }
 
   check(connectionId: string, profileId: string): void {
@@ -388,8 +447,27 @@ export class ProfileStatusState {
       return;
     }
     const request = createProfileCheckRequest(profileId);
-    if (!this.send(connectionId, request)) return;
-    entry.checkRequests.set(profileId, { id: request.id, epoch: entry.epoch });
+    if (!this.send(connectionId, request)) {
+      entry.view = {
+        ...entry.view,
+        checkErrors: { ...entry.view.checkErrors, [profileId]: SEND_FAILED_MESSAGE },
+      };
+      this.changed();
+      return;
+    }
+    const epoch = entry.epoch;
+    entry.checkRequests.set(profileId, { id: request.id, epoch });
+    this.scheduleTimer(entry, `check:${profileId}`, () => {
+      const pending = entry.checkRequests.get(profileId);
+      if (!pending || pending.id !== request.id || pending.epoch !== entry.epoch) return;
+      entry.checkRequests.delete(profileId);
+      entry.view = {
+        ...entry.view,
+        pendingChecks: pendingFlags(entry.checkRequests),
+        checkErrors: { ...entry.view.checkErrors, [profileId]: REQUEST_TIMEOUT_MESSAGE },
+      };
+      this.changed();
+    });
     const nextErrors = { ...entry.view.checkErrors };
     delete nextErrors[profileId];
     entry.view = {
@@ -411,8 +489,27 @@ export class ProfileStatusState {
       return;
     }
     const request = createProfileSettingsRequest(profileId);
-    if (!this.send(connectionId, request)) return;
-    entry.settingsRequests.set(profileId, { id: request.id, epoch: entry.epoch });
+    if (!this.send(connectionId, request)) {
+      entry.view = {
+        ...entry.view,
+        settingsErrors: { ...entry.view.settingsErrors, [profileId]: SEND_FAILED_MESSAGE },
+      };
+      this.changed();
+      return;
+    }
+    const epoch = entry.epoch;
+    entry.settingsRequests.set(profileId, { id: request.id, epoch });
+    this.scheduleTimer(entry, `settings:${profileId}`, () => {
+      const pending = entry.settingsRequests.get(profileId);
+      if (!pending || pending.id !== request.id || pending.epoch !== entry.epoch) return;
+      entry.settingsRequests.delete(profileId);
+      entry.view = {
+        ...entry.view,
+        pendingSettings: pendingFlags(entry.settingsRequests),
+        settingsErrors: { ...entry.view.settingsErrors, [profileId]: REQUEST_TIMEOUT_MESSAGE },
+      };
+      this.changed();
+    });
     const nextErrors = { ...entry.view.settingsErrors };
     delete nextErrors[profileId];
     entry.view = {
@@ -427,13 +524,47 @@ export class ProfileStatusState {
     const entry = this.entries.get(connectionId);
     if (!entry || !entry.view.connected || entry.view.capabilityState !== 'supported') return;
     const request = createProfileGuideRequest(input);
-    if (!this.send(connectionId, request)) return;
+    if (!this.send(connectionId, request)) {
+      entry.view = {
+        ...entry.view,
+        guidePending: false,
+        guide: {
+          action: input.action,
+          ...(input.profileId !== undefined && { profileId: input.profileId }),
+          error: SEND_FAILED_MESSAGE,
+        },
+      };
+      this.changed();
+      return;
+    }
+    const epoch = entry.epoch;
     entry.guideRequest = {
       id: request.id,
-      epoch: entry.epoch,
+      epoch,
       action: input.action,
       ...(input.profileId !== undefined && { profileId: input.profileId }),
     };
+    this.scheduleTimer(entry, 'guide', () => {
+      if (
+        !entry.guideRequest ||
+        entry.guideRequest.id !== request.id ||
+        entry.guideRequest.epoch !== entry.epoch
+      ) {
+        return;
+      }
+      const { action, profileId } = entry.guideRequest;
+      entry.guideRequest = null;
+      entry.view = {
+        ...entry.view,
+        guidePending: false,
+        guide: {
+          action,
+          ...(profileId !== undefined && { profileId }),
+          error: REQUEST_TIMEOUT_MESSAGE,
+        },
+      };
+      this.changed();
+    });
     entry.view = {
       ...entry.view,
       guidePending: true,
@@ -444,6 +575,7 @@ export class ProfileStatusState {
   clearGuide(connectionId: string): void {
     const entry = this.entries.get(connectionId);
     if (!entry) return;
+    this.clearTimer(entry, 'guide');
     entry.guideRequest = null;
     const { guide: _removed, ...rest } = entry.view;
     entry.view = { ...rest, guidePending: false };
@@ -454,6 +586,7 @@ export class ProfileStatusState {
     const entry = this.entries.get(connectionId);
     if (!entry || !entry.view.connected) return;
     entry.epoch += 1;
+    this.clearTimers(entry);
     entry.listRequest = null;
     entry.fallbackListRequest = null;
     entry.checkRequests.clear();
@@ -473,6 +606,7 @@ export class ProfileStatusState {
     const entry = this.entries.get(connectionId);
     if (!entry) return;
     entry.epoch += 1;
+    this.clearTimers(entry);
     this.entries.delete(connectionId);
     this.changed();
   }
@@ -486,6 +620,7 @@ export class ProfileStatusState {
       entry.listRequest.id === message.requestId &&
       entry.listRequest.epoch === entry.epoch
     ) {
+      this.clearTimer(entry, 'list');
       entry.listRequest = null;
       const { statusRefused: _oldRefused, statusError: _oldErr, ...rest } = entry.view;
       entry.view = {
@@ -503,6 +638,7 @@ export class ProfileStatusState {
     );
     if (!matchedCheck) return;
     const [profileId] = matchedCheck;
+    this.clearTimer(entry, `check:${profileId}`);
     entry.checkRequests.delete(profileId);
 
     const nextCheckErrors = { ...entry.view.checkErrors };
@@ -545,6 +681,7 @@ export class ProfileStatusState {
     );
     if (!matched) return;
     const [profileId] = matched;
+    this.clearTimer(entry, `settings:${profileId}`);
     entry.settingsRequests.delete(profileId);
     const nextErrors = { ...entry.view.settingsErrors };
     delete nextErrors[profileId];
@@ -570,6 +707,7 @@ export class ProfileStatusState {
     ) {
       return;
     }
+    this.clearTimer(entry, 'guide');
     const { action, profileId } = entry.guideRequest;
     entry.guideRequest = null;
     entry.view = {
@@ -597,6 +735,7 @@ export class ProfileStatusState {
     ) {
       return;
     }
+    this.clearTimer(entry, 'fallback');
     entry.fallbackListRequest = null;
     entry.view = {
       ...entry.view,
@@ -608,26 +747,29 @@ export class ProfileStatusState {
     this.changed();
   }
 
-  refuse(connectionId: string, requestId: string, errorMessage?: string): void {
+  /** Match and clear a pending request on a protocol error frame; returns true if handled. */
+  refuse(connectionId: string, requestId: string, errorMessage?: string): boolean {
     const entry = this.entries.get(connectionId);
-    if (!entry) return;
+    if (!entry) return false;
     const text = errorMessage || 'The machine refused this request.';
 
     if (entry.listRequest?.id === requestId && entry.listRequest.epoch === entry.epoch) {
+      this.clearTimer(entry, 'list');
       entry.listRequest = null;
       entry.view = { ...entry.view, loaded: true, statusError: text };
       this.changed();
-      return;
+      return true;
     }
 
     if (
       entry.fallbackListRequest?.id === requestId &&
       entry.fallbackListRequest.epoch === entry.epoch
     ) {
+      this.clearTimer(entry, 'fallback');
       entry.fallbackListRequest = null;
       entry.view = { ...entry.view, loaded: true };
       this.changed();
-      return;
+      return true;
     }
 
     const matchedCheck = [...entry.checkRequests.entries()].find(
@@ -635,6 +777,7 @@ export class ProfileStatusState {
     );
     if (matchedCheck) {
       const [profileId] = matchedCheck;
+      this.clearTimer(entry, `check:${profileId}`);
       entry.checkRequests.delete(profileId);
       entry.view = {
         ...entry.view,
@@ -642,7 +785,7 @@ export class ProfileStatusState {
         checkErrors: { ...entry.view.checkErrors, [profileId]: text },
       };
       this.changed();
-      return;
+      return true;
     }
 
     const matchedSettings = [...entry.settingsRequests.entries()].find(
@@ -650,6 +793,7 @@ export class ProfileStatusState {
     );
     if (matchedSettings) {
       const [profileId] = matchedSettings;
+      this.clearTimer(entry, `settings:${profileId}`);
       entry.settingsRequests.delete(profileId);
       entry.view = {
         ...entry.view,
@@ -657,10 +801,11 @@ export class ProfileStatusState {
         settingsErrors: { ...entry.view.settingsErrors, [profileId]: text },
       };
       this.changed();
-      return;
+      return true;
     }
 
     if (entry.guideRequest?.id === requestId && entry.guideRequest.epoch === entry.epoch) {
+      this.clearTimer(entry, 'guide');
       const { action, profileId } = entry.guideRequest;
       entry.guideRequest = null;
       entry.view = {
@@ -673,18 +818,55 @@ export class ProfileStatusState {
         },
       };
       this.changed();
+      return true;
     }
+
+    return false;
   }
 
   private sendStatusRequest(entry: Entry): void {
     const request = createProfileStatusRequest();
-    if (!this.send(entry.view.connectionId, request)) return;
-    entry.listRequest = { id: request.id, epoch: entry.epoch };
+    if (!this.send(entry.view.connectionId, request)) {
+      entry.view = { ...entry.view, loaded: true, statusError: SEND_FAILED_MESSAGE };
+      return;
+    }
+    const { statusError: _oldErr, ...rest } = entry.view;
+    entry.view = rest;
+    const epoch = entry.epoch;
+    entry.listRequest = { id: request.id, epoch };
+    this.scheduleTimer(entry, 'list', () => {
+      if (
+        !entry.listRequest ||
+        entry.listRequest.id !== request.id ||
+        entry.listRequest.epoch !== entry.epoch
+      ) {
+        return;
+      }
+      entry.listRequest = null;
+      entry.view = { ...entry.view, loaded: true, statusError: REQUEST_TIMEOUT_MESSAGE };
+      this.changed();
+    });
   }
 
   private sendFallbackProfilesRequest(entry: Entry): void {
     const request = createSessionProfilesRequest();
-    if (!this.send(entry.view.connectionId, request)) return;
-    entry.fallbackListRequest = { id: request.id, epoch: entry.epoch };
+    if (!this.send(entry.view.connectionId, request)) {
+      entry.view = { ...entry.view, loaded: true };
+      return;
+    }
+    const epoch = entry.epoch;
+    entry.fallbackListRequest = { id: request.id, epoch };
+    this.scheduleTimer(entry, 'fallback', () => {
+      if (
+        !entry.fallbackListRequest ||
+        entry.fallbackListRequest.id !== request.id ||
+        entry.fallbackListRequest.epoch !== entry.epoch
+      ) {
+        return;
+      }
+      entry.fallbackListRequest = null;
+      entry.view = { ...entry.view, loaded: true };
+      this.changed();
+    });
   }
 }

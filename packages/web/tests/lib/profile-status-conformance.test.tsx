@@ -3,21 +3,19 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  PROFILE_EMAIL_REFUSAL,
   PROFILE_PATH_MARKER,
   PROTOCOL_VERSION,
+  createError,
   createHello,
   generateId,
   now,
 } from '@remi/shared';
-import type {
-  HelloAckMessage,
-  ProfileStatusHarness,
-  ProtocolMessage,
-} from '@remi/shared/protocol.ts';
+import type { HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WebSocketAdapter } from '../../../daemon/src/adapters/websocket-adapter.ts';
 import { createProfileStatusHandlers } from '../../../daemon/src/cli/handlers/profile-status-events.ts';
-import type { ProfileCheckScheduler } from '../../../daemon/src/profiles/check-scheduler.ts';
+import { createCheckScheduler } from '../../../daemon/src/profiles/check-scheduler.ts';
 import { currentProfilesStrict } from '../../../daemon/src/profiles/current-profiles.ts';
 import { reserveRange } from '../../../daemon/tests/session/port-test-helpers.ts';
 import { ProfilesSection } from '../../src/components/settings/ProfilesSection';
@@ -40,6 +38,7 @@ describe('profile status conformance: daemon handler over WebSocketAdapter to we
   let state: ProfileStatusState;
   let connectionId: string | null = null;
   let checkCount = 0;
+  let currentTime = Date.parse('2026-12-10T12:00:00.000Z');
   let revisions = 0;
 
   beforeAll(async () => {
@@ -86,29 +85,14 @@ expects = "subscription"
 `,
     );
 
-    const scheduler: ProfileCheckScheduler = {
-      async ensureChecked(): Promise<readonly ProfileStatusHarness[]> {
-        return [
-          {
-            harness: 'claude',
-            expects: 'subscription',
-            login: 'signed_out',
-            checkedAt: '2026-12-10T12:00:00.000Z',
-          },
-        ];
-      },
-      async check(): Promise<readonly ProfileStatusHarness[]> {
+    // Real createCheckScheduler with a deterministic probe callback (no real CLI spawned).
+    const scheduler = createCheckScheduler({
+      now: () => currentTime,
+      runCheckLogin: async () => {
         checkCount += 1;
-        return [
-          {
-            harness: 'claude',
-            expects: 'subscription',
-            login: 'signed_in',
-            checkedAt: '2026-12-10T12:05:00.000Z',
-          },
-        ];
+        return checkCount === 1 ? { login: 'signed_out' } : { login: 'signed_in' };
       },
-    };
+    });
 
     const handlers = createProfileStatusHandlers({
       profiles: () => currentProfilesStrict(configPath),
@@ -151,6 +135,11 @@ expects = "subscription"
             state.receiveSettings('studio:19200', message);
           } else if (message.type === 'profile_guide_response') {
             state.receiveGuide('studio:19200', message);
+          } else if (
+            message.type === 'error' &&
+            typeof message.details?.['requestId'] === 'string'
+          ) {
+            state.refuse('studio:19200', message.details['requestId'], message.message);
           }
         },
       },
@@ -207,7 +196,9 @@ expects = "subscription"
     expect(html).not.toContain('hidden-ops');
   });
 
-  test('Check updates the rendered row through the real daemon handler', async () => {
+  test('Check updates the rendered row through the real daemon handler and check scheduler', async () => {
+    // Advance clock past check interval so createCheckScheduler runs a fresh probe.
+    currentTime = Date.parse('2026-12-10T12:05:00.000Z');
     const before = revisions;
     state.check('studio:19200', 'work');
     await waitFor(
@@ -219,7 +210,7 @@ expects = "subscription"
           ?.profiles.find((p) => p.id === 'work')
           ?.harnesses.some((h) => h.login === 'signed_in') === true,
     );
-    expect(checkCount).toBe(1);
+    expect(checkCount).toBe(2);
     const html = renderToStaticMarkup(
       <ProfilesSection
         machines={state.views()}
@@ -255,5 +246,100 @@ expects = "subscription"
     expect(html).not.toContain(root);
     expect(html).not.toContain(PROFILE_PATH_MARKER);
     expect(html).toContain('PermissionRequest: 1');
+  });
+
+  test('profile_guide_request round-trips real commands and email refusal over the wire', async () => {
+    state.requestGuide('studio:19200', {
+      action: 'add',
+      profileId: 'personal',
+      label: 'Personal',
+      harnesses: ['claude'],
+      expects: 'subscription',
+    });
+    await waitFor(() => state.forConnection('studio:19200')?.guide?.steps !== undefined);
+
+    const htmlSteps = renderToStaticMarkup(
+      <ProfilesSection
+        machines={state.views()}
+        onCheck={() => {}}
+        onRefreshStatus={() => {}}
+        onRequestSettings={() => {}}
+        onRequestGuide={() => {}}
+        now={Date.parse('2026-12-10T12:06:00.000Z')}
+      />,
+    );
+    expect(htmlSteps).toContain('remi profile add');
+    expect(htmlSteps).toContain('Copy');
+    expect(htmlSteps).toContain('Check now');
+
+    // Request with an email label is refused by the real daemon handler.
+    state.requestGuide('studio:19200', {
+      action: 'add',
+      profileId: 'badlabel',
+      label: 'user@example.com',
+      harnesses: ['claude'],
+    });
+    await waitFor(() => state.forConnection('studio:19200')?.guide?.refused === 'label_email');
+
+    const htmlRefused = renderToStaticMarkup(
+      <ProfilesSection
+        machines={state.views()}
+        onCheck={() => {}}
+        onRefreshStatus={() => {}}
+        onRequestSettings={() => {}}
+        onRequestGuide={() => {}}
+        now={Date.parse('2026-12-10T12:06:00.000Z')}
+      />,
+    );
+    expect(htmlRefused).toContain(PROFILE_EMAIL_REFUSAL);
+  });
+
+  test('protocol error frames clear pending state via state.refuse', async () => {
+    if (!connectionId) throw new Error('missing WebSocketAdapter connection');
+    let capturedRequestId: string | null = null;
+    const errorState = new ProfileStatusState(
+      (_id, message) => {
+        capturedRequestId = message.id;
+        return true;
+      },
+      () => {},
+    );
+    errorState.hello(
+      'studio:19200',
+      {
+        type: 'hello_ack',
+        id: generateId(),
+        timestamp: now(),
+        daemonVersion: '0.9.2-test',
+        serverVersion: '0.9.2-test',
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: ['session_profiles', 'profile_status'],
+        sessionId: null,
+        machine: {
+          id: 'studio-machine',
+          name: 'Studio',
+          platform: 'darwin',
+          remiVersion: '0.9.2-test',
+          harnesses: ['claude'],
+          capabilities: ['session_profiles', 'profile_status'],
+        },
+      },
+      'Studio',
+    );
+    errorState.check('studio:19200', 'work');
+    expect(capturedRequestId).not.toBeNull();
+    const errorFrame = createError('INTERNAL_ERROR', 'Failed to check profile', {
+      requestId: capturedRequestId!,
+    });
+    const handled = errorState.refuse(
+      'studio:19200',
+      errorFrame.details?.['requestId'] as string,
+      errorFrame.message,
+    );
+    expect(handled).toBe(true);
+    expect(errorState.forConnection('studio:19200')?.checkErrors['work']).toBe(
+      'Failed to check profile',
+    );
+    expect(errorState.forConnection('studio:19200')?.pendingChecks['work']).toBeUndefined();
   });
 });

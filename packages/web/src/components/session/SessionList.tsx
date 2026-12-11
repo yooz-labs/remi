@@ -181,11 +181,6 @@ export function SessionList({
     ? selectedProfileOption.ariaLabel
     : 'Profile filter, all profiles';
 
-  const matchesProfile = (session: UISession): boolean => {
-    if (effectiveProfileFilter === 'all') return true;
-    return profileFilterKey(session.connectionId, session.profile?.id ?? 'default') === effectiveProfileFilter;
-  };
-
   const filteredActive = useMemo(
     () =>
       activeSessions.filter((s) => {
@@ -201,7 +196,14 @@ export function SessionList({
   );
 
   const filteredRecent = useMemo(
-    () => (effectiveProfileFilter === 'all' ? recentSessions : recentSessions.filter(matchesProfile)),
+    () =>
+      effectiveProfileFilter === 'all'
+        ? recentSessions
+        : recentSessions.filter(
+            (s) =>
+              profileFilterKey(s.connectionId, s.profile?.id ?? 'default') ===
+              effectiveProfileFilter,
+          ),
     [recentSessions, effectiveProfileFilter],
   );
 

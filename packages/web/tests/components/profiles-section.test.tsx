@@ -348,4 +348,54 @@ describe('ProfilesSection (P2E)', () => {
       expect(htmlRefusal).toContain(expected.replaceAll("'", '&#x27;'));
     }
   });
+
+  test('renders offline, loading, statusError/statusRefused with Try again, pending states, errors, and Dismiss', () => {
+    const htmlOfflineLoading = renderToStaticMarkup(
+      <ProfilesSection
+        machines={[
+          makeMachine({
+            connected: false,
+            loaded: true,
+            statusError: 'Request timed out.',
+            statusRefused: 'profiles_invalid',
+            pendingChecks: { work: true },
+            checkErrors: { 'other-login': 'Failed to check profile' },
+            pendingSettings: { work: true },
+            settingsErrors: { 'other-login': 'Could not read settings' },
+            guide: {
+              action: 'remove',
+              profileId: 'work',
+              steps: [{ text: 'Remove the profile.', command: "remi profile rm 'work'" }],
+            },
+          }),
+          makeMachine({
+            connectionId: 'loading:18765',
+            identity: 'loading-machine',
+            label: 'Laptop',
+            connected: true,
+            loaded: false,
+            profiles: [],
+          }),
+        ]}
+        {...noopHandlers}
+        onClearGuide={() => {}}
+        now={FIXED_NOW}
+        initialExpandedProfiles={{
+          'studio:18765:work': true,
+          'studio:18765:other-login': true,
+        }}
+      />,
+    );
+
+    expect(htmlOfflineLoading).toContain('Offline; showing the last known status.');
+    expect(htmlOfflineLoading).toContain('Loading profiles…');
+    expect(htmlOfflineLoading).toContain('Request timed out.');
+    expect(htmlOfflineLoading).toContain('Try again');
+    expect(htmlOfflineLoading).toContain('Checking…');
+    expect(htmlOfflineLoading).toContain('Failed to check profile');
+    expect(htmlOfflineLoading).toContain('Loading settings…');
+    expect(htmlOfflineLoading).toContain('Could not read settings');
+    expect(htmlOfflineLoading).toContain('Dismiss');
+    expect(htmlOfflineLoading).toContain('title="Unavailable offline"');
+  });
 });

@@ -1531,7 +1531,15 @@ function App() {
           if (message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') {
             usageRef.current?.refuse(connectionId, message.details['requestId'], message.code);
           }
-          profileStatusRef.current?.refuse(connectionId, message.details['requestId'], message.message);
+          if (
+            profileStatusRef.current?.refuse(
+              connectionId,
+              message.details['requestId'],
+              message.message,
+            )
+          ) {
+            break;
+          }
         }
         const errorText = message.message ?? 'unknown';
         // Suppress auth errors (handled by the connection manager)
@@ -2227,7 +2235,9 @@ function App() {
     }
     for (const view of profileStatusRef.current?.all() ?? []) {
       const connection = connections.find((c) => c.connectionId === view.connectionId);
-      if (!connection || connection.status !== 'connected') {
+      if (!connection) {
+        profileStatusRef.current?.forget(view.connectionId);
+      } else if (connection.status !== 'connected') {
         profileStatusRef.current?.disconnect(view.connectionId);
       }
     }
@@ -2729,15 +2739,15 @@ function App() {
   const newSessionProfileStatus = useMemo(
     () =>
       newSessionConnection
-        ? profileStatusRef.current?.forConnection(newSessionConnection.connectionId)
+        ? profileStatusRef.current?.hubForConnection(newSessionConnection.connectionId)
         : undefined,
     [newSessionConnection, profileStatusRevision],
   );
   useEffect(() => {
-    if (profileSheetState.open && newSessionConnection) {
-      profileStatusRef.current?.ensureLoaded(newSessionConnection.connectionId);
+    if (profileSheetState.open && newSessionProfileStatus) {
+      profileStatusRef.current?.ensureLoaded(newSessionProfileStatus.connectionId);
     }
-  }, [profileSheetState.open, newSessionConnection]);
+  }, [profileSheetState.open, newSessionProfileStatus]);
 
   useEffect(() => {
     const currentConnectionIds = new Set(connections.map((connection) => connection.connectionId));

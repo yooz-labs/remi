@@ -44,7 +44,7 @@ function sortProfileEntries(entries: readonly ProfileStatusEntry[]): readonly Pr
 
 function copyText(text: string): void {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text);
+    void navigator.clipboard.writeText(text).catch(() => {});
   }
 }
 
@@ -468,14 +468,34 @@ export function ProfilesSection({
                   <p className="text-xs text-[var(--color-text-muted)]">Loading profiles…</p>
                 )}
                 {machine.statusRefused && (
-                  <p role="alert" className="text-xs text-[var(--color-error)]">
-                    {formatProfileStatusRefusal(machine.statusRefused, machine.label)}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p role="alert" className="text-xs text-[var(--color-error)]">
+                      {formatProfileStatusRefusal(machine.statusRefused, machine.label)}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={!machine.connected}
+                      onClick={() => onRefreshStatus(machine.connectionId)}
+                      className="rounded border border-[var(--color-border)] px-2 py-0.5 text-xs text-[var(--color-text)] hover:bg-[var(--color-surface-light)] disabled:opacity-50"
+                    >
+                      Try again
+                    </button>
+                  </div>
                 )}
                 {machine.statusError && (
-                  <p role="alert" className="text-xs text-[var(--color-error)]">
-                    {machine.statusError}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p role="alert" className="text-xs text-[var(--color-error)]">
+                      {machine.statusError}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={!machine.connected}
+                      onClick={() => onRefreshStatus(machine.connectionId)}
+                      className="rounded border border-[var(--color-border)] px-2 py-0.5 text-xs text-[var(--color-text)] hover:bg-[var(--color-surface-light)] disabled:opacity-50"
+                    >
+                      Try again
+                    </button>
+                  </div>
                 )}
 
                 {addingMachine === machine.connectionId && (
@@ -524,8 +544,10 @@ export function ProfilesSection({
                               <button
                                 type="button"
                                 aria-expanded={isExpanded}
+                                disabled={!machine.connected && !settings}
+                                title={!machine.connected && !settings ? 'Unavailable offline' : undefined}
                                 onClick={() => toggleSettings(machine.connectionId, entry.id)}
-                                className="rounded border border-[var(--color-border)] px-2 py-0.5 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-light)]"
+                                className="rounded border border-[var(--color-border)] px-2 py-0.5 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-light)] disabled:opacity-50"
                               >
                                 {isExpanded ? 'Hide settings' : 'Settings'}
                               </button>
@@ -717,8 +739,11 @@ export function ProfilesSection({
                       type="button"
                       disabled={!machine.connected}
                       onClick={() => {
+                        const action = machine.guide?.action;
                         const targetId = machine.guide?.profileId;
                         if (
+                          action !== 'remove' &&
+                          action !== 'list' &&
                           targetId &&
                           targetId !== 'default' &&
                           machine.profiles.some((profile) => profile.id === targetId)

@@ -116,4 +116,50 @@ describe('ProfilePicker sign-in warning (P2E)', () => {
     expect(htmlAbsent).not.toContain('role="alert"');
     expect(htmlAbsent).toMatch(/<button\b(?![^>]*\sdisabled=)[^>]*>Start<\/button>/);
   });
+
+  test('keeps Start enabled when signed_in or when expects is unknown (A8)', () => {
+    const htmlSignedIn = renderPicker(makeStatusMachine('signed_in'));
+    expect(htmlSignedIn).not.toContain('role="alert"');
+    expect(htmlSignedIn).toMatch(/<button\b(?![^>]*\sdisabled=)[^>]*>Start<\/button>/);
+
+    const htmlUnknownExpects = renderPicker(
+      makeStatusMachine('signed_out', {
+        profiles: [
+          {
+            id: 'work',
+            label: 'Work',
+            isDefault: false,
+            selectable: true,
+            harnesses: [
+              {
+                harness: 'claude',
+                expects: 'gateway_key',
+                login: 'signed_out',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(htmlUnknownExpects).not.toContain('role="alert"');
+    expect(htmlUnknownExpects).toMatch(/<button\b(?![^>]*\sdisabled=)[^>]*>Start<\/button>/);
+  });
+
+  test('warns and disables Start for a preselected default profile even when selectedProfile is null', () => {
+    const html = renderToStaticMarkup(
+      <ProfilePicker
+        directory="/tmp/project"
+        lookup={makeLookup()}
+        selectedProfile={null}
+        creating={false}
+        error={null}
+        profileStatusMachine={makeStatusMachine('signed_out')}
+        onSelectProfile={() => {}}
+        onStart={() => {}}
+      />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('Settings &gt; Profiles');
+    expect(html).toMatch(/<button\b[^>]*disabled=""[^>]*>Start<\/button>/);
+  });
 });

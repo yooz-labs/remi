@@ -202,9 +202,10 @@ describe('SessionList profile filter chip (P2E)', () => {
         initialShowRecent
       />,
     );
-    // Attention banner still reflects both asking sessions across all profiles.
+    // Attention banner still reflects both asking sessions across all profiles, and unread badge stays intact.
     expect(htmlWorkAll).toContain('2 agents need you');
     expect(htmlWorkAll).toContain('Work asking');
+    expect(htmlWorkAll).toContain('>3</span>');
     expect(htmlWorkAll).toContain('Work working');
     expect(htmlWorkAll).not.toContain('Personal asking');
     expect(htmlWorkAll).toContain('Recent (1)');
