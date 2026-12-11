@@ -195,6 +195,17 @@ struct LosslessReconnectTests {
         }
     }
 
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
     @Test func retireForegroundCancelsTimersSettlesPendingAnswersAndPreservesTranscripts() async throws {
         let socket = try listener()
         defer { Darwin.close(socket.0) }
@@ -347,7 +358,8 @@ struct LosslessReconnectTests {
         store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "one-updated")), from: route, generation: secondGeneration)
         store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "two-updated")), from: route, generation: secondGeneration)
 
-        try await Task.sleep(for: .milliseconds(160))
+        let timedOut = await waitUntil { !store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: sid) }
+        #expect(timedOut)
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: sid))
         #expect(store.transcriptsBySession[key]?.map(\.entryUuid) == ["u1", "u2", "u3"])
         #expect(store.transcriptsBySession[key]?.map(\.content) == ["one-updated", "two-updated", "three"])
@@ -379,7 +391,9 @@ struct LosslessReconnectTests {
         #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "empty-live"))
         #expect(store.transcriptsBySession[emptyKey] == nil)
         #expect(!store.ensureTranscript(machineID: fixture.ids.a, sessionId: "empty-live"))
-        try await Task.sleep(for: .milliseconds(30))
+        // Trigger an explicit reload on `sid` and wait for it so any async send tasks flush without fixed sleep.
+        _ = store.loadTranscript(machineID: fixture.ids.a, sessionId: sid)
+        await waitForRecorder(recorder, count: 6)
         #expect(recorder.recorded.filter { $0 == "empty-live" }.count == 1)
     }
 
@@ -534,9 +548,9 @@ struct LosslessReconnectTests {
         let recorder = SendRecorder()
         store.ownedTranscriptSend = { recorder.record($0.sessionId) }
 
-        // Let RemiConnection's initial async .connecting state settle before admitting hello.
-        try await Task.sleep(for: .milliseconds(30))
         let route = fixture.routes[0]
+        // Replace generation so the initial socket's async .connecting state cannot race .hello.
+        store.ownedReplaceConnectionGeneration(route)
         let generation = try #require(store.connectionGenerations[route])
         store.receive(.hello(try helloAck(), authorityPublicKey: nil), from: route, generation: generation)
         let total = MachineStore.warmTranscriptLimit + 6
@@ -554,11 +568,12 @@ struct LosslessReconnectTests {
 
         store.warmActiveTranscripts()
         await waitForRecorder(recorder, count: MachineStore.warmTranscriptLimit)
-        try await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
 
         #expect(recorder.recorded.count == MachineStore.warmTranscriptLimit)
         #expect(recorder.recorded.first == "warm-28")
         #expect(store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "warm-28"))
+        #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "warm-23"))
 
         // Reconnect and prioritize a subagent conversation view on warm-28 as well.
         store.ownedReplaceConnectionGeneration(route)
@@ -585,13 +600,32 @@ struct LosslessReconnectTests {
         let beforeSubagentBatch = recorder.recorded.count
         store.warmActiveTranscripts()
         await waitForRecorder(recorder, count: beforeSubagentBatch + MachineStore.warmTranscriptLimit)
-        try await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
 
         let secondBatch = Array(recorder.recorded.dropFirst(beforeSubagentBatch))
         #expect(secondBatch.count == MachineStore.warmTranscriptLimit)
         #expect(secondBatch.prefix(2) == ["agent-open", "warm-28"])
         #expect(store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "agent-open"))
         #expect(store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "warm-28"))
+
+        // After transcriptComplete, repeated warmActiveTranscripts() on the same generation
+        // must NOT re-request non-live prioritized subagent targets.
+        store.receive(.transcriptComplete(try complete(sessionID: "agent-open")), from: route, generation: nextGeneration)
+        store.receive(.transcriptComplete(try complete(sessionID: "warm-28")), from: route, generation: nextGeneration)
+        #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "agent-open"))
+        #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "warm-28"))
+
+        let beforePostComplete = recorder.recorded.count
+        store.warmActiveTranscripts()
+        // The 7 remaining unloaded live sessions (warm-22..warm-27, warm-29) fire below;
+        // waiting for them proves any prioritized re-send would also have fired.
+        await waitForRecorder(recorder, count: beforePostComplete + 7)
+        let postCompleteBatch = Array(recorder.recorded.dropFirst(beforePostComplete))
+        #expect(postCompleteBatch.count == 7)
+        #expect(!postCompleteBatch.contains("agent-open"))
+        #expect(!postCompleteBatch.contains("warm-28"))
+        #expect(recorder.recorded.filter { $0 == "agent-open" }.count == 1)
+        #expect(recorder.recorded.filter { $0 == "warm-28" }.count == 2)
 
         // Navigating away clears priority so default round-robin order resumes.
         shell.select(.board)
@@ -606,6 +640,190 @@ struct LosslessReconnectTests {
         let thirdBatch = Array(recorder.recorded.dropFirst(beforeThirdBatch))
         #expect(thirdBatch.first == "warm-0")
         #expect(!thirdBatch.contains("warm-28"))
+    }
+
+    @Test func loadTranscriptAndRetireProfileConnectionsSettleInFlightStagingAndTimers() throws {
+        let localSocket = try listener()
+        let tailscaleSocket = try listener()
+        defer {
+            Darwin.close(localSocket.0)
+            Darwin.close(tailscaleSocket.0)
+        }
+        let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let machineID = try MachineIdentityVerifier.machineID(forPublicKey: key)
+        let local = MachineEndpoint(host: "127.0.0.1", port: localSocket.1)
+        let tailscale = MachineEndpoint(host: "100.64.0.18", port: tailscaleSocket.1)
+        let profile = MachineRouteProfile(
+            machineID: machineID,
+            routes: [local, tailscale],
+            connectionPreference: .automatic,
+            machinePublicKey: RelayCrypto.b64(key)
+        )
+        let store = MachineStore(profiles: [profile], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.ownedTranscriptSend = { _ in }
+        store.start()
+        defer { store.stop() }
+
+        let root = try #require(store.machines.first?.endpoint)
+        let gen = try #require(store.connectionGenerations[root])
+        let sid = "session-retire-profile"
+        store.receive(.connected(sessionId: nil), from: root, generation: gen)
+        store.receive(.hello(try helloAck(), authorityPublicKey: key), from: root, generation: gen)
+        store.receive(.sessions(try listResponse(ids: [sid])), from: root, generation: gen)
+
+        let storeMachineID = try #require(store.machines.first?.id)
+        let sessionKey = MachineSessionKey(machineID: storeMachineID, sessionID: sid)
+        store.loadTranscript(machineID: storeMachineID, sessionId: sid)
+        store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "v1")), from: root, generation: gen)
+        store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "v2")), from: root, generation: gen)
+        store.receive(.transcript(try entry(sessionID: sid, id: "u3", text: "v3")), from: root, generation: gen)
+        store.receive(.transcriptComplete(try complete(sessionID: sid)), from: root, generation: gen)
+        #expect(store.transcriptsBySession[sessionKey]?.map(\.entryUuid) == ["u1", "u2", "u3"])
+
+        // Starting a new load while an earlier load has staged entries must reconcile staged entries
+        // cleanly and clear transcriptStaging before the new request begins.
+        store.loadTranscript(machineID: storeMachineID, sessionId: sid)
+        store.receive(.transcript(try entry(sessionID: sid, id: "u1", text: "v1-staged")), from: root, generation: gen)
+        #expect(store.hasStagedTranscript(for: sessionKey))
+        let secondReq = try #require(store.loadTranscript(machineID: storeMachineID, sessionId: sid))
+        #expect(!store.hasStagedTranscript(for: sessionKey))
+        #expect(store.isLoadingTranscript(machineID: storeMachineID, sessionID: sid))
+        #expect(store.ownedTranscriptLoadTimerCount == 1)
+        #expect(store.ownedTranscriptKeyByRequestCount == 1)
+        #expect(store.transcriptsBySession[sessionKey]?.map(\.entryUuid) == ["u1", "u2", "u3"])
+        #expect(store.transcriptsBySession[sessionKey]?.map(\.content) == ["v1-staged", "v2", "v3"])
+
+        // Stage another prefix under secondReq, then retire profile connections via policy change.
+        store.receive(.transcript(try entry(sessionID: sid, id: "u2", text: "v2-staged")), from: root, generation: gen)
+        #expect(store.hasStagedTranscript(for: sessionKey))
+        _ = secondReq
+        store.setConnectionPreference(.tailscaleOnly, for: root)
+
+        #expect(store.ownedTranscriptLoadTimerCount == 0)
+        #expect(store.ownedTranscriptKeyByRequestCount == 0)
+        #expect(!store.isLoadingTranscript(machineID: storeMachineID, sessionID: sid))
+        #expect(!store.hasStagedTranscript(for: sessionKey))
+        #expect(store.ownedTranscriptLoadStartedOnCount == 0)
+        #expect(store.ownedTranscriptLoadedOnCount == 0)
+        #expect(store.transcriptsBySession[sessionKey]?.map(\.entryUuid) == ["u1", "u2", "u3"])
+        #expect(store.transcriptsBySession[sessionKey]?.map(\.content) == ["v1-staged", "v2-staged", "v3"])
+    }
+
+    @Test func prioritizeTranscriptIsolatesIdenticalSessionIDAcrossMachines() async throws {
+        let fixture = try SessionAddressingTests().twoMachines()
+        defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }
+        let store = fixture.store
+        let recorder = SendRecorder()
+        store.ownedTranscriptSend = { recorder.record($0.sessionId) }
+
+        let routeA = fixture.routes[0]
+        let routeB = fixture.routes[1]
+        store.ownedReplaceConnectionGeneration(routeA)
+        store.ownedReplaceConnectionGeneration(routeB)
+        let genA = try #require(store.connectionGenerations[routeA])
+        let genB = try #require(store.connectionGenerations[routeB])
+        store.receive(.hello(try helloAck(), authorityPublicKey: nil), from: routeA, generation: genA)
+        store.receive(.hello(try helloAck(), authorityPublicKey: nil), from: routeB, generation: genB)
+
+        let total = MachineStore.warmTranscriptLimit + 6
+        let sharedIDs = (0..<total).map { "shared-\($0)" }
+        store.receive(.sessions(try listResponse(ids: sharedIDs)), from: routeA, generation: genA)
+        store.receive(.sessions(try listResponse(ids: sharedIDs)), from: routeB, generation: genB)
+
+        store.prioritizeTranscript(machineID: fixture.ids.b, sessionID: "shared-28")
+        store.warmActiveTranscripts()
+        await waitForRecorder(recorder, count: MachineStore.warmTranscriptLimit)
+        await Task.yield()
+
+        #expect(store.isLoadingTranscript(machineID: fixture.ids.b, sessionID: "shared-28"))
+        #expect(!store.isLoadingTranscript(machineID: fixture.ids.a, sessionID: "shared-28"))
+        #expect(recorder.recorded.filter { $0 == "shared-28" }.count == 1)
+    }
+
+    @Test func consolidateRouteClearsOrIgnoresDisallowedLastHealthyRouteID() throws {
+        let localSocket = try listener()
+        let tailscaleSocket = try listener()
+        defer {
+            Darwin.close(localSocket.0)
+            Darwin.close(tailscaleSocket.0)
+        }
+        let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let machineID = try MachineIdentityVerifier.machineID(forPublicKey: key)
+        let descriptor: [String: Any] = [
+            "id": machineID,
+            "name": "Consolidated Hub",
+            "platform": "darwin",
+            "remiVersion": "0.9.0",
+            "harnesses": ["claude"],
+            "capabilities": [],
+        ]
+
+        // 1. Target has lastHealthyRouteID = local with .automatic; source consolidates with .tailscaleOnly,
+        // so target's policy narrows and consolidateRoute clears the now-disallowed local lastHealthyRouteID.
+        do {
+            let local = MachineEndpoint(host: "127.0.0.1", port: localSocket.1)
+            let tailscale = MachineEndpoint(host: "100.64.0.21", port: tailscaleSocket.1)
+            let profileA = MachineRouteProfile(
+                machineID: machineID,
+                routes: [local],
+                connectionPreference: .automatic,
+                machinePublicKey: RelayCrypto.b64(key)
+            )
+            let profileB = MachineRouteProfile(
+                machineID: machineID,
+                routes: [tailscale],
+                connectionPreference: .tailscaleOnly,
+                machinePublicKey: RelayCrypto.b64(key)
+            )
+            let store = MachineStore(profiles: [profileA, profileB], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+            store.start()
+            defer { store.stop() }
+
+            let routeA = store.machines[0].endpoint
+            let routeB = store.machines[1].endpoint
+            let genA = try #require(store.connectionGenerations[routeA])
+            let genB = try #require(store.connectionGenerations[routeB])
+            store.receive(.hello(try helloAck(), authorityPublicKey: key), from: routeA, generation: genA)
+            #expect(store.machines[0].lastHealthyRouteID == local.id)
+
+            // Sessions message carrying machine descriptor triggers consolidateRoute before routeDidConnect on routeB.
+            store.receive(.sessions(try listResponse(ids: [], machine: descriptor)), from: routeB, generation: genB)
+            #expect(store.machines.count == 1)
+            #expect(store.machines[0].connectionPreference == .tailscaleOnly)
+            #expect(store.machines[0].lastHealthyRouteID == nil)
+        }
+
+        // 2. Target has .localOnly; source connects on tailscale (lastHealthyRouteID = tailscale) and consolidates.
+        // Target must NOT inherit source's disallowed tailscale lastHealthyRouteID.
+        do {
+            let local = MachineEndpoint(host: "127.0.0.1", port: localSocket.1)
+            let tailscale = MachineEndpoint(host: "100.64.0.22", port: tailscaleSocket.1)
+            let profileA = MachineRouteProfile(
+                machineID: machineID,
+                routes: [local],
+                connectionPreference: .localOnly,
+                machinePublicKey: RelayCrypto.b64(key)
+            )
+            let profileB = MachineRouteProfile(
+                machineID: machineID,
+                routes: [tailscale],
+                connectionPreference: .automatic,
+                machinePublicKey: RelayCrypto.b64(key)
+            )
+            let store = MachineStore(profiles: [profileA, profileB], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+            store.start()
+            defer { store.stop() }
+
+            let routeB = store.machines[1].endpoint
+            let genB = try #require(store.connectionGenerations[routeB])
+            store.receive(.hello(try helloAck(), authorityPublicKey: key), from: routeB, generation: genB)
+            #expect(store.machines[1].lastHealthyRouteID == tailscale.id)
+
+            store.receive(.sessions(try listResponse(ids: [], machine: descriptor)), from: routeB, generation: genB)
+            #expect(store.machines.count == 1)
+            #expect(store.machines[0].connectionPreference == .localOnly)
+            #expect(store.machines[0].lastHealthyRouteID == nil)
+        }
     }
 
     @Test func reconnectReconcilesSessionViewsQuestionSnapshotAndOutgoing() async throws {

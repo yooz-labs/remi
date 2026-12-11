@@ -707,6 +707,9 @@ public final class MachineStore {
     @ObservationIgnored private var transcriptLoadStartedOn: [MachineSessionKey: UUID] = [:]
     /// Open session (and optional subagent view) placed at the head of `warmActiveTranscripts`.
     @ObservationIgnored private var prioritizedTranscripts: [(machineID: String, sessionID: String)] = []
+    /// Prioritized `(key, generation)` pairs already warmed under the current priority selection,
+    /// so non-live targets (subagent or ended sessions) do not re-fire on unrelated updates.
+    @ObservationIgnored private var warmedPrioritizedTargets: [MachineSessionKey: UUID] = [:]
     /// How long a load may run without a completion; tests shorten it.
     @ObservationIgnored var transcriptLoadTimeoutOverride: Duration?
     @ObservationIgnored var sessionByKillRequest: [String: MachineSessionKey] = [:]
@@ -1520,6 +1523,18 @@ public final class MachineStore {
         for (requestID, attempt) in Array(resumeAttemptsByRequest) where roots.contains(attempt.parent) {
             finishResume(requestID: requestID, error: reason)
         }
+        let machineID = machines[index].id
+        var affectedKeys = Set(routeBySession.filter { retiredSet.contains($0.value) }.keys)
+        affectedKeys.formUnion(transcriptsLoading.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptStaging.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptLoadTimers.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptLoadStartedOn.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptKeyByRequest.values.filter { $0.machineID == machineID })
+        for key in affectedKeys {
+            finishTranscriptLoad(key)
+            transcriptLoadedOn[key] = nil
+            warmedPrioritizedTargets[key] = nil
+        }
         routeBySession = routeBySession.filter { !retiredSet.contains($0.value) }
         transcriptRouteGenerations = transcriptRouteGenerations.filter { routeBySession[$0.key] != nil }
         for route in retired {
@@ -1634,6 +1649,7 @@ public final class MachineStore {
         chatAcceptanceGenerations.removeAll()
         routeBySession.removeAll()
         transcriptRouteGenerations.removeAll()
+        warmedPrioritizedTargets.removeAll()
         relayPairingContexts.removeAll()
         connections.removeAll()
         parentByConnection.removeAll()
@@ -2031,6 +2047,8 @@ public final class MachineStore {
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptStaging = transcriptStaging.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptLoadedOn = transcriptLoadedOn.filter { !keyMachineIDs.contains($0.key.machineID) }
+        warmedPrioritizedTargets = warmedPrioritizedTargets.filter { !keyMachineIDs.contains($0.key.machineID) }
+        prioritizedTranscripts.removeAll { keyMachineIDs.contains($0.machineID) }
         sessionViewsBySession = sessionViewsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
@@ -2159,6 +2177,9 @@ public final class MachineStore {
     public func loadTranscript(machineID: String, sessionId: String) -> String? {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
         guard let connection = connection(for: key) else { return nil }
+        if transcriptsLoading.contains(key) || transcriptStaging[key] != nil {
+            finishTranscriptLoad(key)
+        }
         let request = TranscriptLoadRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
@@ -2269,10 +2290,12 @@ public final class MachineStore {
         }
         prioritized.append((machineID: machineID, sessionID: sessionID))
         prioritizedTranscripts = prioritized
+        warmedPrioritizedTargets.removeAll()
     }
 
     public func clearPrioritizedTranscript() {
         prioritizedTranscripts.removeAll()
+        warmedPrioritizedTargets.removeAll()
     }
 
     /// Loads the transcript of live sessions on connected machines that are not loaded yet, in
@@ -2289,7 +2312,15 @@ public final class MachineStore {
             guard started < Self.warmTranscriptLimit else { return }
             let key = sessionKey(machineID: target.machineID, sessionID: target.sessionID)
             guard machines.first(where: { $0.id == key.machineID })?.status == .connected else { continue }
-            if ensureTranscript(machineID: key.machineID, sessionId: key.sessionID) { started += 1 }
+            guard let route = routeBySession[key], let generation = connectionGenerations[route] else { continue }
+            if warmedPrioritizedTargets[key] == generation { continue }
+            if ensureTranscript(machineID: key.machineID, sessionId: key.sessionID) {
+                warmedPrioritizedTargets[key] = generation
+                started += 1
+            } else if (transcriptsLoading.contains(key) && transcriptLoadStartedOn[key] == generation)
+                        || transcriptLoadedOn[key] == generation {
+                warmedPrioritizedTargets[key] = generation
+            }
         }
         for (machineID, sessionID) in Self.warmOrder(lists) {
             guard started < Self.warmTranscriptLimit else { return }
