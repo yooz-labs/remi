@@ -47,7 +47,8 @@ import type { Subcommand } from './arg-parser.ts';
 
 /** `~/.remi/config.toml`, or the real path under `REMI_HOME` (#1126). */
 const CONFIG_HINT = configPathForDisplay();
-export const PROFILE_USAGE = 'Usage: remi profile ls | add <id> | show <id> | login <id>';
+export const PROFILE_USAGE =
+  'Usage: remi profile ls | add <id> | show <id> | login <id> | rename <id> | remove <id> | remote <id>';
 
 const commandHelp: Record<Subcommand, string[]> = {
   profile: [
@@ -58,6 +59,9 @@ const commandHelp: Record<Subcommand, string[]> = {
     entry('remi profile add <id> [--label <text>] [--claude] [--codex] [--fresh]', 'Add a profile'),
     entry('remi profile show <id>', 'Show a profile and warnings'),
     entry('remi profile login <id>', 'Sign in interactively'),
+    entry('remi profile rename <id> --label <text>', 'Rename a profile label'),
+    entry('remi profile remove <id>', 'Remove a profile from config.toml'),
+    entry('remi profile remote <id> hidden|visible|selectable', 'Set device visibility'),
     '',
     bold('Options:'),
     entry('--claude, --codex', 'Select harnesses to add and share built-in setup'),
@@ -492,7 +496,7 @@ export function formatHelp(version: string): string {
     entry('remi --sessions exited', 'List exited sessions only'),
     '',
     bold('Configuration:'),
-    entry('remi profile ls|add|show|login', 'Manage account profiles'),
+    entry('remi profile ls|add|show|login|rename|remove|remote', 'Manage account profiles'),
     entry('remi config', 'Show effective configuration'),
     entry('remi config init', 'Create default config file'),
     entry('remi reload', 'Hot-reload config on running daemons'),

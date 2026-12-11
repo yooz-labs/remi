@@ -1,0 +1,35 @@
+{
+  "type": "profile_status_response",
+  "id": "ba3a84a9-9c80-4325-86fe-a33ba097b6b6",
+  "timestamp": "2026-12-10T23:38:19.123Z",
+  "requestId": "fixture-request-id",
+  "profiles": [
+    {
+      "id": "default",
+      "label": "Default sign-in",
+      "isDefault": false,
+      "selectable": true,
+      "harnesses": []
+    },
+    {
+      "id": "work",
+      "label": "Work",
+      "isDefault": true,
+      "selectable": true,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "subscription",
+          "login": "signed_in",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        },
+        {
+          "harness": "codex",
+          "expects": "subscription",
+          "login": "signed_in",
+          "checkedAt": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    }
+  ]
+}

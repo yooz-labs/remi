@@ -1,0 +1,29 @@
+{
+  "type": "profile_status_response",
+  "id": "85f9a979-dc03-4538-b680-119331ff18d2",
+  "timestamp": "2026-12-10T23:38:19.134Z",
+  "requestId": "fixture-request-id",
+  "profiles": [
+    {
+      "id": "default",
+      "label": "Default sign-in",
+      "isDefault": true,
+      "selectable": true,
+      "harnesses": []
+    },
+    {
+      "id": "gateway",
+      "label": "Gateway",
+      "isDefault": false,
+      "selectable": true,
+      "harnesses": [
+        {
+          "harness": "claude",
+          "expects": "gateway_key",
+          "login": "unknown",
+          "reason": "not_checked"
+        }
+      ]
+    }
+  ]
+}

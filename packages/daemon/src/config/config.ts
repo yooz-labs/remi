@@ -10,8 +10,12 @@ import * as path from 'node:path';
 import { DAEMON_BASE_PORT, DAEMON_PORT_RANGE, errorToString } from '@remi/shared';
 import { parse as parseToml } from 'smol-toml';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
-import { parseProfiles } from '../profiles/profile-config.ts';
-import type { Profiles } from '../profiles/profile-config.ts';
+import {
+  type Profiles,
+  parseProfiles,
+  profileCheckIntervalSeconds,
+  profileCheckTimeoutSeconds,
+} from '../profiles/profile-config.ts';
 import { remiHome } from './remi-home.ts';
 
 const REMI_DIR = remiHome();
@@ -1045,9 +1049,12 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[profiles]');
   if ('error' in config.profiles) lines.push(`  ${config.profiles.error}`);
-  else
+  else {
+    lines.push(`  check_interval_seconds = ${profileCheckIntervalSeconds(config.profiles)}`);
+    lines.push(`  check_timeout_seconds = ${profileCheckTimeoutSeconds(config.profiles)}`);
     for (const [id, profile] of Object.entries(config.profiles.entries))
       lines.push(`  ${id}  ${profile.label}`);
+  }
   lines.push('');
   lines.push('[harness]');
   lines.push(`  default = "${config.harness.default}"`);

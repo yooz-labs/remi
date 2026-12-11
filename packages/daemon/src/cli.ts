@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.2-dev.11'; // REMI_COMPILED_VERSION
+      return '0.9.2-dev.13'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.2-dev.11'; // REMI_COMPILED_VERSION
+    return '0.9.2-dev.13'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -156,7 +156,7 @@ import {
   removedAutoApproveEnvVars,
 } from './cli/auto-approve-removal.ts';
 import { detectAutostartState } from './cli/autostart-state.ts';
-import { DAEMON_CAPABILITIES } from './cli/capabilities.ts';
+import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from './cli/capabilities.ts';
 import { runConfigCommand } from './cli/cmd-config.ts';
 import { runMigratePermissionsCommand } from './cli/cmd-migrate-permissions.ts';
 import { runReloadCommand } from './cli/cmd-reload.ts';
@@ -180,6 +180,7 @@ import {
   gateAnswerDeps,
   trackerScreenDeps,
 } from './cli/handlers/input-events.ts';
+import { createProfileStatusHandlers } from './cli/handlers/profile-status-events.ts';
 import { createProfileUsageHandlers } from './cli/handlers/profile-usage-events.ts';
 import { promptUpDeps } from './cli/handlers/prompt-up.ts';
 import { createRecentRepositoriesHandlers } from './cli/handlers/recent-repositories-events.ts';
@@ -443,8 +444,9 @@ if (
   (parsedArgs.subcommand === undefined ||
     parsedArgs.subcommand === 'serve' ||
     parsedArgs.subcommand === 'config')
-)
-  process.stderr.write(`${remiConfig.profiles.notices[0]}\n`);
+) {
+  for (const notice of remiConfig.profiles.notices) process.stderr.write(`${notice}\n`);
+}
 
 if (parsedArgs.subcommand === 'profile') {
   process.exit(await runProfileCommand(parsedArgs.subcommandArgs, remiConfig.profiles));
@@ -1114,7 +1116,11 @@ import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
 import { checkLogin } from './profiles/login-check.ts';
-import type { Profile, Profiles } from './profiles/profile-config.ts';
+import {
+  type Profile,
+  type Profiles,
+  profileCheckTimeoutSeconds,
+} from './profiles/profile-config.ts';
 import { profileLaunchEnvironment } from './profiles/profile-env.ts';
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -1267,6 +1273,7 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
       expects: spec.expects,
       env: launchEnvironment,
       cwd: process.cwd(),
+      timeoutMs: profileCheckTimeoutSeconds(remiConfig.profiles) * 1000,
       log,
     });
     if (status.login === 'signed_out')
@@ -1489,6 +1496,7 @@ const capabilitiesForConnection = (
   options?: { terminalView?: boolean },
 ): readonly string[] => [
   ...DAEMON_CAPABILITIES,
+  ...(serveMode ? HUB_CAPABILITIES : []),
   ...(fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
   ...(browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
   ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
@@ -3487,6 +3495,16 @@ const sessionProfilesHandlers = createSessionProfilesHandlers({
   remiProfileEnv,
   send: sendToConnection,
 });
+const profileStatusHandlers = serveMode
+  ? createProfileStatusHandlers({
+      profiles: remotePolicy.profiles,
+      remiProfileEnv,
+      liveRegistry: liveSessionsRegistry,
+      sessionStore,
+      send: sendToConnection,
+      log: logError,
+    })
+  : undefined;
 
 function inPolicyScope<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
   return (...args) => remotePolicy.run(() => fn(...args));
@@ -3612,6 +3630,12 @@ let sharedEvents = {
   ),
   onSessionHistoryRequest: inPolicyScope(trivialHandlers.onSessionHistoryRequest),
   onSessionProfilesRequest: inPolicyScope(sessionProfilesHandlers.onSessionProfilesRequest),
+  ...(profileStatusHandlers && {
+    onProfileStatusRequest: inPolicyScope(profileStatusHandlers.onProfileStatusRequest),
+    onProfileCheckRequest: inPolicyScope(profileStatusHandlers.onProfileCheckRequest),
+    onProfileSettingsRequest: inPolicyScope(profileStatusHandlers.onProfileSettingsRequest),
+    onProfileGuideRequest: inPolicyScope(profileStatusHandlers.onProfileGuideRequest),
+  }),
   onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),
   onResumeSessionRequest: inPolicyScope(resumeSessionHandlers.onResumeSessionRequest),
   // Expose the shared answer core under the adapter's relay event name (#575,
@@ -3673,7 +3697,7 @@ function machineDescriptor(): MachineDescriptor | undefined {
     platform: process.platform,
     remiVersion: REMI_VERSION,
     harnesses: harnessRegistry.available(),
-    capabilities: DAEMON_CAPABILITIES,
+    capabilities: [...DAEMON_CAPABILITIES, ...(serveMode ? HUB_CAPABILITIES : [])],
   };
 }
 const relayTrust = new IdentityStore();

@@ -1,0 +1,24 @@
+{
+  "type": "profile_guide_response",
+  "id": "b8878e22-eb92-475a-bc68-75b731818ec6",
+  "timestamp": "2026-12-10T23:38:19.124Z",
+  "requestId": "fixture-request-id",
+  "steps": [
+    {
+      "text": "Add profile work.",
+      "command": "remi profile add work --label Work --claude"
+    },
+    {
+      "text": "Sign in to Claude Code for profile work.",
+      "command": "remi profile login work --harness claude"
+    },
+    {
+      "text": "Allow devices to start sessions in profile work.",
+      "command": "remi profile remote work selectable"
+    },
+    {
+      "text": "Verify the profile and its sign-in status.",
+      "command": "remi profile ls"
+    }
+  ]
+}
