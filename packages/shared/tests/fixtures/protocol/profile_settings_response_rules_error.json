@@ -1,0 +1,27 @@
+{
+  "type": "profile_settings_response",
+  "id": "f7e5f29d-768e-4e49-a943-7bed8a853a6a",
+  "timestamp": "2026-12-10T23:38:19.134Z",
+  "requestId": "fixture-request-id",
+  "profileId": "work",
+  "harnesses": [
+    {
+      "harness": "claude",
+      "expects": "subscription"
+    },
+    {
+      "harness": "codex",
+      "expects": "subscription"
+    }
+  ],
+  "args": [],
+  "envCount": 0,
+  "folderCount": 0,
+  "isMachineDefault": false,
+  "visible": true,
+  "selectable": false,
+  "rulesError": {
+    "claude": "invalid",
+    "codex": "missing"
+  }
+}

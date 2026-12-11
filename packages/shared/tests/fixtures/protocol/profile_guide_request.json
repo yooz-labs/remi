@@ -1,0 +1,10 @@
+{
+  "type": "profile_guide_request",
+  "id": "0431599b-71f8-4ca8-9ab2-edabab5ea989",
+  "timestamp": "2026-12-10T23:38:19.124Z",
+  "action": "add",
+  "profileId": "work",
+  "label": "Work",
+  "harnesses": ["claude"],
+  "expects": "subscription"
+}
