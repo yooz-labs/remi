@@ -1134,6 +1134,7 @@ export interface ProfileUsageWindow {
   readonly id: string;
   readonly lengthMinutes?: number;
   readonly usedPercent?: number;
+  /** Unix epoch seconds (matching daemon producers, usage warnings, and protocol fixtures); `observedAt` is Unix ms. */
   readonly resetsAt?: number;
   readonly source: 'claude' | 'codex';
   readonly observedAt: number;
