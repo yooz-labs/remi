@@ -150,6 +150,12 @@ struct PhoneLiveRootView: View {
         .onChange(of: store.machines.map { "\($0.id)|\($0.status)|\($0.activeSessions.map(\.sessionId))" }, initial: true) { _, _ in
             store.warmActiveTranscripts()
         }
+        .onChange(of: store.transcriptRouteGenerations) { _, _ in
+            store.warmActiveTranscripts()
+        }
+        .onChange(of: shell.destination, initial: true) { _, destination in
+            prioritizeDestination(destination)
+        }
         .onChange(of: store.machines.map(\.id), initial: true) { _, ids in
             shell.machinesChanged(ids: ids)
         }
@@ -506,14 +512,49 @@ struct PhoneLiveRootView: View {
         PhoneSessionRoute(machineKey: session.machineID, sessionID: session.id)
     }
 
+    private func prioritizeDestination(_ destination: PhoneShellDestination) {
+        switch destination {
+        case .session(let route):
+            let restoredViewID = sessionViewStates.state(
+                for: RemiSessionKey(machineID: route.machineKey, sessionID: route.sessionID)
+            ).selectedViewID
+            let conversationID = route.conversationID ?? (restoredViewID.isEmpty ? nil : restoredViewID)
+            store.prioritizeTranscript(
+                machineID: route.machineKey,
+                sessionID: route.sessionID,
+                conversationID: conversationID
+            )
+        case .board, .inbox:
+            store.clearPrioritizedTranscript()
+        }
+    }
+
     private func selectSession(_ session: RemiSessionSummary) {
+        let restoredViewID = sessionViewStates.state(for: session.key).selectedViewID
+        let conversationID = restoredViewID.isEmpty ? nil : restoredViewID
+        store.prioritizeTranscript(
+            machineID: session.machineID,
+            sessionID: session.id,
+            conversationID: conversationID
+        )
         store.ensureTranscript(machineID: session.machineID, sessionId: session.id)
+        if let conversationID {
+            store.ensureTranscript(machineID: session.machineID, sessionId: conversationID)
+        }
         shell.selectSession(machineKey: session.machineID, sessionID: session.id)
     }
 
     /// Navigates to the conversation of `target` and focuses its question. It never answers.
     private func openQuestionSession(_ target: RemiInboxPresentation.OpenTarget, questionID: String) {
+        store.prioritizeTranscript(
+            machineID: target.machineID,
+            sessionID: target.sessionID,
+            conversationID: target.conversationID
+        )
         store.ensureTranscript(machineID: target.machineID, sessionId: target.sessionID)
+        if let conversationID = target.conversationID, conversationID != target.sessionID {
+            store.ensureTranscript(machineID: target.machineID, sessionId: conversationID)
+        }
         // Opening a subagent conversation of the session already on screen changes the
         // route's conversation id on purpose (the screen must show that conversation); the
         // same route is a no-op.
@@ -1034,7 +1075,14 @@ struct PhoneLiveRootView: View {
             initialConversationID: route.conversationID,
             initialQuestionID: focus,
             transcriptForView: { transcript(machineID: session.machineID, sessionID: $0) },
-            onSelectView: { store.ensureTranscript(machineID: session.machineID, sessionId: $0) },
+            onSelectView: { viewID in
+                store.prioritizeTranscript(
+                    machineID: session.machineID,
+                    sessionID: session.id,
+                    conversationID: viewID == session.id ? nil : viewID
+                )
+                store.ensureTranscript(machineID: session.machineID, sessionId: viewID)
+            },
             onAnswer: { answer(machineID: session.machineID, sessionId: session.id, questionId: $0, value: $1) },
             onSubmit: { submit(machineID: session.machineID, sessionId: session.id, questionId: $0, values: $1) },
             onCancel: { cancel(machineID: session.machineID, sessionId: session.id, questionId: $0) },
@@ -1054,12 +1102,33 @@ struct PhoneLiveRootView: View {
         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: route.conversationID ?? session.id)) {
             store.ensureTranscript(machineID: session.machineID, sessionId: route.conversationID ?? session.id)
         }
+        .task(id: activeSubagentGeneration(for: session, route: route)) {
+            if let conversationID = activeConversationID(for: session, route: route),
+               conversationID != (route.conversationID ?? session.id) {
+                store.ensureTranscript(machineID: session.machineID, sessionId: conversationID)
+            }
+        }
         .onChange(of: shell.pendingFocus, initial: true) { _, _ in
             guard shell.focusQuestionID(for: route) != nil else { return }
             // Consume in a later transaction so SessionScreen's own onChange sees the
             // request first.
             Task { @MainActor in _ = shell.consumeFocus(for: route) }
         }
+    }
+
+    private func activeConversationID(for session: RemiSessionSummary, route: PhoneSessionRoute) -> String? {
+        if let conversationID = route.conversationID, !conversationID.isEmpty {
+            return conversationID
+        }
+        let restored = sessionViewStates.state(for: session.key).selectedViewID
+        return restored.isEmpty ? nil : restored
+    }
+
+    private func activeSubagentGeneration(for session: RemiSessionSummary, route: PhoneSessionRoute) -> UUID? {
+        guard let conversationID = activeConversationID(for: session, route: route),
+              conversationID != (route.conversationID ?? session.id)
+        else { return nil }
+        return store.transcriptRouteGeneration(machineID: session.machineID, sessionID: conversationID)
     }
 
     /// The terminal and files panes this session's machine can serve, from its `hello_ack` (#1639).
