@@ -34,8 +34,10 @@ source: a separate entry saved in `SecureDirectProfileStore` (never the legacy
 only after the signed handshake on that socket, with children inheriting the
 scheme and full key. No discovery, recovery probe, relay or `ws://` fallback.
 `MachineStore.secureDirectAdmission` reports eligibility and enables nothing;
-`PaneTransportPolicy.current` still blocks panes. The positive system-trust
-receipt (OG-TRUST) is pending.
+`PaneTransportPolicy.current` enables opt-in direct signed-WSS terminal view
+(`directTerminalView: true`, `directFileDownload: false`,
+`relaySemanticChild: false`). The positive system-trust receipt (OG-TRUST) is
+pending.
 
 Do NOT recommend `tailscale serve` as the workaround. It is a same-host reverse
 proxy, so every tailnet peer arrives as `127.0.0.1` and loses its actual
