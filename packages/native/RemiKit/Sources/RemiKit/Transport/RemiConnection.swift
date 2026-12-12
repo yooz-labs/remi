@@ -210,6 +210,20 @@ public enum RemiConnectionError: Error, Sendable, Equatable {
     case paneFrameOversize
 }
 
+/// A value minted only by the owning connection for one authenticated child socket.
+/// It is not a profile-lifetime grant or a replacement for the production route gate.
+struct ImageBeginAuthority: Sendable, Equatable {
+    fileprivate let socketID: UUID
+    fileprivate let machineKey: Data
+    fileprivate let sessionID: String
+    fileprivate let bindingID: String
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.socketID == right.socketID && left.machineKey == right.machineKey &&
+            WireGuards.same(left.sessionID, right.sessionID) && WireGuards.same(left.bindingID, right.bindingID)
+    }
+}
+
 /// Pinned relay broadcasts can arrive between READY and application Hello.
 /// Keep them bounded and invisible until Hello verifies the machine descriptor.
 struct RelayHelloBuffer {
@@ -256,6 +270,9 @@ public actor RemiConnection {
     private var ownedChatSendReturn: (@Sendable () async throws -> Void)?
     func ownedSetChatSendReturn(_ callback: (@Sendable () async throws -> Void)?) { ownedChatSendReturn = callback }
     private var ownedBeforeH2: (@Sendable () async throws -> Void)?
+    private var ownedImageFixture = false
+    private var ownedImageBeforeSend: (@Sendable () async throws -> Void)?
+    private var ownedImageAfterSend: (@Sendable () async throws -> Void)?
     private var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
     private var ownedBeforeStop: (@Sendable () async throws -> Void)?
     #endif
@@ -277,6 +294,8 @@ public actor RemiConnection {
     private var relayAdmittedAt: ContinuousClock.Instant?
     private var chatSocketID: UUID?
     private var chatSocketAuthenticated = false
+    private var imageChildHello: HelloAckMessage?
+    private var imageBeginOperation: ImageBeginOperation?
     private var relayHelloBuffer = RelayHelloBuffer()
     private var initialDirectHelloPending = false
     private var directOpeningCompleted = false
@@ -366,6 +385,21 @@ public actor RemiConnection {
     func useOwnedTestSession(_ session: URLSession) throws {
         guard !shouldRun else { throw RelayFailure.state }
         self.session = session
+    }
+    /// Test-only loopback WSS fixture; no app caller or release build can enable this seam.
+    func enableOwnedImageFixture() throws {
+        guard !shouldRun, configuration.relayPin == nil, configuration.url.scheme == "wss",
+              configuration.url.host == "127.0.0.1", configuration.expectedServerPublicKey != nil,
+              session !== URLSession.shared else { throw RelayFailure.state }
+        ownedImageFixture = true
+    }
+    func ownedSetImageBeforeSend(_ callback: (@Sendable () async throws -> Void)?) throws {
+        guard ownedImageFixture else { throw RelayFailure.state }
+        ownedImageBeforeSend = callback
+    }
+    func ownedSetImageAfterSend(_ callback: (@Sendable () async throws -> Void)?) throws {
+        guard ownedImageFixture else { throw RelayFailure.state }
+        ownedImageAfterSend = callback
     }
     func beforeOwnedH2(_ callback: @escaping @Sendable () async throws -> Void) throws {
         guard !shouldRun else { throw RelayFailure.state }; ownedBeforeH2 = callback
@@ -656,13 +690,248 @@ public actor RemiConnection {
         guard applicationAdmitted, chatSocketID == attempt.origin else { throw RelayFailure.closed }
     }
 
+    /// Kept false until the receive bound, stable snapshot reader, profile lifetime, child
+    /// identity, and direct TLS path are independently qualified. A pane-policy change alone
+    /// must never enable image ingress.
+    private static let imageIngressQualified = false
+
+    func imageBeginAuthority(for begin: ImageUploadBegin, machineKey: Data) -> ImageBeginAuthority? {
+        var qualified = Self.imageIngressQualified && PaneTransportPolicy.current.directSecureTransport
+        #if DEBUG
+        qualified = qualified || ownedImageFixture
+        #endif
+        guard qualified,
+              configuration.relayPin == nil, configuration.url.scheme == "wss", applicationAdmitted,
+              socket != nil, let socketID = chatSocketID, let hello = imageChildHello,
+              let pinned = configuration.expectedServerPublicKey, let decoded = Data(base64Encoded: pinned),
+              decoded.base64EncodedString() == pinned, machineKey.count == 32, decoded == machineKey,
+              authenticatedServerPublicKey == machineKey, let sessionID = hello.sessionId,
+              WireGuards.same(sessionID, begin.header.sessionId),
+              hello.harness.map({ WireGuards.same($0, "claude") }) == true,
+              let bindingID = hello.harnessSessionId, WireGuards.same(bindingID, begin.binding.harnessSessionId),
+              begin.binding.harness == .claude,
+              HubSupport.check(HubSupportAck(hello), needs: [HubCapability.imageStaging.rawValue,
+                                                           HubCapability.imageInsertion.rawValue]).isSupported else { return nil }
+        return ImageBeginAuthority(socketID: socketID, machineKey: machineKey, sessionID: sessionID, bindingID: bindingID)
+    }
+
+    enum ImageBeginSendResult: Sendable, Equatable { case notInvoked, handedOff, uncertain }
+    enum ImageBeginProgress: Sendable, Equatable {
+        case waiting
+        case readyForChunk(offset: Int, count: Int, partialExpiry: String)
+        case waitingChunkAck
+        case readyForComplete
+        case waitingResult
+        case staged(expiry: String)
+        case refused(ImageUploadRefusalCode, remoteCleanupUnconfirmed: Bool)
+        case uncertain
+    }
+    enum ImageInsertionProgress: Sendable, Equatable {
+        case waiting
+        case inserted(expiry: String, artifactExpired: Bool)
+        case refused(ImageInsertionRefusalCode, expiry: String)
+        case uncertain
+    }
+    private enum ImageEffectKind { case begin, chunk, complete, insert }
+    private struct ImageBeginAttempt {
+        let begin: ImageUploadBegin
+        let authority: ImageBeginAuthority
+        let ticket: ImageEffectTicket
+        let kind: ImageEffectKind
+        let phase: UUID
+    }
+    private struct ImageBeginOperation {
+        let begin: ImageUploadBegin
+        let authority: ImageBeginAuthority
+        var flow: ImageUploadFlow
+        var phase: UUID
+        var invoked: Bool
+        var pendingComplete: ImageUploadMessage?
+    }
+
+    /// The actor owns correlation; a queued Store callback cannot revive an old socket.
+    func imageBeginProgress(authority: ImageBeginAuthority) -> ImageBeginProgress? {
+        guard var operation = imageBeginOperation, operation.authority == authority,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority else { return nil }
+        operation.flow.tick(now: ProcessInfo.processInfo.systemUptime)
+        imageBeginOperation = operation
+        switch operation.flow.status {
+        case .awaitingAcceptance: return .waiting
+        case .awaitingChunkData(let offset, let count):
+            guard let expiry = operation.flow.knownPartialExpiry else { return .uncertain }
+            return .readyForChunk(offset: offset, count: count, partialExpiry: expiry)
+        case .awaitingChunkAck: return .waitingChunkAck
+        case .awaitingResult: return operation.pendingComplete == nil ? .waitingResult : .readyForComplete
+        case .staged(let expiry): return .staged(expiry: expiry)
+        case .refused(let code, let unconfirmed): return .refused(code, remoteCleanupUnconfirmed: unconfirmed)
+        default: return .uncertain
+        }
+    }
+
+    func imageInsertionProgress(authority: ImageBeginAuthority) -> ImageInsertionProgress? {
+        guard var operation = imageBeginOperation, operation.authority == authority,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority else { return nil }
+        operation.flow.tick(now: ProcessInfo.processInfo.systemUptime)
+        imageBeginOperation = operation
+        switch operation.flow.status {
+        case .awaitingInsertion: return .waiting
+        case .inserted(let expiry): return .inserted(expiry: expiry, artifactExpired: false)
+        case .insertedExpired(let expiry): return .inserted(expiry: expiry, artifactExpired: true)
+        case .insertionRefused(let code, let expiry): return .refused(code, expiry: expiry)
+        default: return .uncertain
+        }
+    }
+
+    /// This uses the same actual socket path as other direct sends. It cannot mint authority,
+    /// bypass the route gate, or infer host receipt from successful socket handoff.
+    func sendImageBegin(_ begin: ImageUploadBegin, authority: ImageBeginAuthority,
+                        ticket: ImageEffectTicket) async -> ImageBeginSendResult {
+        do {
+            let frame = try ImageUploadMessage.begin(begin).encodedFrame()
+            let attempt = ImageBeginAttempt(begin: begin, authority: authority, ticket: ticket, kind: .begin, phase: UUID())
+            #if DEBUG
+            try await ownedImageBeforeSend?()
+            #endif
+            try await deliver(Data(frame.utf8), validateBeforeSend: nil, imageAttempt: attempt)
+            #if DEBUG
+            try await ownedImageAfterSend?()
+            #endif
+            return .handedOff
+        } catch {
+            return ticket.retire() == .noEffect ? .notInvoked : .uncertain
+        }
+    }
+
+    /// Stage one already-read chunk. The flow changes phase before the send but cannot accept
+    /// an acknowledgement until the final socket boundary marks that phase invoked.
+    func sendImageChunk(_ data: Data, authority: ImageBeginAuthority,
+                        ticket: ImageEffectTicket) async -> ImageBeginSendResult {
+        guard var operation = imageBeginOperation, operation.authority == authority,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority else {
+            _ = ticket.retire(); return .notInvoked
+        }
+        guard let message = operation.flow.supplyChunk(data, requestID: UUID().uuidString.lowercased(),
+            timestamp: WireTimestamp.string(), now: ProcessInfo.processInfo.systemUptime),
+              let frame = try? message.encodedFrame() else {
+            imageBeginOperation = operation; _ = ticket.retire(); return .notInvoked
+        }
+        operation.phase = UUID()
+        operation.invoked = false
+        imageBeginOperation = operation
+        let attempt = ImageBeginAttempt(begin: operation.begin, authority: authority, ticket: ticket,
+                                        kind: .chunk, phase: operation.phase)
+        do {
+            #if DEBUG
+            try await ownedImageBeforeSend?()
+            #endif
+            try await deliver(Data(frame.utf8), validateBeforeSend: nil, imageAttempt: attempt)
+            return .handedOff
+        } catch {
+            if var current = imageBeginOperation, current.authority == authority {
+                current.flow.disconnected(); imageBeginOperation = current
+            }
+            return ticket.retire() == .noEffect ? .notInvoked : .uncertain
+        }
+    }
+
+    /// Only the completion generated by the correlated final chunk acknowledgement can enter.
+    func sendImageComplete(authority: ImageBeginAuthority, ticket: ImageEffectTicket) async -> ImageBeginSendResult {
+        guard let operation = imageBeginOperation, operation.authority == authority, !operation.invoked,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority,
+              let message = operation.pendingComplete, let frame = try? message.encodedFrame() else {
+            _ = ticket.retire(); return .notInvoked
+        }
+        let attempt = ImageBeginAttempt(begin: operation.begin, authority: authority, ticket: ticket,
+                                        kind: .complete, phase: operation.phase)
+        do {
+            #if DEBUG
+            try await ownedImageBeforeSend?()
+            #endif
+            try await deliver(Data(frame.utf8), validateBeforeSend: nil, imageAttempt: attempt)
+            return .handedOff
+        } catch {
+            if var current = imageBeginOperation, current.authority == authority {
+                current.flow.disconnected(); imageBeginOperation = current
+            }
+            return ticket.retire() == .noEffect ? .notInvoked : .uncertain
+        }
+    }
+
+    /// The explicit caller chooses insertion; the staged artifact and binding stay actor-owned.
+    func sendImageInsertion(authority: ImageBeginAuthority, ticket: ImageEffectTicket) async -> ImageBeginSendResult {
+        guard var operation = imageBeginOperation, operation.authority == authority,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority else {
+            _ = ticket.retire(); return .notInvoked
+        }
+        guard let message = operation.flow.addToDraft(requestID: UUID().uuidString.lowercased(),
+            timestamp: WireTimestamp.string(), now: ProcessInfo.processInfo.systemUptime),
+              let frame = try? message.encodedFrame() else {
+            imageBeginOperation = operation; _ = ticket.retire(); return .notInvoked
+        }
+        operation.phase = UUID()
+        operation.invoked = false
+        imageBeginOperation = operation
+        let attempt = ImageBeginAttempt(begin: operation.begin, authority: authority, ticket: ticket,
+                                        kind: .insert, phase: operation.phase)
+        do {
+            #if DEBUG
+            try await ownedImageBeforeSend?()
+            #endif
+            try await deliver(Data(frame.utf8), validateBeforeSend: nil, imageAttempt: attempt)
+            #if DEBUG
+            try await ownedImageAfterSend?()
+            #endif
+            return .handedOff
+        } catch {
+            if var current = imageBeginOperation, current.authority == authority {
+                current.flow.disconnected(); imageBeginOperation = current
+            }
+            return ticket.retire() == .noEffect ? .notInvoked : .uncertain
+        }
+    }
+
+    private func enterImageAttempt(_ attempt: ImageBeginAttempt?) throws {
+        guard let attempt else { return }
+        guard let current = imageBeginAuthority(for: attempt.begin, machineKey: attempt.authority.machineKey),
+              current == attempt.authority else { throw RelayFailure.closed }
+        switch attempt.kind {
+        case .begin:
+            guard imageBeginOperation == nil else { throw RelayFailure.state }
+            let flow = try ImageUploadFlow(begin: attempt.begin, now: ProcessInfo.processInfo.systemUptime)
+            guard attempt.ticket.enter() else { throw RelayFailure.closed }
+            imageBeginOperation = ImageBeginOperation(begin: attempt.begin, authority: attempt.authority,
+                flow: flow, phase: attempt.phase, invoked: true, pendingComplete: nil)
+        case .chunk, .complete, .insert:
+            guard var operation = imageBeginOperation, operation.authority == attempt.authority,
+                  operation.phase == attempt.phase, !operation.invoked else { throw RelayFailure.closed }
+            operation.flow.tick(now: ProcessInfo.processInfo.systemUptime)
+            imageBeginOperation = operation
+            switch attempt.kind {
+            case .chunk:
+                guard case .awaitingChunkAck = operation.flow.status else { throw RelayFailure.closed }
+            case .complete:
+                guard case .awaitingResult = operation.flow.status, operation.pendingComplete != nil else { throw RelayFailure.closed }
+            case .insert:
+                guard case .awaitingInsertion = operation.flow.status else { throw RelayFailure.closed }
+            case .begin: throw RelayFailure.state
+            }
+            guard attempt.ticket.enter() else { throw RelayFailure.closed }
+            operation.invoked = true
+            if case .complete = attempt.kind { operation.pendingComplete = nil }
+            imageBeginOperation = operation
+        }
+    }
+
     private func deliver(_ data: Data, validateBeforeSend: (@Sendable () throws -> Void)?,
-                         chatAttempt: ChatAttempt? = nil,
+                         chatAttempt: ChatAttempt? = nil, imageAttempt: ImageBeginAttempt? = nil,
                          panePolicy: PaneTransportPolicy = .current,
                          requirePaneFamily: Bool = false) async throws {
-        try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
+        if imageAttempt == nil {
+            try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
+        }
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
+            guard imageAttempt == nil else { throw RelayFailure.closed }
             guard relayChannel != nil, !relayClosing, pendingSends < 64 else { throw RelayFailure.closed }
             guard !data.isEmpty, data.count <= RelayCrypto.maxPlaintext else { throw RelayFailure.oversize }
             pendingSends += 1
@@ -704,6 +973,9 @@ public actor RemiConnection {
             guard applicationAdmitted else { throw RelayFailure.closed }
             try validateBeforeSend?()
             try validateChatOrigin(chatAttempt)
+            // The actor rechecks the concrete socket, key, binding and ticket at the last
+            // synchronous boundary. A cancellation after entry is an uncertain effect.
+            try enterImageAttempt(imageAttempt)
             chatAttempt?.invoked = true
             try await socket.send(.data(data))
         }
@@ -1036,6 +1308,7 @@ public actor RemiConnection {
             if configuration.relayPin == nil { _ = directParentHelloFence.observeHello(authority) }
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
+            imageChildHello = message
             transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
             for buffered in relayHelloBuffer.drain() {
@@ -1055,6 +1328,30 @@ public actor RemiConnection {
             let message = try decoder.decode(SessionListResponse.self, from: data)
             guard acceptMachineIdentity(descriptor: message.machine, sessions: message.sessions) else { return }
             eventHandler(.sessions(message))
+        case "image_upload_accepted", "image_upload_chunk_ack", "image_upload_result", "image_upload_refused":
+            guard var operation = imageBeginOperation, operation.invoked,
+                  imageBeginAuthority(for: operation.begin, machineKey: operation.authority.machineKey) == operation.authority else {
+                eventHandler(.unsupported(type: envelope.type)); return
+            }
+            let message = try ImageUploadMessage.decode(data)
+            let actions = operation.flow.receive(message, now: ProcessInfo.processInfo.systemUptime,
+                nextID: { UUID().uuidString.lowercased() }, timestamp: WireTimestamp.string())
+            for action in actions {
+                if case .send(let frame) = action, case .complete = frame {
+                    operation.pendingComplete = frame
+                    operation.phase = UUID()
+                    operation.invoked = false
+                }
+            }
+            imageBeginOperation = operation
+        case "image_insert_result":
+            guard var operation = imageBeginOperation, operation.invoked,
+                  imageBeginAuthority(for: operation.begin, machineKey: operation.authority.machineKey) == operation.authority else {
+                eventHandler(.unsupported(type: envelope.type)); return
+            }
+            let message = try ImageInsertionMessage.decode(data)
+            operation.flow.receiveInsertion(message, now: ProcessInfo.processInfo.systemUptime)
+            imageBeginOperation = operation
         case "question":
             eventHandler(.question(try decoder.decode(QuestionMessage.self, from: data)))
         case "question_resolved":
@@ -1171,6 +1468,8 @@ public actor RemiConnection {
     private func retireChatOrigin() {
         chatSocketID = nil
         chatSocketAuthenticated = false
+        imageChildHello = nil
+        imageBeginOperation = nil
     }
 
     private func closeSocket() {
