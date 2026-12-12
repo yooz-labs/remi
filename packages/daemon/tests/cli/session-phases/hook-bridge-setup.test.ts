@@ -325,6 +325,8 @@ describe('setupHookBridge', () => {
       realServer?: HookServer;
       /** The subagent alert feed (#1155). */
       subagentAlerts?: SubagentAlertSink;
+      /** Observe-only PostCompact callback (#1751). */
+      onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
     } = {},
   ): { tracker: QuestionPresenceTracker; messageApi: MessageAPI; handle: HookBridgeHandle } {
     const sessionWorkingDirectory = opts.workingDirectory ?? tmpDir;
@@ -419,6 +421,7 @@ describe('setupHookBridge', () => {
         ...(opts.onHarnessDenied ? { onHarnessDenied: opts.onHarnessDenied } : {}),
         ...(opts.pushTurnFailed ? { pushTurnFailed: opts.pushTurnFailed } : {}),
         ...(opts.dismissTurnFailed ? { dismissTurnFailed: opts.dismissTurnFailed } : {}),
+        ...(opts.onPostCompact ? { onPostCompact: opts.onPostCompact } : {}),
         ...(opts.noticeLog
           ? {
               pushTerminalNotice: (_sid: UUID, question: Question, reason: string) =>
@@ -5367,6 +5370,93 @@ describe('setupHookBridge', () => {
       // Even a stray finish for the same id would not alert now.
       hookServer.fire('PostToolUse', { ...c, hook_event_name: 'PostToolUse', tool_response: {} });
       expect(alerts).toEqual([]);
+    });
+  });
+
+  describe('PostCompact non-blocking hook delivery (#1751)', () => {
+    test('live HookServer answers 200 {} immediately, admits matching session, ignores foreign, delivers compactSummary', async () => {
+      const port = await reserveRange(1, 50, '127.0.0.1');
+      const server = new HookServer({ port });
+      const received: Array<{ trigger: string; compactSummary?: string }> = [];
+      const claudeID = generateId();
+      bindingStore.preAssign({
+        remiSessionId: SID,
+        claudeSessionId: claudeID,
+        projectPath: tmpDir,
+        port: 8765,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        exitedAt: null,
+        exitCode: null,
+      });
+      build({
+        realServer: server,
+        onPostCompact: (event) => received.push(event),
+      });
+      server.start();
+      try {
+        // Foreign session should be ignored and still get fast 200 {}.
+        const foreignResp = await fetch(`http://127.0.0.1:${port}/hooks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: generateId(),
+            transcript_path: path.join(tmpDir, 'foreign.jsonl'),
+            cwd: tmpDir,
+            hook_event_name: 'PostCompact',
+            permission_mode: 'default',
+            trigger: 'manual',
+            compact_summary: 'foreign summary',
+          }),
+        });
+        expect(foreignResp.status).toBe(200);
+        expect(await foreignResp.json()).toEqual({});
+        expect(received).toEqual([]);
+
+        // Subagent PostCompact (agent_id present) should be ignored and still get fast 200 {}.
+        const subagentResp = await fetch(`http://127.0.0.1:${port}/hooks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: claudeID,
+            agent_id: 'subagent-1',
+            transcript_path: path.join(tmpDir, `${claudeID}.jsonl`),
+            cwd: tmpDir,
+            hook_event_name: 'PostCompact',
+            permission_mode: 'default',
+            trigger: 'manual',
+            compact_summary: 'subagent summary',
+          }),
+        });
+        expect(subagentResp.status).toBe(200);
+        expect(await subagentResp.json()).toEqual({});
+        expect(received).toEqual([]);
+
+        // Matching session is admitted and delivers compactSummary without blocking.
+        const start = performance.now();
+        const matchResp = await fetch(`http://127.0.0.1:${port}/hooks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: claudeID,
+            transcript_path: path.join(tmpDir, `${claudeID}.jsonl`),
+            cwd: tmpDir,
+            hook_event_name: 'PostCompact',
+            permission_mode: 'default',
+            trigger: 'manual',
+            compact_summary: 'Compacted context summary.',
+          }),
+        });
+        const elapsedMs = performance.now() - start;
+        expect(matchResp.status).toBe(200);
+        expect(await matchResp.json()).toEqual({});
+        expect(elapsedMs).toBeLessThan(1000);
+        expect(received).toEqual([
+          { trigger: 'manual', compactSummary: 'Compacted context summary.' },
+        ]);
+      } finally {
+        server.stop();
+      }
     });
   });
 });

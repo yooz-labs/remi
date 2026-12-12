@@ -1,0 +1,9 @@
+{
+  "type": "compact_result",
+  "id": "fixture-message-id",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "requestId": "fixture-request-id",
+  "sessionId": "fixture-session-id",
+  "outcome": "completed",
+  "summary": "Compacted earlier build output and kept current tasks."
+}

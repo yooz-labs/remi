@@ -18,6 +18,7 @@ import {
   createAck,
   createAnswerResult,
   createAuthResult,
+  createCompactResult,
   createError,
   createHelloAck,
   createNotificationHostResponse,
@@ -46,6 +47,7 @@ import type {
   AnswerMessage,
   AuthResponseMessage,
   BulletExpandRequestMessage,
+  CompactRequestMessage,
   CreateSessionRequestMessage,
   DetachSessionMessage,
   HelloMessage,
@@ -463,6 +465,7 @@ export class Connection {
             createSecurePushUnregisterResponse(m.id, { success: false, error: 'UNSUPPORTED' }),
           ),
         user_input: (m) => this.handleUserInput(m),
+        compact_request: (m) => this.handleCompactRequest(m),
         answer: (m) => this.handleAnswer(m),
         native_answer: (m) => this.handleNativeAnswer(m),
         bullet_expand_request: (m) => this.handleBulletExpandRequest(m),
@@ -1003,6 +1006,40 @@ export class Connection {
       message.claudeSessionId,
       message.id,
     );
+  }
+
+  private handleCompactRequest(message: CompactRequestMessage): void {
+    if (this.state !== 'connected') {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onCompactRequest) {
+      this.sendError('UNKNOWN_MESSAGE', `Unknown message type: ${message.type}`);
+      return;
+    }
+    if (this._mode === 'query') {
+      this.send(
+        createCompactResult(message.id, message.sessionId, 'refused', {
+          code: 'not_attached',
+          reason: 'Query connections cannot compact a session.',
+        }),
+      );
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    void Promise.resolve(
+      this.events.onCompactRequest(message.sessionId, message.id, message.instructions),
+    ).catch((err) => {
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (this.state === 'connected') {
+        this.send(
+          createCompactResult(message.id, message.sessionId, 'failed', {
+            code: 'unavailable',
+            reason: 'Compaction failed unexpectedly.',
+          }),
+        );
+      }
+    });
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {
