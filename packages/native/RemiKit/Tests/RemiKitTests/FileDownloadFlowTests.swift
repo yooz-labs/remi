@@ -231,22 +231,39 @@ struct FileDownloadFlowTests {
 }
 
 struct PaneTransportPolicyTests {
-    @Test func noCurrentRouteCanCarryTheFamilies() throws {
-        #expect(PaneTransportPolicy.current.directSecureTransport == false)
-        #expect(PaneTransportPolicy.current.relaySemanticChild == false)
-        let direct = MachineEndpoint(host: "127.0.0.1", port: 28100)
-        let reason = try #require(PaneTransportPolicy.blockReason(for: direct))
-        #expect(reason.contains("secure connection"))
+    @Test func currentPolicyEnablesOnlyDirectWSSTerminalView() throws {
+        #expect(PaneTransportPolicy.current.directTerminalView)
+        #expect(!PaneTransportPolicy.current.directFileDownload)
+        #expect(!PaneTransportPolicy.current.directSecureTransport)
+        #expect(!PaneTransportPolicy.current.relaySemanticChild)
+
+        let plain = MachineEndpoint(host: "127.0.0.1", port: 28100)
+        #expect(try #require(PaneTransportPolicy.blockReason(for: plain, needs: .terminalView)).contains("secure connection"))
+        #expect(try #require(PaneTransportPolicy.blockReason(for: plain, needs: .fileDownload)).contains("secure connection"))
+
+        let wss = MachineEndpoint.secureDirect(host: "studio.example.invalid", port: 28100)
+        #expect(PaneTransportPolicy.blockReason(for: wss, needs: .terminalView) == nil)
+        #expect(PaneTransportPolicy.blockReason(for: wss, needs: .fileDownload) != nil)
+        #expect(PaneTransportPolicy.blockReason(for: wss) != nil)
+
         let pin = try RelayMachinePin(
             relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Data(repeating: 7, count: 32)))
         let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
-        #expect(try #require(PaneTransportPolicy.blockReason(for: relay)).contains("relay"))
+        #expect(try #require(PaneTransportPolicy.blockReason(for: relay, needs: .terminalView)).contains("relay"))
+        #expect(try #require(PaneTransportPolicy.blockReason(for: relay, needs: .fileDownload)).contains("relay"))
     }
 
     @Test func aTransportThatQualifiesUnblocksOnlyItsOwnRoute() throws {
         let directOnly = PaneTransportPolicy(directSecureTransport: true, relaySemanticChild: false)
-        #expect(directOnly.reason(viaRelay: false) == nil)
-        #expect(directOnly.reason(viaRelay: true) != nil)
+        let plain = MachineEndpoint(host: "127.0.0.1", port: 28100)
+        let wss = MachineEndpoint.secureDirect(host: "studio.example.invalid", port: 28100)
+        let pin = try RelayMachinePin(
+            relayURL: "wss://relay.example.test", machinePublicKey: RelayCrypto.b64(Data(repeating: 7, count: 32)))
+        let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        #expect(directOnly.reason(for: wss, needs: .terminalView) == nil)
+        #expect(directOnly.reason(for: wss, needs: .fileDownload) == nil)
+        #expect(directOnly.reason(for: plain, needs: .terminalView) != nil)
+        #expect(directOnly.reason(for: relay, needs: .terminalView) != nil)
     }
 
     @Test func theConnectionItselfRefusesToSendWhenTheRouteIsBlocked() async throws {
@@ -256,6 +273,15 @@ struct PaneTransportPolicyTests {
             identity: ClientIdentity(), stateHandler: { _ in }, eventHandler: { _ in })
         await #expect(throws: PaneTransportBlocked.self) {
             try await connection.sendEncodedFrame("{}")
+        }
+        let header = WireHeader(
+            id: UUID().uuidString.lowercased(), timestamp: "2026-10-31T00:00:00.000Z",
+            sessionId: "00000000-0000-4000-8000-0000000000a1")
+        let terminal = try TerminalViewMessage.open(
+            SessionTerminalOpen(header: header, binding: AttachedBinding(harness: .claude, harnessSessionId: "s"))
+        ).encodedFrame()
+        await #expect(throws: PaneTransportBlocked.self) {
+            try await connection.sendEncodedFrame(terminal)
         }
     }
 }

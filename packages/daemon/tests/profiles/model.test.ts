@@ -20,7 +20,148 @@ function config(raw: string) {
 }
 const basic = `[profiles.work]\nlabel = "Work"\nfolders = ["/a/b"]\n[profiles.work.claude]\nexpects = "subscription"\n`;
 
+const caseInsensitive = (() => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-case-probe-'));
+  try {
+    fs.mkdirSync(path.join(root, 'CaseProbe'));
+    return fs.existsSync(path.join(root, 'caseprobe'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+})();
+
+function parseInHome(home: string, remi: string, raw: unknown): ReturnType<typeof parseProfiles> {
+  const modulePath = path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts');
+  const program = `import {parseProfiles} from ${JSON.stringify(modulePath)}; console.log(JSON.stringify(parseProfiles(JSON.parse(process.argv[1]))));`;
+  const child = Bun.spawnSync([process.execPath, '-e', program, JSON.stringify(raw)], {
+    env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remi },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  expect(child.exitCode).toBe(0);
+  return JSON.parse(child.stdout.toString()) as ReturnType<typeof parseProfiles>;
+}
+
+test.skipIf(!caseInsensitive)('missing built-in directory rejects case aliases', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-missing-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    for (const suffix of ['.CODEX', '.Codex/x']) {
+      const result = parseInHome(home, path.join(root, 'remi'), {
+        work: { label: 'Work', claude: { dir: path.join(home, suffix), expects: 'subscription' } },
+      });
+      expect(result, suffix).toMatchObject({
+        error:
+          'profiles.work.claude.dir: overlaps the built-in codex directory; choose a separate directory',
+      });
+    }
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        work: { label: 'Work', codex: { dir: path.join(home, '.CODEX'), expects: 'subscription' } },
+      }),
+    ).toMatchObject({
+      error:
+        "profiles.work.codex.dir: This is the built-in default's directory; use the built-in default instead",
+    });
+    const sibling = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(home, '.CODEX-other'), expects: 'subscription' },
+      },
+    });
+    expect('entries' in sibling).toBe(true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(caseInsensitive)('missing built-in directory preserves case-sensitive siblings', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-sensitive-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: { label: 'Work', claude: { dir: path.join(home, '.CODEX'), expects: 'subscription' } },
+    });
+    expect('entries' in result).toBe(true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a nonexistent separate volume path remains a valid profile directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-separate-volume-'));
+  try {
+    const home = path.join(root, 'home');
+    const separate = path.join('/Volumes', path.basename(root), 'profile');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    expect(fs.existsSync(path.dirname(separate))).toBe(false);
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: { label: 'Work', claude: { dir: separate, expects: 'subscription' } },
+    });
+    expect('entries' in result && result.entries['work']?.claude?.dir).toBe(separate);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('unreadable built-in comparison returns a path-free error', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-builtin-loop-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.symlinkSync('.codex', path.join(home, '.codex'));
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(root, 'separate'), expects: 'subscription' },
+      },
+    });
+    expect(result).toMatchObject({
+      error: 'profiles.work.claude.dir: could not compare the built-in codex directory',
+    });
+    expect('error' in result && result.error).not.toContain(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe('profile configuration', () => {
+  test('validates labels when the native well-formedness method is unavailable', () => {
+    const modulePath = path.resolve(import.meta.dir, '../../../shared/src/profile-label.ts');
+    const program = `delete String.prototype.isWellFormed; const {validateProfileLabel} = await import(${JSON.stringify(modulePath)}); console.log(JSON.stringify(['Work 😀', 'Work ' + String.fromCharCode(0xd83d), 'Work ' + String.fromCharCode(0xde00)].map(validateProfileLabel)));`;
+    const child = Bun.spawnSync([process.execPath, '-e', program], {
+      env: { HOME: os.tmpdir(), PATH: '/usr/bin:/bin' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(child.exitCode).toBe(0);
+    expect(JSON.parse(child.stdout.toString())).toEqual([
+      null,
+      'label contains an unpaired surrogate',
+      'label contains an unpaired surrogate',
+    ]);
+  });
+
+  test('rejects unpaired UTF-16 surrogates in TOML profile labels', () => {
+    const result = config(
+      '[profiles.work]\nlabel = "Work \\uD83D"\n[profiles.work.claude]\nexpects = "subscription"\n',
+    );
+    expect(result.profiles).toEqual({
+      error: 'profiles.work.label: label contains an unpaired surrogate',
+    });
+    const low = config(
+      '[profiles.work]\nlabel = "Work \\uDE00"\n[profiles.work.claude]\nexpects = "subscription"\n',
+    );
+    expect(low.profiles).toEqual({
+      error: 'profiles.work.label: label contains an unpaired surrogate',
+    });
+    expect(
+      parseProfiles({ work: { label: 'Work 😀', claude: { expects: 'subscription' } } }),
+    ).toHaveProperty('entries');
+  });
+
   test('loads a complete profile and keeps revision independent of label and folders', () => {
     const first = parseProfiles({
       default: 'work',
@@ -165,7 +306,7 @@ describe('profile configuration', () => {
   );
   test('reserved keys and future expects load', () => {
     const result = parseProfiles({
-      work: { label: 'Work', warn_percent: 80, claude: { expects: 'future_kind' } },
+      work: { label: 'Work', continuation_target: 'other', claude: { expects: 'future_kind' } },
     });
     expect('entries' in result && result.entries['work']?.claude?.expects).toBe('future_kind');
     expect('notices' in result && result.notices).toHaveLength(1);
@@ -401,6 +542,120 @@ test('profile directory comparisons resolve existing symlink ancestors', () => {
   }
 });
 
+test('profile directories do not overlap either built-in directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-builtins-'));
+  try {
+    const home = path.join(root, 'home');
+    const remi = path.join(root, 'remi');
+    const claude = path.join(home, '.claude');
+    const codex = path.join(home, '.codex');
+    const alias = path.join(root, 'claude-alias');
+    const project = path.join(root, 'project');
+    const separate = path.join(remi, 'p', 'dayjob', 'claude');
+    for (const dir of [claude, codex, project, separate]) fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(claude, alias);
+    // Only the profile directory itself is compared, not symlinks inside it.
+    fs.symlinkSync(path.join(claude, 'settings.json'), path.join(separate, 'settings.json'));
+    const modulePath = path.resolve(import.meta.dir, '../../src/profiles/profile-config.ts');
+    const resolvePath = path.resolve(import.meta.dir, '../../src/profiles/resolve-profile.ts');
+    const program = `import {parseProfiles} from ${JSON.stringify(modulePath)}; import {resolveProfile} from ${JSON.stringify(resolvePath)}; const input = JSON.parse(process.argv[1]); const profiles = parseProfiles(input.raw); console.log(JSON.stringify({profiles, selection: resolveProfile({profiles, cwd: input.cwd})}));`;
+    const run = (raw: unknown, remiHome = remi) => {
+      const child = Bun.spawnSync(
+        [process.execPath, '-e', program, JSON.stringify({ raw, cwd: project })],
+        {
+          env: { HOME: home, PATH: '/usr/bin:/bin', REMI_HOME: remiHome },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+      expect(child.exitCode).toBe(0);
+      return JSON.parse(child.stdout.toString()) as {
+        profiles: ReturnType<typeof parseProfiles>;
+        selection: ReturnType<typeof resolveProfile>;
+      };
+    };
+    const cases: Array<{
+      name: string;
+      harness: 'claude' | 'codex';
+      dir: string;
+      builtin: 'claude' | 'codex';
+      old?: boolean;
+    }> = [
+      { name: 'home ancestor', harness: 'claude', dir: home, builtin: 'claude' },
+      { name: 'codex home ancestor', harness: 'codex', dir: home, builtin: 'codex' },
+      {
+        name: 'claude descendant',
+        harness: 'claude',
+        dir: path.join(claude, 'child'),
+        builtin: 'claude',
+      },
+      {
+        name: 'codex descendant',
+        harness: 'codex',
+        dir: path.join(codex, 'child'),
+        builtin: 'codex',
+      },
+      { name: 'cross equality', harness: 'claude', dir: codex, builtin: 'codex' },
+      {
+        name: 'cross descendant',
+        harness: 'codex',
+        dir: path.join(claude, 'child'),
+        builtin: 'claude',
+      },
+      { name: 'symlink equality', harness: 'claude', dir: alias, builtin: 'claude', old: true },
+      {
+        name: 'missing suffix through symlink',
+        harness: 'codex',
+        dir: path.join(alias, 'missing', 'child'),
+        builtin: 'claude',
+      },
+      { name: 'same harness equality', harness: 'codex', dir: codex, builtin: 'codex', old: true },
+    ];
+    for (const { name, harness, dir, builtin, old } of cases) {
+      const result = run({
+        work: { label: 'Work', folders: [project], [harness]: { dir, expects: 'subscription' } },
+      });
+      const key = `profiles.work.${harness}.dir`;
+      const message = old
+        ? `${key}: This is the built-in default's directory; use the built-in default instead`
+        : `${key}: overlaps the built-in ${builtin} directory; choose a separate directory`;
+      expect(result.profiles, name).toMatchObject({ error: message });
+      expect('error' in result.profiles && result.profiles.error, name).not.toContain(root);
+      expect(result.selection, name).toEqual({
+        error: `This folder or machine default selects a profile, but [profiles] has an error: ${key}`,
+      });
+    }
+    for (const dir of [
+      path.join(home, '.claude-extra'),
+      path.join(home, '.codex-extra'),
+      separate,
+    ]) {
+      const result = run({
+        work: { label: 'Work', folders: [project], claude: { dir, expects: 'subscription' } },
+      });
+      expect('entries' in result.profiles).toBe(true);
+      expect(result.selection).toEqual({ id: 'work', source: 'folder' });
+    }
+    const implicit = run({
+      work: { label: 'Work', folders: [project], claude: { expects: 'subscription' } },
+    });
+    expect('entries' in implicit.profiles && implicit.profiles.entries['work']?.claude?.dir).toBe(
+      separate.replace('dayjob', 'work'),
+    );
+    expect(implicit.selection).toEqual({ id: 'work', source: 'folder' });
+    const implicitOverlap = run(
+      { work: { label: 'Work', claude: { expects: 'subscription' } } },
+      claude,
+    );
+    expect(implicitOverlap.profiles).toMatchObject({
+      error:
+        'profiles.work.claude.dir: overlaps the built-in claude directory; choose a separate directory',
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('profile directories reject lexical, default and remi-home aliases', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-aliases-'));
   const savedHome = process.env['HOME'];
@@ -449,18 +704,55 @@ test('profile directories reject lexical, default and remi-home aliases', () => 
     ).toEqual({
       error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
     });
-    const caseName = path.join(root, 'CaseProbe');
-    fs.writeFileSync(caseName, '');
-    if (fs.existsSync(path.join(root, 'caseprobe'))) {
-      expect(pair(caseName, path.join(root, 'caseprobe'))).toEqual({
-        error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
-      });
-    }
   } finally {
     if (savedHome === undefined) Reflect.deleteProperty(process.env, 'HOME');
     else process.env['HOME'] = savedHome;
     if (savedRemi === undefined) Reflect.deleteProperty(process.env, 'REMI_HOME');
     else process.env['REMI_HOME'] = savedRemi;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!caseInsensitive)('existing built-in root rejects a case alias', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-existing-case-'));
+  try {
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        work: {
+          label: 'Work',
+          codex: { dir: path.join(home, '.CLAUDE', 'missing'), expects: 'subscription' },
+        },
+      }),
+    ).toMatchObject({
+      error:
+        'profiles.work.codex.dir: overlaps the built-in claude directory; choose a separate directory',
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!caseInsensitive)('configured profile directories reject case aliases', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-pair-case-'));
+  try {
+    const home = path.join(root, 'home');
+    const target = path.join(root, 'CaseProbe');
+    fs.mkdirSync(home);
+    fs.mkdirSync(target);
+    expect(
+      parseInHome(home, path.join(root, 'remi'), {
+        one: { label: 'One', claude: { dir: target, expects: 'subscription' } },
+        two: {
+          label: 'Two',
+          codex: { dir: path.join(root, 'caseprobe'), expects: 'subscription' },
+        },
+      }),
+    ).toMatchObject({
+      error: 'profiles.two.codex.dir uses the same directory as profiles.one.claude.dir',
+    });
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -548,4 +840,70 @@ test('profile IDs contain letters and preserve configured root order', () => {
     ['a', '/tmp/a'],
     ['work2', '/tmp/work2'],
   ]);
+});
+
+test('usage thresholds default, admit the endpoints, and leave the launch revision stable', () => {
+  const parsed = (overrides: Record<string, unknown>) =>
+    parseProfiles({ work: { label: 'Work', claude: { expects: 'subscription' }, ...overrides } });
+  const defaults = parsed({});
+  const endpoints = parsed({ warn_percent: 50, offer_percent: 99 });
+  if ('error' in defaults || 'error' in endpoints)
+    throw new Error('missing valid threshold fixture');
+  expect(defaults.entries['work']?.thresholds).toEqual({ warn: 90, offer: 95 });
+  expect(endpoints.entries['work']?.thresholds).toEqual({ warn: 50, offer: 99 });
+  expect(endpoints.entries['work']?.revision).toBe(defaults.entries['work']?.revision);
+  for (const invalid of [49, 100, 50.5, '50']) {
+    for (const key of ['warn_percent', 'offer_percent']) {
+      expect(parsed({ [key]: invalid })).toMatchObject({ error: expect.stringContaining(key) });
+    }
+  }
+});
+
+test('unreadable built-in roots preserve containment and allow separate profiles', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-unreadable-root-'));
+  const home = path.join(root, 'home');
+  const builtin = path.join(home, '.codex');
+  fs.mkdirSync(builtin, { recursive: true });
+  fs.chmodSync(builtin, 0o000);
+  try {
+    const raw = (dir: string) => ({
+      work: { label: 'Work', claude: { dir, expects: 'subscription' } },
+    });
+    expect(
+      'entries' in parseInHome(home, path.join(root, 'remi'), raw(path.join(root, 'separate'))),
+    ).toBe(true);
+    for (const candidate of [home, builtin, path.join(builtin, 'child')]) {
+      expect('error' in parseInHome(home, path.join(root, 'remi'), raw(candidate))).toBe(true);
+    }
+    if (caseInsensitive)
+      expect(
+        'error' in parseInHome(home, path.join(root, 'remi'), raw(path.join(home, '.CODEX'))),
+      ).toBe(true);
+  } finally {
+    fs.chmodSync(builtin, 0o700);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('inaccessible configured directory gives a path-free field error', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-unreadable-configured-'));
+  const home = path.join(root, 'home');
+  const blocked = path.join(home, 'blocked');
+  fs.mkdirSync(blocked, { recursive: true });
+  fs.chmodSync(blocked, 0o000);
+  try {
+    const result = parseInHome(home, path.join(root, 'remi'), {
+      work: {
+        label: 'Work',
+        claude: { dir: path.join(blocked, 'child'), expects: 'subscription' },
+      },
+    });
+    expect(result).toEqual({
+      error: 'profiles.work.claude.dir: could not compare the configured directory',
+    });
+    expect('error' in result && result.error).not.toContain(root);
+  } finally {
+    fs.chmodSync(blocked, 0o700);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

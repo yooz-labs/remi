@@ -241,4 +241,58 @@ describe('resume acks name the harnesses, and a non-Claude daemon refuses resume
       expect(created).toHaveLength(1);
     });
   });
+
+  describe('a daemon that hosts Antigravity (agy)', () => {
+    const responses = () =>
+      sent.filter((m): m is ResumeSessionResponseMessage => m.type === 'resume_session_response');
+
+    function seedStoredSession(): void {
+      const projectDir = path.join(tmpDir, 'project');
+      fs.mkdirSync(projectDir);
+      sessionStore.save({
+        remiSessionId: REMI_ID,
+        claudeSessionId: null,
+        harness: 'agy',
+        harnessSessionId: '55555555-5555-4555-8555-555555555555',
+        projectPath: projectDir,
+        port: 0,
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitedAt: null,
+        exitCode: null,
+      });
+    }
+
+    test('refuses a resume of its own live session, attaching nothing and acking nothing', async () => {
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(sessionId, '/test/dir', pty(), messageApi());
+      await handlers(() => ['agy'], 'agy').onResumeSessionRequest(CID, sessionId, REQ);
+
+      expect(responses()).toHaveLength(1);
+      expect(responses()[0]?.success).toBe(false);
+      expect(responses()[0]?.errorCode).toBe(RESUME_UNSUPPORTED_CODE);
+      expect(responses()[0]?.requestId).toBe(REQ);
+      expect(sent).toHaveLength(1);
+      expect(sessionRegistry.getSession(sessionId)?.attachedConnections.has(CID)).toBe(false);
+    });
+
+    test('refuses a resume from the store without spawning Claude', async () => {
+      seedStoredSession();
+      await handlers(() => ['agy'], 'agy').onResumeSessionRequest(CID, REMI_ID, REQ);
+
+      expect(responses()).toHaveLength(1);
+      expect(responses()[0]?.success).toBe(false);
+      expect(responses()[0]?.errorCode).toBe(RESUME_UNSUPPORTED_CODE);
+      expect(created).toEqual([]);
+    });
+
+    test('names the command that does work, and never echoes the request', async () => {
+      const hostile = '<script>alert(1)</script>';
+      await handlers(() => ['agy'], 'agy').onResumeSessionRequest(CID, hostile, REQ);
+      const error = responses()[0]?.error ?? '';
+      expect(error).toBe(harnessResumeUnsupportedMessage('agy'));
+      expect(error).toContain('remi agy -r <conversation id>');
+      expect(error).not.toContain('script');
+    });
+  });
 });

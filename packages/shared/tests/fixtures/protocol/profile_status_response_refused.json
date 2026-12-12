@@ -1,0 +1,8 @@
+{
+  "type": "profile_status_response",
+  "id": "27b0e7ac-f042-4c7e-ae7d-3a7187188a0c",
+  "timestamp": "2026-12-10T23:38:19.134Z",
+  "requestId": "fixture-request-id",
+  "profiles": [],
+  "refused": "profiles_invalid"
+}

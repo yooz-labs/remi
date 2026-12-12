@@ -40,6 +40,7 @@ export interface SessionHandlerDeps {
   profiles: SessionListDeps['profiles'];
   sidecar: SessionListDeps['sidecar'];
   profileOfSession: SessionListDeps['profileOfSession'];
+  limitWait?: SessionListDeps['limitWait'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
   visibleLivePorts: () => readonly number[];
   machine?: () => MachineDescriptor | undefined;
@@ -155,6 +156,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           profiles: deps.profiles,
           sidecar: deps.sidecar,
           profileOfSession: deps.profileOfSession,
+          limitWait: deps.limitWait,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },
         includeExternal,

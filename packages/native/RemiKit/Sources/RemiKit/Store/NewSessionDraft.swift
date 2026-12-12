@@ -14,17 +14,55 @@ public final class NewSessionDraft {
 
     public let machines: [MachineState]
     public let recentRepositoriesByMachine: [String: [RecentRepository]]
+    /// The live store, read for every profile capability and route check (#1788). Nil keeps the
+    /// legacy sheet: no lookup, no profile, the create frame it always sent.
+    @ObservationIgnored public let store: MachineStore?
 
     public var machineID: String {
         didSet {
             guard oldValue != machineID else { return }
             selectDefaultsForCurrentMachine(replaceRepository: true)
+            profileFlowMachineID = nil
+            resetProfile()
+            commitDestination()
         }
     }
 
-    public var repository = ""
-    public var harness = "claude"
+    public var repository = "" {
+        didSet {
+            // Any edit invalidates the choice at once; a lookup waits for a committed destination.
+            guard oldValue != repository, trimmedRepository != committedDirectory else { return }
+            resetProfile()
+        }
+    }
+    public var harness = "claude" {
+        didSet {
+            guard oldValue != harness else { return }
+            reconcileProfileSelection()
+        }
+    }
     public var model = ""
+
+    /// The profile lookup for the committed destination (#1788). See the extension below.
+    public internal(set) var profileLookup: NewSessionProfileLookup = .idle
+    public internal(set) var selectedProfileID: String?
+    /// True when the person picked a profile other than the offered default.
+    public internal(set) var profileChosenByPerson = false
+    /// The machine's refusal text (unescaped), or the copy for a failed or uncertain create.
+    public internal(set) var profileCreateMessage: String?
+    /// Without a store only; with one, the machine's state in the store decides.
+    var localCreateUncertain = false
+    /// Counts create results shown in the sheet, so a view can bring each new one into view
+    /// and announce it, even when the text repeats.
+    public internal(set) var profileCreateResultRevision = 0
+    /// The matching success arrived: the sheet dismisses.
+    public internal(set) var profileCreated = false
+    var profileCreateRequestID: String?
+    var committedDirectory: String?
+    var pendingLookupID: String?
+    /// The machine this sheet started a profile choice on; its create never falls back to legacy.
+    var profileFlowMachineID: String?
+    var isClosed = false
     public var createsWorktree = false
     public var branch = ""
     public var base = ""
@@ -33,15 +71,18 @@ public final class NewSessionDraft {
         machines: [MachineState],
         recentRepositoriesByMachine: [String: [RecentRepository]],
         preferredMachineID: String? = nil,
-        preferredRepository: String? = nil
+        preferredRepository: String? = nil,
+        store: MachineStore? = nil
     ) {
         self.machines = machines
         self.recentRepositoriesByMachine = recentRepositoriesByMachine
+        self.store = store
         machineID = preferredMachineID.flatMap { preferredID in
             machines.first(where: { $0.id == preferredID || $0.machineID == preferredID })?.id
         } ?? machines.first?.id ?? ""
         selectDefaultsForCurrentMachine(replaceRepository: true)
         if let preferredRepository { repository = preferredRepository }
+        commitDestination()
     }
 
     public var selectedMachine: MachineState? {
@@ -62,7 +103,10 @@ public final class NewSessionDraft {
     }
 
     public var canCreate: Bool {
-        selectedMachine != nil && !trimmedRepository.isEmpty && (!createsWorktree || !trimmedBranch.isEmpty)
+        guard selectedMachine != nil, !trimmedRepository.isEmpty, !createsWorktree || !trimmedBranch.isEmpty else {
+            return false
+        }
+        return usesProfiles ? canCreateInProfile : true
     }
 
     public var destinationSummary: String {
@@ -93,15 +137,22 @@ public final class NewSessionDraft {
         )
     }
 
-    public static func harnessName(_ harness: String) -> String {
-        switch harness {
+    nonisolated public static func harnessName(_ harness: String) -> String {
+        switch harness.lowercased() {
         case "claude": "Claude Code"
         case "codex": "Codex"
+        case "agy": "Antigravity"
         default: harness.capitalized
         }
     }
 
-    private var trimmedRepository: String {
+    private static func harnessArticlePhrase(for harness: String) -> String {
+        let name = harnessName(harness)
+        let startsWithVowel = name.first.map { "aeiouAEIOU".contains($0) } ?? false
+        return "\(startsWithVowel ? "an" : "a") \(name)"
+    }
+
+    var trimmedRepository: String {
         repository.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -113,7 +164,7 @@ public final class NewSessionDraft {
         base.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func selectDefaultsForCurrentMachine(replaceRepository: Bool) {
+    func selectDefaultsForCurrentMachine(replaceRepository: Bool) {
         if !availableHarnesses.contains(harness) { harness = availableHarnesses[0] }
         if replaceRepository { repository = recentRepositories.first?.repository ?? "" }
         if !workspaceCapable { createsWorktree = false }
@@ -122,4 +173,254 @@ public final class NewSessionDraft {
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - Profile choice (#1788, ADR 0051 A5)
+
+/// Where the sheet's profile lookup stands. Every state is scoped to one machine route,
+/// directory and sheet; a reply for anything else is ignored.
+public enum NewSessionProfileLookup: Sendable, Equatable {
+    /// No committed destination yet, or it was edited.
+    case idle
+    case loading(AccountProfileLookupTicket)
+    case ready(AccountProfileLookupTicket, SessionProfilesResponseMessage)
+    /// Needs an explicit retry.
+    case failed(directory: String, message: String)
+}
+
+extension NewSessionDraft {
+    /// The live answer for the selected machine. Without a store the sheet is legacy.
+    public var profileSupport: AccountProfileSupport {
+        store?.accountProfileSupport(machineID: machineID) ?? .incapable(message: "")
+    }
+
+    /// Whether this sheet creates through a profile. The picker and a profile create are offered
+    /// only on an active, admitted route whose current hello lists `session_profiles`; a sheet that
+    /// already started a profile choice on the machine stays blocked (never a legacy create)
+    /// when that route goes away or loses the capability.
+    public var usesProfiles: Bool {
+        if case .capable = profileSupport { return true }
+        return profileFlowMachineID == machineID
+    }
+
+    /// The profiles the chosen harness may start in, in the machine's order. A refused reply is
+    /// gated by `canCreateInProfile`, which is the one refusal gate for a create.
+    public var eligibleProfiles: [AccountProfileOffer] {
+        guard case .ready(_, let response) = profileLookup else { return [] }
+        return response.profiles.filter { $0.offers(harness: harness) }
+    }
+
+    public var selectedProfile: AccountProfileOffer? {
+        guard let selectedProfileID else { return nil }
+        return eligibleProfiles.first { $0.id == selectedProfileID }
+    }
+
+    /// Why the selected profile applies, or what the person must do. Nil while nothing is known.
+    public var profileReason: String? {
+        guard case .ready(_, let response) = profileLookup else { return nil }
+        if let refusal = response.refusal { return refusal.text }
+        if eligibleProfiles.isEmpty {
+            return "No profile this machine offers can start \(Self.harnessArticlePhrase(for: harness)) session here."
+        }
+        if let selected = selectedProfile {
+            if profileChosenByPerson { return "Chosen by you" }
+            if response.offeredDefault(for: harness)?.id == selected.id {
+                switch response.defaultProfile?.source {
+                case .folder?: return "From this folder's mapping"
+                case .machineDefault?: return "This machine's default"
+                case .builtIn?: return "Built-in default sign-in"
+                case nil: return "This machine's resolution"
+                }
+            }
+            return "Chosen by you"
+        }
+        if response.defaultProfile == nil {
+            return "This folder's own profile does not accept sessions from your devices. Choose a profile."
+        }
+        return "This folder's profile cannot start \(Self.harnessArticlePhrase(for: harness)) session here. Choose a profile."
+    }
+
+    /// What blocks a profile create, for the person. Nil when Create can proceed.
+    public var profileBlocker: String? {
+        if case .incapable(let message) = profileSupport, profileFlowMachineID == machineID {
+            return message.isEmpty ? AccountProfileCopy.routeChanged : message
+        }
+        if case .unavailable = profileSupport { return "This machine is not connected. Wait for it to reconnect." }
+        switch profileLookup {
+        case .idle:
+            return trimmedRepository.isEmpty ? nil : "Confirm the folder to look up its profile."
+        case .loading: return "Profile: resolving…"
+        case .failed(_, let message): return message
+        case .ready(_, let response):
+            if let refusal = response.refusal { return refusal.text }
+            if profileCreateUncertain { return AccountProfileCopy.uncertainCreate }
+            return selectedProfile == nil ? AccountProfileCopy.chooseRequired : nil
+        }
+    }
+
+    public var isCreatingInProfile: Bool { profileCreateRequestID != nil }
+
+    /// The route itself is checked again by the store when sending: a changed admission gives
+    /// `routeChanged` and a fresh lookup, never a send.
+    var canCreateInProfile: Bool {
+        guard !isCreatingInProfile, !profileCreateUncertain, case .ready(let ticket, let response) = profileLookup,
+              response.refusal == nil, selectedProfile != nil,
+              ticket.directory == trimmedRepository,
+              profileSupport.route != nil
+        else { return false }
+        return true
+    }
+
+    /// The person checked the session list after an uncertain create; Create is offered again.
+    public func acknowledgeUncertainCreate() {
+        guard profileCreateUncertain else { return }
+        if let store { store.acknowledgeUncertainProfileCreate(machineID: machineID) } else { localCreateUncertain = false }
+        profileCreateMessage = nil
+    }
+
+    /// A profile create on this machine may have started a session the person has not checked:
+    /// kept per machine in the store, so closing and reopening the sheet does not offer Create
+    /// again. Cleared by the acknowledgment or a new admission of the machine.
+    public var profileCreateUncertain: Bool {
+        store?.profileCreateIsUncertain(machineID: machineID) ?? localCreateUncertain
+    }
+
+    /// Fixes the destination the profile answers for: on open, a submitted or left path field,
+    /// a chosen recent repository, or another machine. Starts a fresh lookup on a capable route.
+    public func commitDestination() {
+        guard !isClosed, !isCreatingInProfile else { return }
+        let directory = trimmedRepository
+        if case .loading(let ticket) = profileLookup, ticket.directory == directory,
+           profileSupport.route == ticket.route { return }
+        if case .ready(let ticket, _) = profileLookup, ticket.directory == directory,
+           profileSupport.route == ticket.route { return }
+        resetProfile()
+        committedDirectory = directory
+        guard !directory.isEmpty, let store, profileSupport.route != nil else { return }
+        profileFlowMachineID = machineID
+        let gate = AccountProfileReplyGate<AccountProfileLookupOutcome>()
+        guard let ticket = store.requestAccountProfiles(machineID: machineID, directory: directory, onResult: gate.deliver)
+        else {
+            profileLookup = .failed(directory: directory, message: AccountProfileCopy.lookupFailed)
+            return
+        }
+        profileLookup = .loading(ticket)
+        pendingLookupID = ticket.requestID
+        gate.install { [weak self, requestID = ticket.requestID] in self?.receiveProfileLookup($0, requestID: requestID) }
+    }
+
+    /// An explicit retry after a failed lookup, or a fresh one after the route changed.
+    public func retryProfileLookup() {
+        guard !isCreatingInProfile else { return }
+        resetProfile()
+        commitDestination()
+    }
+
+    /// Called when the machine's live route changes: a ready or pending choice bound to the old
+    /// route is dropped and resolved again; a failure waits for the person's retry.
+    public func profileRouteChanged() {
+        guard !isClosed, !isCreatingInProfile else { return }
+        let current = profileSupport.route
+        switch profileLookup {
+        case .loading(let ticket), .ready(let ticket, _):
+            guard ticket.route != current else { return }
+            resetProfile()
+            commitDestination()
+        case .idle:
+            if current != nil, !trimmedRepository.isEmpty, committedDirectory == trimmedRepository { commitDestination() }
+        case .failed: break
+        }
+    }
+
+    public func selectProfile(_ id: String) {
+        guard !isCreatingInProfile, case .ready(_, let response) = profileLookup,
+              eligibleProfiles.contains(where: { $0.id == id }) else { return }
+        selectedProfileID = id
+        profileChosenByPerson = response.offeredDefault(for: harness)?.id != id
+        profileCreateMessage = nil
+    }
+
+    /// Sends one create in the selected profile on the route the lookup used. Dismiss on
+    /// `profileCreated`; a refusal keeps the whole draft and shows the machine's text.
+    @discardableResult
+    public func createInProfile() -> Bool {
+        guard let store, canCreate, case .ready(let ticket, _) = profileLookup,
+              let profile = selectedProfile, let submission else { return false }
+        profileCreateMessage = nil
+        let gate = AccountProfileReplyGate<AccountProfileCreateOutcome>()
+        let requestID = store.createSessionInProfile(submission, profileID: profile.id, route: ticket.route,
+                                                     onResult: gate.deliver)
+        profileCreateRequestID = requestID
+        gate.install { [weak self] in self?.receiveProfileCreate($0, requestID: requestID) }
+        return requestID != nil
+    }
+
+    /// The sheet closed: late replies change nothing.
+    public func closeProfileFlow() {
+        isClosed = true
+        pendingLookupID = nil
+        profileCreateRequestID = nil
+    }
+
+    /// Only the answer to the lookup this sheet is waiting for counts; any earlier one is stale.
+    private func receiveProfileLookup(_ outcome: AccountProfileLookupOutcome, requestID: String) {
+        guard !isClosed, case .loading(let ticket) = profileLookup, ticket.requestID == requestID,
+              requestID == pendingLookupID else { return }
+        pendingLookupID = nil
+        switch outcome {
+        case .response(let response):
+            guard response.requestId == ticket.requestID, ticket.directory == trimmedRepository else { return }
+            profileLookup = .ready(ticket, response)
+            selectedProfileID = response.offeredDefault(for: harness)?.id
+            profileChosenByPerson = false
+        case .failed(let failure):
+            profileLookup = .failed(directory: ticket.directory ?? "", message: failure.message)
+            selectedProfileID = nil
+        }
+    }
+
+    private func receiveProfileCreate(_ outcome: AccountProfileCreateOutcome, requestID: String?) {
+        guard !isClosed, requestID == profileCreateRequestID else { return }
+        profileCreateRequestID = nil
+        switch outcome {
+        case .created:
+            profileCreated = true
+        case .refused(let text):
+            profileCreateMessage = text
+            profileCreateResultRevision += 1
+        case .notSent:
+            profileCreateMessage = AccountProfileCopy.notSent
+            profileCreateResultRevision += 1
+        case .uncertain:
+            if store == nil { localCreateUncertain = true }
+            profileCreateMessage = AccountProfileCopy.uncertainCreate
+            profileCreateResultRevision += 1
+        case .routeChanged:
+            profileCreateMessage = AccountProfileCopy.routeChanged
+            profileCreateResultRevision += 1
+            resetProfile()
+            commitDestination()
+        }
+    }
+
+    func resetProfile() {
+        guard !isCreatingInProfile else { return }
+        profileLookup = .idle
+        pendingLookupID = nil
+        selectedProfileID = nil
+        profileChosenByPerson = false
+        committedDirectory = nil
+    }
+
+    func reconcileProfileSelection() {
+        guard case .ready(_, let response) = profileLookup else { return }
+        if let id = selectedProfileID, !eligibleProfiles.contains(where: { $0.id == id }) {
+            selectedProfileID = nil
+            profileChosenByPerson = false
+        }
+        if selectedProfileID == nil, let offered = response.offeredDefault(for: harness) {
+            selectedProfileID = offered.id
+            profileChosenByPerson = false
+        }
+    }
 }

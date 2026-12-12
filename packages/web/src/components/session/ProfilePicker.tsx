@@ -1,13 +1,18 @@
 import { selectableProfileIds } from '@/lib/profile-sheet-state';
 import type { ProfileLookupState } from '@/lib/profile-sheet-state';
+import { type ProfileStatusMachine, claudeProfileSignInWarning } from '@/lib/profile-status';
+import { harnessLabel } from '@/lib/session-display';
+import type { HarnessId } from '@remi/shared';
 import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
 
 interface ProfilePickerProps {
   readonly directory: string;
+  readonly harness?: HarnessId;
   readonly lookup: ProfileLookupState;
   readonly selectedProfile: string | null;
   readonly creating: boolean;
   readonly error: string | null;
+  readonly profileStatusMachine?: ProfileStatusMachine | undefined;
   readonly onSelectProfile: (profileId: string) => void;
   readonly onStart: (profileId: string) => void;
 }
@@ -38,17 +43,27 @@ function defaultReason(source: unknown): string {
   }
 }
 
-function selectableProfiles(response: SessionProfilesResponseMessage) {
-  const ids = new Set(selectableProfileIds(response));
+function harnessDisplayTitle(harness: HarnessId): string {
+  return harnessLabel(harness) ?? 'Claude';
+}
+
+function indefiniteArticle(word: string): string {
+  return /^[AEIOU]/i.test(word) ? 'an' : 'a';
+}
+
+function selectableProfiles(response: SessionProfilesResponseMessage, harness: HarnessId) {
+  const ids = new Set(selectableProfileIds(response, harness));
   return response.profiles.filter((profile) => ids.has(profile.id));
 }
 
 export function ProfilePicker({
   directory,
+  harness = 'claude',
   lookup,
   selectedProfile,
   creating,
   error,
+  profileStatusMachine,
   onSelectProfile,
   onStart,
 }: ProfilePickerProps) {
@@ -95,7 +110,7 @@ export function ProfilePicker({
   }
 
   const response = lookup.response;
-  const profiles = selectableProfiles(response);
+  const profiles = selectableProfiles(response, harness);
   const defaultChoice =
     response.default && profiles.find((profile) => profile.id === response.default?.id);
   const selectedIsOffered =
@@ -103,12 +118,21 @@ export function ProfilePicker({
   const chosenProfileId = selectedIsOffered ? selectedProfile : (defaultChoice?.id ?? '');
   const chosenProfile = profiles.find((profile) => profile.id === chosenProfileId);
   const refusal = refusalText(response.refused);
+  const noEligibleProfiles = !response.refused && profiles.length === 0;
   const noDefault = !response.refused && response.default === undefined;
   const defaultCannotStart = !response.refused && response.default !== undefined && !defaultChoice;
-  const canStart = Boolean(!refusal && chosenProfile && !creating);
-  const selectionPrompt = noDefault
-    ? "This folder's own profile does not accept sessions from your devices. Choose a profile."
-    : "This folder's profile cannot start a Claude session here. Choose a profile.";
+  const signInWarning =
+    harness === 'claude' && !refusal
+      ? claudeProfileSignInWarning(profileStatusMachine, chosenProfileId || null)
+      : null;
+  const canStart = Boolean(!refusal && chosenProfile && !creating && !signInWarning);
+  const harnessTitle = harnessDisplayTitle(harness);
+  const harnessPhrase = `${indefiniteArticle(harnessTitle)} ${harnessTitle}`;
+  const selectionPrompt = noEligibleProfiles
+    ? `No profile this machine offers can start ${harnessPhrase} session here.`
+    : noDefault
+      ? "This folder's own profile does not accept sessions from your devices. Choose a profile."
+      : `This folder's profile cannot start ${harnessPhrase} session here. Choose a profile.`;
 
   return (
     <div className="border-t border-[var(--color-border)] px-5 py-3">
@@ -141,11 +165,17 @@ export function ProfilePicker({
 
       {response && !refusal && (
         <p className="pt-1.5 text-xs text-[var(--color-text-muted)]">
-          {!chosenProfileId && (noDefault || defaultCannotStart)
+          {!chosenProfileId && (noEligibleProfiles || noDefault || defaultCannotStart)
             ? selectionPrompt
             : chosenProfileId === defaultChoice?.id
               ? defaultReason(response.default?.source)
               : 'Chosen by you'}
+        </p>
+      )}
+
+      {signInWarning && (
+        <p role="alert" className="pt-2 text-sm text-[var(--color-error)]">
+          {signInWarning}
         </p>
       )}
 

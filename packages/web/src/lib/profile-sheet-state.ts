@@ -1,3 +1,4 @@
+import type { HarnessId } from '@remi/shared';
 import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
 import type { UUID } from '@remi/shared/types.ts';
 
@@ -30,6 +31,7 @@ export type ProfileCreateState =
 
 export interface ProfileSheetState {
   readonly open: boolean;
+  readonly selectedHarness: HarnessId;
   readonly selectedDirectory: string | null;
   readonly selectedProfile: string | null;
   readonly lookup: ProfileLookupState;
@@ -38,8 +40,9 @@ export interface ProfileSheetState {
 }
 
 export type ProfileSheetAction =
-  | { readonly type: 'open' }
+  | { readonly type: 'open'; readonly defaultHarness?: HarnessId | undefined }
   | { readonly type: 'close' }
+  | { readonly type: 'harness-selected'; readonly harness: HarnessId }
   | { readonly type: 'directory-selected'; readonly directory: string }
   | { readonly type: 'path-edited' }
   | {
@@ -72,9 +75,13 @@ export const PROFILE_CONNECTION_CLOSED = 'The connection to this machine closed.
 export const PROFILE_CREATE_FAILURE = 'The machine refused this request.';
 export const PROFILE_CHOOSE_REQUIRED = 'Choose a profile first.';
 
-export function createInitialProfileSheetState(open = false): ProfileSheetState {
+export function createInitialProfileSheetState(
+  open = false,
+  harness: HarnessId = 'claude',
+): ProfileSheetState {
   return {
     open,
+    selectedHarness: harness,
     selectedDirectory: null,
     selectedProfile: null,
     lookup: { status: 'idle' },
@@ -83,7 +90,10 @@ export function createInitialProfileSheetState(open = false): ProfileSheetState 
   };
 }
 
-export function selectableProfileIds(response: SessionProfilesResponseMessage): readonly string[] {
+export function selectableProfileIds(
+  response: SessionProfilesResponseMessage,
+  harness: HarnessId = 'claude',
+): readonly string[] {
   if (!Array.isArray(response.profiles)) return [];
   return response.profiles
     .filter(
@@ -91,27 +101,31 @@ export function selectableProfileIds(response: SessionProfilesResponseMessage): 
         profile &&
         typeof profile.id === 'string' &&
         Array.isArray(profile.harnesses) &&
-        profile.harnesses.includes('claude'),
+        profile.harnesses.includes(harness),
     )
     .map((profile) => profile.id);
 }
 
-export function offeredDefaultProfileId(response: SessionProfilesResponseMessage): string | null {
+export function offeredDefaultProfileId(
+  response: SessionProfilesResponseMessage,
+  harness: HarnessId = 'claude',
+): string | null {
   const id = response.default?.id;
-  return id !== undefined && selectableProfileIds(response).includes(id) ? id : null;
+  return id !== undefined && selectableProfileIds(response, harness).includes(id) ? id : null;
 }
 
 export function canStartCreate(
   state: ProfileSheetState,
   directory: string,
   profileId: string,
+  harness: HarnessId = state.selectedHarness,
 ): boolean {
   return (
     state.create.status !== 'pending' &&
     state.lookup.status === 'ready' &&
     state.selectedDirectory === directory &&
     state.selectedProfile === profileId &&
-    selectableProfileIds(state.lookup.response).includes(profileId)
+    selectableProfileIds(state.lookup.response, harness).includes(profileId)
   );
 }
 
@@ -120,8 +134,9 @@ export function runProfileCreateIfAllowed<T>(
   directory: string,
   profileId: string,
   request: () => T,
+  harness: HarnessId = state.selectedHarness,
 ): { readonly allowed: false } | { readonly allowed: true; readonly result: T } {
-  if (!canStartCreate(state, directory, profileId)) return { allowed: false };
+  if (!canStartCreate(state, directory, profileId, harness)) return { allowed: false };
   return { allowed: true, result: request() };
 }
 
@@ -131,9 +146,25 @@ export function profileSheetReducer(
 ): ProfileSheetState {
   switch (action.type) {
     case 'open':
-      return createInitialProfileSheetState(true);
+      return createInitialProfileSheetState(true, action.defaultHarness ?? 'claude');
     case 'close':
       return createInitialProfileSheetState();
+    case 'harness-selected': {
+      if (state.create.status === 'pending') return state;
+      let nextSelectedProfile = state.selectedProfile;
+      if (state.lookup.status === 'ready') {
+        const eligible = selectableProfileIds(state.lookup.response, action.harness);
+        if (nextSelectedProfile === null || !eligible.includes(nextSelectedProfile)) {
+          nextSelectedProfile = offeredDefaultProfileId(state.lookup.response, action.harness);
+        }
+      }
+      return {
+        ...state,
+        selectedHarness: action.harness,
+        selectedProfile: nextSelectedProfile,
+        createError: null,
+      };
+    }
     case 'directory-selected':
       if (state.create.status === 'pending') return state;
       return {
@@ -185,7 +216,7 @@ export function profileSheetReducer(
       }
       return {
         ...state,
-        selectedProfile: offeredDefaultProfileId(action.response),
+        selectedProfile: offeredDefaultProfileId(action.response, state.selectedHarness),
         lookup: { ...state.lookup, status: 'ready', response: action.response },
         create: { status: 'idle' },
         createError: null,
@@ -195,13 +226,16 @@ export function profileSheetReducer(
       if (state.lookup.status !== 'ready') return state;
       if (
         action.profileId !== '' &&
-        !selectableProfileIds(state.lookup.response).includes(action.profileId)
+        !selectableProfileIds(state.lookup.response, state.selectedHarness).includes(
+          action.profileId,
+        )
       ) {
         return state;
       }
       return { ...state, selectedProfile: action.profileId || null, createError: null };
     case 'create-started':
-      if (!canStartCreate(state, action.directory, action.profileId)) return state;
+      if (!canStartCreate(state, action.directory, action.profileId, state.selectedHarness))
+        return state;
       return {
         ...state,
         create: {

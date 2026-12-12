@@ -17,6 +17,7 @@ native targets now, not planned behavior.
 | Plan approval and terminal-only cards | Yes | Yes | Yes | Terminal-only cards never offer answer controls. |
 | Typed chat with prompt guard | Yes | Yes | Yes | Native apps present daemon errors in dismissible banners. |
 | Create session | Yes | Yes | Yes | Native apps support recent repositories, new worktrees, advertised harnesses, optional model selection, and legacy fallback. |
+| Account profiles: picker, badges, read-only list (#1788) | Yes (picker and badges) | Built, not run | Built, not run | Source and Swift tests only; no simulator or Mac window has shown it (J10 capture pending). On a machine whose current `hello_ack` lists `session_profiles`, the new-session sheet looks up the selectable profiles for the committed folder, preselects only an offered default eligible for the harness, sends the chosen id (an explicit `default` included) and stays open until the matching result; a refusal is shown verbatim (escaped) in the sheet with the draft kept, and a lost create is reported as uncertain and never sent again. Rows, Board tiles and the session header show the profile from the machine's current census, create result or attach; Machines (iPhone and iPad) and Mac Settings list the machine's selectable profiles with "Status unavailable". Sign-in status, Check, the profile manager and the filter chip are not built (phase 2b, A2). A machine without the capability keeps the legacy sheet and create frame. |
 | Add/persist direct machines | Yes | Yes | Yes | Native apps can forget endpoints without stopping their remote sessions. Discovery is not inferred on loopback. |
 | Local card notifications | Yes | Yes | Yes | Native apps notify once for new cards and remove resolved notifications. iPhone Preferences and Mac Settings request system permission from an explicit action; both explain denied access and link back to system settings. |
 | Remote push / lock-screen answers | Yes | Yes — hardware verified | Implemented — acceptance open | The signed iPhone path has physical lock-screen Yes and Watch-mirrored No evidence in #1242. Mac source registration and action handling ship, but two-machine signed-Mac acceptance remains open. |
@@ -29,8 +30,8 @@ native targets now, not planned behavior.
 | Machine problem rows and recovery notes | No | Yes | Built, not run | Mac sidebar uses `RemiMachineStripPresentation` (problem rows, unique labels for same-named machines, accessibility labels) and `RemiMachineRecoveryState` copy. The recovery actions stay in the sessions column. |
 | Menu bar commands | N/A | N/A | Built, not run | Go menu (Inbox, Next and Previous Needs You, Previous and Next Session, Previous and Next Machine, Reconnect) and Find in Conversation. |
 | Window state restoration | No | Partial | Partial | Mac restores column layout and per-session unsent drafts per window with scene storage; machine and session selection already persisted. The Inbox view itself is not restored. |
-| Read-only terminal view | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has the pane, a strict view controller, and a monochrome screen view (#1639), shown only when the machine advertises `terminal_view` and the route can carry it. No daemon advertises it yet, and the app has no secure transport for it (ADR 0047), so it cannot be used. Mac wiring is not done. |
-| File download by path | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. The app has no signed direct HTTPS/WSS transport (ADR 0045), so it cannot be used. There is no directory browsing in the protocol. Mac wiring is not done. |
+| Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | No | The iPhone/iPad screen has the pane, strict controller and monochrome grid (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`, UIKit background concealment) when startup `[daemon.panes].terminal_view = true` (default `false`); relay terminal, file downloads, PTY input and remote resize remain disabled, Mac wiring is not done, and `OG-VIS` / `OG-TRUST` remain pending. |
+| File download by path | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. Signed direct WSS transport shipped (#1862), while `file_download` remains off (`PaneTransportPolicy.current.directFileDownload == false` and daemon non-advertisement). There is no directory browsing in the protocol. Mac wiring is not done. |
 | Diffs | Web has terminal-era surfaces | No | No | Out of scope X5 (#1245). |
 
 The Capacitor app should not be retired yet. Native relay and background-answer source
@@ -107,3 +108,22 @@ Limitations found:
 - Machine recovery actions (retry, approval commands) remain in the sessions column; the
   sidebar only names the state.
 - The `remi pair` QR flow is still iPhone only.
+
+## Direct terminal pane (#1641)
+
+- **Direct-first qualification (`2026-12-10`):** `HubCapability.terminalView` is
+  advertised on attached session daemons (Claude and Codex) only over signed
+  public WSS when `[daemon.panes].terminal_view = true` (default `false`, read
+  at startup only).
+- **Admission and actor guards:** `MachineStore` and `MachinePanes` key every
+  route by endpoint/generation, require a matching-session child `hello_ack`,
+  check N1 `SecureDirectAdmission`, serialize sends, conceal terminal snapshots
+  in UIKit background/resign transitions (`RemiTerminalScreenView`), keep the
+  last dimmed screen in memory only on transient disconnect or expiry, and
+  clear/retire views on leave, non-expiry refusal, capability withdrawal,
+  detach/rebind, auth rejection, Forget, suspension or key rotation.
+  `RemiConnection` classifies outgoing frames before any write, refusing plain
+  `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*` and `image_*`.
+- **What remains separate:** UI previews and device visuals (`OG-VIS`), two-machine
+  system-trusted WSS execution (`OG-TRUST`), encrypted relay terminal routing
+  and Mac app wiring remain outside this direct iPhone/iPad change.

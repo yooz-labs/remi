@@ -1,0 +1,71 @@
+{
+  "type": "profile_usage_response",
+  "id": "22222222-aaaa-4aaa-aaaa-222222222222",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "requestId": "11111111-aaaa-4aaa-aaaa-111111111111",
+  "profiles": [
+    {
+      "id": "work",
+      "label": "Work",
+      "refreshSource": "codex",
+      "billing": "subscription",
+      "windows": [
+        {
+          "id": "claude:fiveHour",
+          "source": "claude",
+          "lengthMinutes": 300,
+          "usedPercent": 90,
+          "resetsAt": 1767236400,
+          "observedAt": 1767225600000
+        },
+        {
+          "id": "codex:primary",
+          "source": "codex",
+          "lengthMinutes": 10080,
+          "usedPercent": 75.25,
+          "observedAt": 1767225600012.5
+        }
+      ],
+      "buckets": [
+        {
+          "id": "codex-tool",
+          "windows": [
+            {
+              "id": "codex:bucket:codex-tool:secondary",
+              "source": "codex",
+              "observedAt": 1767225600012.5
+            }
+          ]
+        }
+      ],
+      "ordinaryUsageAllowed": false,
+      "limitReached": "rate_limit_reached",
+      "plan": "pro",
+      "planDeclared": "subscription",
+      "thresholds": {
+        "warn": 90,
+        "offer": 95
+      },
+      "sameAccountAs": ["default"],
+      "sameAccount": true,
+      "accountChangedAt": 1767225500000,
+      "refreshedAt": 1767225600030
+    },
+    {
+      "id": "default",
+      "label": "Default sign-in",
+      "refreshSource": null,
+      "billing": "unknown",
+      "windows": [],
+      "ordinaryUsageAllowed": null,
+      "thresholds": {
+        "warn": 90,
+        "offer": 95
+      }
+    }
+  ],
+  "refresh": {
+    "id": "work",
+    "outcome": "refreshed"
+  }
+}

@@ -34,6 +34,9 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'file_download',
       'notifications',
       'session_profiles',
+      'profile_usage',
+      'profile_status',
+      'terminal_view',
     ]);
     expect(PROTOCOL_CAPABILITIES['image_insertion']).toBe(
       'add an image to the attached Claude draft',
@@ -55,6 +58,21 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
     expect(
       hubSupport({ protocolVersion: 1, capabilities: [] }, ['session_profiles']),
     ).toMatchObject({ supported: false, missing: ['session_profiles'] });
+  });
+
+  test('profile status requires its capability', () => {
+    expect(
+      hubSupport({ protocolVersion: 1, capabilities: ['profile_status'] }, ['profile_status'])
+        .supported,
+    ).toBe(true);
+    expect(
+      hubSupport({ protocolVersion: 1, capabilities: ['session_profiles'] }, ['profile_status']),
+    ).toMatchObject({
+      supported: false,
+      missing: ['profile_status'],
+      message:
+        "This machine's remi cannot show or check the sign-in of its profiles. Update remi on that machine and restart it.",
+    });
   });
 });
 

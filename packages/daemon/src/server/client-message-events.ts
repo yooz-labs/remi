@@ -46,6 +46,7 @@ import type {
   ImageStagingIngressResult,
   NativeAnswerMessage,
   NotificationHostRequest,
+  ProfileGuideRequestMessage,
   PushPreferences,
   UUID,
 } from '@remi/shared';
@@ -133,6 +134,15 @@ export interface ClientMessageEventArgs {
   /** The repositories of the machine's recent sessions (#1236 phase C). */
   onRecentRepositoriesRequest: [requestId: UUID, limit: number | undefined];
   onSessionProfilesRequest: [requestId: UUID, directory: string | undefined];
+  onProfileStatusRequest: [requestId: UUID];
+  onProfileCheckRequest: [requestId: UUID, profileId: string];
+  onProfileSettingsRequest: [requestId: UUID, profileId: string];
+  onProfileGuideRequest: [
+    requestId: UUID,
+    request: Omit<ProfileGuideRequestMessage, 'type' | 'id' | 'timestamp'>,
+  ];
+  onProfileUsageRequest: [requestId: UUID, allowed: () => boolean];
+  onProfileUsageRefreshRequest: [requestId: UUID, profileId: string, allowed: () => boolean];
 
   /** Transcript load request received. */
   onTranscriptLoadRequest: [sessionId: string, requestId: UUID];
@@ -195,6 +205,12 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onSessionListRequest',
   'onRecentRepositoriesRequest',
   'onSessionProfilesRequest',
+  'onProfileStatusRequest',
+  'onProfileCheckRequest',
+  'onProfileSettingsRequest',
+  'onProfileGuideRequest',
+  'onProfileUsageRequest',
+  'onProfileUsageRefreshRequest',
   'onTranscriptLoadRequest',
   'onCreateSessionRequest',
   'onTerminalResize',

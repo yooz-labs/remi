@@ -1,0 +1,4 @@
+{"label":"synthetic-from-schema","client":"S","dir":"in","frame":{"id":201,"result":{"accountId":"synthetic-account","ordinaryUsageAllowed":false,"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1700000000},"secondary":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1700000000},"secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":1700000000}}}}}}
+{"label":"synthetic-from-schema","client":"S","dir":"in","frame":{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":30},"secondary":null}}}}
+{"label":"synthetic-from-schema","client":"S","dir":"in","frame":{"id":202,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}}
+{"label":"synthetic-from-schema","client":"S","dir":"in","frame":{"method":"account/updated","params":{"authMode":null,"planType":null}}}

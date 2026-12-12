@@ -17,6 +17,7 @@ final class PhoneNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNo
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        PhoneBackgroundSuspensionCoordinator.install(on: NativeRelayNotifications.shared)
         return true
     }
 

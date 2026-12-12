@@ -606,10 +606,15 @@ public struct RemiBoardTile<Question: View>: View {
 
     // MARK: look
 
-    private var subtitle: String {
-        [session.machineName, session.project, session.harness == "claude" ? nil : session.harness]
+    static func subtitleText(for session: RemiSessionSummary) -> String {
+        [session.machineName, session.project, RemiHarnessDisplay.tileSubtitleName(session.harness),
+         session.profileBadge?.rowText]
             .compactMap { $0 }
             .joined(separator: " · ")
+    }
+
+    private var subtitle: String {
+        Self.subtitleText(for: session)
     }
 
     private var dotColor: Color {
@@ -643,6 +648,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     private var accessibilityLabel: String {
         var parts = [session.name, session.machineName, session.project]
+        if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
         if needsYou {
             parts.append(
                 session.openQuestionCount > 1 ? "needs you, \(session.openQuestionCount) questions" : "needs you"

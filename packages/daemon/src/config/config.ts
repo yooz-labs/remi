@@ -10,8 +10,12 @@ import * as path from 'node:path';
 import { DAEMON_BASE_PORT, DAEMON_PORT_RANGE, errorToString } from '@remi/shared';
 import { parse as parseToml } from 'smol-toml';
 import { DEFAULT_PUSH_LEASE_HOURS } from '../notifications/push-lease.ts';
-import { parseProfiles } from '../profiles/profile-config.ts';
-import type { Profiles } from '../profiles/profile-config.ts';
+import {
+  type Profiles,
+  parseProfiles,
+  profileCheckIntervalSeconds,
+  profileCheckTimeoutSeconds,
+} from '../profiles/profile-config.ts';
 import { remiHome } from './remi-home.ts';
 
 const REMI_DIR = remiHome();
@@ -23,9 +27,20 @@ export interface DaemonTlsConfig {
   readonly private_key_file: string;
 }
 
+/** Native pane feature gates (#1641). Restart required to apply changes. */
+export interface DaemonPanesConfig {
+  readonly terminal_view: boolean;
+}
+
+const DEFAULT_DAEMON_PANES: DaemonPanesConfig = {
+  // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
+  terminal_view: false,
+};
+
 /** Daemon settings (restart required to apply changes) */
 export interface DaemonConfig {
   readonly tls: DaemonTlsConfig | null;
+  readonly panes?: DaemonPanesConfig;
   readonly hub_auto_start: boolean;
   readonly base_port: number;
   readonly port_range: number;
@@ -207,7 +222,7 @@ export interface FeaturesConfig {
 
 /** #1473: the CLI's session launch default; wire/store omission still means Claude. */
 export interface HarnessConfig {
-  readonly default: 'claude' | 'codex';
+  readonly default: 'claude' | 'codex' | 'agy';
 }
 
 /** Complete Remi configuration */
@@ -341,10 +356,21 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
     return result;
   }
 
+  const rawDaemon = partial['daemon'] as Record<string, unknown> | undefined;
+  const mergedDaemon = mergeSection(base.daemon, rawDaemon);
+  if (rawDaemon && 'panes' in rawDaemon) {
+    mergedDaemon.panes = mergeSection(
+      base.daemon.panes ?? DEFAULT_DAEMON_PANES,
+      rawDaemon['panes'] as Record<string, unknown> | undefined,
+    );
+  } else if (base.daemon.panes !== undefined) {
+    mergedDaemon.panes = { ...base.daemon.panes };
+  }
+
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
-    daemon: mergeSection(base.daemon, partial['daemon'] as Record<string, unknown> | undefined),
+    daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
     network: mergeSection(base.network, partial['network'] as Record<string, unknown> | undefined),
     auth: mergeSection(base.auth, partial['auth'] as Record<string, unknown> | undefined),
@@ -436,6 +462,7 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
         throw new Error('TLS_CONFIG_INVALID: daemon must be a table');
       }
       if ('tls' in daemon) assertDaemonTlsConfig((daemon as Record<string, unknown>)['tls']);
+      if ('panes' in daemon) validateDaemonPanesTable((daemon as Record<string, unknown>)['panes']);
     }
     const merged = deepMerge(DEFAULT_CONFIG, parsed);
     const legacy = legacyAutoApprove(parsed);
@@ -523,8 +550,10 @@ function validateHarnessTable(table: unknown, configPath: string): void {
     throw new Error(`Invalid harness in ${configPath}: only default is supported`);
   }
   const value = (table as Record<string, unknown>)['default'];
-  if (value !== undefined && value !== 'claude' && value !== 'codex') {
-    throw new Error(`Invalid harness.default in ${configPath}: expected "claude" or "codex"`);
+  if (value !== undefined && value !== 'claude' && value !== 'codex' && value !== 'agy') {
+    throw new Error(
+      `Invalid harness.default in ${configPath}: expected "claude", "codex" or "agy"`,
+    );
   }
 }
 
@@ -584,6 +613,7 @@ function validateDaemon(cfg: DaemonConfig, configPath: string): void {
     );
   }
   assertDaemonTlsConfig(cfg.tls);
+  assertDaemonPanesConfig(cfg.panes, configPath);
   const v: unknown = cfg.allowed_origins;
   if (!Array.isArray(v) || !v.every((s) => typeof s === 'string')) {
     throw new Error(
@@ -688,6 +718,54 @@ function validateTerminal(cfg: TerminalConfig, configPath: string): void {
   }
 }
 
+/** Validate `[daemon.panes]` before merging discards unknown keys or non-table values (#1641). */
+function validateDaemonPanesTable(table: unknown): void {
+  if (typeof table !== 'object' || table === null || Array.isArray(table)) {
+    throw new Error('PANES_CONFIG_INVALID: daemon.panes must be a table');
+  }
+  const prototype = Object.getPrototypeOf(table);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error('PANES_CONFIG_INVALID: daemon.panes must be a table');
+  }
+  const record = table as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'terminal_view') {
+      throw new Error('PANES_CONFIG_INVALID: daemon.panes contains an unsupported key');
+    }
+  }
+  if ('terminal_view' in record && typeof record['terminal_view'] !== 'boolean') {
+    throw new Error('PANES_CONFIG_INVALID: daemon.panes.terminal_view must be a boolean');
+  }
+}
+
+/** Validate the merged `daemon.panes` settings fail-closed (#1641). */
+export function assertDaemonPanesConfig(
+  value: unknown,
+  configPath: string = CONFIG_PATH,
+): asserts value is DaemonPanesConfig | undefined {
+  if (value === undefined) return;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`PANES_CONFIG_INVALID: daemon.panes in ${configPath} must be a table`);
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error(`PANES_CONFIG_INVALID: daemon.panes in ${configPath} must be a table`);
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'terminal_view') {
+      throw new Error(
+        `PANES_CONFIG_INVALID: daemon.panes in ${configPath} contains an unsupported key`,
+      );
+    }
+  }
+  if (typeof record['terminal_view'] !== 'boolean') {
+    throw new Error(
+      `PANES_CONFIG_INVALID: daemon.panes.terminal_view in ${configPath} must be a boolean`,
+    );
+  }
+}
+
 /** Validate the complete TLS table before merging can discard unknown fields. */
 export function assertDaemonTlsConfig(value: unknown): asserts value is DaemonTlsConfig | null {
   if (value === null) return;
@@ -727,6 +805,7 @@ export function assertDaemonTlsConfig(value: unknown): asserts value is DaemonTl
  */
 export function applyEnvOverrides(config: RemiConfig): RemiConfig {
   assertDaemonTlsConfig(config.daemon.tls);
+  assertDaemonPanesConfig(config.daemon.panes, CONFIG_PATH);
   validateAuth(config.auth, CONFIG_PATH);
   validateAwake(config.awake, CONFIG_PATH);
   const env = process.env;
@@ -830,7 +909,7 @@ export function generateDefaultConfig(): string {
 # expects = "subscription"
 
 [harness]
-# CLI session launches only; remi claude/remi codex and --harness override this.
+# CLI session launches only; remi claude/remi codex/remi agy and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
 
 [awake]
@@ -871,6 +950,10 @@ allowed_origins = []
 # [daemon.tls]
 # certificate_file = "certificates/server.pem"
 # private_key_file = "certificates/server.key"
+
+# [daemon.panes]
+# Signed direct WSS read-only terminal pane (restart required). Kept off by default (#1641).
+# terminal_view = ${DEFAULT_DAEMON_PANES.terminal_view}
 
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
@@ -968,9 +1051,12 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[profiles]');
   if ('error' in config.profiles) lines.push(`  ${config.profiles.error}`);
-  else
+  else {
+    lines.push(`  check_interval_seconds = ${profileCheckIntervalSeconds(config.profiles)}`);
+    lines.push(`  check_timeout_seconds = ${profileCheckTimeoutSeconds(config.profiles)}`);
     for (const [id, profile] of Object.entries(config.profiles.entries))
       lines.push(`  ${id}  ${profile.label}`);
+  }
   lines.push('');
   lines.push('[harness]');
   lines.push(`  default = "${config.harness.default}"`);
@@ -993,6 +1079,9 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push(
     `  tls = ${config.daemon.tls === null ? 'disabled' : 'configured (restart required)'}`,
   );
+  lines.push('');
+  lines.push('[daemon.panes]');
+  lines.push(`  terminal_view = ${config.daemon.panes?.terminal_view ?? false}`);
   lines.push('');
   lines.push('[network]');
   lines.push(`  mdns = ${config.network.mdns}`);

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createCreateSessionHandlers } from '../../../src/cli/handlers/create-session-events.ts';
+import { validateAgyRemoteArgs } from '../../../src/harness/agy/agy-args.ts';
 import { validateClaudeRemoteArgs } from '../../../src/harness/claude-args.ts';
 import { HarnessRegistry } from '../../../src/harness/registry.ts';
 import { parseProfiles } from '../../../src/profiles/profile-config.ts';
@@ -306,6 +307,150 @@ test('the real resume owner resolver pins a record-less transcript to its root',
     // Not found by the hub's discovery: an unknown id is a create in the folder's default.
     expect((await resume(secretTranscript)).ok).toBe(true);
     expect(spawned[2]?.slice(0, 4)).toEqual(['--remi-profile', 'default', '--harness', 'claude']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('makeResumeOwner matches non-Claude agy records for fail-closed hidden checks and default-owned folder resumes', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p2b-agy-resume-owner-')));
+  try {
+    const workFolder = path.join(root, 'work-project');
+    fs.mkdirSync(workFolder);
+    const profiles = parseProfiles({
+      work: {
+        label: 'Work',
+        folders: [workFolder],
+        remote_selectable: true,
+        claude: { expects: 'subscription' },
+      },
+      secret: {
+        label: 'Secret label',
+        remote_visible: false,
+        claude: { expects: 'subscription' },
+      },
+    });
+    if ('error' in profiles) throw new Error(profiles.error);
+    const store = new SessionStore(path.join(root, 'sessions.json'));
+    const secretConv = '019abcde-0000-7111-8222-000000000001';
+    const defaultConv = '019abcde-0000-7111-8222-000000000002';
+    const codexThread = '019abcde-0000-7111-8222-000000000003';
+    store.save(
+      {
+        remiSessionId: crypto.randomUUID(),
+        claudeSessionId: null,
+        harness: 'agy',
+        harnessSessionId: secretConv,
+        projectPath: root,
+        port: 19201,
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitedAt: new Date().toISOString(),
+        exitCode: 0,
+        profile: 'secret',
+        profileSnapshot: { revision: profiles.entries['secret']?.revision ?? '' },
+      },
+      { profile: 'secret', revision: profiles.entries['secret']?.revision ?? '' },
+    );
+    store.save({
+      remiSessionId: crypto.randomUUID(),
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: defaultConv,
+      projectPath: workFolder,
+      port: 19202,
+      pid: null,
+      startedAt: new Date().toISOString(),
+      exitedAt: new Date().toISOString(),
+      exitCode: 0,
+    });
+    store.save(
+      {
+        remiSessionId: crypto.randomUUID(),
+        claudeSessionId: null,
+        harness: 'codex',
+        harnessSessionId: codexThread,
+        projectPath: root,
+        port: 19203,
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitedAt: new Date().toISOString(),
+        exitCode: 0,
+        profile: 'secret',
+        profileSnapshot: { revision: profiles.entries['secret']?.revision ?? '' },
+      },
+      { profile: 'secret', revision: profiles.entries['secret']?.revision ?? '' },
+    );
+    const scope = new RemotePolicyScope(
+      () => profiles,
+      () => readProfileSidecar(new SessionProfilesFile(root)),
+    );
+    const discovery = new TranscriptDiscovery({
+      projectsDir: path.join(root, 'default'),
+      profileRoots: () => visibleProfileRoots(profiles, scope.profiles()),
+    });
+    const spawned: string[][] = [];
+    const handler = createCreateSessionHandlers({
+      profiles: scope.profiles,
+      sidecar: scope.sidecar,
+      resumeOwner: makeResumeOwner({
+        sessionStore: store,
+        discovery,
+        within: (fn, snapshot) => scope.run(fn, snapshot),
+      }),
+      harnesses: new HarnessRegistry({
+        claude: { command: '/bin/sh', validateRemoteArgs: validateClaudeRemoteArgs },
+        agy: { command: '/bin/sh', validateRemoteArgs: validateAgyRemoteArgs },
+      }),
+      liveSessionsRegistry: new SessionRegistryFile(path.join(root, 'live')),
+      spawningPorts: new Set(),
+      basePort: 19200,
+      portRange: 1,
+      bindHost: '127.0.0.1',
+      inheritedArgs: () => [],
+      findAvailableTcpPort: async () => 19200,
+      spawnDaemon: async (_port, _directory, args) => {
+        spawned.push(args);
+        return { sessionId: crypto.randomUUID(), port: 19200, pid: 1 };
+      },
+      send: () => true,
+    });
+
+    // Hidden profile owning an agy conversation fails closed instead of falling back to default.
+    const hiddenOutcome = await scope.run(() =>
+      handler.startSession(root, {
+        harness: 'agy',
+        args: ['--conversation', secretConv.toUpperCase()],
+      }),
+    );
+    expect(hiddenOutcome).toEqual({
+      ok: false,
+      error: 'That session was not found on this machine.',
+    });
+    expect(spawned).toEqual([]);
+
+    // Harness-scoped match: a codex thread id owned by secret does not match an agy lookup.
+    const crossHarnessOutcome = await scope.run(() =>
+      handler.startSession(root, { harness: 'agy', args: ['--conversation', codexThread] }),
+    );
+    expect(crossHarnessOutcome.ok).toBe(true);
+    expect(spawned[0]).toEqual([
+      '--remi-profile',
+      'default',
+      '--harness',
+      'agy',
+      '--',
+      '--conversation',
+      codexThread,
+    ]);
+
+    // Default-owned agy conversation inside a folder mapped to custom profile `work` (claude-only)
+    // still resolves via owner.record ('default') rather than rejecting with folder default `work`.
+    const defaultOutcome = await scope.run(() =>
+      handler.startSession(workFolder, { harness: 'agy', args: ['--conversation', defaultConv] }),
+    );
+    expect(defaultOutcome.ok).toBe(true);
+    expect(spawned[1]).toEqual(['--harness', 'agy', '--', '--conversation', defaultConv]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

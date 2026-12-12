@@ -553,11 +553,18 @@ export interface SessionProfileRef {
   readonly state?: 'current' | 'changed' | 'removed';
 }
 
+/** Verified live Claude wait. Both timestamps are Unix milliseconds. */
+export interface ProfileLimitWait {
+  readonly since: number;
+  readonly continuesAt?: number;
+}
+
 /**
  * A session visible through the discovery mechanism.
  * Combines daemon-managed sessions and externally-discovered transcript files.
  */
 export interface DiscoverableSession {
+  readonly limitWait?: ProfileLimitWait;
   /** The session's visible configured profile, when it has one. */
   readonly profile?: SessionProfileRef;
   /** Session ID (daemon UUID or Claude Code session ID from transcript path) */

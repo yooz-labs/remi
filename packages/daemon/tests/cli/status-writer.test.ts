@@ -46,6 +46,70 @@ describe('StatusWriter', () => {
     expect(content.adapters).toEqual(['ws']);
   });
 
+  test('keeps sanitized profile labels local to the file', () => {
+    let broadcast: unknown;
+    const writer = new StatusWriter(
+      baseStatus({ profileLabel: `${'a'.repeat(63)}\x1b😀z\u202e` }),
+      {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+        broadcast: (s) => {
+          broadcast = s;
+        },
+      },
+    );
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8')).profileLabel).toBe(`${'a'.repeat(63)}😀`);
+    expect(broadcast).toEqual(baseStatus());
+    expect('profileLabel' in (broadcast as object)).toBe(false);
+    writer.update({ profileLabel: 'Work \ud83d' });
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8')).profileLabel).toBe('Work ');
+    for (const initial of [baseStatus(), baseStatus({ mode: 'hub', profileLabel: 'unexpected' })]) {
+      const localWriter = new StatusWriter(initial, {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+      });
+      if (initial.mode === 'hub') localWriter.update({ profileLabel: 'also unexpected' });
+      localWriter.flush();
+      expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
+    }
+  });
+
+  test('a hub omits a label even when one is supplied and updated', () => {
+    const writer = new StatusWriter(baseStatus({ mode: 'hub', profileLabel: 'initial' }), {
+      getTargetFile: () => target,
+      isEnabled: () => true,
+      writeLog: () => {},
+    });
+    writer.flush();
+    expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
+    writer.update({ profileLabel: 'changed' });
+    writer.flush();
+    expect('profileLabel' in JSON.parse(fs.readFileSync(target, 'utf8'))).toBe(false);
+  });
+
+  test('strips C0, DEL and C1 controls from repository and branch on disk', () => {
+    const writer = new StatusWriter(
+      baseStatus({ repo: 'foo\x1f\tbar', branch: 'de\x1bv\x7f\x85' }),
+      {
+        getTargetFile: () => target,
+        isEnabled: () => true,
+        writeLog: () => {},
+      },
+    );
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8'))).toMatchObject({
+      repo: 'foobar',
+      branch: 'dev',
+    });
+    writer.update({ repo: 'a\x00b', branch: 'c\x9fd' });
+    writer.flush();
+    expect(JSON.parse(fs.readFileSync(target, 'utf8'))).toMatchObject({ repo: 'ab', branch: 'cd' });
+  });
+
   test('update merges the patch into state', () => {
     const writer = new StatusWriter(baseStatus(), {
       getTargetFile: () => target,

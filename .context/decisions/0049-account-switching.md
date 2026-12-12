@@ -576,3 +576,49 @@ An id no longer configured, including after a rename or removal of the config fi
 Hiding is a listing control (J23 (a)): hidden sessions still send push notifications and question cards, the hub's `hub_status` question census (`cli/hub-question-census.ts`: session id, session name and question label of every live session's pending questions, sent to every connection) includes them (#1833 tracks filtering it for devices), and a client that already knows a hidden session's id or port can still reach it directly. A session's working directory is published as its `projectPath`, as for every session, including when it is a profile's own directory. Built-in-default sessions publish their own paths under `~/.claude` and `~/.codex` even when a hidden profile's directory contains them. A hidden profile's folders and directories hide every directory inside them from recent repositories and session history. A remembered repository outside those directories may remain listed if no hidden record names a path in it after the profile is hidden; phase 2 does not record provenance.
 
 Phase 2 starts a fresh session in another profile and carries no work over; the handoff brief is P4B and continuation is phase 5. `profile_status` and #1749's protocol part 2 are deferred to phase 2b. Claude Code's `claude auth status --json` for a claude.ai sign-in also prints `subscriptionType` and `planTier` (read from the 2.1.325 binary's code, not from a run); remi parses neither; they are a possible later replacement for the self-declared individual subscription of Q6.
+
+## Amendment 2 (2026-12, #1750 phase 3B)
+
+`profile_usage` adds full snapshot and replacement messages to protocol version 1.
+A paired direct connection or full enrolled relay peer can subscribe or request a refresh.
+Each send uses current visibility policy.
+The wire carries bounded observations with their original ages and a relation only among visible profiles.
+The machine's account fingerprint stays local.
+
+An explicit Refresh shares one 30-second start-to-start claim per profile and a ten-second deadline.
+An eligible attached Codex runtime is selected by most recent session activity.
+Its owning process uses its existing app-server client and validates the runtime, binding, account eligibility, and nonce before merging.
+Claude rereads the current status-line files through their owning sessions.
+A reread does not type or run a provider command.
+A verified Claude wait appears only on the currently bound visible session.
+
+The default warning and offer thresholds are 90 and 95.
+Each may be set to an integer from 50 through 99 without changing the profile's launch revision.
+A main turn end evaluates the largest current reported window for that harness.
+Per-profile storage records the warning claim and signed revision together.
+The continuation action has its own phase.
+
+Q7 in ADR 0051 permits the legacy warning's title and body in plaintext to the Worker and Apple.
+The sealed path discloses delivery metadata such as recipient token, room, class, collapse ID, timing, and size.
+J16 uses a machine-keyed 16-byte collapse value per profile and source-qualified window.
+It omits the reset period and account identity.
+Both paths use the same bounded title and body, with the reset time in UTC when reported.
+See ADR 0019 for registration compatibility and the legacy APNS metadata.
+
+## Amendment 3 (2026-12, #1749 phase 2b): profile_status
+
+Only the session-less hub (`serveMode`) lists `profile_status` in `HUB_CAPABILITIES` (and `PROTOCOL_CAPABILITIES`) and wires the four `profile_status` handlers in `inPolicyScope`; `DAEMON_CAPABILITIES` keeps the baseline list, and a session daemon answers `profile_status_request`, `profile_check_request`, `profile_settings_request`, and `profile_guide_request` with `UNKNOWN_MESSAGE`. `PROTOCOL_VERSION` stays `1`.
+
+Flat top-level request and response messages use `profileId` (matching phase 3B's `profile_usage_refresh_request.profileId`), while nested `ProfileStatusEntry` keeps `id`, because the protocol envelope reserves top-level `id: UUID` for message identity:
+
+- `profile_status_request` (c2d) and `profile_check_request` (`{ profileId }`, c2d) return `profile_status_response`: `{ requestId, profiles: ProfileStatusEntry[], refused?: 'unknown_profile' | 'profiles_invalid' }`, where `ProfileStatusEntry` has `{ id, label, isDefault, selectable, harnesses: { harness, expects, login, source?, reason?, checkedAt? }[] }`. Visible profiles list the built-in `default` first (`harnesses: []`), and `isDefault` marks the single visible target used when no folder mapping applies (`REMI_PROFILE` when it names `default` or a configured profile, else `[profiles] default`, else `default`, or none when hidden). `facts` and `noDirectory` never appear on the wire.
+- `profile_settings_request` (`{ profileId }`, c2d) returns `profile_settings_response`: `{ requestId, profileId, defaultHarness?, harnesses, args, envCount, folderCount, isMachineDefault, visible, selectable, rules?: { claude?: { allow, ask, deny, hookCounts }, codex?: { approvalPolicy?, sandboxMode?, modelProvider? } }, rulesError?: { claude?: 'missing' | 'invalid', codex?: 'missing' | 'invalid' }, rulesTruncated?: true, refused?: 'unknown_profile' | 'profiles_invalid' }`. Reads are strictly allowlisted by key (`permissions.{allow,ask,deny}` and `hooks[event][].hooks.length` in `<claude dir>/settings.json`; top-level `approval_policy`, `sandbox_mode`, `model_provider` strings in `<codex dir>/config.toml`); wrong types yield `rulesError` without partial rules, and never read `env`, `apiKeyHelper`, hook commands, or `statusLine`. Responses exceeding 65536 serialized bytes remove rule texts from the end of the longest Claude list until within budget and set `rulesTruncated: true`.
+- `profile_guide_request` (`{ action: 'add' | 'login' | 'rename' | 'remove' | 'list', profileId?, label?, harnesses?, expects?, directory? }`, c2d) returns `profile_guide_response`: `{ requestId, steps?: { text, command? }[], refused?: 'id_invalid' | 'id_taken' | 'label_email' | 'label_invalid' | 'unknown_profile' | 'in_use' | 'machine_default' | 'directory_invalid' | 'request_invalid' | 'profiles_invalid' }`. Hidden profiles receive `unknown_profile` across status, check, settings, and non-add guides; `add` returns `id_taken` regardless of visibility because CLI creation would collide on the same id. Guide commands quote every argument with `shellQuote`, never store or log typed paths, refuse two harnesses paired with a `directory` as `request_invalid`, refuse `default` on `login`/`rename`/`remove` as `request_invalid`, and check live sessions with `liveSessionsInProfile` (`in_use` when running or unreadable).
+
+Hub status checks share one `createCheckScheduler` keyed by `(id, revision)`: at most one check runs in flight (concurrent callers await it), results inside `check_interval_seconds` (1 to 3600, default 15) return the cached result and `checkedAt`, `profile_status_request` initializes only visible profiles unchecked under their current revision, unknown `expects` tokens report `unknown`/`not_checked` without probing even when the directory is absent, and failed `profileLaunchEnvironment` marks configured harnesses `unknown`/`error` with path-free logging. `[profiles] check_interval_seconds` (1 to 3600, default 15) and `[profiles] check_timeout_seconds` (1 to 120, default 10) clamp out-of-range numbers or fall back to defaults for non-finite values with notices printed at boot; all `checkLogin` callers pass `timeoutSeconds * 1000`. Note (F10): phase-1 binaries without P2B reject unknown `[profiles]` root keys such as `check_interval_seconds` as invalid profile ids.
+
+Local path replacement (J17 (a)) in `@remi/shared`'s `replaceLocalPaths` replaces `/` or `~` path tokens at start or after whitespace, `(`, `=`, `,`, `:`, `"`, or `'` with `PROFILE_PATH_MARKER` (`<path>`) before `escapeUnsafeText` on every settings `args` item, permission rule text, and Codex setting value (as well as path-sanitized scheduler logs).
+
+`remi profile` adds `rename`, `remove`, and `remote`, editing `config.toml` atomically under `<config>.lock` only when the target profile uses standard `[profiles.ID]` and `[profiles.ID.SUBTABLE]` tables with bare keys and post-edit `parseConfigText` confirms no unintended configuration change, preserving surrounding bytes and P1D sharing setup/rollback intact.
+
+For J12 (`claude auth status --json` emitting `subscriptionType` and `planTier`, neither parsed by remi), see Amendment 1 above (line 578).

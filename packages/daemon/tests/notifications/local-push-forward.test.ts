@@ -12,18 +12,21 @@ import {
   localHubPushForwarder,
 } from '../../src/notifications/local-push-forward.ts';
 import { SecurePushContexts } from '../../src/notifications/secure-push-contexts.ts';
+import { SecurePushService } from '../../src/notifications/secure-push-service.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { SecurePushTransport } from '../../src/notifications/secure-push-transport.ts';
 import { NotificationDeviceStore } from '../../src/remote/notification-device-store.ts';
 import { WebSocketServer } from '../../src/server/websocket-server.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 
+import { decodeBaseLocalPush } from '../fixtures/base-local-push-forward.ts';
+
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-async function fixture() {
+async function fixture(usageWarning?: boolean) {
   const directory = mkdtempSync(join(tmpdir(), 'remi-local-push-'));
   cleanups.push(async () => rmSync(directory, { recursive: true, force: true }));
   const trust = new IdentityStore(directory);
@@ -53,6 +56,7 @@ async function fixture() {
       environment: 'sandbox',
       pushPublicKey: r.b64u(recipient.publicKey),
       keyVersion: 1,
+      ...(usageWarning !== undefined && { pushPrefs: { usageWarning } }),
     }),
   ).toMatchObject({ success: true });
   const snapshot = store.listCurrent()[0];
@@ -158,6 +162,14 @@ async function fixture() {
       port: () => childPort,
     }),
   });
+  const secure = new SecurePushService({
+    store,
+    contexts,
+    transport,
+    machinePublicKey: r.b64u(signer.publicKey),
+    rid,
+    log: () => {},
+  }).forRuntime(runtime);
   const packet = async () => {
     const event = contexts.captureResult(runtime, snapshot, {
       kind: 'turn_complete',
@@ -188,6 +200,8 @@ async function fixture() {
     directory,
     trust,
     device,
+    secure,
+    recipient,
     registry,
     runtime,
     store,
@@ -260,3 +274,62 @@ test('a lost provider receipt is uncertain and never automatically resubmitted',
   });
   expect(f.providerRequests).toHaveLength(1);
 });
+
+test.each([true, false])(
+  'local push body reaches a base hub with usage warning preference %s',
+  async (preference) => {
+    const f = await fixture(preference);
+    expect(f.snapshot.pushPrefs?.usageWarning).toBe(preference);
+    expect(await f.transport.sendPrepared(await f.packet())).toMatchObject({
+      outcome: 'accepted',
+      attempts: 1,
+    });
+    const raw = f.localRequests[0];
+    if (!raw) throw new Error('Missing encoded forward body');
+    expect(decodeBaseLocalPush(raw).snapshot).toMatchObject({
+      subscriptionEpoch: f.snapshot.subscriptionEpoch,
+      pushPrefs: { questions: true, turnComplete: true, harnessDenied: true, turnFailed: true },
+    });
+    expect(JSON.parse(raw).snapshot.pushPrefs).not.toHaveProperty('usageWarning');
+
+    const collapseId = r.b64u(r.systemRandom(16));
+    expect(
+      await f.secure.send({
+        kind: 'usage_warning',
+        logicalId: collapseId,
+        warning: { collapseId, revision: 1 },
+        title: 'Work: usage warning',
+        body: 'Codex 5-hour window 97% used',
+      }),
+    ).toBe(preference ? 'pushed' : 'no_channel');
+    expect(f.localRequests).toHaveLength(preference ? 2 : 1);
+    expect(f.providerRequests).toHaveLength(preference ? 2 : 1);
+    if (preference) {
+      const warning = f.providerRequests[1];
+      if (!warning) throw new Error('Missing forwarded warning');
+      const submit = r.decodePushSubmit(warning.body);
+      const decoded = await r.openPushContent(
+        f.recipient,
+        {
+          v: 2,
+          rid: submit.rid,
+          collapseId: submit.collapseId,
+          sealed: submit.sealed,
+        },
+        {
+          machinePublicKey: submit.machinePublicKey,
+          devicePublicKey: submit.devicePublicKey,
+          pushPublicKey: f.snapshot.pushPublicKey,
+          keyVersion: f.snapshot.keyVersion,
+        },
+        Math.floor(Date.now() / 1000),
+      );
+      expect(decoded.content).toMatchObject({ kind: 'usage_warning', collapseId, revision: 1 });
+      expect(decoded.payload).toMatchObject({
+        type: 'informational',
+        actionable: false,
+        sessionId: null,
+      });
+    }
+  },
+);

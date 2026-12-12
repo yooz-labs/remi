@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.1'; // REMI_COMPILED_VERSION
+      return '0.9.2-dev.17'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.1'; // REMI_COMPILED_VERSION
+    return '0.9.2-dev.17'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -156,7 +156,7 @@ import {
   removedAutoApproveEnvVars,
 } from './cli/auto-approve-removal.ts';
 import { detectAutostartState } from './cli/autostart-state.ts';
-import { DAEMON_CAPABILITIES } from './cli/capabilities.ts';
+import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from './cli/capabilities.ts';
 import { runConfigCommand } from './cli/cmd-config.ts';
 import { runMigratePermissionsCommand } from './cli/cmd-migrate-permissions.ts';
 import { runReloadCommand } from './cli/cmd-reload.ts';
@@ -180,6 +180,8 @@ import {
   gateAnswerDeps,
   trackerScreenDeps,
 } from './cli/handlers/input-events.ts';
+import { createProfileStatusHandlers } from './cli/handlers/profile-status-events.ts';
+import { createProfileUsageHandlers } from './cli/handlers/profile-usage-events.ts';
 import { promptUpDeps } from './cli/handlers/prompt-up.ts';
 import { createRecentRepositoriesHandlers } from './cli/handlers/recent-repositories-events.ts';
 import {
@@ -243,6 +245,13 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
+import {
+  agyLaunchRefusal,
+  agyOlderRemiNotice,
+  agyResumeCommand,
+} from './harness/agy/agy-session.ts';
+import { AgyHarness } from './harness/agy/agy.ts';
 import { validateClaudeRemoteArgs } from './harness/claude-args.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
@@ -314,6 +323,7 @@ import {
   SessionStore,
   type StoredSession,
   TranscriptIndex,
+  claudeChildLooksAlive,
   isClaudeRecord,
   resolveStoredSession,
   storedHarness,
@@ -441,8 +451,9 @@ if (
   (parsedArgs.subcommand === undefined ||
     parsedArgs.subcommand === 'serve' ||
     parsedArgs.subcommand === 'config')
-)
-  process.stderr.write(`${remiConfig.profiles.notices[0]}\n`);
+) {
+  for (const notice of remiConfig.profiles.notices) process.stderr.write(`${notice}\n`);
+}
 
 if (parsedArgs.subcommand === 'profile') {
   process.exit(await runProfileCommand(parsedArgs.subcommandArgs, remiConfig.profiles));
@@ -544,6 +555,8 @@ const hasConfiguredProfiles =
   !('error' in remiConfig.profiles) && Object.keys(remiConfig.profiles.entries).length > 0;
 const CLAUDE_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).";
+const AGY_RESUME_ONLY =
+  "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).";
 let resumeRecord: StoredSession | null = null;
 {
   // `--host` sends only what follows `--`. `--resume` is remi's own flag, so `parseArgs` consumes it
@@ -555,19 +568,27 @@ let resumeRecord: StoredSession | null = null;
   const refusal =
     resumeWithHost && harnessId === 'codex'
       ? 'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>'
-      : resumeWithHost
-        ? 'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>'
-        : harnessId !== 'claude' && harnessId !== 'codex'
-          ? `This build has no ${harnessId} adapter.`
-          : harnessId !== 'claude' && serveMode
-            ? 'The hub hosts no session of its own, so it takes no --harness.'
-            : harnessId === 'codex' &&
-                cliResume !== undefined &&
-                (parsedArgs.harness === 'codex' ||
-                  cliSubcommand === 'codex' ||
-                  !hasConfiguredProfiles)
-              ? CLAUDE_RESUME_ONLY
-              : null;
+      : resumeWithHost && harnessId === 'agy'
+        ? 'remi: --resume is not sent to a remote host; for Antigravity put -r after --: remi agy --host <host> -- -r <conversation id>'
+        : resumeWithHost
+          ? 'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>'
+          : harnessId !== 'claude' && harnessId !== 'codex' && harnessId !== 'agy'
+            ? `This build has no ${harnessId} adapter.`
+            : harnessId !== 'claude' && serveMode
+              ? 'The hub hosts no session of its own, so it takes no --harness.'
+              : harnessId === 'codex' &&
+                  cliResume !== undefined &&
+                  (parsedArgs.harness === 'codex' ||
+                    cliSubcommand === 'codex' ||
+                    !hasConfiguredProfiles)
+                ? CLAUDE_RESUME_ONLY
+                : harnessId === 'agy' &&
+                    cliResume !== undefined &&
+                    (parsedArgs.harness === 'agy' ||
+                      cliSubcommand === 'agy' ||
+                      !hasConfiguredProfiles)
+                  ? AGY_RESUME_ONLY
+                  : null;
   if (refusal !== null) {
     console.error(refusal);
     process.exit(2);
@@ -924,6 +945,8 @@ if (cliShowSessions) {
       // the current directory, so the line changes into the session's own.
       if (s.harness === 'codex' && s.exitedAt !== null && recordedId) {
         console.log(`      resume: ${codexResumeCommand(s.projectPath, recordedId, s.profile)}`);
+      } else if (s.harness === 'agy' && s.exitedAt !== null && recordedId) {
+        console.log(`      resume: ${agyResumeCommand(s.projectPath, recordedId, s.profile)}`);
       }
     }
     if (filter === 'running') {
@@ -1068,9 +1091,15 @@ if (isSessionLaunch(parsedArgs) && cliHost) {
 
 // remi new --recent (local): pick directory from recent, chdir, then fall through to wrapper
 if (isSessionLaunch(parsedArgs) && cliRecent && !cliHost) {
-  // A refused Codex argument is refused before the interactive picker, not after it.
+  // A refused Codex/Antigravity argument is refused before the interactive picker, not after it.
   if (harnessId === 'codex') {
     const args = validateCodexArgs(parsedArgs.passthroughArgs);
+    if (!args.ok) {
+      console.error(args.error);
+      process.exit(2);
+    }
+  } else if (harnessId === 'agy') {
+    const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
     if (!args.ok) {
       console.error(args.error);
       process.exit(2);
@@ -1105,11 +1134,18 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
   process.chdir(dirResult.resolved);
 }
 
+import type { CodexUsageSink } from './harness/types.ts';
+import { deliverProfileUsageWarning } from './notifications/profile-usage-warning.ts';
+import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
 import { checkLogin } from './profiles/login-check.ts';
-import type { Profile } from './profiles/profile-config.ts';
+import {
+  type Profile,
+  type Profiles,
+  profileCheckTimeoutSeconds,
+} from './profiles/profile-config.ts';
 import { profileLaunchEnvironment } from './profiles/profile-env.ts';
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -1123,7 +1159,24 @@ import {
   sessionProfileOwner,
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
-import { visibleProfileRoots } from './profiles/visibility.ts';
+import { ClaudeSessionUsage, readProfileLimitWait } from './profiles/session-usage.ts';
+import { UsageHomeSymlinkError, usageFingerprint, usageKey } from './profiles/usage-key.ts';
+import {
+  type RefreshOwner,
+  UsageRefreshMailbox,
+  refreshNonce,
+} from './profiles/usage-refresh-mailbox.ts';
+import {
+  type RefreshCandidate,
+  UsageRefresh,
+  createRefreshDiscoveryPolicy,
+} from './profiles/usage-refresh.ts';
+import { UsageStore } from './profiles/usage-store.ts';
+import {
+  isProfileHidden,
+  profileTranscriptPrimary,
+  visibleProfileRoots,
+} from './profiles/visibility.ts';
 import { SessionProfilesFile } from './session/session-profiles-file.ts';
 
 let selectedProfile: Profile | undefined;
@@ -1169,6 +1222,24 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
             .find(
               (s) =>
                 s.harness === 'codex' && s.harnessSessionId?.toLowerCase() === args.resumeThreadId,
+            ) ?? null;
+      } catch (error) {
+        if (hasConfiguredProfiles) refuseProfile(errorToString(error));
+        log(`Could not read resume records: ${errorToString(error)}`);
+      }
+    }
+  }
+  if (!resumeRecord && harnessId === 'agy') {
+    const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
+    if (args.ok && args.resumeConversationId) {
+      try {
+        resumeRecord =
+          new SessionStore()
+            .list()
+            .find(
+              (s) =>
+                s.harness === 'agy' &&
+                s.harnessSessionId?.toLowerCase() === args.resumeConversationId,
             ) ?? null;
       } catch (error) {
         if (hasConfiguredProfiles) refuseProfile(errorToString(error));
@@ -1222,11 +1293,14 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
     if (!selectedProfile) refuseProfile(`Unknown profile ${resolution.id}. Run remi profile ls.`);
     const explicitHarness =
       parsedArgs.harness ??
-      (cliSubcommand === 'codex' || cliSubcommand === 'claude' ? cliSubcommand : undefined);
+      (cliSubcommand === 'codex' || cliSubcommand === 'claude' || cliSubcommand === 'agy'
+        ? cliSubcommand
+        : undefined);
     harnessId =
       cliResume !== undefined
         ? 'claude'
         : (explicitHarness ?? selectedProfile.harness ?? remiConfig.harness.default);
+    if (harnessId === 'agy') refuseProfile(`Profile ${resolution.id} does not configure agy.`);
     if (harnessId !== 'claude' && harnessId !== 'codex')
       refuseProfile(`This build has no ${harnessId} adapter.`);
     const spec = selectedProfile[harnessId];
@@ -1245,6 +1319,7 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
       expects: spec.expects,
       env: launchEnvironment,
       cwd: process.cwd(),
+      timeoutMs: profileCheckTimeoutSeconds(remiConfig.profiles) * 1000,
       log,
     });
     if (status.login === 'signed_out')
@@ -1283,9 +1358,10 @@ if (isSessionLaunch(parsedArgs) && !serveMode) {
         }),
       },
     };
+    updateRemiStatus({ profileLabel: selectedProfile.label });
     if (harnessId === 'claude') claudeArgs.unshift(...selectedProfile.args);
-  } else if (cliResume !== undefined && harnessId === 'codex') {
-    console.error(CLAUDE_RESUME_ONLY);
+  } else if (cliResume !== undefined && (harnessId === 'codex' || harnessId === 'agy')) {
+    console.error(harnessId === 'codex' ? CLAUDE_RESUME_ONLY : AGY_RESUME_ONLY);
     process.exit(2);
   }
 }
@@ -1325,6 +1401,8 @@ try {
 const configAuth = remiConfig.auth.enabled;
 const authEnabled = cliAuth ?? configAuth !== false;
 const publicWsScheme = daemonTls ? 'wss' : 'ws';
+// Startup-only pane gate (#1641): SIGUSR1 config reload never toggles it mid-run.
+const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
 
 // ---------------------------------------------------------------------------
 // Config (merge: CLI flags > env vars > config file > built-in defaults)
@@ -1405,10 +1483,8 @@ const _ptyManager = new PTYManager();
 const remotePolicy = new RemotePolicyScope(currentProfilesStrict, remoteProfileSidecar);
 // Session daemons scan their selected profile; the hub refreshes all profile roots.
 const transcriptDiscovery = new TranscriptDiscovery({
-  ...(selectedProfile?.claude && {
-    projectsDir: path.join(selectedProfile.claude.dir, 'projects'),
-    primaryProfile: profileMetadata?.profile,
-  }),
+  ...(selectedProfile?.claude &&
+    profileTranscriptPrimary(selectedProfile.claude.dir, profileMetadata?.profile)),
   ...(serveMode && {
     profileRoots: () => {
       // Roots from the last good configuration (P2A), filtered by the request's strict policy.
@@ -1428,6 +1504,12 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // launch filled in separately; every session has an entry, a session with no
 // hook server just has nothing held.
 const harnessSessions: Map<UUID, HarnessSession> = new Map();
+const usageRefreshClosers = new Map<UUID, () => void>();
+function disposeUsageRefresh(sessionId: UUID): void {
+  const close = usageRefreshClosers.get(sessionId);
+  usageRefreshClosers.delete(sessionId);
+  close?.();
+}
 // Keep-awake (#1773): the glue, the creation condition and the registry hooks
 // live in power/awake-wiring.ts, which the wiring tests import.
 const awakeWiring = new AwakeWiring({
@@ -1455,10 +1537,17 @@ const terminalViewService: { current?: TerminalViewService } = {};
 let browserSessionHost: BrowserLinkSessionHost | undefined;
 let fileDownloadSessionHost: FileDownloadSessionHost | undefined;
 const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
-const capabilitiesForConnection = (id: UUID): readonly string[] => [
+const capabilitiesForConnection = (
+  id: UUID,
+  options?: { terminalView?: boolean },
+): readonly string[] => [
   ...DAEMON_CAPABILITIES,
+  ...(serveMode ? HUB_CAPABILITIES : []),
   ...(fileDownloadSessionHost?.service?.isAvailable(id) ? ['file_download'] : []),
   ...(browserLinkService?.isAvailable(id) ? [BROWSER_LINKS_CAPABILITY] : []),
+  ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
+    ? ['terminal_view']
+    : []),
   ...(imageStagingService?.isAvailable(id)
     ? [IMAGE_STAGING_CAPABILITY, ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : [])]
     : []),
@@ -1570,9 +1659,12 @@ const bindingStore = new SessionBindingStore(
         afterCommit: (id, expected, mirrorVerified) => {
           browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
           fileDownloadSessionHost?.afterClaudeCommit(id, expected, mirrorVerified);
+          if (terminalViewEnabled && expected && mirrorVerified) scheduleTerminalReadiness(id);
         },
-        afterHarnessIdentityCommit: (id, harness, expected, committed) =>
-          fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed),
+        afterHarnessIdentityCommit: (id, harness, expected, committed) => {
+          fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed);
+          if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
+        },
       }
     : undefined,
 );
@@ -1606,6 +1698,7 @@ const workspaceCache = new WorkspaceCache({
           profiles: remotePolicy.profiles,
           sidecar: remotePolicy.sidecar,
           profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+          limitWait: currentProfileLimitWait,
           withholdTranscriptPaths: selectedProfile !== undefined,
           currentPort: () => PORT,
           getLivePorts: visibleLivePorts,
@@ -1674,6 +1767,7 @@ const sessionRegistry = new SessionRegistry(
       // QuestionPresenceTracker (#920): a stale entry would make
       // `isPromptCurrent` resolve against a dead session's last-observed PTY
       // state instead of falling back to "no tracker".
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       // Drop the per-session APNS dispatcher (#585, P7).
       sessionNotifiers.delete(sessionId);
@@ -2017,6 +2111,11 @@ process.on('exit', () => {
   if (hookConfigManager) {
     hookConfigManager.uninstallSync();
   }
+  if (harnessId === 'agy') {
+    for (const session of harnessSessions.values()) {
+      session.dispose();
+    }
+  }
 });
 
 // mDNS publisher (initialized when daemon is network-accessible)
@@ -2089,6 +2188,7 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       profiles: remotePolicy.profiles,
       sidecar: remotePolicy.sidecar,
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+      limitWait: currentProfileLimitWait,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
     true,
@@ -2241,6 +2341,7 @@ async function createNewSession(
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
+    startUsageRefreshTick(sessionId, session, runtime.instance);
     fileDownloadSessionHost?.bindSession(sessionId, session);
     const ptySession = session.pty;
     try {
@@ -2286,6 +2387,7 @@ async function createNewSession(
     try {
       await session.start();
       fileDownloadSessionHost?.started(sessionId);
+      if (terminalViewEnabled) scheduleTerminalReadiness(sessionId);
     } catch (err) {
       try {
         sessionStore.markExited(sessionId, null);
@@ -2333,6 +2435,7 @@ async function createNewSession(
     } catch {
       logError('[SessionSetup] cleanup failed');
     } finally {
+      disposeUsageRefresh(sessionId);
       harnessSessions.delete(sessionId);
       sessionNotifiers.delete(sessionId);
     }
@@ -2531,7 +2634,330 @@ const inputHandlers: InputHandlers = createInputHandlers({
 // `hookServer`, `PORT`, the websocket port and `[prompts]` are read when a
 // session launches, not when the harness is built, so they are passed as
 // getters.
+const claudeUsageOwners = new Map<UUID, object>();
+let usageHomeSymlinkReported = false;
+let profileUsageStore: UsageStore | undefined;
+function getProfileUsageStore(): UsageStore {
+  profileUsageStore ??= new UsageStore(REMI_DIR);
+  return profileUsageStore;
+}
+const usageMailbox = new UsageRefreshMailbox(REMI_DIR);
+let profileUsageRefresh: UsageRefresh | undefined;
+function getProfileUsageRefresh(): UsageRefresh {
+  profileUsageRefresh ??= new UsageRefresh(usageMailbox, getProfileUsageStore(), usageCandidates);
+  return profileUsageRefresh;
+}
+
+function usageCandidates(profile: string): readonly RefreshCandidate[] {
+  return usageCandidateGroups(currentProfilesStrict(), logUsageFailure, profile).get(profile) ?? [];
+}
+
+function usageCandidateGroups(
+  profiles: Profiles,
+  onError: (error: unknown) => void,
+  requested?: string,
+): Map<string, RefreshCandidate[]> {
+  const groups = new Map<string, RefreshCandidate[]>();
+  if ('error' in profiles || (requested && isProfileHidden(requested, profiles))) return groups;
+  const sidecar = remoteProfileSidecar();
+  for (const live of liveSessionsRegistry.listLive()) {
+    try {
+      const harness = live.harness ?? 'claude';
+      if (
+        (harness !== 'codex' && harness !== 'claude') ||
+        !live.notificationRuntime ||
+        !claudeChildLooksAlive(live)
+      )
+        continue;
+      const record = sessionStore.findByRemiSessionId(live.sessionId as UUID);
+      if (!record || record.exitedAt !== null) continue;
+      const owner = sessionProfileOwner(record, sidecar, profiles);
+      if (owner.owner === 'hidden') continue;
+      const profile = owner.owner === 'profile' ? owner.id : 'default';
+      if (requested && requested !== profile) continue;
+      const candidate = usageMailbox.candidate(live.sessionId, harness);
+      const binding = harness === 'codex' ? record.harnessSessionId : record.claudeSessionId;
+      if (
+        !candidate ||
+        candidate.owner.profile !== profile ||
+        candidate.owner.harness !== harness ||
+        candidate.owner.runtime !== live.notificationRuntime ||
+        candidate.owner.binding !== binding
+      )
+        continue;
+      const startedAt = Date.parse(live.startedAt);
+      if (!Number.isFinite(startedAt)) continue;
+      const group = groups.get(profile);
+      const current = { ...candidate, startedAt };
+      if (group) group.push(current);
+      else groups.set(profile, [current]);
+    } catch (error) {
+      onError(error);
+    }
+  }
+  return groups;
+}
+
+const refreshDiscoveryPolicy = createRefreshDiscoveryPolicy(CONFIG_PATH, currentProfilesStrict);
+
+function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: string): void {
+  let published: RefreshOwner | undefined;
+  let publishedContext: object | undefined;
+  const profile = profileMetadata?.profile ?? 'default';
+  // Once selected, a Claude read stays on the process whose session writer keeps the auth fence.
+  const readClaude = session.usage;
+  const tick = (): void => {
+    try {
+      if (harnessSessions.get(id) !== session) {
+        disposeUsageRefresh(id);
+        return;
+      }
+      const billing = session.usage?.billing?.();
+      const binding = bindingStore.getIdentity(id);
+      const kind = binding?.harness;
+      const context =
+        kind === 'codex' && billing?.mode === 'subscription'
+          ? billing
+          : kind === 'claude' && selectedProfile?.claude?.expects !== 'api_key'
+            ? readClaude
+            : undefined;
+      const managed = sessionRegistry.getSession(id);
+      if (
+        !context ||
+        !managed ||
+        !session.pty.isRunning ||
+        (kind !== 'codex' && kind !== 'claude') ||
+        !binding?.harnessSessionId
+      ) {
+        if (published) usageMailbox.retire(published);
+        published = undefined;
+        publishedContext = undefined;
+        return;
+      }
+      if (
+        !published ||
+        publishedContext !== context ||
+        published.binding !== binding.harnessSessionId
+      ) {
+        published = {
+          sessionId: id,
+          runtime,
+          binding: binding.harnessSessionId,
+          epoch: refreshNonce(),
+          profile,
+          harness: kind,
+        };
+        publishedContext = context;
+      }
+      const owner = published;
+      const current = (freshPolicy: boolean) => {
+        if (
+          published !== owner ||
+          harnessSessions.get(id) !== session ||
+          !session.pty.isRunning ||
+          securePushRuntimes.get(id)?.instance !== runtime ||
+          (kind === 'codex' && session.usage?.billing?.() !== context)
+        )
+          return false;
+        const live = liveSessionsRegistry.findBySessionId(id);
+        if (live?.pid !== process.pid || live.notificationRuntime !== runtime) return false;
+        const record = sessionStore.findByRemiSessionId(id);
+        const binding = kind === 'codex' ? record?.harnessSessionId : record?.claudeSessionId;
+        if (!record || record.exitedAt !== null || binding !== owner.binding) return false;
+        const policy = freshPolicy ? currentProfilesStrict() : refreshDiscoveryPolicy();
+        if ('error' in policy) return false;
+        const currentOwner = sessionProfileOwner(record, remoteProfileSidecar(), policy);
+        return (
+          currentOwner.owner !== 'hidden' &&
+          (currentOwner.owner === 'profile' ? currentOwner.id : 'default') === profile
+        );
+      };
+      void getProfileUsageRefresh()
+        .tick(owner, Date.parse(managed.lastActivityAt), current, (deadline, guard) =>
+          kind === 'codex'
+            ? (session.usage?.read(deadline, guard) ?? false)
+            : (readClaude?.read(deadline, guard).then(() => guard()) ?? false),
+        )
+        .catch(logUsageFailure);
+    } catch (error) {
+      logUsageFailure(error);
+    }
+  };
+  const timer = setInterval(tick, 1000);
+  timer.unref();
+  usageRefreshClosers.set(id, () => {
+    clearInterval(timer);
+    const owner = published;
+    published = undefined;
+    if (owner) {
+      try {
+        usageMailbox.retire(owner);
+      } catch (error) {
+        logUsageFailure(error);
+      }
+    }
+  });
+}
+
+function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
+  if (!harnessSessions.get(id)?.pty.isRunning) return;
+  try {
+    return readProfileLimitWait(REMI_DIR, id, profile, binding);
+  } catch {
+    return;
+  }
+}
+
+function pushProfileUsageWarning(id: UUID, source: 'claude' | 'codex'): void {
+  const dispatcher = sessionNotifiers.get(id);
+  if (!dispatcher) return;
+  void deliverProfileUsageWarning(profileMetadata?.profile ?? 'default', source, {
+    profiles: currentProfilesStrict,
+    store: getProfileUsageStore,
+    key: (store) => usageKey(REMI_DIR, store.rootIdentity()),
+    dispatcher,
+  }).catch(logUsageFailure);
+}
+
+function logUsageFailure(error: unknown): void {
+  if (error instanceof UsageHomeSymlinkError) {
+    if (usageHomeSymlinkReported) return;
+    usageHomeSymlinkReported = true;
+    logError('[Profiles] Usage recording disabled: remi home has a symlinked ancestor');
+  } else logError('[Profiles] Usage observation unavailable');
+}
+function createClaudeUsage(sessionId: UUID) {
+  const profile = profileMetadata?.profile ?? 'default';
+  const store = getProfileUsageStore();
+  const session = new ClaudeSessionUsage(REMI_DIR, profile, sessionId, store);
+  const runtime = {};
+  claudeUsageOwners.set(sessionId, runtime);
+  let wait = new ClaudeLimitWait();
+  let waitSince: number | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  const ownsRuntime = () => !closed && claudeUsageOwners.get(sessionId) === runtime;
+  const current = () =>
+    ownsRuntime() &&
+    harnessId === 'claude' &&
+    harnessSessions.get(sessionId)?.pty.isRunning === true;
+  const observeWait = () => {
+    if (!current()) return;
+    const context = terminalCaptureHost.contextFor(sessionId);
+    const frame = context?.borrow() ?? null;
+    let observation: { since: number } | undefined;
+    if (frame) {
+      try {
+        observation = wait.observe(frame.snapshot, frame.revision, Date.now());
+      } finally {
+        frame.release();
+      }
+    } else observation = wait.observe(null, context?.revision ?? 0, Date.now());
+    if (observation?.since !== waitSince) {
+      const binding = bindingStore.getIdentity(sessionId)?.harnessSessionId;
+      session.setWait(observation && binding ? { ...observation, binding } : undefined);
+      waitSince = observation?.since;
+    }
+  };
+  const reread = (): boolean => {
+    if (!current() || selectedProfile?.claude?.expects === 'api_key') return false;
+    return session.reread() !== undefined;
+  };
+  const safely = (action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      logUsageFailure(error);
+    }
+  };
+  return {
+    get destination() {
+      return session.destination;
+    },
+    get owner() {
+      return session.owner;
+    },
+    hooks: {
+      notification(type: string): void {
+        if (!current()) return;
+        safely(() => {
+          if (type === 'auth_success') session.authSuccess(Date.now());
+          if (
+            type === 'quota_auto_resume_fired' ||
+            type === 'quota_auto_resume_stale' ||
+            type === 'quota_auto_resume_disabled'
+          ) {
+            wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
+            session.setWait(undefined);
+            waitSince = undefined;
+          }
+        });
+      },
+      stop(): void {
+        safely(() => {
+          if (!current()) return;
+          reread();
+          pushProfileUsageWarning(sessionId, 'claude');
+        });
+      },
+      rateLimit(): void {
+        safely(observeWait);
+      },
+      rotate(): void {
+        if (!ownsRuntime()) return;
+        safely(() => {
+          wait.retire();
+          wait = new ClaudeLimitWait();
+          wait.clear(terminalCaptureHost.contextFor(sessionId)?.revision ?? 0);
+          waitSince = undefined;
+          session.rotate();
+        });
+      },
+    },
+    start(): void {
+      if (timer) return;
+      timer = setInterval(
+        () =>
+          safely(() => {
+            reread();
+            observeWait();
+          }),
+        1000,
+      );
+      timer.unref();
+    },
+    reread(): boolean {
+      try {
+        return reread();
+      } catch (error) {
+        logUsageFailure(error);
+        return false;
+      }
+    },
+    dispose(): void {
+      if (closed) return;
+      closed = true;
+      if (timer) clearInterval(timer);
+      wait.retire();
+      if (claudeUsageOwners.get(sessionId) === runtime) {
+        claudeUsageOwners.delete(sessionId);
+      }
+      safely(() => session.close());
+    },
+  };
+}
+
+function prepareClaudeUsage(sessionId: UUID) {
+  try {
+    return createClaudeUsage(sessionId);
+  } catch (error) {
+    logUsageFailure(error);
+    return undefined;
+  }
+}
+
 const claudeHarness = new ClaudeHarness(transcriptDiscovery, {
+  usageFor: prepareClaudeUsage,
   ...(profileMetadata && { profileMetadata }),
   ...(launchEnvironment && { profileEnv: launchEnvironment }),
   sessionRegistry,
@@ -2590,10 +3016,37 @@ const legacyWriters = () =>
     ownVersion: REMI_VERSION,
   });
 
+function codexUsageSink(): CodexUsageSink | undefined {
+  try {
+    const profile = profileMetadata?.profile ?? 'default';
+    const store = getProfileUsageStore();
+    const key = usageKey(REMI_DIR, store.rootIdentity());
+    return {
+      generation: () => store.read(profile).codexGeneration,
+      onTurnReadSettled: (id) => {
+        if (harnessSessions.get(id)?.usage?.billing?.()?.mode === 'subscription')
+          pushProfileUsageWarning(id, 'codex');
+      },
+      invalidate: () => store.invalidateCodex(profile),
+      fingerprint: (id) => usageFingerprint(key, 'codex', id),
+      read: (generation, at, fingerprint, patch, current) =>
+        getProfileUsageRefresh().commitCodexRead((nonce) =>
+          store.mergeCodexRead(profile, generation, at, fingerprint, patch, current, nonce),
+        ),
+      update: (generation, patch) => store.mergeCodexUpdate(profile, generation, patch),
+    };
+  } catch (error) {
+    logUsageFailure(error);
+    return undefined;
+  }
+}
+
 // `remi codex` hosts a Codex session instead (#1177). Its launch reads these services when a
 // session starts, and the older-daemon gate reads the live-sessions entries and status files of
 // other remi processes then. `onQuestionResolved` is how an approval card that Codex resolved
 // (the TUI answered first) is cleared on every client (#1178).
+const codexUsage =
+  harnessId === 'codex' && isSessionLaunch(parsedArgs) ? codexUsageSink() : undefined;
 const codexHarness =
   harnessId === 'codex'
     ? new CodexHarness({
@@ -2607,6 +3060,7 @@ const codexHarness =
         // A finished turn is reported to the same sink Claude's Stop hook ends in (#1180).
         // Kept ahead of the conditional spreads: notifications/turn-events.test.ts pins this text.
         turnEvents,
+        ...(codexUsage && { usage: codexUsage }),
         env: () => launchEnvironment ?? process.env,
         ...(launchEnvironment && { completeEnv: true }),
         ...(profileMetadata && { profileMetadata }),
@@ -2616,7 +3070,36 @@ const codexHarness =
         log,
       })
     : undefined;
-const harness: Harness = codexHarness ?? claudeHarness;
+const agyHarness =
+  harnessId === 'agy'
+    ? new AgyHarness({
+        hooksDir: path.join(REMI_DIR, 'hooks'),
+        sessionRegistry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry,
+        currentPort: () => PORT,
+        wsPort: () => remiStatus.wsPort,
+        cleanup,
+        turnEvents,
+        env: () => launchEnvironment ?? process.env,
+        ...(launchEnvironment && { completeEnv: true }),
+        ...(profileMetadata && { profileMetadata }),
+        permissionTimeoutSec: (hasLocalTerminal) =>
+          Math.max(
+            permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,
+            60,
+          ),
+        holdMsForTool: (hasLocalTerminal, toolName) =>
+          permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).holdMsFor(toolName),
+        terminalPromptTtlMs: () => remiConfig.prompts.hold_seconds * 1000,
+        maxBulletLength: () => MAX_BULLET_LENGTH,
+        onQuestionResolved,
+        legacyWriters,
+        log,
+      })
+    : undefined;
+const harness: Harness = codexHarness ?? agyHarness ?? claudeHarness;
 
 /** What a remote requester is told when the older-daemon gate refuses a Codex session (G8): no pid, no file. */
 const LEGACY_WRITER_CLIENT_TEXT =
@@ -2629,6 +3112,12 @@ const HELD_CLAUDE_CLIENT_TEXT =
   'That Claude session is already open in a live remi session on the host.';
 const AMBIGUOUS_THREAD_CLIENT_TEXT =
   "That Codex thread cannot be resumed from here: the host's records of it are ambiguous.";
+const AGY_LEGACY_WRITER_CLIENT_TEXT =
+  "An older remi is running on the host and would erase the Antigravity session id from its sessions file, so an Antigravity session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.";
+const HELD_AGY_CONVERSATION_CLIENT_TEXT =
+  'That Antigravity conversation is already open in a live remi session on the host.';
+const AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT =
+  "That Antigravity conversation cannot be resumed from here: the host's records of it are ambiguous.";
 
 // The harnesses a `create_session_request` may name (#1179), and what each allows: advertised on
 // every hello_ack (`harnesses`) and checked before anything is spawned. Built here because the
@@ -2694,6 +3183,52 @@ const harnessRegistry = new HarnessRegistry({
       };
     },
   },
+  agy: {
+    command: 'agy',
+    validateRemoteArgs: validateAgyRemoteArgs,
+    headlessNotice: ({ sessionId, port }) =>
+      [
+        'Antigravity was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at a startup or trust prompt, or may already have exited.',
+        `If it does not respond, \`${attachCommand(port, sessionId)}\` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at).`,
+      ].join('\n'),
+    launchRefusal: ({ resumeThreadId }) => {
+      const writers = legacyWriters();
+      if (writers.length > 0) {
+        const detail = writers
+          .map(
+            (w) =>
+              `pid ${w.pid} (${w.source}, ${w.version ?? 'no version recorded'}), recorded in ${w.file ?? 'an entry remi cannot name'}`,
+          )
+          .join('; ');
+        return {
+          client: AGY_LEGACY_WRITER_CLIENT_TEXT,
+          detail: `older remi running: ${detail}`,
+        };
+      }
+      if (resumeThreadId === null) return null;
+      try {
+        const holder = sessionStore
+          .list()
+          .find(
+            (s) =>
+              s.harness === 'agy' &&
+              s.harnessSessionId?.toLowerCase() === resumeThreadId &&
+              s.exitedAt === null,
+          );
+        if (holder === undefined) return null;
+        return {
+          client: HELD_AGY_CONVERSATION_CLIENT_TEXT,
+          detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: it is open in remi session ${holder.remiSessionId.slice(0, 8)} (port ${holder.port})`,
+        };
+      } catch (error) {
+        if (!(error instanceof AmbiguousSessionIdentityError)) throw error;
+        return {
+          client: AMBIGUOUS_AGY_CONVERSATION_CLIENT_TEXT,
+          detail: `a resume of the Antigravity conversation ending ${resumeThreadId.slice(-8)} was refused: the session store holds more than one active record of it`,
+        };
+      }
+    },
+  },
 });
 
 // A Codex launch that will be refused is refused HERE, before a daemon boots or a wrapper takes
@@ -2729,11 +3264,32 @@ if (codexHarness) {
   codexLaunchArgs = preflight.args;
   console.error(olderRemiNotice());
 }
+let agyLaunchArgs: string[] = [];
+if (agyHarness) {
+  const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
+  if (loose.length > 0) {
+    console.error(
+      `remi agy --daemon takes its Antigravity arguments after \`--\`; not recognized: ${loose.join(' ')}`,
+    );
+    process.exit(2);
+  }
+  const preflight = agyHarness.preflight(
+    cliDaemonMode ? parsedArgs.explicitArgs : claudeArgs,
+    process.cwd(),
+  );
+  if (!preflight.ok) {
+    console.error(preflight.message);
+    process.exit(preflight.exitCode);
+  }
+  agyLaunchArgs = preflight.args;
+  console.error(agyOlderRemiNotice());
+}
 
 const sessionHandlers: SessionHandlers = createSessionHandlers({
   profiles: remotePolicy.profiles,
   sidecar: remotePolicy.sidecar,
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+  limitWait: currentProfileLimitWait,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
   machine: machineDescriptor,
@@ -2899,6 +3455,16 @@ async function waitForBrowserStartup(id: UUID): Promise<boolean> {
   return browserSessionHost.waitForConnection(id, adapter, relayTrust, relayChildAuthority);
 }
 
+const pendingTerminalReadiness = new Set<UUID>();
+function scheduleTerminalReadiness(sessionId: UUID): void {
+  if (!terminalViewEnabled || serveMode || !daemonTls || !authEnabled) return;
+  if (pendingTerminalReadiness.has(sessionId)) return;
+  pendingTerminalReadiness.add(sessionId);
+  queueMicrotask(() => {
+    pendingTerminalReadiness.delete(sessionId);
+    publishSessionReadiness(sessionId, 'terminal_view');
+  });
+}
 function publishDownloadReadiness(sessionId: UUID): void {
   publishSessionReadiness(sessionId, 'file_download');
 }
@@ -2939,9 +3505,14 @@ function withReadinessGrant<T>(
 /** Refresh only an attached original actor with current service-specific readiness. */
 function publishSessionReadiness(
   sessionId: UUID,
-  feature: 'file_download' | 'browser_links',
+  feature: 'file_download' | 'browser_links' | 'terminal_view',
 ): void {
-  const owner = feature === 'browser_links' ? browserSessionHost : fileDownloadSessionHost;
+  const owner =
+    feature === 'browser_links'
+      ? browserSessionHost
+      : feature === 'file_download'
+        ? fileDownloadSessionHost
+        : terminalCaptureHost;
   const context = owner?.contextFor(sessionId);
   const session = sessionRegistry.getSession(sessionId);
   const adapter = registry.getAdapter('websocket');
@@ -2951,26 +3522,33 @@ function publishSessionReadiness(
       const connection = adapter.getDirectConnection(id);
       const key = connection ? connectionDeviceKey(connection) : null;
       const attachment = sessionRegistry.getAttachmentToken(id);
-      if (
-        !connection?.isConnected ||
-        (!connection.structuredChatProxyAuthority &&
-          connection.connectionListenerTransport !== 'public-tls') ||
-        !key ||
-        !attachment
-      )
-        continue;
+      const transportAllowed =
+        feature === 'terminal_view'
+          ? connection?.connectionListenerTransport === 'public-tls' &&
+            !connection.structuredChatProxyAuthority
+          : Boolean(
+              connection?.structuredChatProxyAuthority ||
+                connection?.connectionListenerTransport === 'public-tls',
+            );
+      if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
       const original = withReadinessGrant(
         key,
         (grant) => {
           const actor = connectionDeviceIdentityInsideLock(connection, grant, relayChildAuthority);
-          return actor && grant ? { ...actor, grant } : null;
+          if (!actor || !grant) return null;
+          if (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, grant))
+            return null;
+          return { ...actor, grant };
         },
         true,
       );
       const current = currentOwnedSession();
-      const capabilities = capabilitiesForConnection(id);
-      if (!original || current?.sessionId !== sessionId || !capabilities.includes(feature))
-        continue;
+      if (!original || current?.sessionId !== sessionId) continue;
+      const capabilities = capabilitiesForConnection(
+        id,
+        feature === 'terminal_view' ? { terminalView: true } : undefined,
+      );
+      if (!capabilities.includes(feature)) continue;
       const message = createConnectionHello(
         {
           machine: machineDescriptor,
@@ -3000,7 +3578,8 @@ function publishSessionReadiness(
           sessionRegistry.getAttachmentToken(id) !== attachment ||
           owner.contextFor(sessionId) !== context ||
           identity?.harness !== current.identity.harness ||
-          identity.harnessSessionId !== current.identity.harnessSessionId
+          identity.harnessSessionId !== current.identity.harnessSessionId ||
+          (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
         )
           return;
         sendToConnection(id, message);
@@ -3035,6 +3614,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
     ? (connectionId) => hubClientTracker.onDisconnect(connectionId)
     : undefined,
   onConnectionClosed: (id) => {
+    profileUsageHandlers.forget(id);
     fileDownloadSessionHost?.invalidateConnection(id);
     browserLinkService?.forgetConnection(id);
     terminalViewService.current?.forgetConnection(id);
@@ -3054,11 +3634,29 @@ const recentRepositoriesHandlers = createRecentRepositoriesHandlers({
   repositoryStore: recentRepositoryStore,
   send: sendToConnection,
 });
+const profileUsageHandlers = createProfileUsageHandlers({
+  profiles: currentProfilesStrict,
+  store: getProfileUsageStore,
+  refresh: getProfileUsageRefresh,
+  candidates: usageCandidateGroups,
+  logFailure: logUsageFailure,
+  send: sendToConnection,
+});
 const sessionProfilesHandlers = createSessionProfilesHandlers({
   profiles: remotePolicy.profiles,
   remiProfileEnv,
   send: sendToConnection,
 });
+const profileStatusHandlers = serveMode
+  ? createProfileStatusHandlers({
+      profiles: remotePolicy.profiles,
+      remiProfileEnv,
+      liveRegistry: liveSessionsRegistry,
+      sessionStore,
+      send: sendToConnection,
+      log: logError,
+    })
+  : undefined;
 
 function inPolicyScope<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
   return (...args) => remotePolicy.run(() => fn(...args));
@@ -3147,6 +3745,8 @@ let sharedEvents = {
   },
   ...recentRepositoriesHandlers,
   ...sessionProfilesHandlers,
+  onProfileUsageRequest: profileUsageHandlers.onProfileUsageRequest,
+  onProfileUsageRefreshRequest: profileUsageHandlers.onProfileUsageRefreshRequest,
   ...trivialHandlers,
   ...inputHandlers,
   onNativeAnswer: (_connectionId: UUID, message: import('@remi/shared').NativeAnswerMessage) =>
@@ -3182,6 +3782,12 @@ let sharedEvents = {
   ),
   onSessionHistoryRequest: inPolicyScope(trivialHandlers.onSessionHistoryRequest),
   onSessionProfilesRequest: inPolicyScope(sessionProfilesHandlers.onSessionProfilesRequest),
+  ...(profileStatusHandlers && {
+    onProfileStatusRequest: inPolicyScope(profileStatusHandlers.onProfileStatusRequest),
+    onProfileCheckRequest: inPolicyScope(profileStatusHandlers.onProfileCheckRequest),
+    onProfileSettingsRequest: inPolicyScope(profileStatusHandlers.onProfileSettingsRequest),
+    onProfileGuideRequest: inPolicyScope(profileStatusHandlers.onProfileGuideRequest),
+  }),
   onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),
   onResumeSessionRequest: inPolicyScope(resumeSessionHandlers.onResumeSessionRequest),
   // Expose the shared answer core under the adapter's relay event name (#575,
@@ -3243,7 +3849,7 @@ function machineDescriptor(): MachineDescriptor | undefined {
     platform: process.platform,
     remiVersion: REMI_VERSION,
     harnesses: harnessRegistry.available(),
-    capabilities: DAEMON_CAPABILITIES,
+    capabilities: [...DAEMON_CAPABILITIES, ...(serveMode ? HUB_CAPABILITIES : [])],
   };
 }
 const relayTrust = new IdentityStore();
@@ -3428,6 +4034,7 @@ terminalViewService.current = new TerminalViewService({
     return adapter instanceof WebSocketAdapter ? adapter : undefined;
   },
   runtimeFor: (id) => harnessSessions.get(id),
+  enabled: () => terminalViewEnabled,
 });
 const wsAdapter = new WebSocketAdapter(websocketConfigFor(PORT), sharedEvents);
 registry.register(wsAdapter);
@@ -3681,7 +4288,8 @@ async function performCleanup(): Promise<void> {
   // no-op. Before, cleanup cleared binderClosers and left the gate, tracker
   // and turn-filter maps.
   awakeWiring.disposeAll();
-  for (const session of harnessSessions.values()) {
+  for (const [id, session] of harnessSessions) {
+    disposeUsageRefresh(id);
     session.dispose();
   }
   // The disposals above dismissed their cards through the retired runtimes (#1200, B3).
@@ -3772,7 +4380,10 @@ installProcessGuards({ logError, onFatal: cleanup });
 // In wrapper mode the terminal provides the PATH, but resolveShellPath
 // merges (never drops existing entries) so it's safe to call, and ensures
 // remote session creation works even after the terminal is detached (SIGHUP).
-resolveShellPath({ log, error: logError }, harnessId === 'codex' ? 'codex' : 'claude');
+resolveShellPath(
+  { log, error: logError },
+  harnessId === 'codex' ? 'codex' : harnessId === 'agy' ? 'agy' : 'claude',
+);
 
 if (cliDaemonMode) {
   console.log(serveMode ? 'Starting Remi hub...' : 'Starting Remi daemon...');
@@ -4088,16 +4699,17 @@ if (cliDaemonMode) {
         ptyMessageFanout,
         harnessId === 'codex'
           ? codexLaunchArgs
-          : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+          : harnessId === 'agy'
+            ? agyLaunchArgs
+            : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
       );
     } catch (err) {
       const msg = errorToString(err);
       console.error(`Failed to create session: ${msg}`);
       liveSessionsRegistry.unregister(sessionId);
       await registry.stopAll();
-      // A Codex launch the harness refuses after the preflight passed (an older remi that started
-      // in between, a race for a thread) keeps its own exit code.
-      process.exit(codexLaunchRefusal(err)?.exitCode ?? 1);
+      // A Codex or Antigravity launch the harness refuses after the preflight passed keeps its own exit code.
+      process.exit(codexLaunchRefusal(err)?.exitCode ?? agyLaunchRefusal(err)?.exitCode ?? 1);
     }
 
     const managedSession = sessionRegistry.getSession(sessionId);
@@ -4361,17 +4973,16 @@ if (cliDaemonMode) {
       sessionId,
       workingDirectory,
       ptyMessageFanout,
-      harnessId === 'codex' ? codexLaunchArgs : claudeArgs,
+      harnessId === 'codex' ? codexLaunchArgs : harnessId === 'agy' ? agyLaunchArgs : claudeArgs,
       true, // pass-through mode
       reservedRows,
     );
   } catch (err) {
-    if (harnessId !== 'codex') throw err;
-    // A Codex launch that fails after boot (a refusal the preflight could not see, a race for
-    // a thread, a `codex` that is not installed) used to die as an unhandled rejection with its
+    if (harnessId !== 'codex' && harnessId !== 'agy') throw err;
+    // A Codex/Antigravity launch that fails after boot used to die as an unhandled rejection with its
     // text in the log: a wrapper's console is redirected there. Say it on the real stderr, with
     // the refusal's own exit code.
-    const refusal = codexLaunchRefusal(err);
+    const refusal = harnessId === 'codex' ? codexLaunchRefusal(err) : agyLaunchRefusal(err);
     const message = refusal ? refusal.message : `Failed to create session: ${errorToString(err)}`;
     try {
       fs.writeSync(2, `${message}\n`);

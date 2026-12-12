@@ -63,9 +63,48 @@ pairing/control uses the private connection.
 
 The web connection manager preserves an existing WSS scheme and certificate
 hostname during child discovery and reconnect probing. Full rendered secure
-connection acceptance, native endpoint/QR adoption and operator certificate
+connection acceptance, native QR adoption and operator certificate
 provisioning remain separate gates. Existing clients that construct only WS URLs
 need their TLS adoption before they can use a configured public TLS listener.
+
+## Native secure profiles (source)
+
+The native iPhone app's Add a machine sheet has a **Secure connection (WSS)**
+switch for direct entries (#1641). Turning it on saves a separate machine entry
+that dials only `wss://<host>:<port>/ws`; it does not convert an existing
+`ws://` entry. Enter the exact name or IP address on the certificate, such as
+the machine's Tailscale MagicDNS name for a `tailscale cert` certificate. An IPv6
+address may be typed with or without brackets; zone IDs are refused.
+
+- The certificate must be trusted by the device for that name. Remi uses the
+  operating system's normal chain and hostname validation and does not pin a
+  certificate or key (an accepted risk for this release, ADR 0009).
+- The phone still needs device authorization (`remi authorize` or a pending-key
+  approval). The signed Remi handshake must complete on the TLS socket; a
+  daemon with authentication disabled is refused. That handshake is not bound to
+  the TLS channel.
+- Session daemons are reached at the same host with `wss://` and must present
+  the same machine key.
+- There is no fallback: a certificate, hostname or authentication failure stops
+  the entry until Retry. An unreachable address, a dropped connection or a TLS
+  handshake that does not complete is retried automatically on the same
+  `wss://` address, with the entry shown as unavailable meanwhile. No
+  discovery, recovery probe or relay is used for a secure entry.
+- Secure entries are saved in their own private file in the app container, never
+  in the settings older app versions read. If that file cannot be read (damaged,
+  unsafe permissions, a duplicate entry or a newer format), Remi connects none of
+  its entries and does not overwrite it. The app then offers **Remove saved secure
+  connections**, which moves the file (or a folder with unsafe permissions) aside
+  unchanged inside the app's data and starts with no secure entries; add those
+  machines again. A save that fails is retried when the app becomes active.
+- The same address typed differently (letter case, another IPv6 spelling, or the
+  IPv4-mapped form of an IPv4 address) is one entry; adding it again is refused.
+
+This is source only. No distributed build includes it yet, a positive
+system-trust receipt is pending, and pairing QR codes and mDNS still describe
+only `ws://`. `PaneTransportPolicy.current` enables opt-in direct signed-WSS
+`terminal_view` (`directTerminalView: true`), while file download and relay
+panes remain off.
 
 The new browser-link and file-download capabilities remain unavailable until
 their actual handlers and clients are integrated and verified. Their release

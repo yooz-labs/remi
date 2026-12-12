@@ -38,7 +38,7 @@ admission fixture1653 landed after hosted/actual61minute gates; signed service
 PR1655 records passing 320-case source lanes, actual leases and all six compiled
 resource/quota/held-No cells with causal controls. The fixed-delta review is
 complete; merge requires final-head hosted checks and the actual relay soak.
-B4 encrypted routing and the qualified caller precede capability advertisement.
+B4 encrypted routing and the qualified caller precede encrypted relay advertisement; owner decision J2 (2026-12-02) and card T1 (#1641, 2026-12-10) enable conditional direct public signed-WSS `terminal_view` advertisement for Claude and Codex behind startup `[daemon.panes].terminal_view` (default `false`) while preserving all limits and keeping relay terminal, file downloads, PTY input, remote resize and pending `OG-VIS`/`OG-TRUST` gates separate.
 Original failures remain recorded; see the service report for scope and controls.
 Develop integration (2026-10-30) retains the three isolated CI workers and current
 worker/controller/cleanup caps. Fresh local source/static/actual-lease and six-cell

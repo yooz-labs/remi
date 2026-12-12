@@ -227,6 +227,11 @@ struct MacPreferencesView: View {
 
                 recoveryCard(machine)
 
+                PreferencesCard(title: "Profiles", systemImage: "person.crop.rectangle.stack") {
+                    RemiMachineProfilesView(store: store, machineID: machine.id)
+                        .id(machine.id)
+                }
+
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) { machineActions(machine) }
                     VStack(alignment: .leading, spacing: 10) { machineActions(machine) }

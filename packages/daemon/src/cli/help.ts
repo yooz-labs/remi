@@ -47,7 +47,8 @@ import type { Subcommand } from './arg-parser.ts';
 
 /** `~/.remi/config.toml`, or the real path under `REMI_HOME` (#1126). */
 const CONFIG_HINT = configPathForDisplay();
-export const PROFILE_USAGE = 'Usage: remi profile ls | add <id> | show <id> | login <id>';
+export const PROFILE_USAGE =
+  'Usage: remi profile ls | add <id> | show <id> | login <id> | rename <id> | remove <id> | remote <id>';
 
 const commandHelp: Record<Subcommand, string[]> = {
   profile: [
@@ -55,12 +56,17 @@ const commandHelp: Record<Subcommand, string[]> = {
     '',
     bold('Usage:'),
     entry('remi profile ls', 'List profiles and sign-in states'),
-    entry('remi profile add <id> --label <text>', 'Add a profile'),
+    entry('remi profile add <id> [--label <text>] [--claude] [--codex] [--fresh]', 'Add a profile'),
     entry('remi profile show <id>', 'Show a profile and warnings'),
     entry('remi profile login <id>', 'Sign in interactively'),
+    entry('remi profile rename <id> --label <text>', 'Rename a profile label'),
+    entry('remi profile remove <id>', 'Remove a profile from config.toml'),
+    entry('remi profile remote <id> hidden|visible|selectable', 'Set device visibility'),
     '',
     bold('Options:'),
-    entry('--claude, --codex', 'Select harnesses to add'),
+    entry('--claude, --codex', 'Select harnesses to add and share built-in setup'),
+    entry('--label TEXT', 'Display label (default: profile id)'),
+    entry('--fresh', 'Create empty generated directories'),
     entry('--expects subscription|api_key', 'Expected sign-in type'),
     entry('--claude-dir PATH', 'Adopt an existing Claude directory'),
     entry('--codex-dir PATH', 'Adopt an existing Codex directory'),
@@ -130,7 +136,7 @@ const commandHelp: Record<Subcommand, string[]> = {
     entry('--recent', 'Pick from recent project directories'),
     entry('--host HOST', 'Create session on remote daemon'),
     entry('--port PORT', 'Remote daemon port'),
-    entry('--harness ID', 'Override [harness] default: claude or codex'),
+    entry('--harness ID', 'Override [harness] default: claude, codex, or agy'),
     entry('--remi-profile ID', 'Select a local account profile'),
     '',
     dim('  With --host only the words after `--` are sent, and a loose word is refused (exit 2).'),
@@ -221,6 +227,27 @@ const commandHelp: Record<Subcommand, string[]> = {
     dim('  through remi. Everything after `--` is the first prompt, as text, never a flag: put a'),
     dim('  prompt that starts with a dash there. Any other Codex flag, and every Codex subcommand'),
     dim('  but `resume`, is refused: run codex directly for those.'),
+  ],
+  agy: [
+    'Start Antigravity (`agy`) with monitoring in a local PTY session.',
+    '',
+    bold('Usage:'),
+    entry('remi agy', 'Start Antigravity in the current directory'),
+    entry('remi --agy', 'Top-level flag equivalent to `remi agy`'),
+    entry('remi agy --dir <path>', 'Start Antigravity in directory'),
+    entry('remi agy -r <id>', 'Resume a previous Antigravity conversation by UUID'),
+    entry('remi agy -- --model <name>', 'Pass Antigravity flags cleanly after `--`'),
+    entry('remi --sessions', 'List Antigravity sessions with their conversation id'),
+    '',
+    bold('Options:'),
+    entry('--dir PATH', 'Working directory (mutually exclusive with --recent)'),
+    entry('--recent', 'Pick from recent project directories'),
+    entry('--port PORT', 'WebSocket port'),
+    '',
+    dim('  Workspace hooks are managed in <cwd>/.agents/hooks.json; permission cards reach the'),
+    dim(
+      '  phone and untrusted workspaces defer hooks until folder trust is confirmed in terminal.',
+    ),
   ],
   recent: [
     'Browse recent project directories from session history.',
@@ -490,7 +517,7 @@ export function formatHelp(version: string): string {
     entry('remi --sessions exited', 'List exited sessions only'),
     '',
     bold('Configuration:'),
-    entry('remi profile ls|add|show|login', 'Manage account profiles'),
+    entry('remi profile ls|add|show|login|rename|remove|remote', 'Manage account profiles'),
     entry('remi config', 'Show effective configuration'),
     entry('remi config init', 'Create default config file'),
     entry('remi reload', 'Hot-reload config on running daemons'),
@@ -516,7 +543,7 @@ export function formatHelp(version: string): string {
     bold('Options:'),
     entry('--port PORT', 'WebSocket port (default: 18765; hub base port reserved; env: REMI_PORT)'),
     entry('--host HOST', 'Remote daemon host (default: localhost)'),
-    entry('--harness ID', 'Override session default: claude or codex'),
+    entry('--harness ID', 'Override session default: claude, codex, or agy'),
     entry('--remi-profile ID', 'Select a local account profile'),
     entry('--bind HOST', 'Bind address (default: 127.0.0.1, loopback only)'),
     entry('--local', 'Localhost-only mode'),

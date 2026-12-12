@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { pushPreferencesEqual, pushPreferencesFromSettings } from '../../src/lib/push-preferences';
+import { legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '../../src/lib/push-preferences';
 import { DEFAULT_SETTINGS } from '../../src/types';
 
 describe('pushPreferencesFromSettings', () => {
@@ -17,6 +17,7 @@ describe('pushPreferencesFromSettings', () => {
       turnComplete: true,
       harnessDenied: true,
       turnFailed: true,
+      usageWarning: true,
     });
   });
 
@@ -26,24 +27,28 @@ describe('pushPreferencesFromSettings', () => {
       turnComplete: true,
       harnessDenied: true,
       turnFailed: false,
+      usageWarning: true,
     });
     expect(pushPreferencesFromSettings({ ...DEFAULT_SETTINGS, notifyTurnComplete: false })).toEqual({
       questions: true,
       turnComplete: false,
       harnessDenied: true,
       turnFailed: true,
+      usageWarning: true,
     });
     expect(pushPreferencesFromSettings({ ...DEFAULT_SETTINGS, notifyQuestions: false })).toEqual({
       questions: false,
       turnComplete: true,
       harnessDenied: true,
       turnFailed: true,
+      usageWarning: true,
     });
     expect(pushPreferencesFromSettings({ ...DEFAULT_SETTINGS, notifyHarnessDenied: false })).toEqual({
       questions: true,
       turnComplete: true,
       harnessDenied: false,
       turnFailed: true,
+      usageWarning: true,
     });
   });
 
@@ -71,9 +76,16 @@ describe('pushPreferencesEqual', () => {
       'notifyTurnComplete',
       'notifyHarnessDenied',
       'notifyTurnFailed',
+      'notifyUsageWarnings',
     ] as const) {
       const changed = pushPreferencesFromSettings({ ...DEFAULT_SETTINGS, [key]: false });
       expect(pushPreferencesEqual(base, changed)).toBe(false);
     }
   });
+});
+
+test('usage warning false is explicit only on capable legacy hubs', () => {
+  const prefs = pushPreferencesFromSettings({ ...DEFAULT_SETTINGS, notifyUsageWarnings: false });
+  expect(legacyPushPreferences(prefs, true).usageWarning).toBe(false);
+  expect(legacyPushPreferences(prefs, false).usageWarning).toBeUndefined();
 });

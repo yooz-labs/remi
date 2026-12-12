@@ -23,10 +23,21 @@ All three adapter construction paths share that loaded TLS policy. Local CLI and
 relay-child clients resolve the same home's capability-protected loopback control
 endpoint; public status/list/registry ports stay public. Off-machine CLI targets
 receive no local capability. Legacy mDNS is suppressed and direct v1 pairing
-refuses a verified same-PID TLS endpoint; native endpoint/secure QR and remote CLI WSS
+refuses a verified same-PID TLS endpoint; native secure QR and remote CLI WSS
 adoption remain pending. A tunnel to the TLS public port still needs a WSS-capable
 client. Browser discovery/reconnect preserves an existing WSS URL and its actual
 certificate hostname; it never changes that connection to WS.
+
+Native secure direct profiles (#1641, ADR 0009 2026-12-02 amendment) are in
+source: a separate entry saved in `SecureDirectProfileStore` (never the legacy
+`UserDefaults` writer), dialed only as `wss://` with OS trust and no pin, admitted
+only after the signed handshake on that socket, with children inheriting the
+scheme and full key. No discovery, recovery probe, relay or `ws://` fallback.
+`MachineStore.secureDirectAdmission` reports eligibility and enables nothing;
+`PaneTransportPolicy.current` enables opt-in direct signed-WSS terminal view
+(`directTerminalView: true`, `directFileDownload: false`,
+`relaySemanticChild: false`). The positive system-trust receipt (OG-TRUST) is
+pending.
 
 Do NOT recommend `tailscale serve` as the workaround. It is a same-host reverse
 proxy, so every tailnet peer arrives as `127.0.0.1` and loses its actual

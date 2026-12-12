@@ -49,6 +49,13 @@ import {
   createKillSessionResponse,
   createPing,
   createPong,
+  createProfileCheckRequest,
+  createProfileGuideRequest,
+  createProfileGuideResponse,
+  createProfileSettingsRequest,
+  createProfileSettingsResponse,
+  createProfileStatusRequest,
+  createProfileStatusResponse,
   createQuestion,
   createQuestionResolved,
   createQuestionSnapshot,
@@ -126,6 +133,59 @@ const QUESTION_ID = 'fixture-question-id';
 const MESSAGE_ID = 'fixture-message-id';
 const REQUEST_ID = 'fixture-request-id';
 const FIXED_TIME = '2026-01-01T00:00:00.000Z';
+const USAGE_REQUEST_ID = '11111111-aaaa-4aaa-aaaa-111111111111';
+const USAGE_RESPONSE_ID = '22222222-aaaa-4aaa-aaaa-222222222222';
+const USAGE_PROFILES: ProtocolMessageMap['profile_usage_response']['profiles'] = [
+  {
+    id: 'work',
+    label: 'Work',
+    refreshSource: 'codex',
+    billing: 'subscription',
+    windows: [
+      {
+        id: 'claude:fiveHour',
+        source: 'claude',
+        lengthMinutes: 300,
+        usedPercent: 90,
+        resetsAt: 1767236400,
+        observedAt: 1767225600000,
+      },
+      {
+        id: 'codex:primary',
+        source: 'codex',
+        lengthMinutes: 10080,
+        usedPercent: 75.25,
+        observedAt: 1767225600012.5,
+      },
+    ],
+    buckets: [
+      {
+        id: 'codex-tool',
+        windows: [
+          { id: 'codex:bucket:codex-tool:secondary', source: 'codex', observedAt: 1767225600012.5 },
+        ],
+      },
+    ],
+    ordinaryUsageAllowed: false,
+    limitReached: 'rate_limit_reached',
+    plan: 'pro',
+    planDeclared: 'subscription',
+    thresholds: { warn: 90, offer: 95 },
+    sameAccountAs: ['default'],
+    sameAccount: true,
+    accountChangedAt: 1767225500000,
+    refreshedAt: 1767225600030,
+  },
+  {
+    id: 'default',
+    label: 'Default sign-in',
+    refreshSource: null,
+    billing: 'unknown',
+    windows: [],
+    ordinaryUsageAllowed: null,
+    thresholds: { warn: 90, offer: 95 },
+  },
+];
 
 const FIXED_MESSAGE: Message = {
   id: MESSAGE_ID,
@@ -340,7 +400,7 @@ function terminalVector<K extends Extract<keyof ProtocolMessageMap, `session_ter
   return message as ProtocolMessageMap[K];
 }
 
-export const FIXTURE_BUILDERS: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
+const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
   notification_host_request: () => createNotificationHostRequest('enable'),
   notification_host_response: () =>
     createNotificationHostResponse('fixture-request-id', {
@@ -478,13 +538,108 @@ export const FIXTURE_BUILDERS: { [K in keyof ProtocolMessageMap]: () => Protocol
     createBulletExpandResponse(1, 'Full bullet content here', REQUEST_ID),
   session_list_request: () => createSessionListRequest(true),
   recent_repositories_request: () => createRecentRepositoriesRequest(10),
+  profile_usage_request: () => ({
+    type: 'profile_usage_request',
+    id: USAGE_REQUEST_ID,
+    timestamp: FIXED_TIME,
+  }),
+  profile_usage_refresh_request: () => ({
+    type: 'profile_usage_refresh_request',
+    id: USAGE_REQUEST_ID,
+    timestamp: FIXED_TIME,
+    profileId: 'work',
+  }),
+  profile_usage_response: () => ({
+    type: 'profile_usage_response',
+    id: USAGE_RESPONSE_ID,
+    timestamp: FIXED_TIME,
+    requestId: USAGE_REQUEST_ID,
+    profiles: USAGE_PROFILES,
+  }),
+  profile_usage_update: () => ({
+    type: 'profile_usage_update',
+    id: USAGE_RESPONSE_ID,
+    timestamp: FIXED_TIME,
+    profiles: USAGE_PROFILES.slice(1),
+  }),
   session_profiles_request: () => createSessionProfilesRequest('/Users/fixture/project'),
   session_profiles_response: () =>
     createSessionProfilesResponse(
       REQUEST_ID,
-      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] }],
+      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
     ),
+  profile_status_request: () => createProfileStatusRequest(),
+  profile_check_request: () => createProfileCheckRequest('work'),
+  profile_status_response: () =>
+    createProfileStatusResponse(REQUEST_ID, [
+      {
+        id: 'default',
+        label: 'Default sign-in',
+        isDefault: false,
+        selectable: true,
+        harnesses: [],
+      },
+      {
+        id: 'work',
+        label: 'Work',
+        isDefault: true,
+        selectable: true,
+        harnesses: [
+          {
+            harness: 'claude',
+            expects: 'subscription',
+            login: 'signed_in',
+            checkedAt: FIXED_TIME,
+          },
+          {
+            harness: 'codex',
+            expects: 'subscription',
+            login: 'signed_in',
+            checkedAt: FIXED_TIME,
+          },
+        ],
+      },
+    ]),
+  profile_settings_request: () => createProfileSettingsRequest('work'),
+  profile_settings_response: () =>
+    createProfileSettingsResponse(REQUEST_ID, {
+      profileId: 'work',
+      defaultHarness: 'claude',
+      harnesses: [
+        { harness: 'claude', expects: 'subscription' },
+        { harness: 'codex', expects: 'api_key' },
+      ],
+      args: ['--model', 'sonnet'],
+      envCount: 1,
+      folderCount: 2,
+      isMachineDefault: true,
+      visible: true,
+      selectable: true,
+    }),
+  profile_guide_request: () =>
+    createProfileGuideRequest({
+      action: 'add',
+      profileId: 'work',
+      label: 'Work',
+      harnesses: ['claude'],
+      expects: 'subscription',
+    }),
+  profile_guide_response: () =>
+    createProfileGuideResponse(REQUEST_ID, {
+      steps: [
+        { text: 'Add profile work.', command: 'remi profile add work --label Work --claude' },
+        {
+          text: 'Sign in to Claude Code for profile work.',
+          command: 'remi profile login work --harness claude',
+        },
+        {
+          text: 'Allow devices to start sessions in profile work.',
+          command: 'remi profile remote work selectable',
+        },
+        { text: 'Verify the profile and its sign-in status.', command: 'remi profile ls' },
+      ],
+    }),
   recent_repositories_response: () =>
     createRecentRepositoriesResponse(
       [
@@ -603,7 +758,7 @@ function chatVector<K extends 'chat_submit_request' | 'chat_submit_result'>(
  * (#1179 review, G16). `FIXTURE_BUILDERS` holds one current shape per registry type; a variant is
  * named `<type>_<variant>` and written to `<name>.json` beside it, so both shapes are pinned.
  */
-export const FIXTURE_VARIANTS: Record<
+const variants: Record<
   string,
   { type: keyof ProtocolMessageMap; build: () => ProtocolMessageMap[keyof ProtocolMessageMap] }
 > = {
@@ -661,16 +816,252 @@ export const FIXTURE_VARIANTS: Record<
         REQUEST_ID,
       ),
   },
+  ...Object.fromEntries(
+    [
+      'refreshed',
+      'reread',
+      'too_soon',
+      'no_live_session',
+      'not_applicable',
+      'timeout',
+      'error',
+    ].map(
+      (outcome) =>
+        [
+          `profile_usage_response_${outcome}`,
+          {
+            type: 'profile_usage_response',
+            build: () => ({
+              ...FIXTURE_BUILDERS.profile_usage_response(),
+              refresh: {
+                id: 'work',
+                outcome: outcome as NonNullable<
+                  ProtocolMessageMap['profile_usage_response']['refresh']
+                >['outcome'],
+              },
+            }),
+          },
+        ] as const,
+    ),
+  ),
+  session_list_response_limit_wait: {
+    type: 'session_list_response',
+    build: () => ({
+      ...createSessionListResponse(
+        [
+          { ...FIXED_DISCOVERABLE_SESSION, limitWait: { since: 1767225600000 } },
+          {
+            ...FIXED_DISCOVERABLE_SESSION,
+            sessionId: 'another-live-fixture',
+            limitWait: { since: 1767225600000, continuesAt: 1767236400000 },
+          },
+        ],
+        REQUEST_ID,
+      ),
+      id: USAGE_RESPONSE_ID,
+      timestamp: FIXED_TIME,
+    }),
+  },
   session_profiles_response_no_default: {
     type: 'session_profiles_response',
     build: () =>
       createSessionProfilesResponse(REQUEST_ID, [
-        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] },
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
       ]),
   },
   session_profiles_response_refused: {
     type: 'session_profiles_response',
     build: () => createSessionProfilesResponse(REQUEST_ID, [], undefined, 'profiles_invalid'),
+  },
+  profile_status_response_states: {
+    type: 'profile_status_response',
+    build: () =>
+      createProfileStatusResponse(REQUEST_ID, [
+        {
+          id: 'default',
+          label: 'Default sign-in',
+          isDefault: false,
+          selectable: true,
+          harnesses: [],
+        },
+        {
+          id: 'work',
+          label: 'Work',
+          isDefault: true,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'signed_in',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'signed_out',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'helper',
+          label: 'Helper',
+          isDefault: false,
+          selectable: false,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'not_own_login',
+              source: 'apiKeyHelper',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'harness_missing',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'slow',
+          label: 'Slow',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'timeout',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+        {
+          id: 'custom',
+          label: 'Custom',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'gateway_key',
+              login: 'unknown',
+              reason: 'not_checked',
+              checkedAt: FIXED_TIME,
+            },
+            {
+              harness: 'codex',
+              expects: 'subscription',
+              login: 'unknown',
+              reason: 'error',
+              checkedAt: FIXED_TIME,
+            },
+          ],
+        },
+      ]),
+  },
+  profile_status_response_unknown_expects: {
+    type: 'profile_status_response',
+    build: () =>
+      createProfileStatusResponse(REQUEST_ID, [
+        {
+          id: 'default',
+          label: 'Default sign-in',
+          isDefault: true,
+          selectable: true,
+          harnesses: [],
+        },
+        {
+          id: 'gateway',
+          label: 'Gateway',
+          isDefault: false,
+          selectable: true,
+          harnesses: [
+            {
+              harness: 'claude',
+              expects: 'gateway_key',
+              login: 'unknown',
+              reason: 'not_checked',
+            },
+          ],
+        },
+      ]),
+  },
+  profile_status_response_refused: {
+    type: 'profile_status_response',
+    build: () => createProfileStatusResponse(REQUEST_ID, [], 'profiles_invalid'),
+  },
+  profile_settings_response_rules: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'work',
+        defaultHarness: 'claude',
+        harnesses: [
+          { harness: 'claude', expects: 'subscription' },
+          { harness: 'codex', expects: 'subscription' },
+        ],
+        args: ['--add-dir=<path>'],
+        envCount: 1,
+        folderCount: 2,
+        isMachineDefault: true,
+        visible: true,
+        selectable: true,
+        rules: {
+          claude: {
+            allow: ['Read(<path>)', 'Bash(npm run test)'],
+            ask: ['Bash(cat <path>)'],
+            deny: ['Edit(<path>)'],
+            hookCounts: { PreToolUse: 2, Stop: 1 },
+          },
+          codex: {
+            approvalPolicy: 'on-request',
+            sandboxMode: 'workspace-write',
+            modelProvider: 'openai',
+          },
+        },
+      }),
+  },
+  profile_settings_response_rules_error: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'work',
+        harnesses: [
+          { harness: 'claude', expects: 'subscription' },
+          { harness: 'codex', expects: 'subscription' },
+        ],
+        args: [],
+        envCount: 0,
+        folderCount: 0,
+        isMachineDefault: false,
+        visible: true,
+        selectable: false,
+        rulesError: { claude: 'invalid', codex: 'missing' },
+      }),
+  },
+  profile_settings_response_default: {
+    type: 'profile_settings_response',
+    build: () =>
+      createProfileSettingsResponse(REQUEST_ID, {
+        profileId: 'default',
+        harnesses: [],
+        args: [],
+        envCount: 0,
+        folderCount: 0,
+        isMachineDefault: true,
+        visible: true,
+        selectable: true,
+      }),
+  },
+  profile_guide_response_refused: {
+    type: 'profile_guide_response',
+    build: () => createProfileGuideResponse(REQUEST_ID, { refused: 'in_use' }),
   },
   // A client that asks for optional pushed messages (#1818). The registry `hello` golden stays the
   // older client's hello without the field, which every daemon must keep accepting.
@@ -959,3 +1350,52 @@ export function normalizeForComparison(
   }
   return result;
 }
+
+/**
+ * Preserve legacy volatile values on regeneration so a wire change does not rewrite
+ * unrelated fixtures or their byte-for-byte native preview copies. Every structural
+ * field still comes from its own builder, and new fixtures supply their own stable ids.
+ */
+function preserveFixtureVolatility<T extends ProtocolMessageMap[keyof ProtocolMessageMap]>(
+  name: string,
+  built: T,
+): T {
+  let prior: JsonRecord;
+  try {
+    prior = JSON.parse(
+      readFileSync(new URL(`./${name}.json`, import.meta.url), 'utf8'),
+    ) as JsonRecord;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return built;
+    throw error;
+  }
+  if (prior['type'] !== built.type) return built;
+  const result = {
+    ...built,
+    ...(typeof prior['id'] === 'string' && { id: prior['id'] }),
+    ...(typeof prior['timestamp'] === 'string' && { timestamp: prior['timestamp'] }),
+  };
+  if (result.type === 'session_update' && built.type === 'session_update') {
+    const session = prior['session'] as JsonRecord | undefined;
+    if (typeof session?.['startedAt'] === 'string')
+      return { ...result, session: { ...built.session, startedAt: session['startedAt'] } };
+  }
+  return result;
+}
+
+export const FIXTURE_BUILDERS = Object.fromEntries(
+  Object.entries(builders).map(([name, build]) => [
+    name,
+    () => preserveFixtureVolatility(name, build()),
+  ]),
+) as typeof builders;
+
+export const FIXTURE_VARIANTS: typeof variants = Object.fromEntries(
+  Object.entries(variants).map(([name, variant]) => [
+    name,
+    {
+      type: variant.type,
+      build: () => preserveFixtureVolatility(name, variant.build()),
+    },
+  ]),
+);

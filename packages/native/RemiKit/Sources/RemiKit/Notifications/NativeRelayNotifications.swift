@@ -28,6 +28,22 @@ public struct NativeRelayActionDelivery: Sendable {
     }
 }
 
+public struct NativeBackgroundTaskToken: Hashable, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let invalid = NativeBackgroundTaskToken(rawValue: -1)
+}
+
+@MainActor
+public protocol NativeBackgroundTaskControlling: AnyObject {
+    var backgroundTimeRemaining: TimeInterval { get }
+    func beginBackgroundTask(
+        withName taskName: String?,
+        expirationHandler handler: (@MainActor @Sendable () -> Void)?
+    ) -> NativeBackgroundTaskToken
+    func endBackgroundTask(_ identifier: NativeBackgroundTaskToken)
+}
+
 /// App-only OS boundary. Preferences retain registration intent, never trust.
 /// The notification extensions link RemiPush without this identity owner (#1242).
 @MainActor
@@ -43,18 +59,46 @@ public final class NativeRelayNotifications {
     public private(set) var notificationSessionNavigation: MachineSessionKey?
     public private(set) var lastBackgroundActionOutcome: RelayNotificationAnswerOutcome?
     public var presentsRelayNotification = false
+    public var isForeground: Bool { foreground }
+    @ObservationIgnored public private(set) var gracePending = false
+
+    public nonisolated static let defaultBackgroundGraceSeconds: TimeInterval = 20
+    public nonisolated static let minimumBackgroundHeadroomSeconds: TimeInterval = 5
+    public nonisolated static let backgroundTimeRemainingCapThresholdSeconds: TimeInterval = 60
 
     @ObservationIgnored private var pushStore: RemiPushStore?
     @ObservationIgnored private var identityStore: ClientIdentityStore?
-    @ObservationIgnored private let preferences: UserDefaults
+    @ObservationIgnored private let preferences: UserDefaults?
     @ObservationIgnored private var actionInFlight = false
     @ObservationIgnored private var backgroundStore: MachineStore?
+    @ObservationIgnored private var backgroundTaskController: (any NativeBackgroundTaskControlling)?
+    @ObservationIgnored private var onFlushProfiles: (@MainActor @Sendable (MachineStore) -> Void)?
+    @ObservationIgnored private var onForegroundActivate: (@MainActor @Sendable (MachineStore) -> Void)?
+    @ObservationIgnored private var suspensionEpoch = 0
+    @ObservationIgnored private var activeBackgroundTask: (token: NativeBackgroundTaskToken, epoch: Int)?
+    @ObservationIgnored private var graceTask: Task<Void, Never>?
+    @ObservationIgnored private var quiesceTask: Task<Void, Never>?
+    @ObservationIgnored private var activeDrain: (id: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var quiesceEpoch: Int?
+    @ObservationIgnored private var expirationTriggered = false
+    @ObservationIgnored private var pendingForegroundRecovery = false
+    @ObservationIgnored private var actionSettledWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored package var backgroundGraceDurationOverride: Duration?
+    @ObservationIgnored package var backgroundDrainTimeout: Duration = .seconds(3)
+    @ObservationIgnored package var actionShieldTimeout: Duration = .seconds(25)
     #if DEBUG
     @ObservationIgnored private var ownedTesting = false
+    #if os(macOS)
+    @ObservationIgnored private var fixtureValidation: (() throws -> Void)?
+    @ObservationIgnored package var fixtureRequestedForTesting = false
+    @ObservationIgnored package var fixtureEntryProbe: ((String) -> Void)?
+    private var fixtureRequested: Bool { fixtureRequestedForTesting || NativeFixtureKeychainScope.requested }
+    #endif
     @ObservationIgnored private var ownedSession: URLSession?
     @ObservationIgnored private var ownedNotificationAuthorization: Bool?
     @ObservationIgnored private var ownedAPNsEnvironment: String?
     @ObservationIgnored public var ownedBeforeActionSend: (@Sendable (String) async throws -> Void)?
+    @ObservationIgnored public var ownedBeforeActionAnswer: (@Sendable () async -> Void)?
     #endif
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private var lifecycle = UUID()
@@ -83,20 +127,74 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var permissionTimeout: Task<Void, Never>?
     @ObservationIgnored private var tokenTimeout: Task<Void, Never>?
 
+    #if os(macOS) && DEBUG
+    public nonisolated static func fixtureStartupAllowed() -> Bool {
+        fixtureStartupAllowed(requested: NativeFixtureKeychainScope.requested) {
+            guard try NativeFixtureKeychainScope.selected() != nil else { throw RemiPushError.unavailable }
+        }
+    }
+    package nonisolated static func fixtureStartupAllowed(requested: Bool, validate: () throws -> Void) -> Bool {
+        guard requested else { return true }
+        do { try validate(); return true } catch { return false }
+    }
+
+    package static func fixturePreferences(requested: Bool, validate: () throws -> Void,
+                                           open: () -> UserDefaults?) -> UserDefaults? {
+        if requested {
+            do { try validate() } catch { return nil }
+        }
+        return open()
+    }
+    #endif
+
+    #if os(macOS) && DEBUG
+    private convenience init() {
+        self.init(fixtureRequested: NativeFixtureKeychainScope.requested,
+                  validate: { _ = try NativeFixtureKeychainScope.selected() })
+    }
+    package init(fixtureRequested: Bool, validate: @escaping () throws -> Void) {
+        fixtureValidation = fixtureRequested ? validate : nil
+        preferences = Self.fixturePreferences(requested: fixtureRequested, validate: validate, open: { .standard })
+        guard preferences != nil else {
+            startupError = "The fixture configuration is unavailable."
+            return
+        }
+        initializeConfiguredStores()
+    }
+    #else
     private init() {
         preferences = .standard
+        initializeConfiguredStores()
+    }
+    #endif
+
+    private func initializeConfiguredStores() {
+        initializeConfiguredStores(
+            loadPushStore: { try RemiPushStore.configured() },
+            service: NativeIdentityRecordStore.defaultService,
+            account: NativeIdentityRecordStore.defaultAccount
+        )
+    }
+
+    package func initializeConfiguredStores(
+        loadPushStore: () throws -> RemiPushStore,
+        service: String,
+        account: String
+    ) {
+        defer {
+            closePushStoreIfSuspended()
+        }
         do {
-            let push = try RemiPushStore.configured()
+            let push = try loadPushStore()
             pushStore = push
-            let identity = ClientIdentityStore(service: NativeIdentityRecordStore.defaultService,
-                account: NativeIdentityRecordStore.defaultAccount, pushStore: push)
+            let identity = ClientIdentityStore(service: service, account: account, pushStore: push)
             identityStore = identity
             // Cold background launches must not migrate, reconcile or create Dpk.
             _ = try identity.loadCurrent()
         } catch {
             startupError = "Device identity is unavailable. Open Remi in the foreground to continue."
         }
-        if let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
+        if let preferences, let namespace = Bundle.main.object(forInfoDictionaryKey: "RemiPushNamespace") as? String,
            ["native-debug", "native-release"].contains(namespace) {
             intentKey = "remi.relay.notification-intent.\(namespace)"
             intents = Set((preferences.stringArray(forKey: intentKey) ?? []).prefix(128))
@@ -104,6 +202,36 @@ public final class NativeRelayNotifications {
             pendingRevocations = disabledHosts
         }
     }
+
+    #if DEBUG
+    package convenience init(ownedColdDefaultsSuite defaultsSuite: String,
+                             loadPushStore: () throws -> RemiPushStore,
+                             service: String, account: String) throws {
+        let prefix = "live.yooz.remi.tests.notifications."
+        guard defaultsSuite.hasPrefix(prefix),
+              UUID(uuidString: String(defaultsSuite.dropFirst(prefix.count))) != nil,
+              let defaults = UserDefaults(suiteName: defaultsSuite) else { throw RemiPushError.invalid }
+        self.init(ownedDefaults: defaults)
+        initializeConfiguredStores(loadPushStore: loadPushStore, service: service, account: account)
+    }
+
+    private init(ownedDefaults: UserDefaults) {
+        preferences = ownedDefaults
+        ownedTesting = true
+    }
+    #endif
+
+    #if os(macOS) && DEBUG
+    package init(fixtureNotificationsForTesting: Void) {
+        preferences = nil
+        fixtureRequestedForTesting = true
+        ownedTesting = true
+    }
+    package func exerciseFixtureRegistrationForTesting() {
+        startAutomaticRegistration()
+        registerWithAPNs()
+    }
+    #endif
 
     #if DEBUG
     /// The actual cold action caller can run against UUID Keychain/SQLite state.
@@ -132,6 +260,9 @@ public final class NativeRelayNotifications {
         pendingRevocations = disabledHosts
         do { _ = try ownedIdentityStore.loadCurrent() }
         catch { startupError = "The owned device identity is unavailable." }
+        if !foreground {
+            ownedPushStore.prepareForSuspension()
+        }
         if let ownedForegroundEndpoints {
             guard let identity = try ownedIdentityStore.loadCurrent(),
                   ownedForegroundEndpoints.allSatisfy({ endpoint in
@@ -148,9 +279,52 @@ public final class NativeRelayNotifications {
     }
     #endif
 
+    public nonisolated static func graceWindowDuration(
+        backgroundTimeRemaining remaining: TimeInterval,
+        requestedSeconds: TimeInterval = defaultBackgroundGraceSeconds
+    ) -> Duration? {
+        guard !remaining.isNaN, remaining > minimumBackgroundHeadroomSeconds else {
+            return nil
+        }
+        let boundedRequested = requestedSeconds.isFinite && requestedSeconds > 0
+            ? requestedSeconds
+            : defaultBackgroundGraceSeconds
+        let clampedSeconds: TimeInterval
+        if !remaining.isFinite || remaining > backgroundTimeRemainingCapThresholdSeconds {
+            clampedSeconds = boundedRequested
+        } else {
+            clampedSeconds = min(boundedRequested, remaining - minimumBackgroundHeadroomSeconds)
+        }
+        guard clampedSeconds > 0 else { return nil }
+        let milliseconds = Int64((clampedSeconds * 1000).rounded())
+        guard milliseconds > 0 else { return nil }
+        return .milliseconds(milliseconds)
+    }
+
+    private nonisolated static func seconds(from duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000
+    }
+
+    public func configureBackgroundSuspension(
+        controller: (any NativeBackgroundTaskControlling)?,
+        onFlushProfiles: (@MainActor @Sendable (MachineStore) -> Void)? = nil,
+        onForegroundActivate: (@MainActor @Sendable (MachineStore) -> Void)? = nil
+    ) {
+        backgroundTaskController = controller
+        self.onFlushProfiles = onFlushProfiles
+        self.onForegroundActivate = onForegroundActivate
+    }
+
+    package func waitForBackgroundQuiesce() async {
+        await graceTask?.value
+        await quiesceTask?.value
+    }
+
     /// Called only by an active foreground scene. Existing v2 identities use a
     /// strict read; creation and legacy migration are confined to this boundary.
     public func activate() {
+        guard preferences != nil else { return }
         #if DEBUG
         // Cold owned callers still cannot bootstrap identity or OS configuration.
         guard !ownedTesting || store != nil else { return }
@@ -158,8 +332,12 @@ public final class NativeRelayNotifications {
         guard !foreground else { return }
         foreground = true
         lifecycle = UUID()
+        cancelPendingBackgroundSuspension()
         if store == nil {
             do {
+                #if os(macOS) && DEBUG
+                try fixtureValidation?()
+                #endif
                 if pushStore == nil {
                     let push = try RemiPushStore.configured()
                     pushStore = push
@@ -199,14 +377,24 @@ public final class NativeRelayNotifications {
                 startupError = "Device identity is unavailable. Remi cannot sign answers with this identity."
             }
         }
-        guard let store else { return }
+        guard let store, let preferences else { return }
+        onForegroundActivate?(store)
         store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         let alreadyStarted = started
         startForegroundStoreIfNeeded()
-        // Mac background entry keeps its menu-bar transports alive. Returning
-        // to the foreground still starts a new bounded recovery episode, without
-        // reconnecting healthy roots or clearing configured approval/auth stops.
-        if alreadyStarted, !actionInFlight { store.foregroundRecoveryActivated() }
+        // Mac background entry keeps its menu-bar transports alive, and iOS inside
+        // the background grace window preserves healthy sockets too. Returning to
+        // the foreground starts a bounded recovery episode without dropping healthy roots.
+        if alreadyStarted {
+            if actionInFlight {
+                pendingForegroundRecovery = true
+            } else {
+                pendingForegroundRecovery = false
+                store.foregroundRecoveryActivated()
+            }
+        } else {
+            pendingForegroundRecovery = false
+        }
         if let carrier = pendingCarrier {
             pendingCarrier = nil
             presentOriginalCarrier(carrier, in: store)
@@ -234,19 +422,219 @@ public final class NativeRelayNotifications {
     /// request. Background entry releases every bounded OS continuation.
     public func background(suspendForegroundConnections: Bool = true) {
         foreground = false
+        pendingForegroundRecovery = false
         lifecycle = UUID()
-        // #1385: the phone relies on bounded push actions while idle. The Mac
-        // explicitly retains its continuous menu-bar monitoring instead.
-        if suspendForegroundConnections, started {
-            started = false
-            store?.suspendForegroundConnections()
-        }
         cancelEnable()
         automaticTask?.cancel(); automaticTask = nil
         tokenTask?.cancel(); tokenTask = nil
         finishPermission(false)
         finishToken(nil)
         enabling = false
+
+        // #1385: the phone relies on bounded push actions while idle. The Mac
+        // explicitly retains its continuous menu-bar monitoring instead.
+        guard suspendForegroundConnections else { return }
+
+        if let store {
+            onFlushProfiles?(store)
+        }
+
+        guard let controller = backgroundTaskController else {
+            if started {
+                started = false
+                store?.suspendForegroundConnections()
+            }
+            if !actionInFlight {
+                pushStore?.prepareForSuspension()
+            }
+            return
+        }
+
+        if gracePending || (activeBackgroundTask != nil && quiesceTask != nil) {
+            return
+        }
+
+        guard started else {
+            gracePending = false
+            if !actionInFlight && quiesceTask == nil {
+                pushStore?.prepareForSuspension()
+            }
+            return
+        }
+
+        suspensionEpoch &+= 1
+        let epoch = suspensionEpoch
+        expirationTriggered = false
+        graceTask?.cancel()
+        graceTask = nil
+
+        let token = controller.beginBackgroundTask(withName: "live.yooz.remi.suspension-quiesce") { [weak self] in
+            self?.handleBackgroundTaskExpiration(epoch: epoch)
+        }
+        if token != .invalid {
+            activeBackgroundTask = (token, epoch)
+        }
+
+        let requestedSeconds = backgroundGraceDurationOverride.map(Self.seconds(from:)) ?? Self.defaultBackgroundGraceSeconds
+        let grace = token == .invalid
+            ? nil
+            : Self.graceWindowDuration(
+                backgroundTimeRemaining: controller.backgroundTimeRemaining,
+                requestedSeconds: requestedSeconds
+            )
+
+        if let grace {
+            gracePending = true
+            graceTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: grace)
+                } catch {
+                    return
+                }
+                self?.graceDidExpire(epoch: epoch)
+            }
+        } else {
+            gracePending = false
+            beginQuiesce(epoch: epoch, fromExpiration: false)
+        }
+    }
+
+    private func cancelPendingBackgroundSuspension() {
+        suspensionEpoch &+= 1
+        graceTask?.cancel()
+        graceTask = nil
+        gracePending = false
+        expirationTriggered = false
+        wakeActionWaiters()
+        endActiveBackgroundTask()
+    }
+
+    private func graceDidExpire(epoch: Int) {
+        guard !foreground, suspensionEpoch == epoch, gracePending else { return }
+        graceTask = nil
+        gracePending = false
+        beginQuiesce(epoch: epoch, fromExpiration: false)
+    }
+
+    private func handleBackgroundTaskExpiration(epoch: Int) {
+        guard suspensionEpoch == epoch else { return }
+        expirationTriggered = true
+        graceTask?.cancel()
+        graceTask = nil
+        gracePending = false
+        wakeActionWaiters()
+        activeDrain?.task.cancel()
+        if quiesceEpoch != epoch {
+            beginQuiesce(epoch: epoch, fromExpiration: true)
+        }
+    }
+
+    private func beginQuiesce(epoch: Int, fromExpiration: Bool) {
+        let previous = quiesceTask
+        quiesceEpoch = epoch
+        quiesceTask = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                if self.quiesceEpoch == epoch {
+                    self.quiesceTask = nil
+                    self.quiesceEpoch = nil
+                }
+                self.closePushStoreIfSuspended()
+            }
+            if !fromExpiration && !self.expirationTriggered && self.actionInFlight {
+                await self.waitForActionToSettle(timeout: self.actionShieldTimeout, epoch: epoch)
+            }
+            guard !self.foreground, self.suspensionEpoch == epoch else {
+                self.endBackgroundTask(for: epoch)
+                return
+            }
+            self.gracePending = false
+            if self.started {
+                self.started = false
+                if let store = self.store {
+                    self.onFlushProfiles?(store)
+                    let drainTimeout = (fromExpiration || self.expirationTriggered)
+                        ? min(self.backgroundDrainTimeout, .milliseconds(500))
+                        : self.backgroundDrainTimeout
+                    let drainID = UUID()
+                    let drainTask = Task { @MainActor in
+                        await store.suspendForegroundConnectionsAndDrain(timeout: drainTimeout)
+                    }
+                    self.activeDrain = (drainID, drainTask)
+                    await drainTask.value
+                    if self.activeDrain?.id == drainID {
+                        self.activeDrain = nil
+                    }
+                    if !self.foreground, self.suspensionEpoch == epoch {
+                        self.onFlushProfiles?(store)
+                    }
+                }
+            } else if let store = self.store {
+                self.onFlushProfiles?(store)
+            }
+            guard !self.foreground, self.suspensionEpoch == epoch else {
+                self.endBackgroundTask(for: epoch)
+                return
+            }
+            if !self.actionInFlight || fromExpiration || self.expirationTriggered {
+                self.pushStore?.prepareForSuspension()
+            }
+            self.endBackgroundTask(for: epoch)
+        }
+    }
+
+    private func closePushStoreIfSuspended() {
+        if !foreground && !gracePending && quiesceTask == nil && !actionInFlight {
+            pushStore?.prepareForSuspension()
+        }
+    }
+
+    private func endBackgroundTask(for epoch: Int) {
+        guard activeBackgroundTask?.epoch == epoch else { return }
+        endActiveBackgroundTask()
+    }
+
+    private func endActiveBackgroundTask() {
+        guard let active = activeBackgroundTask else { return }
+        activeBackgroundTask = nil
+        guard active.token != .invalid else { return }
+        backgroundTaskController?.endBackgroundTask(active.token)
+    }
+
+    private func wakeActionWaiters() {
+        let waiters = actionSettledWaiters
+        actionSettledWaiters.removeAll()
+        for waiter in waiters.values {
+            waiter.resume()
+        }
+    }
+
+    private func resumeActionWaiter(_ id: UUID) {
+        actionSettledWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func waitForActionToSettle(timeout: Duration, epoch: Int) async {
+        while actionInFlight && !foreground && suspensionEpoch == epoch && !expirationTriggered {
+            let id = UUID()
+            let timer = Task { [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                self?.resumeActionWaiter(id)
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if !actionInFlight || foreground || suspensionEpoch != epoch || expirationTriggered {
+                        continuation.resume()
+                    } else {
+                        actionSettledWaiters[id] = continuation
+                    }
+                }
+            } onCancel: { [weak self] in
+                Task { @MainActor in self?.resumeActionWaiter(id) }
+            }
+            timer.cancel()
+            return
+        }
     }
 
     public func clearNotice() {
@@ -256,6 +644,11 @@ public final class NativeRelayNotifications {
     /// Persisted choices are only preferences; existing machine trust and
     /// connection policy remain the authority for each registration.
     public func notificationPreferencesDidChange() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("preferences")
+        #endif
+        guard let preferences else { return }
         store?.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
         // A connected direct host should receive the new snapshot on the next
         // bounded refresh rather than waiting for the normal renewal interval.
@@ -268,6 +661,10 @@ public final class NativeRelayNotifications {
 
     /// Local categories share the app/NSE publication lease and preserve secure IDs.
     public func mergeLocalNotificationCategories(_ categories: Set<UNNotificationCategory>) async -> Bool {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return false }
+        fixtureEntryProbe?("categories")
+        #endif
         guard let pushStore else { return false }
         return await withCheckedContinuation { continuation in
             pushStore.mergeNotificationCategories(categories) { continuation.resume(returning: $0) }
@@ -275,6 +672,10 @@ public final class NativeRelayNotifications {
     }
 
     public func enable(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { notice = "Notifications are unavailable in a fixture."; return }
+        fixtureEntryProbe?("enable")
+        #endif
         guard foreground, !enabling, let current = store,
               current.persistableEndpoints.contains(endpoint) else {
             notice = "Finish pairing and open Remi before enabling notifications."
@@ -354,6 +755,10 @@ public final class NativeRelayNotifications {
     }
 
     public func revoke(on endpoint: MachineEndpoint) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("revoke")
+        #endif
         guard let current = store, let host = current.machines.first(where: { $0.endpoint == endpoint })?.id else { return }
         machineWillChange(endpoint)
         disabledHosts.insert(host); pendingRevocations.insert(host)
@@ -383,6 +788,10 @@ public final class NativeRelayNotifications {
     }
 
     public func acceptPushToken(_ token: Data) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("token")
+        #endif
         guard !token.isEmpty, token.count <= 256 else { finishToken(nil); return }
         latestToken = token
         finishToken(token)
@@ -415,6 +824,10 @@ public final class NativeRelayNotifications {
     }
 
     public func pushRegistrationFailed() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("failure")
+        #endif
         finishToken(nil)
         if enabling { notice = "APNs registration failed. Try enabling notifications again." }
     }
@@ -422,6 +835,10 @@ public final class NativeRelayNotifications {
     /// Default taps reopen the original capsule. Stale action identifiers and
     /// malformed v2 markers are consumed by delegates and never routed directly.
     public func openDefaultTap(carrier: Data?) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("tap")
+        #endif
         let original = carrier ?? Data()
         guard foreground, let store else { pendingCarrier = original; return }
         presentOriginalCarrier(original, in: store)
@@ -446,9 +863,14 @@ public final class NativeRelayNotifications {
     /// boundary. Shared verification supplies an immutable signed-choice context.
     /// No UI card, NSE flag, outer route or saved preference grants authority.
     public func receiveAction(_ delivery: NativeRelayActionDelivery) async -> RelayNotificationAnswerOutcome {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return .refused }
+        fixtureEntryProbe?("delivery")
+        #endif
         guard let carrier = delivery.carrier,
               let value = try? JSONSerialization.jsonObject(with: carrier) else {
             lastBackgroundActionOutcome = .refused
+            closePushStoreIfSuspended()
             return .refused
         }
         let content = UNMutableNotificationContent()
@@ -461,16 +883,31 @@ public final class NativeRelayNotifications {
     }
 
     public func receiveAction(content: UNNotificationContent, identifier: String) async -> RelayNotificationAnswerOutcome {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return .refused }
+        fixtureEntryProbe?("action")
+        #endif
         guard !actionInFlight else { return .busy }
         actionInFlight = true
         defer {
             backgroundStore = nil
             actionInFlight = false
+            wakeActionWaiters()
             startForegroundStoreIfNeeded()
+            if pendingForegroundRecovery, foreground, started, let store {
+                pendingForegroundRecovery = false
+                store.foregroundRecoveryActivated()
+            }
+            closePushStoreIfSuspended()
         }
         do {
             guard let pushStore, let identityStore, !Task.isCancelled else { throw RemiPushError.unavailable }
             let verified = try pushStore.verifyAction(content: content, identifier: identifier)
+            #if DEBUG
+            if ownedTesting, let observer = ownedBeforeActionAnswer {
+                await observer()
+            }
+            #endif
             let current: MachineStore
             if let store {
                 current = store
@@ -524,18 +961,51 @@ public final class NativeRelayNotifications {
         return data
     }
 
+    #if os(macOS) && DEBUG
+    package nonisolated static func fixturePresentation(requested: Bool, proceed: () -> Bool) -> Bool {
+        guard !requested else { return false }
+        return proceed()
+    }
+    package nonisolated static func fixtureDismiss(requested: Bool, proceed: () -> Void) -> Bool {
+        guard !requested else { return false }
+        proceed(); return true
+    }
+    #endif
+
     /// No Dpk read or creation is needed for either presentation or quiet dismiss.
     public nonisolated static func allowsPresentation(_ content: UNNotificationContent) -> Bool {
+        #if os(macOS) && DEBUG
+        return fixturePresentation(requested: NativeFixtureKeychainScope.requested) {
+            configuredPresentation(content)
+        }
+        #else
+        return configuredPresentation(content)
+        #endif
+    }
+    private nonisolated static func configuredPresentation(_ content: UNNotificationContent) -> Bool {
         guard content.userInfo["remiPush"] != nil,
               let push = try? RemiPushStore.configured() else { return false }
+        defer { push.prepareForSuspension() }
         let preferences = NativeNotificationPreferences.read(from: .standard)
         return push.allowsPresentation(content, policy: .selected(questions: preferences.questions,
             turnComplete: preferences.turnComplete))
     }
 
     public nonisolated static func receiveDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {
+        #if os(macOS) && DEBUG
+        guard fixtureDismiss(requested: NativeFixtureKeychainScope.requested, proceed: {
+            configuredDismiss(carrier: carrier, completion: completion)
+        }) else { completion(nil); return }
+        #else
+        configuredDismiss(carrier: carrier, completion: completion)
+        #endif
+    }
+    private nonisolated static func configuredDismiss(carrier: Data?, completion: @escaping @Sendable (Bool?) -> Void) {
         guard let carrier, let push = try? RemiPushStore.configured() else { completion(nil); return }
-        push.receiveDismiss(carrier: carrier, completion: completion)
+        push.receiveDismiss(carrier: carrier) { result in
+            push.prepareForSuspension()
+            completion(result)
+        }
     }
 
     private func isCurrent(_ current: MachineStore, _ epoch: UUID) -> Bool {
@@ -552,16 +1022,20 @@ public final class NativeRelayNotifications {
         enabling = false
     }
     private func saveIntents() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(intents.sorted(), forKey: intentKey)
     }
     private func saveDisabledHosts() {
-        guard !intentKey.isEmpty else { return }
+        guard !intentKey.isEmpty, let preferences else { return }
         preferences.set(disabledHosts.sorted(), forKey: intentKey + ".disabled")
     }
 
     /// Polls readiness without opening another foreground route. Only actual app use renews.
     private func startAutomaticRegistration() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("automatic")
+        #endif
         automaticTask?.cancel()
         automaticTask = Task { [weak self] in
             while let self, self.foreground, !Task.isCancelled {
@@ -608,6 +1082,7 @@ public final class NativeRelayNotifications {
         }
     }
     private func clientID() -> String {
+        guard let preferences else { return UUID().uuidString.lowercased() }
         let key = "remi.native.client-id"
         if let value = preferences.string(forKey: key) { return value }
         let value = UUID().uuidString.lowercased()
@@ -620,6 +1095,10 @@ public final class NativeRelayNotifications {
         store.start()
     }
     private func registerWithAPNs(force: Bool = false) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        fixtureEntryProbe?("apns")
+        #endif
         guard force || Date().timeIntervalSince(lastAPNsRegistration ?? .distantPast) >= 30 else { return }
         lastAPNsRegistration = Date()
         #if DEBUG

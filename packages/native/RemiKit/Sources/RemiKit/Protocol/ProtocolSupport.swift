@@ -24,13 +24,13 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case browserLinks = "browser_links"
     case fileDownload = "file_download"
     case notifications
-    /// Reserved (ADR 0047): no daemon advertises it yet; it waits on the host and relay phases
-    /// B3c and B4. It is in no registry in `packages/shared`, so the wording below is this app's.
+    case sessionProfiles = "session_profiles"
+    /// Advertised when the attached signed public direct WSS session has `[daemon.panes].terminal_view`
+    /// enabled (#1641, ADR 0047).
     case terminalView = "terminal_view"
 
-    /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it. A reserved name is not
-    /// advertised by any daemon, so a screen that needs it is told to update the machine.
-    public var isAdvertisedByDaemons: Bool { self != .terminalView }
+    /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
+    public var isAdvertisedByDaemons: Bool { true }
 
     /// What a daemon that lists it does, phrased to follow "cannot" in a message to the person.
     public var cannotText: String {
@@ -43,6 +43,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .browserLinks: "receive browser links from the attached Claude session"
         case .fileDownload: "download a file from the attached session"
         case .notifications: "manage paired-device background notifications"
+        case .sessionProfiles: "list profiles and start a session in a chosen profile"
         case .terminalView: "show the terminal of the attached session"
         }
     }

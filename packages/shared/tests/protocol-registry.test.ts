@@ -20,7 +20,18 @@ import { MESSAGE_DIRECTION } from '../src/protocol.ts';
 /** The Independent golden types: original #895 list plus explicit R3/R5/R6 additions. */
 const GOLDEN_TYPES = [
   'session_profiles_request',
+  'profile_status_request',
+  'profile_check_request',
+  'profile_settings_request',
+  'profile_guide_request',
+  'profile_usage_request',
+  'profile_usage_refresh_request',
   'session_profiles_response',
+  'profile_status_response',
+  'profile_settings_response',
+  'profile_guide_response',
+  'profile_usage_response',
+  'profile_usage_update',
   'session_terminal_open',
   'session_terminal_opened',
   'session_terminal_read',
@@ -120,12 +131,12 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 96 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(96);
-    expect(new Set(GOLDEN_TYPES).size).toBe(96);
+  test('GOLDEN_TYPES has exactly 107 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(107);
+    expect(new Set(GOLDEN_TYPES).size).toBe(107);
   });
 
-  test('MESSAGE_DIRECTION keys are exactly the golden 96 types, no more, no fewer', () => {
+  test('MESSAGE_DIRECTION keys are exactly the golden 107 types, no more, no fewer', () => {
     const registryTypes = Object.keys(MESSAGE_DIRECTION).sort();
     const golden = [...GOLDEN_TYPES].sort();
     expect(registryTypes).toEqual(golden);
@@ -156,6 +167,12 @@ describe('protocol registry golden equality (#895)', () => {
    */
   const INBOUND_ROUTED = [
     'session_profiles_request',
+    'profile_status_request',
+    'profile_check_request',
+    'profile_settings_request',
+    'profile_guide_request',
+    'profile_usage_request',
+    'profile_usage_refresh_request',
     // Registered syntax, deliberately unavailable until runtime adoption (#1612).
     'session_terminal_open',
     'session_terminal_read',

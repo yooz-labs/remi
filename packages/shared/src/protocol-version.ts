@@ -59,6 +59,9 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   file_download: 'download a file from the attached session',
   notifications: 'manage paired-device background notifications',
   session_profiles: 'list profiles and start a session in a chosen profile',
+  profile_usage: 'show or refresh profile usage',
+  profile_status: 'show or check the sign-in of its profiles',
+  terminal_view: 'show the terminal of the attached session',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

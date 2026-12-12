@@ -13,7 +13,7 @@ import type { AppSettings } from '@/types';
 
 type PushToggles = Pick<
   AppSettings,
-  'notifyQuestions' | 'notifyTurnComplete' | 'notifyHarnessDenied' | 'notifyTurnFailed'
+  'notifyQuestions' | 'notifyTurnComplete' | 'notifyHarnessDenied' | 'notifyTurnFailed' | 'notifyUsageWarnings'
 >;
 
 /** The preferences the settings currently express. */
@@ -23,6 +23,7 @@ export function pushPreferencesFromSettings(settings: PushToggles): PushPreferen
     turnComplete: settings.notifyTurnComplete,
     harnessDenied: settings.notifyHarnessDenied,
     turnFailed: settings.notifyTurnFailed,
+    usageWarning: settings.notifyUsageWarnings,
   };
 }
 
@@ -32,6 +33,28 @@ export function pushPreferencesEqual(a: PushPreferences, b: PushPreferences): bo
     a.questions === b.questions &&
     a.turnComplete === b.turnComplete &&
     a.harnessDenied === b.harnessDenied &&
-    a.turnFailed === b.turnFailed
+    a.turnFailed === b.turnFailed &&
+    a.usageWarning === b.usageWarning
   );
+}
+
+/** Old daemons must never receive a field they do not understand. */
+export function legacyPushPreferences(prefs: PushPreferences, supported: boolean): PushPreferences {
+  if (supported) return prefs;
+  const { usageWarning: _usageWarning, ...old } = prefs;
+  return old;
+}
+
+/** Re-register a cached token when the hello changes the supported preference set. */
+export function helloUsageRegistration(
+  capabilities: Map<string, boolean>,
+  connectionId: string,
+  supported: boolean,
+  token: string | null,
+  prefs: PushPreferences,
+  send: (token: string, prefs: PushPreferences) => void,
+): void {
+  const previous = capabilities.get(connectionId);
+  if (token && (previous === true) !== supported) send(token, legacyPushPreferences(prefs, supported));
+  capabilities.set(connectionId, supported);
 }

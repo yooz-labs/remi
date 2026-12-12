@@ -42,7 +42,9 @@ import { syncNativeStatusBarTheme } from '@/lib/native-theme';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
-import { pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
+import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
+import { ProfileUsageState, routeNotificationTap, usageConnectionLabel } from '@/lib/profile-usage';
+import { ProfileStatusState, shouldTrackProfileStatusHello } from '@/lib/profile-status';
 import { relayAnswerDirect } from '@/lib/push-answer-relay';
 import {
   FOLLOW_WINDOW_MS,
@@ -72,6 +74,7 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { dedupSessions } from '@/lib/session-dedup';
+import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
   deriveProfileDisplay,
@@ -102,7 +105,13 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import type { ClientSigningIdentity, NativeSigningIdentity } from '@/lib/client-signer';
 import { NativeIdentityPanel } from '@/components/settings/NativeIdentityPanel';
 import { currentNativeIdentity, inspectNativeIdentity, unlockNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
-import { assertNever, hubSupport, isValidMessage } from '@remi/shared';
+import {
+  type HarnessId,
+  assertNever,
+  hubSupport,
+  isHarnessId,
+  isValidMessage,
+} from '@remi/shared';
 import type {
   ProtocolMessage,
   PushPreferences,
@@ -309,10 +318,28 @@ function App() {
     undefined,
     () => createInitialProfileSheetState(),
   );
+  const [connectionHarnesses, setConnectionHarnesses] = useState<
+    Readonly<Record<string, readonly HarnessId[]>>
+  >({});
+  const connectionProtocolVersionsRef = useRef<Map<ConnectionId, unknown>>(new Map());
   const [recentDirectories, setRecentDirectories] = useState<readonly RecentDirectory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [usageRevision, setUsageRevision] = useState(0);
+  const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
+  const usageRef = useRef<ProfileUsageState | null>(null);
+  if (!usageRef.current) usageRef.current = new ProfileUsageState(
+    (id, message) => usageSendRef.current(id, message),
+    () => setUsageRevision((revision) => revision + 1),
+  );
+  const [profileStatusRevision, setProfileStatusRevision] = useState(0);
+  const profileStatusRef = useRef<ProfileStatusState | null>(null);
+  if (!profileStatusRef.current) profileStatusRef.current = new ProfileStatusState(
+    (id, message) => usageSendRef.current(id, message),
+    () => setProfileStatusRevision((revision) => revision + 1),
+  );
+  const usageCapabilitiesRef = useRef(new Map<string, boolean>());
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [unlockedIdentity, setUnlockedIdentity] = useState<ClientSigningIdentity | null>(null);
   const [relayIdentityRevision, setRelayIdentityRevision] = useState(0);
@@ -570,6 +597,30 @@ function App() {
 
     switch (message.type) {
       case 'hello_ack': {
+        // A relay child hello shares its hub's connection id and is not a new machine channel.
+        if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
+          connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
+          const nextHarnesses = Array.isArray(message.harnesses)
+            ? message.harnesses.filter((h): h is HarnessId => isHarnessId(h))
+            : [];
+          setConnectionHarnesses((prev) => {
+            const existing = prev[connectionId];
+            if (
+              existing &&
+              existing.length === nextHarnesses.length &&
+              existing.every((item, index) => item === nextHarnesses[index])
+            ) {
+              return prev;
+            }
+            return { ...prev, [connectionId]: nextHarnesses };
+          });
+          const supported = hubSupport(message, ['profile_usage']).supported;
+          helloUsageRegistration(usageCapabilitiesRef.current, connectionId, supported, deviceTokenRef.current, pushPrefsRef.current,
+            (token, prefs) => { usageSendRef.current(connectionId, createRegisterDeviceToken(token, 'ios', prefs)); });
+          const connectionLabel = usageConnectionLabel(connectionModeRef.current?.(connectionId), directConnectionUrlRef.current?.(connectionId), connectionId);
+          usageRef.current?.hello(connectionId, message, connectionLabel);
+          profileStatusRef.current?.hello(connectionId, message, connectionLabel);
+        }
         const relayConnection = connectionModeRef.current?.(connectionId) === 'relay';
         const sessionProfilesEnabled = hubSupport(message, ['session_profiles']).supported;
         profileCapabilitiesRef.current.set(connectionId, sessionProfilesEnabled);
@@ -1502,6 +1553,20 @@ function App() {
       }
 
       case 'error': {
+        if (typeof message.details?.['requestId'] === 'string') {
+          if (message.code === 'AUTH_REQUIRED' || message.code === 'PROFILE_UNAVAILABLE') {
+            usageRef.current?.refuse(connectionId, message.details['requestId'], message.code);
+          }
+          if (
+            profileStatusRef.current?.refuse(
+              connectionId,
+              message.details['requestId'],
+              message.message,
+            )
+          ) {
+            break;
+          }
+        }
         const errorText = message.message ?? 'unknown';
         // Suppress auth errors (handled by the connection manager)
         if (errorText.includes('Authentication required') || errorText.includes('AUTH_REQUIRED')) {
@@ -2030,10 +2095,34 @@ function App() {
       case 'recent_repositories_response':
         break;
 
+      case 'profile_usage_request':
+      case 'profile_usage_refresh_request':
+        break;
+      case 'profile_usage_response':
+      case 'profile_usage_update':
+        usageRef.current?.receive(connectionId, message);
+        break;
       case 'session_profiles_request':
+      case 'profile_status_request':
+      case 'profile_check_request':
+      case 'profile_settings_request':
+      case 'profile_guide_request':
+        break;
+
+      case 'profile_status_response':
+        profileStatusRef.current?.receiveStatus(connectionId, message);
+        break;
+
+      case 'profile_settings_response':
+        profileStatusRef.current?.receiveSettings(connectionId, message);
+        break;
+
+      case 'profile_guide_response':
+        profileStatusRef.current?.receiveGuide(connectionId, message);
         break;
 
       case 'session_profiles_response': {
+        profileStatusRef.current?.receiveFallbackProfiles(connectionId, message);
         const profileSources = updateProfileSharingSources(
           profileSharingRef.current.get(connectionId) ?? EMPTY_PROFILE_SHARING_SOURCES,
           { type: 'lookup', response: message },
@@ -2159,6 +2248,31 @@ function App() {
     autoReconnect: settings.autoReconnect,
   });
 
+  usageSendRef.current = (id, message) => cmSendMessage(id as ConnectionId, message);
+  useEffect(() => {
+    usageRef.current?.setOpen(showSettings);
+    profileStatusRef.current?.setOpen(showSettings);
+  }, [showSettings]);
+  useEffect(() => {
+    for (const view of usageRef.current?.all() ?? []) {
+      const connection = connections.find((c) => c.connectionId === view.connectionId);
+      if (!connection) { usageRef.current?.disconnect(view.connectionId); usageCapabilitiesRef.current.delete(view.connectionId); }
+      else if (connection.status !== 'connected') { usageRef.current?.disconnect(view.connectionId); usageCapabilitiesRef.current.delete(view.connectionId); }
+    }
+    for (const view of profileStatusRef.current?.all() ?? []) {
+      const connection = connections.find((c) => c.connectionId === view.connectionId);
+      if (!connection) {
+        profileStatusRef.current?.forget(view.connectionId);
+      } else if (connection.status !== 'connected') {
+        profileStatusRef.current?.disconnect(view.connectionId);
+      }
+    }
+  }, [connections]);
+  const usageMachines = useMemo(() => usageRef.current?.views() ?? [], [usageRevision]);
+  const profileStatusMachines = useMemo(
+    () => profileStatusRef.current?.views() ?? [],
+    [profileStatusRevision],
+  );
   const nativeConnectionsRef = useRef(connections);
   nativeConnectionsRef.current = connections;
   connectionModeRef.current = getConnectionMode;
@@ -2322,9 +2436,10 @@ function App() {
   useEffect(() => {
     const handleNotificationTap = (e: Event) => {
       const data = (e as CustomEvent).detail;
-      if (data?.sessionId) {
-        setActiveSessionId(data.sessionId);
-      }
+      routeNotificationTap(data, () => {
+        setShowSettings(true);
+        requestAnimationFrame(() => document.getElementById('settings-usage')?.scrollIntoView());
+      }, (sessionId) => setActiveSessionId(sessionId));
     };
     document.addEventListener('push-notification-tap', handleNotificationTap);
     return () => document.removeEventListener('push-notification-tap', handleNotificationTap);
@@ -2535,7 +2650,7 @@ function App() {
       if (!token) return;
       deviceTokenRef.current = token;
       for (const id of connectedIds) {
-        cmSendMessage(id, createRegisterDeviceToken(token, 'ios', pushPrefsRef.current));
+        cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
         tokenSentToRef.current.add(id);
       }
     };
@@ -2548,7 +2663,7 @@ function App() {
     if (!deviceTokenRef.current) return;
     for (const id of connectedIds) {
       if (!tokenSentToRef.current.has(id)) {
-        cmSendMessage(id, createRegisterDeviceToken(deviceTokenRef.current, 'ios', pushPrefsRef.current));
+        cmSendMessage(id, createRegisterDeviceToken(deviceTokenRef.current, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
         tokenSentToRef.current.add(id);
       }
     }
@@ -2585,7 +2700,7 @@ function App() {
       if (!token) return;
       for (const id of connectedIds) {
         try {
-          if (!cmSendMessage(id, createRegisterDeviceToken(token, 'ios', next))) {
+          if (!cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(next, usageCapabilitiesRef.current.get(id) === true)))) {
             console.warn(`[App] Could not send push preferences to ${id}`);
           }
         } catch (err) {
@@ -2647,9 +2762,41 @@ function App() {
   const newSessionProfilesEnabled = newSessionConnection
     ? hubSupport(newSessionConnection, ['session_profiles']).supported
     : false;
+  const newSessionHarnesses = newSessionConnection
+    ? (connectionHarnesses[newSessionConnection.connectionId] ?? [])
+    : [];
+  const newSessionProfileStatus = useMemo(
+    () =>
+      newSessionConnection
+        ? profileStatusRef.current?.hubForConnection(newSessionConnection.connectionId)
+        : undefined,
+    [newSessionConnection, profileStatusRevision],
+  );
+  useEffect(() => {
+    if (profileSheetState.open && newSessionProfileStatus) {
+      profileStatusRef.current?.ensureLoaded(newSessionProfileStatus.connectionId);
+    }
+  }, [profileSheetState.open, newSessionProfileStatus]);
 
   useEffect(() => {
     const currentConnectionIds = new Set(connections.map((connection) => connection.connectionId));
+    for (const connectionId of connectionProtocolVersionsRef.current.keys()) {
+      if (!currentConnectionIds.has(connectionId)) {
+        connectionProtocolVersionsRef.current.delete(connectionId);
+      }
+    }
+    setConnectionHarnesses((prev) => {
+      let changed = false;
+      const next: Record<string, readonly HarnessId[]> = {};
+      for (const [connectionId, harnesses] of Object.entries(prev)) {
+        if (currentConnectionIds.has(connectionId as ConnectionId)) {
+          next[connectionId] = harnesses;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     const profileConnectionIds = new Set<ConnectionId>([
       ...profileCapabilitiesRef.current.keys(),
       ...profileSharingRef.current.keys(),
@@ -3277,7 +3424,7 @@ function App() {
         for (const id of connectedIds) {
           if (id === connectionId) continue;
           try {
-            const ok = cmSendMessage(id, createRegisterDeviceToken(token, 'ios', pushPrefsRef.current));
+            const ok = cmSendMessage(id, createRegisterDeviceToken(token, 'ios', legacyPushPreferences(pushPrefsRef.current, usageCapabilitiesRef.current.get(id) === true)));
             if (!ok) {
               console.warn(`[App] Could not re-register device token with ${id}`);
             }
@@ -3417,7 +3564,9 @@ function App() {
   const handleOpenNewSession = useCallback(() => {
     const conn = connections.find((c) => c.status === 'connected');
     if (!conn) return;
-    dispatchProfileSheet({ type: 'open' });
+    const advertised = connectionHarnesses[conn.connectionId] ?? [];
+    const defaultHarness = advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude');
+    dispatchProfileSheet({ type: 'open', defaultHarness });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
     const sent = requestSessionHistory(conn.connectionId);
@@ -3430,7 +3579,7 @@ function App() {
     } else {
       setHistoryLoading(false);
     }
-  }, [connections, requestSessionHistory]);
+  }, [connections, connectionHarnesses, requestSessionHistory]);
 
   const handleRequestSessionProfiles = useCallback(
     (directory: string) => {
@@ -3466,9 +3615,10 @@ function App() {
   // home/cwd default; map that to undefined so the daemon uses its own default.
   // Close the sheet only when the request was actually sent.
   const handleStartSessionInDir = useCallback(
-    (directory: string, profileId?: string) => {
+    (directory: string, profileId?: string, harness?: HarnessId) => {
       let conn: ConnectionState | null = null;
       let requestId: UUID | null = null;
+      const chosenHarness = harness ?? profileSheetState.selectedHarness;
       if (profileId !== undefined) {
         const profileStart = runProfileCreateIfAllowed(
           profileSheetState,
@@ -3494,10 +3644,25 @@ function App() {
               });
               return null;
             }
-            return requestNewSession(conn.connectionId, directory.trim() || undefined, {
+            const targetConn = conn;
+            if (chosenHarness !== 'claude') {
+              return sendNewSessionRequest(
+                {
+                  protocolVersion: connectionProtocolVersionsRef.current.get(
+                    targetConn.connectionId,
+                  ),
+                  capabilities: targetConn.capabilities,
+                },
+                (message) => cmSendMessage(targetConn.connectionId, message),
+                directory.trim() || undefined,
+                { profile: profileId, harness: chosenHarness },
+              );
+            }
+            return requestNewSession(targetConn.connectionId, directory.trim() || undefined, {
               profile: profileId,
             });
           },
+          chosenHarness,
         );
         if (!profileStart.allowed) {
           dispatchProfileSheet({ type: 'create-start-rejected' });
@@ -3507,7 +3672,21 @@ function App() {
       } else {
         conn = connections.find((connection) => connection.status === 'connected') ?? null;
         if (!conn) return;
-        requestId = requestNewSession(conn.connectionId, directory.trim() || undefined);
+        const targetConn = conn;
+        requestId =
+          chosenHarness !== 'claude'
+            ? sendNewSessionRequest(
+                {
+                  protocolVersion: connectionProtocolVersionsRef.current.get(
+                    targetConn.connectionId,
+                  ),
+                  capabilities: targetConn.capabilities,
+                },
+                (message) => cmSendMessage(targetConn.connectionId, message),
+                directory.trim() || undefined,
+                { harness: chosenHarness },
+              )
+            : requestNewSession(targetConn.connectionId, directory.trim() || undefined);
       }
       if (!conn) return;
       if (!requestId) return;
@@ -3523,7 +3702,7 @@ function App() {
         dispatchProfileSheet({ type: 'close' });
       }
     },
-    [connections, profileSheetState, requestNewSession],
+    [cmSendMessage, connections, profileSheetState, requestNewSession],
   );
 
   // Surface a system message in a specific session's thread.
@@ -3762,6 +3941,14 @@ function App() {
       <SettingsPanel
         open={showSettings}
         settings={settings}
+        usageMachines={usageMachines}
+        onUsageRefresh={(connectionId, profileId) => usageRef.current?.refresh(connectionId, profileId)}
+        profileMachines={profileStatusMachines}
+        onProfileCheck={(connectionId, profileId) => profileStatusRef.current?.check(connectionId, profileId)}
+        onProfileRefreshStatus={(connectionId) => profileStatusRef.current?.refreshStatus(connectionId)}
+        onProfileRequestSettings={(connectionId, profileId) => profileStatusRef.current?.requestSettings(connectionId, profileId)}
+        onProfileRequestGuide={(connectionId, input) => profileStatusRef.current?.requestGuide(connectionId, input)}
+        onProfileClearGuide={(connectionId) => profileStatusRef.current?.clearGuide(connectionId)}
         onClose={() => setShowSettings(false)}
         onChange={handleSettingsChange}
         onEnableSecurePush={
@@ -3834,8 +4021,12 @@ function App() {
         loading={historyLoading}
         onClose={() => dispatchProfileSheet({ type: 'close' })}
         directories={recentDirectories}
+        harnesses={newSessionHarnesses}
+        selectedHarness={profileSheetState.selectedHarness}
+        onSelectHarness={(harness) => dispatchProfileSheet({ type: 'harness-selected', harness })}
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
+        profileStatusMachine={newSessionProfileStatus}
         onProfileAction={dispatchProfileSheet}
         onRequestProfiles={handleRequestSessionProfiles}
         onStartSession={handleStartSessionInDir}

@@ -247,22 +247,26 @@ export class LocalPushForwardService {
         )
       ).requestDigest;
       if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return rejected('EXPIRED');
-      const effect = this.options.subscriptions.withCurrentSubscription(value.snapshot, () => {
-        if (!this.runtime(value)) {
-          this.report('runtime_refused');
-          return null;
-        }
-        if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return null;
-        timer = setTimeout(abort, Math.min(8000, submit.expiresAt * 1000 - Date.now()));
-        invoked = true;
-        return fetch(`${this.options.audience}/v2/push/${this.options.rid}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: this.authorization },
-          body: value.submit,
-          signal: controller.signal,
-          redirect: 'error',
-        });
-      });
+      const effect = this.options.subscriptions.withCurrentSubscription(
+        value.snapshot,
+        () => {
+          if (!this.runtime(value)) {
+            this.report('runtime_refused');
+            return null;
+          }
+          if (req.signal.aborted || Date.now() >= submit.expiresAt * 1000) return null;
+          timer = setTimeout(abort, Math.min(8000, submit.expiresAt * 1000 - Date.now()));
+          invoked = true;
+          return fetch(`${this.options.audience}/v2/push/${this.options.rid}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: this.authorization },
+            body: value.submit,
+            signal: controller.signal,
+            redirect: 'error',
+          });
+        },
+        { allowLegacyWarningPreference: true },
+      );
       if (!effect) {
         this.report('authority_refused');
         return rejected('UNAUTHORIZED');
@@ -342,6 +346,9 @@ export function localHubPushForwarder(options: {
       const url = new URL(target.url);
       url.protocol = 'http:';
       url.pathname = LOCAL_PUSH_PATH;
+      // Preserve the four-key local wire shape for older hubs. The current hub
+      // resolves the warning preference from the sidecar for this subscription epoch.
+      const { usageWarning: _usageWarning, ...pushPrefs } = snapshot.pushPrefs ?? {};
       const encoded = JSON.stringify({
         v: 1,
         sessionId: runtime.sessionId,
@@ -349,7 +356,7 @@ export function localHubPushForwarder(options: {
         pid: entry.pid,
         port: entry.wsPort,
         startedAt: entry.startedAt,
-        snapshot,
+        snapshot: snapshot.pushPrefs ? { ...snapshot, pushPrefs } : snapshot,
         submit,
       });
       if (Buffer.byteLength(encoded) > MAX_BODY) return null;

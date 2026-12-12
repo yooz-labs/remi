@@ -111,3 +111,30 @@ moves the `tokensWanting` filter below the client/no-channel check in
 - `packages/daemon/tests/notifications/push-preferences.test.ts`
 - #968 (issue, the push-class table + proposal), PR #969 (`kind` field +
   per-device toggles)
+
+## Amendment (2026-12, #1750 phase 3B)
+
+`usage_warning` is informational and has no category, options, or session route.
+A capable client defaults its explicit `pushPrefs.usageWarning` to true once it can display the warning.
+The web client sends `usageWarning` on plaintext legacy registrations to daemons that advertise `profile_usage`.
+Its sealed registration omits the field until the native receiver (A3) affirms support.
+An absent value on an older registration leaves that device opted out of this kind and retains the existing defaults.
+For this field, secure registration refuses a present non-boolean and legacy registration treats it as false.
+The secure subscription record keeps its four established preference keys.
+The owner-only `secure_push_usage_warning.json` sidecar stores the new Boolean by subscription epoch under the same authorization lock.
+An older daemon can still read and renew the base record.
+Older children can forward the established kinds through a newer hub, and newer children send the same four-key snapshot to an older hub.
+The newer child reads the sidecar for fan-out, and the newer hub validates the forwarded subscription against its current epoch.
+Renewal of that epoch preserves the sidecar preference.
+A replacement subscription gets a new epoch and opts out unless it registers the new preference.
+
+Both senders share the same bounded title and body.
+As accepted in Q7 of ADR 0051, the legacy title and body, including the profile label, harness, window, percentage, and reset time, are visible in plaintext to the signaling Worker and Apple.
+The sealed path discloses delivery metadata such as the recipient token, room, class, collapse ID, timing, and size.
+The sealed payload has a null session ID.
+Its kind byte is 7 and its signed revision increases for the collapse slot even across runtime replacement.
+
+J16 uses a machine-local keyed hash to derive 16 collapse bytes per profile and source-qualified window, independently of the reset period and account.
+The legacy Worker copies the same opaque value into APNS custom data under `questionId` as well as into the collapse header.
+Both positions carry the same metadata and confer no action authority.
+The existing one-way legacy retirement still applies when any device enrolls over the relay.

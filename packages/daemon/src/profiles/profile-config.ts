@@ -22,6 +22,7 @@ export interface Profile {
   readonly claude?: ProfileHarness;
   readonly codex?: ProfileHarness;
   readonly revision: string;
+  readonly thresholds?: { readonly warn: number; readonly offer: number };
 }
 export type Profiles =
   | {
@@ -34,10 +35,41 @@ export type Profiles =
   | {
       readonly entries: Readonly<Record<string, Profile>>;
       readonly default?: string;
+      readonly checkIntervalSeconds?: number;
+      readonly checkTimeoutSeconds?: number;
       readonly notices: readonly string[];
     };
 
-const LATER = new Set(['warn_percent', 'offer_percent', 'continuation_target']);
+export function builtinProfileRoot(name: 'claude' | 'codex'): string {
+  return path.resolve(os.homedir(), `.${name}`);
+}
+
+export const DEFAULT_USAGE_THRESHOLDS = Object.freeze({ warn: 90, offer: 95 });
+export const MIN_CHECK_SECONDS = 1;
+export const DEFAULT_CHECK_INTERVAL_SECONDS = 15;
+export const MAX_CHECK_INTERVAL_SECONDS = 3600;
+export const DEFAULT_CHECK_TIMEOUT_SECONDS = 10;
+export const MAX_CHECK_TIMEOUT_SECONDS = 120;
+
+export function profileCheckIntervalSeconds(profiles: Profiles): number {
+  return 'entries' in profiles
+    ? (profiles.checkIntervalSeconds ?? DEFAULT_CHECK_INTERVAL_SECONDS)
+    : DEFAULT_CHECK_INTERVAL_SECONDS;
+}
+
+export function profileCheckTimeoutSeconds(profiles: Profiles): number {
+  return 'entries' in profiles
+    ? (profiles.checkTimeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS)
+    : DEFAULT_CHECK_TIMEOUT_SECONDS;
+}
+const LATER = new Set(['continuation_target']);
+
+function usageThreshold(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 50 || value > 99)
+    throw new Error(`${key}: expected an integer from 50 through 99`);
+  return value;
+}
 const PROFILE_KEYS = new Set([
   'label',
   'remote_visible',
@@ -48,6 +80,8 @@ const PROFILE_KEYS = new Set([
   'env',
   'claude',
   'codex',
+  'warn_percent',
+  'offer_percent',
   ...LATER,
 ]);
 const CREDENTIAL_NAME = /(API_KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE_KEY)/i;
@@ -103,6 +137,87 @@ function comparisonPath(dir: string): string {
     if (!redirected) return ancestor;
   }
 }
+// Resolve an unreadable built-in directory through its readable parent without
+// treating an unresolved symlink as safe. The inode check keeps case aliases
+// aligned with the existing containment comparison.
+function builtInComparisonPath(name: 'claude' | 'codex'): string {
+  const dir = builtinProfileRoot(name);
+  try {
+    return comparisonPath(dir);
+  } catch (error) {
+    if (!['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory()) throw error;
+    const parent = comparisonPath(path.dirname(dir));
+    const candidates = fs
+      .readdirSync(parent)
+      .filter((entry) => entry.toLowerCase() === path.basename(dir));
+    const matches = candidates.filter((entry) => {
+      const candidate = fs.lstatSync(path.join(parent, entry));
+      return candidate.dev === stat.dev && candidate.ino === stat.ino;
+    });
+    if (matches.length !== 1) throw error;
+    return path.join(parent, matches[0] as string);
+  }
+}
+function containsPath(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return (
+    relative === '' ||
+    (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
+  );
+}
+// Probe a name on the same volume without creating or modifying any files.
+function caseInsensitiveAt(dir: string): boolean {
+  const device = fs.lstatSync(dir).dev;
+  let current = dir;
+  for (;;) {
+    const parent = path.dirname(current);
+    if (parent === current || fs.lstatSync(parent).dev !== device)
+      throw new Error('Cannot determine filesystem case behavior');
+    const name = path.basename(current);
+    const swapped = name.replace(/[a-zA-Z]/g, (letter) =>
+      letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase(),
+    );
+    if (swapped !== name) {
+      try {
+        const original = fs.lstatSync(current);
+        const alias = fs.lstatSync(path.join(parent, swapped));
+        return original.dev === alias.dev && original.ino === alias.ino;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    }
+    current = parent;
+  }
+}
+
+// Only missing components need folding; existing ancestors retain canonical case.
+function missingBuiltinAliases(
+  compared: string,
+  builtInDir: string,
+  homeCaseInsensitive: () => boolean,
+): [string, string] {
+  let ancestor = builtInDir;
+  for (;;) {
+    try {
+      fs.lstatSync(ancestor);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) throw error;
+      ancestor = parent;
+    }
+  }
+  if (ancestor === builtInDir || !containsPath(ancestor, compared) || !homeCaseInsensitive())
+    return [compared, builtInDir];
+  return [
+    path.join(ancestor, path.relative(ancestor, compared).toLowerCase()),
+    path.join(ancestor, path.relative(ancestor, builtInDir).toLowerCase()),
+  ];
+}
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (typeof value === 'object' && value !== null) {
@@ -135,12 +250,58 @@ export function parseProfiles(raw: unknown): Profiles {
     const root = table(raw, 'profiles');
     if (root['default'] !== undefined && typeof root['default'] !== 'string')
       throw new Error('profiles.default: reserved for the built-in profile and machine default');
-    const ids = Object.keys(root).filter((key) => key !== 'default');
+    const notices: string[] = [];
+    const resolveTiming = (
+      key: 'check_interval_seconds' | 'check_timeout_seconds',
+      max: number,
+      fallback: number,
+    ): number | undefined => {
+      const value = root[key];
+      if (value === undefined) return undefined;
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        notices.push(
+          `profiles.${key}: expected ${MIN_CHECK_SECONDS} to ${max} seconds; using ${fallback}`,
+        );
+        return fallback;
+      }
+      const clamped = Math.min(max, Math.max(MIN_CHECK_SECONDS, Math.round(value)));
+      if (clamped !== value) {
+        notices.push(
+          `profiles.${key}: expected ${MIN_CHECK_SECONDS} to ${max} seconds; using ${clamped}`,
+        );
+      }
+      return clamped;
+    };
+    const checkIntervalSeconds = resolveTiming(
+      'check_interval_seconds',
+      MAX_CHECK_INTERVAL_SECONDS,
+      DEFAULT_CHECK_INTERVAL_SECONDS,
+    );
+    const checkTimeoutSeconds = resolveTiming(
+      'check_timeout_seconds',
+      MAX_CHECK_TIMEOUT_SECONDS,
+      DEFAULT_CHECK_TIMEOUT_SECONDS,
+    );
+    const ids = Object.keys(root).filter(
+      (key) =>
+        key !== 'default' && key !== 'check_interval_seconds' && key !== 'check_timeout_seconds',
+    );
     if (ids.length > 32) throw new Error('profiles: at most 32 profiles');
     const entries: Record<string, Profile> = Object.create(null);
     const folders = new Set<string>();
     const harnessDirs = new Map<string, string>();
-    const notices: string[] = [];
+    let homeCase: boolean | undefined;
+    const homeCaseInsensitive = (): boolean => {
+      if (homeCase === undefined) {
+        try {
+          homeCase = caseInsensitiveAt(comparisonPath(os.homedir()));
+        } catch {
+          // Refuse potential aliases if the home volume cannot be probed.
+          homeCase = true;
+        }
+      }
+      return homeCase;
+    };
     for (const id of ids) {
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) throw new Error('profiles: invalid profile id');
       if (!/[a-z]/.test(id))
@@ -229,14 +390,33 @@ export function parseProfiles(raw: unknown): Profiles {
             ? path.resolve(remiHome(), 'p', id, name)
             : absolute(h['dir'], `${prefix}.${name}.dir`);
         const key = `${prefix}.${name}.dir`;
-        const compared = comparisonPath(dir);
-        if (
-          compared ===
-          comparisonPath(path.resolve(os.homedir(), name === 'claude' ? '.claude' : '.codex'))
-        )
-          throw new Error(
-            `${key}: This is the built-in default's directory; use the built-in default instead`,
-          );
+        let compared: string;
+        try {
+          compared = comparisonPath(dir);
+        } catch {
+          throw new Error(`${key}: could not compare the configured directory`);
+        }
+        for (const builtin of [name, name === 'claude' ? 'codex' : 'claude'] as const) {
+          let comparedDir: string;
+          let builtInDir: string;
+          try {
+            [comparedDir, builtInDir] = missingBuiltinAliases(
+              compared,
+              builtInComparisonPath(builtin),
+              homeCaseInsensitive,
+            );
+          } catch {
+            throw new Error(`${key}: could not compare the built-in ${builtin} directory`);
+          }
+          if (builtin === name && comparedDir === builtInDir)
+            throw new Error(
+              `${key}: This is the built-in default's directory; use the built-in default instead`,
+            );
+          if (containsPath(comparedDir, builtInDir) || containsPath(builtInDir, comparedDir))
+            throw new Error(
+              `${key}: overlaps the built-in ${builtin} directory; choose a separate directory`,
+            );
+        }
         const prior = harnessDirs.get(compared);
         if (prior) throw new Error(`${key} uses the same directory as ${prior}`);
         harnessDirs.set(compared, key);
@@ -264,6 +444,18 @@ export function parseProfiles(raw: unknown): Profiles {
         label: p['label'] as string,
         remoteVisible,
         remoteSelectable,
+        thresholds: {
+          warn: usageThreshold(
+            p['warn_percent'],
+            `${prefix}.warn_percent`,
+            DEFAULT_USAGE_THRESHOLDS.warn,
+          ),
+          offer: usageThreshold(
+            p['offer_percent'],
+            `${prefix}.offer_percent`,
+            DEFAULT_USAGE_THRESHOLDS.offer,
+          ),
+        },
         ...(harness ? { harness } : {}),
         args,
         folders: dirs,
@@ -281,6 +473,8 @@ export function parseProfiles(raw: unknown): Profiles {
     return {
       entries,
       ...(typeof root['default'] === 'string' ? { default: root['default'] } : {}),
+      ...(checkIntervalSeconds !== undefined && { checkIntervalSeconds }),
+      ...(checkTimeoutSeconds !== undefined && { checkTimeoutSeconds }),
       notices,
     };
   } catch (err) {

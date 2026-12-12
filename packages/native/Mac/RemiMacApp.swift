@@ -6,7 +6,17 @@ import SwiftUI
 struct RemiMacApp: App {
     @NSApplicationDelegateAdaptor(MacNotificationDelegate.self) private var notificationDelegate
     @Environment(\.scenePhase) private var scenePhase
-    @State private var notifications = NativeRelayNotifications.shared
+    @State private var notifications: NativeRelayNotifications
+
+    init() {
+        #if os(macOS) && DEBUG
+        guard NativeRelayNotifications.fixtureStartupAllowed() else {
+            FileHandle.standardError.write(Data("Remi fixture keychain configuration refused; exiting.\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+        #endif
+        _notifications = State(initialValue: NativeRelayNotifications.shared)
+    }
 
     var body: some Scene {
         WindowGroup("Remi", id: "main") {

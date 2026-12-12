@@ -128,7 +128,7 @@ public enum RemiPendingQuestionPresentation {
             agentID: question.agentId,
             claudeSessionID: message.claudeSessionId,
             projectName: session.map { URL(fileURLWithPath: $0.projectPath).lastPathComponent },
-            harnessName: session?.harness.map(harnessName),
+            harnessName: session?.harness.map(RemiHarnessDisplay.name),
             conversationName: agentName ?? (question.agentId == nil ? "Main conversation" : "Subagent")
         )
     }
@@ -152,16 +152,9 @@ public enum RemiPendingQuestionPresentation {
 
     private static func transport(_ endpoint: MachineEndpoint) -> RemiTransport {
         if endpoint.relayPin != nil { return .relay }
+        if endpoint.secure { return .secure }
         let host = endpoint.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return ["127.0.0.1", "::1", "localhost"].contains(host) ? .local : .direct
-    }
-
-    private static func harnessName(_ value: String) -> String {
-        switch value.lowercased() {
-        case "claude": "Claude Code"
-        case "codex": "Codex"
-        default: value.capitalized
-        }
     }
 
     private static func answerPath(_ value: QuestionAnswerPath?) -> RemiAnswerPath? {
@@ -171,6 +164,17 @@ public enum RemiPendingQuestionPresentation {
         case .some(.none): RemiAnswerPath.none
         case nil: nil
         }
+    }
+}
+
+public enum RemiHarnessDisplay {
+    public static func name(_ value: String) -> String {
+        NewSessionDraft.harnessName(value)
+    }
+
+    /// Subtitle label for board tiles, where Claude Code stays omitted to keep cards compact.
+    public static func tileSubtitleName(_ value: String) -> String? {
+        value.lowercased() == "claude" ? nil : name(value)
     }
 }
 
