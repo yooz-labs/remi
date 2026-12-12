@@ -260,6 +260,11 @@ export interface HookBridgeDeps {
     forget(sessionId: UUID): void;
   };
   /**
+   * Non-blocking notification that Claude Code completed compaction (`PostCompact`, #1751).
+   * Called for an admitted event without holding the HTTP hook response. Throw-safe here.
+   */
+  onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+  /**
    * Clear the `turn_failed` notice this session may have pushed (#1153): the
    * quiet dismissal sharing its collapse key, fired on the next main-agent
    * `Stop` that is not a stop-hook re-entry or the next main-agent tool call,
@@ -1352,6 +1357,22 @@ export function setupHookBridge(
     // A new prompt does NOT clear a "Claude stopped" notice (#1226): at a
     // usage limit every prompt fails too, and clearing here re-alerted the
     // phone on each retry. The next main-agent tool call or `Stop` clears it.
+  });
+
+  // ---- PostCompact (#1751) ------------------------------------------------
+  // Non-blocking observe-only completion signal for requested session compaction.
+  // Never installs a blocking resolver; HookServer responds 200 {} immediately.
+  hookServer.on('PostCompact', (input) => {
+    binder.onHookEvent(input);
+    if (!binder.admits(input) || isSubagentEvent(input)) return;
+    try {
+      deps.onPostCompact?.({
+        trigger: input.trigger,
+        ...(typeof input.compact_summary === 'string' && { compactSummary: input.compact_summary }),
+      });
+    } catch (err) {
+      logError(`[Hooks] PostCompact handling failed for ${sessionId}: ${errorToString(err)}`);
+    }
   });
 
   log(`[Hooks] Event bridge active for session ${sessionId}`);

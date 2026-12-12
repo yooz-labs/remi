@@ -128,15 +128,17 @@ const GOLDEN_TYPES = [
   'recent_repositories_request', // #1236 phase C
   'recent_repositories_response', // #1236 phase C
   'user_input_result', // #1818
+  'compact_request', // #1751
+  'compact_result', // #1751
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 107 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(107);
-    expect(new Set(GOLDEN_TYPES).size).toBe(107);
+  test('GOLDEN_TYPES has exactly 109 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(109);
+    expect(new Set(GOLDEN_TYPES).size).toBe(109);
   });
 
-  test('MESSAGE_DIRECTION keys are exactly the golden 107 types, no more, no fewer', () => {
+  test('MESSAGE_DIRECTION keys are exactly the golden 109 types, no more, no fewer', () => {
     const registryTypes = Object.keys(MESSAGE_DIRECTION).sort();
     const golden = [...GOLDEN_TYPES].sort();
     expect(registryTypes).toEqual(golden);
@@ -189,6 +191,7 @@ describe('protocol registry golden equality (#895)', () => {
     'secure_push_unregister_request',
     'hello',
     'user_input',
+    'compact_request', // #1751
     'answer',
     'bullet_expand_request',
     'session_list_request',

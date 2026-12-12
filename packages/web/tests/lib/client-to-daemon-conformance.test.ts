@@ -112,6 +112,7 @@ const EXPECTED_EVENT: Partial<Record<keyof ProtocolMessageMap, string>> = {
   image_upload_complete: 'onImageUpload',
   image_upload_cancel: 'onImageUpload',
   user_input: 'onUserInput',
+  compact_request: 'onCompactRequest',
   answer: 'onAnswer',
   bullet_expand_request: 'onBulletExpandRequest',
   session_list_request: 'onSessionListRequest',
@@ -171,6 +172,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
         record('onImageUpload')(...args);
       },
       onUserInput: record('onUserInput'),
+      onCompactRequest: record('onCompactRequest'),
       onAnswer: record('onAnswer'),
       onBulletExpandRequest: record('onBulletExpandRequest'),
       onSessionListRequest: record('onSessionListRequest'),
@@ -214,7 +216,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 46 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 47 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -222,7 +224,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(46);
+    expect(C2D_TYPES.length).toBe(47);
   });
 
   test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {

@@ -741,6 +741,7 @@ export const REMI_REGISTERED_HOOK_EVENTS = [
   'Elicitation',
   'ElicitationResult',
   'UserPromptSubmit',
+  'PostCompact',
 ] as const satisfies readonly HookEventName[];
 
 export type RemiRegisteredHookEvent = (typeof REMI_REGISTERED_HOOK_EVENTS)[number];

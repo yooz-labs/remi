@@ -217,6 +217,8 @@ export interface ProtocolMessageMap {
   user_input: UserInputMessage;
   ack: AckMessage;
   user_input_result: UserInputResultMessage;
+  compact_request: CompactRequestMessage;
+  compact_result: CompactResultMessage;
   edit: EditMessage;
   question: QuestionMessage;
   answer: AnswerMessage;
@@ -395,6 +397,8 @@ export const MESSAGE_DIRECTION = {
   // daemon's own router the moment C6 (#899) uses it to gate inbound messages.
   ack: 'both',
   user_input_result: 'd2c',
+  compact_request: 'c2d',
+  compact_result: 'd2c',
   edit: 'd2c',
   question: 'd2c',
   answer: 'c2d',
@@ -681,6 +685,50 @@ export interface UserInputResultMessage {
 
 /** The outcomes a `user_input_result` can name; `accepted` is the only one today (#1818). */
 export type UserInputResultOutcome = 'accepted';
+
+/** Maximum length of optional compaction instructions (#1751). */
+export const MAX_COMPACT_INSTRUCTIONS_LENGTH = 2000;
+
+/** Request compaction of the attached session on its current account (#1751). */
+export interface CompactRequestMessage {
+  readonly type: 'compact_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly sessionId: UUID;
+  /** Optional bounded single-line instructions (at most 2000 chars); Claude-only (ignored by Codex), never persisted or broadcast. */
+  readonly instructions?: string | undefined;
+}
+
+/** Possible outcomes of a `compact_request` (#1751). */
+export const COMPACT_RESULT_OUTCOMES = ['completed', 'refused', 'not_confirmed', 'failed'] as const;
+export type CompactResultOutcome = (typeof COMPACT_RESULT_OUTCOMES)[number];
+
+/** Structured reason codes for refused or failed `compact_result` messages (#1751). */
+export const COMPACT_RESULT_CODES = [
+  'not_attached',
+  'unavailable',
+  'already_running',
+  'turn_running',
+  'prompt_up',
+  'limit_wait',
+  'stale_binding',
+  'input_not_delivered',
+  'rejected',
+] as const;
+export type CompactResultCode = (typeof COMPACT_RESULT_CODES)[number];
+
+/** Outcome of a `compact_request`, delivered only to the requesting connection (#1751). */
+export interface CompactResultMessage {
+  readonly type: 'compact_result';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+  readonly sessionId: UUID;
+  readonly outcome: CompactResultOutcome;
+  readonly code?: CompactResultCode | undefined;
+  readonly reason?: string | undefined;
+  readonly summary?: string | undefined;
+}
 
 /** Edit an existing message */
 export interface EditMessage {
@@ -2287,6 +2335,39 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
   )
     return isValidSecurePushResponse(obj);
 
+  if (obj['type'] === 'compact_request') {
+    if (typeof obj['sessionId'] !== 'string' || obj['sessionId'].length === 0) return false;
+    if (obj['instructions'] !== undefined) {
+      if (typeof obj['instructions'] !== 'string') return false;
+      if (obj['instructions'].length > MAX_COMPACT_INSTRUCTIONS_LENGTH) return false;
+      // Reject NUL, tab, C0/C1 control bytes, and Unicode line separators at wire parse; CR/LF are refused by the handler.
+      if (/[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(obj['instructions']))
+        return false;
+    }
+    return true;
+  }
+
+  if (obj['type'] === 'compact_result') {
+    if (typeof obj['requestId'] !== 'string' || obj['requestId'].length === 0) return false;
+    if (typeof obj['sessionId'] !== 'string' || obj['sessionId'].length === 0) return false;
+    if (
+      typeof obj['outcome'] !== 'string' ||
+      !(COMPACT_RESULT_OUTCOMES as readonly string[]).includes(obj['outcome'])
+    ) {
+      return false;
+    }
+    if (
+      obj['code'] !== undefined &&
+      (typeof obj['code'] !== 'string' ||
+        !(COMPACT_RESULT_CODES as readonly string[]).includes(obj['code']))
+    ) {
+      return false;
+    }
+    if (obj['reason'] !== undefined && typeof obj['reason'] !== 'string') return false;
+    if (obj['summary'] !== undefined && typeof obj['summary'] !== 'string') return false;
+    return true;
+  }
+
   return VALID_TYPES.has(obj['type']);
 }
 
@@ -2516,6 +2597,47 @@ export function createUserInputResult(
     sessionId,
     messageId,
     outcome,
+  };
+}
+
+/** Create a `compact_request` for the attached session (#1751). */
+export function createCompactRequest(
+  sessionId: UUID,
+  instructions?: string,
+): CompactRequestMessage {
+  return {
+    type: 'compact_request',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    ...(instructions !== undefined && { instructions }),
+  };
+}
+
+/** Optional fields for {@link createCompactResult}. */
+export interface CreateCompactResultOptions {
+  readonly code?: CompactResultCode | undefined;
+  readonly reason?: string | undefined;
+  readonly summary?: string | undefined;
+}
+
+/** Create a `compact_result` for the requesting connection (#1751). */
+export function createCompactResult(
+  requestId: UUID,
+  sessionId: UUID,
+  outcome: CompactResultOutcome,
+  options: CreateCompactResultOptions = {},
+): CompactResultMessage {
+  return {
+    type: 'compact_result',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    sessionId,
+    outcome,
+    ...(options.code !== undefined && { code: options.code }),
+    ...(options.reason !== undefined && { reason: options.reason }),
+    ...(options.summary !== undefined && { summary: options.summary }),
   };
 }
 
