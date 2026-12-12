@@ -213,6 +213,8 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         }
     }
     public var connectionPreference: MachineConnectionPreference = .automatic
+    /// Memory-only id of the last route that connected cleanly, used to dial it first on foreground resume.
+    public internal(set) var lastHealthyRouteID: String?
     public private(set) var endpoint: MachineEndpoint
     public var displayName: String
     public private(set) var machineDescriptor: MachineDescriptor?
@@ -511,6 +513,7 @@ public final class MachineStore {
     var ownedApprovalPollCount: Int { approvalPollTasks.count }
     /// Every endpoint this Store opened a connection to, in order (owned tests only).
     @ObservationIgnored private(set) var ownedDialedEndpoints: [MachineEndpoint] = []
+    @ObservationIgnored private(set) var ownedForegroundRecoveryActivationCount = 0
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
     public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
@@ -727,6 +730,11 @@ public final class MachineStore {
     /// The connection generation a load in flight was sent on. A load that started on a
     /// generation that has since been replaced will never complete, so it does not block a new one.
     @ObservationIgnored private var transcriptLoadStartedOn: [MachineSessionKey: UUID] = [:]
+    /// Open session (and optional subagent view) placed at the head of `warmActiveTranscripts`.
+    @ObservationIgnored private var prioritizedTranscripts: [(machineID: String, sessionID: String)] = []
+    /// Prioritized `(key, generation)` pairs already warmed under the current priority selection,
+    /// so non-live targets (subagent or ended sessions) do not re-fire on unrelated updates.
+    @ObservationIgnored private var warmedPrioritizedTargets: [MachineSessionKey: UUID] = [:]
     /// How long a load may run without a completion; tests shorten it.
     @ObservationIgnored var transcriptLoadTimeoutOverride: Duration?
     @ObservationIgnored var sessionByKillRequest: [String: MachineSessionKey] = [:]
@@ -750,6 +758,17 @@ public final class MachineStore {
     }
     func ownedTranscriptStagingIdentity(for key: MachineSessionKey) -> ObjectIdentifier? {
         transcriptStaging[key].map(ObjectIdentifier.init)
+    }
+    var ownedTranscriptLoadTimerCount: Int { transcriptLoadTimers.count }
+    var ownedTranscriptKeyByRequestCount: Int { transcriptKeyByRequest.count }
+    var ownedTranscriptLoadStartedOnCount: Int { transcriptLoadStartedOn.count }
+    var ownedTranscriptLoadedOnCount: Int { transcriptLoadedOn.count }
+    var ownedDirectParentAuthorityCount: Int { directParentAuthorities.count }
+    var ownedDirectParentHelloFenceCount: Int { directParentHelloFences.count }
+    var ownedDirectChildOwnerCount: Int { directChildOwners.count }
+    var ownedDeferredDirectChildrenCount: Int { deferredDirectChildren.count }
+    func ownedChildSigningFence(for child: MachineEndpoint) -> DirectChildSigningFence? {
+        directChildOwners[child]?.signingFence
     }
     /// Replaces the wire send of a transcript request, so a timer test does not depend on a live hub.
     @ObservationIgnored var ownedTranscriptSend: (@MainActor (TranscriptLoadRequestMessage) async throws -> Void)?
@@ -1444,6 +1463,13 @@ public final class MachineStore {
 
     func foregroundRecoveryActivated() {
         guard running else { return }
+        #if DEBUG
+        ownedForegroundRecoveryActivationCount += 1
+        #endif
+        let hasRecoverableOfflineMachine = recoveryTargets().contains { target in
+            machines.first(where: { $0.id == target.id })?.status != .connected
+        }
+        guard hasRecoverableOfflineMachine else { return }
         recovery().start()
         recovery().trigger(newEpisode: true)
     }
@@ -1459,7 +1485,18 @@ public final class MachineStore {
     private func startPermittedRoutes(machineIndex index: Int) {
         guard machines[index].configurationIssue == nil else { return }
         let routes = machines[index].connectionPreference.orderedRoutes(machines[index].routes)
-        guard let first = routes.first else {
+        let selected: MachineEndpoint?
+        if let lastHealthyRouteID = machines[index].lastHealthyRouteID {
+            if let healthy = routes.first(where: { $0.id == lastHealthyRouteID }) {
+                selected = healthy
+            } else {
+                machines[index].lastHealthyRouteID = nil
+                selected = routes.first
+            }
+        } else {
+            selected = routes.first
+        }
+        guard let first = selected else {
             machines[index].status = .unavailable(reason:
                 "No \(machines[index].connectionPreference.title) route is configured. Add that address or pair over that layer.")
             return
@@ -1484,6 +1521,7 @@ public final class MachineStore {
         recoveryCoordinator?.invalidate()
         machines[index].recoveryRevision &+= 1
         machines[index].connectionPreference = preference
+        machines[index].lastHealthyRouteID = nil
         retireProfileConnections(machineIndex: index,
             reason: "The connection layer changed. Check the session list before resuming again.")
         machines[index].clearDiscoveredRoutes()
@@ -1517,6 +1555,17 @@ public final class MachineStore {
         for (requestID, attempt) in Array(resumeAttemptsByRequest) where roots.contains(attempt.parent) {
             finishResume(requestID: requestID, error: reason)
         }
+        var affectedKeys = Set(routeBySession.filter { retiredSet.contains($0.value) }.keys)
+        affectedKeys.formUnion(transcriptsLoading.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptStaging.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptLoadTimers.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptLoadStartedOn.keys.filter { $0.machineID == machineID })
+        affectedKeys.formUnion(transcriptKeyByRequest.values.filter { $0.machineID == machineID })
+        for key in affectedKeys {
+            finishTranscriptLoad(key)
+            transcriptLoadedOn[key] = nil
+            warmedPrioritizedTargets[key] = nil
+        }
         retireTerminalViews { key in
             key.machineID == machineID || routeBySession[key].map(retiredSet.contains) == true
         }
@@ -1546,7 +1595,50 @@ public final class MachineStore {
     }
 
     private func retireForeground(invalidateAnswers: Bool) {
-        pairingCoordinator?.cancel()
+        let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers).connections
+        guard !activeConnections.isEmpty else { return }
+        Task {
+            for connection in activeConnections {
+                await connection.stop(retire: true)
+            }
+        }
+    }
+
+    /// Retires foreground state synchronously and drains every active socket and
+    /// pairing retirement task concurrently, bounded by `timeout`.
+    public func suspendForegroundConnectionsAndDrain(timeout: Duration = .seconds(3)) async {
+        let retired = retireForegroundState(invalidateAnswers: false)
+        guard !retired.connections.isEmpty || retired.pairingCancellation != nil else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await withTaskGroup(of: Void.self) { stops in
+                    for connection in retired.connections {
+                        stops.addTask {
+                            await connection.stop(retire: true)
+                        }
+                    }
+                    if let pairingCancellation = retired.pairingCancellation {
+                        stops.addTask {
+                            await withTaskCancellationHandler {
+                                await pairingCancellation.value
+                            } onCancel: {
+                                pairingCancellation.cancel()
+                            }
+                        }
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    @discardableResult
+    private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
         recoveryRequestedLifetimes.removeAll()
         for task in approvalPollTasks.values { task.cancel() }
@@ -1554,11 +1646,43 @@ public final class MachineStore {
         running = false
         registrationEpoch.replace()
         if invalidateAnswers { answerEpoch.replace() }
+        for entry in transcriptLoadTimers.values { entry.task.cancel() }
+        transcriptLoadTimers.removeAll()
+        transcriptKeyByRequest.removeAll()
+        transcriptsLoading.removeAll()
+        transcriptStaging.removeAll()
+        transcriptLoadStartedOn.removeAll()
+        transcriptLoadedOn.removeAll()
+        for answer in Array(pendingAnswers.values) {
+            finishAnswer(answer.id, outcome: "uncertain")
+        }
+        for task in answerTimeoutTasks.values { task.cancel() }
+        answerTimeoutTasks.removeAll()
+        pendingAnswers.removeAll()
         for (endpoint, generation) in connectionGenerations {
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
+            panesConnectionLost(endpoint)
+            for groupID in outgoingByGroup.keys {
+                outgoingByGroup[groupID]?.connectionLost(endpoint: endpoint, connection: generation)
+            }
         }
+        for task in resumeTimeoutTasks.values { task.cancel() }
+        resumeTimeoutTasks.removeAll()
+        resumeAttemptsByRequest.removeAll()
+        resumeRequestByChild.removeAll()
+        resumingSessions.removeAll()
+        resumeErrorsBySession.removeAll()
         let activeConnections = Array(connections.values)
         connectionGenerations.removeAll()
+        for owner in directChildOwners.values {
+            owner.signingFence.retire()
+        }
+        directChildOwners.removeAll()
+        directParentAuthorities.removeAll()
+        directParentHelloFences.removeAll()
+        deferredDirectChildren.removeAll()
+        chatAcceptanceGenerations.removeAll()
+        routeBySession.removeAll()
         helloAcksByEndpoint.removeAll()
         terminalViews.removeAll()
         terminalAdmissions.removeAll()
@@ -1568,6 +1692,7 @@ public final class MachineStore {
         for task in paneSendTails.values { task.cancel() }
         paneSendTails.removeAll()
         transcriptRouteGenerations.removeAll()
+        warmedPrioritizedTargets.removeAll()
         relayPairingContexts.removeAll()
         connections.removeAll()
         parentByConnection.removeAll()
@@ -1580,26 +1705,14 @@ public final class MachineStore {
             machines[index].sessionActivity.removeAll()
             machines[index].sessionConnectionIssue = nil
             machines[index].recoveryProgress = nil
+            machines[index].questionConnectionGenerations.removeAll()
         }
-        for task in resumeTimeoutTasks.values { task.cancel() }
-        resumeTimeoutTasks.removeAll()
-        resumeAttemptsByRequest.removeAll()
-        resumeRequestByChild.removeAll()
-        resumingSessions.removeAll()
-        resumeErrorsBySession.removeAll()
         for task in resolvedQuestionRemovalTasks.values { task.cancel() }
         resolvedQuestionRemovalTasks.removeAll()
         recentlyResolvedQuestions.removeAll()
-        for task in answerTimeoutTasks.values { task.cancel() }
-        answerTimeoutTasks.removeAll()
-        pendingAnswers.removeAll()
         profileAdmissions.removeAll()
         failAccountProfileRequests { _ in true }
-        Task {
-            for connection in activeConnections {
-                await connection.stop()
-            }
-        }
+        return (activeConnections, pairingCancellation)
     }
 
     public func addMachine(_ endpoint: MachineEndpoint, displayName: String? = nil) {
@@ -1987,6 +2100,8 @@ public final class MachineStore {
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptStaging = transcriptStaging.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptLoadedOn = transcriptLoadedOn.filter { !keyMachineIDs.contains($0.key.machineID) }
+        warmedPrioritizedTargets = warmedPrioritizedTargets.filter { !keyMachineIDs.contains($0.key.machineID) }
+        prioritizedTranscripts.removeAll { keyMachineIDs.contains($0.machineID) }
         sessionViewsBySession = sessionViewsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         for key in transcriptsLoading where keyMachineIDs.contains(key.machineID) { finishTranscriptLoad(key) }
         for machineID in machineIDs { recentRepositoriesByMachine[machineID] = nil }
@@ -2115,6 +2230,9 @@ public final class MachineStore {
     public func loadTranscript(machineID: String, sessionId: String) -> String? {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
         guard let connection = connection(for: key) else { return nil }
+        if transcriptsLoading.contains(key) || transcriptStaging[key] != nil {
+            finishTranscriptLoad(key)
+        }
         let request = TranscriptLoadRequestMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
@@ -2153,8 +2271,17 @@ public final class MachineStore {
             let transcript: RemiOrderedTranscript
             if let published = transcriptsBySession[key] {
                 transcript = published
-                // Merge only after replay so the published transcript remains visible in flight.
-                for message in staged { transcript.apply(message) }
+                if completed {
+                    transcript.reconcileCompletedReplay(with: staged)
+                } else {
+                    for message in staged {
+                        if transcript.hasEntry(message.entryUuid) {
+                            transcript.updateInPlace(message)
+                        } else {
+                            transcript.apply(message)
+                        }
+                    }
+                }
             } else {
                 // A first load can transfer its staged instance without applying every entry again.
                 transcript = staged
@@ -2207,6 +2334,23 @@ public final class MachineStore {
         return order
     }
 
+    /// Prioritizes the currently viewed session (and optional subagent conversation) ahead
+    /// of the round-robin `warmActiveTranscripts()` batch.
+    public func prioritizeTranscript(machineID: String, sessionID: String, conversationID: String? = nil) {
+        var prioritized: [(machineID: String, sessionID: String)] = []
+        if let conversationID, !conversationID.isEmpty, conversationID != sessionID {
+            prioritized.append((machineID: machineID, sessionID: conversationID))
+        }
+        prioritized.append((machineID: machineID, sessionID: sessionID))
+        prioritizedTranscripts = prioritized
+        warmedPrioritizedTargets.removeAll()
+    }
+
+    public func clearPrioritizedTranscript() {
+        prioritizedTranscripts.removeAll()
+        warmedPrioritizedTargets.removeAll()
+    }
+
     /// Loads the transcript of live sessions on connected machines that are not loaded yet, in
     /// `warmOrder`, stopping after `warmTranscriptLimit` loads started in this call. Sessions
     /// already loaded or loading do not count toward the limit. Cheap to call again.
@@ -2217,6 +2361,20 @@ public final class MachineStore {
     /// The loading half of `warmActiveTranscripts`, over the given machines' session ids.
     func warmTranscripts(in lists: [(machineID: String, sessionIDs: [String])]) {
         var started = 0
+        for target in prioritizedTranscripts {
+            guard started < Self.warmTranscriptLimit else { return }
+            let key = sessionKey(machineID: target.machineID, sessionID: target.sessionID)
+            guard machines.first(where: { $0.id == key.machineID })?.status == .connected else { continue }
+            guard let route = routeBySession[key], let generation = connectionGenerations[route] else { continue }
+            if warmedPrioritizedTargets[key] == generation { continue }
+            if ensureTranscript(machineID: key.machineID, sessionId: key.sessionID) {
+                warmedPrioritizedTargets[key] = generation
+                started += 1
+            } else if (transcriptsLoading.contains(key) && transcriptLoadStartedOn[key] == generation)
+                        || transcriptLoadedOn[key] == generation {
+                warmedPrioritizedTargets[key] = generation
+            }
+        }
         for (machineID, sessionID) in Self.warmOrder(lists) {
             guard started < Self.warmTranscriptLimit else { return }
             if ensureTranscript(machineID: machineID, sessionId: sessionID) { started += 1 }
@@ -2850,7 +3008,7 @@ public final class MachineStore {
             ? machines[index].durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }?.base64EncodedString() : nil)
         let generation = UUID()
         let trustIntent = pushTrustIntents.contains(endpoint)
-        let pushGeneration = try? pushStore?.generation()
+        let pushGeneration: Int64? = (endpoint.relayPin != nil && trustIntent) ? (try? pushStore?.generation()) : nil
         #if DEBUG
         let beforeParentHello = ownedBeforeParentHello
         let beforeParentReconnectState = ownedBeforeParentReconnectState
@@ -3000,11 +3158,18 @@ public final class MachineStore {
         return RelayChannelBroker.key(device: identity.publicKeyRaw, room: RelayCrypto.room(machine))
     }
     private func launchConnection(_ connection: RemiConnection, endpoint: MachineEndpoint, generation: UUID) {
-        guard connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
+        guard running, connectionGenerations[endpoint] == generation else { Task { await connection.stop() }; return }
         #if DEBUG
         if ownedSuppressConnectionStart { return }
         #endif
-        guard let key = brokerKey(endpoint) else { Task { await connection.start() }; return }
+        guard let key = brokerKey(endpoint) else {
+            Task { [weak self] in
+                await connection.startIf { [weak self] in
+                    await self?.connectionIsCurrent(endpoint, generation: generation) == true
+                }
+            }
+            return
+        }
         let adopted = RelayChannelBroker.shared.adopt(key: key, id: generation, connection: connection,
             current: { [weak self] in await self?.connectionIsCurrent(endpoint, generation: generation) == true },
             resume: { [weak self] in await self?.resumeRetiredForeground(endpoint, generation: generation) })
@@ -3101,6 +3266,13 @@ public final class MachineStore {
            (!target.connectionPreference.permits(target.endpoint) || endpoint.connectionLayer <= target.endpoint.connectionLayer) {
             target.activate(endpoint)
         }
+        if target.lastHealthyRouteID == nil, let sourceHealthy = source.lastHealthyRouteID,
+           target.routes.contains(where: { $0.id == sourceHealthy && target.connectionPreference.permits($0) }) {
+            target.lastHealthyRouteID = sourceHealthy
+        } else if let currentHealthy = target.lastHealthyRouteID,
+                  !target.routes.contains(where: { $0.id == currentHealthy && target.connectionPreference.permits($0) }) {
+            target.lastHealthyRouteID = nil
+        }
         machines[other] = target
         let removed = fallbackIndex
         machines.remove(at: removed)
@@ -3111,6 +3283,12 @@ public final class MachineStore {
     }
 
     private func retireDisallowedRoutes(machineIndex: Int) {
+        if let lastHealthyRouteID = machines[machineIndex].lastHealthyRouteID,
+           !machines[machineIndex].routes.contains(where: {
+               $0.id == lastHealthyRouteID && machines[machineIndex].connectionPreference.permits($0)
+           }) {
+            machines[machineIndex].lastHealthyRouteID = nil
+        }
         let forbidden = Set(machines[machineIndex].routingRoutes.filter {
             !machines[machineIndex].connectionPreference.permits($0)
         })
@@ -3143,6 +3321,9 @@ public final class MachineStore {
         let selected = connectedRoutes.contains(current) && current.connectionLayer == first.connectionLayer
             ? current : first
         machines[machineIndex].activate(selected)
+        if machines[machineIndex].routes.contains(where: { $0.id == selected.id }) {
+            machines[machineIndex].lastHealthyRouteID = selected.id
+        }
         guard selected.relayPin == nil else { return }
         // Once direct is authenticated, retire the relay generation before closing it;
         // late relay events therefore cannot duplicate state or operations.

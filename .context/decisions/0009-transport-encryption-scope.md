@@ -61,7 +61,8 @@ Owner decisions J1 and J10 settle its shape.
 - **Eligibility is evidence only.** `MachineStore.secureDirectAdmission`
   reports whether one session has a signed root and exact signed child on a
   non-loopback secure route; it enables nothing. `PaneTransportPolicy.current`
-  still refuses every route, and image transfer stays off.
+  enables opt-in direct signed-WSS terminal view (`directTerminalView: true`),
+  while file download, relay panes, and image transfer stay off.
 
 Not done here: certificate provisioning (J3/J9, `tailscale cert` for MagicDNS
 names), the signed-device and system-trust positive receipt (OG-TRUST, pending),

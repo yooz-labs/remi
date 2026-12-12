@@ -41,7 +41,7 @@ test('profile picker lists selectable profiles and fails closed', () => {
     };
     expect(ask(dirs[0])).toMatchObject({
       profiles: [
-        { id: 'default', harnesses: ['claude', 'codex'] },
+        { id: 'default', harnesses: ['claude', 'codex', 'agy'] },
         { id: 'work', harnesses: ['claude'] },
       ],
       default: { id: 'work', source: 'folder' },

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 @testable import RemiKit
 @testable import RemiUI
 import Testing
@@ -100,6 +101,103 @@ struct PendingQuestionPresentationTests {
         )
 
         #expect(model.terminalOnly)
+    }
+
+    @Test func agyHarnessRendersAsAntigravityAcrossPresentationHelpers() throws {
+        #expect(RemiHarnessDisplay.name("claude") == "Claude Code")
+        #expect(RemiHarnessDisplay.name("codex") == "Codex")
+        #expect(RemiHarnessDisplay.name("agy") == "Antigravity")
+        #expect(RemiHarnessDisplay.tileSubtitleName("claude") == nil)
+        #expect(RemiHarnessDisplay.tileSubtitleName("agy") == "Antigravity")
+
+        var machine = MachineState(
+            endpoint: MachineEndpoint(host: "studio.local", port: 18765),
+            displayName: "Studio"
+        )
+        machine.sessions = [try session(
+            id: "session-agy",
+            name: "Antigravity work",
+            project: "/Users/me/remi",
+            harness: "agy"
+        )]
+        machine.questions = [try question(id: "q-agy", sessionID: "session-agy")]
+
+        let item = try #require(
+            RemiPendingQuestionPresentation.groups(machines: [machine]).first?.items.first
+        )
+        #expect(item.harnessName == "Antigravity")
+    }
+
+    @Test @MainActor func agyHarnessFormattingAndViewWiringCoversNativeRowsTilesAndHeaders() throws {
+        let agySummary = RemiSessionSummary(
+            id: "s-agy",
+            machineName: "Studio",
+            name: "Antigravity task",
+            harness: "agy",
+            project: "remi",
+            status: .working
+        )
+        let claudeSummary = RemiSessionSummary(
+            id: "s-claude",
+            machineName: "Studio",
+            name: "Claude task",
+            harness: "claude",
+            project: "remi",
+            status: .working
+        )
+        let codexSummary = RemiSessionSummary(
+            id: "s-codex",
+            machineName: "Studio",
+            name: "Codex task",
+            harness: "codex",
+            project: "remi",
+            status: .working
+        )
+
+        #expect(RemiSessionRow(session: agySummary).harnessLabel == "Antigravity")
+        #expect(RemiSessionRow(session: claudeSummary).harnessLabel == "Claude Code")
+        #expect(RemiSessionRow(session: codexSummary).harnessLabel == "Codex")
+        #expect(RemiBoardTile<EmptyView>.subtitleText(for: agySummary) == "Studio · remi · Antigravity")
+        #expect(RemiBoardTile<EmptyView>.subtitleText(for: codexSummary) == "Studio · remi · Codex")
+        #expect(RemiBoardTile<EmptyView>.subtitleText(for: claudeSummary) == "Studio · remi")
+
+        let nativeRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let rows = try String(
+            contentsOf: nativeRoot.appendingPathComponent("RemiKit/Sources/RemiUI/Rows.swift"),
+            encoding: .utf8
+        )
+        let tile = try String(
+            contentsOf: nativeRoot.appendingPathComponent("RemiKit/Sources/RemiUI/BoardTile.swift"),
+            encoding: .utf8
+        )
+        let phone = try String(
+            contentsOf: nativeRoot.appendingPathComponent("iPhone/SessionScreen.swift"),
+            encoding: .utf8
+        )
+        let macDetail = try String(
+            contentsOf: nativeRoot.appendingPathComponent("Mac/MacSessionDetail.swift"),
+            encoding: .utf8
+        )
+        let macRoot = try String(
+            contentsOf: nativeRoot.appendingPathComponent("Mac/MacLiveRootView.swift"),
+            encoding: .utf8
+        )
+
+        #expect(rows.contains("RemiHarnessDisplay.name(session.harness)"))
+        #expect(!rows.contains("Text(session.harness)"))
+        #expect(tile.contains("RemiHarnessDisplay.tileSubtitleName(session.harness)"))
+        #expect(phone.contains("harness: RemiHarnessDisplay.name(harness)"))
+        #expect(macDetail.contains("metadataLabel(RemiHarnessDisplay.name(session.harness), systemImage: \"cpu\")"))
+        #expect(!macDetail.contains("metadataLabel(session.harness, systemImage: \"cpu\")"))
+        #expect(macRoot.contains("Text(RemiHarnessDisplay.name(session.harness))"))
+        #expect(macRoot.contains("var parts = [session.name, RemiHarnessDisplay.name(session.harness), statusLabel]"))
+        #expect(!macRoot.contains("Text(session.harness)"))
+        #expect(!macRoot.contains("[session.name, session.harness, statusLabel]"))
     }
 
     private func session(id: String, name: String, project: String, harness: String) throws -> DiscoverableSession {

@@ -216,6 +216,10 @@ public final class RemiPushStore: @unchecked Sendable {
 
     public func authority() throws -> PushDeviceAuthority? { try state.currentAuthority().map(PushDeviceAuthority.init) }
     public func generation() throws -> Int64 { try state.authorityGeneration() }
+    public func prepareForSuspension() { state.prepareForSuspension() }
+    public func reopenIfNeeded() throws { try state.reopenIfNeeded() }
+    package var isDatabaseOpen: Bool { state.isDatabaseOpen }
+    package var hasActiveIdentityMutationLease: Bool { state.hasActiveIdentityMutationLease }
     public func acquireIdentityMutation() throws -> PushIdentityMutationLease { try .init(state.acquireIdentityMutation()) }
     public func reconcileIdentity(_ observed: PushDeviceAuthority?) throws {
         try state.reconcileObservedIdentity(publicKey: observed?.publicKey, revision: observed?.revision,

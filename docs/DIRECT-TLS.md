@@ -102,7 +102,9 @@ address may be typed with or without brackets; zone IDs are refused.
 
 This is source only. No distributed build includes it yet, a positive
 system-trust receipt is pending, and pairing QR codes and mDNS still describe
-only `ws://`. Terminal and file panes remain off on every route.
+only `ws://`. `PaneTransportPolicy.current` enables opt-in direct signed-WSS
+`terminal_view` (`directTerminalView: true`), while file download and relay
+panes remain off.
 
 The new browser-link and file-download capabilities remain unavailable until
 their actual handlers and clients are integrated and verified. Their release

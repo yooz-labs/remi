@@ -340,6 +340,8 @@ struct FixtureConformanceTests {
             #expect(response.defaultProfile?.source == .builtIn)
             #expect(response.offeredDefault(for: "claude")?.id == "default")
             #expect(response.eligibleProfiles(for: "codex").map(\.id) == ["default"])
+            #expect(response.eligibleProfiles(for: "agy").map(\.id) == ["default"])
+            #expect(response.offeredDefault(for: "agy")?.id == "default")
             #expect(response.refusal == nil)
             #expect(!response.offersNondefaultProfile)
         case "session_profiles_response_no_default":
@@ -428,6 +430,15 @@ struct FixtureConformanceTests {
         #expect(encoded["profile"] == nil)
         #expect(encoded["args"] as? [String] == ["--model", "opus"])
         #expect((encoded["workspace"] as? NSDictionary)?["repository"] as? String == "/Users/fixture/project")
+
+        let agy = CreateSessionRequestMessage(
+            id: "agy-id", timestamp: "2026-12-10T00:00:00.000Z", directory: "/Users/fixture/project",
+            harness: "agy", args: ["--model", "gemini-2.5-pro", "--mode", "plan"])
+        let agyData = try JSONEncoder().encode(agy)
+        let agyObject = try Self.object(agyData)
+        #expect(agyObject["harness"] as? String == "agy")
+        let agyRoundTrip = try JSONDecoder().decode(CreateSessionRequestMessage.self, from: agyData)
+        #expect(agyRoundTrip == agy)
     }
 
     @Test func sessionProfileFixturesDecode() throws {

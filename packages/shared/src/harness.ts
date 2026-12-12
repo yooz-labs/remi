@@ -1,9 +1,9 @@
 /**
  * Harness identity and the cross-harness decision vocabulary.
  *
- * A "harness" is the agent CLI remi wraps. Claude Code and Codex have
- * adapters; `opencode` is named so persisted records and wire fields have a
- * closed vocabulary to grow into. The wire-level `harness` /
+ * A "harness" is the agent CLI remi wraps. Claude Code, Codex, and Antigravity
+ * have adapters; `opencode` is named so persisted records and wire fields have
+ * a closed vocabulary to grow into. The wire-level `harness` /
  * `harnessSessionId` fields on `DiscoverableSession`, `HelloAckMessage` and
  * `QuestionMessage` are sent by the daemon since #1179 (ADR 0032 and 0033 give
  * the rules).
@@ -12,10 +12,10 @@
 import type { Question } from './types.ts';
 
 /**
- * Every harness remi names. `claude` and `codex` have adapters in this build;
- * `opencode` has none, so no daemon offers it (`hello_ack.harnesses`).
+ * Every harness remi names. `claude`, `codex`, and `agy` have adapters in this
+ * build; `opencode` has none, so no daemon offers it (`hello_ack.harnesses`).
  */
-export const HARNESS_IDS = ['claude', 'codex', 'opencode'] as const;
+export const HARNESS_IDS = ['claude', 'codex', 'agy', 'opencode'] as const;
 
 /** A harness remi names. Narrow with {@link isHarnessId}. */
 export type HarnessId = (typeof HARNESS_IDS)[number];

@@ -983,6 +983,7 @@ describe('parseArgs - remi codex and --harness (#1177)', () => {
     test('names the harness, for any known id', () => {
       expect(parseArgs(['--harness', 'codex']).harness).toBe('codex');
       expect(parseArgs(['--daemon', '--harness', 'claude']).harness).toBe('claude');
+      expect(parseArgs(['--harness', 'agy']).harness).toBe('agy');
       expect(parseArgs(['--harness', 'opencode']).harness).toBe('opencode');
     });
 
@@ -998,7 +999,7 @@ describe('parseArgs - remi codex and --harness (#1177)', () => {
 
     test('an unknown id, a missing value and a flag as the value are errors', () => {
       expect(parseArgs(['--harness', 'bogus']).error).toContain('unknown harness "bogus"');
-      expect(parseArgs(['--harness', 'bogus']).error).toContain('claude, codex, opencode');
+      expect(parseArgs(['--harness', 'bogus']).error).toContain('claude, codex, agy, opencode');
       expect(parseArgs(['--harness']).error).toContain('requires a value');
       expect(parseArgs(['--harness', '--daemon']).error).toContain('requires a value');
     });
@@ -1122,5 +1123,63 @@ describe('looseArgs: the words that are neither remi flags nor after a -- (#1179
       [],
     );
     expect(looseArgs(parseArgs([]))).toEqual([]);
+  });
+});
+
+describe('Antigravity (`agy` / `--agy`) parsing (Card A1)', () => {
+  test('`agy` is a harness subcommand whose following words belong to agy', () => {
+    const r = parseArgs([
+      'agy',
+      '--model',
+      'gemini-4-neon-medium',
+      '-r',
+      '11111111-1111-4111-8111-111111111111',
+    ]);
+    expect(r.error).toBeUndefined();
+    expect(r.subcommand).toBe('agy');
+    expect(r.claudeArgs).toEqual([
+      '--model',
+      'gemini-4-neon-medium',
+      '-r',
+      '11111111-1111-4111-8111-111111111111',
+    ]);
+
+    const afterStop = parseArgs(['stop', 'agy']);
+    expect(afterStop.subcommand).toBe('stop');
+
+    const withStatus = parseArgs(['agy', 'status']);
+    expect(withStatus.subcommand).toBe('agy');
+    expect(withStatus.claudeArgs).toEqual(['status']);
+  });
+
+  test('`--agy` maps to harness = agy and conflicts with differing harness or subcommand', () => {
+    const plain = parseArgs(['--agy', '--model', 'fast']);
+    expect(plain.error).toBeUndefined();
+    expect(plain.harness).toBe('agy');
+    expect(plain.subcommand).toBeUndefined();
+    expect(plain.claudeArgs).toEqual(['--model', 'fast']);
+
+    expect(parseArgs(['--agy', '--harness', 'codex']).error).toContain(
+      '--agy conflicts with --harness codex',
+    );
+    expect(parseArgs(['--harness', 'claude', '--agy']).error).toContain(
+      '--agy conflicts with --harness claude',
+    );
+    expect(parseArgs(['--agy', 'claude']).error).toContain(
+      '--agy conflicts with the claude subcommand',
+    );
+    expect(parseArgs(['codex', '--agy']).error).toContain(
+      '--agy conflicts with the codex subcommand',
+    );
+    expect(parseArgs(['agy', '--agy']).error).toBeUndefined();
+    expect(parseArgs(['agy', '--harness', 'agy']).error).toBeUndefined();
+    expect(parseArgs(['--agy', '--harness', 'agy']).error).toBeUndefined();
+  });
+
+  test('`--agy` after `--` is treated as a passthrough token, not a remi switch', () => {
+    const r = parseArgs(['claude', '--', '--agy']);
+    expect(r.subcommand).toBe('claude');
+    expect(r.harness).toBeUndefined();
+    expect(r.explicitArgs).toEqual(['--agy']);
   });
 });

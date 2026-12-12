@@ -8,6 +8,10 @@ struct RemiPhoneApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var notifications = NativeRelayNotifications.shared
 
+    init() {
+        PhoneBackgroundSuspensionCoordinator.install(on: NativeRelayNotifications.shared)
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -28,6 +32,7 @@ struct RemiPhoneApp: App {
             }
             .task {
                 PhoneNotificationCoordinator.shareSoundsPreference()
+                PhoneBackgroundSuspensionCoordinator.install(on: notifications)
                 if scenePhase == .active { notifications.activate() }
             }
             .onChange(of: scenePhase) { _, phase in

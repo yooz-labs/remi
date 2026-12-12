@@ -7,7 +7,7 @@
     {
       "id": "default",
       "label": "Default sign-in",
-      "harnesses": ["claude", "codex"]
+      "harnesses": ["claude", "codex", "agy"]
     }
   ]
 }

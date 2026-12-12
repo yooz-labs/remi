@@ -80,7 +80,8 @@ const RESUME_INTO_WORKTREE_TEXT =
   'A resumed session cannot start in a new worktree; the request was not started.';
 
 /**
- * Whether the validated arguments resume a session (Claude's `--resume`/`-r`, Codex's `resume`).
+ * Whether the validated arguments resume a session (Claude's `--resume`/`-r`, Codex's `resume`,
+ * or Antigravity's `--conversation`/`--resume`/`-r`).
  * A resume belongs to the directory it ran in; sending it into a new worktree would start it
  * somewhere it never was (#1270 review), so such a request is refused.
  */
@@ -89,7 +90,15 @@ function resumes(spawnArgs: readonly string[]): boolean {
   if (at < 0) return false;
   return spawnArgs
     .slice(at + 1)
-    .some((a) => a === '--resume' || a === '-r' || a === 'resume' || a.startsWith('--resume='));
+    .some(
+      (a) =>
+        a === '--resume' ||
+        a === '-r' ||
+        a === 'resume' ||
+        a === '--conversation' ||
+        a.startsWith('--resume=') ||
+        a.startsWith('--conversation='),
+    );
 }
 
 const DIRECTORY_MISMATCH_TEXT =
@@ -409,7 +418,11 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       }
       const configured = 'entries' in profiles ? profiles.entries[chosen] : undefined;
       const harness = isHarnessId(extra?.harness) ? extra.harness : 'claude';
-      if (chosen !== 'default' && configured && (harness === 'opencode' || !configured[harness]))
+      if (
+        chosen !== 'default' &&
+        configured &&
+        (harness === 'opencode' || harness === 'agy' || !configured[harness])
+      )
         return { ok: false, error: 'This profile does not configure that harness.' };
       if (workspaceRequest.workspace?.worktree !== undefined && resumes(request.spawnArgs)) {
         log('Session start refused: a resume into a new worktree; nothing spawned');

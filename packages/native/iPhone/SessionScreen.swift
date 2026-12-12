@@ -802,7 +802,11 @@ private struct SessionIdentityHeader: View {
 
         layout {
             VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
-                SessionLocation(machineName: machineName, project: project, harness: harness)
+                SessionLocation(
+                    machineName: machineName,
+                    project: project,
+                    harness: RemiHarnessDisplay.name(harness)
+                )
                 if let profile {
                     RemiSessionProfileHeader(badge: profile)
                         .foregroundStyle(.secondary)

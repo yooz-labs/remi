@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import RemiKit
 
@@ -124,6 +125,133 @@ import Testing
         #expect(!draft.canCreate)
         #expect(draft.submission == nil)
         #expect(draft.destinationSummary == "Branch required for new worktree")
+    }
+
+    @Test func agyHarnessDisplaysAntigravityAndSubmitsSelectedHarness() throws {
+        #expect(NewSessionDraft.harnessName("claude") == "Claude Code")
+        #expect(NewSessionDraft.harnessName("codex") == "Codex")
+        #expect(NewSessionDraft.harnessName("agy") == "Antigravity")
+
+        var studio = MachineState(
+            endpoint: MachineEndpoint(host: "studio", port: 18765),
+            displayName: "Studio"
+        )
+        studio.harnesses = ["claude", "codex", "agy"]
+        let draft = NewSessionDraft(
+            machines: [studio],
+            recentRepositoriesByMachine: [
+                studio.id: [RecentRepository(repository: "/src/remi", name: "remi", lastUsedAt: "now")],
+            ]
+        )
+        #expect(draft.availableHarnesses == ["claude", "codex", "agy"])
+        draft.harness = "agy"
+        let submission = try #require(draft.submission)
+        #expect(submission.harness == "agy")
+    }
+
+    @Test func agyOnlyMachineInitializesToAgyAndSwitchingAwayRepairsHarness() throws {
+        var agyOnly = MachineState(
+            endpoint: MachineEndpoint(host: "agy-box", port: 18765),
+            displayName: "AgyBox"
+        )
+        agyOnly.harnesses = ["agy"]
+
+        var claudeOnly = MachineState(
+            endpoint: MachineEndpoint(host: "claude-box", port: 18765),
+            displayName: "ClaudeBox"
+        )
+        claudeOnly.harnesses = ["claude"]
+
+        var codexOnly = MachineState(
+            endpoint: MachineEndpoint(host: "codex-box", port: 18765),
+            displayName: "CodexBox"
+        )
+        codexOnly.harnesses = ["codex"]
+
+        let draft = NewSessionDraft(
+            machines: [agyOnly, claudeOnly, codexOnly],
+            recentRepositoriesByMachine: [
+                agyOnly.id: [RecentRepository(repository: "/src/agy", name: "agy", lastUsedAt: "now")],
+                claudeOnly.id: [RecentRepository(repository: "/src/claude", name: "claude", lastUsedAt: "now")],
+                codexOnly.id: [RecentRepository(repository: "/src/codex", name: "codex", lastUsedAt: "now")],
+            ]
+        )
+
+        #expect(draft.availableHarnesses == ["agy"])
+        #expect(draft.harness == "agy")
+        let agySubmission = try #require(draft.submission)
+        #expect(agySubmission.harness == "agy")
+
+        // Switching to a machine without agy repairs the selected harness to its default.
+        draft.machineID = claudeOnly.id
+        #expect(draft.availableHarnesses == ["claude"])
+        #expect(draft.harness == "claude")
+        let claudeSubmission = try #require(draft.submission)
+        #expect(claudeSubmission.harness == "claude")
+
+        // Switching back to agy, choosing agy, then switching to codex-only repairs to codex.
+        draft.machineID = agyOnly.id
+        #expect(draft.harness == "agy")
+        draft.machineID = codexOnly.id
+        #expect(draft.availableHarnesses == ["codex"])
+        #expect(draft.harness == "codex")
+    }
+
+    @Test func agyProfileReasonUsesAnAntigravityGrammar() throws {
+        let draft = makeDraft()
+        draft.harness = "agy"
+
+        let route = AccountProfileRoute(
+            machineID: draft.machineID,
+            endpoint: MachineEndpoint(host: "studio", port: 18765),
+            lifetime: UUID(),
+            generation: UUID(),
+            admission: UUID()
+        )
+        let ticket = AccountProfileLookupTicket(
+            requestID: "req-agy",
+            route: route,
+            directory: "/src/remi"
+        )
+
+        let claudeOnlyResponse = try JSONDecoder().decode(
+            SessionProfilesResponseMessage.self,
+            from: FixtureConformanceTests.edited(
+                "session_profiles_response",
+                [
+                    "requestId": "req-agy",
+                    "profiles": [["id": "work", "label": "Work", "harnesses": ["claude"]]],
+                    "default": ["id": "work", "source": "folder"],
+                ]
+            )
+        )
+        draft.profileLookup = .ready(ticket, claudeOnlyResponse)
+        draft.selectedProfileID = nil
+        #expect(
+            draft.profileReason
+                == "No profile this machine offers can start an Antigravity session here."
+        )
+
+        let mappedClaudeDefaultResponse = try JSONDecoder().decode(
+            SessionProfilesResponseMessage.self,
+            from: FixtureConformanceTests.edited(
+                "session_profiles_response",
+                [
+                    "requestId": "req-agy",
+                    "profiles": [
+                        ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex", "agy"]],
+                        ["id": "work", "label": "Work", "harnesses": ["claude"]],
+                    ],
+                    "default": ["id": "work", "source": "folder"],
+                ]
+            )
+        )
+        draft.profileLookup = .ready(ticket, mappedClaudeDefaultResponse)
+        draft.selectedProfileID = nil
+        #expect(
+            draft.profileReason
+                == "This folder's profile cannot start an Antigravity session here. Choose a profile."
+        )
     }
 
     private func makeDraft(

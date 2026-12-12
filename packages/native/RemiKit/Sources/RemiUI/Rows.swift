@@ -5,6 +5,10 @@ public struct RemiSessionRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let session: RemiSessionSummary
 
+    var harnessLabel: String {
+        RemiHarnessDisplay.name(session.harness)
+    }
+
     public init(session: RemiSessionSummary) { self.session = session }
 
     public var body: some View {
@@ -40,7 +44,7 @@ public struct RemiSessionRow: View {
                 }
 
                 HStack {
-                    Text(session.harness).font(.caption2.weight(.semibold)).textCase(.uppercase)
+                    Text(harnessLabel).font(.caption2.weight(.semibold)).textCase(.uppercase)
                     if session.canResume {
                         Text(storedSessionLabel)
                             .font(.caption2.weight(.semibold))

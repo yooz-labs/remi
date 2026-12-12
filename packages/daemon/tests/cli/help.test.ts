@@ -300,9 +300,23 @@ describe('the codex help (#1177)', () => {
   });
 
   test('every subcommand still has a help entry', () => {
-    for (const command of ['codex', 'new', 'ls', 'serve']) {
+    for (const command of ['codex', 'agy', 'new', 'ls', 'serve']) {
       expect(formatCommandHelp(command)).not.toContain('No help available');
     }
+  });
+
+  test('agy help and --harness options document Antigravity accurately', () => {
+    const agyHelp = plain(formatCommandHelp('agy'));
+    expect(agyHelp).toContain('remi agy');
+    expect(agyHelp).toContain('remi --agy');
+    expect(agyHelp).toContain('remi agy -r <id>');
+    expect(agyHelp).toContain('.agents/hooks.json');
+
+    const newHelp = plain(formatCommandHelp('new'));
+    expect(newHelp).toContain('claude, codex, or agy');
+
+    const globalHelp = plain(formatHelp('0.0.0'));
+    expect(globalHelp).toContain('claude, codex, or agy');
   });
 });
 

@@ -2,11 +2,13 @@ import { describe, expect, test } from 'bun:test';
 import { generateId, now } from '@remi/shared';
 import type { SessionProfilesResponseMessage } from '@remi/shared/protocol.ts';
 import {
-  PROFILE_CONNECTION_CLOSED,
   PROFILE_CHOOSE_REQUIRED,
+  PROFILE_CONNECTION_CLOSED,
   canStartCreate,
   createInitialProfileSheetState,
+  offeredDefaultProfileId,
   profileSheetReducer,
+  selectableProfileIds,
 } from '../../src/lib/profile-sheet-state';
 import type { ProfileSheetState } from '../../src/lib/profile-sheet-state';
 
@@ -288,5 +290,54 @@ describe('profile sheet state', () => {
     });
     expect(disconnected.create).toEqual({ status: 'idle' });
     expect(disconnected.createError).toBe(PROFILE_CONNECTION_CLOSED);
+  });
+
+  test('parameterizes selectable profiles and reconciles selection when switching harness to agy', () => {
+    const requestId = generateId();
+    const reply: SessionProfilesResponseMessage = {
+      type: 'session_profiles_response',
+      id: generateId(),
+      timestamp: now(),
+      requestId,
+      profiles: [
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
+        { id: 'work', label: 'Work', harnesses: ['claude'] },
+      ],
+      default: { id: 'work', source: 'folder' },
+    };
+    expect(selectableProfileIds(reply, 'agy')).toEqual(['default']);
+    expect(offeredDefaultProfileId(reply, 'agy')).toBeNull();
+    expect(offeredDefaultProfileId(reply, 'claude')).toBe('work');
+
+    let state = createInitialProfileSheetState(true, 'claude');
+    state = profileSheetReducer(state, { type: 'directory-selected', directory: '/tmp/project' });
+    state = profileSheetReducer(state, {
+      type: 'lookup-started',
+      directory: '/tmp/project',
+      requestId,
+      connectionId: 'machine:19200',
+    });
+    state = profileSheetReducer(state, { type: 'lookup-response', response: reply });
+    expect(state.selectedProfile).toBe('work');
+
+    // Switching to agy clears incompatible Claude-only 'work' selection.
+    const agyState = profileSheetReducer(state, { type: 'harness-selected', harness: 'agy' });
+    expect(agyState.selectedHarness).toBe('agy');
+    expect(agyState.selectedProfile).toBeNull();
+
+    const agyPicked = profileSheetReducer(agyState, {
+      type: 'profile-selected',
+      profileId: 'default',
+    });
+    expect(agyPicked.selectedProfile).toBe('default');
+    expect(canStartCreate(agyPicked, '/tmp/project', 'default')).toBe(true);
+    expect(canStartCreate(agyPicked, '/tmp/project', 'work')).toBe(false);
+
+    // Switching back to Claude keeps 'default' since it is also offered for Claude.
+    const backToClaude = profileSheetReducer(agyPicked, {
+      type: 'harness-selected',
+      harness: 'claude',
+    });
+    expect(backToClaude.selectedProfile).toBe('default');
   });
 });

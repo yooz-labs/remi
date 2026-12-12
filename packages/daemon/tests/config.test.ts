@@ -30,7 +30,7 @@ describe('configured CLI harness (#1473)', () => {
   });
 
   test('exact choices load from owned TOML and survive unrelated environment overrides', () => {
-    for (const harness of ['claude', 'codex'] as const) {
+    for (const harness of ['claude', 'codex', 'agy'] as const) {
       fs.writeFileSync(TEST_CONFIG, `[harness]\ndefault = "${harness}"\n`);
       const config = loadConfig(TEST_CONFIG);
       expect(config.harness.default).toBe(harness);
