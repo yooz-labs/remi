@@ -82,7 +82,11 @@ import type {
   HarnessSession,
 } from '../types.ts';
 import { createAccountUsage } from './account-usage.ts';
-import { AppServerClient, type AppServerClientOptions } from './app-server-client.ts';
+import {
+  AppServerClient,
+  type AppServerClientOptions,
+  AppServerRpcError,
+} from './app-server-client.ts';
 import { parseResolved } from './approval-cards.ts';
 import { CodexAsyncQuestions } from './async-questions.ts';
 import { localAttachCommand } from './attach-hint.ts';
@@ -760,6 +764,13 @@ export function createCodexSession(
       sessionStore: deps.sessionStore,
       liveSessionsRegistry: deps.liveSessionsRegistry,
       outputSink: startupSink,
+      onConsumerEnded: () => {
+        activeCompaction?.settle({
+          outcome: 'failed',
+          code: 'unavailable',
+          reason: 'Session exited before compaction completed.',
+        });
+      },
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
@@ -860,12 +871,20 @@ export function createCodexSession(
       activeCompaction = waiter;
       try {
         await client.request('thread/compact/start', { threadId: targetThreadId });
-      } catch {
+      } catch (error) {
+        if (settled) return waiterPromise;
         waiter.cancel();
+        if (error instanceof AppServerRpcError) {
+          return {
+            outcome: 'failed',
+            code: 'rejected',
+            reason: 'Codex rejected the compaction request.',
+          };
+        }
         return {
           outcome: 'failed',
-          code: 'rejected',
-          reason: 'Codex rejected the compaction request.',
+          code: 'unavailable',
+          reason: 'Codex app-server disconnected or timed out during compaction.',
         };
       }
       if (!settled) {

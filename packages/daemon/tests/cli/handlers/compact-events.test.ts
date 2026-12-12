@@ -17,12 +17,16 @@ import {
   type UUID,
   createCompactRequest,
   createHello,
+  createIdentity,
   deserialize,
   generateId,
   serialize,
+  unlockIdentity,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../../../src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../../src/api/message-api.ts';
+import { Authenticator } from '../../../src/auth/authenticator.ts';
+import { IdentityStore } from '../../../src/auth/identity-store.ts';
 import { createCompactEventHandlers } from '../../../src/cli/handlers/compact-events.ts';
 import type { PromptUp } from '../../../src/cli/handlers/prompt-up.ts';
 import type {
@@ -32,6 +36,7 @@ import type {
   HarnessSession,
 } from '../../../src/harness/types.ts';
 import { hasClaudeLimitWait } from '../../../src/profiles/claude-limit-wait.ts';
+import { readProfileLimitWait } from '../../../src/profiles/session-usage.ts';
 import { UsageStore } from '../../../src/profiles/usage-store.ts';
 import { PTYSession } from '../../../src/pty/index.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
@@ -241,22 +246,62 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
     expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
   });
 
-  test('refuses prompt_up when decisions.hasMainHold or currentQuestions is non-empty', async () => {
-    const sent: ProtocolMessage[] = [];
-    const handlers = createCompactEventHandlers({
+  test('refuses prompt_up when decisions.hasMainHold, hasOpenHookPrompt, or currentQuestions is non-empty', async () => {
+    const sentHold: ProtocolMessage[] = [];
+    const holdHandlers = createCompactEventHandlers({
       sessionRegistry: registry,
       bindingStore,
       harnessSessionFor: () =>
         makeHarnessSession({ decisions: idleDecisions({ hasMainHold: () => true }) }),
-      send: (_connectionId, message) => sent.push(message),
+      send: (_connectionId, message) => sentHold.push(message),
     });
-
-    await handlers.onCompactRequest(connId, sessionId, generateId());
-    expect(sent[0]).toMatchObject({
+    await holdHandlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sentHold[0]).toMatchObject({
       type: 'compact_result',
       outcome: 'refused',
       code: 'prompt_up',
     });
+
+    const sentOpen: ProtocolMessage[] = [];
+    const openHandlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () =>
+        makeHarnessSession({ decisions: idleDecisions({ hasOpenHookPrompt: () => true }) }),
+      send: (_connectionId, message) => sentOpen.push(message),
+    });
+    await openHandlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sentOpen[0]).toMatchObject({
+      type: 'compact_result',
+      outcome: 'refused',
+      code: 'prompt_up',
+    });
+
+    registry.addQuestion(
+      sessionId,
+      {
+        id: generateId(),
+        text: 'Allow Bash?',
+        options: [{ label: 'Yes', value: 'y', isRecommended: true, isYes: true, isNo: false }],
+        allowsFreeText: false,
+        isAnswered: false,
+      },
+      'permission_request',
+    );
+    const sentQuestion: ProtocolMessage[] = [];
+    const questionHandlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () => makeHarnessSession(),
+      send: (_connectionId, message) => sentQuestion.push(message),
+    });
+    await questionHandlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sentQuestion[0]).toMatchObject({
+      type: 'compact_result',
+      outcome: 'refused',
+      code: 'prompt_up',
+    });
+
     await sleep(50);
     expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
   });
@@ -289,6 +334,44 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       code: 'limit_wait',
     });
 
+    // Claude wait.json on disk via readProfileLimitWait
+    const waitHome = path.join(tmpDir, 'remi-wait-home');
+    const waitSessionDir = path.join(waitHome, 'profile-usage', 'sessions', sessionId);
+    fs.mkdirSync(waitSessionDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.join(waitHome, 'profile-usage'), 0o700);
+    fs.chmodSync(path.join(waitHome, 'profile-usage', 'sessions'), 0o700);
+    fs.writeFileSync(
+      path.join(waitSessionDir, 'owner.json'),
+      JSON.stringify({ version: 1, harness: 'claude', profile: 'default', owner: 'owner-1' }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(waitSessionDir, 'wait.json'),
+      JSON.stringify({
+        version: 1,
+        owner: 'owner-1',
+        binding: claudeId,
+        since: Date.now(),
+      }),
+      { mode: 0o600 },
+    );
+    expect(readProfileLimitWait(waitHome, sessionId, 'default', claudeId)).toBeDefined();
+    const sentWaitFile: ProtocolMessage[] = [];
+    const waitFileHandlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () => makeHarnessSession(),
+      isLimitWait: () =>
+        readProfileLimitWait(waitHome, sessionId, 'default', claudeId) !== undefined,
+      send: (_connectionId, message) => sentWaitFile.push(message),
+    });
+    await waitFileHandlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sentWaitFile[0]).toMatchObject({
+      type: 'compact_result',
+      outcome: 'refused',
+      code: 'limit_wait',
+    });
+
     // Codex UsageStore with ordinaryUsageAllowed: false
     const usageDir = path.join(tmpDir, 'remi-usage');
     fs.mkdirSync(usageDir, { recursive: true });
@@ -301,7 +384,6 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       undefined,
       {
         ordinaryUsageAllowed: { value: false, observedAt: Date.now() },
-        rateLimitReachedType: { value: 'rate_limit_reached', observedAt: Date.now() },
       },
       () => true,
     );
@@ -321,6 +403,42 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
     });
     await codexHandlers.onCompactRequest(connId, sessionId, generateId());
     expect(sentCodex[0]).toMatchObject({
+      type: 'compact_result',
+      outcome: 'refused',
+      code: 'limit_wait',
+    });
+
+    // Codex UsageStore with rateLimitReachedType alone (ordinaryUsageAllowed unset/true)
+    const usageDir2 = path.join(tmpDir, 'remi-usage-2');
+    fs.mkdirSync(usageDir2, { recursive: true });
+    const usageStore2 = new UsageStore(usageDir2);
+    const gen2 = usageStore2.read('default').codexGeneration;
+    usageStore2.mergeCodexRead(
+      'default',
+      gen2,
+      Date.now(),
+      undefined,
+      {
+        ordinaryUsageAllowed: { value: true, observedAt: Date.now() },
+        rateLimitReachedType: { value: 'rate_limit_reached', observedAt: Date.now() },
+      },
+      () => true,
+    );
+    const sentCodexRateLimit: ProtocolMessage[] = [];
+    const codexRateLimitHandlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () => makeHarnessSession(),
+      isLimitWait: () => {
+        const obs = usageStore2.readForProfile('default', {}).codex.observation;
+        return (
+          obs?.ordinaryUsageAllowed?.value === false || obs?.rateLimitReachedType?.value != null
+        );
+      },
+      send: (_connectionId, message) => sentCodexRateLimit.push(message),
+    });
+    await codexRateLimitHandlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sentCodexRateLimit[0]).toMatchObject({
       type: 'compact_result',
       outcome: 'refused',
       code: 'limit_wait',
@@ -429,7 +547,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
     expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
   });
 
-  test('refuses multiline instructions with rejected and writes zero bytes', async () => {
+  test('refuses multiline, tab, and C1 control instructions with rejected and writes zero bytes', async () => {
     const sent: ProtocolMessage[] = [];
     const handlers = createCompactEventHandlers({
       sessionRegistry: registry,
@@ -438,26 +556,47 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       send: (_connectionId, message) => sent.push(message),
     });
 
-    await handlers.onCompactRequest(connId, sessionId, generateId(), 'line1\nrm -rf /');
-    expect(sent[0]).toMatchObject({
-      type: 'compact_result',
-      outcome: 'refused',
-      code: 'rejected',
-    });
+    for (const bad of ['line1\nrm -rf /', 'tab\there', 'c1\u0085ctrl', 'ls\u2028sep']) {
+      await handlers.onCompactRequest(connId, sessionId, generateId(), bad);
+    }
+    expect(sent).toHaveLength(4);
+    for (const msg of sent) {
+      expect(msg).toMatchObject({
+        type: 'compact_result',
+        outcome: 'refused',
+        code: 'rejected',
+      });
+    }
     await sleep(50);
     expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
   });
 
-  test('connection.ts routes query connections to refused/not_attached and hub (no handler) to UNKNOWN_MESSAGE', async () => {
+  test('connection.ts routes query, hub, and unauthenticated sockets correctly', async () => {
     const sessionPort = await reserveRange(1, 50, '127.0.0.1');
     const hubPort = await reserveRange(1, 50, '127.0.0.1');
+    const authPort = await reserveRange(1, 50, '127.0.0.1');
     const sessionAdapter = new WebSocketAdapter(
       { port: sessionPort, host: '127.0.0.1' },
       { onCompactRequest: async () => {} },
     );
     const hubAdapter = new WebSocketAdapter({ port: hubPort, host: '127.0.0.1' }, {});
+    const authDir = path.join(tmpDir, 'auth-store');
+    fs.mkdirSync(authDir, { recursive: true });
+    const daemonIdentity = await unlockIdentity(await createIdentity());
+    const authAdapter = new WebSocketAdapter(
+      {
+        port: authPort,
+        host: '127.0.0.1',
+        authenticator: new Authenticator({
+          identity: daemonIdentity,
+          identityStore: new IdentityStore(authDir),
+        }),
+      },
+      { onCompactRequest: async () => {} },
+    );
     await sessionAdapter.start();
     await hubAdapter.start();
+    await authAdapter.start();
 
     try {
       // 1. Query connection on a session daemon -> compact_result refused/not_attached
@@ -507,9 +646,29 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
         code: 'UNKNOWN_MESSAGE',
       });
       hubWs.close();
+
+      // 3. Unauthenticated connection on an auth-enabled adapter -> AUTH_REQUIRED
+      const authMsgs: ProtocolMessage[] = [];
+      const authWs = new WebSocket(`ws://127.0.0.1:${authPort}/ws`);
+      await new Promise<void>((resolve, reject) => {
+        authWs.onopen = () => resolve();
+        authWs.onerror = reject;
+      });
+      authWs.onmessage = (e) => {
+        const msg = deserialize(String(e.data));
+        if (msg) authMsgs.push(msg);
+      };
+      await waitFor(() => authMsgs.some((m) => m.type === 'auth_challenge'), 'auth_challenge');
+      authWs.send(serialize(createCompactRequest(sessionId)));
+      await waitFor(() => authMsgs.some((m) => m.type === 'error'), 'auth error');
+      expect(authMsgs.find((m) => m.type === 'error')).toMatchObject({
+        code: 'AUTH_REQUIRED',
+      });
+      authWs.close();
     } finally {
       await sessionAdapter.stop();
       await hubAdapter.stop();
+      await authAdapter.stop();
     }
   });
 });

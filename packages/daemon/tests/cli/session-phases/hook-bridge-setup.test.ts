@@ -5413,6 +5413,25 @@ describe('setupHookBridge', () => {
         expect(await foreignResp.json()).toEqual({});
         expect(received).toEqual([]);
 
+        // Subagent PostCompact (agent_id present) should be ignored and still get fast 200 {}.
+        const subagentResp = await fetch(`http://127.0.0.1:${port}/hooks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: claudeID,
+            agent_id: 'subagent-1',
+            transcript_path: path.join(tmpDir, `${claudeID}.jsonl`),
+            cwd: tmpDir,
+            hook_event_name: 'PostCompact',
+            permission_mode: 'default',
+            trigger: 'manual',
+            compact_summary: 'subagent summary',
+          }),
+        });
+        expect(subagentResp.status).toBe(200);
+        expect(await subagentResp.json()).toEqual({});
+        expect(received).toEqual([]);
+
         // Matching session is admitted and delivers compactSummary without blocking.
         const start = performance.now();
         const matchResp = await fetch(`http://127.0.0.1:${port}/hooks`, {

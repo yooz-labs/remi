@@ -291,4 +291,129 @@ describe('Claude session compaction integration (#1751)', () => {
     expect(typed).toContain('/compact');
     expect(typed).not.toContain('\x1b');
   }, 20000);
+
+  test('bounds >32 KiB compact_summary and escapes unsafe control/bidi text', async () => {
+    const { sessionId, claudeId, connectClient } = await bootRig(5000);
+    const requester = await connectClient();
+
+    const req = createCompactRequest(sessionId);
+    requester.ws.send(serialize(req));
+    await waitFor(
+      () => fs.readFileSync(stdinLogPath, 'utf8').includes('/compact'),
+      'fake claude stdin to receive /compact',
+    );
+
+    const hugeUnsafe = `\x1b[31m\u202e${'X'.repeat(40 * 1024)}`;
+    await fetch(`http://127.0.0.1:${hookPort}/hooks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: claudeId,
+        transcript_path: path.join(workDir, `${claudeId}.jsonl`),
+        cwd: workDir,
+        hook_event_name: 'PostCompact',
+        permission_mode: 'default',
+        trigger: 'manual',
+        compact_summary: hugeUnsafe,
+      }),
+    });
+
+    await waitFor(
+      () => requester.received.some((m) => m.type === 'compact_result' && m.requestId === req.id),
+      'bounded summary result',
+    );
+    const result = requester.received.find(
+      (m): m is CompactResultMessage => m.type === 'compact_result' && m.requestId === req.id,
+    );
+    expect(result?.outcome).toBe('completed');
+    expect(result?.summary).toBeDefined();
+    expect(result?.summary?.length ?? 0).toBeLessThanOrEqual(32 * 1024);
+    expect(result?.summary).toContain('\\u001B');
+    expect(result?.summary).toContain('\\u202E');
+    expect(result?.summary).not.toContain('\x1b');
+    expect(result?.summary).not.toContain('\u202e');
+  }, 20000);
+
+  test('refuses turn_running on real ClaudeSession and writes zero bytes to PTY', async () => {
+    const { sessionId, connectClient } = await bootRig(5000);
+    registry.updateStatus(sessionId, 'thinking');
+    const requester = await connectClient();
+
+    const req = createCompactRequest(sessionId);
+    requester.ws.send(serialize(req));
+
+    await waitFor(
+      () => requester.received.some((m) => m.type === 'compact_result' && m.requestId === req.id),
+      'turn_running refusal',
+    );
+    const result = requester.received.find(
+      (m): m is CompactResultMessage => m.type === 'compact_result' && m.requestId === req.id,
+    );
+    expect(result).toMatchObject({
+      requestId: req.id,
+      sessionId,
+      outcome: 'refused',
+      code: 'turn_running',
+    });
+    await sleep(60);
+    expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+  }, 20000);
+
+  test('settles promptly as failed/unavailable on dispose() while compaction is in flight', async () => {
+    const { sessionId, connectClient } = await bootRig(60_000);
+    const requester = await connectClient();
+
+    const req = createCompactRequest(sessionId);
+    requester.ws.send(serialize(req));
+    await waitFor(
+      () => fs.readFileSync(stdinLogPath, 'utf8').includes('/compact'),
+      'fake claude stdin to receive /compact',
+    );
+
+    const t0 = performance.now();
+    session?.dispose();
+    await waitFor(
+      () => requester.received.some((m) => m.type === 'compact_result' && m.requestId === req.id),
+      'dispose settlement',
+    );
+    expect(performance.now() - t0).toBeLessThan(2000);
+    const result = requester.received.find(
+      (m): m is CompactResultMessage => m.type === 'compact_result' && m.requestId === req.id,
+    );
+    expect(result).toMatchObject({
+      requestId: req.id,
+      sessionId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 20000);
+
+  test('settles promptly as failed/unavailable on PTY exit while compaction is in flight', async () => {
+    const { sessionId, connectClient } = await bootRig(60_000);
+    const requester = await connectClient();
+
+    const req = createCompactRequest(sessionId);
+    requester.ws.send(serialize(req));
+    await waitFor(
+      () => fs.readFileSync(stdinLogPath, 'utf8').includes('/compact'),
+      'fake claude stdin to receive /compact',
+    );
+
+    const t0 = performance.now();
+    session?.pty.signal('SIGKILL');
+    await waitFor(
+      () => requester.received.some((m) => m.type === 'compact_result' && m.requestId === req.id),
+      'PTY exit settlement',
+    );
+    expect(performance.now() - t0).toBeLessThan(2000);
+    const result = requester.received.find(
+      (m): m is CompactResultMessage => m.type === 'compact_result' && m.requestId === req.id,
+    );
+    expect(result).toMatchObject({
+      requestId: req.id,
+      sessionId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 20000);
 });

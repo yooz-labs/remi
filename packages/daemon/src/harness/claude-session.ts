@@ -591,7 +591,7 @@ export async function createClaudeSession(
                 reason: 'Compaction instructions must be a single line.',
               };
             }
-            if (/[\x00-\x1f\x7f]/.test(request.instructions)) {
+            if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(request.instructions)) {
               return {
                 outcome: 'refused',
                 code: 'rejected',
@@ -637,6 +637,7 @@ export async function createClaudeSession(
           let enteredTextPhase = false;
           try {
             await ptySession.submitInput(command, (phase) => {
+              if (settled) return false;
               if (disposed || !ptySession.isRunning) {
                 guardRefusal = {
                   code: 'unavailable',
@@ -653,6 +654,7 @@ export async function createClaudeSession(
               return true;
             });
           } catch {
+            if (settled) return waiterPromise;
             waiter.cancel();
             return {
               outcome: 'failed',
@@ -668,9 +670,12 @@ export async function createClaudeSession(
             return {
               outcome: 'refused',
               ...(refused.code !== undefined && { code: refused.code }),
-              reason: refused.reason,
+              reason: enteredTextPhase
+                ? `${refused.reason} Some /compact text may remain in the terminal; check it before retrying.`
+                : refused.reason,
             };
           }
+          if (settled) return waiterPromise;
           if (!settled) {
             const timeoutMs =
               request.timeoutMs ?? deps.compactTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;

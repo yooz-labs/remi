@@ -3610,6 +3610,15 @@ let sharedEvents = {
       harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
       ...promptUpWiring,
       isLimitWait: (sessionId) => {
+        const readProfileId = (): string => {
+          if (profileMetadata?.profile) return profileMetadata.profile;
+          try {
+            return sessionStore.findByRemiSessionId(sessionId)?.profile ?? 'default';
+          } catch (error) {
+            logUsageFailure(error);
+            return 'default';
+          }
+        };
         if (harnessId === 'claude') {
           const context = terminalCaptureHost.contextFor(sessionId);
           const frame = context?.borrow() ?? null;
@@ -3620,33 +3629,33 @@ let sharedEvents = {
               frame.release();
             }
           }
+          const profile = readProfileId();
           try {
-            const record = sessionStore.findByRemiSessionId(sessionId);
             const binding =
               bindingStore.getIdentity(sessionId)?.harnessSessionId ??
               bindingStore.get(sessionId)?.claudeSessionId;
-            if (binding) {
-              const profile = record?.profile ?? 'default';
-              if (currentProfileLimitWait(sessionId, profile, binding) !== undefined) return true;
+            if (binding && currentProfileLimitWait(sessionId, profile, binding) !== undefined) {
+              return true;
             }
-          } catch {
-            // Fall through if profile wait metadata cannot be read.
+          } catch (error) {
+            logUsageFailure(error);
           }
           return false;
         }
         if (harnessId === 'codex') {
+          const profile = readProfileId();
           try {
-            const record = sessionStore.findByRemiSessionId(sessionId);
-            const profile = record?.profile ?? 'default';
-            const codex = getProfileUsageStore().readForProfile(profile, {}).codex.observation;
+            const codex = getProfileUsageStore().readForProfile(profile, {
+              ...(selectedProfile?.codex?.expects && { codex: selectedProfile.codex.expects }),
+            }).codex.observation;
             if (
               codex?.ordinaryUsageAllowed?.value === false ||
               codex?.rateLimitReachedType?.value != null
             ) {
               return true;
             }
-          } catch {
-            // Fall through if usage store cannot be read.
+          } catch (error) {
+            logUsageFailure(error);
           }
         }
         return false;

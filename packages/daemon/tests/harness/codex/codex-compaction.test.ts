@@ -415,4 +415,84 @@ describe('Codex session compaction (#1751)', () => {
       code: 'rejected',
     });
   }, 15000);
+
+  test('settles promptly as failed/unavailable on dispose() while compaction is in flight', async () => {
+    const { session, sessionId, connId, compactCalls, sent, handlers } = await bootCodex({
+      compactTimeoutMs: 60_000,
+    });
+    const reqId = generateId();
+    const pending = handlers.onCompactRequest(connId, sessionId, reqId);
+    await until(() => compactCalls.length === 1, 'thread/compact/start RPC');
+
+    const t0 = performance.now();
+    session.dispose();
+    await pending;
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(sent[0]?.message).toMatchObject({
+      requestId: reqId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 15000);
+
+  test('settles promptly as failed/unavailable on PTY exit while compaction is in flight', async () => {
+    const { session, sessionId, connId, compactCalls, sent, handlers } = await bootCodex({
+      compactTimeoutMs: 60_000,
+    });
+    const reqId = generateId();
+    const pending = handlers.onCompactRequest(connId, sessionId, reqId);
+    await until(() => compactCalls.length === 1, 'thread/compact/start RPC');
+
+    const t0 = performance.now();
+    session.pty.signal('SIGKILL');
+    await pending;
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(sent[0]?.message).toMatchObject({
+      requestId: reqId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 15000);
+
+  test('settles promptly as failed/unavailable on Codex thread rotation while compaction is in flight', async () => {
+    const { server, sessionId, connId, compactCalls, sent, handlers } = await bootCodex({
+      compactTimeoutMs: 60_000,
+    });
+    const reqId = generateId();
+    const pending = handlers.onCompactRequest(connId, sessionId, reqId);
+    await until(() => compactCalls.length === 1, 'thread/compact/start RPC');
+
+    const rotatedThreadId = '019a0000-0000-7000-8000-000000000055';
+    const t0 = performance.now();
+    server.emit(
+      threadStartedFrame('tui', { id: rotatedThreadId, cwd: workDir, createdAtSec: nowSec() }),
+      { broadcast: true },
+    );
+    server.createRollout(rotatedThreadId);
+    await pending;
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(sent[0]?.message).toMatchObject({
+      requestId: reqId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 15000);
+
+  test('app-server disconnect during in-flight thread/compact/start settles as failed/unavailable', async () => {
+    const { server, sessionId, connId, sent, handlers } = await bootCodex({
+      compactTimeoutMs: 60_000,
+    });
+    // Hold thread/compact/start open and stop the server to trigger disconnect error.
+    server.onRequest('thread/compact/start', async () => {
+      await server.stop();
+      return new Promise(() => {});
+    });
+    const reqId = generateId();
+    await handlers.onCompactRequest(connId, sessionId, reqId);
+    expect(sent[0]?.message).toMatchObject({
+      requestId: reqId,
+      outcome: 'failed',
+      code: 'unavailable',
+    });
+  }, 15000);
 });

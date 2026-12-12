@@ -1027,7 +1027,19 @@ export class Connection {
       return;
     }
     this.sendAck(message.id, 'delivered');
-    void this.events.onCompactRequest(message.sessionId, message.id, message.instructions);
+    void Promise.resolve(
+      this.events.onCompactRequest(message.sessionId, message.id, message.instructions),
+    ).catch((err) => {
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (this.state === 'connected') {
+        this.send(
+          createCompactResult(message.id, message.sessionId, 'failed', {
+            code: 'unavailable',
+            reason: 'Compaction failed unexpectedly.',
+          }),
+        );
+      }
+    });
   }
 
   private async handleNativeAnswer(message: NativeAnswerMessage): Promise<void> {

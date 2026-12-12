@@ -695,7 +695,7 @@ export interface CompactRequestMessage {
   readonly id: UUID;
   readonly timestamp: Timestamp;
   readonly sessionId: UUID;
-  /** Optional bounded single-line instructions (at most 2000 chars); never persisted or broadcast. */
+  /** Optional bounded single-line instructions (at most 2000 chars); Claude-only (ignored by Codex), never persisted or broadcast. */
   readonly instructions?: string | undefined;
 }
 
@@ -2340,8 +2340,9 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
     if (obj['instructions'] !== undefined) {
       if (typeof obj['instructions'] !== 'string') return false;
       if (obj['instructions'].length > MAX_COMPACT_INSTRUCTIONS_LENGTH) return false;
-      // Reject NUL and non-line-break control bytes at wire parse; newlines are refused by the handler.
-      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(obj['instructions'])) return false;
+      // Reject NUL, tab, C0/C1 control bytes, and Unicode line separators at wire parse; CR/LF are refused by the handler.
+      if (/[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(obj['instructions']))
+        return false;
     }
     return true;
   }

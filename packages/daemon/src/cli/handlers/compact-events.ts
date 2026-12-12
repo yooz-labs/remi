@@ -72,138 +72,142 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
         );
       };
 
-      if (instructions !== undefined) {
-        if (instructions.length > MAX_COMPACT_INSTRUCTIONS_LENGTH) {
-          replyRefused('rejected', 'Compaction instructions exceed the 2000-character limit.');
-          return;
-        }
-        if (/[\r\n]/.test(instructions)) {
-          replyRefused('rejected', 'Compaction instructions must be a single line.');
-          return;
-        }
-        if (/[\x00-\x1f\x7f]/.test(instructions)) {
-          replyRefused(
-            'rejected',
-            'Compaction instructions contain unsupported control characters.',
-          );
-          return;
-        }
-      }
-
-      const attached = deps.sessionRegistry.getSessionForConnection(connectionId);
-      const session = deps.sessionRegistry.getSession(sessionId);
-      if (!attached || !session || attached !== session || session.sessionId !== sessionId) {
-        replyRefused('not_attached', 'This connection is not attached to the requested session.');
-        return;
-      }
-
-      const harnessSession = deps.harnessSessionFor(sessionId);
-      if (
-        !harnessSession ||
-        !harnessSession.pty.isRunning ||
-        session.pty !== harnessSession.pty ||
-        !harnessSession.compact
-      ) {
-        replyRefused('unavailable', 'Compaction is not available for this session.');
-        return;
-      }
-
-      if (inFlight.has(sessionId)) {
-        replyRefused('already_running', 'A compaction is already in progress for this session.');
-        return;
-      }
-
-      const initialBinding = readBindingId(deps.bindingStore, sessionId);
-      if (!initialBinding.ok) {
-        replyRefused('stale_binding', 'The session binding could not be verified.');
-        return;
-      }
-      const capturedBinding = initialBinding.value;
-
-      const checkPreconditions = (): CompactionGuardResult => {
-        if (
-          session.sessionId !== sessionId ||
-          deps.sessionRegistry.getSessionForConnection(connectionId) !== session ||
-          deps.sessionRegistry.getSession(sessionId) !== session ||
-          session.pty !== harnessSession.pty
-        ) {
-          return {
-            ok: false,
-            code: 'not_attached',
-            reason: 'This connection is no longer attached to the session.',
-          };
-        }
-        if (!harnessSession.pty.isRunning) {
-          return {
-            ok: false,
-            code: 'unavailable',
-            reason: 'Session is no longer running.',
-          };
-        }
-        const currentBinding = readBindingId(deps.bindingStore, sessionId);
-        if (!currentBinding.ok || currentBinding.value !== capturedBinding) {
-          return {
-            ok: false,
-            code: 'stale_binding',
-            reason: 'The session changed; compaction was not started.',
-          };
-        }
-        const prompt = deps.promptUp?.(sessionId) ?? null;
-        if (
-          prompt !== null ||
-          harnessSession.decisions.hasMainHold() ||
-          harnessSession.decisions.hasOpenHookPrompt() ||
-          session.currentQuestions.size > 0
-        ) {
-          return {
-            ok: false,
-            code: 'prompt_up',
-            reason:
-              'A prompt or approval is waiting in this session; answer or dismiss it before compacting.',
-          };
-        }
-        if (deps.isLimitWait?.(sessionId) === true) {
-          return {
-            ok: false,
-            code: 'limit_wait',
-            reason:
-              'Session is waiting on a usage limit; compaction is not available until the limit clears.',
-          };
-        }
-        if (session.currentStatus !== 'idle') {
-          return {
-            ok: false,
-            code: 'turn_running',
-            reason:
-              'A turn is currently running; wait for the session to become idle before compacting.',
-          };
-        }
-        return { ok: true };
-      };
-
-      const precheck = checkPreconditions();
-      if (!precheck.ok) {
-        replyRefused(precheck.code, precheck.reason);
-        return;
-      }
-
-      inFlight.add(sessionId);
       try {
-        const result = await harnessSession.compact(
-          {
-            ...(instructions !== undefined && { instructions }),
-            ...(deps.timeoutMs !== undefined && { timeoutMs: deps.timeoutMs }),
-          },
-          () => checkPreconditions(),
-        );
-        deps.send(
-          connectionId,
-          createCompactResult(requestId, sessionId, result.outcome, {
-            code: result.code,
-            reason: result.reason,
-            summary: result.summary,
-          }),
-        );
+        if (instructions !== undefined) {
+          if (instructions.length > MAX_COMPACT_INSTRUCTIONS_LENGTH) {
+            replyRefused('rejected', 'Compaction instructions exceed the 2000-character limit.');
+            return;
+          }
+          if (/[\r\n]/.test(instructions)) {
+            replyRefused('rejected', 'Compaction instructions must be a single line.');
+            return;
+          }
+          if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(instructions)) {
+            replyRefused(
+              'rejected',
+              'Compaction instructions contain unsupported control characters.',
+            );
+            return;
+          }
+        }
+
+        const attached = deps.sessionRegistry.getSessionForConnection(connectionId);
+        const session = deps.sessionRegistry.getSession(sessionId);
+        if (!attached || !session || attached !== session || session.sessionId !== sessionId) {
+          replyRefused('not_attached', 'This connection is not attached to the requested session.');
+          return;
+        }
+
+        const harnessSession = deps.harnessSessionFor(sessionId);
+        if (
+          !harnessSession ||
+          !harnessSession.pty.isRunning ||
+          session.pty !== harnessSession.pty ||
+          !harnessSession.compact
+        ) {
+          replyRefused('unavailable', 'Compaction is not available for this session.');
+          return;
+        }
+
+        if (inFlight.has(sessionId)) {
+          replyRefused('already_running', 'A compaction is already in progress for this session.');
+          return;
+        }
+
+        const initialBinding = readBindingId(deps.bindingStore, sessionId);
+        if (!initialBinding.ok) {
+          replyRefused('stale_binding', 'The session binding could not be verified.');
+          return;
+        }
+        const capturedBinding = initialBinding.value;
+
+        const checkPreconditions = (): CompactionGuardResult => {
+          if (
+            session.sessionId !== sessionId ||
+            deps.sessionRegistry.getSessionForConnection(connectionId) !== session ||
+            deps.sessionRegistry.getSession(sessionId) !== session ||
+            session.pty !== harnessSession.pty
+          ) {
+            return {
+              ok: false,
+              code: 'not_attached',
+              reason: 'This connection is no longer attached to the session.',
+            };
+          }
+          if (!harnessSession.pty.isRunning) {
+            return {
+              ok: false,
+              code: 'unavailable',
+              reason: 'Session is no longer running.',
+            };
+          }
+          const currentBinding = readBindingId(deps.bindingStore, sessionId);
+          if (!currentBinding.ok || currentBinding.value !== capturedBinding) {
+            return {
+              ok: false,
+              code: 'stale_binding',
+              reason: 'The session changed; compaction was not started.',
+            };
+          }
+          const prompt = deps.promptUp?.(sessionId) ?? null;
+          if (
+            prompt !== null ||
+            harnessSession.decisions.hasMainHold() ||
+            harnessSession.decisions.hasOpenHookPrompt() ||
+            session.currentQuestions.size > 0
+          ) {
+            return {
+              ok: false,
+              code: 'prompt_up',
+              reason:
+                'A prompt or approval is waiting in this session; answer or dismiss it before compacting.',
+            };
+          }
+          if (deps.isLimitWait?.(sessionId) === true) {
+            return {
+              ok: false,
+              code: 'limit_wait',
+              reason:
+                'Session is waiting on a usage limit; compaction is not available until the limit clears.',
+            };
+          }
+          if (session.currentStatus !== 'idle') {
+            return {
+              ok: false,
+              code: 'turn_running',
+              reason:
+                'A turn is currently running; wait for the session to become idle before compacting.',
+            };
+          }
+          return { ok: true };
+        };
+
+        const precheck = checkPreconditions();
+        if (!precheck.ok) {
+          replyRefused(precheck.code, precheck.reason);
+          return;
+        }
+
+        inFlight.add(sessionId);
+        try {
+          const result = await harnessSession.compact(
+            {
+              ...(instructions !== undefined && { instructions }),
+              ...(deps.timeoutMs !== undefined && { timeoutMs: deps.timeoutMs }),
+            },
+            () => checkPreconditions(),
+          );
+          deps.send(
+            connectionId,
+            createCompactResult(requestId, sessionId, result.outcome, {
+              code: result.code,
+              reason: result.reason,
+              summary: result.summary,
+            }),
+          );
+        } finally {
+          inFlight.delete(sessionId);
+        }
       } catch {
         deps.send(
           connectionId,
@@ -212,8 +216,6 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
             reason: 'Compaction failed unexpectedly.',
           }),
         );
-      } finally {
-        inFlight.delete(sessionId);
       }
     },
   };
