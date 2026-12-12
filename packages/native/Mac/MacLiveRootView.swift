@@ -1764,7 +1764,7 @@ private struct MacCompactSessionRow: View {
                 }
 
                 HStack(spacing: RemiTheme.Spacing.xs) {
-                    Text(session.harness)
+                    Text(RemiHarnessDisplay.name(session.harness))
                         .font(.caption2.weight(.semibold))
                         .textCase(.uppercase)
 
@@ -1827,7 +1827,7 @@ private struct MacCompactSessionRow: View {
     }
 
     private var accessibilityLabel: String {
-        var parts = [session.name, session.harness, statusLabel]
+        var parts = [session.name, RemiHarnessDisplay.name(session.harness), statusLabel]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
         if let lastMessage = session.lastMessage, !lastMessage.isEmpty {
             parts.append(lastMessage)

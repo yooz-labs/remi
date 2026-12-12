@@ -105,6 +105,8 @@ export function harnessLabel(harness: HarnessId | undefined): string | null {
       return null;
     case 'codex':
       return 'Codex';
+    case 'agy':
+      return 'Antigravity';
     case 'opencode':
       return 'OpenCode';
     default: {

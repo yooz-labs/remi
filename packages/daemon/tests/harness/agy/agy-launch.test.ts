@@ -1,0 +1,847 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import { createServer } from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { Question, TranscriptContentMessage } from '@remi/shared';
+import { generateId } from '@remi/shared';
+import { MessageAPI } from '../../../src/api/message-api.ts';
+import type { DeviceTokenEntry } from '../../../src/cli/handlers/trivial-events.ts';
+import {
+  AgyLaunchRefusal,
+  agyLaunchRefusal,
+  agyOlderRemiNotice,
+  agyResumeCommand,
+  checkAgyLaunch,
+} from '../../../src/harness/agy/agy-session.ts';
+import { AgyHarness } from '../../../src/harness/agy/agy.ts';
+import type { HarnessSession } from '../../../src/harness/types.ts';
+import { NotificationDispatcher } from '../../../src/notifications/notification-dispatcher.ts';
+import { sendPushTrigger } from '../../../src/notifications/push-client.ts';
+import { createTurnEventSink } from '../../../src/notifications/turn-events.ts';
+import { IDENTITY_SHIM_MIN_VERSION } from '../../../src/session/legacy-writers.ts';
+import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
+import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
+import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { SessionStore } from '../../../src/session/session-store.ts';
+
+const CONV_ID = '019abcde-1111-7222-8333-444455556666';
+const CLI_PATH = path.resolve(import.meta.dir, '../../../src/cli.ts');
+
+function mustItem<T>(item: T | undefined, label: string): T {
+  if (item === undefined) throw new Error(`Missing expected ${label}`);
+  return item;
+}
+
+async function freeLoopbackPort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function until(cond: () => boolean, what: string, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(20);
+  }
+}
+
+const FAKE_AGY_SCRIPT = `#!/usr/bin/env bun
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const d = process.env.FAKE_AGY_DIR;
+if (d) {
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'argv.json'), JSON.stringify(process.argv.slice(2)));
+  fs.writeFileSync(
+    path.join(d, 'env.json'),
+    JSON.stringify({
+      REMI_PASSPHRASE: process.env.REMI_PASSPHRASE ?? null,
+      REMI_PUSH_SECRET: process.env.REMI_PUSH_SECRET ?? null,
+      TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN ?? null,
+      KEYS: Object.keys(process.env),
+    }),
+  );
+}
+
+const mode = process.env.FAKE_AGY_MODE || 'fast-exit';
+if (mode === 'lifecycle') {
+  const cwd = process.cwd();
+  const hooksFile = path.join(cwd, '.agents', 'hooks.json');
+  const doc = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+  const remiKey = Object.keys(doc).find((k) => k.startsWith('remi-bridge-'));
+  const spec = doc[remiKey];
+  const convId = ${JSON.stringify(CONV_ID)};
+  const transcriptPath = path.join(d, 'transcript_full.jsonl');
+
+  const runCmd = (cmd, payload) => {
+    const res = spawnSync('/bin/sh', ['-c', cmd], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+    });
+    return { status: res.status, stdout: (res.stdout || '').trim() };
+  };
+
+  fs.writeFileSync(
+    transcriptPath,
+    JSON.stringify({
+      step_index: 1,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-10T12:00:00Z',
+      content: '<USER_REQUEST>\\nBuild it cleanly\\n</USER_REQUEST>',
+    }) + '\\n',
+  );
+
+  runCmd(spec.SessionStart[0].command, {
+    hookEventName: 'SessionStart',
+    conversationId: convId,
+    transcriptPath,
+    cwd,
+  });
+
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 1,
+  });
+
+  const preRun = runCmd(spec.PreToolUse[0].hooks[0].command, {
+    hookEventName: 'PreToolUse',
+    conversationId: convId,
+    transcriptPath,
+    toolCall: {
+      id: 'fake-tc-run',
+      name: 'run_command',
+      args: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+    },
+  });
+  fs.writeFileSync(path.join(d, 'pre_run.json'), JSON.stringify(preRun));
+
+  const preAsk = runCmd(spec.PreToolUse[1].hooks[0].command, {
+    hookEventName: 'PreToolUse',
+    conversationId: convId,
+    transcriptPath,
+    toolCall: {
+      id: 'fake-tc-ask',
+      name: 'ask_question',
+      args: { questions: [{ question: 'Proceed with deploy?', options: ['Yes', 'No'] }] },
+    },
+  });
+  fs.writeFileSync(path.join(d, 'pre_ask.json'), JSON.stringify(preAsk));
+
+  runCmd(spec.PostToolUse[0].hooks[0].command, {
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    transcriptPath,
+    toolCall: { id: 'fake-tc-ask', name: 'ask_question' },
+  });
+
+  fs.appendFileSync(
+    transcriptPath,
+    JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-10T12:00:02Z',
+      model: 'gemini-2.5-pro',
+      content: 'All builds succeeded.',
+    }) + '\\n',
+  );
+
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'NONE',
+  });
+
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 2,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'ERROR',
+    error: 'Upstream model quota exhausted',
+  });
+
+  // Third turn tests #1226 dedup: PreInvocation -> Stop(ERROR) twice without PostInvocation must only alert once,
+  // then PostInvocation clears turnSucceeded so a later Stop(ERROR) fires again.
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 3,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'ERROR',
+    error: 'Upstream model quota exhausted',
+  });
+
+  // Fourth turn: continuationActive=true reentry preserves turn & does not complete turn yet
+  runCmd(spec.PostInvocation[0].command, {
+    hookEventName: 'PostInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 3,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 1,
+    continuationActive: true,
+    terminationReason: 'NONE',
+  });
+
+  // Fifth turn ends cleanly with empty transcript reply after USER_INPUT (must not reuse prior turn prose)
+  runCmd(spec.PreInvocation[0].command, {
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    transcriptPath,
+    invocationNum: 4,
+  });
+  runCmd(spec.Stop[0].command, {
+    hookEventName: 'Stop',
+    conversationId: convId,
+    transcriptPath,
+    executionNum: 0,
+    terminationReason: 'ERROR',
+    error: 'Upstream model quota exhausted',
+  });
+
+  fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
+} else if (mode === 'hold-until-release') {
+  while (!fs.existsSync(path.join(d, 'release'))) {
+    await Bun.sleep(25);
+  }
+}
+process.exit(0);
+`;
+
+async function runCli(
+  args: string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', CLI_PATH, ...args], {
+    cwd,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env,
+  });
+  const timer = setTimeout(() => proc.kill('SIGKILL'), 10000);
+  try {
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+describe('AgyHarness descriptors and preflight gates', () => {
+  let tmpDir: string;
+  let workDir: string;
+  let store: SessionStore;
+
+  beforeEach(() => {
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-preflight-')));
+    workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    store = new SessionStore(path.join(tmpDir, 'sessions.json'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('reports Antigravity harness descriptors and throws without launchDeps', () => {
+    const bare = new AgyHarness();
+    expect(bare.gracefulExitInput).toBeNull();
+    expect(bare.resumeArgs(CONV_ID)).toEqual(['--conversation', CONV_ID]);
+    expect(bare.transcriptPath()).toBeNull();
+    expect(() => bare.preflight([], workDir)).toThrow('without launch dependencies');
+    expect(() =>
+      bare.createSession({
+        sessionId: generateId(),
+        workingDirectory: workDir,
+        extraArgs: [],
+        passThrough: false,
+        reservedRows: 0,
+        messageApi: {} as MessageAPI,
+        sendMessage: () => {},
+        sendAndRecord: () => {},
+      }),
+    ).toThrow('without launch dependencies');
+
+    expect(agyResumeCommand('/tmp/my app', CONV_ID)).toBe(
+      `cd '/tmp/my app' && remi agy -r ${CONV_ID}`,
+    );
+    expect(agyOlderRemiNotice()).toContain(IDENTITY_SHIM_MIN_VERSION);
+    expect(agyLaunchRefusal(new AgyLaunchRefusal('bad', 2))).toEqual({
+      message: 'bad',
+      exitCode: 2,
+    });
+  });
+
+  test('checkAgyLaunch enforces legacy-writer gate, cwd validation, and active conversation holds', () => {
+    const legacy = checkAgyLaunch(
+      {
+        sessionStore: store,
+        legacyWriters: () => [
+          {
+            pid: 4321,
+            source: 'live-session',
+            version: '0.7.10',
+            file: 'sessions-4321.json',
+            pidIdentity: 'verified',
+          },
+        ],
+      },
+      [],
+      workDir,
+    );
+    expect(legacy.ok).toBe(false);
+    if (!legacy.ok) {
+      expect(legacy.exitCode).toBe(1);
+      expect(legacy.message).toContain('remi stop --all');
+      expect(legacy.message).toContain(IDENTITY_SHIM_MIN_VERSION);
+    }
+
+    const activeId = generateId();
+    store.save({
+      remiSessionId: activeId,
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: CONV_ID,
+      projectPath: workDir,
+      port: 19200,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      exitedAt: null,
+      exitCode: null,
+    });
+
+    const held = checkAgyLaunch(
+      { sessionStore: store, legacyWriters: () => [] },
+      ['-r', CONV_ID],
+      workDir,
+    );
+    expect(held.ok).toBe(false);
+    if (!held.ok) {
+      expect(held.exitCode).toBe(1);
+      expect(held.message).toContain(`localhost:19200/${activeId.slice(0, 8)}`);
+    }
+
+    store.markExited(activeId, 0);
+    const exited = checkAgyLaunch(
+      { sessionStore: store, legacyWriters: () => [] },
+      ['-r', CONV_ID],
+      workDir,
+    );
+    expect(exited).toEqual({
+      ok: true,
+      args: ['-r', CONV_ID],
+      resumeConversationId: CONV_ID,
+      directory: workDir,
+    });
+  });
+});
+
+describe('AgyHarness end-to-end session launch with fake agy executable', () => {
+  let tmpDir: string;
+  let workDir: string;
+  let fakeDir: string;
+  let hooksDir: string;
+  let originalPath: string | undefined;
+  let registry: SessionRegistry;
+  let launched: HarnessSession[];
+  let servers: ReturnType<typeof createServer>[];
+
+  beforeEach(() => {
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-e2e-')));
+    workDir = path.join(tmpDir, 'repo');
+    fakeDir = path.join(tmpDir, 'fake');
+    hooksDir = path.join(tmpDir, 'hooks');
+    const fakeBin = path.join(tmpDir, 'bin');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(fakeDir, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
+    fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+
+    originalPath = process.env['PATH'];
+    process.env['PATH'] = `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+    process.env['FAKE_AGY_DIR'] = fakeDir;
+    process.env['REMI_PASSPHRASE'] = 'secret-passphrase';
+    process.env['REMI_PUSH_SECRET'] = 'secret-push-token';
+    process.env['TELEGRAM_BOT_TOKEN'] = 'secret-telegram-token';
+
+    registry = new SessionRegistry();
+    launched = [];
+    servers = [];
+  });
+
+  afterEach(async () => {
+    for (const s of launched) {
+      if (s.pty.isRunning) s.pty.signal('SIGKILL');
+      s.dispose();
+    }
+    for (const srv of servers) {
+      srv.close();
+      srv.closeAllConnections?.();
+    }
+    await registry.shutdown();
+    process.env['PATH'] = originalPath ?? '/usr/bin:/bin';
+    Reflect.deleteProperty(process.env, 'FAKE_AGY_DIR');
+    Reflect.deleteProperty(process.env, 'FAKE_AGY_MODE');
+    Reflect.deleteProperty(process.env, 'REMI_PASSPHRASE');
+    Reflect.deleteProperty(process.env, 'REMI_PUSH_SECRET');
+    Reflect.deleteProperty(process.env, 'TELEGRAM_BOT_TOKEN');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('executes full hook/permission/ask_question/transcript/TurnEventSink/cleanup lifecycle and strips Remi secrets from childEnv', async () => {
+    process.env['FAKE_AGY_MODE'] = 'lifecycle';
+
+    const pushRequests: Array<{ kind?: string; title?: string; body?: string }> = [];
+    const pushServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      pushRequests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200);
+      res.end('{}');
+    });
+    servers.push(pushServer);
+    await new Promise<void>((resolve) => pushServer.listen(0, '127.0.0.1', resolve));
+    const pushPort = (pushServer.address() as { port: number }).port;
+    const signalingUrl = `http://127.0.0.1:${pushPort}`;
+
+    const sessionId = generateId();
+    const deviceTokens = new Map<string, DeviceTokenEntry>([
+      [
+        'a'.repeat(64),
+        {
+          token: 'a'.repeat(64),
+          platform: 'ios',
+          registeredAt: Date.now(),
+          connectionId: generateId(),
+        },
+      ],
+    ]);
+    const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
+    const bindingStore = new SessionBindingStore(sessionStore);
+    const liveRegistry = new SessionRegistryFile(path.join(tmpDir, 'live.json'));
+    const dispatcher = new NotificationDispatcher(
+      {
+        sessionRegistry: registry,
+        deviceTokens,
+        pushConfig: () => ({
+          signalingUrl,
+          legacyEnabled: true,
+          authorityDirectory: tmpDir,
+          pushSecret: 'test-push-secret',
+        }),
+        getPrimarySessionId: () => sessionId,
+      },
+      sessionId,
+    );
+    const turnEvents = createTurnEventSink({
+      config: () => ({ onTurnComplete: true, turnCompleteMinSeconds: 0 }),
+      deviceTokens: () => deviceTokens.values(),
+      sessionName: () => 'repo',
+      notifiers: new Map([[sessionId, dispatcher]]),
+      signalingUrl: () => signalingUrl,
+      pushSecret: () => 'test-push-secret',
+      legacyPolicy: () => ({ legacyEnabled: true, authorityDirectory: tmpDir }),
+      send: sendPushTrigger,
+      log: () => {},
+      onError: () => {},
+    });
+
+    const sentMessages: string[] = [];
+    const recordedTranscript: TranscriptContentMessage[] = [];
+    const statuses: string[] = [];
+    const messageApi = new MessageAPI(
+      { sessionId },
+      {
+        onQuestion: (question, opts) => {
+          const answerPath = question.terminalOnly === true ? 'none' : opts?.answerPath;
+          registry.addQuestion(sessionId, {
+            ...question,
+            ...(opts?.held === true ? { held: true } : {}),
+            ...(answerPath !== undefined ? { answerPath } : {}),
+          });
+        },
+        onStatusChange: (status) => statuses.push(status),
+      },
+    );
+
+    const harness = new AgyHarness({
+      hooksDir,
+      sessionRegistry: registry,
+      sessionStore,
+      bindingStore,
+      liveSessionsRegistry: liveRegistry,
+      currentPort: () => 19300,
+      wsPort: () => 19300,
+      cleanup: () => new Promise<void>(() => {}),
+      env: () => process.env,
+      legacyWriters: () => [],
+      permissionTimeoutSec: () => 90,
+      holdMsForTool: () => 5000,
+      maxBulletLength: () => 200,
+      onQuestionResolved: () => {},
+      log: () => {},
+      turnEvents,
+      trustNoticeDelayMs: 5000,
+    });
+
+    const session = harness.createSession({
+      sessionId,
+      workingDirectory: workDir,
+      extraArgs: ['--model', 'gemini-2.5-pro'],
+      passThrough: false,
+      reservedRows: 0,
+      messageApi,
+      sendMessage: (msg) => sentMessages.push(msg),
+      sendAndRecord: (msg) => {
+        if (msg.type === 'transcript_content') {
+          recordedTranscript.push(msg as TranscriptContentMessage);
+        }
+      },
+    });
+    launched.push(session);
+    expect(session.acceptsTypedChat).toBe(false);
+    expect(session.chat).toBeDefined();
+
+    registry.registerSession(sessionId, workDir, session.pty, messageApi, true, false);
+
+    await session.start();
+
+    const currentQuestions = (): Question[] =>
+      [...(registry.activeSession?.currentQuestions.values() ?? [])].filter((q) => !q.isAnswered);
+
+    await until(() => currentQuestions().length === 1, 'held run_command question');
+    const heldCard = mustItem(currentQuestions()[0], 'held card');
+    expect(heldCard.text).toBe('Allow run_command: echo ok');
+    const yesOpt = mustItem(
+      heldCard.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(session.decisions.answerHeld(heldCard.id, { kind: 'option', option: yesOpt })).toBe(
+      'resolved',
+    );
+
+    await until(
+      () => fs.existsSync(path.join(fakeDir, 'lifecycle-done')),
+      'fake agy lifecycle completion',
+    );
+    await until(() => !session.pty.isRunning, 'fake agy exit');
+    session.dispose();
+
+    const childEnv = JSON.parse(fs.readFileSync(path.join(fakeDir, 'env.json'), 'utf8')) as {
+      REMI_PASSPHRASE: string | null;
+      REMI_PUSH_SECRET: string | null;
+      TELEGRAM_BOT_TOKEN: string | null;
+      KEYS: string[];
+    };
+    expect(childEnv.REMI_PASSPHRASE).toBeNull();
+    expect(childEnv.REMI_PUSH_SECRET).toBeNull();
+    expect(childEnv.TELEGRAM_BOT_TOKEN).toBeNull();
+    expect(childEnv.KEYS.some((k) => k.includes('NONCE') || k.includes('BRIDGE'))).toBe(false);
+
+    expect(JSON.parse(fs.readFileSync(path.join(fakeDir, 'argv.json'), 'utf8'))).toEqual([
+      '--model',
+      'gemini-2.5-pro',
+    ]);
+
+    const preRun = JSON.parse(fs.readFileSync(path.join(fakeDir, 'pre_run.json'), 'utf8')) as {
+      status: number;
+      stdout: string;
+    };
+    expect(preRun.status).toBe(0);
+    expect(JSON.parse(preRun.stdout)).toEqual({ decision: 'allow' });
+
+    const preAsk = JSON.parse(fs.readFileSync(path.join(fakeDir, 'pre_ask.json'), 'utf8')) as {
+      status: number;
+      stdout: string;
+    };
+    expect(preAsk.status).toBe(0);
+    expect(JSON.parse(preAsk.stdout)).toEqual({ decision: 'allow' });
+
+    expect(sessionStore.findByRemiSessionId(sessionId)?.harness).toBe('agy');
+    expect(sessionStore.findByRemiSessionId(sessionId)?.harnessSessionId).toBe(CONV_ID);
+    expect(recordedTranscript.length).toBeGreaterThanOrEqual(2);
+
+    const history: TranscriptContentMessage[] = [];
+    const chat = mustItem(session.chat, 'session.chat');
+    const count = await chat.readHistory((m) => history.push(m));
+    expect(count).toBe(2);
+    expect(history.map((h) => h.content)).toEqual(['Build it cleanly', 'All builds succeeded.']);
+
+    await until(
+      () => pushRequests.filter((r) => r.kind === 'turn_failed').length >= 2,
+      'second turn_failed push after PostInvocation reset',
+    );
+    // Stop #2 sent turn_failed #1; retry PreInvocation + Stop(ERROR) #3 stayed deduped (#1226) = still 1;
+    // only after PostInvocation reset did Stop(ERROR) #5 send turn_failed #2!
+    const failedPushes = pushRequests.filter((r) => r.kind === 'turn_failed');
+    expect(failedPushes).toHaveLength(2);
+    expect(
+      pushRequests.filter(
+        (r) => r.kind === 'turn_complete' && r.body?.includes('All builds succeeded.'),
+      ),
+    ).toHaveLength(1);
+    expect(failedPushes.every((r) => r.body?.includes('Upstream model quota exhausted'))).toBe(
+      true,
+    );
+
+    expect(statuses).toContain('thinking');
+    expect(statuses).toContain('idle');
+    expect(fs.existsSync(path.join(workDir, '.agents'))).toBe(false);
+    expect(fs.existsSync(path.join(hooksDir, `agy-bridge-${sessionId}.json`))).toBe(false);
+  }, 15000);
+
+  test('emits folder-trust startup notice when hooks have not fired before trustNoticeDelayMs', async () => {
+    process.env['FAKE_AGY_MODE'] = 'hold-until-release';
+
+    const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
+    const bindingStore = new SessionBindingStore(sessionStore);
+    const liveRegistry = new SessionRegistryFile(path.join(tmpDir, 'live.json'));
+    const sessionId = generateId();
+    const notices: string[] = [];
+    const logs: string[] = [];
+
+    const messageApi = new MessageAPI(
+      { sessionId },
+      {
+        onStructuredMessage: (structured) => {
+          notices.push(structured.content);
+        },
+      },
+    );
+
+    const harness = new AgyHarness({
+      hooksDir,
+      sessionRegistry: registry,
+      sessionStore,
+      bindingStore,
+      liveSessionsRegistry: liveRegistry,
+      currentPort: () => 19301,
+      wsPort: () => 19301,
+      cleanup: () => new Promise<void>(() => {}),
+      env: () => process.env,
+      legacyWriters: () => [],
+      permissionTimeoutSec: () => 90,
+      holdMsForTool: () => 5000,
+      maxBulletLength: () => 200,
+      onQuestionResolved: () => {},
+      log: (line) => logs.push(line),
+      trustNoticeDelayMs: 60,
+    });
+
+    const session = harness.createSession({
+      sessionId,
+      workingDirectory: workDir,
+      extraArgs: [],
+      passThrough: false,
+      reservedRows: 0,
+      messageApi,
+      sendMessage: () => {},
+      sendAndRecord: () => {},
+    });
+    launched.push(session);
+
+    await session.start();
+    await until(
+      () => notices.some((n) => n.includes('Yes, I trust this folder')),
+      'folder-trust deferral notice',
+    );
+    expect(logs.some((l) => l.includes('Yes, I trust this folder'))).toBe(true);
+
+    fs.writeFileSync(path.join(fakeDir, 'release'), '1');
+    await until(() => !session.pty.isRunning, 'held fake agy release exit');
+  }, 10000);
+});
+
+describe('cli.ts agy integration paths', () => {
+  let tmpDir: string;
+  let workDir: string;
+  let remiHome: string;
+  let fakeDir: string;
+  let fakeBin: string;
+
+  beforeEach(() => {
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-cli-')));
+    workDir = path.join(tmpDir, 'repo');
+    remiHome = path.join(tmpDir, 'home');
+    fakeDir = path.join(tmpDir, 'fake');
+    fakeBin = path.join(tmpDir, 'bin');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(remiHome, { recursive: true });
+    fs.mkdirSync(fakeDir, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
+    fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('launches via remi --agy, remi agy, and --harness agy, refuses invalid flags & profiles, and formats --sessions / mismatch guidance', async () => {
+    const baseEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      REMI_HOME: remiHome,
+      REMI_HUB_AUTOSTART: '0',
+      FAKE_AGY_DIR: fakeDir,
+      FAKE_AGY_MODE: 'fast-exit',
+    };
+
+    const port1 = String(await freeLoopbackPort());
+    const launchRes = await runCli(
+      [
+        '--daemon',
+        '--agy',
+        '--port',
+        port1,
+        '--local',
+        '--no-auth',
+        '--no-relay',
+        '--no-telegram',
+        '--no-mdns',
+        '--',
+        '--model',
+        'gemini-2.5-pro',
+      ],
+      workDir,
+      baseEnv,
+    );
+    expect(launchRes.code).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(fakeDir, 'argv.json'), 'utf8'))).toEqual([
+      '--model',
+      'gemini-2.5-pro',
+    ]);
+
+    const recentInvalid = await runCli(['agy', '--recent', '-p', 'nope'], workDir, baseEnv);
+    expect(recentInvalid.code).toBe(2);
+    expect(recentInvalid.stderr).toContain('interactive PTY');
+
+    const badFlagRes = await runCli(['agy', '-p', 'nope'], workDir, baseEnv);
+    expect(badFlagRes.code).toBe(2);
+    expect(badFlagRes.stderr).toContain('interactive PTY');
+
+    const claudeResumeConflict = await runCli(['--agy', '--resume', CONV_ID], workDir, baseEnv);
+    expect(claudeResumeConflict.code).toBe(2);
+    expect(claudeResumeConflict.stderr).toContain("--resume is remi's flag for Claude sessions");
+
+    const daemonLooseArgs = await runCli(['--daemon', '--agy', 'loose-arg'], workDir, baseEnv);
+    expect(daemonLooseArgs.code).toBe(2);
+
+    const profileDir = path.join(tmpDir, 'profile-work');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(remiHome, 'config.toml'),
+      `[profiles.work]\nlabel = "Work"\n[profiles.work.claude]\nexpects = "subscription"\ndir = ${JSON.stringify(profileDir)}\n`,
+      { mode: 0o600 },
+    );
+    const profileRefusal = await runCli(['--agy', '--remi-profile', 'work'], workDir, baseEnv);
+    expect(profileRefusal.code).toBe(1);
+    expect(profileRefusal.stderr).toContain('does not configure agy');
+    fs.rmSync(path.join(remiHome, 'config.toml'), { force: true });
+
+    const port2 = String(await freeLoopbackPort());
+    const subcmdLaunch = await runCli(
+      [
+        '--port',
+        port2,
+        '--local',
+        '--no-auth',
+        '--no-relay',
+        '--no-telegram',
+        '--no-mdns',
+        'agy',
+        '--sandbox',
+      ],
+      workDir,
+      baseEnv,
+    );
+    expect(subcmdLaunch.code).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(fakeDir, 'argv.json'), 'utf8'))).toEqual([
+      '--sandbox',
+    ]);
+
+    const port3 = String(await freeLoopbackPort());
+    const harnessFlagLaunch = await runCli(
+      [
+        '--port',
+        port3,
+        '--local',
+        '--no-auth',
+        '--no-relay',
+        '--no-telegram',
+        '--no-mdns',
+        '--harness',
+        'agy',
+        '--disable-slash-commands',
+      ],
+      workDir,
+      baseEnv,
+    );
+    expect(harnessFlagLaunch.code).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(fakeDir, 'argv.json'), 'utf8'))).toEqual([
+      '--disable-slash-commands',
+    ]);
+
+    const storePath = path.join(remiHome, 'sessions.json');
+    const store = new SessionStore(storePath);
+    const agyRemiId = generateId();
+    store.save({
+      remiSessionId: agyRemiId,
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: CONV_ID,
+      projectPath: workDir,
+      port: 19400,
+      pid: 999999,
+      startedAt: new Date().toISOString(),
+      exitedAt: new Date().toISOString(),
+      exitCode: 0,
+    });
+
+    const sessionsOut = await runCli(['--sessions', 'all'], workDir, baseEnv);
+    expect(sessionsOut.code).toBe(0);
+    expect(sessionsOut.stdout).toContain(`agy:${CONV_ID.slice(-8)}`);
+    expect(sessionsOut.stdout).toContain(`remi agy -r ${CONV_ID}`);
+
+    const mismatch = await runCli(['--resume', agyRemiId], workDir, baseEnv);
+    expect(mismatch.code).toBe(1);
+    expect(mismatch.stderr).toContain(`remi agy -r ${CONV_ID}`);
+  }, 25000);
+});

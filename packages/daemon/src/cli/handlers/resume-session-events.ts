@@ -85,9 +85,13 @@ export type CreateNewSessionFn = (
  * that works for Codex; they never echo the request, which is client-supplied.
  */
 export function harnessResumeUnsupportedMessage(harnessId: HarnessId): string {
-  return harnessId === 'codex'
-    ? "Resuming a session from the app is not supported for Codex yet. Run 'remi codex resume <thread id>' from a terminal on the host machine ('remi --sessions' lists the ids)."
-    : `Resuming a session from the app is not supported for ${harnessId} yet.`;
+  if (harnessId === 'codex') {
+    return "Resuming a session from the app is not supported for Codex yet. Run 'remi codex resume <thread id>' from a terminal on the host machine ('remi --sessions' lists the ids).";
+  }
+  if (harnessId === 'agy') {
+    return "Resuming a session from the app is not supported for Antigravity yet. Run 'remi agy -r <conversation id>' from a terminal on the host machine ('remi --sessions' lists the ids).";
+  }
+  return `Resuming a session from the app is not supported for ${harnessId} yet.`;
 }
 
 /** Same code vocabulary as the `error` frame (see `connection.ts` UNSUPPORTED). */

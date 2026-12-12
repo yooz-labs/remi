@@ -566,7 +566,7 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   session_profiles_response: () =>
     createSessionProfilesResponse(
       REQUEST_ID,
-      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] }],
+      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
     ),
   profile_status_request: () => createProfileStatusRequest(),
@@ -866,7 +866,7 @@ const variants: Record<
     type: 'session_profiles_response',
     build: () =>
       createSessionProfilesResponse(REQUEST_ID, [
-        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] },
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
       ]),
   },
   session_profiles_response_refused: {

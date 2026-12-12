@@ -100,6 +100,42 @@ public final class RemiOrderedTranscript: Sequence {
         Iterator(transcript: self, firstNode: firstNode)
     }
 
+    func hasEntry(_ entryUuid: String) -> Bool {
+        nodeByEntryUUID[entryUuid] != nil
+    }
+
+    /// Add an entry or update an existing UUID's message in place without moving it.
+    func updateInPlace(_ message: Element) {
+        if let existingNode = nodeByEntryUUID[message.entryUuid] {
+            nodes[existingNode].message = message
+            recordElementVisit()
+        } else {
+            append(message)
+        }
+    }
+
+    /// Reconciles an authoritative completed replay into this published transcript.
+    /// When any existing UUID appears in `staged`, `staged` supplies the complete
+    /// canonical order without duplicates; otherwise (e.g. a delta-only refresh),
+    /// `staged` entries update or append after existing entries.
+    func reconcileCompletedReplay(with staged: RemiOrderedTranscript) {
+        var sharesEntries = false
+        for message in staged where nodeByEntryUUID[message.entryUuid] != nil {
+            sharesEntries = true
+            break
+        }
+        guard sharesEntries else {
+            for message in staged { updateInPlace(message) }
+            return
+        }
+        nodes = staged.nodes
+        nodeByEntryUUID = staged.nodeByEntryUUID
+        firstNode = staged.firstNode
+        lastNode = staged.lastNode
+        tombstoneCount = staged.tombstoneCount
+        liveCount = staged.liveCount
+    }
+
     /// Add an entry or replace its UUID and move the replacement to the end.
     func apply(_ message: Element) {
         if let oldNode = nodeByEntryUUID.removeValue(forKey: message.entryUuid) {

@@ -697,13 +697,13 @@ private struct MacSessionToolbarHeader: View {
                 HStack(spacing: RemiTheme.Spacing.m) {
                     metadataLabel(session.machineName, systemImage: "desktopcomputer")
                     metadataLabel(session.project, systemImage: "folder")
-                    metadataLabel(session.harness, systemImage: "cpu")
+                    metadataLabel(RemiHarnessDisplay.name(session.harness), systemImage: "cpu")
                 }
 
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                     metadataLabel(session.machineName, systemImage: "desktopcomputer")
                     metadataLabel(session.project, systemImage: "folder")
-                    metadataLabel(session.harness, systemImage: "cpu")
+                    metadataLabel(RemiHarnessDisplay.name(session.harness), systemImage: "cpu")
                 }
             }
 

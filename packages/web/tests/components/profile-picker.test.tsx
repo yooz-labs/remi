@@ -290,4 +290,93 @@ describe('profile picker', () => {
     const markup = render(profilesResponse(), 'default');
     expect(markup).toContain('Chosen by you');
   });
+
+  test('NewSessionModal shows harness selector only when 2+ harnesses are advertised and updates subtitle', () => {
+    const directory: RecentDirectory = {
+      directory: '/tmp/project',
+      lastUsed: now(),
+      sessionCount: 1,
+      displayName: 'project',
+    };
+    const singleHarness = renderToStaticMarkup(
+      <NewSessionModal
+        open
+        directories={[directory]}
+        harnesses={['claude']}
+        onClose={() => {}}
+        onStartSession={() => {}}
+      />,
+    );
+    expect(singleHarness).not.toContain('role="radiogroup"');
+    expect(singleHarness).toContain('start Claude Code there.');
+
+    const multiDefault = renderToStaticMarkup(
+      <NewSessionModal
+        open
+        directories={[directory]}
+        harnesses={['claude', 'codex', 'agy']}
+        onClose={() => {}}
+        onStartSession={() => {}}
+      />,
+    );
+    expect(multiDefault).toContain('role="radiogroup"');
+    expect(multiDefault).toContain('Claude Code');
+    expect(multiDefault).toContain('Codex');
+    expect(multiDefault).toContain('Antigravity');
+    expect(multiDefault).toContain('start Claude Code there.');
+
+    const agySelected = renderToStaticMarkup(
+      <NewSessionModal
+        open
+        directories={[directory]}
+        harnesses={['claude', 'codex', 'agy']}
+        selectedHarness="agy"
+        profilesEnabled
+        profileState={{
+          ...createInitialProfileSheetState(true, 'agy'),
+          selectedDirectory: '/tmp/project',
+          lookup: readyLookup(
+            profilesResponse({
+              profiles: [
+                { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
+                { id: 'work', label: 'Work', harnesses: ['claude'] },
+              ],
+            }),
+          ),
+        }}
+        onClose={() => {}}
+        onStartSession={() => {}}
+      />,
+    );
+    expect(agySelected).toContain('start Antigravity there.');
+    expect(agySelected).toContain('<option value="default">Default sign-in</option>');
+    expect(agySelected).not.toContain('<option value="work"');
+    expect(agySelected).toContain(
+      'This folder&#x27;s profile cannot start an Antigravity session here. Choose a profile.',
+    );
+  });
+
+  test('ProfilePicker shows no-eligible message for agy when no selectable profile offers agy', () => {
+    const markup = renderToStaticMarkup(
+      <ProfilePicker
+        directory="/tmp/project"
+        harness="agy"
+        lookup={readyLookup(
+          profilesResponse({
+            profiles: [{ id: 'work', label: 'Work', harnesses: ['claude'] }],
+            default: { id: 'work', source: 'folder' },
+          }),
+        )}
+        selectedProfile={null}
+        creating={false}
+        error={null}
+        onSelectProfile={() => {}}
+        onStart={() => {}}
+      />,
+    );
+    expect(markup).toContain(
+      'No profile this machine offers can start an Antigravity session here.',
+    );
+    expect(markup).toMatch(/<button\b[^>]*disabled=""/);
+  });
 });

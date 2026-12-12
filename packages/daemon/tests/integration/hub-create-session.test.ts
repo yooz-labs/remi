@@ -26,12 +26,14 @@ import type {
   HelloAckMessage,
   ProtocolMessage,
   RecentRepositoriesResponseMessage,
+  ResumeSessionResponseMessage,
   SessionListResponseMessage,
   WorkspaceRequest,
 } from '@remi/shared/protocol.ts';
 import {
   createCreateSessionRequest,
   createRecentRepositoriesRequest,
+  createResumeSessionRequest,
   createSessionListRequest,
   serialize,
 } from '@remi/shared/protocol.ts';
@@ -40,6 +42,8 @@ import { PROFILE_CREDENTIAL_ENV } from '../../src/profiles/profile-env.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import {
   type FakeAgents,
+  RECORD_FILES,
+  WAIT_FOR_RELEASE,
   collect,
   installFakeAgents,
   waitForRecordedArgv,
@@ -72,6 +76,7 @@ while [ ! -e "$process_dir/release" ] && [ "$i" -lt "$wait_ticks" ]; do sleep 0.
 interface Running {
   hub: HubHandle;
   agents: FakeAgents;
+  agyDir: string;
   server: FakeAppServer;
   /** What the hub wrote to stdout and stderr since it was ready: its log, in daemon mode. */
   log: { text: string };
@@ -120,7 +125,7 @@ afterEach(async () => {
         }
       }
     }
-    for (const dir of [r.agents.codexDir, r.agents.claudeDir]) {
+    for (const dir of [r.agents.codexDir, r.agents.claudeDir, r.agyDir]) {
       fs.writeFileSync(path.join(dir, 'release'), '');
     }
     if (r.perProcessFake === true) {
@@ -189,7 +194,7 @@ test('the per-process fake exits without a release marker', async () => {
 }, 5000);
 
 async function startHub(
-  which: { codex?: boolean; claude?: boolean },
+  which: { codex?: boolean; claude?: boolean; agy?: boolean },
   cliPath?: string,
   pinEnvironment = false,
 ): Promise<Running> {
@@ -197,6 +202,16 @@ async function startHub(
   let server: FakeAppServer | undefined;
   try {
     const agents = installFakeAgents(dirs.home, which);
+    const agyDir = path.join(dirs.home, 'fake-agy');
+    fs.mkdirSync(agyDir, { recursive: true });
+    if (which.agy) {
+      const agyBin = path.join(dirs.home, 'fake-bin', 'agy');
+      fs.writeFileSync(
+        agyBin,
+        `#!/bin/sh\nFAKE_AGENT_DIR="$FAKE_AGY_DIR"\nd="$FAKE_AGENT_DIR"\n${RECORD_FILES}${WAIT_FOR_RELEASE}`,
+      );
+      fs.chmodSync(agyBin, 0o755);
+    }
     server = FakeAppServer.start();
     if (pinEnvironment) {
       const fake = path.join(dirs.home, 'fake-bin', 'codex');
@@ -213,6 +228,7 @@ async function startHub(
       dirs,
       {
         ...agents.env,
+        FAKE_AGY_DIR: agyDir,
         ...(pinEnvironment
           ? Object.fromEntries(PROFILE_CREDENTIAL_ENV.map((name) => [name, 'planted']))
           : {}),
@@ -223,7 +239,7 @@ async function startHub(
       cliPath,
       port,
     );
-    const r = { hub, agents, server, log: { text: '' } };
+    const r = { hub, agents, agyDir, server, log: { text: '' } };
     collect(hub.proc.stdout as ReadableStream<Uint8Array>, r.log);
     collect(hub.proc.stderr as ReadableStream<Uint8Array>, r.log);
     running.push(r);
@@ -387,6 +403,13 @@ describe('a hub creating a session for a harness (#1179)', () => {
     expect(
       second.received.find((m): m is HelloAckMessage => m.type === 'hello_ack')?.harnesses,
     ).toEqual(['claude']);
+
+    const withAgy = await startHub({ claude: true, codex: true, agy: true });
+    const third = await connectAndHello(withAgy.hub.port);
+    third.ws.close();
+    expect(
+      third.received.find((m): m is HelloAckMessage => m.type === 'hello_ack')?.harnesses,
+    ).toEqual(['claude', 'codex', 'agy']);
   }, 60000);
 
   test("the hub's session-less ack names the protocol version and the capabilities (#1237, #1236)", async () => {
@@ -868,6 +891,178 @@ describe('a hub creating a session for a harness (#1179)', () => {
     expect(claude.response.success).toBe(true);
   }, 90000);
 
+  test('an Antigravity request spawns agy headless with validated args, and enforces remote posture, worktree-resume, held conversation, and older-remi gates', async () => {
+    const r = await startHub({ claude: true, agy: true });
+
+    const { response } = await ask(r, {
+      harness: 'agy',
+      args: ['--model', 'gemini-2.5-pro', '--effort', 'high', '--mode', 'plan'],
+    });
+    expect(response.success, why(r, response)).toBe(true);
+    expect(response.sessionId).toMatch(UUID_RE);
+    expect(noticeOf(response)).toContain('without a terminal');
+    expect(noticeOf(response)).toContain(
+      `\`remi attach <host>:${response.port}/${(response.sessionId as string).slice(0, 8)}\``,
+    );
+    expect(await waitForArgv(r.agyDir)).toEqual([
+      '--model',
+      'gemini-2.5-pro',
+      '--effort',
+      'high',
+      '--mode',
+      'plan',
+    ]);
+    await pollUntil(
+      () => fs.existsSync(path.join(r.hub.home, '.remi', 'sessions.json')),
+      10000,
+      'the agy child to record its session',
+    );
+    const stored = JSON.parse(
+      fs.readFileSync(path.join(r.hub.home, '.remi', 'sessions.json'), 'utf-8'),
+    ) as { sessions: Array<{ harness?: string; claudeSessionId: string | null }> };
+    expect(stored.sessions.some((s) => s.harness === 'agy' && s.claudeSessionId === null)).toBe(
+      true,
+    );
+
+    // Unsafe remote flags are refused before any port probe or child spawn.
+    for (const badArgs of [
+      ['--mode', 'accept-edits'],
+      ['--mode', 'auto'],
+      ['--agent', 'research'],
+      ['--dangerously-skip-permissions'],
+      ['--settings', '{}'],
+      ['-c'],
+    ]) {
+      const refused = await ask(r, { harness: 'agy', args: badArgs });
+      expect(refused.response.success, JSON.stringify(badArgs)).toBe(false);
+    }
+
+    // Resuming an agy conversation into a new workspace worktree is refused.
+    const repo = path.join(fs.realpathSync(r.hub.work), 'agy-repo');
+    fs.mkdirSync(repo);
+    spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, timeout: 10_000 });
+    spawnSync(
+      'git',
+      [
+        '-c',
+        'user.email=test@example.com',
+        '-c',
+        'user.name=Test',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '-m',
+        'init',
+      ],
+      { cwd: repo, timeout: 10_000 },
+    );
+    const CONV = '019abcde-1111-7222-8333-444455556666';
+    const worktreeResume = await ask(r, {
+      harness: 'agy',
+      directory: repo,
+      args: ['--conversation', CONV],
+      workspace: { repository: repo, worktree: { branch: 'feature/agy-wt' } },
+    });
+    expect(worktreeResume.response.success).toBe(false);
+    expect(worktreeResume.response.error).toContain('new worktree');
+
+    // Held agy conversation ID is refused before spawn.
+    const holder = Bun.spawn(['sleep', '60'], { timeout: 65_000 });
+    sleepers.push(holder);
+    const holderRemiId = crypto.randomUUID();
+    new SessionStore(path.join(r.hub.home, '.remi', 'sessions.json')).save({
+      remiSessionId: holderRemiId,
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: CONV,
+      projectPath: r.hub.work,
+      port: 19998,
+      pid: holder.pid,
+      startedAt: new Date().toISOString(),
+      exitedAt: null,
+      exitCode: null,
+    });
+    const held = await ask(r, {
+      harness: 'agy',
+      args: ['--conversation', CONV.toUpperCase()],
+    });
+    expect(held.response.success).toBe(false);
+    expect(held.response.error).toBe(
+      'That Antigravity conversation is already open in a live remi session on the host.',
+    );
+    await pollUntil(
+      () => r.log.text.includes(`remi session ${holderRemiId.slice(0, 8)} (port 19998)`),
+      10000,
+      'the hub log to name the agy holder',
+    );
+
+    // Hub refuses resume_session_request naming a stored agy record without spawning a child.
+    const storedAgyRemiId = crypto.randomUUID();
+    new SessionStore(path.join(r.hub.home, '.remi', 'sessions.json')).save({
+      remiSessionId: storedAgyRemiId,
+      claudeSessionId: null,
+      harness: 'agy',
+      harnessSessionId: '019abcde-1111-7222-8333-444455557777',
+      projectPath: r.hub.work,
+      port: 19996,
+      pid: null,
+      startedAt: new Date().toISOString(),
+      exitedAt: new Date().toISOString(),
+      exitCode: 0,
+    });
+    const resumeClient = await connectAndHello(r.hub.port);
+    try {
+      const resumeReq = createResumeSessionRequest(storedAgyRemiId);
+      resumeClient.ws.send(serialize(resumeReq));
+      const isResumeResp = (m: ProtocolMessage): m is ResumeSessionResponseMessage =>
+        m.type === 'resume_session_response' && m.requestId === resumeReq.id;
+      await pollUntil(
+        () => resumeClient.received.some(isResumeResp),
+        10000,
+        'the hub to answer resume_session_request for stored agy record',
+      );
+      const resumeResp = resumeClient.received.find(isResumeResp);
+      expect(resumeResp?.success).toBe(false);
+      expect(resumeResp?.error).toBe(
+        'That session ran under another harness and cannot be resumed from here.',
+      );
+    } finally {
+      resumeClient.ws.close();
+    }
+
+    // Live remi older than the identity shim refuses remote agy launch.
+    const legacyPid = Bun.spawn(['sleep', '60'], { timeout: 65_000 });
+    sleepers.push(legacyPid);
+    const liveDir = path.join(r.hub.home, '.remi', 'live-sessions');
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(liveDir, 'legacy-agy-check.json'),
+      JSON.stringify({
+        sessionId: 'legacy-agy-check',
+        pid: legacyPid.pid,
+        wsPort: 19997,
+        hookPort: 0,
+        projectPath: r.hub.work,
+        name: 'legacy',
+        startedAt: new Date(Date.now() + 2000).toISOString(),
+        version: '0.7.15',
+      }),
+    );
+    const legacyRefused = await ask(r, { harness: 'agy' });
+    expect(legacyRefused.response.success).toBe(false);
+    const legacyError = legacyRefused.response.error as string;
+    expect(legacyError).toContain('older remi');
+    expect(legacyError).not.toContain(String(legacyPid.pid));
+    expect(legacyError).not.toContain(r.hub.home);
+    expect(legacyError).not.toContain('remi stop');
+    await pollUntil(
+      () =>
+        r.log.text.includes(`pid ${legacyPid.pid}`) && r.log.text.includes('legacy-agy-check.json'),
+      10000,
+      'the hub log to name the older remi blocking agy',
+    );
+  }, 90000);
+
   test('a resume of a thread a live session holds is refused before anything is spawned, with a generic client text (H2, P4)', async () => {
     const r = await startHub({ claude: true, codex: true });
     const THREAD = '01950000-0000-7000-8000-0000000000aa';
@@ -1132,7 +1327,11 @@ function runCli(r: Running, args: readonly string[]) {
   const proc = Bun.spawn([process.execPath, CLI_TS, ...args], {
     cwd: r.hub.work,
     timeout: 120_000,
-    env: isolatedEnv(r.hub.home, { ...r.agents.env, CODEX_HOME: r.server.codexHome }),
+    env: isolatedEnv(r.hub.home, {
+      ...r.agents.env,
+      FAKE_AGY_DIR: r.agyDir,
+      CODEX_HOME: r.server.codexHome,
+    }),
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -1327,5 +1526,77 @@ describe('the CLI creating a session on a hub (#1179)', () => {
     expect(output.text).toContain('does not offer codex');
     expect(childEntries(r)).toEqual([]);
     expect(fs.existsSync(path.join(r.agents.codexDir, 'argv'))).toBe(false);
+  }, 60000);
+
+  test('remi agy --host and remi new --host --harness agy create agy sessions when agy is offered', async () => {
+    const r = await startHub({ claude: true, agy: true });
+    const cli1 = runCli(r, [
+      'agy',
+      '--host',
+      'localhost',
+      '--port',
+      String(r.hub.port),
+      '--dir',
+      r.hub.work,
+      '--',
+      '--model',
+      'gemini-2.5-pro',
+      '--mode',
+      'plan',
+    ]);
+    expect(await waitForArgvOf(r, r.agyDir, cli1)).toEqual([
+      '--model',
+      'gemini-2.5-pro',
+      '--mode',
+      'plan',
+    ]);
+    await pollUntil(
+      () => cli1.output.text.includes('without a terminal'),
+      10000,
+      'the agy notice on stderr',
+    );
+    expect(cli1.output.text).not.toContain('remi attach');
+
+    fs.rmSync(path.join(r.agyDir, 'argv'), { force: true });
+    const cli2 = runCli(r, [
+      'new',
+      '--host',
+      'localhost',
+      '--port',
+      String(r.hub.port),
+      '--dir',
+      r.hub.work,
+      '--harness',
+      'agy',
+    ]);
+    expect(await waitForArgvOf(r, r.agyDir, cli2)).toEqual([]);
+  }, 90000);
+
+  test('remi agy --host refuses when the hub does not offer agy, and refuses --resume with --host', async () => {
+    const r = await startHub({ claude: true });
+    const notOffered = runCli(r, [
+      'agy',
+      '--host',
+      'localhost',
+      '--port',
+      String(r.hub.port),
+      '--dir',
+      r.hub.work,
+    ]);
+    expect(await notOffered.proc.exited).toBe(1);
+    expect(notOffered.output.text).toContain('does not offer agy');
+
+    const resumeFlag = runCli(r, [
+      'agy',
+      '--host',
+      'localhost',
+      '--port',
+      String(r.hub.port),
+      '--resume',
+      '3f9c2a1e-0000-4000-8000-000000000042',
+    ]);
+    expect(await resumeFlag.proc.exited).toBe(2);
+    expect(resumeFlag.output.text).toContain('-- -r <conversation id>');
+    expect(childEntries(r)).toEqual([]);
   }, 60000);
 });

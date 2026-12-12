@@ -74,6 +74,7 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { dedupSessions } from '@/lib/session-dedup';
+import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
   deriveProfileDisplay,
@@ -104,7 +105,13 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import type { ClientSigningIdentity, NativeSigningIdentity } from '@/lib/client-signer';
 import { NativeIdentityPanel } from '@/components/settings/NativeIdentityPanel';
 import { currentNativeIdentity, inspectNativeIdentity, unlockNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
-import { assertNever, hubSupport, isValidMessage } from '@remi/shared';
+import {
+  type HarnessId,
+  assertNever,
+  hubSupport,
+  isHarnessId,
+  isValidMessage,
+} from '@remi/shared';
 import type {
   ProtocolMessage,
   PushPreferences,
@@ -311,6 +318,10 @@ function App() {
     undefined,
     () => createInitialProfileSheetState(),
   );
+  const [connectionHarnesses, setConnectionHarnesses] = useState<
+    Readonly<Record<string, readonly HarnessId[]>>
+  >({});
+  const connectionProtocolVersionsRef = useRef<Map<ConnectionId, unknown>>(new Map());
   const [recentDirectories, setRecentDirectories] = useState<readonly RecentDirectory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
@@ -588,6 +599,21 @@ function App() {
       case 'hello_ack': {
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
+          connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
+          const nextHarnesses = Array.isArray(message.harnesses)
+            ? message.harnesses.filter((h): h is HarnessId => isHarnessId(h))
+            : [];
+          setConnectionHarnesses((prev) => {
+            const existing = prev[connectionId];
+            if (
+              existing &&
+              existing.length === nextHarnesses.length &&
+              existing.every((item, index) => item === nextHarnesses[index])
+            ) {
+              return prev;
+            }
+            return { ...prev, [connectionId]: nextHarnesses };
+          });
           const supported = hubSupport(message, ['profile_usage']).supported;
           helloUsageRegistration(usageCapabilitiesRef.current, connectionId, supported, deviceTokenRef.current, pushPrefsRef.current,
             (token, prefs) => { usageSendRef.current(connectionId, createRegisterDeviceToken(token, 'ios', prefs)); });
@@ -2736,6 +2762,9 @@ function App() {
   const newSessionProfilesEnabled = newSessionConnection
     ? hubSupport(newSessionConnection, ['session_profiles']).supported
     : false;
+  const newSessionHarnesses = newSessionConnection
+    ? (connectionHarnesses[newSessionConnection.connectionId] ?? [])
+    : [];
   const newSessionProfileStatus = useMemo(
     () =>
       newSessionConnection
@@ -2751,6 +2780,23 @@ function App() {
 
   useEffect(() => {
     const currentConnectionIds = new Set(connections.map((connection) => connection.connectionId));
+    for (const connectionId of connectionProtocolVersionsRef.current.keys()) {
+      if (!currentConnectionIds.has(connectionId)) {
+        connectionProtocolVersionsRef.current.delete(connectionId);
+      }
+    }
+    setConnectionHarnesses((prev) => {
+      let changed = false;
+      const next: Record<string, readonly HarnessId[]> = {};
+      for (const [connectionId, harnesses] of Object.entries(prev)) {
+        if (currentConnectionIds.has(connectionId as ConnectionId)) {
+          next[connectionId] = harnesses;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     const profileConnectionIds = new Set<ConnectionId>([
       ...profileCapabilitiesRef.current.keys(),
       ...profileSharingRef.current.keys(),
@@ -3518,7 +3564,9 @@ function App() {
   const handleOpenNewSession = useCallback(() => {
     const conn = connections.find((c) => c.status === 'connected');
     if (!conn) return;
-    dispatchProfileSheet({ type: 'open' });
+    const advertised = connectionHarnesses[conn.connectionId] ?? [];
+    const defaultHarness = advertised.includes('claude') ? 'claude' : (advertised[0] ?? 'claude');
+    dispatchProfileSheet({ type: 'open', defaultHarness });
     setRecentDirectories([]);
     if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
     const sent = requestSessionHistory(conn.connectionId);
@@ -3531,7 +3579,7 @@ function App() {
     } else {
       setHistoryLoading(false);
     }
-  }, [connections, requestSessionHistory]);
+  }, [connections, connectionHarnesses, requestSessionHistory]);
 
   const handleRequestSessionProfiles = useCallback(
     (directory: string) => {
@@ -3567,9 +3615,10 @@ function App() {
   // home/cwd default; map that to undefined so the daemon uses its own default.
   // Close the sheet only when the request was actually sent.
   const handleStartSessionInDir = useCallback(
-    (directory: string, profileId?: string) => {
+    (directory: string, profileId?: string, harness?: HarnessId) => {
       let conn: ConnectionState | null = null;
       let requestId: UUID | null = null;
+      const chosenHarness = harness ?? profileSheetState.selectedHarness;
       if (profileId !== undefined) {
         const profileStart = runProfileCreateIfAllowed(
           profileSheetState,
@@ -3595,10 +3644,25 @@ function App() {
               });
               return null;
             }
-            return requestNewSession(conn.connectionId, directory.trim() || undefined, {
+            const targetConn = conn;
+            if (chosenHarness !== 'claude') {
+              return sendNewSessionRequest(
+                {
+                  protocolVersion: connectionProtocolVersionsRef.current.get(
+                    targetConn.connectionId,
+                  ),
+                  capabilities: targetConn.capabilities,
+                },
+                (message) => cmSendMessage(targetConn.connectionId, message),
+                directory.trim() || undefined,
+                { profile: profileId, harness: chosenHarness },
+              );
+            }
+            return requestNewSession(targetConn.connectionId, directory.trim() || undefined, {
               profile: profileId,
             });
           },
+          chosenHarness,
         );
         if (!profileStart.allowed) {
           dispatchProfileSheet({ type: 'create-start-rejected' });
@@ -3608,7 +3672,21 @@ function App() {
       } else {
         conn = connections.find((connection) => connection.status === 'connected') ?? null;
         if (!conn) return;
-        requestId = requestNewSession(conn.connectionId, directory.trim() || undefined);
+        const targetConn = conn;
+        requestId =
+          chosenHarness !== 'claude'
+            ? sendNewSessionRequest(
+                {
+                  protocolVersion: connectionProtocolVersionsRef.current.get(
+                    targetConn.connectionId,
+                  ),
+                  capabilities: targetConn.capabilities,
+                },
+                (message) => cmSendMessage(targetConn.connectionId, message),
+                directory.trim() || undefined,
+                { harness: chosenHarness },
+              )
+            : requestNewSession(targetConn.connectionId, directory.trim() || undefined);
       }
       if (!conn) return;
       if (!requestId) return;
@@ -3624,7 +3702,7 @@ function App() {
         dispatchProfileSheet({ type: 'close' });
       }
     },
-    [connections, profileSheetState, requestNewSession],
+    [cmSendMessage, connections, profileSheetState, requestNewSession],
   );
 
   // Surface a system message in a specific session's thread.
@@ -3943,6 +4021,9 @@ function App() {
         loading={historyLoading}
         onClose={() => dispatchProfileSheet({ type: 'close' })}
         directories={recentDirectories}
+        harnesses={newSessionHarnesses}
+        selectedHarness={profileSheetState.selectedHarness}
+        onSelectHarness={(harness) => dispatchProfileSheet({ type: 'harness-selected', harness })}
         profilesEnabled={newSessionProfilesEnabled}
         profileState={profileSheetState}
         profileStatusMachine={newSessionProfileStatus}
