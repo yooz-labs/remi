@@ -157,7 +157,7 @@ A plain window and a remi-spawned one are indistinguishable in `thread/started`,
   One directory per Codex window avoids all of it.
 - **An older remi erases Codex session ids.**
   Codex thread ids are kept in `sessions.json`, and a remi older than 0.7.16-dev.7 that writes that file afterwards drops them.
-  `remi codex` refuses to start while such a remi is running (`remi stop --all` stops it), and says so again when it starts, because it cannot stop an old binary that starts later.
+  `remi codex` refuses to start while such a remi is running (`remi stop --all` stops it), and warns at launch (naming what was found) when an older remi binary is found in the LaunchAgent plist or on `PATH` or a non-live older writer is recorded under `~/.remi`.
 
 ## Features
 

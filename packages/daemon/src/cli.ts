@@ -332,6 +332,7 @@ import {
   storedHarness,
 } from './session/index.ts';
 import { findLegacyWriters, readStatusFiles } from './session/legacy-writers.ts';
+import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
@@ -3264,8 +3265,8 @@ const harnessRegistry = new HarnessRegistry({
 // A Codex launch that will be refused is refused HERE, before a daemon boots or a wrapper takes
 // over the terminal (where console output goes to the log): a refused argument exits 2, an older
 // live remi exits 1, and nothing has been written yet. A daemon's arguments are what follows
-// `--` (`explicitArgs`: a hub puts the ones it validated there, last). What the launch cannot
-// protect against is said once.
+// `--` (`explicitArgs`: a hub puts the ones it validated there, last). When an older remi
+// binary or recorded non-live writer is found on the machine, the launch warns once with what was found.
 let codexLaunchArgs: string[] = [];
 if (codexHarness) {
   // A daemon reads its arguments from what follows `--` and nothing else (a hub appends them
@@ -3292,7 +3293,16 @@ if (codexHarness) {
     process.exit(preflight.exitCode);
   }
   codexLaunchArgs = preflight.args;
-  console.error(olderRemiNotice());
+  const olderRemi = await findOlderRemi({
+    home: os.homedir(),
+    remiDir: REMI_DIR,
+    pathEnv: process.env['PATH'],
+    ownVersion: REMI_VERSION,
+    selfPid: process.pid,
+  });
+  if (olderRemi.length > 0) {
+    console.error(olderRemiNotice(olderRemi));
+  }
 }
 let agyLaunchArgs: string[] = [];
 if (agyHarness) {
@@ -3312,7 +3322,16 @@ if (agyHarness) {
     process.exit(preflight.exitCode);
   }
   agyLaunchArgs = preflight.args;
-  console.error(agyOlderRemiNotice());
+  const olderRemi = await findOlderRemi({
+    home: os.homedir(),
+    remiDir: REMI_DIR,
+    pathEnv: process.env['PATH'],
+    ownVersion: REMI_VERSION,
+    selfPid: process.pid,
+  });
+  if (olderRemi.length > 0) {
+    console.error(agyOlderRemiNotice(olderRemi));
+  }
 }
 
 const sessionHandlers: SessionHandlers = createSessionHandlers({
