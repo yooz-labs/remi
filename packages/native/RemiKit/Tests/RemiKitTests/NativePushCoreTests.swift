@@ -86,95 +86,105 @@ struct OwnedPushContext: Sendable {
 }
 
 struct NativePushCoreTests {
-    @Test func notificationOnlyTrustOpensVerifiedPushWithoutForegroundRelay() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vector = try #require((oracle["cases"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "question" }))
-        let content = try #require(vector["content"] as? [String: Any])
-        let full = try OwnedPushContext(vector: vector, oracle: oracle)
-        let notificationOnly = try OwnedPushContext(vector: vector, oracle: oracle)
-        defer { try? full.cleanup(); try? notificationOnly.cleanup() }
-        let carrier = try OwnedPushContext.carrier(vector)
-        let fullOpened = try full.store.open(carrier: carrier, now: 1_700_000_001)
-        #expect(!fullOpened.machine.notificationOnly)
-
-        try notificationOnly.store.forgetMachine(room: notificationOnly.room)
-        try notificationOnly.store.commitNotificationMachine(room: notificationOnly.room,
-            machinePublicKey: RelayCrypto.unb64(#require(content["machinePublicKey"] as? String)),
-            origin: "https://relay.example.invalid", relayURL: "wss://relay.example.invalid",
-            authority: notificationOnly.authority, generation: notificationOnly.generation)
-        #expect(try notificationOnly.store.machine(room: notificationOnly.room)?.notificationOnly == true)
-        #expect(try notificationOnly.store.completedMachines().isEmpty)
-
-        let invalid = try OwnedPushContext.resealed(vector, oracle: oracle,
-            payload: RelayOracle.hex(#require(vector["payloadHex"] as? String)), corruptSignature: true)
-        #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: invalid, now: 1_700_000_001) }
-        let opened = try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001)
-        #expect(opened.machine.notificationOnly)
-        #expect(opened.contentDigest == fullOpened.contentDigest)
-        #expect(opened.questionID == fullOpened.questionID)
-        try notificationOnly.store.recheck(opened, now: 1_700_000_001)
-        #expect(try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001).contentDigest == opened.contentDigest)
-        #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: carrier, now: opened.expiresAt) }
-        try notificationOnly.store.forgetMachine(room: notificationOnly.room)
-        #expect(throws: (any Error).self) { try notificationOnly.store.recheck(opened, now: 1_700_000_001) }
-        #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001) }
-    }
-
-    @Test func sharedFacadeOpensAllTenReviewedOriginalCapsules() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vectors = try #require(oracle["cases"] as? [[String: Any]])
-        #expect(vectors.count == 10)
-        for vector in vectors {
-            let context = try OwnedPushContext(vector: vector, oracle: oracle)
-            defer { try? context.cleanup() }
-            let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
+    @Test func notificationOnlyTrustOpensVerifiedPushWithoutForegroundRelay() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vector = try #require((oracle["cases"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "question" }))
             let content = try #require(vector["content"] as? [String: Any])
-            #expect(opened.collapseID == content["collapseId"] as? String)
-            #expect(opened.revision == content["revision"] as? Int64)
-            #expect(opened.machine.authority == context.authority)
-            try context.store.recheck(opened, now: 1_700_000_001)
-            #expect(try context.store.open(carrier: opened.originalCarrier, now: 1_700_000_001).contentDigest == opened.contentDigest)
+            let full = try OwnedPushContext(vector: vector, oracle: oracle)
+            let notificationOnly = try OwnedPushContext(vector: vector, oracle: oracle)
+            defer { try? full.cleanup(); try? notificationOnly.cleanup() }
+            let carrier = try OwnedPushContext.carrier(vector)
+            let fullOpened = try full.store.open(carrier: carrier, now: 1_700_000_001)
+            #expect(!fullOpened.machine.notificationOnly)
+
+            try notificationOnly.store.forgetMachine(room: notificationOnly.room)
+            try notificationOnly.store.commitNotificationMachine(room: notificationOnly.room,
+                machinePublicKey: RelayCrypto.unb64(#require(content["machinePublicKey"] as? String)),
+                origin: "https://relay.example.invalid", relayURL: "wss://relay.example.invalid",
+                authority: notificationOnly.authority, generation: notificationOnly.generation)
+            #expect(try notificationOnly.store.machine(room: notificationOnly.room)?.notificationOnly == true)
+            #expect(try notificationOnly.store.completedMachines().isEmpty)
+
+            let invalid = try OwnedPushContext.resealed(vector, oracle: oracle,
+                payload: RelayOracle.hex(#require(vector["payloadHex"] as? String)), corruptSignature: true)
+            #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: invalid, now: 1_700_000_001) }
+            let opened = try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001)
+            #expect(opened.machine.notificationOnly)
+            #expect(opened.contentDigest == fullOpened.contentDigest)
+            #expect(opened.questionID == fullOpened.questionID)
+            try notificationOnly.store.recheck(opened, now: 1_700_000_001)
+            #expect(try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001).contentDigest == opened.contentDigest)
+            #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: carrier, now: opened.expiresAt) }
+            try notificationOnly.store.forgetMachine(room: notificationOnly.room)
+            #expect(throws: (any Error).self) { try notificationOnly.store.recheck(opened, now: 1_700_000_001) }
+            #expect(throws: (any Error).self) { try notificationOnly.store.open(carrier: carrier, now: 1_700_000_001) }
         }
     }
 
-    @Test func forgottenTrustCannotBeRestoredByReadsOrRecipientAccess() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
-        let context = try OwnedPushContext(vector: vector, oracle: oracle)
-        defer { try? context.cleanup() }
-        let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
-        try context.store.forgetMachine(room: context.room)
-        #expect(try context.store.machine(room: context.room) == nil)
-        #expect(try context.store.recipient() != nil)
-        #expect(throws: (any Error).self) { try context.store.recheck(opened, now: 1_700_000_001) }
-        #expect(throws: (any Error).self) { try context.store.open(carrier: opened.originalCarrier, now: 1_700_000_001) }
-        #expect(try context.store.completedMachines().isEmpty)
+    @Test func sharedFacadeOpensAllTenReviewedOriginalCapsules() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vectors = try #require(oracle["cases"] as? [[String: Any]])
+            #expect(vectors.count == 10)
+            for vector in vectors {
+                let context = try OwnedPushContext(vector: vector, oracle: oracle)
+                defer { try? context.cleanup() }
+                let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
+                let content = try #require(vector["content"] as? [String: Any])
+                #expect(opened.collapseID == content["collapseId"] as? String)
+                #expect(opened.revision == content["revision"] as? Int64)
+                #expect(opened.machine.authority == context.authority)
+                try context.store.recheck(opened, now: 1_700_000_001)
+                #expect(try context.store.open(carrier: opened.originalCarrier, now: 1_700_000_001).contentDigest == opened.contentDigest)
+            }
+        }
     }
 
-    @Test func generationChangeRevokesPreparedEffectsEvenWithSamePublicKey() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
-        let context = try OwnedPushContext(vector: vector, oracle: oracle)
-        defer { try? context.cleanup() }
-        let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
-        let lease = try context.store.acquireIdentityMutation()
-        defer { lease.release() }
-        let generation = try lease.invalidate()
-        try lease.install(context.authority, generation: generation)
-        #expect(generation != context.generation)
-        #expect(throws: (any Error).self) { try context.store.recheck(opened, now: 1_700_000_001) }
+    @Test func forgottenTrustCannotBeRestoredByReadsOrRecipientAccess() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
+            let context = try OwnedPushContext(vector: vector, oracle: oracle)
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
+            try context.store.forgetMachine(room: context.room)
+            #expect(try context.store.machine(room: context.room) == nil)
+            #expect(try context.store.recipient() != nil)
+            #expect(throws: (any Error).self) { try context.store.recheck(opened, now: 1_700_000_001) }
+            #expect(throws: (any Error).self) { try context.store.open(carrier: opened.originalCarrier, now: 1_700_000_001) }
+            #expect(try context.store.completedMachines().isEmpty)
+        }
     }
-    @Test func decryptableCapsuleStillRequiresMachineSignature() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
-        let context = try OwnedPushContext(vector: vector, oracle: oracle)
-        defer { try? context.cleanup() }
-        let payload = try RelayOracle.hex(#require(vector["payloadHex"] as? String))
-        let valid = try OwnedPushContext.resealed(vector, oracle: oracle, payload: payload)
-        _ = try context.store.open(carrier: valid, now: 1_700_000_001)
-        let invalid = try OwnedPushContext.resealed(vector, oracle: oracle, payload: payload, corruptSignature: true)
-        #expect(throws: (any Error).self) { try context.store.open(carrier: invalid, now: 1_700_000_001) }
-        #expect(try context.store.generation() == context.generation)
-        #expect(try context.store.completedMachines().count == 1)
+
+    @Test func generationChangeRevokesPreparedEffectsEvenWithSamePublicKey() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
+            let context = try OwnedPushContext(vector: vector, oracle: oracle)
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: OwnedPushContext.carrier(vector), now: 1_700_000_001)
+            let lease = try context.store.acquireIdentityMutation()
+            defer { lease.release() }
+            let generation = try lease.invalidate()
+            try lease.install(context.authority, generation: generation)
+            #expect(generation != context.generation)
+            #expect(throws: (any Error).self) { try context.store.recheck(opened, now: 1_700_000_001) }
+        }
+    }
+    @Test func decryptableCapsuleStillRequiresMachineSignature() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vector = try #require((oracle["cases"] as? [[String: Any]])?.first)
+            let context = try OwnedPushContext(vector: vector, oracle: oracle)
+            defer { try? context.cleanup() }
+            let payload = try RelayOracle.hex(#require(vector["payloadHex"] as? String))
+            let valid = try OwnedPushContext.resealed(vector, oracle: oracle, payload: payload)
+            _ = try context.store.open(carrier: valid, now: 1_700_000_001)
+            let invalid = try OwnedPushContext.resealed(vector, oracle: oracle, payload: payload, corruptSignature: true)
+            #expect(throws: (any Error).self) { try context.store.open(carrier: invalid, now: 1_700_000_001) }
+            #expect(try context.store.generation() == context.generation)
+            #expect(try context.store.completedMachines().count == 1)
+        }
     }
 }

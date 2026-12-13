@@ -200,12 +200,12 @@ struct DirectTerminalPaneSourceTests {
                     buffer.removeSubrange(...newline)
                     return line
                 }
-                let handle = output
-                let chunk = try await Task.detached { () throws -> Data in
-                    try withExtendedLifetime(handle) {
+                let box = OwnedBlockingWork.UncheckedTransfer(output)
+                let chunk = try await OwnedBlockingWork.runIO { () throws -> Data in
+                    try withExtendedLifetime(box.value) {
                         var chunkBuffer = [UInt8](repeating: 0, count: 4096)
                         while true {
-                            let count = Darwin.read(handle.fileDescriptor, &chunkBuffer, chunkBuffer.count)
+                            let count = Darwin.read(box.value.fileDescriptor, &chunkBuffer, chunkBuffer.count)
                             if count > 0 {
                                 return Data(chunkBuffer[..<count])
                             }
@@ -218,7 +218,7 @@ struct DirectTerminalPaneSourceTests {
                             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                         }
                     }
-                }.value
+                }
                 if chunk.isEmpty {
                     guard !buffer.isEmpty else { throw CocoaError(.fileReadUnknown) }
                     let rest = buffer

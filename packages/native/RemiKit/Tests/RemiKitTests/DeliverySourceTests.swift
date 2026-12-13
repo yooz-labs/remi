@@ -136,17 +136,18 @@ struct DeliverySourceTests {
         }
     }
 
-    /// Pipe reads can block while the owned source starts. Keep those reads off MainActor so
-    /// native notification callbacks and their deadlines continue to run in the full suite.
+    /// Pipe reads can block while the owned source starts. Keep those reads off MainActor
+    /// and Swift's cooperative pool so notification callbacks continue to run.
     private nonisolated static func readLine(from handle: FileHandle) async throws -> Data {
-        try await Task.detached {
+        let box = OwnedBlockingWork.UncheckedTransfer(handle)
+        return try await OwnedBlockingWork.runIO {
             var data = Data()
-            while data.count < 4096, let next = try handle.read(upToCount: 1), let byte = next.first {
+            while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
                 if byte == 10 { return data }
                 data.append(byte)
             }
             throw Failure.deadline("owned source metadata")
-        }.value
+        }
     }
 
     private func until(_ label: String, _ condition: () async throws -> Bool) async throws {
