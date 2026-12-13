@@ -789,9 +789,9 @@ public actor RemiConnection {
     /// bypass the route gate, or infer host receipt from successful socket handoff.
     func sendImageBegin(_ begin: ImageUploadBegin, authority: ImageBeginAuthority,
                         ticket: ImageEffectTicket) async -> ImageBeginSendResult {
+        let attempt = ImageBeginAttempt(begin: begin, authority: authority, ticket: ticket, kind: .begin, phase: UUID())
         do {
             let frame = try ImageUploadMessage.begin(begin).encodedFrame()
-            let attempt = ImageBeginAttempt(begin: begin, authority: authority, ticket: ticket, kind: .begin, phase: UUID())
             #if DEBUG
             try await ownedImageBeforeSend?()
             #endif
@@ -801,6 +801,10 @@ public actor RemiConnection {
             #endif
             return .handedOff
         } catch {
+            // Only the operation this attempt created (same phase); never an earlier one.
+            if var current = imageBeginOperation, current.authority == authority, current.phase == attempt.phase {
+                current.flow.disconnected(); imageBeginOperation = current
+            }
             return ticket.retire() == .noEffect ? .notInvoked : .uncertain
         }
     }

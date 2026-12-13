@@ -6,7 +6,26 @@ import Testing
 @testable import RemiKit
 @testable import RemiPush
 
+/// A malformed inbound image-family frame surfaces from `handle` as a `WireFrameError`
+/// (the `.invalid` case is rethrown as-is). It must reject the direct socket, never count as
+/// transport loss that retries or falls back.
+struct ImageFrameViolationTests {
+    @Test func malformedImageFrameErrorsAreLocalProtocolViolations() {
+        for error in [WireFrameError.invalid("shape") as any Error, WireFrameError.malformedJSON, WireFrameError.oversize] {
+            #expect(RemiConnection.isLocalProtocolViolation(error))
+            #expect(!RemiConnection.shouldRetryDirectFailure(error: error, deadlineUnreachable: false, wasAdmitted: true))
+            #expect(!RemiConnection.shouldRetryDirectFailure(error: error, deadlineUnreachable: false, wasAdmitted: false))
+        }
+    }
+}
+
 #if os(macOS) && DEBUG
+private final class OwnedAdvertisedCapabilities: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func set(_ value: [String]) { lock.lock(); stored = value; lock.unlock() }
+    var value: [String] { lock.lock(); defer { lock.unlock() }; return stored }
+}
 private actor OwnedImageSendGate {
     var entered = false
     var released = false
@@ -21,7 +40,8 @@ private actor OwnedImageSendGate {
     private enum Failure: Error { case deadline }
 
     @Test(arguments: [("fixture.png", "insert"), ("fixture.jpg", "insert"), ("fixture.png", "cancel"),
-                      ("fixture.png", "stale"), ("fixture.png", "disconnect"), ("fixture.png", "timeout")])
+                      ("fixture.png", "stale"), ("fixture.png", "disconnect"), ("fixture.png", "timeout"),
+                      ("fixture.png", "lost")])
     func ownedSourceStagesAndExplicitlyInsertsImageWithoutEnter(_ scenario: (String, String)) async throws {
         let (filename, mode) = scenario
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -85,6 +105,24 @@ private actor OwnedImageSendGate {
             try await withPreparedInstallation(payload: bytes, begin: begin, machineKey: machineKey) { installation, record in
                 let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
                                                        begin: begin, machineKey: machineKey, now: 0)
+                if mode == "lost" {
+                    // The begin entered the socket and its send then failed: the operation it
+                    // created is disconnected, so no later reply can advance it.
+                    try await client.ownedSetImageAfterSend { throw Failure.deadline }
+                    await transfer.begin()
+                    #expect(transfer.state == .uncertain)
+                    let captured = await client.imageBeginAuthority(for: begin, machineKey: machineKey)
+                    let authority = try #require(captured)
+                    #expect(await client.imageBeginProgress(authority: authority) == .uncertain)
+                    try await Task.sleep(for: .milliseconds(200))
+                    #expect(await client.imageBeginProgress(authority: authority) == .uncertain)
+                    try await client.ownedSetImageAfterSend(nil)
+                    let lost = try await stats(input: input, output: output)
+                    #expect(lost["begins"] as? Int == 1)
+                    #expect(lost["chunks"] as? Int == 0)
+                    #expect(installation.journal.snapshot.records.first?.exposure == .partialPossible)
+                    return
+                }
                 await transfer.begin()
                 let deadline = ContinuousClock.now.advanced(by: .seconds(20))
                 while ContinuousClock.now < deadline {
@@ -315,6 +353,27 @@ private actor OwnedImageSendGate {
             #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
             try await client.ownedSetImageBeforeSend(nil)
 
+            // Cancellation after the durable partial boundary and before socket entry: nothing
+            // is sent, and the state names the local cleanup the record still needs.
+            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
+                let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
+                                                       begin: begin, machineKey: machineKey, now: 0)
+                let entryGate = OwnedImageSendGate()
+                try await client.ownedSetImageBeforeSend { try await entryGate.hold() }
+                let sending = Task { await transfer.begin() }
+                do { try await until { await entryGate.entered } }
+                catch { await entryGate.release(); await sending.value; throw error }
+                #expect(installation.journal.snapshot.records.first?.exposure == .partialPossible)
+                transfer.cancel()
+                #expect(transfer.state == .notInvokedCleanupPending)
+                await entryGate.release()
+                await sending.value
+                #expect(transfer.state == .notInvokedCleanupPending)
+                try await client.ownedSetImageBeforeSend(nil)
+                #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
+                try installation.snapshots.abandon(id: record, confirmed: true)
+            }
+
             // Real source server, real WSS and the composed storage owner; only a begin frame
             // is exercised. No image bytes or Claude insertion are asserted by this fixture.
             try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
@@ -340,6 +399,95 @@ private actor OwnedImageSendGate {
             }
             await stop()
         } catch {
+            await stop()
+            throw error
+        }
+    }
+
+    /// The production boundary: a signed wss:// daemon that advertises both image capabilities
+    /// on a secure profile, with no owned fixture enabled, still yields no image authority, so a
+    /// transfer is unavailable and no image frame reaches the daemon.
+    @Test func signedSecureDaemonWithImageCapabilitiesGetsNoAuthorityWithoutTheFixture() async throws {
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/delivery-source-fixture.ts")
+        let identity = ClientIdentity()
+        let process = Process()
+        let own = try OwnedRecoveryFixture.configure(process, script: script,
+            arguments: ["image-tls", identity.publicIdentity.publicKey],
+            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
+        let input = Pipe(), output = Pipe()
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
+        let log = own.appendingPathComponent("image-production-gate.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        let errors = try FileHandle(forWritingTo: log)
+        process.standardInput = input; process.standardOutput = output; process.standardError = errors
+        try process.run()
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(45))
+            if !Task.isCancelled, process.isRunning { process.terminate() }
+        }
+        defer { watchdog.cancel() }
+        var connection: RemiConnection?
+        var testSession: URLSession?
+        func stop() async {
+            await connection?.stop()
+            testSession?.invalidateAndCancel()
+            if process.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8)) }
+            try? input.fileHandleForWriting.close()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while process.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+            if process.isRunning { process.terminate() }
+            let end = ContinuousClock.now.advanced(by: .seconds(3))
+            while process.isRunning, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
+            #expect(!process.isRunning)
+            try? errors.close()
+        }
+        do {
+            let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
+            let port = try #require(ready["port"] as? Int)
+            let sessionID = try #require(ready["sessionId"] as? String)
+            let bindingID = try #require(ready["imageBinding"] as? String)
+            let publicKey = try #require(ready["publicKey"] as? String)
+            let machineKey = try #require(Data(base64Encoded: publicKey))
+            let ca = try OwnedRelayCA(path: #require(ready["certPath"] as? String))
+            let session = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            testSession = session
+            let advertised = OwnedAdvertisedCapabilities()
+            let client = RemiConnection(configuration: .init(url: try #require(URL(string: "wss://127.0.0.1:\(port)/ws")),
+                clientVersion: "owned", clientId: "owned", expectedServerPublicKey: publicKey, secureTransport: true),
+                identity: identity, stateHandler: { _ in }, eventHandler: { event in
+                    if case .hello(let hello, let authority) = event, authority != nil {
+                        advertised.set(hello.capabilities ?? [])
+                    }
+                })
+            connection = client
+            try await client.useOwnedTestSession(session)
+            // Deliberately no enableOwnedImageFixture().
+            await client.start()
+            try await until {
+                if case .connected = await client.ownedCurrentState { return true }
+                return false
+            }
+            #expect(await client.ownedConfiguration.secureTransport)
+            #expect(Set(advertised.value).isSuperset(of: ["image_staging", "image_insertion"]))
+            let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: "2026-10-31T00:00:00.000Z", sessionId: sessionID)
+            let binding = AttachedBinding(harness: .claude, harnessSessionId: bindingID)
+            let payload = Data([1, 2, 3])
+            let begin = ImageUploadBegin(header: header, binding: binding, mediaType: .png, byteLength: payload.count,
+                                         digest: WireGuards.encodeBase64URL(Data(SHA256.hash(data: payload))))
+            #expect(await client.imageBeginAuthority(for: begin, machineKey: machineKey) == nil)
+            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
+                let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
+                                                       begin: begin, machineKey: machineKey, now: 0)
+                await transfer.begin()
+                #expect(transfer.state == .unavailable)
+                #expect(installation.journal.snapshot.records.first?.exposure == .prepared)
+                try installation.snapshots.abandon(id: record, confirmed: true)
+            }
+            #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
+            await stop()
+        } catch {
+            print("Owned production-gate fixture failed; inspect \(log.path)")
             await stop()
             throw error
         }

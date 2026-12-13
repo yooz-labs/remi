@@ -26,6 +26,8 @@ final class ImageTransferOwner {
     private var authority: ImageBeginAuthority?
     private var ticket: ImageEffectTicket?
     private var reader: ImageSnapshotReader?
+    /// Set once the durable partial-possible boundary is recorded for this attempt.
+    private var partialMarked = false
     private(set) var state: State = .ready
 
     init(installation: ImageInstallationOwner, connection: RemiConnection, recordID: UUID,
@@ -61,6 +63,7 @@ final class ImageTransferOwner {
             guard let digest = WireGuards.decodeBase64URL(beginMessage.digest) else { throw Failure.invalidPreparedCopy }
             reader = try installation.snapshots.openUploadReader(id: recordID, byteCount: beginMessage.byteLength, digest: digest)
             try installation.journal.markPartialPossible(recordID)
+            partialMarked = true
         }
         catch {
             reader?.close(); reader = nil
@@ -80,7 +83,7 @@ final class ImageTransferOwner {
             reader?.close(); reader = nil
             state = .uncertain
         case .handedOff:
-            if state == .cancelled {
+            if state == .cancelled || state == .notInvokedCleanupPending {
                 reader?.close(); reader = nil
                 state = .uncertain
             } else if state == .beginning {
@@ -223,7 +226,13 @@ final class ImageTransferOwner {
     /// Synchronous retirement prevents a queued begin from entering after cancellation.
     func cancel() {
         if state == .beginning, let ticket {
-            state = ticket.retire() == .noEffect ? .cancelled : .uncertain
+            // Before socket entry nothing was sent. Once the partial boundary is durable the
+            // record needs local cleanup, so that is the state, not a plain cancellation.
+            if ticket.retire() == .noEffect {
+                state = partialMarked ? .notInvokedCleanupPending : .cancelled
+            } else {
+                state = .uncertain
+            }
             reader?.close(); reader = nil
         } else if case .inserting(let expiry) = state, let ticket {
             _ = ticket.retire()
