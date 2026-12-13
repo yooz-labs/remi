@@ -428,13 +428,14 @@ export class StatusBar {
 
   /**
    * #932 durable fix: notify the bar that the PTY-forwarding scanner just
-   * observed Claude emit a bare `ESC[r` (DECSTBM full-screen scroll-region
-   * reset) -- row N is unprotected until the region is re-asserted, so this
-   * attempts an immediate repaint rather than waiting out the normal tick
-   * or the up-to-`HEARTBEAT_MS` heartbeat window. Safe to call any time
-   * (same guards as `render()` apply); if `isBoundaryClean()` still refuses
-   * the attempt -- the reset chunk was followed by more bytes that left the
-   * stream mid-sequence -- the intent is not dropped: it stays pending for
+   * observed a bare `ESC[r` (DECSTBM full-screen scroll-region reset) or an
+   * alternate-screen transition (`?47`/`?1047`/`?1049` `h`/`l`, #1884) --
+   * row N may be unprotected or cleared until the region and bar are
+   * re-asserted, so this attempts an immediate repaint rather than waiting out
+   * the normal tick or the up-to-`HEARTBEAT_MS` heartbeat window. Safe to call
+   * any time (same guards as `render()` apply); if `isBoundaryClean()` still
+   * refuses the attempt -- the reset chunk was followed by more bytes that left
+   * the stream mid-sequence -- the intent is not dropped: it stays pending for
    * the next capable `render()` call (see `forceRepaintPending`'s doc).
    */
   notifyScrollRegionReset(): void {

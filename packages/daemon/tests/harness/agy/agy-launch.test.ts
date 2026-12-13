@@ -49,6 +49,25 @@ async function freeLoopbackPort(): Promise<number> {
   return port;
 }
 
+const AMBIENT_CLAUDE_ENV_VARS = [
+  'REMI_PORT',
+  'REMI_STATUS_BAR',
+  'CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN',
+] as const;
+
+function scrubAmbientClaudeEnv(): () => void {
+  const saved = AMBIENT_CLAUDE_ENV_VARS.map((key) => [key, process.env[key]] as const);
+  for (const key of AMBIENT_CLAUDE_ENV_VARS) {
+    Reflect.deleteProperty(process.env, key);
+  }
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
+    }
+  };
+}
+
 async function until(cond: () => boolean, what: string, timeoutMs = 8000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!cond()) {
@@ -366,10 +385,20 @@ if (mode === 'lifecycle') {
   });
   process.stdout.write('hello-from-fake-agy\\n');
   let sentReset = false;
+  let sentAltEnter = false;
+  let sentAltExit = false;
   while (!fs.existsSync(path.join(d, 'release'))) {
     if (!sentReset && fs.existsSync(path.join(d, 'emit-reset'))) {
       sentReset = true;
       process.stdout.write('\\x1b[r');
+    }
+    if (!sentAltEnter && fs.existsSync(path.join(d, 'emit-alt-enter'))) {
+      sentAltEnter = true;
+      process.stdout.write('\\x1b[?1049h');
+    }
+    if (!sentAltExit && fs.existsSync(path.join(d, 'emit-alt-exit'))) {
+      sentAltExit = true;
+      process.stdout.write('\\x1b[?1049l');
     }
     await Bun.sleep(20);
   }
@@ -517,11 +546,13 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
   let fakeDir: string;
   let hooksDir: string;
   let originalPath: string | undefined;
+  let restoreAmbientEnv: (() => void) | undefined;
   let registry: SessionRegistry;
   let launched: HarnessSession[];
   let servers: ReturnType<typeof createServer>[];
 
   beforeEach(() => {
+    restoreAmbientEnv = scrubAmbientClaudeEnv();
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-e2e-')));
     workDir = path.join(tmpDir, 'repo');
     fakeDir = path.join(tmpDir, 'fake');
@@ -562,6 +593,8 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     Reflect.deleteProperty(process.env, 'REMI_PASSPHRASE');
     Reflect.deleteProperty(process.env, 'REMI_PUSH_SECRET');
     Reflect.deleteProperty(process.env, 'TELEGRAM_BOT_TOKEN');
+    restoreAmbientEnv?.();
+    restoreAmbientEnv = undefined;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -1227,6 +1260,7 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       const childEnv = JSON.parse(fs.readFileSync(path.join(fakeDir, 'env.json'), 'utf8')) as {
         KEYS: string[];
       };
+      expect(childEnv.KEYS).not.toContain('REMI_PORT');
       expect(childEnv.KEYS).not.toContain('REMI_STATUS_BAR');
       expect(childEnv.KEYS).not.toContain('CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN');
 
@@ -1306,8 +1340,10 @@ describe('cli.ts agy integration paths', () => {
   let remiHome: string;
   let fakeDir: string;
   let fakeBin: string;
+  let restoreAmbientEnv: (() => void) | undefined;
 
   beforeEach(() => {
+    restoreAmbientEnv = scrubAmbientClaudeEnv();
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-cli-')));
     workDir = path.join(tmpDir, 'repo');
     remiHome = path.join(tmpDir, 'home');
@@ -1322,11 +1358,13 @@ describe('cli.ts agy integration paths', () => {
   });
 
   afterEach(() => {
+    restoreAmbientEnv?.();
+    restoreAmbientEnv = undefined;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   test('launches via remi --agy, remi agy, and --harness agy, refuses invalid flags & profiles, and formats --sessions / mismatch guidance', async () => {
-    const baseEnv = {
+    const baseEnv: Record<string, string | undefined> = {
       ...process.env,
       PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
       REMI_HOME: remiHome,
@@ -1334,6 +1372,9 @@ describe('cli.ts agy integration paths', () => {
       FAKE_AGY_DIR: fakeDir,
       FAKE_AGY_MODE: 'fast-exit',
     };
+    for (const key of AMBIENT_CLAUDE_ENV_VARS) {
+      Reflect.deleteProperty(baseEnv, key);
+    }
 
     const port1 = String(await freeLoopbackPort());
     const launchRes = await runCli(
@@ -1461,6 +1502,18 @@ describe('cli.ts agy integration paths', () => {
       fs.mkdirSync(subFakeDir, { recursive: true });
       fs.mkdirSync(subRemiHome, { recursive: true });
       const chunks: Buffer[] = [];
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        REMI_HOME: subRemiHome,
+        REMI_HUB_AUTOSTART: '0',
+        FAKE_AGY_DIR: subFakeDir,
+        FAKE_AGY_MODE: 'status-bar-pty',
+        TERM: 'xterm-256color',
+      };
+      for (const key of AMBIENT_CLAUDE_ENV_VARS) {
+        Reflect.deleteProperty(env, key);
+      }
       const proc = Bun.spawn(
         [
           process.execPath,
@@ -1477,15 +1530,7 @@ describe('cli.ts agy integration paths', () => {
         ],
         {
           cwd: workDir,
-          env: {
-            ...process.env,
-            PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
-            REMI_HOME: subRemiHome,
-            REMI_HUB_AUTOSTART: '0',
-            FAKE_AGY_DIR: subFakeDir,
-            FAKE_AGY_MODE: 'status-bar-pty',
-            TERM: 'xterm-256color',
-          },
+          env,
           terminal: {
             cols: 100,
             rows: 30,
@@ -1512,6 +1557,12 @@ describe('cli.ts agy integration paths', () => {
         'wrapper fake agy initial size',
       );
       expect(fs.readFileSync(path.join(fakeDir1, 'size'), 'utf8').trim()).toBe('29 100');
+      const wrapperEnv = JSON.parse(fs.readFileSync(path.join(fakeDir1, 'env.json'), 'utf8')) as {
+        KEYS: string[];
+      };
+      expect(wrapperEnv.KEYS).not.toContain('REMI_PORT');
+      expect(wrapperEnv.KEYS).not.toContain('REMI_STATUS_BAR');
+      expect(wrapperEnv.KEYS).not.toContain('CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN');
 
       const row30BarPrefix = `\x1b[1;29r\x1b[30;1H\x1b[2K\x1b[7mremi:${port1} `;
       await until(
@@ -1519,17 +1570,20 @@ describe('cli.ts agy integration paths', () => {
         'initial row-30 status bar and fake agy output',
       );
 
-      // Emit a bare ESC[r from child PTY: observeLocalPtyOutput must immediately trigger a repaint well inside HEARTBEAT_MS.
+      // Emit bare ESC[r, ?1049h, and ?1049l from child PTY: observeLocalPtyOutput must immediately
+      // trigger a repaint well inside HEARTBEAT_MS for each transition.
       const countRow30Paints = () => w1.output().split(row30BarPrefix).length - 1;
-      const paintsBeforeReset = countRow30Paints();
-      const resetIssuedAt = Date.now();
-      fs.writeFileSync(path.join(fakeDir1, 'emit-reset'), '1');
-      await until(
-        () => countRow30Paints() > paintsBeforeReset,
-        'immediate status bar repaint after ESC[r',
-        Math.max(500, HEARTBEAT_MS - 300),
-      );
-      expect(Date.now() - resetIssuedAt).toBeLessThan(HEARTBEAT_MS);
+      for (const triggerFile of ['emit-reset', 'emit-alt-enter', 'emit-alt-exit'] as const) {
+        const paintsBefore = countRow30Paints();
+        const issuedAt = Date.now();
+        fs.writeFileSync(path.join(fakeDir1, triggerFile), '1');
+        await until(
+          () => countRow30Paints() > paintsBefore,
+          `immediate status bar repaint after ${triggerFile}`,
+          Math.max(500, HEARTBEAT_MS - 300),
+        );
+        expect(Date.now() - issuedAt, triggerFile).toBeLessThan(HEARTBEAT_MS);
+      }
 
       // Resize wrapper PTY to 90x24 -> child sees 23x90 and status bar repaints on row 24.
       w1.proc.terminal?.resize(90, 24);

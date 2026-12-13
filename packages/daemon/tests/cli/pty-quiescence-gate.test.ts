@@ -295,6 +295,51 @@ describe('PtyQuiescenceGate.observe scroll-region-reset detection (ESC[r)', () =
   });
 });
 
+describe('PtyQuiescenceGate.observe alternate-screen transition detection (#1884)', () => {
+  test('reports ?47h/l, ?1047h/l, and ?1049h/l transitions in one chunk', () => {
+    for (const seq of ['?47h', '?47l', '?1047h', '?1047l', '?1049h', '?1049l']) {
+      const gate = new PtyQuiescenceGate();
+      expect(gate.observe(bytes([ESC], '[', seq)), seq).toBe(true);
+      expect(gate.isBoundaryClean(), seq).toBe(true);
+    }
+  });
+
+  test('reports combined DEC private mode parameters containing an alt-screen mode', () => {
+    const gate = new PtyQuiescenceGate();
+    expect(gate.observe(bytes([ESC], '[?25l', [ESC], '[?2004;1049h'))).toBe(true);
+    expect(gate.observe(bytes([ESC], '[?1049;25l'))).toBe(true);
+  });
+
+  test('reports split ?1049h / ?1049l only once the final byte arrives', () => {
+    const gate = new PtyQuiescenceGate();
+    expect(gate.observe(bytes([ESC], '[?104'))).toBe(false);
+    expect(gate.isBoundaryClean()).toBe(false);
+    expect(gate.observe(bytes('9h'))).toBe(true);
+    expect(gate.isBoundaryClean()).toBe(true);
+
+    expect(gate.observe(bytes([ESC], '[?1049'))).toBe(false);
+    expect(gate.isBoundaryClean()).toBe(false);
+    expect(gate.observe(bytes('l'))).toBe(true);
+    expect(gate.isBoundaryClean()).toBe(true);
+  });
+
+  test('reports true even if followed by an incomplete sequence in the same chunk (gate stays dirty)', () => {
+    const gate = new PtyQuiescenceGate();
+    expect(gate.observe(bytes([ESC], '[?1049h', [ESC], '[3'))).toBe(true);
+    expect(gate.isBoundaryClean()).toBe(false);
+    expect(gate.observe(bytes('1m'))).toBe(false);
+    expect(gate.isBoundaryClean()).toBe(true);
+  });
+
+  test('does not report non-alt-screen private modes, ANSI modes, or DECRQM queries', () => {
+    const gate = new PtyQuiescenceGate();
+    for (const seq of ['?25l', '?25h', '?2004h', '?2026h', '47h', '1049h', '?1049m', '?1049$p']) {
+      expect(gate.observe(bytes([ESC], '[', seq)), seq).toBe(false);
+      expect(gate.isBoundaryClean(), seq).toBe(true);
+    }
+  });
+});
+
 describe('PtyQuiescenceGate.isQuiescent', () => {
   test('a fresh gate with no observed chunks is quiescent (fail toward paintable)', () => {
     const gate = new PtyQuiescenceGate();
