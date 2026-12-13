@@ -168,12 +168,53 @@ describe('TranscriptWatcher', () => {
       timestamp: '2026-11-27T12:00:00.000Z',
     };
     appendLine(filePath, { type: 'attachment', attachment });
+    appendLine(filePath, { type: 'attachment', uuid: '', attachment });
     appendLine(filePath, { type: 'attachment', uuid: 123, attachment });
     appendLine(filePath, { type: 'attachment', uuid: 'with-id', attachment });
     const watcher = new TranscriptWatcher({ filePath, readExisting: true });
     await watcher.start();
     expect(watcher.getUserMessages().map((entry) => [entry.uuid, entry.timestamp])).toEqual([
       ['with-id', '2026-11-27T12:00:00.000Z'],
+    ]);
+    watcher.stop();
+  });
+
+  test('real-shaped transcript excerpt keeps human queued prompts (string and blocks) in order and excludes non-human ones', async () => {
+    const fixturePath = path.join(
+      import.meta.dir,
+      'fixtures',
+      'transcript',
+      'queued-command-excerpt.jsonl',
+    );
+    const filePath = createTempFile('real-excerpt.jsonl');
+    fs.copyFileSync(fixturePath, filePath);
+
+    const watcher = new TranscriptWatcher({ filePath, readExisting: true });
+    await watcher.start();
+    const users = watcher
+      .getUserMessages()
+      .filter((entry) => entry.isMeta !== true)
+      .map((entry) => ({
+        uuid: entry.uuid,
+        content: entry.message.content,
+      }));
+    expect(users).toEqual([
+      { uuid: 'u-initial-1', content: 'start working' },
+      {
+        uuid: 'u-tool-1',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }],
+      },
+      { uuid: 'att-human-1', content: 'check tests too' },
+      {
+        uuid: 'att-human-blocks-1',
+        content: [
+          { type: 'text', text: 'check this screenshot' },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+          },
+        ],
+      },
     ]);
     watcher.stop();
   });

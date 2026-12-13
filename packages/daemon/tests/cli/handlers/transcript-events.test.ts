@@ -157,6 +157,36 @@ describe('createTranscriptHandlers', () => {
     ).toMatchObject([{ entryUuid: 'main', content: 'continue' }]);
   });
 
+  test('history load replays real-shaped queued_command excerpt in order with text+block prompts and ignores non-human ones', async () => {
+    const claudeSessionId = '11111111-1111-1111-1111-111111111111';
+    const fixturePath = path.resolve(
+      import.meta.dir,
+      '..',
+      '..',
+      'fixtures',
+      'transcript',
+      'queued-command-excerpt.jsonl',
+    );
+    const projectDir = path.join(projectsDir, '-Users-test-project');
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.copyFileSync(fixturePath, path.join(projectDir, `${claudeSessionId}.jsonl`));
+
+    makeHandlers().onTranscriptLoadRequest(CID, claudeSessionId, REQ);
+    await waitForMessages(sendCalls, (calls) =>
+      calls.some((c) => c.message.type === 'transcript_load_complete'),
+    );
+    const contents = sendCalls.map((c) => c.message).filter((m) => m.type === 'transcript_content');
+    expect(
+      contents.map((m) => ({ entryUuid: m.entryUuid, role: m.role, content: m.content })),
+    ).toEqual([
+      { entryUuid: 'u-initial-1', role: 'user', content: 'start working' },
+      { entryUuid: 'a-work-1', role: 'assistant', content: 'Working on it.' },
+      { entryUuid: 'att-human-1', role: 'user', content: 'check tests too' },
+      { entryUuid: 'att-human-blocks-1', role: 'user', content: 'check this screenshot' },
+      { entryUuid: 'a-done-1', role: 'assistant', content: 'All checks passed.' },
+    ]);
+  });
+
   test('sends NOT_FOUND when the session id has no transcript and no active watcher', async () => {
     makeHandlers().onTranscriptLoadRequest(CID, 'bogus0-0000-0000-0000-000000000000', REQ);
 

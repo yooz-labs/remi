@@ -248,4 +248,44 @@ describe('TranscriptDiscovery', () => {
 
     expect(result).toBe(targetPath);
   });
+
+  test('extracts lastMessage and messageCount from human queued_command attachments while ignoring non-human ones', () => {
+    const projectDir = makeProjectDir('/Users/test/queued-preview');
+    writeTranscript(projectDir, 'session-queued', [
+      makeAssistantEntry('working on step 1'),
+      {
+        type: 'attachment',
+        isSidechain: false,
+        uuid: 'att-human',
+        timestamp: new Date().toISOString(),
+        attachment: {
+          type: 'queued_command',
+          prompt: 'mid-turn human follow-up',
+          commandMode: 'prompt',
+          origin: { kind: 'human' },
+          timestamp: new Date().toISOString(),
+        },
+      },
+      {
+        type: 'attachment',
+        isSidechain: false,
+        uuid: 'att-peer',
+        timestamp: new Date().toISOString(),
+        attachment: {
+          type: 'queued_command',
+          prompt: 'peer message must not become preview',
+          commandMode: 'prompt',
+          origin: { kind: 'peer' },
+          timestamp: new Date().toISOString(),
+        },
+      },
+    ]);
+
+    const discovery = new TranscriptDiscovery({ projectsDir: TEMP_DIR });
+    const sessions = discovery.discoverSessions();
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.messageCount).toBe(2);
+    expect(sessions[0]?.lastMessage).toBe('mid-turn human follow-up');
+  });
 });

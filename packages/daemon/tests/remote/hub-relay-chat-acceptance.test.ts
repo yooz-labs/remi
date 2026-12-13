@@ -13,6 +13,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   createHello,
   createIdentity,
+  createUserInput,
   createUserInputResult,
   generateId,
   unlockIdentity,
@@ -128,6 +129,137 @@ test('a verified child frame of an unregistered type is dropped; a malformed reg
     expect(closed).toMatchObject({ type: 'error', code: 'SESSION_NOT_FOUND' });
   } finally {
     __resetLoggerForTests();
+    await f.close();
+  }
+}, 30000);
+
+test('only a sessionless relay peer whose machine hello lists chat_acceptance gets user_input_result from a child (#1838)', async () => {
+  const other = await unlockIdentity(await createIdentity());
+  const third = await unlockIdentity(await createIdentity());
+  const f = await relayBrowserFixture([other, third]);
+  try {
+    // connect() sends createHello('owned-machine', 'T4') with no resumeSessionId and no capabilities.
+    const asking = await f.connect();
+    const silent = await f.connect(other);
+
+    // Connect a third enrolled peer whose initial sessionless machine hello carries chat_acceptance
+    // (the exact hello RemiConnection.swift sends over the relay).
+    const { relayV2, deserialize, serialize } = await import('@remi/shared');
+    const { Socket, admit, clientUrl } = await import('../../../signaling/tests/e2e/endpoints.ts');
+    const signer = await relayV2.signerFromKey(
+      third.privateKey,
+      new Uint8Array(Buffer.from(third.publicKeyRaw, 'base64')),
+    );
+    const socket = await Socket.open(clientUrl(f.worker, Buffer.from(f.rid).toString('hex')));
+    try {
+      await admit(socket, { signer, publicKey: signer.publicKey }, 'client', f.rid);
+      await socket.json();
+      await socket.json();
+      const start = await relayV2.clientStart(
+        {
+          machinePublicKey: f.machinePublicKey,
+          device: signer,
+          mode: 'resume',
+          random: relayV2.systemRandom,
+        },
+        Date.now(),
+      );
+      socket.sendText(start.hello);
+      const auth = await start.onHelloAck(await socket.text(), Date.now());
+      socket.sendText(auth.auth);
+      const channel = await auth.onReady(await socket.text(), Date.now(), {
+        emit: (bytes) => socket.sendBinary(bytes),
+        close: (code) => socket.close(code),
+      });
+      const machineHello = createHello('native-app', 'T4', {
+        clientCapabilities: [CHAT_ACCEPTANCE_CAPABILITY],
+      });
+      await channel.send(new TextEncoder().encode(serialize(machineHello)));
+      for (let i = 0; i < 16; i++) {
+        const bytes = await channel.receive(await socket.binary(3000));
+        if (!bytes) throw new Error('Relay closed before machine hello ack');
+        const msg = deserialize(
+          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+        );
+        if (msg?.type === 'ack' && msg.ack.messageId === machineHello.id) break;
+      }
+
+      // Now send session-scoped user_input through the relay WITHOUT sending a session-bound hello.
+      const thirdInput = createUserInput(f.sessionId, 'mid-turn message');
+      const silentInput = createUserInput(f.sessionId, 'mid-turn silent');
+      const askingInput = createUserInput(f.sessionId, 'mid-turn asking');
+      await channel.send(new TextEncoder().encode(serialize(thirdInput)));
+      await silent.send(silentInput);
+      await asking.send(askingInput);
+
+      // Wait until all three child proxy connections are attached to the child daemon.
+      const deadline = Date.now() + 3000;
+      let attached: string[] = [];
+      while (Date.now() < deadline) {
+        attached = [...(f.registry.getSession(f.sessionId)?.attachedConnections ?? [])];
+        if (attached.length >= 3) break;
+        await Bun.sleep(10);
+      }
+      const listed = (id: string) =>
+        f.adapter.getDirectConnection(id)?.connectionClientCapabilities ?? [];
+      const capableIds = attached.filter((id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY));
+      const silentIds = attached.filter((id) => listed(id).length === 0);
+      expect(capableIds).toHaveLength(1);
+      expect(silentIds.length).toBeGreaterThanOrEqual(2);
+
+      const capableId = capableIds[0];
+      if (!capableId) throw new Error('Capable child connection missing');
+      const tracker = new ChatAcceptanceTracker({
+        send: (connectionId, message) => f.adapter.sendRaw(connectionId, message),
+        canReceive: (id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY),
+      });
+      const messageId = generateId();
+      const sentAt = tracker.sentTime();
+      expect(tracker.record(f.sessionId, messageId, 'mid-turn message', capableId, sentAt)).toBe(
+        true,
+      );
+      for (const id of silentIds) {
+        expect(tracker.record(f.sessionId, generateId(), 'mid-turn message', id, sentAt)).toBe(
+          false,
+        );
+      }
+      expect(
+        tracker.queuedCommand(
+          f.sessionId,
+          'mid-turn message',
+          new Date(sentAt + 100).toISOString(),
+          'att-uuid-1',
+        ),
+      ).toBe(true);
+
+      // Capable sessionless relay peer receives user_input_result; silent peers receive nothing beyond their user_input ack.
+      let receivedResult: unknown = null;
+      for (let i = 0; i < 8; i++) {
+        const bytes = await channel.receive(await socket.binary(3000));
+        if (!bytes) break;
+        const msg = deserialize(
+          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+        );
+        if (msg?.type === 'user_input_result') {
+          receivedResult = msg;
+          break;
+        }
+      }
+      expect(receivedResult).toMatchObject({
+        type: 'user_input_result',
+        sessionId: f.sessionId,
+        messageId,
+        outcome: 'accepted',
+      });
+      // f.connect().next() skips ack frames and throws if nothing else arrives, so confirm no non-ack frame arrived on either silent peer.
+      expect(await asking.next(200).catch((e: Error) => e.message)).toContain('timed out');
+      expect(await silent.next(200).catch((e: Error) => e.message)).toContain('timed out');
+      socket.close();
+      await channel.transportClosed();
+    } finally {
+      socket.close();
+    }
+  } finally {
     await f.close();
   }
 }, 30000);

@@ -26,6 +26,7 @@ export type {
   AssistantEntry,
   ContentBlock,
   FileHistoryEntry,
+  ImageBlock,
   SummaryEntry,
   TextBlock,
   ThinkingBlock,
