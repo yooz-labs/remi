@@ -45,6 +45,8 @@ export interface AttachClientOptions {
    *  run without a real TTY, so this is the hook that lets them exercise the
    *  bar's actual wiring (including #932's `hasLiveQuestions`) end to end. */
   statusBarEligible?: boolean;
+  /** Test seam: invoked with the underlying WebSocket after handlers are attached. */
+  onWebSocket?: (ws: WebSocket) => void;
 }
 
 export interface AttachClientResult {
@@ -757,5 +759,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       writeOutput(`\n[cannot connect to daemon at ${host}:${port}]\n`);
       finish({ exitCode: 1, reason: 'error' });
     };
+
+    opts.onWebSocket?.(ws);
   });
 }

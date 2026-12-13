@@ -1,6 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
@@ -1718,72 +1717,60 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
     const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
     const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
 
-    function encodeWsTextFrame(text: string): Buffer {
-      const payload = Buffer.from(text, 'utf8');
-      if (payload.length < 126) {
-        return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-      }
-      const header = Buffer.alloc(4);
-      header[0] = 0x81;
-      header[1] = 126;
-      header.writeUInt16BE(payload.length, 2);
-      return Buffer.concat([header, payload]);
-    }
-
-    let rawServer: net.Server | null = null;
+    let server: ReturnType<typeof Bun.serve> | null = null;
     let proc: Bun.Subprocess | null = null;
     try {
-      rawServer = net.createServer((sock) => {
-        sock.once('data', (buf) => {
-          const req = buf.toString('utf8');
-          const keyMatch = /Sec-WebSocket-Key: ([^\r\n]+)/i.exec(req);
-          if (!keyMatch) {
-            sock.destroy();
-            return;
-          }
-          const accept = new Bun.CryptoHasher('sha1')
-            .update(`${keyMatch[1]?.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-            .digest('base64');
-          sock.write(
-            [
-              'HTTP/1.1 101 Switching Protocols',
-              'Upgrade: websocket',
-              'Connection: Upgrade',
-              `Sec-WebSocket-Accept: ${accept}`,
-              '',
-              '',
-            ].join('\r\n'),
-          );
-          sock.once('data', () => {
-            sock.write(encodeWsTextFrame(serialize(createHelloAck('1.0.0', targetSessionId))));
-            setTimeout(() => {
-              const payload = Buffer.from('ERR_RAW\n', 'utf8').toString('base64');
-              sock.write(
-                encodeWsTextFrame(serialize(createRawPtyOutput(payload, targetSessionId))),
-              );
-            }, 30);
-            setTimeout(() => {
-              // Invalid RSV1 frame triggers a real WebSocket protocol error (`ws.onerror`).
-              sock.write(Buffer.from([0xc1, 0x02, 0x41, 0x42]));
-            }, 80);
-          });
-        });
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('ERR_RAW\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+            }
+          },
+          close() {},
+        },
       });
-      await new Promise<void>((resolve) => rawServer?.listen(0, '127.0.0.1', () => resolve()));
-      const addr = rawServer.address() as net.AddressInfo;
 
       const script = `
         import * as fs from 'node:fs';
         import { runAttachClient } from ${JSON.stringify(attachMod)};
         import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
 
+        let socket: WebSocket | null = null;
+        let triggered = false;
         const res = await runAttachClient({
           host: '127.0.0.1',
-          port: ${addr.port},
+          port: ${server.port},
           sessionId: ${JSON.stringify(targetSessionId)},
           timeout: 3000,
           outputFd: 1,
+          onWebSocket: (ws) => {
+            socket = ws;
+            ws.addEventListener('message', (event) => {
+              if (!triggered && String(event.data).includes('raw_pty_output')) {
+                triggered = true;
+                setTimeout(() => {
+                  ws.dispatchEvent(new Event('error'));
+                }, 20);
+              }
+            });
+          },
         });
+        // Dispatch a second error event after teardown to verify the resolved guard suppresses duplicate writes.
+        socket?.dispatchEvent(new Event('error'));
         const stty = Bun.spawnSync(['stty', '-a'], {
           stdin: Bun.file(1),
           stdout: 'pipe',
@@ -1818,14 +1805,16 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
       const text = Buffer.concat(chunks).toString('latin1');
       expect(text).toContain('ERR_RAW\n');
       expect(text).not.toContain('ERR_RAW\r\n');
-      expect(text).toContain(`\r\n[cannot connect to daemon at 127.0.0.1:${addr.port}]\r\n`);
+      const errorBanner = `\r\n[cannot connect to daemon at 127.0.0.1:${server.port}]\r\n`;
+      expect(text).toContain(errorBanner);
+      expect(text.indexOf(errorBanner)).toBe(text.lastIndexOf(errorBanner));
       expect(text).not.toContain('[connection lost]');
     } finally {
       if (proc && proc.exitCode === null && proc.signalCode === null) {
         proc.kill('SIGKILL');
         await proc.exited;
       }
-      rawServer?.close();
+      server?.stop(true);
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
