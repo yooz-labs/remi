@@ -376,6 +376,14 @@ its hook is held (verified live), so the gate takes a required
   `SubagentStop` releases it. Claude does not fire `PermissionRequest` for a
   call its own allow rules permit (measured on 2.1.287 for background,
   foreground and main calls), so these holds are only for real prompts.
+- **Antigravity (`remi agy`, #1881):** a subagent's `run_command`, `write_file`
+  or `edit_file` `PreToolUse` is answered `ask` at once and its `ask_question`
+  `allow`, with no card, push or hold, in every mode (there is no daemon-mode
+  escalation as for Claude, so in daemon or hub mode answer it through
+  `remi attach`). agy fires `PreToolUse` before its own policy, so these calls
+  are not prompts. A call counts as a subagent's only when `conversationId`
+  and `rootConversationId` are both present and differ; see "Antigravity
+  (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
 
 **`subagent_alert` covers what never prompts** (#807, #1155;
 `auto-approve/subagent-alert.ts`, patterns in `[notifications]

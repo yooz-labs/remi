@@ -314,6 +314,8 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     const preInvocations: AgyHookPayload[] = [];
     const postToolCalls: AgyHookPayload[] = [];
     const stopCalls: AgyHookPayload[] = [];
+    const bridgeLogs: string[] = [];
+    const presented: Question[] = [];
 
     const registry = new SessionRegistry();
     registries.push(registry);
@@ -329,6 +331,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         ? { terminalPromptTtlMs: opts.terminalPromptTtlMs }
         : {}),
       present: (question) => {
+        presented.push(question);
         registry.addQuestion(sessionId, question);
       },
       onQuestionResolved: (_sid, qid, reason, resolvedBy) => {
@@ -353,7 +356,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       onPostInvocation: () => {},
       onPostToolUse: (p) => postToolCalls.push(p),
       onStop: (p) => stopCalls.push(p),
-      log: () => {},
+      log: (message) => bridgeLogs.push(message),
     });
     bridges.push(bridge);
 
@@ -371,6 +374,8 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       preInvocations,
       postToolCalls,
       stopCalls,
+      bridgeLogs,
+      presented,
       currentQuestions,
     };
   }
@@ -782,6 +787,167 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
     });
     expect(stopCalls).toHaveLength(2);
+  });
+
+  // #1881: ids shaped as the live agy 1.5.30 probe showed them. The main agent's hooks
+  // carry conversationId === rootConversationId; a subagent's carry its own
+  // conversationId and the main conversation as rootConversationId.
+  const MAIN_CONV = '019c0000-0000-7000-8000-00000000a29f';
+  const SUB_CONV = '019c0000-0000-7000-8000-00000000735a';
+
+  test('#1881: subagent run_command/write_file/edit_file answer ask at once with no card, push or hold, and dedupe by toolCall.id', async () => {
+    const { bridge, decisions, presented, currentQuestions, bridgeLogs } = setupHarness({
+      holdMs: 5000,
+    });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const calls = [
+      { id: 'sub-run-1', name: 'run_command', args: { CommandLine: 'echo SECRET_TOKEN=abc' } },
+      { id: 'sub-write-1', name: 'write_file', args: { Path: '/repo/x.ts', Content: 'x' } },
+      { id: 'sub-edit-1', name: 'edit_file', args: { Path: '/repo/x.ts', Target: 'a' } },
+    ];
+    for (const toolCall of calls) {
+      const stdinJson = {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall,
+      };
+      // Twice, as the symlink+realpath double fire delivers it.
+      const [first, second] = await Promise.all([
+        runBridgeProcess({
+          executable: process.execPath,
+          scriptPath,
+          bridgeFile: bridge.bridgeFilePath,
+          event: 'PreToolUse',
+          stdinJson,
+        }),
+        runBridgeProcess({
+          executable: process.execPath,
+          scriptPath,
+          bridgeFile: bridge.bridgeFilePath,
+          event: 'PreToolUse',
+          stdinJson,
+        }),
+      ]);
+      expect(first.code).toBe(0);
+      expect(JSON.parse(first.stdout)).toEqual({ decision: 'ask' });
+      expect(second.code).toBe(0);
+      expect(JSON.parse(second.stdout)).toEqual({ decision: 'ask' });
+      // Well under the 5 s hold: nothing waited on a phone.
+      expect(first.elapsedMs).toBeLessThan(2500);
+    }
+
+    expect(presented).toHaveLength(0);
+    expect(currentQuestions()).toHaveLength(0);
+    expect(decisions.hasMainHold()).toBe(false);
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+
+    const skipLines = bridgeLogs.filter((l) => l.includes('subagent'));
+    expect(skipLines).toEqual([
+      '[Agy] subagent run_command left to the terminal (no card)',
+      '[Agy] subagent write_file left to the terminal (no card)',
+      '[Agy] subagent edit_file left to the terminal (no card)',
+    ]);
+    for (const line of bridgeLogs) {
+      expect(line).not.toContain('SECRET_TOKEN');
+      expect(line).not.toContain('/repo/x.ts');
+    }
+  });
+
+  test('#1881: main-agent run_command (conversationId === rootConversationId) is still one held card', async () => {
+    const { bridge, decisions, presented, currentQuestions } = setupHarness({ holdMs: 5000 });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const proc = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'main-run-1', name: 'run_command', args: { CommandLine: 'echo MAIN' } },
+      },
+    });
+    await until(() => currentQuestions().length === 1, 'main-agent held card');
+    expect(presented).toHaveLength(1);
+    const card = mustItem(currentQuestions()[0], 'main-agent card');
+    expect(card.kind).toBe('permission');
+    expect(decisions.isHeld(card.id)).toBe(true);
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    const res = await proc;
+    expect(JSON.parse(res.stdout)).toEqual({ decision: 'allow' });
+  });
+
+  test('#1881: a payload missing rootConversationId (or conversationId) stays a main-agent call and is held', async () => {
+    const { bridge, decisions, presented } = setupHarness({ holdMs: 5000 });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const variants: Array<Record<string, unknown>> = [
+      { conversationId: SUB_CONV },
+      { conversationId: SUB_CONV, rootConversationId: '' },
+      { rootConversationId: MAIN_CONV },
+    ];
+    for (const [i, ids] of variants.entries()) {
+      const proc = runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: bridge.bridgeFilePath,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          ...ids,
+          toolCall: { id: `no-root-${i}`, name: 'run_command', args: { CommandLine: 'ls' } },
+        },
+      });
+      await until(() => presented.length === i + 1, `held card for variant ${i}`);
+      const card = mustItem(presented[i], `variant ${i} card`);
+      expect(card.kind).toBe('permission');
+      expect(decisions.isHeld(card.id)).toBe(true);
+      expect(decisions.answerHeld(card.id, { kind: 'cancel' })).toBe('resolved');
+      const res = await proc;
+      expect(res.code).toBe(0);
+      expect(JSON.parse(res.stdout).decision).not.toBe('allow');
+    }
+    expect(presented).toHaveLength(variants.length);
+  });
+
+  test('#1881: subagent ask_question passes through with allow and no terminalOnly card', async () => {
+    const { bridge, decisions, presented, currentQuestions, bridgeLogs } = setupHarness();
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const res = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: {
+          id: 'sub-ask-1',
+          name: 'ask_question',
+          args: { questions: [{ question: 'Which branch?' }] },
+        },
+      },
+    });
+    expect(res.code).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual({ decision: 'allow' });
+    expect(presented).toHaveLength(0);
+    expect(currentQuestions()).toHaveLength(0);
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+    expect(bridgeLogs).toContain('[Agy] subagent ask_question left to the terminal (no card)');
   });
 
   test('two-waiter premature HTTP close aborts held prompt only when the final waiter disconnects', async () => {

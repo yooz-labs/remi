@@ -30,6 +30,26 @@ import {
 const HELD_PRE_TOOL_MATCHER = 'run_command|write_file|edit_file';
 const ASK_QUESTION_MATCHER = 'ask_question';
 const POST_TOOL_MATCHER = 'run_command|write_file|edit_file|ask_question';
+const HELD_PRE_TOOL_NAMES: ReadonlySet<string> = new Set(HELD_PRE_TOOL_MATCHER.split('|'));
+
+/**
+ * True when a hook payload comes from an agy subagent rather than the main agent (#1881).
+ *
+ * Verified live against agy 1.5.30 (2026-12-13, headless probe with a subagent): every
+ * main-agent hook carries `conversationId === rootConversationId`, and every hook a
+ * subagent fires (SessionStart, PreToolUse, PostToolUse, Stop) carries its own
+ * `conversationId` with `rootConversationId` set to the main conversation. The rule is
+ * deliberately conservative: only both ids present, non-empty and different count as a
+ * subagent, so a payload missing either id stays a main-agent call and is still held;
+ * a real main-agent prompt is never dropped by a field an older or newer agy omits.
+ */
+export function isSubagentCall(payload: AgyHookPayload): boolean {
+  const conversationId = nonEmptyString(payload.conversationId);
+  const rootConversationId = nonEmptyString(payload.rootConversationId);
+  return (
+    conversationId !== null && rootConversationId !== null && conversationId !== rootConversationId
+  );
+}
 const REMI_HOOK_KEY_PREFIX = 'remi-bridge-';
 const HOOKS_LOCK_NAME = '.remi-hooks.lock';
 const BRIDGE_FILE_PREFIX = 'agy-bridge-';
@@ -621,6 +641,26 @@ export class AgyHooksBridge {
       }
     }
 
+    // A subagent's call never becomes a card (#1881), the agy counterpart of ADR 0004
+    // "subagent permissions follow the terminal": agy fires PreToolUse before its own
+    // permission policy, so a held card here would ask the phone about calls agy may
+    // never prompt for. A held tool gets `ask` at once (agy applies its own policy at the
+    // terminal); ask_question gets `allow` with no terminalOnly card, the same pass-through
+    // the main agent's question gets minus the card. Cached like any other decision so a
+    // symlink+realpath double fire logs and answers once.
+    if (
+      isSubagentCall(payload) &&
+      (toolName === 'ask_question' || HELD_PRE_TOOL_NAMES.has(toolName))
+    ) {
+      const decision: AgyPreToolDecision =
+        toolName === 'ask_question' ? { decision: 'allow' } : { decision: 'ask' };
+      if (toolCallId !== null) {
+        rememberMapBounded(this.completedPreToolUse, toolCallId, decision, DEDUP_MEMORY_MAX);
+      }
+      this.deps.log(`[Agy] subagent ${toolName} left to the terminal (no card)`);
+      return decision;
+    }
+
     if (toolName === 'ask_question') {
       const decision = this.deps.decisions.presentAskQuestion({
         toolCallId: toolCallId ?? '',
@@ -633,7 +673,7 @@ export class AgyHooksBridge {
       return decision;
     }
 
-    if (toolName !== 'run_command' && toolName !== 'write_file' && toolName !== 'edit_file') {
+    if (!HELD_PRE_TOOL_NAMES.has(toolName)) {
       return { decision: 'ask' };
     }
 
