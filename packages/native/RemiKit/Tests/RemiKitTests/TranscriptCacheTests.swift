@@ -390,6 +390,25 @@ extension SessionAddressingTests {
         #expect(store.latestError?.details?["sessionId"] == .string(sid))
     }
 
+    @Test func aNonTranscriptNotFoundErrorIsNotRewritten() throws {
+        let fixture = try twoMachines()
+        defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }
+        let store = fixture.store, sid = fixture.sessionID
+        let generation = try #require(store.connectionGenerations[fixture.routes[0]])
+
+        var payload = try #require(try JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("error")) as? [String: Any])
+        payload["code"] = "NOT_FOUND"
+        payload["message"] = "Session \(sid) not found"
+        payload.removeValue(forKey: "details")
+        let failure = try JSONDecoder().decode(ErrorMessage.self, from: JSONSerialization.data(withJSONObject: payload))
+        store.receive(.error(failure), from: fixture.routes[0], generation: generation)
+
+        #expect(store.latestError?.code == "NOT_FOUND")
+        #expect(store.latestError?.message == "Session \(sid) not found")
+        #expect(store.latestError?.details == nil)
+    }
+
     @Test func removingAMachineDropsItsCachedAndStagedTranscripts() throws {
         let fixture = try twoMachines()
         defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }

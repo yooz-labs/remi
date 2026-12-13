@@ -43,6 +43,36 @@ struct MachineCopyTests {
         #expect(!mapped.message.contains(sessionID))
         #expect(mapped.details?["sessionId"] == .string(sessionID))
 
+        let subagent = ErrorMessage(
+            type: "error",
+            id: "err-subagent",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Subagent transcript not ready: abc123",
+            details: nil
+        )
+        #expect(MachineStore.displayError(subagent).message == "This session's history is not available yet.")
+
+        let redirect = ErrorMessage(
+            type: "error",
+            id: "err-redirect",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Custom text",
+            details: ["currentSessionId": .string(sessionID)]
+        )
+        #expect(MachineStore.displayError(redirect).message == "This session's history is not available yet.")
+
+        let bulletExpand = ErrorMessage(
+            type: "error",
+            id: "err-bullet",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Session \(sessionID) not found",
+            details: nil
+        )
+        #expect(MachineStore.displayError(bulletExpand) == bulletExpand)
+
         let other = ErrorMessage(
             type: "error",
             id: "err-2",

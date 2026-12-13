@@ -17,7 +17,11 @@ import { TranscriptIndex } from '../../../daemon/src/session/transcript-index.ts
 import { TranscriptDiscovery } from '../../../daemon/src/transcript/transcript-discovery.ts';
 import { noHiddenOwner } from '../../../daemon/tests/helpers/no-profiles-policy.ts';
 import { reserveRange } from '../../../daemon/tests/session/port-test-helpers.ts';
-import { TRANSCRIPT_NOT_FOUND_COPY, formatDaemonErrorText } from '../../src/lib/transcript-error.ts';
+import {
+  TRANSCRIPT_NOT_FOUND_COPY,
+  failedTranscriptSessionId,
+  formatDaemonErrorText,
+} from '../../src/lib/transcript-error.ts';
 import { WebSocketClient } from '../../src/lib/websocket-client.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -111,7 +115,7 @@ describe('transcript NOT_FOUND error display (#1868)', () => {
     expect(formatDaemonErrorText(err)).toBe(TRANSCRIPT_NOT_FOUND_COPY);
   });
 
-  test('maps legacy UUID-bearing NOT_FOUND copy to human copy', () => {
+  test('maps legacy UUID-bearing and detail-carrying transcript NOT_FOUND to human copy', () => {
     const rawId = '11111111-1111-1111-1111-111111111111';
     expect(
       formatDaemonErrorText({
@@ -125,9 +129,31 @@ describe('transcript NOT_FOUND error display (#1868)', () => {
         message: `Subagent transcript not ready: ${rawId}`,
       }),
     ).toBe("This session's history is not available yet.");
-    expect(formatDaemonErrorText({ code: 'NOT_FOUND', message: undefined })).toBe(
-      "This session's history is not available yet.",
-    );
+    expect(
+      formatDaemonErrorText({
+        code: 'NOT_FOUND',
+        message: 'Any text',
+        details: { sessionId: rawId },
+      }),
+    ).toBe("This session's history is not available yet.");
+    expect(
+      formatDaemonErrorText({
+        code: 'NOT_FOUND',
+        message: 'Any text',
+        details: { currentSessionId: rawId },
+      }),
+    ).toBe("This session's history is not available yet.");
+  });
+
+  test('does not rewrite non-transcript NOT_FOUND errors such as bullet expand refusals', () => {
+    const rawId = '11111111-1111-1111-1111-111111111111';
+    expect(
+      formatDaemonErrorText({
+        code: 'NOT_FOUND',
+        message: `Session ${rawId} not found`,
+      }),
+    ).toBe(`Session ${rawId} not found`);
+    expect(formatDaemonErrorText({ code: 'NOT_FOUND', message: undefined })).toBe('unknown');
   });
 
   test('preserves non-NOT_FOUND error text and defaults missing messages to unknown', () => {
@@ -140,7 +166,24 @@ describe('transcript NOT_FOUND error display (#1868)', () => {
     expect(formatDaemonErrorText({ code: 'INTERNAL' })).toBe('unknown');
   });
 
-  test('App.tsx routes daemon errors through formatDaemonErrorText', () => {
+  test('failedTranscriptSessionId clears loaded marker only for NOT_FOUND and LOAD_FAILED with details.sessionId', () => {
+    const sid = '11111111-1111-1111-1111-111111111111';
+    expect(failedTranscriptSessionId({ code: 'NOT_FOUND', details: { sessionId: sid } })).toBe(sid);
+    expect(failedTranscriptSessionId({ code: 'LOAD_FAILED', details: { sessionId: sid } })).toBe(
+      sid,
+    );
+    expect(failedTranscriptSessionId({ code: 'NOT_FOUND' })).toBeUndefined();
+    expect(failedTranscriptSessionId({ code: 'LOAD_FAILED', details: {} })).toBeUndefined();
+    expect(
+      failedTranscriptSessionId({ code: 'NOT_FOUND', details: { sessionId: '' } }),
+    ).toBeUndefined();
+    expect(
+      failedTranscriptSessionId({ code: 'PROMPT_WAITING', details: { sessionId: sid } }),
+    ).toBeUndefined();
+  });
+
+  test('App.tsx routes daemon errors and retry unblocking through transcript-error helpers', () => {
     expect(APP_TSX_SOURCE).toContain('formatDaemonErrorText(message)');
+    expect(APP_TSX_SOURCE).toContain('failedTranscriptSessionId(message)');
   });
 });
