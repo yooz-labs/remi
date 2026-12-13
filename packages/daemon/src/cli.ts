@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.3-dev.5'; // REMI_COMPILED_VERSION
+      return '0.9.3-dev.8'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.3-dev.5'; // REMI_COMPILED_VERSION
+    return '0.9.3-dev.8'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -331,7 +331,12 @@ import {
   resolveStoredSession,
   storedHarness,
 } from './session/index.ts';
-import { findLegacyWriters, readStatusFiles } from './session/legacy-writers.ts';
+import {
+  type OlderRemiFinding,
+  findLegacyWriters,
+  readStatusFiles,
+} from './session/legacy-writers.ts';
+import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
@@ -3264,8 +3269,24 @@ const harnessRegistry = new HarnessRegistry({
 // A Codex launch that will be refused is refused HERE, before a daemon boots or a wrapper takes
 // over the terminal (where console output goes to the log): a refused argument exits 2, an older
 // live remi exits 1, and nothing has been written yet. A daemon's arguments are what follows
-// `--` (`explicitArgs`: a hub puts the ones it validated there, last). What the launch cannot
-// protect against is said once.
+// `--` (`explicitArgs`: a hub puts the ones it validated there, last). When a remi binary or
+// recorded non-live writer with an older or unknown/unparsable version (such as a different
+// PR-stamped build) is found on the machine, the launch warns once with what was found.
+async function warnIfOlderRemiFound(
+  formatNotice: (findings: readonly OlderRemiFinding[]) => string,
+): Promise<void> {
+  const olderRemi = await findOlderRemi({
+    home: os.homedir(),
+    remiDir: REMI_DIR,
+    pathEnv: process.env['PATH'],
+    ownVersion: REMI_VERSION,
+    selfPid: process.pid,
+  });
+  if (olderRemi.length > 0) {
+    console.error(formatNotice(olderRemi));
+  }
+}
+
 let codexLaunchArgs: string[] = [];
 if (codexHarness) {
   // A daemon reads its arguments from what follows `--` and nothing else (a hub appends them
@@ -3292,7 +3313,7 @@ if (codexHarness) {
     process.exit(preflight.exitCode);
   }
   codexLaunchArgs = preflight.args;
-  console.error(olderRemiNotice());
+  await warnIfOlderRemiFound(olderRemiNotice);
 }
 let agyLaunchArgs: string[] = [];
 if (agyHarness) {
@@ -3312,7 +3333,7 @@ if (agyHarness) {
     process.exit(preflight.exitCode);
   }
   agyLaunchArgs = preflight.args;
-  console.error(agyOlderRemiNotice());
+  await warnIfOlderRemiFound(agyOlderRemiNotice);
 }
 
 const sessionHandlers: SessionHandlers = createSessionHandlers({

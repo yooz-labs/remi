@@ -36,8 +36,10 @@ import type { StoredSession } from '../../session/session-store.ts';
  *    The gate narrows that hazard, it does not close it: an older binary started
  *    AFTER this launch (any `remi --sessions`, `--resume`, wrapper start or a
  *    LaunchAgent hub restarting on an old binary) can still rewrite the file,
- *    and one registered nowhere is never seen. The launch says so
- *    (`olderRemiNotice`). `findLegacyWriters` is not read-only: its
+ *    and one registered nowhere is never seen. When a remi binary or
+ *    recorded writer with an older or unknown/unparsable version is found on the
+ *    machine, the launch warns the user (`olderRemiNotice`). `findLegacyWriters`
+ *    is not read-only: its
  *    `listLive()` deletes live-sessions entries whose pid is dead or whose JSON
  *    is invalid.
  * 3. `preAssign` of `{harness: 'codex', claudeSessionId: null, harnessSessionId:
@@ -61,8 +63,12 @@ import {
   createPtySessionForSession,
 } from '../../cli/session-phases/pty-session-setup.ts';
 import type { TurnEventSink } from '../../notifications/turn-events.ts';
-import { IDENTITY_SHIM_MIN_VERSION } from '../../session/legacy-writers.ts';
-import type { LegacyWriter } from '../../session/legacy-writers.ts';
+import {
+  IDENTITY_SHIM_MIN_VERSION,
+  type LegacyWriter,
+  type OlderRemiFinding,
+  formatOlderRemiNotice,
+} from '../../session/legacy-writers.ts';
 import type { SessionBindingStore } from '../../session/session-binding-store.ts';
 import type { SessionRegistryFile } from '../../session/session-registry-file.ts';
 import type { SessionRegistry } from '../../session/session-registry.ts';
@@ -196,9 +202,15 @@ export function codexResumeCommand(
   return `cd ${shellQuote(projectPath)} && remi codex ${profile ? `--remi-profile ${shellQuote(profile)} ` : ''}resume ${shellQuote(threadId)}`;
 }
 
-/** What the launch prints so nobody learns the hazard from a lost session id (see the file header). */
-export function olderRemiNotice(): string {
-  return `remi codex: the Codex thread id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi codex resume\` could no longer find this session.`;
+/**
+ * What the launch prints when an older remi is found on this machine, so
+ * nobody learns the hazard from a lost session id (see the file header).
+ */
+export function olderRemiNotice(findings?: readonly OlderRemiFinding[]): string {
+  return formatOlderRemiNotice(
+    `remi codex: the Codex thread id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi codex resume\` could no longer find this session.`,
+    findings,
+  );
 }
 
 /** The message of the older-daemon refusal: each writer with its file and pid identity, the minimum version, the fix. */

@@ -5,119 +5,147 @@ import Testing
 @testable import RemiKit
 
 struct PairedNotificationTests {
-    @MainActor @Test func preferencesSurviveCoordinatorRestart() throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
-        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(false, forKey: NativeNotificationPreferences.questionsKey)
-        defaults.set(true, forKey: NativeNotificationPreferences.turnCompleteKey)
-        let first = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
-            defaultsSuite: suite, ownedForegroundEndpoints: [])
-        first.activate()
-        #expect(first.store?.notificationPreferences == .init(questions: false, turnComplete: true))
-        defaults.set(true, forKey: NativeNotificationPreferences.questionsKey)
-        defaults.set(false, forKey: NativeNotificationPreferences.turnCompleteKey)
-        first.notificationPreferencesDidChange()
-        #expect(first.store?.notificationPreferences == .init())
-        first.background()
-        let restored = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
-            defaultsSuite: suite, ownedForegroundEndpoints: [])
-        restored.activate()
-        #expect(restored.store?.notificationPreferences == .init())
-        restored.background()
+    private static func withIdentityContext(
+        createIdentity: Bool = true,
+        _ body: @MainActor (OwnedIdentityContext, ClientIdentity?) async throws -> Void
+    ) async throws {
+        let (context, identity) = try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext()
+            do {
+                let identity = createIdentity ? try context.store.loadOrCreate() : nil
+                return (context, identity)
+            } catch {
+                try? context.cleanup()
+                throw error
+            }
+        }
+        do {
+            try await body(context, identity)
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+        } catch {
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+            throw error
+        }
     }
 
-    @MainActor @Test func anEmptyForegroundSceneRequestsItsTokenWithoutWaitingForTheFirstHost() throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
-        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
-            defaultsSuite: suite, ownedForegroundEndpoints: [])
-        coordinator.activate()
-        #expect(coordinator.ownedPushRegistrationRequestCount == 1)
-        coordinator.activate()
-        #expect(coordinator.ownedPushRegistrationRequestCount == 1)
-        coordinator.background()
+    @MainActor @Test func preferencesSurviveCoordinatorRestart() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(false, forKey: NativeNotificationPreferences.questionsKey)
+            defaults.set(true, forKey: NativeNotificationPreferences.turnCompleteKey)
+            let first = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [])
+            first.activate()
+            #expect(first.store?.notificationPreferences == .init(questions: false, turnComplete: true))
+            defaults.set(true, forKey: NativeNotificationPreferences.questionsKey)
+            defaults.set(false, forKey: NativeNotificationPreferences.turnCompleteKey)
+            first.notificationPreferencesDidChange()
+            #expect(first.store?.notificationPreferences == .init())
+            first.background()
+            let restored = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [])
+            restored.activate()
+            #expect(restored.store?.notificationPreferences == .init())
+            restored.background()
+        }
+    }
+
+    @MainActor @Test func anEmptyForegroundSceneRequestsItsTokenWithoutWaitingForTheFirstHost() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [])
+            coordinator.activate()
+            #expect(coordinator.ownedPushRegistrationRequestCount == 1)
+            coordinator.activate()
+            #expect(coordinator.ownedPushRegistrationRequestCount == 1)
+            coordinator.background()
+        }
     }
 
     @MainActor @Test func offlineRestoredProfilesRemoveNotificationAuthorityBeforeNetworkWork() async throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        let identity = try context.store.loadOrCreate(), machine = ClientIdentity().publicKeyRaw
-        let room = RelayCrypto.room(machine), generation = try context.push.generation()
-        func install() throws {
-            try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
-                relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+        try await Self.withIdentityContext { context, loaded in
+            let identity = try #require(loaded), machine = ClientIdentity().publicKeyRaw
+            let room = RelayCrypto.room(machine), generation = try context.push.generation()
+            func install() throws {
+                try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
+                    relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+            }
+            try install()
+            let endpoint = MachineEndpoint(host: "review.example", port: 18790, expectedPublicKey: machine.base64EncodedString())
+            let profile = MachineRouteProfile(machineID: RelayCrypto.hex(room), routes: [endpoint],
+                connectionPreference: .localOnly, machinePublicKey: RelayCrypto.b64(machine))
+            let store = MachineStore(profiles: [profile], identity: identity, clientVersion: "owned-offline-revoke",
+                clientId: UUID().uuidString.lowercased(), pushStore: context.push)
+            #expect(store.machines[0].machineID != RelayCrypto.hex(room))
+            #expect(await store.revokePairedNotifications(on: endpoint) == false)
+            #expect(try context.push.notificationMachines().isEmpty)
+            try install()
+            #expect(store.removeMachine(endpoint))
+            #expect(try context.push.notificationMachines().isEmpty)
         }
-        try install()
-        let endpoint = MachineEndpoint(host: "review.example", port: 18790, expectedPublicKey: machine.base64EncodedString())
-        let profile = MachineRouteProfile(machineID: RelayCrypto.hex(room), routes: [endpoint],
-            connectionPreference: .localOnly, machinePublicKey: RelayCrypto.b64(machine))
-        let store = MachineStore(profiles: [profile], identity: identity, clientVersion: "owned-offline-revoke",
-            clientId: UUID().uuidString.lowercased(), pushStore: context.push)
-        #expect(store.machines[0].machineID != RelayCrypto.hex(room))
-        #expect(await store.revokePairedNotifications(on: endpoint) == false)
-        #expect(try context.push.notificationMachines().isEmpty)
-        try install()
-        #expect(store.removeMachine(endpoint))
-        #expect(try context.push.notificationMachines().isEmpty)
     }
 
     @MainActor @Test func revokeIntentSurvivesCoordinatorRecreation() async throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
-        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        let endpoint = MachineEndpoint(host: "127.0.0.1", port: closedLoopbackPort)
-        let first = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
-            defaultsSuite: suite, ownedForegroundEndpoints: [endpoint])
-        first.revoke(on: endpoint)
-        #expect(first.isDisabled(on: endpoint))
-        let restored = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
-            defaultsSuite: suite, ownedForegroundEndpoints: [endpoint])
-        #expect(restored.isDisabled(on: endpoint))
-        await Task.yield()
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: closedLoopbackPort)
+            let first = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint])
+            first.revoke(on: endpoint)
+            #expect(first.isDisabled(on: endpoint))
+            let restored = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint])
+            #expect(restored.isDisabled(on: endpoint))
+            await Task.yield()
+        }
     }
 
-    @Test func versionFiveMigrationPreservesFullRelayTrust() throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        let identity = try context.store.loadOrCreate(), machine = ClientIdentity().publicKeyRaw
-        let room = RelayCrypto.room(machine), generation = try context.push.generation()
-        try context.push.commitMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
-            relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
-        let file = context.directory.appendingPathComponent("public.sqlite")
-        var database: OpaquePointer?
-        try #require(sqlite3_open(file.path, &database) == SQLITE_OK)
-        defer { sqlite3_close(database) }
-        try #require(sqlite3_exec(database, "ALTER TABLE machine_trust DROP COLUMN notification_relay_url; PRAGMA user_version=5", nil, nil, nil) == SQLITE_OK)
-        let reopened = try RemiPushStore.ownedTestStore(file: file,
-            service: "live.yooz.remi.tests.migration.\(UUID().uuidString)", account: UUID().uuidString)
-        #expect(try reopened.authority() == identity.pushAuthority)
-        #expect(try reopened.generation() == generation)
-        #expect(try reopened.completedMachines().count == 1)
-        #expect(try reopened.machine(room: room)?.notificationOnly == false)
+    @Test func versionFiveMigrationPreservesFullRelayTrust() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
+            let identity = try context.store.loadOrCreate(), machine = ClientIdentity().publicKeyRaw
+            let room = RelayCrypto.room(machine), generation = try context.push.generation()
+            try context.push.commitMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
+                relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+            let file = context.directory.appendingPathComponent("public.sqlite")
+            var database: OpaquePointer?
+            try #require(sqlite3_open(file.path, &database) == SQLITE_OK)
+            defer { sqlite3_close(database) }
+            try #require(sqlite3_exec(database, "ALTER TABLE machine_trust DROP COLUMN notification_relay_url; PRAGMA user_version=5", nil, nil, nil) == SQLITE_OK)
+            let reopened = try RemiPushStore.ownedTestStore(file: file,
+                service: "live.yooz.remi.tests.migration.\(UUID().uuidString)", account: UUID().uuidString)
+            #expect(try reopened.authority() == identity.pushAuthority)
+            #expect(try reopened.generation() == generation)
+            #expect(try reopened.completedMachines().count == 1)
+            #expect(try reopened.machine(room: room)?.notificationOnly == false)
+        }
     }
 
-    @Test func notificationOnlyTrustCannotRestoreAForegroundRelayRoute() throws {
-        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
-        let identity = try context.store.loadOrCreate(), machine = ClientIdentity().publicKeyRaw
-        let room = RelayCrypto.room(machine), generation = try context.push.generation()
-        try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
-            relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
-        #expect(try context.push.machine(room: room)?.notificationOnly == true)
-        #expect(try context.push.completedMachines().isEmpty)
-        #expect(try context.push.notificationMachines().count == 1)
-        try context.push.commitMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
-            relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
-        try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
-            relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
-        #expect(try context.push.machine(room: room)?.notificationOnly == false)
-        #expect(try context.push.completedMachines().count == 1)
-        #expect(throws: (any Error).self) {
-            try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://other.example",
-                relayURL: "wss://other.example", authority: identity.pushAuthority, generation: generation)
+    @Test func notificationOnlyTrustCannotRestoreAForegroundRelayRoute() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
+            let identity = try context.store.loadOrCreate(), machine = ClientIdentity().publicKeyRaw
+            let room = RelayCrypto.room(machine), generation = try context.push.generation()
+            try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
+                relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+            #expect(try context.push.machine(room: room)?.notificationOnly == true)
+            #expect(try context.push.completedMachines().isEmpty)
+            #expect(try context.push.notificationMachines().count == 1)
+            try context.push.commitMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
+                relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+            try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://relay.example",
+                relayURL: "wss://relay.example", authority: identity.pushAuthority, generation: generation)
+            #expect(try context.push.machine(room: room)?.notificationOnly == false)
+            #expect(try context.push.completedMachines().count == 1)
+            #expect(throws: (any Error).self) {
+                try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://other.example",
+                    relayURL: "wss://other.example", authority: identity.pushAuthority, generation: generation)
+            }
         }
     }
 

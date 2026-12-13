@@ -23,6 +23,7 @@ private actor AdmissionRecorder {
     var complete: Bool { rejected || receivedDomain }
 }
 
+@Suite(.serialized)
 struct DirectAdmissionTests {
     @Test(arguments: ["preauth", "prehello", "prehello-list", "wrong-key", "admitted", "legacy", "silent", "retry-without-challenge"])
     func applicationFramesRequireVerifiedHello(mode: String) async throws {
