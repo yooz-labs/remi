@@ -371,18 +371,26 @@ if (mode === 'lifecycle') {
     const res = spawnSync('stty', ['size'], { stdio: ['inherit', 'pipe', 'pipe'], encoding: 'utf8' });
     return (res.stdout || '').trim() || \`\${process.stdout.rows ?? ''} \${process.stdout.columns ?? ''}\`.trim();
   };
-  const sizes = [readSize()];
+  const writeAtomic = (name, text) => {
+    const tmp = path.join(d, \`\${name}.\${process.pid}.tmp\`);
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, path.join(d, name));
+  };
+  const sizes = [];
   const recordSize = () => {
     sizes.push(readSize());
-    fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+    writeAtomic('sizes.json', JSON.stringify(sizes));
   };
-  fs.writeFileSync(path.join(d, 'size'), sizes[0]);
-  fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+  // Register resize/exit listeners before publishing readiness (size and stdout) so an immediate
+  // resize or SIGHUP detach from the caller cannot beat the SIGWINCH listener.
   process.stdout.on('resize', recordSize);
   process.on('SIGTERM', () => {
     recordSize();
     process.exit(0);
   });
+  sizes.push(readSize());
+  writeAtomic('sizes.json', JSON.stringify(sizes));
+  writeAtomic('size', sizes[0]);
   process.stdout.write('hello-from-fake-agy\\n');
   let sentReset = false;
   let sentAltEnter = false;
@@ -1626,6 +1634,7 @@ describe('cli.ts agy integration paths', () => {
       await until(
         () =>
           w2.output().includes(`\x1b[1;29r\x1b[30;1H\x1b[2K\x1b[7mremi:${port2} `) &&
+          w2.output().includes('hello-from-fake-agy') &&
           fs.existsSync(path.join(fakeDir2, 'size')) &&
           fs.readFileSync(path.join(fakeDir2, 'size'), 'utf8').trim() !== '',
         'second wrapper status bar paint and child size',
@@ -1640,6 +1649,10 @@ describe('cli.ts agy integration paths', () => {
         }
       };
       await until(() => readSizes2().includes('30 100'), 'SIGHUP winsize restore to 30x100');
+      await until(
+        () => w2.output().includes('\x1b7\x1b[?6l\x1b[r\x1b[30;1H\x1b[2K\x1b8'),
+        'SIGHUP status bar clear sequence',
+      );
       expect(w2.output()).toContain('\x1b7\x1b[?6l\x1b[r\x1b[30;1H\x1b[2K\x1b8');
       fs.writeFileSync(path.join(fakeDir2, 'release'), '1');
       const code2 = await Promise.race([
