@@ -244,4 +244,123 @@ import Testing
         #expect(flow.knownStagedExpiry == artifactExpiry)
         #expect(flow.addToDraft(requestID: insertID, timestamp: time, now: 7) == nil)
     }
+
+    private func result(requestId: String? = nil, transferId: String? = nil, artifactId: String? = nil,
+                        byteLength: Int = 4, mediaType: ImageMediaType = .png, digest: String? = nil) -> ImageUploadMessage {
+        .result(ImageUploadResult(header: header(hostID), requestId: requestId ?? completeID,
+            transferId: transferId ?? transfer, artifactId: artifactId ?? artifact, artifactExpiresAt: artifactExpiry,
+            byteLength: byteLength, mediaType: mediaType, digest: digest ?? self.digest))
+    }
+
+    /// A flow that sent one chunk and waits for its acknowledgement.
+    private func awaitingChunkAck() throws -> ImageUploadFlow {
+        var flow = try begin()
+        _ = flow.receive(accepted(), now: 1, nextID: { chunkID }, timestamp: time)
+        let chunk = flow.supplyChunk(Data([1, 2, 3, 4]), requestID: chunkID, timestamp: time, now: 2)
+        _ = try #require(chunk)
+        return flow
+    }
+
+    /// A flow that sent its complete request and waits for the result.
+    private func awaitingResult() throws -> ImageUploadFlow {
+        var flow = try awaitingChunkAck()
+        _ = flow.receive(.chunkAck(ImageUploadChunkAck(header: header(hostID), requestId: chunkID,
+            transferId: transfer, seq: 0, receivedBytes: 4)), now: 3, nextID: { completeID }, timestamp: time)
+        #expect(flow.status == .awaitingResult)
+        return flow
+    }
+
+    private func staged() throws -> ImageUploadFlow {
+        var flow = try awaitingResult()
+        _ = flow.receive(result(), now: 4, nextID: { cancelID }, timestamp: time)
+        #expect(flow.status == .staged(expiry: artifactExpiry))
+        return flow
+    }
+
+    @Test func chunkAndCompleteRefusalsNeverClaimRemoteCleanup() throws {
+        for code in [ImageUploadRefusalCode.busy, .sequence, .integrity] {
+            var chunk = try awaitingChunkAck()
+            _ = chunk.receive(.refused(ImageUploadRefused(header: header(hostID), requestId: chunkID,
+                operation: .chunk, code: code)), now: 3, nextID: { completeID }, timestamp: time)
+            #expect(chunk.status == .refused(code, remoteCleanupUnconfirmed: true))
+
+            var complete = try awaitingResult()
+            _ = complete.receive(.refused(ImageUploadRefused(header: header(hostID), requestId: completeID,
+                operation: .complete, code: code)), now: 4, nextID: { cancelID }, timestamp: time)
+            #expect(complete.status == .refused(code, remoteCleanupUnconfirmed: true))
+        }
+        // A refusal for another operation or request does not settle the pending one.
+        var other = try awaitingChunkAck()
+        _ = other.receive(.refused(ImageUploadRefused(header: header(hostID), requestId: chunkID,
+            operation: .complete, code: .busy)), now: 3, nextID: { completeID }, timestamp: time)
+        _ = other.receive(.refused(ImageUploadRefused(header: header(hostID), requestId: beginID,
+            operation: .chunk, code: .busy)), now: 3, nextID: { completeID }, timestamp: time)
+        #expect(other.status == .awaitingChunkAck(sent: 0, total: 4))
+    }
+
+    @Test func completionResultFieldMismatchesNeverStage() throws {
+        let mismatches: [ImageUploadMessage] = [
+            result(byteLength: 5),
+            result(mediaType: .jpeg),
+            result(digest: WireGuards.encodeBase64URL(Data(repeating: 9, count: 32))),
+            result(artifactId: transfer),
+            result(artifactId: "AQEB"),
+        ]
+        for mismatch in mismatches {
+            var flow = try awaitingResult()
+            #expect(flow.receive(mismatch, now: 4, nextID: { cancelID }, timestamp: time).isEmpty)
+            #expect(flow.status == .uncertain(.stagedRetention))
+            #expect(flow.addToDraft(requestID: insertID, timestamp: time, now: 5) == nil)
+        }
+        // Wrong correlation is ignored and leaves the original result pending.
+        var flow = try awaitingResult()
+        _ = flow.receive(result(requestId: chunkID), now: 4, nextID: { cancelID }, timestamp: time)
+        _ = flow.receive(result(transferId: artifact, artifactId: "AgICAgICAgICAgICAgICAg"), now: 4,
+                         nextID: { cancelID }, timestamp: time)
+        #expect(flow.status == .awaitingResult)
+        #expect(flow.knownStagedExpiry == nil)
+    }
+
+    @Test func insertionUncertainOrUncorrelatedResultNeverConfirms() throws {
+        var uncertain = try staged()
+        let uncertainRequest = uncertain.addToDraft(requestID: insertID, timestamp: time, now: 5)
+        _ = try #require(uncertainRequest)
+        uncertain.receiveInsertion(.result(ImageInsertResult(header: header(hostID), requestId: insertID,
+                                                             outcome: .uncertain)), now: 6)
+        #expect(uncertain.status == .uncertain(.insertion))
+        #expect(uncertain.addToDraft(requestID: cancelID, timestamp: time, now: 7) == nil)
+
+        var mismatched = try staged()
+        let mismatchedRequest = mismatched.addToDraft(requestID: insertID, timestamp: time, now: 5)
+        _ = try #require(mismatchedRequest)
+        mismatched.receiveInsertion(.result(ImageInsertResult(header: header(hostID), requestId: chunkID,
+                                                              outcome: .inserted)), now: 6)
+        mismatched.receiveInsertion(.result(ImageInsertResult(
+            header: header(hostID, sessionId: "00112233-4455-4677-8899-aabbccddeefa"),
+            requestId: insertID, outcome: .inserted)), now: 6)
+        #expect(mismatched.status == .awaitingInsertion(expiry: artifactExpiry))
+    }
+
+    @Test func refusedInsertionCannotBeRetriedFromTheFlow() throws {
+        var flow = try staged()
+        let flowRequest = flow.addToDraft(requestID: insertID, timestamp: time, now: 5)
+        _ = try #require(flowRequest)
+        flow.receiveInsertion(.result(ImageInsertResult(header: header(hostID), requestId: insertID,
+                                                        outcome: .refused(.bindingChanged))), now: 6)
+        #expect(flow.status == .insertionRefused(.bindingChanged, expiry: artifactExpiry))
+        #expect(flow.addToDraft(requestID: cancelID, timestamp: time, now: 7) == nil)
+        #expect(flow.status == .insertionRefused(.bindingChanged, expiry: artifactExpiry))
+    }
+
+    @Test func cancelReceiptAfterARacingStagedResultIsNotDeletion() throws {
+        var flow = try awaitingResult()
+        let cancel = flow.cancel(requestID: cancelID, timestamp: time, now: 4)
+        guard case .cancel = cancel else { Issue.record("expected cancellation request"); return }
+        _ = flow.receive(result(), now: 5, nextID: { insertID }, timestamp: time)
+        #expect(flow.status == .awaitingCancellation)
+        _ = flow.receive(.cancelResult(ImageUploadCancelResult(header: header(hostID), requestId: cancelID,
+                                                               transferId: transfer)), now: 6, nextID: { insertID }, timestamp: time)
+        #expect(flow.status == .uncertain(.stagedRetention))
+        #expect(flow.addToDraft(requestID: insertID, timestamp: time, now: 7) == nil)
+    }
 }

@@ -130,9 +130,11 @@ struct ImageUploadFlow: Sendable {
 
     mutating func addToDraft(requestID: String, timestamp: String, now: TimeInterval) -> ImageInsertionMessage? {
         guard live(at: now), let artifactID else { return nil }
+        // Only a staged artifact may be inserted. A refused insertion is never retried from
+        // this flow: whatever refused it (binding, prompt, expiry) must be resolved first.
         let expiry: String
         switch status {
-        case .staged(let value), .insertionRefused(_, let value): expiry = value
+        case .staged(let value): expiry = value
         default: return nil
         }
         guard usedRequestIDs.count < Self.maxRequestIDs else { status = .requestLimit(expiry: expiry); return nil }
