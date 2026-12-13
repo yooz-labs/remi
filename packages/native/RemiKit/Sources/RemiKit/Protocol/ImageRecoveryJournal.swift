@@ -32,13 +32,14 @@ final class ImageRecoveryJournal {
         guard disk.accepts(claim) else { throw Failure.invalidClaim }
         try claim.attachJournal()
         let original = try disk.load()
-        try witness?.verify(original)
+        try witness?.reconcile(original)
         let restored = try ImageRecoveryLedger.restoreJournal(original, secret: secret)
         let stored: Data
         if restored.needsRewrite {
             stored = try restored.ledger.encodeJournal(secret: secret)
+            try witness?.prepare(from: original, to: stored)
             try disk.replace(expected: original, with: stored)
-            try witness?.advance(from: original, to: stored)
+            try witness?.commit(stored)
         } else {
             stored = original
         }
@@ -172,8 +173,10 @@ final class ImageRecoveryJournal {
             let result = try apply(&candidate)
             let next = try candidate.encodeJournal(secret: secret)
             do {
+                // Two-phase witness: pending digest, durable file, then commit.
+                try witness?.prepare(from: bytes, to: next)
                 try disk.replace(expected: bytes, with: next)
-                try witness?.advance(from: bytes, to: next)
+                try witness?.commit(next)
             } catch {
                 isRetired = true
                 throw error

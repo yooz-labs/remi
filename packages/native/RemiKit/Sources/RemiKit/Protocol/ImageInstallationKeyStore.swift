@@ -1,7 +1,6 @@
 import CryptoKit
 import Darwin
 import Foundation
-import LocalAuthentication
 import Security
 import RemiPush
 
@@ -25,6 +24,9 @@ final class ImageInstallationKeyStore {
         let installation: String
         let secret: Data
         let journalDigest: Data?
+        /// The digest of the journal revision being written, recorded before the disk replace
+        /// and cleared after it. Only a ready record carries one.
+        var pendingJournalDigest: Data? = nil
     }
 
     private let lease: ImageDirectoryLease
@@ -44,12 +46,8 @@ final class ImageInstallationKeyStore {
 
     /// A locked or unavailable Keychain is not an absent key and never triggers creation.
     func load() throws -> Record? {
-        var request = query
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        request[kSecUseAuthenticationContext as String] = context
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        // One shared non-interactive context for every native Keychain read (#1768).
+        let request = NativeKeychainReadContext.readQuery(query)
         var result: CFTypeRef?
         let status = operations.copyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -103,20 +101,33 @@ final class ImageInstallationKeyStore {
         return try replace(expected, with: ready)
     }
 
-    fileprivate func advance(_ expected: Record, journal: Data) throws -> Record {
-        guard expected.phase == .ready else { throw Failure.malformed }
+    /// First phase of a journal advance: record the next revision's digest beside the
+    /// committed one before the disk replace, so a crash between the disk replace and the
+    /// second phase can be reconciled forward instead of stopping recovery.
+    fileprivate func prepareAdvance(_ expected: Record, next: Data) throws -> Record {
+        guard expected.phase == .ready, expected.pendingJournalDigest == nil, next.count == 32 else {
+            throw Failure.malformed
+        }
+        var prepared = expected
+        prepared.pendingJournalDigest = next
+        return try replace(expected, with: prepared)
+    }
+
+    /// Second phase, or startup reconciliation: commit `digest`, which must be either the
+    /// pending revision (the disk replace happened) or the committed one (it never did).
+    fileprivate func settle(_ expected: Record, digest: Data) throws -> Record {
+        guard expected.phase == .ready, let pending = expected.pendingJournalDigest,
+              digest == pending || digest == expected.journalDigest else { throw Failure.malformed }
         let next = Record(phase: .ready, installation: expected.installation, secret: expected.secret,
-                          journalDigest: Data(SHA256.hash(data: journal)))
+                          journalDigest: digest)
         return try replace(expected, with: next)
     }
 
     private func replace(_ expected: Record, with next: Record) throws -> Record {
         guard try load() == expected else { throw Failure.malformed }
-        var request = query
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        request[kSecUseAuthenticationContext as String] = context
-        let status = operations.update(request as CFDictionary, [kSecValueData as String: Self.encode(next)] as CFDictionary)
+        // No per-call LAContext (#1768): the item has no access control, and the reads
+        // around this update use the shared non-interactive context.
+        let status = operations.update(query as CFDictionary, [kSecValueData as String: Self.encode(next)] as CFDictionary)
         guard status == errSecSuccess else { throw Failure.unavailable(status) }
         guard try load() == next else { throw Failure.malformed }
         return next
@@ -124,9 +135,10 @@ final class ImageInstallationKeyStore {
 
     private static func encode(_ record: Record) -> Data {
         let fields: [(String, WireJSON)] = [
-            ("version", .number(2)), ("phase", .string(record.phase == .pending ? "pending" : "ready")),
+            ("version", .number(3)), ("phase", .string(record.phase == .pending ? "pending" : "ready")),
             ("installation", .string(record.installation)), ("key", .string(WireGuards.encodeBase64URL(record.secret))),
             ("journal", .string(record.journalDigest.map(WireGuards.encodeBase64URL) ?? "")),
+            ("pending", .string(record.pendingJournalDigest.map(WireGuards.encodeBase64URL) ?? "")),
         ]
         let object = WireObject(members: fields.map { .init(key: $0.0, value: $0.1) })
         return Data(WireJSON.object(object).serialized().utf8)
@@ -134,9 +146,20 @@ final class ImageInstallationKeyStore {
 
     private static func decode(_ data: Data) throws -> Record {
         do {
-            let fields = try WireFields(WireJSON.parse(data, maxBytes: 512, maxNodes: 16),
-                                        keys: ["version", "phase", "installation", "key", "journal"])
-            _ = try fields.integer("version", in: 2...2)
+            // Version 2 predates the pending journal digest and is read as having none.
+            let value = try WireJSON.parse(data, maxBytes: 512, maxNodes: 16)
+            let base = ["version", "phase", "installation", "key", "journal"]
+            let fields: WireFields
+            let pendingText: String
+            if let current = try? WireFields(value, keys: base + ["pending"]) {
+                fields = current
+                _ = try fields.integer("version", in: 3...3)
+                pendingText = try fields.string("pending")
+            } else {
+                fields = try WireFields(value, keys: base)
+                _ = try fields.integer("version", in: 2...2)
+                pendingText = ""
+            }
             let text = try fields.string("phase")
             let phase: Record.Phase
             if WireGuards.same(text, "pending") { phase = .pending }
@@ -148,14 +171,22 @@ final class ImageInstallationKeyStore {
             }
             let journalText = try fields.string("journal")
             let digest: Data?
+            var pending: Data?
             if phase == .pending {
-                guard journalText.isEmpty else { throw Failure.malformed }
+                guard journalText.isEmpty, pendingText.isEmpty else { throw Failure.malformed }
                 digest = nil
             } else {
                 guard let value = WireGuards.decodeBase64URL(journalText), value.count == 32 else { throw Failure.malformed }
                 digest = value
+                if !pendingText.isEmpty {
+                    guard let next = WireGuards.decodeBase64URL(pendingText), next.count == 32 else {
+                        throw Failure.malformed
+                    }
+                    pending = next
+                }
             }
-            return Record(phase: phase, installation: installation, secret: secret, journalDigest: digest)
+            return Record(phase: phase, installation: installation, secret: secret, journalDigest: digest,
+                          pendingJournalDigest: pending)
         } catch { throw Failure.malformed }
     }
 
@@ -197,16 +228,40 @@ final class ImageJournalRevision {
         self.record = record
     }
 
+    /// Strict check of a settled revision: no advance may be in flight.
     func verify(_ bytes: Data) throws {
-        guard record.phase == .ready, record.journalDigest == Data(SHA256.hash(data: bytes)),
+        guard record.phase == .ready, record.pendingJournalDigest == nil,
+              record.journalDigest == Data(SHA256.hash(data: bytes)),
               try keys.load() == record else { throw ImageInstallationKeyStore.Failure.malformed }
     }
 
-    /// The file is already durable before this is called. Failure leaves a mismatch and the
-    /// caller retired; no network effect may be exposed by that failed transition.
-    func advance(from old: Data, to next: Data) throws {
+    /// Startup only. A record with a pending digest is an advance interrupted between its
+    /// two Keychain phases. The disk revision is accepted only if it is the pending one (the
+    /// replace happened; reconcile forward) or the committed one (the replace never happened;
+    /// the transition was never exposed). Any other revision, including an older one restored
+    /// over the journal, still stops recovery.
+    func reconcile(_ bytes: Data) throws {
+        guard record.pendingJournalDigest != nil else { return try verify(bytes) }
+        guard record.phase == .ready, try keys.load() == record else {
+            throw ImageInstallationKeyStore.Failure.malformed
+        }
+        record = try keys.settle(record, digest: Data(SHA256.hash(data: bytes)))
+        try verify(bytes)
+    }
+
+    /// First phase, before the disk replace of `next`.
+    func prepare(from old: Data, to next: Data) throws {
         try verify(old)
-        record = try keys.advance(record, journal: next)
+        record = try keys.prepareAdvance(record, next: Data(SHA256.hash(data: next)))
+    }
+
+    /// Second phase, after `next` is durable. A failure leaves the pending digest and the
+    /// caller retired; no network effect may be exposed by that transition, and the next
+    /// startup reconciles it.
+    func commit(_ next: Data) throws {
+        let digest = Data(SHA256.hash(data: next))
+        guard record.pendingJournalDigest == digest else { throw ImageInstallationKeyStore.Failure.malformed }
+        record = try keys.settle(record, digest: digest)
     }
 }
 

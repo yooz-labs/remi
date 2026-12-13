@@ -358,51 +358,166 @@ private final class BlockingImageCopy: @unchecked Sendable {
         }
     }
 
-    @Test func failedJournalWitnessUpdateRetiresTheOwnerAndBlocksRestart() throws {
+    /// Keychain updates in order: 1 promotes the installation; each journal transition then
+    /// writes its pending digest (even) before the disk replace and commits it (odd) after.
+    private static func failing(update failing: Int, with status: OSStatus) -> NativeKeychainOperations {
         let system = NativeKeychainOperations.system
         var operations = system
         var updates = 0
         operations.update = { request, attributes in
             updates += 1
-            if updates == 2 { return errSecInteractionNotAllowed }
+            if updates == failing { return status }
             return system.update(request, attributes)
         }
-        try withStore(operations: operations) { root, lease, store, _ in
-            let ready: ImageInstallationKeyStore.Record = try {
+        return operations
+    }
+
+    @Test func failedPendingWitnessWriteRetiresTheOwnerBeforeTheDiskChanges() throws {
+        try withStore(operations: Self.failing(update: 2, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+            let journalURL = root.appendingPathComponent(".image-journal")
+            let (ready, before): (ImageInstallationKeyStore.Record, Data) = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
                 let loaded = try store.load()
                 let original = try #require(loaded)
+                let before = try Data(contentsOf: journalURL)
                 #expect(throws: (any Error).self) { try owner.journal.reserveCopy() }
                 #expect(owner.journal.retired)
-                return original
+                return (original, before)
             }()
-            let journalURL = root.appendingPathComponent(".image-journal")
-            let preserved = try Data(contentsOf: journalURL)
-            #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
-            #expect(try Data(contentsOf: journalURL) == preserved)
+            #expect(try Data(contentsOf: journalURL) == before)
+            #expect(try store.load() == ready)
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.isEmpty)
             #expect(try store.load() == ready)
         }
     }
 
-    @Test func uncommittedJournalWitnessUpdateCannotExposeATransition() throws {
-        let system = NativeKeychainOperations.system
-        var operations = system
-        var updates = 0
-        operations.update = { request, attributes in
-            updates += 1
-            if updates == 2 { return errSecSuccess }
-            return system.update(request, attributes)
+    /// The crash window: the new journal is durable and the commit never lands. Startup
+    /// reconciles forward because the disk digest is exactly the pending one.
+    @Test func failedCommitAfterDurableJournalIsReconciledForwardOnRestart() throws {
+        try withStore(operations: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+            let journalURL = root.appendingPathComponent(".image-journal")
+            let id: UUID? = try {
+                let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
+                var reserved: UUID?
+                #expect(throws: (any Error).self) { reserved = try owner.journal.reserveCopy() }
+                #expect(owner.journal.retired)
+                return reserved
+            }()
+            #expect(id == nil)
+            let durable = try Data(contentsOf: journalURL)
+            let loadedPending = try store.load()
+            let interrupted = try #require(loadedPending)
+            #expect(interrupted.pendingJournalDigest == Data(SHA256.hash(data: durable)))
+            #expect(interrupted.journalDigest != Data(SHA256.hash(data: durable)))
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.count == 1)
+            #expect(reopened.journal.snapshot.records.first?.exposure == .copyOrphaned)
+            let loadedSettled = try store.load()
+            let settled = try #require(loadedSettled)
+            #expect(settled.pendingJournalDigest == nil)
+            #expect(settled.journalDigest == Data(SHA256.hash(data: try Data(contentsOf: journalURL))))
         }
-        try withStore(operations: operations) { root, lease, store, _ in
+    }
+
+    /// A crash after the pending digest and before the disk replace leaves the committed
+    /// revision on disk; that transition was never exposed, so startup settles back to it.
+    @Test func pendingWitnessWithUnreplacedJournalSettlesToTheCommittedRevision() throws {
+        try withStore(operations: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+            let journalURL = root.appendingPathComponent(".image-journal")
+            let before: Data = try {
+                let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
+                let before = try Data(contentsOf: journalURL)
+                #expect(throws: (any Error).self) { try owner.journal.reserveCopy() }
+                return before
+            }()
+            try before.write(to: journalURL)
+            #expect(chmod(journalURL.path, 0o600) == 0)
+            let loadedPending = try store.load()
+            #expect(try #require(loadedPending).pendingJournalDigest != nil)
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.isEmpty)
+            let loadedSettled = try store.load()
+            let settled = try #require(loadedSettled)
+            #expect(settled.pendingJournalDigest == nil)
+            #expect(settled.journalDigest == Data(SHA256.hash(data: before)))
+        }
+    }
+
+    /// Reconciliation never accepts a revision that is neither pending nor committed.
+    @Test func pendingWitnessStillRejectsAnOlderJournalRestoredOverTheFile() throws {
+        // 1 promote, 2-3 reserve, 4-5 the restart's normalizing rewrite (5 fails).
+        try withStore(operations: Self.failing(update: 5, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+            let journalURL = root.appendingPathComponent(".image-journal")
+            let oldest: Data = try {
+                let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
+                let oldest = try Data(contentsOf: journalURL)
+                _ = try owner.journal.reserveCopy()
+                return oldest
+            }()
+            #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
+            let loadedPending = try store.load()
+            let interrupted = try #require(loadedPending)
+            #expect(interrupted.pendingJournalDigest != nil)
+            try oldest.write(to: journalURL)
+            #expect(chmod(journalURL.path, 0o600) == 0)
+            #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
+            #expect(try Data(contentsOf: journalURL) == oldest)
+            #expect(try store.load() == interrupted)
+        }
+    }
+
+    @Test func uncommittedJournalWitnessUpdateCannotExposeATransition() throws {
+        // The commit reports success without writing: the transition is refused and the
+        // owner retired; the durable revision is reconciled forward on restart.
+        try withStore(operations: Self.failing(update: 3, with: errSecSuccess)) { root, lease, store, _ in
             try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
                 #expect(throws: (any Error).self) { try owner.journal.reserveCopy() }
                 #expect(owner.journal.retired)
             }()
             let journalURL = root.appendingPathComponent(".image-journal")
-            let preserved = try Data(contentsOf: journalURL)
-            #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
-            #expect(try Data(contentsOf: journalURL) == preserved)
+            let loadedPending = try store.load()
+            #expect(try #require(loadedPending).pendingJournalDigest ==
+                    Data(SHA256.hash(data: try Data(contentsOf: journalURL))))
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.first?.exposure == .copyOrphaned)
+            let loaded = try store.load()
+            let settled = try #require(loaded)
+            #expect(settled.pendingJournalDigest == nil)
+            #expect(settled.journalDigest == Data(SHA256.hash(data: try Data(contentsOf: journalURL))))
+        }
+        // The pending write reports success without writing: refused before the disk changes.
+        try withStore(operations: Self.failing(update: 2, with: errSecSuccess)) { root, lease, store, _ in
+            let journalURL = root.appendingPathComponent(".image-journal")
+            let before: Data = try {
+                let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
+                let before = try Data(contentsOf: journalURL)
+                #expect(throws: (any Error).self) { try owner.journal.reserveCopy() }
+                #expect(owner.journal.retired)
+                return before
+            }()
+            #expect(try Data(contentsOf: journalURL) == before)
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.isEmpty)
+        }
+    }
+
+    @Test func versionTwoRecordWithoutPendingDigestStillLoads() throws {
+        try withStore { _, _, store, query in
+            let secret = WireGuards.encodeBase64URL(Data(repeating: 0x11, count: 32))
+            let digest = WireGuards.encodeBase64URL(Data(repeating: 0x22, count: 32))
+            let installation = "00112233-4455-4677-8899-aabbccddeeff"
+            let text = #"{"version":2,"phase":"ready","installation":""# + installation +
+                #"","key":""# + secret + #"","journal":""# + digest + #""}"#
+            var item = query
+            item[kSecValueData as String] = Data(text.utf8)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            #expect(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+            let loaded = try store.load()
+            let record = try #require(loaded)
+            #expect(record.phase == .ready && record.pendingJournalDigest == nil)
+            #expect(record.journalDigest == Data(repeating: 0x22, count: 32))
         }
     }
 
