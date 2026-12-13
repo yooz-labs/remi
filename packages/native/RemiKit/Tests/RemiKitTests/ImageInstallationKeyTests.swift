@@ -38,7 +38,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
 }
 
 /// Every Keychain item and directory here is UUID-owned by this fixture.
-@Suite struct ImageInstallationKeyTests {
+@Suite(.serialized) struct ImageInstallationKeyTests {
     private func withStore(operations: NativeKeychainOperations = .system,
                            _ body: (URL, ImageDirectoryLease, ImageInstallationKeyStore, [String: Any]) throws -> Void) throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-key-\(UUID().uuidString)")
