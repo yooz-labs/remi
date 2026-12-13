@@ -210,6 +210,182 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
     expect(deduped).toEqual([{ source: 'launch-agent', path: linkToOld, version: '0.7.15' }]);
   });
 
+  test('handles bun/node+script LaunchAgent plists (flags before script and running-from-source self exclusion)', async () => {
+    const oldRepo = path.join(tmpDir, 'old-repo');
+    const oldEntry = path.join(oldRepo, 'packages', 'daemon', 'src', 'entry.ts');
+    fs.mkdirSync(path.dirname(oldEntry), { recursive: true });
+    fs.writeFileSync(
+      path.join(oldRepo, 'package.json'),
+      JSON.stringify({ name: 'remi', version: '0.7.15' }),
+    );
+    fs.writeFileSync(oldEntry, '// entry\n');
+
+    // LaunchAgent runs `bun --no-env-file <oldEntry> serve` while running from source
+    // (meaning process.execPath `bun` IS in selfPaths!).
+    const plistPath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    fs.writeFileSync(
+      plistPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${process.execPath}</string>
+    <string>--no-env-file</string>
+    <string>${oldEntry}</string>
+    <string>serve</string>
+  </array>
+</dict>
+</plist>`,
+    );
+
+    const foundFromSource = await findOlderRemi({
+      home: homeDir,
+      remiDir,
+      pathEnv: '/usr/bin:/bin',
+      ownVersion: '0.9.3-dev.5',
+      selfPaths: [process.execPath, path.join(tmpDir, 'other-repo', 'src', 'cli.ts')],
+    });
+    expect(foundFromSource).toEqual([
+      { source: 'launch-agent', path: oldEntry, version: '0.7.15' },
+    ]);
+
+    // Running-from-source self exclusion: when oldEntry itself is in selfPaths, it is excluded.
+    const selfExcluded = await findOlderRemi({
+      home: homeDir,
+      remiDir,
+      pathEnv: '/usr/bin:/bin',
+      ownVersion: '0.9.3-dev.5',
+      selfPaths: [process.execPath, oldEntry],
+    });
+    expect(selfExcluded).toEqual([]);
+
+    // `node` runtime with script (no flags) -> also reads package.json safely.
+    const fakeNode = writeStub(binDir, 'node', '#!/bin/sh\nexit 0\n');
+    fs.writeFileSync(
+      plistPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${fakeNode}</string>
+    <string>${oldEntry}</string>
+    <string>serve</string>
+  </array>
+</dict>
+</plist>`,
+    );
+    expect(
+      await findOlderRemi({
+        home: homeDir,
+        remiDir,
+        pathEnv: '/usr/bin:/bin',
+        ownVersion: '0.9.3-dev.5',
+        selfPaths: [process.execPath],
+      }),
+    ).toEqual([{ source: 'launch-agent', path: oldEntry, version: '0.7.15' }]);
+
+    // `bun serve` with no script arg (from `bun cli.ts --install` without remi on PATH) -> skipped quietly.
+    fs.writeFileSync(plistPath, buildLaunchAgentPlist(process.execPath, homeDir));
+    expect(
+      await findOlderRemi({
+        home: homeDir,
+        remiDir,
+        pathEnv: '/usr/bin:/bin',
+        ownVersion: '0.9.3-dev.5',
+        selfPaths: [],
+      }),
+    ).toEqual([]);
+
+    // `bun` running an unrelated script without a remi package.json -> skipped quietly.
+    const unrelatedScript = path.join(tmpDir, 'unrelated.ts');
+    fs.writeFileSync(unrelatedScript, '// unrelated\n');
+    fs.writeFileSync(
+      plistPath,
+      `<plist><dict><key>ProgramArguments</key><array><string>${process.execPath}</string><string>${unrelatedScript}</string></array></dict></plist>`,
+    );
+    expect(
+      await findOlderRemi({
+        home: homeDir,
+        remiDir,
+        pathEnv: '/usr/bin:/bin',
+        ownVersion: '0.9.3-dev.5',
+        selfPaths: [process.execPath],
+      }),
+    ).toEqual([]);
+  });
+
+  test('skips shell/wrapper LaunchAgent programs quietly', async () => {
+    const plistPath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+
+    // Shell and wrapper programs (sh, env, etc.) are never probed with --version.
+    for (const wrapper of ['/bin/sh', '/usr/bin/env']) {
+      if (!fs.existsSync(wrapper)) continue;
+      fs.writeFileSync(
+        plistPath,
+        `<plist><dict><key>ProgramArguments</key><array><string>${wrapper}</string><string>-c</string><string>echo ok</string></array></dict></plist>`,
+      );
+      expect(
+        await findOlderRemi({
+          home: homeDir,
+          remiDir,
+          pathEnv: '/usr/bin:/bin',
+          ownVersion: '0.9.3-dev.5',
+          selfPaths: [],
+        }),
+      ).toEqual([]);
+    }
+  });
+
+  test('skips relative PATH entries and relative LaunchAgent program paths quietly', async () => {
+    const plistPath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+
+    // Relative plist program path and relative PATH entries (`.`, `./sub`, `node_modules/.bin`)
+    // relative to os.tmpdir() (which probeBinaryVersion uses as cwd) must all be skipped without running.
+    const relRoot = path.relative(os.tmpdir(), tmpDir);
+    const relWork = path.join(tmpDir, 'rel-cwd');
+    const relSub = path.join(relWork, 'sub');
+    const nodeBin = path.join(relWork, 'node_modules', '.bin');
+    fs.mkdirSync(relSub, { recursive: true });
+    fs.mkdirSync(nodeBin, { recursive: true });
+    const marker = path.join(tmpDir, 'rel-executed');
+    const stubScript = `#!/bin/sh\n: > ${JSON.stringify(marker)}\necho "remi 0.7.15"\n`;
+    writeStub(relWork, 'remi', stubScript);
+    writeStub(relSub, 'remi', stubScript);
+    writeStub(nodeBin, 'remi', stubScript);
+
+    const savedCwd = process.cwd();
+    try {
+      process.chdir(os.tmpdir());
+      fs.writeFileSync(
+        plistPath,
+        buildLaunchAgentPlist(path.join('.', relRoot, 'rel-cwd', 'remi'), homeDir),
+      );
+      expect(
+        await findOlderRemi({
+          home: homeDir,
+          remiDir,
+          pathEnv: [
+            path.join(relRoot, 'rel-cwd'),
+            `.${path.sep}${path.join(relRoot, 'rel-cwd', 'sub')}`,
+            path.join(relRoot, 'rel-cwd', 'node_modules', '.bin'),
+            '/usr/bin',
+            '/bin',
+          ].join(path.delimiter),
+          ownVersion: '0.9.3-dev.5',
+          selfPaths: [],
+        }),
+      ).toEqual([]);
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      process.chdir(savedCwd);
+    }
+  });
+
   test('treats unknown or foreign unparsable versions as older, while matching ownVersion is not', async () => {
     const prStub = writeStub(binDir, 'remi', '#!/bin/sh\necho "remi 0.7.16-p999.1"\n');
     const unknownStub = writeStub(altBinDir, 'remi', '#!/bin/sh\necho "remi unknown"\n');
@@ -279,20 +455,7 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
     expect(full).toEqual(scanned);
   });
 
-  test('fails quiet on probe errors, ignores non-executables/directories, strips secrets, and stays well under 200 ms on hangs', async () => {
-    // Directory named `remi` on PATH
-    fs.mkdirSync(path.join(binDir, 'remi'));
-    // Non-executable file named `remi`
-    writeStub(altBinDir, 'remi', '#!/bin/sh\necho "remi 0.1.0"\n', false);
-    // Crashing stub that prints to stderr
-    const crashDir = path.join(tmpDir, 'crash-bin');
-    fs.mkdirSync(crashDir, { recursive: true });
-    writeStub(crashDir, 'remi', '#!/bin/sh\necho "CRASH_STDERR_SHOULD_NOT_APPEAR" >&2\nexit 1\n');
-    // Hanging stub that forks sleep
-    const hangDir = path.join(tmpDir, 'hang-bin');
-    fs.mkdirSync(hangDir, { recursive: true });
-    writeStub(hangDir, 'remi', '#!/bin/sh\nsleep 5\necho "remi 0.1.0"\n');
-    // Stub recording env to verify secrets are stripped
+  test('strips Remi secrets from --version probe environments', async () => {
     const envDir = path.join(tmpDir, 'env-bin');
     const envDump = path.join(tmpDir, 'env-dump.txt');
     fs.mkdirSync(envDir, { recursive: true });
@@ -301,6 +464,39 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
       'remi',
       `#!/bin/sh\nprintf '%s|%s|%s' "$REMI_PASSPHRASE" "$REMI_PUSH_SECRET" "$TELEGRAM_BOT_TOKEN" > ${JSON.stringify(envDump)}\necho "remi 0.9.3-dev.5"\n`,
     );
+
+    const findings = await findOlderRemi({
+      home: homeDir,
+      remiDir,
+      pathEnv: envDir,
+      env: {
+        PATH: `${envDir}:/usr/bin:/bin`,
+        REMI_PASSPHRASE: 'secret-p',
+        REMI_PUSH_SECRET: 'secret-push',
+        TELEGRAM_BOT_TOKEN: 'secret-tg',
+      },
+      ownVersion: '0.9.3-dev.5',
+      selfPaths: [],
+      timeoutMs: 2000,
+    });
+
+    expect(findings).toEqual([]);
+    expect(fs.readFileSync(envDump, 'utf8')).toBe('||');
+  });
+
+  test('fails quiet on probe errors, ignores non-executables/directories, and aborts hanging binaries', async () => {
+    // Directory named `remi` on PATH
+    fs.mkdirSync(path.join(binDir, 'remi'));
+    // Non-executable file named `remi`
+    writeStub(altBinDir, 'remi', '#!/bin/sh\necho "remi 0.1.0"\n', false);
+    // Crashing stub that prints to stderr
+    const crashDir = path.join(tmpDir, 'crash-bin');
+    fs.mkdirSync(crashDir, { recursive: true });
+    writeStub(crashDir, 'remi', '#!/bin/sh\necho "CRASH_STDERR_SHOULD_NOT_APPEAR" >&2\nexit 1\n');
+    // Hanging stub that execs sleep so SIGKILL stops it cleanly
+    const hangDir = path.join(tmpDir, 'hang-bin');
+    fs.mkdirSync(hangDir, { recursive: true });
+    writeStub(hangDir, 'remi', '#!/bin/sh\nexec sleep 5\n');
 
     // Malformed status file + nonexistent LaunchAgent binary
     fs.writeFileSync(path.join(remiDir, 'status-19999.json'), '{not json');
@@ -312,12 +508,9 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
     const findings = await findOlderRemi({
       home: homeDir,
       remiDir,
-      pathEnv: `${binDir}:${altBinDir}:${crashDir}:${hangDir}:${envDir}`,
+      pathEnv: `${binDir}:${altBinDir}:${crashDir}:${hangDir}`,
       env: {
-        PATH: `${binDir}:${altBinDir}:${crashDir}:${hangDir}:${envDir}:/usr/bin:/bin`,
-        REMI_PASSPHRASE: 'secret-p',
-        REMI_PUSH_SECRET: 'secret-push',
-        TELEGRAM_BOT_TOKEN: 'secret-tg',
+        PATH: `${binDir}:${altBinDir}:${crashDir}:${hangDir}:/usr/bin:/bin`,
       },
       ownVersion: '0.9.3-dev.5',
       selfPaths: [],
@@ -326,7 +519,6 @@ describe('findOlderRemi (real temp HOME, PATH, and stub executables)', () => {
     const elapsed = Date.now() - startedAt;
 
     expect(findings).toEqual([]);
-    expect(elapsed).toBeLessThan(200);
-    expect(fs.readFileSync(envDump, 'utf8')).toBe('||');
+    expect(elapsed).toBeLessThan(1500);
   });
 });

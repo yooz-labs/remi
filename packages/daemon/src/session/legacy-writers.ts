@@ -36,10 +36,10 @@
  *   --sessions`, `--resume`, any wrapper start, a LaunchAgent hub restarting
  *   on its old binary) can still purge and rewrite `sessions.json` and drop
  *   `harness` and `harnessSessionId` from a Codex record (reproduced on
- *   `b8c7b096~1`, the commit before the shim). When an older remi binary or
- *   non-live recorded writer is found on the machine, the launch warns the
- *   user (`findOlderRemi`, `olderRemiNotice`, `agyOlderRemiNotice`); no sidecar
- *   identity file is planned.
+ *   `b8c7b096~1`, the commit before the shim). When a remi binary or
+ *   non-live recorded writer with an older or unknown/unparsable version is
+ *   found on the machine, the launch warns the user (`findOlderRemi`,
+ *   `olderRemiNotice`, `agyOlderRemiNotice`); no sidecar identity file is planned.
  * - Risk R12 in the epic plan: an older binary run from another install path
  *   that registered in none of the three places, or one whose status file is
  *   unreadable.

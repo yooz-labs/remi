@@ -9,10 +9,10 @@
  * older binary started later, so the launch warns the user — but only when an
  * older `remi` is actually found on this machine:
  *   (a) the `remi --install` LaunchAgent plist points to another binary whose
- *       version is older or unknown;
- *   (b) another `remi` executable on `PATH` has an older or unknown version; or
+ *       version is older, unknown, or unparsable (such as a different PR-stamped build);
+ *   (b) another `remi` executable on `PATH` has an older, unknown, or unparsable version; or
  *   (c) a recorded (non-live) writer in `live-sessions/` or `status-*.json` /
- *       `daemon-status.json` has an older or missing version.
+ *       `daemon-status.json` has an older, unknown/unparsable, or missing version.
  *
  * Version detection runs `<candidate> --version` rather than scanning a sidecar
  * file because standalone compiled `remi` binaries (`bun build --compile`) carry
@@ -37,8 +37,17 @@ import {
 
 const DEFAULT_PROBE_TIMEOUT_MS = 150;
 const MAX_VERSION_STDOUT_BYTES = 4096;
-const RUNTIME_BASENAME_RE = /^(?:bun|node)(?:\.exe)?$/i;
+const RUNTIME_BASENAME_RE = /^(?:bun|node\d*)(?:\.exe)?$/i;
+const WRAPPER_BASENAME_RE =
+  /^(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh|env|caffeinate|nohup|nice|timeout|sudo|launchctl|osascript|python\d*(?:\.\d+)?)$/i;
 const SCRIPT_EXT_RE = /\.(?:ts|mts|cts|js|mjs|cjs)$/i;
+const XML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  apos: "'",
+  quot: '"',
+};
 
 export interface OlderRemiProbeOptions {
   /** Home directory containing `Library/LaunchAgents/com.yooz.remi.plist`. */
@@ -65,31 +74,10 @@ export interface LaunchAgentProgram {
 }
 
 function decodeXmlEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|apos|quot);/g, (entity, token: string) => {
-    switch (token) {
-      case 'amp':
-        return '&';
-      case 'lt':
-        return '<';
-      case 'gt':
-        return '>';
-      case 'apos':
-        return "'";
-      case 'quot':
-        return '"';
-      default: {
-        const codePoint = token.startsWith('#x')
-          ? Number.parseInt(token.slice(2), 16)
-          : Number.parseInt(token.slice(1), 10);
-        if (!Number.isInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) return entity;
-        try {
-          return String.fromCodePoint(codePoint);
-        } catch {
-          return entity;
-        }
-      }
-    }
-  });
+  return text.replace(
+    /&(amp|lt|gt|apos|quot);/g,
+    (entity, name: string) => XML_ENTITIES[name] ?? entity,
+  );
 }
 
 /**
@@ -244,14 +232,22 @@ async function probeBinaryVersion(
     return Buffer.concat(chunks).toString('utf8');
   };
 
+  const childDone = Promise.all([proc.exited, readStdout()])
+    .then(([exitCode, stdout]) => ({
+      timedOut: false as const,
+      exitCode,
+      stdout,
+    }))
+    .catch(() => ({
+      timedOut: false as const,
+      exitCode: -1,
+      stdout: '',
+    }));
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const outcome = await Promise.race([
-      Promise.all([proc.exited, readStdout()]).then(([exitCode, stdout]) => ({
-        timedOut: false as const,
-        exitCode,
-        stdout,
-      })),
+      childDone,
       new Promise<{ timedOut: true }>((resolve) => {
         timer = setTimeout(() => {
           try {
@@ -265,7 +261,15 @@ async function probeBinaryVersion(
         timer.unref?.();
       }),
     ]);
-    if (outcome.timedOut || outcome.exitCode !== 0) return null;
+    if (outcome.timedOut) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+      return null;
+    }
+    if (outcome.exitCode !== 0) return null;
     return parseRemiVersionOutput(outcome.stdout);
   } catch {
     return null;
@@ -329,12 +333,37 @@ export function scanRecordedOlderWriters(
 
 interface BinaryProbeCandidate {
   readonly source: 'launch-agent' | 'path';
+  /** Original path on PATH or in LaunchAgent plist (used for display). */
   readonly path: string;
+  /** Canonical realpath (used for spawning `--version`). */
+  readonly realPath: string;
+}
+
+function findRuntimeScriptArg(args: readonly string[]): string | null {
+  for (const arg of args) {
+    if (arg.startsWith('-')) continue;
+    return SCRIPT_EXT_RE.test(arg) ? arg : null;
+  }
+  return null;
+}
+
+function resolveProbeTimeoutMs(
+  explicitTimeoutMs: number | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): number {
+  if (explicitTimeoutMs !== undefined) return explicitTimeoutMs;
+  if (env['REMI_TEST_HARNESS'] === '1') {
+    const override = Number(env['REMI_OLDER_PROBE_TIMEOUT_MS']);
+    if (Number.isFinite(override) && override >= 10 && override <= 10_000) {
+      return override;
+    }
+  }
+  return DEFAULT_PROBE_TIMEOUT_MS;
 }
 
 /**
- * Probe for an older (or unknown-version) remi installation or recorded writer
- * on this machine. Never throws and fails quiet on probe errors.
+ * Probe for an older (or unknown/unparsable-version) remi installation or
+ * recorded writer on this machine. Never throws and fails quiet on probe errors.
  */
 export async function findOlderRemi(
   options: OlderRemiProbeOptions = {},
@@ -346,7 +375,7 @@ export async function findOlderRemi(
     const pathEnv = options.pathEnv !== undefined ? options.pathEnv : env['PATH'];
     const ownVersion = options.ownVersion;
     const selfPid = options.selfPid ?? process.pid;
-    const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    const timeoutMs = resolveProbeTimeoutMs(options.timeoutMs, env);
     const selfRealPaths = resolveSelfRealPaths(options.selfPaths ?? defaultSelfPaths());
 
     const seenRealPaths = new Set<string>();
@@ -355,12 +384,16 @@ export async function findOlderRemi(
 
     // (a) LaunchAgent plist installed by `remi --install`
     const plistEntry = readLaunchAgentProgram(launchAgentPath(home));
-    if (plistEntry) {
+    if (plistEntry && path.isAbsolute(plistEntry.program)) {
       const realProg = resolveExecutableRealPath(plistEntry.program);
-      if (realProg !== null && !selfRealPaths.has(realProg)) {
-        if (RUNTIME_BASENAME_RE.test(path.basename(plistEntry.program))) {
-          const scriptArg = plistEntry.args[0];
-          if (scriptArg && SCRIPT_EXT_RE.test(scriptArg)) {
+      if (realProg !== null) {
+        const progBase = path.basename(plistEntry.program);
+        const realBase = path.basename(realProg);
+        if (RUNTIME_BASENAME_RE.test(progBase) || RUNTIME_BASENAME_RE.test(realBase)) {
+          // Checked before `!selfRealPaths.has(realProg)` because running from source
+          // places the bun/node runtime itself in `selfRealPaths`.
+          const scriptArg = findRuntimeScriptArg(plistEntry.args);
+          if (scriptArg !== null && path.isAbsolute(scriptArg)) {
             let realScript: string | null = null;
             try {
               realScript = fs.realpathSync(scriptArg);
@@ -374,29 +407,35 @@ export async function findOlderRemi(
               }
             }
           }
-        } else {
-          seenRealPaths.add(realProg);
-          candidates.push({ source: 'launch-agent', path: plistEntry.program });
+        } else if (!WRAPPER_BASENAME_RE.test(progBase) && !WRAPPER_BASENAME_RE.test(realBase)) {
+          if (!selfRealPaths.has(realProg)) {
+            seenRealPaths.add(realProg);
+            candidates.push({
+              source: 'launch-agent',
+              path: plistEntry.program,
+              realPath: realProg,
+            });
+          }
         }
       }
     }
 
-    // (b) Other `remi` executables on PATH
+    // (b) Other `remi` executables on PATH (absolute entries only)
     if (pathEnv) {
       for (const dir of pathEnv.split(path.delimiter)) {
-        if (!dir) continue;
+        if (!dir || !path.isAbsolute(dir)) continue;
         const candidate = path.join(dir, 'remi');
         const real = resolveExecutableRealPath(candidate);
         if (real === null || selfRealPaths.has(real) || seenRealPaths.has(real)) continue;
         seenRealPaths.add(real);
-        candidates.push({ source: 'path', path: candidate });
+        candidates.push({ source: 'path', path: candidate, realPath: real });
       }
     }
 
     // Probe all candidate binaries concurrently so total time stays well below 200 ms.
     const binaryResults = await Promise.all(
       candidates.map(async (candidate): Promise<OlderRemiFinding | null> => {
-        const probed = await probeBinaryVersion(candidate.path, env, timeoutMs);
+        const probed = await probeBinaryVersion(candidate.realPath, env, timeoutMs);
         if (probed === null) return null;
         if (!isOlderOrUnknownRemiVersion(probed.version, ownVersion)) return null;
         return { source: candidate.source, path: candidate.path, version: probed.version };

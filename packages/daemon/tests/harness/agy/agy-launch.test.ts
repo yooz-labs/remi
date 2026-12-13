@@ -573,9 +573,10 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     fs.mkdirSync(fakeBin, { recursive: true });
     fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
     fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+    fs.symlinkSync(process.execPath, path.join(fakeBin, 'bun'));
 
     originalPath = process.env['PATH'];
-    process.env['PATH'] = `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+    process.env['PATH'] = `${fakeBin}:/usr/bin:/bin`;
     process.env['FAKE_AGY_DIR'] = fakeDir;
     process.env['REMI_PASSPHRASE'] = 'secret-passphrase';
     process.env['REMI_PUSH_SECRET'] = 'secret-push-token';
@@ -1368,6 +1369,7 @@ describe('cli.ts agy integration paths', () => {
     fs.mkdirSync(fakeBin, { recursive: true });
     fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
     fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+    fs.symlinkSync(process.execPath, path.join(fakeBin, 'bun'));
   });
 
   afterEach(() => {
@@ -1380,7 +1382,7 @@ describe('cli.ts agy integration paths', () => {
     const baseEnv: Record<string, string | undefined> = {
       ...process.env,
       HOME: userHome,
-      PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
       REMI_HOME: remiHome,
       REMI_HUB_AUTOSTART: '0',
       FAKE_AGY_DIR: fakeDir,
@@ -1524,7 +1526,7 @@ describe('cli.ts agy integration paths', () => {
     fs.mkdirSync(plistBin, { recursive: true });
 
     const currentRemi = path.join(currentBin, 'remi');
-    fs.writeFileSync(currentRemi, `#!/bin/sh\necho "remi ${pkg.version}"\n`);
+    fs.writeFileSync(currentRemi, `#!/bin/sh\nprintf 'remi ${pkg.version}\\n'\n`);
     fs.chmodSync(currentRemi, 0o755);
 
     const commonArgs = (port: string) => [
@@ -1542,9 +1544,10 @@ describe('cli.ts agy integration paths', () => {
       const env: Record<string, string | undefined> = {
         ...process.env,
         HOME: userHome,
-        PATH: `${fakeBin}:${extraPath}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        PATH: `${fakeBin}:${extraPath}:/usr/bin:/bin`,
         REMI_HOME: remiHome,
         REMI_HUB_AUTOSTART: '0',
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
         FAKE_AGY_DIR: fakeDir,
         FAKE_AGY_MODE: 'fast-exit',
       };
@@ -1565,7 +1568,7 @@ describe('cli.ts agy integration paths', () => {
 
     // Older remi on PATH -> notice names path and version
     const oldPathRemi = path.join(oldPathBin, 'remi');
-    fs.writeFileSync(oldPathRemi, '#!/bin/sh\necho "remi 0.7.15"\n');
+    fs.writeFileSync(oldPathRemi, "#!/bin/sh\nprintf 'remi 0.7.15\\n'\n");
     fs.chmodSync(oldPathRemi, 0o755);
     const withOldPath = await runCli(
       commonArgs(String(await freeLoopbackPort())),
@@ -1579,7 +1582,7 @@ describe('cli.ts agy integration paths', () => {
 
     // Older remi in LaunchAgent plist (clean PATH) -> notice names plist program path and version
     const plistRemi = path.join(plistBin, 'remi');
-    fs.writeFileSync(plistRemi, '#!/bin/sh\necho "remi 0.7.14"\n');
+    fs.writeFileSync(plistRemi, "#!/bin/sh\nprintf 'remi 0.7.14\\n'\n");
     fs.chmodSync(plistRemi, 0o755);
     const plistFile = launchAgentPath(userHome);
     fs.mkdirSync(path.dirname(plistFile), { recursive: true });
@@ -1603,7 +1606,7 @@ describe('cli.ts agy integration paths', () => {
       const env: Record<string, string | undefined> = {
         ...process.env,
         HOME: userHome,
-        PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        PATH: `${fakeBin}:/usr/bin:/bin`,
         REMI_HOME: subRemiHome,
         REMI_HUB_AUTOSTART: '0',
         FAKE_AGY_DIR: subFakeDir,

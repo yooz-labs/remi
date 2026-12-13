@@ -709,7 +709,7 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
     const cleanBin = path.join(cleanHome, 'current-bin');
     fs.mkdirSync(cleanBin, { recursive: true });
     const currentRemi = path.join(cleanBin, 'remi');
-    fs.writeFileSync(currentRemi, `#!/bin/sh\necho "remi ${pkg.version}"\n`);
+    fs.writeFileSync(currentRemi, `#!/bin/sh\nprintf 'remi ${pkg.version}\\n'\n`);
     fs.chmodSync(currentRemi, 0o755);
     const { fakeDir: cleanFakeDir, env: cleanEnv } = makeFakes(cleanHome);
     const cleanServer = FakeAppServer.start();
@@ -721,6 +721,7 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
         PATH: `${cleanBin}:${cleanEnv['PATH']}`,
         CODEX_HOME: cleanServer.codexHome,
         REMI_HOME: path.join(cleanHome, '.remi'),
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
       },
       ['--harness', 'codex'],
     );
@@ -747,8 +748,8 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
     fs.mkdirSync(plistBin, { recursive: true });
     const oldPathRemi = path.join(oldPathBin, 'remi');
     const oldPlistRemi = path.join(plistBin, 'remi');
-    fs.writeFileSync(oldPathRemi, '#!/bin/sh\necho "remi 0.7.15"\n');
-    fs.writeFileSync(oldPlistRemi, '#!/bin/sh\necho "remi 0.7.14"\n');
+    fs.writeFileSync(oldPathRemi, "#!/bin/sh\nprintf 'remi 0.7.15\\n'\n");
+    fs.writeFileSync(oldPlistRemi, "#!/bin/sh\nprintf 'remi 0.7.14\\n'\n");
     fs.chmodSync(oldPathRemi, 0o755);
     fs.chmodSync(oldPlistRemi, 0o755);
 
@@ -771,6 +772,7 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
         PATH: `${oldPathBin}:${env['PATH']}`,
         CODEX_HOME: server.codexHome,
         REMI_HOME: remiStateDir,
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
       },
       ['--harness', 'codex'],
     );

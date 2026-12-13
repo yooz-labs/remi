@@ -36,9 +36,10 @@ import type { StoredSession } from '../../session/session-store.ts';
  *    The gate narrows that hazard, it does not close it: an older binary started
  *    AFTER this launch (any `remi --sessions`, `--resume`, wrapper start or a
  *    LaunchAgent hub restarting on an old binary) can still rewrite the file,
- *    and one registered nowhere is never seen. When an older remi binary or
- *    recorded writer is found on the machine, the launch warns the user
- *    (`olderRemiNotice`). `findLegacyWriters` is not read-only: its
+ *    and one registered nowhere is never seen. When a remi binary or
+ *    recorded writer with an older or unknown/unparsable version is found on the
+ *    machine, the launch warns the user (`olderRemiNotice`). `findLegacyWriters`
+ *    is not read-only: its
  *    `listLive()` deletes live-sessions entries whose pid is dead or whose JSON
  *    is invalid.
  * 3. `preAssign` of `{harness: 'codex', claudeSessionId: null, harnessSessionId:
