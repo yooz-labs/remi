@@ -560,6 +560,22 @@ export class AgyHooksBridge {
       return;
     }
 
+    // #1883: a subagent's lifecycle hooks (verified live: agy 1.5.30 fires SessionStart,
+    // PostToolUse and Stop for a subagent, with its own conversationId) describe the
+    // subagent's turn, not the main session's. None of them may run a main-session
+    // handler: a subagent Stop would release main holds (`handleStop`) and push a
+    // turn-complete, a subagent SessionStart would set the session idle mid-turn, and
+    // its PreInvocation/PostInvocation would restart the turn clock or bump `turnSeq`.
+    // `onAnyHook` above still saw the payload (activity, and proof the hooks loaded);
+    // the session itself refuses to bind a subagent's identity or transcript.
+    if (isSubagentCall(payload)) {
+      if (event === 'SessionStart') {
+        this.deps.log('[Agy] subagent conversation started; its hooks do not drive the session');
+      }
+      writeJson(res, 200, {});
+      return;
+    }
+
     if (event === 'PostToolUse') {
       this.dispatchPostToolUse(payload);
       writeJson(res, 200, {});

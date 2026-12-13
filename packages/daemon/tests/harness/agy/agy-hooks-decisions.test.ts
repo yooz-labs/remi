@@ -950,6 +950,71 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(bridgeLogs).toContain('[Agy] subagent ask_question left to the terminal (no card)');
   });
 
+  test('#1883: a main-agent hold survives a subagent SessionStart/PreInvocation/PostToolUse/Stop/PostInvocation sequence, and no main handler runs for it', async () => {
+    const {
+      bridge,
+      decisions,
+      presented,
+      sessionStartCalls,
+      preInvocations,
+      postToolCalls,
+      stopCalls,
+      resolved,
+    } = setupHarness({ holdMs: 8000 });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+    const send = (event: string, extra: Record<string, unknown>) =>
+      runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: bridge.bridgeFilePath,
+        event,
+        stdinJson: { hookEventName: event, ...extra },
+      });
+    const sub = { conversationId: SUB_CONV, rootConversationId: MAIN_CONV };
+
+    const mainHold = send('PreToolUse', {
+      conversationId: MAIN_CONV,
+      rootConversationId: MAIN_CONV,
+      toolCall: { id: 'main-held-1', name: 'run_command', args: { CommandLine: 'make' } },
+    });
+    await until(() => presented.length === 1, 'main-agent held card');
+    const card = mustItem(presented[0], 'main card');
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    for (const [event, extra] of [
+      ['SessionStart', sub],
+      ['PreInvocation', { ...sub, invocationNum: 1 }],
+      ['PostToolUse', { ...sub, toolCall: { id: 'sub-run-9', name: 'run_command' } }],
+      ['Stop', { ...sub, executionNum: 0, terminationReason: 'NONE' }],
+      ['PostInvocation', { ...sub, invocationNum: 1 }],
+    ] as const) {
+      const r = await send(event, extra);
+      expect(r.code).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual({});
+    }
+
+    expect(sessionStartCalls).toHaveLength(0);
+    expect(preInvocations).toHaveLength(0);
+    expect(postToolCalls).toHaveLength(0);
+    expect(stopCalls).toHaveLength(0);
+    expect(resolved).toHaveLength(0);
+    expect(decisions.isHeld(card.id)).toBe(true);
+    expect(decisions.hasMainHold()).toBe(true);
+    expect(presented).toHaveLength(1);
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    expect(JSON.parse((await mainHold).stdout)).toEqual({ decision: 'allow' });
+
+    // The main agent's own Stop still runs the main handler, once.
+    await send('Stop', { conversationId: MAIN_CONV, rootConversationId: MAIN_CONV });
+    expect(stopCalls).toHaveLength(1);
+  });
+
   test('two-waiter premature HTTP close aborts held prompt only when the final waiter disconnects', async () => {
     const { bridge, decisions, currentQuestions } = setupHarness({ holdMs: 5000 });
     await bridge.start();

@@ -26,6 +26,7 @@ import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 
 const CONV_ID = '019abcde-1111-7222-8333-444455556666';
+const SUB_CONV_ID = '019abcde-9999-7222-8333-444455557777';
 const CLI_PATH = path.resolve(import.meta.dir, '../../../src/cli.ts');
 
 function mustItem<T>(item: T | undefined, label: string): T {
@@ -229,6 +230,62 @@ if (mode === 'lifecycle') {
     error: 'Upstream model quota exhausted',
   });
 
+  fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
+} else if (mode === 'subagent') {
+  // #1883: the id shapes the live agy 1.5.30 probe showed. The main agent's hooks carry
+  // conversationId === rootConversationId; the subagent's carry its own conversationId
+  // and transcriptPath, with rootConversationId set to the main conversation.
+  const { spawn } = await import('node:child_process');
+  const cwd = process.cwd();
+  const doc = JSON.parse(fs.readFileSync(path.join(cwd, '.agents', 'hooks.json'), 'utf8'));
+  const spec = doc[Object.keys(doc).find((k) => k.startsWith('remi-bridge-'))];
+  const root = ${JSON.stringify(CONV_ID)};
+  const subConv = ${JSON.stringify(SUB_CONV_ID)};
+  const mainT = path.join(d, 'transcript_full.jsonl');
+  const subT = path.join(d, 'sub_transcript_full.jsonl');
+  const main = { conversationId: root, rootConversationId: root, transcriptPath: mainT };
+  const sub = { conversationId: subConv, rootConversationId: root, transcriptPath: subT };
+  const step = (file, i, source, type, content) =>
+    fs.appendFileSync(file, JSON.stringify({ step_index: i, source, type, status: 'DONE', created_at: '2026-12-13T00:00:00Z', content }) + '\\n');
+  const runCmd = (cmd, payload) => {
+    const res = spawnSync('/bin/sh', ['-c', cmd], { input: JSON.stringify(payload), encoding: 'utf8' });
+    return { status: res.status, stdout: (res.stdout || '').trim() };
+  };
+  const runAsync = (cmd, payload) => new Promise((resolve) => {
+    const p = spawn('/bin/sh', ['-c', cmd]);
+    let out = '';
+    p.stdout.on('data', (c) => { out += c; });
+    p.on('close', (status) => resolve({ status, stdout: out.trim() }));
+    p.stdin.end(JSON.stringify(payload));
+  });
+
+  step(mainT, 1, 'USER_EXPLICIT', 'USER_INPUT', '<USER_REQUEST>\\nDelegate it\\n</USER_REQUEST>');
+  step(subT, 1, 'USER_EXPLICIT', 'USER_INPUT', '<USER_REQUEST>\\nSUBAGENT TASK\\n</USER_REQUEST>');
+  runCmd(spec.SessionStart[0].command, { hookEventName: 'SessionStart', ...main });
+  runCmd(spec.PreInvocation[0].command, { hookEventName: 'PreInvocation', ...main, invocationNum: 1 });
+  const held = runAsync(spec.PreToolUse[0].hooks[0].command, {
+    hookEventName: 'PreToolUse', ...main,
+    toolCall: { id: 'main-tc-run', name: 'run_command', args: { CommandLine: 'make release' } },
+  });
+  while (!fs.existsSync(path.join(d, 'card-seen'))) await Bun.sleep(20);
+
+  runCmd(spec.SessionStart[0].command, { hookEventName: 'SessionStart', ...sub });
+  runCmd(spec.PreInvocation[0].command, { hookEventName: 'PreInvocation', ...sub, invocationNum: 1 });
+  const subRun = runCmd(spec.PreToolUse[0].hooks[0].command, {
+    hookEventName: 'PreToolUse', ...sub,
+    toolCall: { id: 'sub-tc-run', name: 'run_command', args: { CommandLine: 'echo SUB_RAN' } },
+  });
+  fs.writeFileSync(path.join(d, 'sub_run.json'), JSON.stringify(subRun));
+  runCmd(spec.PostToolUse[0].hooks[0].command, { hookEventName: 'PostToolUse', ...sub, toolCall: { id: 'sub-tc-run', name: 'run_command' } });
+  step(subT, 2, 'MODEL', 'PLANNER_RESPONSE', 'SUBAGENT REPLY');
+  runCmd(spec.PostInvocation[0].command, { hookEventName: 'PostInvocation', ...sub, invocationNum: 1 });
+  runCmd(spec.Stop[0].command, { hookEventName: 'Stop', ...sub, executionNum: 0, terminationReason: 'NONE' });
+  fs.writeFileSync(path.join(d, 'sub-done'), '1');
+
+  fs.writeFileSync(path.join(d, 'main_run.json'), JSON.stringify(await held));
+  runCmd(spec.PostToolUse[0].hooks[0].command, { hookEventName: 'PostToolUse', ...main, toolCall: { id: 'main-tc-run', name: 'run_command' } });
+  step(mainT, 2, 'MODEL', 'PLANNER_RESPONSE', 'Main turn finished.');
+  runCmd(spec.Stop[0].command, { hookEventName: 'Stop', ...main, executionNum: 0, terminationReason: 'NONE' });
   fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
 } else if (mode === 'hold-until-release') {
   while (!fs.existsSync(path.join(d, 'release'))) {
@@ -626,6 +683,167 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     expect(fs.existsSync(path.join(workDir, '.agents'))).toBe(false);
     expect(fs.existsSync(path.join(hooksDir, `agy-bridge-${sessionId}.json`))).toBe(false);
   }, 15000);
+
+  test('#1881/#1883: a subagent leaves the main hold, the root binding and transcript, and one turn-complete per main turn untouched', async () => {
+    process.env['FAKE_AGY_MODE'] = 'subagent';
+
+    const pushRequests: Array<{ kind?: string; body?: string }> = [];
+    const pushServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      pushRequests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200);
+      res.end('{}');
+    });
+    servers.push(pushServer);
+    await new Promise<void>((resolve) => pushServer.listen(0, '127.0.0.1', resolve));
+    const signalingUrl = `http://127.0.0.1:${(pushServer.address() as { port: number }).port}`;
+
+    const sessionId = generateId();
+    const deviceTokens = new Map<string, DeviceTokenEntry>([
+      [
+        'b'.repeat(64),
+        {
+          token: 'b'.repeat(64),
+          platform: 'ios',
+          registeredAt: Date.now(),
+          connectionId: generateId(),
+        },
+      ],
+    ]);
+    const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
+    const bindingStore = new SessionBindingStore(sessionStore);
+    const liveRegistry = new SessionRegistryFile(path.join(tmpDir, 'live.json'));
+    const dispatcher = new NotificationDispatcher(
+      {
+        sessionRegistry: registry,
+        deviceTokens,
+        pushConfig: () => ({
+          signalingUrl,
+          legacyEnabled: true,
+          authorityDirectory: tmpDir,
+          pushSecret: 'test-push-secret',
+        }),
+        getPrimarySessionId: () => sessionId,
+      },
+      sessionId,
+    );
+    const turnEvents = createTurnEventSink({
+      config: () => ({ onTurnComplete: true, turnCompleteMinSeconds: 0 }),
+      deviceTokens: () => deviceTokens.values(),
+      sessionName: () => 'repo',
+      notifiers: new Map([[sessionId, dispatcher]]),
+      signalingUrl: () => signalingUrl,
+      pushSecret: () => 'test-push-secret',
+      legacyPolicy: () => ({ legacyEnabled: true, authorityDirectory: tmpDir }),
+      send: sendPushTrigger,
+      log: () => {},
+      onError: () => {},
+    });
+
+    const presented: Question[] = [];
+    const recordedTranscript: TranscriptContentMessage[] = [];
+    const logs: string[] = [];
+    const messageApi = new MessageAPI(
+      { sessionId },
+      {
+        onQuestion: (question, opts) => {
+          presented.push(question);
+          registry.addQuestion(sessionId, {
+            ...question,
+            ...(opts?.held === true ? { held: true } : {}),
+          });
+        },
+      },
+    );
+
+    const harness = new AgyHarness({
+      hooksDir,
+      sessionRegistry: registry,
+      sessionStore,
+      bindingStore,
+      liveSessionsRegistry: liveRegistry,
+      currentPort: () => 19302,
+      wsPort: () => 19302,
+      cleanup: () => new Promise<void>(() => {}),
+      env: () => process.env,
+      legacyWriters: () => [],
+      permissionTimeoutSec: () => 90,
+      holdMsForTool: () => 8000,
+      maxBulletLength: () => 200,
+      onQuestionResolved: () => {},
+      log: (line) => logs.push(line),
+      turnEvents,
+      trustNoticeDelayMs: 5000,
+    });
+    const session = harness.createSession({
+      sessionId,
+      workingDirectory: workDir,
+      extraArgs: [],
+      passThrough: false,
+      reservedRows: 0,
+      messageApi,
+      sendMessage: () => {},
+      sendAndRecord: (msg) => {
+        if (msg.type === 'transcript_content') {
+          recordedTranscript.push(msg as TranscriptContentMessage);
+        }
+      },
+    });
+    launched.push(session);
+    registry.registerSession(sessionId, workDir, session.pty, messageApi, true, false);
+    await session.start();
+
+    await until(() => presented.length === 1, 'main-agent held card');
+    const card = mustItem(presented[0], 'main card');
+    expect(card.text).toBe('Allow run_command: make release');
+    expect(session.decisions.isHeld(card.id)).toBe(true);
+    fs.writeFileSync(path.join(fakeDir, 'card-seen'), '1');
+
+    await until(() => fs.existsSync(path.join(fakeDir, 'sub-done')), 'subagent sequence');
+    // The whole subagent sequence ran while the main card was held.
+    expect(session.decisions.isHeld(card.id)).toBe(true);
+    expect(presented).toHaveLength(1);
+    expect(sessionStore.findByRemiSessionId(sessionId)?.harnessSessionId).toBe(CONV_ID);
+    const subRun = JSON.parse(fs.readFileSync(path.join(fakeDir, 'sub_run.json'), 'utf8')) as {
+      status: number;
+      stdout: string;
+    };
+    expect(subRun.status).toBe(0);
+    expect(JSON.parse(subRun.stdout)).toEqual({ decision: 'ask' });
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(session.decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    await until(() => fs.existsSync(path.join(fakeDir, 'lifecycle-done')), 'main turn end');
+    const mainRun = JSON.parse(fs.readFileSync(path.join(fakeDir, 'main_run.json'), 'utf8')) as {
+      stdout: string;
+    };
+    expect(JSON.parse(mainRun.stdout)).toEqual({ decision: 'allow' });
+
+    await until(
+      () => pushRequests.some((r) => r.kind === 'turn_complete'),
+      'main turn_complete push',
+    );
+    await until(() => !session.pty.isRunning, 'fake agy exit');
+    await Bun.sleep(100);
+    const completes = pushRequests.filter((r) => r.kind === 'turn_complete');
+    expect(completes).toHaveLength(1);
+    expect(completes[0]?.body).toContain('Main turn finished.');
+    expect(pushRequests.some((r) => r.body?.includes('SUBAGENT'))).toBe(false);
+
+    expect(sessionStore.findByRemiSessionId(sessionId)?.harnessSessionId).toBe(CONV_ID);
+    expect(recordedTranscript.some((m) => m.content.includes('SUBAGENT'))).toBe(false);
+    const history: TranscriptContentMessage[] = [];
+    await mustItem(session.chat, 'session.chat').readHistory((m) => history.push(m));
+    expect(history.map((h) => h.content)).toEqual(['Delegate it', 'Main turn finished.']);
+    expect(
+      logs.filter((l) => l.includes('subagent run_command left to the terminal')),
+    ).toHaveLength(1);
+    session.dispose();
+  }, 20000);
 
   test('emits folder-trust startup notice when hooks have not fired before trustNoticeDelayMs', async () => {
     process.env['FAKE_AGY_MODE'] = 'hold-until-release';

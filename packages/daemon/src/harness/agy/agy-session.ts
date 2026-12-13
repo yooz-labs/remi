@@ -29,7 +29,7 @@ import { shellQuote } from '../../session/shell-quote.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
-import { type AgyHookPayload, AgyHooksBridge } from './agy-hooks.ts';
+import { type AgyHookPayload, AgyHooksBridge, isSubagentCall } from './agy-hooks.ts';
 import { AgyTranscriptWatcher } from './agy-transcript.ts';
 
 const AGENT_NAME = 'Antigravity';
@@ -295,12 +295,19 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   };
 
   const noteHookObserved = (payload: AgyHookPayload): void => {
+    // A subagent hook still counts as proof that agy loaded the hooks (they are per
+    // workspace and gated by the same folder trust), so it cancels the trust notice,
+    // and it is real work, so it notes activity. It never binds: a subagent carries its
+    // own conversationId and transcriptPath, and binding them would rotate the session's
+    // identity off the root conversation and force-release its holds (#1883).
     if (!hookSeen) {
       hookSeen = true;
       cancelTrustNotice();
     }
     messageApi.noteWorkEvent({ type: 'activity' });
-    bindPayloadMetadata(payload);
+    if (!isSubagentCall(payload)) {
+      bindPayloadMetadata(payload);
+    }
   };
 
   const hooksBridge = new AgyHooksBridge({
