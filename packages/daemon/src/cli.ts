@@ -3102,6 +3102,11 @@ const agyHarness =
         maxBulletLength: () => MAX_BULLET_LENGTH,
         onQuestionResolved,
         legacyWriters,
+        // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
+        // cli/session-phases/pty-session-setup.ts for what each forwarded chunk does).
+        observeLocalPtyOutput: (data) => {
+          if (wrapperPtyGate.observe(data)) statusBar?.notifyScrollRegionReset();
+        },
         log,
       })
     : undefined;
@@ -5024,12 +5029,15 @@ if (cliDaemonMode) {
     });
   }
 
-  // Reserved-row status bar (#565). Only in wrapper mode with a real TTY, and
-  // off-able via config. When active, Claude is reported `rows - 1` so it never
-  // touches the bottom row, which remi draws into. A non-TTY stdout (piped) has
-  // no row to reserve, so it fails safe to off.
+  // Reserved-row status bar (#565, #1884). Only in wrapper mode with a real TTY,
+  // and off-able via config. When active (Claude or Antigravity), the child is
+  // reported `rows - 1` so it never touches the bottom row, which remi draws
+  // into. A non-TTY stdout (piped) has no row to reserve, so it fails safe to
+  // off.
   const statusBarActive =
-    harnessId === 'claude' && remiConfig.terminal.status_bar && Boolean(process.stdout.isTTY);
+    (harnessId === 'claude' || harnessId === 'agy') &&
+    remiConfig.terminal.status_bar &&
+    Boolean(process.stdout.isTTY);
   const reservedRows = statusBarActive ? 1 : 0;
 
   // Create and start the primary PTY session
@@ -5062,7 +5070,7 @@ if (cliDaemonMode) {
   // Start drawing the reserved-row bar now that the PTY is up. Reads the live
   // StatusWriter state and repaints on a 250ms timer (the cadence of the
   // `evaluating Ns` counter). Inert until started, and a no-op when detached.
-  // The bar and Claude's own output share one fd, so a paint must never land
+  // The bar and the child's own output share one fd, so a paint must never land
   // mid-render; while a question is pending that means waiting for PTY
   // quiescence on every paint (#932, #1038 -- see status-bar.ts's module doc).
   if (statusBarActive) {
@@ -5167,9 +5175,9 @@ if (cliDaemonMode) {
   process.stdout.on('resize', () => {
     const cols = process.stdout.columns || 120;
     const realRows = process.stdout.rows || 40;
-    // Keep reserving the bottom row for the bar (#565): Claude still sees one
-    // row fewer so it never reflows over the reserved row. Once detached, give
-    // Claude the full height back (the bar is gone).
+    // Keep reserving the bottom row for the bar (#565): the child still sees
+    // one row fewer so it never reflows over the reserved row. Once detached,
+    // give the child the full height back (the bar is gone).
     const rows = childRows(realRows, statusBarActive && !isWrapperDetached());
     try {
       if (ptySession.isRunning) {
@@ -5196,8 +5204,9 @@ if (cliDaemonMode) {
     suspendController.dispose();
 
     // Stop the reserved-row bar and clear it while the real fd is still valid
-    // (the sighup branch nulls it below). Restore Claude's full winsize so the
-    // lingering PTY isn't stuck a row short before a remote client re-attaches.
+    // (the sighup branch nulls it below). Restore the child's full winsize so
+    // the lingering PTY isn't stuck a row short before a remote client
+    // re-attaches.
     statusBar?.stop();
     statusBar = null;
     if (statusBarActive && ptySession.isRunning) {

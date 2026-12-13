@@ -7,6 +7,12 @@ import type { Question, TranscriptContentMessage } from '@remi/shared';
 import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
 import type { DeviceTokenEntry } from '../../../src/cli/handlers/trivial-events.ts';
+import { HEARTBEAT_MS, childRows } from '../../../src/cli/status-bar.ts';
+import {
+  __resetWrapperStateForTests,
+  setPtyStdoutFd,
+  setWrapperDetached,
+} from '../../../src/cli/wrapper-state.ts';
 import {
   AgyLaunchRefusal,
   agyLaunchRefusal,
@@ -341,6 +347,32 @@ if (mode === 'lifecycle') {
   while (!fs.existsSync(path.join(d, 'release'))) {
     await Bun.sleep(25);
   }
+} else if (mode === 'status-bar-pty') {
+  const readSize = () => {
+    const res = spawnSync('stty', ['size'], { stdio: ['inherit', 'pipe', 'pipe'], encoding: 'utf8' });
+    return (res.stdout || '').trim() || \`\${process.stdout.rows ?? ''} \${process.stdout.columns ?? ''}\`.trim();
+  };
+  const sizes = [readSize()];
+  const recordSize = () => {
+    sizes.push(readSize());
+    fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+  };
+  fs.writeFileSync(path.join(d, 'size'), sizes[0]);
+  fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+  process.stdout.on('resize', recordSize);
+  process.on('SIGTERM', () => {
+    recordSize();
+    process.exit(0);
+  });
+  process.stdout.write('hello-from-fake-agy\\n');
+  let sentReset = false;
+  while (!fs.existsSync(path.join(d, 'release'))) {
+    if (!sentReset && fs.existsSync(path.join(d, 'emit-reset'))) {
+      sentReset = true;
+      process.stdout.write('\\x1b[r');
+    }
+    await Bun.sleep(20);
+  }
 }
 process.exit(0);
 `;
@@ -523,6 +555,7 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       srv.closeAllConnections?.();
     }
     await registry.shutdown();
+    __resetWrapperStateForTests();
     process.env['PATH'] = originalPath ?? '/usr/bin:/bin';
     Reflect.deleteProperty(process.env, 'FAKE_AGY_DIR');
     Reflect.deleteProperty(process.env, 'FAKE_AGY_MODE');
@@ -1106,6 +1139,165 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     fs.writeFileSync(path.join(fakeDir, 'release'), '1');
     await until(() => !session.pty.isRunning, 'held fake agy release exit');
   }, 10000);
+
+  test('#1884: forwards reservedRows (rows - 1 in passThrough, 120x40 headless) and invokes observeLocalPtyOutput on local PTY output', async () => {
+    process.env['FAKE_AGY_MODE'] = 'status-bar-pty';
+
+    const original = {
+      rows: Object.getOwnPropertyDescriptor(process.stdout, 'rows'),
+      columns: Object.getOwnPropertyDescriptor(process.stdout, 'columns'),
+    };
+    Object.defineProperty(process.stdout, 'rows', {
+      value: 33,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(process.stdout, 'columns', {
+      value: 77,
+      configurable: true,
+      writable: true,
+    });
+
+    const terminalPath = path.join(tmpDir, 'terminal.out');
+    const terminalFd = fs.openSync(terminalPath, 'w');
+    try {
+      setPtyStdoutFd(terminalFd);
+      setWrapperDetached(false);
+
+      const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
+      const bindingStore = new SessionBindingStore(sessionStore);
+      const liveRegistry = new SessionRegistryFile(path.join(tmpDir, 'live.json'));
+      const observed: string[] = [];
+
+      const harness = new AgyHarness({
+        hooksDir,
+        sessionRegistry: registry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry: liveRegistry,
+        currentPort: () => 19304,
+        wsPort: () => 19304,
+        cleanup: () => new Promise<void>(() => {}),
+        env: () => process.env,
+        legacyWriters: () => [],
+        permissionTimeoutSec: () => 90,
+        holdMsForTool: () => 5000,
+        maxBulletLength: () => 200,
+        onQuestionResolved: () => {},
+        observeLocalPtyOutput: (data) => {
+          observed.push(Buffer.from(data).toString('utf8'));
+        },
+        log: () => {},
+        trustNoticeDelayMs: 5000,
+      });
+
+      const makeMessageApi = (sid: ReturnType<typeof generateId>) =>
+        new MessageAPI({ sessionId: sid }, {});
+
+      // 1. passThrough: true + reservedRows: 1 -> child gets (rows - 1) x cols and observeLocalPtyOutput fires
+      const sid1 = generateId();
+      const s1 = harness.createSession({
+        sessionId: sid1,
+        workingDirectory: workDir,
+        extraArgs: [],
+        passThrough: true,
+        reservedRows: 1,
+        messageApi: makeMessageApi(sid1),
+        sendMessage: () => {},
+        sendAndRecord: () => {},
+      });
+      launched.push(s1);
+      await s1.start();
+
+      await until(
+        () =>
+          fs.existsSync(path.join(fakeDir, 'size')) &&
+          fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim() !== '',
+        'fake agy passThrough reserved size',
+      );
+      expect(fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim()).toBe(
+        `${childRows(33, true)} 77`,
+      );
+      await until(
+        () => observed.join('').includes('hello-from-fake-agy'),
+        'observeLocalPtyOutput to see agy PTY output',
+      );
+      expect(fs.readFileSync(terminalPath, 'utf8')).toContain('hello-from-fake-agy');
+
+      const childEnv = JSON.parse(fs.readFileSync(path.join(fakeDir, 'env.json'), 'utf8')) as {
+        KEYS: string[];
+      };
+      expect(childEnv.KEYS).not.toContain('REMI_STATUS_BAR');
+      expect(childEnv.KEYS).not.toContain('CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN');
+
+      fs.writeFileSync(path.join(fakeDir, 'release'), '1');
+      await until(() => !s1.pty.isRunning, 'fake agy exit (reservedRows=1)');
+      s1.dispose();
+
+      // 2. passThrough: true + reservedRows: 0 -> child gets full 33x77
+      fs.rmSync(path.join(fakeDir, 'size'), { force: true });
+      fs.rmSync(path.join(fakeDir, 'release'), { force: true });
+      const sid2 = generateId();
+      const s2 = harness.createSession({
+        sessionId: sid2,
+        workingDirectory: workDir,
+        extraArgs: [],
+        passThrough: true,
+        reservedRows: 0,
+        messageApi: makeMessageApi(sid2),
+        sendMessage: () => {},
+        sendAndRecord: () => {},
+      });
+      launched.push(s2);
+      await s2.start();
+      await until(
+        () =>
+          fs.existsSync(path.join(fakeDir, 'size')) &&
+          fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim() !== '',
+        'fake agy passThrough unreserved size',
+      );
+      expect(fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim()).toBe('33 77');
+      fs.writeFileSync(path.join(fakeDir, 'release'), '1');
+      await until(() => !s2.pty.isRunning, 'fake agy exit (reservedRows=0)');
+      s2.dispose();
+
+      // 3. passThrough: false + reservedRows: 1 -> headless stays deterministic 40x120 and observer is idle
+      fs.rmSync(path.join(fakeDir, 'size'), { force: true });
+      fs.rmSync(path.join(fakeDir, 'release'), { force: true });
+      const observedBeforeHeadless = observed.length;
+      const sid3 = generateId();
+      const s3 = harness.createSession({
+        sessionId: sid3,
+        workingDirectory: workDir,
+        extraArgs: [],
+        passThrough: false,
+        reservedRows: 1,
+        messageApi: makeMessageApi(sid3),
+        sendMessage: () => {},
+        sendAndRecord: () => {},
+      });
+      launched.push(s3);
+      await s3.start();
+      await until(
+        () =>
+          fs.existsSync(path.join(fakeDir, 'size')) &&
+          fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim() !== '',
+        'fake agy headless size',
+      );
+      expect(fs.readFileSync(path.join(fakeDir, 'size'), 'utf8').trim()).toBe('40 120');
+      expect(observed.length).toBe(observedBeforeHeadless);
+      fs.writeFileSync(path.join(fakeDir, 'release'), '1');
+      await until(() => !s3.pty.isRunning, 'fake agy exit (headless)');
+      s3.dispose();
+    } finally {
+      fs.closeSync(terminalFd);
+      for (const key of ['rows', 'columns'] as const) {
+        const descriptor = original[key];
+        if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+        else Reflect.deleteProperty(process.stdout, key);
+      }
+    }
+  }, 15000);
 });
 
 describe('cli.ts agy integration paths', () => {
@@ -1262,5 +1454,150 @@ describe('cli.ts agy integration paths', () => {
     const mismatch = await runCli(['--resume', agyRemiId], workDir, baseEnv);
     expect(mismatch.code).toBe(1);
     expect(mismatch.stderr).toContain(`remi agy -r ${CONV_ID}`);
+  }, 25000);
+
+  test('#1884: wrapper mode (remi --agy) reserves row N for status bar, repaints immediately on ESC[r, tracks resize, and restores winsize on detach', async () => {
+    const spawnWrapper = async (port: string, subFakeDir: string, subRemiHome: string) => {
+      fs.mkdirSync(subFakeDir, { recursive: true });
+      fs.mkdirSync(subRemiHome, { recursive: true });
+      const chunks: Buffer[] = [];
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          '--no-env-file',
+          CLI_PATH,
+          '--agy',
+          '--port',
+          port,
+          '--local',
+          '--no-auth',
+          '--no-relay',
+          '--no-telegram',
+          '--no-mdns',
+        ],
+        {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+            REMI_HOME: subRemiHome,
+            REMI_HUB_AUTOSTART: '0',
+            FAKE_AGY_DIR: subFakeDir,
+            FAKE_AGY_MODE: 'status-bar-pty',
+            TERM: 'xterm-256color',
+          },
+          terminal: {
+            cols: 100,
+            rows: 30,
+            data(_term, data) {
+              chunks.push(Buffer.from(data));
+            },
+          },
+        },
+      );
+      const output = () => Buffer.concat(chunks).toString('utf8');
+      return { proc, output };
+    };
+
+    // Session 1: verify initial rows-1, status bar paint on row 30, ESC[r immediate repaint, resize to 90x24, and Ctrl+B d detach
+    const port1 = String(await freeLoopbackPort());
+    const fakeDir1 = path.join(fakeDir, 'wrapper-1');
+    const remiHome1 = path.join(remiHome, 'wrapper-1');
+    const w1 = await spawnWrapper(port1, fakeDir1, remiHome1);
+    try {
+      await until(
+        () =>
+          fs.existsSync(path.join(fakeDir1, 'size')) &&
+          fs.readFileSync(path.join(fakeDir1, 'size'), 'utf8').trim() !== '',
+        'wrapper fake agy initial size',
+      );
+      expect(fs.readFileSync(path.join(fakeDir1, 'size'), 'utf8').trim()).toBe('29 100');
+
+      const row30BarPrefix = `\x1b[1;29r\x1b[30;1H\x1b[2K\x1b[7mremi:${port1} `;
+      await until(
+        () => w1.output().includes(row30BarPrefix) && w1.output().includes('hello-from-fake-agy'),
+        'initial row-30 status bar and fake agy output',
+      );
+
+      // Emit a bare ESC[r from child PTY: observeLocalPtyOutput must immediately trigger a repaint well inside HEARTBEAT_MS.
+      const countRow30Paints = () => w1.output().split(row30BarPrefix).length - 1;
+      const paintsBeforeReset = countRow30Paints();
+      const resetIssuedAt = Date.now();
+      fs.writeFileSync(path.join(fakeDir1, 'emit-reset'), '1');
+      await until(
+        () => countRow30Paints() > paintsBeforeReset,
+        'immediate status bar repaint after ESC[r',
+        Math.max(500, HEARTBEAT_MS - 300),
+      );
+      expect(Date.now() - resetIssuedAt).toBeLessThan(HEARTBEAT_MS);
+
+      // Resize wrapper PTY to 90x24 -> child sees 23x90 and status bar repaints on row 24.
+      w1.proc.terminal?.resize(90, 24);
+      const readSizes = (dir: string): string[] => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(dir, 'sizes.json'), 'utf8')) as string[];
+        } catch {
+          return [];
+        }
+      };
+      await until(() => readSizes(fakeDir1).includes('23 90'), 'child resize to 23x90');
+      const row24BarPrefix = `\x1b[1;23r\x1b[24;1H\x1b[2K\x1b[7mremi:${port1} `;
+      await until(() => w1.output().includes(row24BarPrefix), 'status bar repaint on row 24');
+
+      // Detach with Ctrl+B d -> bar clears row 24, full winsize restored, process exits 0.
+      w1.proc.terminal?.write('\x02');
+      await Bun.sleep(50);
+      w1.proc.terminal?.write('d');
+      const code1 = await Promise.race([
+        w1.proc.exited,
+        Bun.sleep(5000).then(() => {
+          w1.proc.kill('SIGKILL');
+          return -1;
+        }),
+      ]);
+      expect(code1).toBe(0);
+      expect(w1.output()).toContain('[detached]');
+      expect(w1.output()).toContain('\x1b7\x1b[?6l\x1b[r\x1b[24;1H\x1b[2K\x1b8');
+      expect(readSizes(fakeDir1)).toContain('24 90');
+    } finally {
+      if (w1.proc.exitCode === null) w1.proc.kill('SIGKILL');
+    }
+
+    // Session 2: SIGHUP detach restores child PTY to full height while child remains running
+    const port2 = String(await freeLoopbackPort());
+    const fakeDir2 = path.join(fakeDir, 'wrapper-2');
+    const remiHome2 = path.join(remiHome, 'wrapper-2');
+    const w2 = await spawnWrapper(port2, fakeDir2, remiHome2);
+    try {
+      await until(
+        () =>
+          w2.output().includes(`\x1b[1;29r\x1b[30;1H\x1b[2K\x1b[7mremi:${port2} `) &&
+          fs.existsSync(path.join(fakeDir2, 'size')) &&
+          fs.readFileSync(path.join(fakeDir2, 'size'), 'utf8').trim() !== '',
+        'second wrapper status bar paint and child size',
+      );
+      expect(fs.readFileSync(path.join(fakeDir2, 'size'), 'utf8').trim()).toBe('29 100');
+      w2.proc.kill('SIGHUP');
+      const readSizes2 = (): string[] => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(fakeDir2, 'sizes.json'), 'utf8')) as string[];
+        } catch {
+          return [];
+        }
+      };
+      await until(() => readSizes2().includes('30 100'), 'SIGHUP winsize restore to 30x100');
+      expect(w2.output()).toContain('\x1b7\x1b[?6l\x1b[r\x1b[30;1H\x1b[2K\x1b8');
+      fs.writeFileSync(path.join(fakeDir2, 'release'), '1');
+      const code2 = await Promise.race([
+        w2.proc.exited,
+        Bun.sleep(5000).then(() => {
+          w2.proc.kill('SIGKILL');
+          return -1;
+        }),
+      ]);
+      expect(code2).toBe(0);
+    } finally {
+      if (w2.proc.exitCode === null) w2.proc.kill('SIGKILL');
+    }
   }, 25000);
 });
