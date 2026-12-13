@@ -191,13 +191,10 @@ describe('TranscriptWatcher', () => {
 
     const watcher = new TranscriptWatcher({ filePath, readExisting: true });
     await watcher.start();
-    const users = watcher
-      .getUserMessages()
-      .filter((entry) => entry.isMeta !== true)
-      .map((entry) => ({
-        uuid: entry.uuid,
-        content: entry.message.content,
-      }));
+    const users = watcher.getUserMessages().map((entry) => ({
+      uuid: entry.uuid,
+      content: entry.message.content,
+    }));
     expect(users).toEqual([
       { uuid: 'u-initial-1', content: 'start working' },
       {
@@ -215,6 +212,30 @@ describe('TranscriptWatcher', () => {
           },
         ],
       },
+    ]);
+    watcher.stop();
+  });
+
+  test('explicit null agentId and agent_id on human queued prompts are accepted while non-null values are rejected', async () => {
+    const filePath = createTempFile('queued-nullable-agent.jsonl');
+    const attachment = {
+      type: 'queued_command',
+      commandMode: 'prompt',
+      origin: { kind: 'human' },
+      prompt: 'continue',
+      timestamp: '2026-11-27T12:00:00.000Z',
+    };
+    appendLine(filePath, { type: 'attachment', uuid: 'null-camel', agentId: null, attachment });
+    appendLine(filePath, { type: 'attachment', uuid: 'null-snake', agent_id: null, attachment });
+    appendLine(filePath, { type: 'attachment', uuid: 'empty-camel', agentId: '', attachment });
+    appendLine(filePath, { type: 'attachment', uuid: 'set-camel', agentId: 'sub-1', attachment });
+    appendLine(filePath, { type: 'attachment', uuid: 'set-snake', agent_id: 'sub-2', attachment });
+
+    const watcher = new TranscriptWatcher({ filePath, readExisting: true });
+    await watcher.start();
+    expect(watcher.getUserMessages().map((entry) => entry.uuid)).toEqual([
+      'null-camel',
+      'null-snake',
     ]);
     watcher.stop();
   });
