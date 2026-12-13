@@ -445,9 +445,12 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
-      ...(deps.observeLocalPtyOutput !== undefined
-        ? { observeLocalPtyOutput: deps.observeLocalPtyOutput }
-        : {}),
+      ...(deps.observeLocalPtyOutput !== undefined && {
+        observeLocalPtyOutput: deps.observeLocalPtyOutput,
+      }),
+      ...(ctx.onLocalWriteDetach !== undefined && {
+        onLocalWriteDetach: ctx.onLocalWriteDetach,
+      }),
     },
     {
       sessionId,

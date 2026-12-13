@@ -6,6 +6,7 @@ import {
   MESSAGE_DIRECTION,
   createAck,
   createAgentOutput,
+  createDetachSessionAck,
   createError,
   createHelloAck,
   createPing,
@@ -1290,5 +1291,531 @@ describe('renderMessage handler map is total (compile-time, #898)', () => {
 
     const total: MessageHandlers<keyof ProtocolMessageMap> = complete;
     expect(Object.keys(total).length).toBe(registryTypes.length);
+  });
+});
+
+describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
+  test('disables OPOST after attach banner, passes bare LF verbatim, and restores OPOST before exit newline', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('AGY_L1\nAGY_L2\x1b[3C\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+              setTimeout(() => {
+                ws.send(serialize(createError('SESSION_ENDED', 'Session ended')));
+              }, 80);
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+        import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+        });
+        const stty = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        const finalOpost = parseOpostEnabled(Buffer.from(stty.stdout).toString('utf8'));
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ res, finalOpost }));
+      `;
+
+      const chunks: Buffer[] = [];
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_term, chunk) {
+            chunks.push(Buffer.from(chunk));
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        finalOpost: boolean | null;
+      };
+      expect(saved.res).toEqual({ exitCode: 0, reason: 'session_ended' });
+      expect(saved.finalOpost).toBe(true);
+
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('(Ctrl+B d to detach)\r\n');
+      expect(text).toContain('AGY_L1\nAGY_L2\x1b[3C\n');
+      expect(text).not.toContain('AGY_L1\r\n');
+      expect(text).toContain('\r\n[session ended]\r\n');
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores OPOST before printing [detached] and final newline on Ctrl+B d', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-detach-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('RAW_DETACH\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+            } else if (msg.type === 'detach_session') {
+              ws.send(serialize(createDetachSessionAck(targetSessionId, true)));
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+        import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+        });
+        const stty = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        const finalOpost = parseOpostEnabled(Buffer.from(stty.stdout).toString('utf8'));
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ res, finalOpost }));
+      `;
+
+      const chunks: Buffer[] = [];
+      let seen = '';
+      let sentDetach = false;
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(term, chunk) {
+            chunks.push(Buffer.from(chunk));
+            seen += Buffer.from(chunk).toString('latin1');
+            if (!sentDetach && seen.includes('RAW_DETACH\n')) {
+              sentDetach = true;
+              term.write('\x02d');
+            }
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      expect(sentDetach).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        finalOpost: boolean | null;
+      };
+      expect(saved.res).toEqual({ exitCode: 0, reason: 'detached' });
+      expect(saved.finalOpost).toBe(true);
+
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('RAW_DETACH\n');
+      expect(text).not.toContain('RAW_DETACH\r\n');
+      expect(text).toContain('[detached]\r\n');
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores OPOST and raw mode and removes listeners on SIGTERM while attached', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-sigterm-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('SIGTERM_RAW\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+        import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+        const beforeCounts = {
+          sigint: process.listenerCount('SIGINT'),
+          sigterm: process.listenerCount('SIGTERM'),
+          sighup: process.listenerCount('SIGHUP'),
+          exit: process.listenerCount('exit'),
+        };
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+        });
+        const afterCounts = {
+          sigint: process.listenerCount('SIGINT'),
+          sigterm: process.listenerCount('SIGTERM'),
+          sighup: process.listenerCount('SIGHUP'),
+          exit: process.listenerCount('exit'),
+        };
+        const stty = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        const sttyText = Buffer.from(stty.stdout).toString('utf8');
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+          res,
+          beforeCounts,
+          afterCounts,
+          finalOpost: parseOpostEnabled(sttyText),
+          hasIcanon: /(?:^|\\s)icanon(?:\\s|$)/.test(sttyText),
+          hasEcho: /(?:^|\\s)echo(?:\\s|$)/.test(sttyText),
+        }));
+      `;
+
+      const chunks: Buffer[] = [];
+      let seen = '';
+      let sentTerm = false;
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_term, chunk) {
+            chunks.push(Buffer.from(chunk));
+            seen += Buffer.from(chunk).toString('latin1');
+            if (!sentTerm && seen.includes('SIGTERM_RAW\n')) {
+              sentTerm = true;
+              proc?.kill('SIGTERM');
+            }
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      expect(sentTerm).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        beforeCounts: Record<string, number>;
+        afterCounts: Record<string, number>;
+        finalOpost: boolean | null;
+        hasIcanon: boolean;
+        hasEcho: boolean;
+      };
+      expect(saved.res).toEqual({ exitCode: 143, reason: 'error' });
+      expect(saved.afterCounts).toEqual(saved.beforeCounts);
+      expect(saved.finalOpost).toBe(true);
+      expect(saved.hasIcanon).toBe(true);
+      expect(saved.hasEcho).toBe(true);
+
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('SIGTERM_RAW\n');
+      expect(text).not.toContain('SIGTERM_RAW\r\n');
+      expect(text.endsWith('\r\n')).toBe(true);
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores OPOST before printing [connection lost] on ws.onclose after hello_ack', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-onclose-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('CLOSE_RAW\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+              setTimeout(() => {
+                ws.close();
+              }, 80);
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+        import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+        });
+        const stty = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        const finalOpost = parseOpostEnabled(Buffer.from(stty.stdout).toString('utf8'));
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ res, finalOpost }));
+      `;
+
+      const chunks: Buffer[] = [];
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_term, chunk) {
+            chunks.push(Buffer.from(chunk));
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        finalOpost: boolean | null;
+      };
+      expect(saved.res).toEqual({ exitCode: 1, reason: 'connection_closed' });
+      expect(saved.finalOpost).toBe(true);
+
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('CLOSE_RAW\n');
+      expect(text).not.toContain('CLOSE_RAW\r\n');
+      expect(text).toContain('\r\n[connection lost]\r\n');
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('restores OPOST before printing error on post-hello_ack ws.onerror', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-attach-onerror-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const targetSessionId = generateId() as UUID;
+    const attachMod = path.resolve(import.meta.dir, '../../src/cli/attach-client.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+
+    let server: ReturnType<typeof Bun.serve> | null = null;
+    let proc: Bun.Subprocess | null = null;
+    try {
+      server = Bun.serve({
+        port: 0,
+        fetch(req, srv) {
+          if (srv.upgrade(req, { data: {} })) return;
+          return new Response('Not found', { status: 404 });
+        },
+        websocket: {
+          open() {},
+          message(ws, data) {
+            const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+            const msg = deserialize(text);
+            if (!msg) return;
+            if (msg.type === 'hello') {
+              ws.send(serialize(createHelloAck('1.0.0', targetSessionId)));
+              setTimeout(() => {
+                const payload = Buffer.from('ERR_RAW\n', 'utf8').toString('base64');
+                ws.send(serialize(createRawPtyOutput(payload, targetSessionId)));
+              }, 30);
+            }
+          },
+          close() {},
+        },
+      });
+
+      const script = `
+        import * as fs from 'node:fs';
+        import { runAttachClient } from ${JSON.stringify(attachMod)};
+        import { parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+        let socket: WebSocket | null = null;
+        let triggered = false;
+        const res = await runAttachClient({
+          host: '127.0.0.1',
+          port: ${server.port},
+          sessionId: ${JSON.stringify(targetSessionId)},
+          timeout: 3000,
+          outputFd: 1,
+          onWebSocket: (ws) => {
+            socket = ws;
+            ws.addEventListener('message', (event) => {
+              if (!triggered && String(event.data).includes('raw_pty_output')) {
+                triggered = true;
+                setTimeout(() => {
+                  ws.dispatchEvent(new Event('error'));
+                }, 20);
+              }
+            });
+          },
+        });
+        // Dispatch a second error event after teardown to verify the resolved guard suppresses duplicate writes.
+        socket?.dispatchEvent(new Event('error'));
+        const stty = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        const finalOpost = parseOpostEnabled(Buffer.from(stty.stdout).toString('utf8'));
+        fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ res, finalOpost }));
+      `;
+
+      const chunks: Buffer[] = [];
+      proc = Bun.spawn([process.execPath, '-e', script], {
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_term, chunk) {
+            chunks.push(Buffer.from(chunk));
+          },
+        },
+      });
+
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const saved = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        res: { exitCode: number; reason: string };
+        finalOpost: boolean | null;
+      };
+      expect(saved.res).toEqual({ exitCode: 1, reason: 'error' });
+      expect(saved.finalOpost).toBe(true);
+
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('ERR_RAW\n');
+      expect(text).not.toContain('ERR_RAW\r\n');
+      const errorBanner = `\r\n[cannot connect to daemon at 127.0.0.1:${server.port}]\r\n`;
+      expect(text).toContain(errorBanner);
+      expect(text.indexOf(errorBanner)).toBe(text.lastIndexOf(errorBanner));
+      expect(text).not.toContain('[connection lost]');
+    } finally {
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      server?.stop(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

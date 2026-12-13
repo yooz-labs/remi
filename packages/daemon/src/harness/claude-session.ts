@@ -530,6 +530,9 @@ export async function createClaudeSession(
         // reset) -- ask the bar to repaint immediately instead of leaving row
         // N unprotected until the next tick or the heartbeat.
         observeLocalPtyOutput,
+        ...(ctx.onLocalWriteDetach !== undefined && {
+          onLocalWriteDetach: ctx.onLocalWriteDetach,
+        }),
       },
       {
         sessionId,
