@@ -247,7 +247,7 @@ private final class OwnedSuspensionPeer: @unchecked Sendable {
     }
 }
 
-private struct OwnedActionNotificationHarness {
+private struct OwnedActionNotificationHarness: @unchecked Sendable {
     let directory: URL
     let identityService: String
     let identityAccount: String
@@ -572,25 +572,62 @@ struct BackgroundSuspensionTests {
         #expect(openFilePaths(in: directory).isEmpty)
     }
 
-    @Test func remiPushStorePrepareForSuspensionAndReopenWorks() throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        let identity = try context.store.loadOrCreate()
-        let before = try context.push.generation()
-        #expect(context.push.isDatabaseOpen)
-        context.push.prepareForSuspension()
-        #expect(!context.push.isDatabaseOpen)
-        #expect(openFilePaths(in: context.directory).isEmpty)
-        try context.push.reopenIfNeeded()
-        #expect(context.push.isDatabaseOpen)
-        #expect(try context.push.generation() == before)
-        #expect(try context.store.loadCurrent()?.publicKeyRaw == identity.publicKeyRaw)
+    private static func withIdentityContext(
+        _ body: @MainActor (OwnedIdentityContext, ClientIdentity) async throws -> Void
+    ) async throws {
+        let (context, identity) = try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext()
+            do {
+                let identity = try context.store.loadOrCreate()
+                return (context, identity)
+            } catch {
+                try? context.cleanup()
+                throw error
+            }
+        }
+        do {
+            try await body(context, identity)
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+        } catch {
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+            throw error
+        }
+    }
+
+    private static func withActionHarness(
+        _ body: @MainActor (OwnedActionNotificationHarness) async throws -> Void
+    ) async throws {
+        let harness = try await OwnedBlockingWork.runKeychain {
+            try OwnedActionNotificationHarness()
+        }
+        do {
+            try await body(harness)
+            await OwnedBlockingWork.runKeychainNoThrow { harness.cleanup() }
+        } catch {
+            await OwnedBlockingWork.runKeychainNoThrow { harness.cleanup() }
+            throw error
+        }
+    }
+
+    @Test func remiPushStorePrepareForSuspensionAndReopenWorks() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext()
+            defer { try? context.cleanup() }
+            let identity = try context.store.loadOrCreate()
+            let before = try context.push.generation()
+            #expect(context.push.isDatabaseOpen)
+            context.push.prepareForSuspension()
+            #expect(!context.push.isDatabaseOpen)
+            #expect(openFilePaths(in: context.directory).isEmpty)
+            try context.push.reopenIfNeeded()
+            #expect(context.push.isDatabaseOpen)
+            #expect(try context.push.generation() == before)
+            #expect(try context.store.loadCurrent()?.publicKeyRaw == identity.publicKeyRaw)
+        }
     }
 
     @Test func quickForegroundReturnCancelsGraceWithoutDisconnectingAndRunsRecovery() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -654,12 +691,11 @@ struct BackgroundSuspensionTests {
         store.stop()
         await notifications.waitForBackgroundQuiesce()
         #expect(flushCalls == 1)
+        }
     }
 
     @Test func graceExpiryDrainsStopBeforeEndingTaskFlushesProfilesAndClosesSQLite() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -721,12 +757,11 @@ struct BackgroundSuspensionTests {
         // Late expiration callback must not double-end the background task identifier.
         controller.triggerLastExpiration()
         #expect(controller.endedTokens.count == 1)
+        }
     }
 
     @Test func osExpirationHandlerDuringGraceTearsDownAndEndsTaskOnce() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -773,13 +808,12 @@ struct BackgroundSuspensionTests {
         // Second expiration invocation must not double-end.
         controller.triggerLastExpiration()
         #expect(controller.endedTokens.count == 1)
+        }
     }
 
     @Test(arguments: [4.9, 1.0])
     func shortRemainingTimeSkipsGraceAndQuiescesImmediately(remaining: TimeInterval) async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -820,11 +854,11 @@ struct BackgroundSuspensionTests {
         #expect(!context.push.isDatabaseOpen)
         #expect(openFilePaths(in: context.directory).isEmpty)
         #expect(controller.endedTokens.count == 1)
+        }
     }
 
     @Test func receiveActionShieldedDuringGraceExpiryAndClosedOnCompletion() async throws {
-        let harness = try OwnedActionNotificationHarness()
-        defer { harness.cleanup() }
+        try await Self.withActionHarness { harness in
 
         let peer = try OwnedSuspensionPeer()
         let port = try await peer.start()
@@ -879,11 +913,11 @@ struct BackgroundSuspensionTests {
         #expect(!harness.pushStore.isDatabaseOpen)
         #expect(openFilePaths(in: harness.directory).isEmpty)
         #expect(controller.endedTokens.count == 1)
+        }
     }
 
     @Test func osExpirationDuringShieldedActionUnblocksTeardownAndClosesSQLiteAfterAction() async throws {
-        let harness = try OwnedActionNotificationHarness()
-        defer { harness.cleanup() }
+        try await Self.withActionHarness { harness in
 
         let peer = try OwnedSuspensionPeer()
         let port = try await peer.start()
@@ -935,11 +969,11 @@ struct BackgroundSuspensionTests {
         _ = await actionTask.value
         #expect(!harness.pushStore.isDatabaseOpen)
         #expect(openFilePaths(in: harness.directory).isEmpty)
+        }
     }
 
     @Test func coldBackgroundActionClosesSQLiteOnCompletion() async throws {
-        let harness = try OwnedActionNotificationHarness()
-        defer { harness.cleanup() }
+        try await Self.withActionHarness { harness in
         harness.pushStore.prepareForSuspension()
         #expect(!harness.pushStore.isDatabaseOpen)
 
@@ -958,12 +992,11 @@ struct BackgroundSuspensionTests {
         #expect(!notifications.isForeground)
         #expect(!harness.pushStore.isDatabaseOpen)
         #expect(openFilePaths(in: harness.directory).isEmpty)
+        }
     }
 
     @Test func macSuspendFalseKeepsConnectionsAndStartsNoBackgroundTask() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -994,12 +1027,11 @@ struct BackgroundSuspensionTests {
         #expect(store.connectionGenerations == generations)
         #expect(store.machines.first?.status == .connected)
         store.stop()
+        }
     }
 
     @Test func drainTimeoutBoundsStalledStopAndCancelsSocket() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -1036,12 +1068,11 @@ struct BackgroundSuspensionTests {
         #expect(controller.endedTokens.count == 1)
         #expect(await connection.ownedCurrentState == .stopped)
         #expect(!context.push.isDatabaseOpen)
+        }
     }
 
     @Test func queuedStartCannotResurrectAfterStopAndOfflineRevivalStaysNonBlocking() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -1096,6 +1127,7 @@ struct BackgroundSuspensionTests {
         #expect(notifications.isForeground)
         #expect(!context.push.isDatabaseOpen)
         store.stop()
+        }
     }
 
     @Test func waitForRelayReadyFailsFastWhenOfflineConnectionStops() async throws {
@@ -1137,8 +1169,7 @@ struct BackgroundSuspensionTests {
     }
 
     @Test func quickForegroundReturnDuringActionRunsRecoveryAfterActionSettles() async throws {
-        let harness = try OwnedActionNotificationHarness()
-        defer { harness.cleanup() }
+        try await Self.withActionHarness { harness in
 
         let peer = try OwnedSuspensionPeer()
         let port = try await peer.start()
@@ -1183,70 +1214,75 @@ struct BackgroundSuspensionTests {
         #expect(store.ownedForegroundRecoveryActivationCount == 1)
         #expect(harness.pushStore.isDatabaseOpen, "Returning to foreground keeps push store open for active session")
         store.stop()
+        }
     }
 
     @Test func coldInitAndEarlyRefusedDeliveryLeaveZeroSQLiteDescriptors() async throws {
         // 1. Cold store initialization when identity.loadCurrent() throws still closes SQLite via defer.
-        let throwingContext = try OwnedIdentityContext()
-        defer { try? throwingContext.cleanup() }
-        let throwingSuite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
-        defer { UserDefaults(suiteName: throwingSuite)?.removePersistentDomain(forName: throwingSuite) }
-        let corruptItem: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: throwingContext.service,
-            kSecAttrAccount as String: throwingContext.account,
-            kSecValueData as String: Data("corrupt-identity".utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        #expect(SecItemAdd(corruptItem as CFDictionary, nil) == errSecSuccess)
-
-        let coldThrowing = try NativeRelayNotifications(
-            ownedColdDefaultsSuite: throwingSuite,
-            loadPushStore: {
-                try throwingContext.push.reopenIfNeeded()
-                return throwingContext.push
-            },
-            service: throwingContext.service,
-            account: throwingContext.account
-        )
-        #expect(coldThrowing.startupError != nil)
-        #expect(!coldThrowing.isForeground)
-        #expect(!throwingContext.push.isDatabaseOpen)
-        #expect(openFilePaths(in: throwingContext.directory).isEmpty)
+        let throwingContext = try await OwnedBlockingWork.runKeychain {
+            let context = try OwnedIdentityContext()
+            let corruptItem: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: context.service,
+                kSecAttrAccount as String: context.account,
+                kSecValueData as String: Data("corrupt-identity".utf8),
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            #expect(SecItemAdd(corruptItem as CFDictionary, nil) == errSecSuccess)
+            return context
+        }
+        do {
+            let throwingSuite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: throwingSuite)?.removePersistentDomain(forName: throwingSuite) }
+            let coldThrowing = try NativeRelayNotifications(
+                ownedColdDefaultsSuite: throwingSuite,
+                loadPushStore: {
+                    try throwingContext.push.reopenIfNeeded()
+                    return throwingContext.push
+                },
+                service: throwingContext.service,
+                account: throwingContext.account
+            )
+            #expect(coldThrowing.startupError != nil)
+            #expect(!coldThrowing.isForeground)
+            #expect(!throwingContext.push.isDatabaseOpen)
+            #expect(openFilePaths(in: throwingContext.directory).isEmpty)
+            await OwnedBlockingWork.runKeychainNoThrow { try? throwingContext.cleanup() }
+        } catch {
+            await OwnedBlockingWork.runKeychainNoThrow { try? throwingContext.cleanup() }
+            throw error
+        }
 
         // 2. Cold store initialization with present Keychain identity closes SQLite cleanly.
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        _ = try context.store.loadOrCreate()
-        let coldValid = try NativeRelayNotifications(
-            ownedColdDefaultsSuite: suite,
-            loadPushStore: {
-                try context.push.reopenIfNeeded()
-                return context.push
-            },
-            service: context.service,
-            account: context.account
-        )
-        #expect(coldValid.startupError == nil)
-        #expect(!context.push.isDatabaseOpen)
-        #expect(openFilePaths(in: context.directory).isEmpty)
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let coldValid = try NativeRelayNotifications(
+                ownedColdDefaultsSuite: suite,
+                loadPushStore: {
+                    try context.push.reopenIfNeeded()
+                    return context.push
+                },
+                service: context.service,
+                account: context.account
+            )
+            #expect(coldValid.startupError == nil)
+            #expect(!context.push.isDatabaseOpen)
+            #expect(openFilePaths(in: context.directory).isEmpty)
 
-        // 3. Early-refused receiveAction(_ delivery:) with nil carrier closes open SQLite before returning.
-        try context.push.reopenIfNeeded()
-        #expect(context.push.isDatabaseOpen)
-        let delivery = NativeRelayActionDelivery(content: UNMutableNotificationContent(), identifier: "YES")
-        let outcome = await coldValid.receiveAction(delivery)
-        #expect(outcome == .refused)
-        #expect(!context.push.isDatabaseOpen)
-        #expect(openFilePaths(in: context.directory).isEmpty)
+            // 3. Early-refused receiveAction(_ delivery:) with nil carrier closes open SQLite before returning.
+            try context.push.reopenIfNeeded()
+            #expect(context.push.isDatabaseOpen)
+            let delivery = NativeRelayActionDelivery(content: UNMutableNotificationContent(), identifier: "YES")
+            let outcome = await coldValid.receiveAction(delivery)
+            #expect(outcome == .refused)
+            #expect(!context.push.isDatabaseOpen)
+            #expect(openFilePaths(in: context.directory).isEmpty)
+        }
     }
 
     @Test func rapidBackgroundForegroundBackgroundExpiresActiveQuiesceEpochWithoutTokenLeak() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -1299,12 +1335,11 @@ struct BackgroundSuspensionTests {
         #expect(controller.endedTokens == controller.begunTokens)
         #expect(!context.push.isDatabaseOpen)
         #expect(openFilePaths(in: context.directory).isEmpty)
+        }
     }
 
     @Test func osExpirationMidDrainCancelsStalledDrainWithinBudget() async throws {
-        let context = try OwnedIdentityContext()
-        defer { try? context.cleanup() }
-        _ = try context.store.loadOrCreate()
+        try await Self.withIdentityContext { context, _ in
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
@@ -1350,6 +1385,7 @@ struct BackgroundSuspensionTests {
         #expect(await connection.ownedCurrentState == .stopped)
         #expect(!context.push.isDatabaseOpen)
         #expect(openFilePaths(in: context.directory).isEmpty)
+        }
     }
 
     @Test func stoppedConnectionCannotResurrectAndDrainWaitsForPairingCancellation() async throws {

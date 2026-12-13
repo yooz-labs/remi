@@ -16,7 +16,12 @@ import {
   createPtySessionForSession,
 } from '../../cli/session-phases/pty-session-setup.ts';
 import type { TurnEventSink } from '../../notifications/turn-events.ts';
-import { IDENTITY_SHIM_MIN_VERSION, type LegacyWriter } from '../../session/legacy-writers.ts';
+import {
+  IDENTITY_SHIM_MIN_VERSION,
+  type LegacyWriter,
+  type OlderRemiFinding,
+  formatOlderRemiNotice,
+} from '../../session/legacy-writers.ts';
 import type { SessionBindingStore } from '../../session/session-binding-store.ts';
 import type { SessionRegistryFile } from '../../session/session-registry-file.ts';
 import type { SessionRegistry } from '../../session/session-registry.ts';
@@ -29,7 +34,12 @@ import { shellQuote } from '../../session/shell-quote.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
-import { type AgyHookPayload, AgyHooksBridge } from './agy-hooks.ts';
+import {
+  type AgyHookPayload,
+  AgyHooksBridge,
+  isSubagentCall,
+  normalizeConversationId,
+} from './agy-hooks.ts';
 import { AgyTranscriptWatcher } from './agy-transcript.ts';
 
 const AGENT_NAME = 'Antigravity';
@@ -61,6 +71,8 @@ export interface AgyLaunchDeps {
     reason: 'answered' | 'cancelled',
     resolvedBy?: ResolvedBy,
   ) => void;
+  /** Fed every chunk forwarded to the wrapper's local terminal (#932). */
+  readonly observeLocalPtyOutput?: (data: Uint8Array) => void;
   readonly log: (message: string) => void;
   readonly turnEvents?: TurnEventSink;
   readonly runtime?: { readonly envPrefix: string; readonly executable: string };
@@ -104,8 +116,11 @@ export function agyResumeCommand(
   return `cd ${shellQuote(projectPath)} && remi agy ${profile ? `--remi-profile ${shellQuote(profile)} ` : ''}-r ${shellQuote(conversationId)}`;
 }
 
-export function agyOlderRemiNotice(): string {
-  return `remi agy: the Antigravity conversation id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi agy -r <id>\` could no longer find this session.`;
+export function agyOlderRemiNotice(findings?: readonly OlderRemiFinding[]): string {
+  return formatOlderRemiNotice(
+    `remi agy: the Antigravity conversation id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi agy -r <id>\` could no longer find this session.`,
+    findings,
+  );
 }
 
 function legacyWriterRefusal(writers: readonly LegacyWriter[]): string {
@@ -128,10 +143,15 @@ function heldConversationRefusal(
   conversationId: string,
 ): string | null {
   try {
+    const target = normalizeConversationId(conversationId);
     const owner = sessionStore
       .list()
       .find(
-        (s) => s.harness === 'agy' && s.harnessSessionId === conversationId && s.exitedAt === null,
+        (s) =>
+          s.harness === 'agy' &&
+          target !== null &&
+          normalizeConversationId(s.harnessSessionId) === target &&
+          s.exitedAt === null,
       );
     if (owner === undefined) return null;
     return `Antigravity conversation ${conversationId} is already open in remi session ${owner.remiSessionId.slice(0, 8)} (port ${owner.port}); attach to it with \`remi attach localhost:${owner.port}/${owner.remiSessionId.slice(0, 8)}\` or close it first.`;
@@ -193,7 +213,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   let disposed = false;
   let hookSeen = false;
-  let boundConversationId: string | null = checked.resumeConversationId;
+  let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
@@ -264,10 +284,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   });
 
   const bindPayloadMetadata = (payload: AgyHookPayload): void => {
-    const convId =
-      typeof payload.conversationId === 'string' && payload.conversationId.length > 0
-        ? payload.conversationId
-        : null;
+    const convId = normalizeConversationId(payload.conversationId);
     if (convId !== null && convId !== boundConversationId) {
       const rotating = boundConversationId !== null;
       boundConversationId = convId;
@@ -295,12 +312,19 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   };
 
   const noteHookObserved = (payload: AgyHookPayload): void => {
+    // A subagent hook still counts as proof that agy loaded the hooks (they are per
+    // workspace and gated by the same folder trust), so it cancels the trust notice,
+    // and it is real work, so it notes activity. It never binds: a subagent carries its
+    // own conversationId and transcriptPath, and binding them would rotate the session's
+    // identity off the root conversation and force-release its holds (#1883).
     if (!hookSeen) {
       hookSeen = true;
       cancelTrustNotice();
     }
     messageApi.noteWorkEvent({ type: 'activity' });
-    bindPayloadMetadata(payload);
+    if (!isSubagentCall(payload, checked.resumeConversationId)) {
+      bindPayloadMetadata(payload);
+    }
   };
 
   const hooksBridge = new AgyHooksBridge({
@@ -308,6 +332,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     workingDirectory: checked.directory,
     hooksDir: deps.hooksDir,
     permissionTimeoutSec: deps.permissionTimeoutSec(ctx.passThrough),
+    resumeConversationId: checked.resumeConversationId,
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
@@ -393,7 +418,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       rawAssistant !== undefined && rawAssistant.trim().length > 0
         ? pushProse(rawAssistant)
         : undefined;
-    const convId = payload.conversationId ?? boundConversationId ?? sessionId;
+    const convId =
+      normalizeConversationId(payload.conversationId) ?? boundConversationId ?? sessionId;
     const execNum = typeof payload.executionNum === 'number' ? payload.executionNum : 0;
 
     turnEvents.turnCompleted({
@@ -427,13 +453,19 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      ...(deps.observeLocalPtyOutput !== undefined && {
+        observeLocalPtyOutput: deps.observeLocalPtyOutput,
+      }),
+      ...(ctx.onLocalWriteDetach !== undefined && {
+        onLocalWriteDetach: ctx.onLocalWriteDetach,
+      }),
     },
     {
       sessionId,
       workingDirectory: checked.directory,
       extraArgs: checked.args,
       passThrough: ctx.passThrough,
-      reservedRows: 0,
+      reservedRows: ctx.reservedRows,
       launch: {
         command: deps.command ?? 'agy',
         childEnv: deps.completeEnv ? deps.env() : {},

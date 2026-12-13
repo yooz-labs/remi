@@ -35,11 +35,12 @@
  * currently inside one of Claude's own escape sequences," the one
  * question a caller needs answered before writing to the shared fd.
  *
- * Bonus signal: `observe()` also reports when a chunk completes a BARE
+ * Bonus signal: `observe()` also reports when a chunk completes a bare
  * `ESC[r` (DECSTBM full-screen scroll-region reset, confirmed present in
- * the 2.1.220 `claude` binary) so a caller can force an immediate repaint
- * rather than leaving row `N` unprotected until the next scheduled tick --
- * see `StatusBar.notifyScrollRegionReset`.
+ * the 2.1.220 `claude` binary) or an alternate-screen CSI transition
+ * (`?47`/`?1047`/`?1049` `h`/`l`, #1884) so a caller can force an immediate
+ * repaint rather than leaving row `N` unprotected or cleared until the next
+ * scheduled tick -- see `StatusBar.notifyScrollRegionReset`.
  *
  * Never-latch invariant: because `isBoundaryClean()` is a HARD gate with no
  * exceptions (not even the heartbeat, see `StatusBar.render()`), a scanner
@@ -101,6 +102,9 @@ const CSI_INTRODUCER = 0x5b; // '['
 const BEL = 0x07;
 const ST_FINAL = 0x5c; // '\' -- completes ST (ESC \) when it follows ESC in a 'string' sequence
 const DECSTBM_FINAL = 0x72; // 'r'
+const DECSET_FINAL = 0x68; // 'h'
+const DECRST_FINAL = 0x6c; // 'l'
+const ALT_SCREEN_MODES = new Set(['47', '1047', '1049']);
 
 /**
  * #932 review finding 1: length cap on a `string` (OSC/DCS/SOS/PM/APC)
@@ -148,13 +152,23 @@ function isCsiIntermediateByte(byte: number): boolean {
   return byte >= 0x20 && byte <= 0x2f;
 }
 
+/** True when `params` is a DEC private mode parameter list containing an
+ *  alternate-screen mode (`47`, `1047`, or `1049`). */
+function isAltScreenPrivateMode(params: string): boolean {
+  if (!params.startsWith('?')) return false;
+  const parts = params.slice(1).split(';');
+  return parts.every((p) => /^[0-9]+$/.test(p)) && parts.some((p) => ALT_SCREEN_MODES.has(p));
+}
+
 export class PtyQuiescenceGate {
   private state: ScanState = 'ground';
-  /** Parameter bytes seen so far in the current CSI sequence -- used only
-   *  to recognize a BARE `ESC[r` (no parameters, DECSTBM's full-screen
-   *  reset) as distinct from a parameterized region set like the bar's own
-   *  `ESC[1;Nr` paint (see buildBarSequence). */
-  private csiParamBytes = 0;
+  /** Parameter bytes seen so far in the current CSI sequence -- used to
+   *  distinguish a bare `ESC[r` (DECSTBM reset) from parameterized `ESC[1;Nr`,
+   *  and to recognize alternate-screen DEC private modes (`?47`/`?1047`/`?1049`). */
+  private csiParams = '';
+  /** Whether any intermediate byte (0x20-0x2F) appeared in the current CSI
+   *  sequence (distinguishes DECSET/DECRST `?1049h` from e.g. DECRQM `?1049$p`). */
+  private csiHasIntermediate = false;
   /** Bytes consumed in the current `csi` run; see `MAX_CSI_RUN_BYTES`. */
   private csiRunBytes = 0;
   /** Bytes consumed in the current `string`/`string-esc` run; see
@@ -171,13 +185,14 @@ export class PtyQuiescenceGate {
    * Feed one PTY chunk actually forwarded to the terminal this gate
    * guards. Must be called, in order, for every such chunk -- the scanner
    * has no other way to observe the stream. Returns true iff this chunk
-   * completed a bare `ESC[r` (DECSTBM full-screen scroll-region reset):
-   * the caller should treat that as an immediate-repaint trigger (see
+   * completed a bare `ESC[r` (DECSTBM full-screen scroll-region reset) or an
+   * alternate-screen CSI transition (`?47`/`?1047`/`?1049` `h`/`l`): the
+   * caller should treat that as an immediate-repaint trigger (see
    * `StatusBar.notifyScrollRegionReset`).
    */
   observe(data: Uint8Array): boolean {
     this.lastObservedAtMs = this.now();
-    let sawScrollRegionReset = false;
+    let needsRepaint = false;
     for (let i = 0; i < data.length; i++) {
       // biome-ignore lint/style/noNonNullAssertion: bounds checked by loop condition
       const byte = data[i]!;
@@ -191,6 +206,8 @@ export class PtyQuiescenceGate {
       if (this.state === 'csi') {
         if (++this.csiRunBytes > MAX_CSI_RUN_BYTES) {
           this.state = 'ground';
+          this.csiParams = '';
+          this.csiHasIntermediate = false;
           this.csiRunBytes = 0;
         }
       } else if (this.state === 'string' || this.state === 'string-esc') {
@@ -213,7 +230,8 @@ export class PtyQuiescenceGate {
         case 'escape':
           if (byte === CSI_INTRODUCER) {
             this.state = 'csi';
-            this.csiParamBytes = 0;
+            this.csiParams = '';
+            this.csiHasIntermediate = false;
             this.csiRunBytes = 0;
           } else if (STRING_INTRODUCERS.has(byte)) {
             this.state = 'string';
@@ -226,13 +244,22 @@ export class PtyQuiescenceGate {
           break;
         case 'csi':
           if (isCsiFinalByte(byte)) {
-            if (byte === DECSTBM_FINAL && this.csiParamBytes === 0) {
-              sawScrollRegionReset = true;
+            if (!this.csiHasIntermediate) {
+              if (byte === DECSTBM_FINAL && this.csiParams.length === 0) {
+                needsRepaint = true;
+              } else if (
+                (byte === DECSET_FINAL || byte === DECRST_FINAL) &&
+                isAltScreenPrivateMode(this.csiParams)
+              ) {
+                needsRepaint = true;
+              }
             }
             this.state = 'ground';
           } else if (isCsiParamByte(byte)) {
-            this.csiParamBytes++;
-          } else if (!isCsiIntermediateByte(byte)) {
+            this.csiParams += String.fromCharCode(byte);
+          } else if (isCsiIntermediateByte(byte)) {
+            this.csiHasIntermediate = true;
+          } else {
             // A byte that is not param/intermediate/final should not occur
             // inside a well-formed CSI sequence. Rather than risk the
             // scanner getting stuck reporting "dirty" forever on
@@ -253,7 +280,7 @@ export class PtyQuiescenceGate {
           break;
       }
     }
-    return sawScrollRegionReset;
+    return needsRepaint;
   }
 
   /** Hard gate: true iff the stream is NOT currently inside an

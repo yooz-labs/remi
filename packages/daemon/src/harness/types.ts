@@ -52,6 +52,8 @@ export interface HarnessLaunchContext {
   readonly sendAndRecord: (message: ProtocolMessage) => void;
   /** Forward an outgoing message to the connection layer. */
   readonly sendMessage: (sessionId: UUID, message: ProtocolMessage) => void;
+  /** Wrapper teardown hook run on local terminal write failure (#1885). */
+  readonly onLocalWriteDetach?: () => void;
 }
 
 /**

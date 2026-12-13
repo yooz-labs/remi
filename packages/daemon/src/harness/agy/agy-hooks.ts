@@ -9,8 +9,10 @@
  *   under an atomic lock, with explicit timeouts, exact `PreToolUse` matchers
  *   (`run_command|write_file|edit_file` held; `ask_question` immediate `allow` + `terminalOnly`),
  *   dead-PID cleanup, and clean file/directory removal on `dispose()` / `uninstallSync()`.
- * - Deduplicates `PreToolUse` / `PostToolUse` by `toolCall.id` and `Stop` per turn+execution
- *   so symlink + realpath `workspacePaths` never emit duplicate cards or pushes.
+ * - Deduplicates `PreToolUse` / `PostToolUse` by a composite key (normalized `conversationId`,
+ *   subagent-vs-main role, tool name, and `toolCall.id`) and `Stop` per turn+execution
+ *   so symlink + realpath `workspacePaths` never emit duplicate cards or pushes without
+ *   cross-conversation collisions.
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -30,6 +32,45 @@ import {
 const HELD_PRE_TOOL_MATCHER = 'run_command|write_file|edit_file';
 const ASK_QUESTION_MATCHER = 'ask_question';
 const POST_TOOL_MATCHER = 'run_command|write_file|edit_file|ask_question';
+const HELD_PRE_TOOL_NAMES: ReadonlySet<string> = new Set(HELD_PRE_TOOL_MATCHER.split('|'));
+
+/**
+ * Normalize an Antigravity conversation id (trimmed, lowercase) or return `null` when absent.
+ */
+export function normalizeConversationId(value: unknown): string | null {
+  const trimmed = nonEmptyString(value);
+  return trimmed === null ? null : trimmed.toLowerCase();
+}
+
+/**
+ * True when a hook payload comes from an agy subagent rather than the main agent (#1881).
+ *
+ * Verified live against agy 1.5.30 (2026-12-13, headless `-p` probe with a subagent): every
+ * main-agent hook carries `conversationId === rootConversationId`, and every hook a
+ * subagent fires (SessionStart, PreToolUse, PostToolUse, Stop) carries its own
+ * `conversationId` with `rootConversationId` set to the main conversation. The rule is
+ * deliberately conservative: only both ids present, non-empty after trimming, and
+ * case-insensitively different count as a subagent — unless `conversationId` matches an
+ * explicit `resumeConversationId` (`remi agy -r <id>`, whose persisted `rootConversationId`
+ * may point to an earlier parent conversation). A payload missing either id stays a
+ * main-agent call and is still held; a real main-agent prompt is never dropped by a field
+ * an older or newer agy omits.
+ */
+export function isSubagentCall(
+  payload: AgyHookPayload,
+  resumeConversationId?: string | null,
+): boolean {
+  const conversationId = normalizeConversationId(payload.conversationId);
+  const rootConversationId = normalizeConversationId(payload.rootConversationId);
+  if (conversationId === null || rootConversationId === null) {
+    return false;
+  }
+  const resumed = normalizeConversationId(resumeConversationId);
+  if (resumed !== null && conversationId === resumed) {
+    return false;
+  }
+  return conversationId !== rootConversationId;
+}
 const REMI_HOOK_KEY_PREFIX = 'remi-bridge-';
 const HOOKS_LOCK_NAME = '.remi-hooks.lock';
 const BRIDGE_FILE_PREFIX = 'agy-bridge-';
@@ -69,6 +110,7 @@ export interface AgyHooksBridgeDeps {
   readonly workingDirectory: string;
   readonly hooksDir: string;
   readonly permissionTimeoutSec: number;
+  readonly resumeConversationId?: string | null;
   readonly decisions: AgyDecisions;
   readonly onAnyHook: (payload: AgyHookPayload) => void;
   readonly onSessionStart: (payload: AgyHookPayload) => void;
@@ -131,7 +173,7 @@ export class AgyHooksBridge {
     }
   >();
   private readonly completedPreToolUse = new Map<string, AgyPreToolDecision>();
-  private readonly seenPostToolUseIds = new Set<string>();
+  private readonly seenPostToolUseKeys = new Set<string>();
   private readonly seenStopKeys = new Set<string>();
 
   constructor(private readonly deps: AgyHooksBridgeDeps) {
@@ -540,6 +582,22 @@ export class AgyHooksBridge {
       return;
     }
 
+    // #1883: a subagent's lifecycle hooks (verified live: agy 1.5.30 fires SessionStart,
+    // PostToolUse and Stop for a subagent, with its own conversationId) describe the
+    // subagent's turn, not the main session's. None of them may run a main-session
+    // handler: a subagent Stop would release main holds (`handleStop`) and push a
+    // turn-complete, a subagent SessionStart would set the session idle mid-turn, and
+    // its PreInvocation/PostInvocation would restart the turn clock or bump `turnSeq`.
+    // `onAnyHook` above still saw the payload (activity, and proof the hooks loaded);
+    // the session itself refuses to bind a subagent's identity or transcript.
+    if (this.isSubagentPayload(payload)) {
+      if (event === 'SessionStart') {
+        this.deps.log('[Agy] subagent conversation started; its hooks do not drive the session');
+      }
+      writeJson(res, 200, {});
+      return;
+    }
+
     if (event === 'PostToolUse') {
       this.dispatchPostToolUse(payload);
       writeJson(res, 200, {});
@@ -547,7 +605,7 @@ export class AgyHooksBridge {
     }
 
     if (event === 'SessionStart') {
-      const convId = nonEmptyString(payload.conversationId);
+      const convId = normalizeConversationId(payload.conversationId);
       if (convId === null || convId !== this.lastSessionStartConversationId) {
         if (convId !== null) this.lastSessionStartConversationId = convId;
         this.safeNotify(() => this.deps.onSessionStart(payload));
@@ -571,7 +629,7 @@ export class AgyHooksBridge {
     }
 
     if (event === 'Stop') {
-      const convId = nonEmptyString(payload.conversationId) ?? 'default';
+      const convId = normalizeConversationId(payload.conversationId) ?? 'default';
       const execNum = typeof payload.executionNum === 'number' ? payload.executionNum : 0;
       const stopKey = `${convId}:${this.turnSeq}:${execNum}`;
       if (!this.seenStopKeys.has(stopKey)) {
@@ -586,11 +644,22 @@ export class AgyHooksBridge {
     writeJson(res, 200, {});
   }
 
+  private isSubagentPayload(payload: AgyHookPayload): boolean {
+    return isSubagentCall(payload, this.deps.resumeConversationId);
+  }
+
   private dispatchPostToolUse(payload: AgyHookPayload): void {
     const toolCallId = nonEmptyString(payload.toolCall?.id);
     if (toolCallId !== null) {
-      if (this.seenPostToolUseIds.has(toolCallId)) return;
-      rememberBounded(this.seenPostToolUseIds, toolCallId, DEDUP_MEMORY_MAX);
+      const toolName = nonEmptyString(payload.toolCall?.name) ?? '';
+      const cacheKey = toolCallCacheKey({
+        payload,
+        isSubagent: this.isSubagentPayload(payload),
+        toolName,
+        toolCallId,
+      });
+      if (this.seenPostToolUseKeys.has(cacheKey)) return;
+      rememberBounded(this.seenPostToolUseKeys, cacheKey, DEDUP_MEMORY_MAX);
       this.deps.decisions.handlePostToolUse(toolCallId);
     }
     this.safeNotify(() => this.deps.onPostToolUse(payload));
@@ -605,12 +674,17 @@ export class AgyHooksBridge {
     const rawArgs = payload.toolCall?.args;
     const args: Readonly<Record<string, unknown>> =
       rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+    const subagent = this.isSubagentPayload(payload);
+    const cacheKey =
+      toolCallId !== null
+        ? toolCallCacheKey({ payload, isSubagent: subagent, toolName, toolCallId })
+        : null;
 
-    if (toolCallId !== null) {
-      const cached = this.completedPreToolUse.get(toolCallId);
+    if (cacheKey !== null) {
+      const cached = this.completedPreToolUse.get(cacheKey);
       if (cached !== undefined) return cached;
 
-      const existing = this.inFlightPreToolUse.get(toolCallId);
+      const existing = this.inFlightPreToolUse.get(cacheKey);
       if (existing !== undefined) {
         existing.waiters += 1;
         this.watchResponseClose(res, () => {
@@ -621,19 +695,36 @@ export class AgyHooksBridge {
       }
     }
 
+    // A subagent's call never becomes a card (#1881), the agy counterpart of ADR 0004
+    // "subagent permissions follow the terminal": agy fires PreToolUse before its own
+    // permission policy, so a held card here would ask the phone about calls agy may
+    // never prompt for. A held tool gets `ask` at once (agy applies its own policy at the
+    // terminal); ask_question gets `allow` with no terminalOnly card, the same pass-through
+    // the main agent's question gets minus the card. Cached under the scoped key so a
+    // symlink+realpath double fire logs and answers once.
+    if (subagent && (toolName === 'ask_question' || HELD_PRE_TOOL_NAMES.has(toolName))) {
+      const decision: AgyPreToolDecision =
+        toolName === 'ask_question' ? { decision: 'allow' } : { decision: 'ask' };
+      if (cacheKey !== null) {
+        rememberMapBounded(this.completedPreToolUse, cacheKey, decision, DEDUP_MEMORY_MAX);
+      }
+      this.deps.log(`[Agy] subagent ${toolName} left to the terminal (no card)`);
+      return decision;
+    }
+
     if (toolName === 'ask_question') {
       const decision = this.deps.decisions.presentAskQuestion({
         toolCallId: toolCallId ?? '',
         toolName,
         args,
       });
-      if (toolCallId !== null) {
-        rememberMapBounded(this.completedPreToolUse, toolCallId, decision, DEDUP_MEMORY_MAX);
+      if (cacheKey !== null) {
+        rememberMapBounded(this.completedPreToolUse, cacheKey, decision, DEDUP_MEMORY_MAX);
       }
       return decision;
     }
 
-    if (toolName !== 'run_command' && toolName !== 'write_file' && toolName !== 'edit_file') {
+    if (!HELD_PRE_TOOL_NAMES.has(toolName)) {
       return { decision: 'ask' };
     }
 
@@ -666,24 +757,24 @@ export class AgyHooksBridge {
       },
     );
 
-    if (toolCallId !== null) {
+    if (cacheKey !== null) {
       trackedEntry = {
         promise: decisionPromise,
         waiters: 1,
         ...(abortHold !== undefined ? { abortTarget: abortHold } : {}),
       };
-      this.inFlightPreToolUse.set(toolCallId, trackedEntry);
+      this.inFlightPreToolUse.set(cacheKey, trackedEntry);
     }
 
     try {
       const decision = await decisionPromise;
-      if (toolCallId !== null) {
-        rememberMapBounded(this.completedPreToolUse, toolCallId, decision, DEDUP_MEMORY_MAX);
+      if (cacheKey !== null) {
+        rememberMapBounded(this.completedPreToolUse, cacheKey, decision, DEDUP_MEMORY_MAX);
       }
       return decision;
     } finally {
-      if (toolCallId !== null) {
-        this.inFlightPreToolUse.delete(toolCallId);
+      if (cacheKey !== null) {
+        this.inFlightPreToolUse.delete(cacheKey);
       }
     }
   }
@@ -756,7 +847,20 @@ function verifyNonce(expected: string, provided: string): boolean {
 }
 
 function nonEmptyString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function toolCallCacheKey(params: {
+  readonly payload: AgyHookPayload;
+  readonly isSubagent: boolean;
+  readonly toolName: string;
+  readonly toolCallId: string;
+}): string {
+  const convId = normalizeConversationId(params.payload.conversationId) ?? '';
+  const role = params.isSubagent ? 'subagent' : 'main';
+  return JSON.stringify([convId, role, params.toolName, params.toolCallId]);
 }
 
 function rememberBounded(set: Set<string>, value: string, max: number): void {

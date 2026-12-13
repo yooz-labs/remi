@@ -16,8 +16,30 @@ import { HubRelay } from '../../packages/daemon/src/remote/hub-relay.ts';
 import { RelayDeviceStore } from '../../packages/daemon/src/remote/relay-device-store.ts';
 import { SessionRegistryFile } from '../../packages/daemon/src/session/session-registry-file.ts';
 import { noProfilesRelayPolicy } from '../../packages/daemon/tests/helpers/no-profiles-policy.ts';
-import { Socket, admit, clientUrl } from '../../packages/signaling/tests/e2e/endpoints.ts';
+import { Socket, admitText, clientUrl } from '../../packages/signaling/tests/e2e/endpoints.ts';
 import { startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
+
+/** Per-step message wait budget in relay integration tests; 3 s default flakes on loaded CI runners (#1870). */
+export const MESSAGE_WAIT_MS = 10_000;
+
+/** Read the Worker's initial nonce within `timeoutMs` and send the signed admission frame. */
+export async function admitWithWait(
+  socket: Socket,
+  who: { readonly signer: relayV2.Signer; readonly publicKey: Uint8Array },
+  role: 'host' | 'client',
+  rid: Uint8Array,
+  ticket?: Uint8Array,
+  timeoutMs = MESSAGE_WAIT_MS,
+): Promise<void> {
+  const first = await socket.json(timeoutMs);
+  if (first['t'] !== 'nonce' || typeof first['n'] !== 'string') {
+    throw new Error(`expected a nonce, got ${JSON.stringify(first)}`);
+  }
+  const nonce = relayV2.fromB64u(first['n']);
+  socket.sendText(
+    admitText(who.publicKey, await relayV2.signAdmission(who.signer, role, rid, nonce), ticket),
+  );
+}
 export async function resumed(events: Partial<AdapterEvents> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'remi-r3-fixture-'));
   chmodSync(dir, 0o700);
@@ -67,23 +89,23 @@ export async function resumed(events: Partial<AdapterEvents> = {}) {
   const connections: { socket: Socket; channel: relayV2.Channel }[] = [];
   const connect = async () => {
     const socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
-    await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
-    await socket.json();
-    await socket.json();
+    await admitWithWait(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
+    await socket.json(MESSAGE_WAIT_MS);
+    await socket.json(MESSAGE_WAIT_MS);
     const start = await relayV2.clientStart(
       { machinePublicKey: machine, device: signer, mode: 'resume', random: relayV2.systemRandom },
       Date.now(),
     );
     socket.sendText(start.hello);
-    const auth = await start.onHelloAck(await socket.text(), Date.now());
+    const auth = await start.onHelloAck(await socket.text(MESSAGE_WAIT_MS), Date.now());
     socket.sendText(auth.auth);
-    const channel = await auth.onReady(await socket.text(), Date.now(), {
+    const channel = await auth.onReady(await socket.text(MESSAGE_WAIT_MS), Date.now(), {
       emit: (bytes) => socket.sendBinary(bytes),
       close: (code) => socket.close(code),
     });
     const hello = createHello('owned-device', '2.0.0');
     await channel.send(new TextEncoder().encode(serialize(hello)));
-    const receipt = await channel.receive(await socket.binary());
+    const receipt = await channel.receive(await socket.binary(MESSAGE_WAIT_MS));
     if (!receipt || deserialize(new TextDecoder().decode(receipt))?.type !== 'ack')
       throw new Error('MACHINE_HELLO_RECEIPT_MISSING');
     if (!cid) throw new Error('MACHINE_CONNECTION_MISSING');

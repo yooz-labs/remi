@@ -242,26 +242,17 @@ struct DeliverySourceTests {
         return try #require(JSONSerialization.jsonObject(with: await readLine(from: reader.value)) as? [String: Any])
     }
 
-    /// Pipe reads can block while the owned source starts. Keep those reads off MainActor and
-    /// Swift's cooperative pool so native callbacks and deadlines continue to run in the full suite.
-    private static func readLine(from handle: FileHandle) async throws -> Data {
-        let box = DeliveryUncheckedBox(value: handle)
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                do {
-                    var data = Data()
-                    while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
-                        if byte == 10 {
-                            continuation.resume(returning: data)
-                            return
-                        }
-                        data.append(byte)
-                    }
-                    continuation.resume(throwing: Failure.deadline("owned source metadata"))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+    /// Pipe reads can block while the owned source starts. Keep those reads off MainActor
+    /// and Swift's cooperative pool so notification callbacks continue to run.
+    private nonisolated static func readLine(from handle: FileHandle) async throws -> Data {
+        let box = OwnedBlockingWork.UncheckedTransfer(handle)
+        return try await OwnedBlockingWork.runIO {
+            var data = Data()
+            while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
+                if byte == 10 { return data }
+                data.append(byte)
             }
+            throw Failure.deadline("owned source metadata")
         }
     }
 
