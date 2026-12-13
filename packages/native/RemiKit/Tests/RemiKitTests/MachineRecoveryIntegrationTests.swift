@@ -423,58 +423,65 @@ struct MachineRecoveryIntegrationTests {
             environment: ["REMI_RECOVERY_PEER_BIND": "127.0.0.1"])
         peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
         try peer.run()
-        defer {
-            try? input.fileHandleForWriting.close()
-            if peer.isRunning { peer.terminate() }; peer.waitUntilExit()
-            try? FileManager.default.removeItem(at: directory)
-        }
-        let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
-        let encoded = try #require(metadata["publicKey"] as? String)
-        let key = try #require(Data(base64Encoded: encoded))
-        let port = try #require(metadata["port"] as? Int)
-        let root = MachineEndpoint(host: "100.64.0.1", port: port, expectedFingerprint: ClientIdentity.fingerprint(ofPublicKeyRaw: key), expectedPublicKey: key.base64EncodedString())
-        let candidate = MachineEndpoint(host: "127.0.0.1", port: port)
-        let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
-            routes: [root, candidate], machinePublicKey: RelayCrypto.b64(key))
-        let identity = ClientIdentity()
-        let store = MachineStore(profiles: [profile], identity: identity, clientVersion: "test", clientId: "test")
-        store.start(); defer { store.stop() }
-        let connection = RemiConnection(configuration: .init(url: try #require(root.webSocketURL), clientVersion: "test", clientId: "test"),
-            identity: identity, stateHandler: { _ in }, eventHandler: { _ in })
-        let lifetime = try #require(store.machines.first?.pairingLifetime)
-        // Only the previous configured root uses the post-verification seam.
-        // The quarantined candidate below authenticates over its actual socket.
-        let old = store.admitPairing(connection, endpoint: root, hints: [root, candidate],
-            hello: try fixture("hello_ack_legacy", as: HelloAckMessage.self), authority: key,
-            origin: .init(lifetime: lifetime, preference: .automatic), preference: .automatic)
         let gate = RecoveryAdmissionGate()
-        store.ownedBeforeRecoveryAdmission = {
-            gate.entered = true
-            while !gate.released { try? await Task.sleep(for: .milliseconds(10)) }
+        var store: MachineStore?
+        var ownedConnection: RemiConnection?
+        do {
+            let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
+            let encoded = try #require(metadata["publicKey"] as? String)
+            let key = try #require(Data(base64Encoded: encoded))
+            let port = try #require(metadata["port"] as? Int)
+            let root = MachineEndpoint(host: "100.64.0.1", port: port, expectedFingerprint: ClientIdentity.fingerprint(ofPublicKeyRaw: key), expectedPublicKey: key.base64EncodedString())
+            let candidate = MachineEndpoint(host: "127.0.0.1", port: port)
+            let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
+                routes: [root, candidate], machinePublicKey: RelayCrypto.b64(key))
+            let identity = ClientIdentity()
+            let activeStore = MachineStore(profiles: [profile], identity: identity, clientVersion: "test", clientId: "test")
+            store = activeStore
+            activeStore.start()
+            let connection = RemiConnection(configuration: .init(url: try #require(root.webSocketURL), clientVersion: "test", clientId: "test"),
+                identity: identity, stateHandler: { _ in }, eventHandler: { _ in })
+            ownedConnection = connection
+            let lifetime = try #require(activeStore.machines.first?.pairingLifetime)
+            // Only the previous configured root uses the post-verification seam.
+            // The quarantined candidate below authenticates over its actual socket.
+            let old = activeStore.admitPairing(connection, endpoint: root, hints: [root, candidate],
+                hello: try fixture("hello_ack_legacy", as: HelloAckMessage.self), authority: key,
+                origin: .init(lifetime: lifetime, preference: .automatic), preference: .automatic)
+            activeStore.ownedBeforeRecoveryAdmission = {
+                gate.entered = true
+                while !gate.released { try? await Task.sleep(for: .milliseconds(10)) }
+            }
+            activeStore.retryConnection(for: root)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !gate.entered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(gate.entered)
+            let target = try #require(activeStore.recoveryTargets().first)
+            let coordinator = try #require(activeStore.ownedRecoveryCoordinator)
+            let starts = coordinator.ownedStarts.count
+            let state: RemiConnectionState = stop == 0 ? .awaitingLocalApproval(fingerprint: "owned")
+                : stop == 1 ? .awaitingRelayConfirmation(fingerprint: "owned") : .rejected(reason: "Configured refusal")
+            activeStore.receive(state, from: old.endpoint, generation: old.generation)
+            let stopped = activeStore.machines.first?.status
+            #expect(throws: (any Error).self) { try activeStore.validateRecovery(target, endpoint: target.pinned(candidate)) }
+            gate.released = true
+            let retired = ContinuousClock.now.advanced(by: .seconds(3))
+            while coordinator.ownedActiveProbes != 0, ContinuousClock.now < retired { try await Task.sleep(for: .milliseconds(10)) }
+            try await Task.sleep(for: .milliseconds(850))
+            #expect(coordinator.ownedAdmittedConnections.isEmpty)
+            #expect(coordinator.ownedStarts.count == starts && coordinator.ownedActiveProbes == 0)
+            #expect(activeStore.machines.first?.status == stopped && activeStore.recoveryTargets().isEmpty)
+            activeStore.retryConnection(for: try #require(activeStore.machines.first?.endpoint))
+            #expect(!activeStore.recoveryTargets().isEmpty && coordinator.ownedNextSweep != nil)
+            activeStore.stop(); await connection.stop()
+            await stopFixture(peer, input: input, directory: directory)
+        } catch {
+            gate.released = true
+            store?.stop()
+            await ownedConnection?.stop()
+            await stopFixture(peer, input: input, directory: directory)
+            throw error
         }
-        defer { gate.released = true }
-        store.retryConnection(for: root)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while !gate.entered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        try #require(gate.entered)
-        let target = try #require(store.recoveryTargets().first)
-        let coordinator = try #require(store.ownedRecoveryCoordinator)
-        let starts = coordinator.ownedStarts.count
-        let state: RemiConnectionState = stop == 0 ? .awaitingLocalApproval(fingerprint: "owned")
-            : stop == 1 ? .awaitingRelayConfirmation(fingerprint: "owned") : .rejected(reason: "Configured refusal")
-        store.receive(state, from: old.endpoint, generation: old.generation)
-        let stopped = store.machines.first?.status
-        #expect(throws: (any Error).self) { try store.validateRecovery(target, endpoint: target.pinned(candidate)) }
-        gate.released = true
-        let retired = ContinuousClock.now.advanced(by: .seconds(3))
-        while coordinator.ownedActiveProbes != 0, ContinuousClock.now < retired { try await Task.sleep(for: .milliseconds(10)) }
-        try await Task.sleep(for: .milliseconds(850))
-        #expect(coordinator.ownedAdmittedConnections.isEmpty)
-        #expect(coordinator.ownedStarts.count == starts && coordinator.ownedActiveProbes == 0)
-        #expect(store.machines.first?.status == stopped && store.recoveryTargets().isEmpty)
-        store.retryConnection(for: try #require(store.machines.first?.endpoint))
-        #expect(!store.recoveryTargets().isEmpty && coordinator.ownedNextSweep != nil)
-        store.stop(); await connection.stop()
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_LOCAL_DISCOVERY_TEST"] == "1",
@@ -487,57 +494,70 @@ struct MachineRecoveryIntegrationTests {
         let directory = try OwnedRecoveryFixture.configure(process, script: script, arguments: [mode])
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.standardError
         try process.run()
-        defer {
-            try? input.fileHandleForWriting.close()
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
-            try? FileManager.default.removeItem(at: directory)
+        var oldSocket: Int32?
+        var store: MachineStore?
+        do {
+            let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
+            let encoded = try #require(metadata["publicKey"] as? String)
+            let key = try #require(Data(base64Encoded: encoded))
+            let old = try listener()
+            oldSocket = old.0
+            let pin = try RelayMachinePin(relayURL: "wss://127.0.0.1:\(old.1)", machinePublicKey: RelayCrypto.b64(key))
+            let saved = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
+                routes: [MachineEndpoint(host: "127.0.0.1", port: old.1, relayPin: pin)], displayName: "Kept alias", machinePublicKey: RelayCrypto.b64(key))
+            let activeStore = MachineStore(profiles: [saved], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+            store = activeStore
+            if mode == "overflow" || mode == "hello-close" { activeStore.ownedBeforeRecoveryAdmission = { try? await Task.sleep(for: .milliseconds(250)) } }
+            let oldRoute = try #require(activeStore.machines.first?.endpoint)
+            let ownedConnection = RemiConnection(configuration: .init(url: try #require(pin.clientURL),
+                clientVersion: "test", clientId: "test", relayPin: pin), identity: ClientIdentity(),
+                stateHandler: { _ in }, eventHandler: { _ in })
+            let lifetime = try #require(activeStore.machines.first?.pairingLifetime)
+            // Explicit post-verification healthy-route fixture. This is not claimed
+            // as real relay acceptance; the candidate browser/socket below are real.
+            let oldAdoption = activeStore.admitPairing(ownedConnection, endpoint: oldRoute, hints: [oldRoute],
+                hello: try fixture("hello_ack_legacy", as: HelloAckMessage.self), authority: key,
+                origin: .init(lifetime: lifetime, preference: .automatic), preference: .automatic)
+            let generation = oldAdoption.generation
+            let before = activeStore.persistableProfiles
+            activeStore.retryConnection(for: oldRoute)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while (activeStore.machines.first?.recoveryProgress?.phase != .waiting || activeStore.ownedRecoveryCoordinator?.ownedActiveProbes != 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(activeStore.machines.first?.recoveryProgress?.phase == .waiting,
+                Comment(rawValue: "Owned recovery: \(activeStore.ownedRecoveryCoordinator?.ownedScheduleEvents ?? []); starts=\(activeStore.ownedRecoveryCoordinator?.ownedStarts ?? []); stops=\(activeStore.ownedTerminalRootIDs)"))
+            let starts = activeStore.ownedRecoveryCoordinator?.ownedStarts.count ?? 0
+            #expect((1...4).contains(starts))
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedStarts.first?.2 == true)
+            #expect(activeStore.connectionGenerations[oldRoute] == generation)
+            #expect(activeStore.machines.first?.status == .connected && activeStore.machines.first?.endpoint.id == oldRoute.id)
+            #expect(activeStore.persistableProfiles == before && activeStore.ownedPendingAnswerCount == 0 && activeStore.ownedResumeRequestIDs.isEmpty)
+            #expect(activeStore.latestOperationError == nil)
+            try await Task.sleep(for: .milliseconds(1200))
+            try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
+            let stats = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
+            let opens = try #require(stats["opens"] as? Int)
+            #expect(opens >= 1 && opens <= starts)
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedStarts.count == starts)
+            #expect(stats["operations"] as? Int == 0)
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedAdmittedConnections.isEmpty == true)
+            activeStore.stop()
+            Darwin.close(old.0)
+            await stopFixture(process, input: input, directory: directory)
+        } catch {
+            store?.stop()
+            if let fd = oldSocket { Darwin.close(fd) }
+            await stopFixture(process, input: input, directory: directory)
+            throw error
         }
-        let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
-        let encoded = try #require(metadata["publicKey"] as? String)
-        let key = try #require(Data(base64Encoded: encoded))
-        let old = try listener()
-        defer { Darwin.close(old.0) }
-        let pin = try RelayMachinePin(relayURL: "wss://127.0.0.1:\(old.1)", machinePublicKey: RelayCrypto.b64(key))
-        let saved = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
-            routes: [MachineEndpoint(host: "127.0.0.1", port: old.1, relayPin: pin)], displayName: "Kept alias", machinePublicKey: RelayCrypto.b64(key))
-        let store = MachineStore(profiles: [saved], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
-        if mode == "overflow" || mode == "hello-close" { store.ownedBeforeRecoveryAdmission = { try? await Task.sleep(for: .milliseconds(250)) } }
-        defer { store.stop() }
-        let oldRoute = try #require(store.machines.first?.endpoint)
-        let ownedConnection = RemiConnection(configuration: .init(url: try #require(pin.clientURL),
-            clientVersion: "test", clientId: "test", relayPin: pin), identity: ClientIdentity(),
-            stateHandler: { _ in }, eventHandler: { _ in })
-        let lifetime = try #require(store.machines.first?.pairingLifetime)
-        // Explicit post-verification healthy-route fixture. This is not claimed
-        // as real relay acceptance; the candidate browser/socket below are real.
-        let oldAdoption = store.admitPairing(ownedConnection, endpoint: oldRoute, hints: [oldRoute],
-            hello: try fixture("hello_ack_legacy", as: HelloAckMessage.self), authority: key,
-            origin: .init(lifetime: lifetime, preference: .automatic), preference: .automatic)
-        let generation = oldAdoption.generation
-        let before = store.persistableProfiles
-        store.retryConnection(for: oldRoute)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-        while (store.machines.first?.recoveryProgress?.phase != .waiting || store.ownedRecoveryCoordinator?.ownedActiveProbes != 0), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(store.machines.first?.recoveryProgress?.phase == .waiting,
-            Comment(rawValue: "Owned recovery: \(store.ownedRecoveryCoordinator?.ownedScheduleEvents ?? []); starts=\(store.ownedRecoveryCoordinator?.ownedStarts ?? []); stops=\(store.ownedTerminalRootIDs)"))
-        let starts = store.ownedRecoveryCoordinator?.ownedStarts.count ?? 0
-        #expect((1...4).contains(starts))
-        #expect(store.ownedRecoveryCoordinator?.ownedStarts.first?.2 == true)
-        #expect(store.connectionGenerations[oldRoute] == generation)
-        #expect(store.machines.first?.status == .connected && store.machines.first?.endpoint.id == oldRoute.id)
-        #expect(store.persistableProfiles == before && store.ownedPendingAnswerCount == 0 && store.ownedResumeRequestIDs.isEmpty)
-        #expect(store.latestOperationError == nil)
-        try await Task.sleep(for: .milliseconds(1200))
-        try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
-        let stats = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
-        let opens = try #require(stats["opens"] as? Int)
-        #expect(opens >= 1 && opens <= starts)
-        #expect(store.ownedRecoveryCoordinator?.ownedStarts.count == starts)
-        #expect(stats["operations"] as? Int == 0)
-        #expect(store.ownedRecoveryCoordinator?.ownedAdmittedConnections.isEmpty == true)
+    }
+
+    private func stopFixture(_ process: Process, input: Pipe, directory: URL) async {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.terminate() }
+        await OwnedBlockingWork.waitUntilExit(process)
+        try? FileManager.default.removeItem(at: directory)
     }
 
     private func readLine(_ handle: FileHandle) async throws -> Any {
@@ -559,44 +579,49 @@ struct MachineRecoveryIntegrationTests {
             environment: ["REMI_RECOVERY_SOURCE_BIND": tail])
         hub.standardInput = input; hub.standardOutput = output; hub.standardError = FileHandle.standardError
         try hub.run()
-        defer {
-            try? input.fileHandleForWriting.close()
-            if hub.isRunning { hub.terminate() }; hub.waitUntilExit()
-            try? FileManager.default.removeItem(at: directory)
+        var store: MachineStore?
+        do {
+            let client = try JSONSerialization.data(withJSONObject: ["publicKey": identity.publicKeyBase64])
+            try input.fileHandleForWriting.write(contentsOf: client + Data([10]))
+            let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
+            let encodedKey = try #require(metadata["publicKey"] as? String)
+            let key = try #require(Data(base64Encoded: encodedKey))
+            let port = try #require(metadata["hubPort"] as? Int)
+            let endpoint = MachineEndpoint(host: tail, port: port)
+            let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
+                routes: [endpoint], connectionPreference: .tailscaleOnly, machinePublicKey: RelayCrypto.b64(key))
+            let activeStore = MachineStore(profiles: [profile], identity: identity, clientVersion: "owned-locked-recovery", clientId: "owned-locked-recovery")
+            store = activeStore
+            activeStore.start()
+            let connected = ContinuousClock.now.advanced(by: .seconds(10))
+            while (activeStore.machines.first?.status != .connected || activeStore.machines.first?.hasLoadedSessions != true), ContinuousClock.now < connected {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(activeStore.machines.first?.status == .connected && activeStore.machines.first?.hasLoadedSessions == true)
+            let active = try #require(activeStore.machines.first?.endpoint)
+            let generation = try #require(activeStore.connectionGenerations[active])
+            let socket = try #require(activeStore.ownedConnectionID(active))
+            let before = activeStore.persistableProfiles
+            activeStore.foregroundRecoveryActivated()
+            // Exercise the real debounce and coordinator, rather than only testing
+            // the target list. The active owned source hub stays reachable.
+            try await Task.sleep(for: MachineRecoverySchedule.debounce + .milliseconds(500))
+            #expect(activeStore.machines.first?.status == .connected)
+            #expect(activeStore.machines.first?.connectionPreference == .tailscaleOnly)
+            #expect(activeStore.machines.first?.routes.contains { $0.connectionLayer == .tailscale } == true)
+            #expect(activeStore.recoveryTargets().isEmpty)
+            #expect(activeStore.machines.first?.recoveryProgress == nil,
+                Comment(rawValue: activeStore.machines.first?.recoveryProgress?.message ?? "No spurious recovery warning"))
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedStarts.isEmpty == true)
+            #expect(activeStore.connectionGenerations[active] == generation && activeStore.ownedConnectionID(active) == socket)
+            #expect(activeStore.persistableProfiles == before)
+            activeStore.stop()
+            await stopFixture(hub, input: input, directory: directory)
+        } catch {
+            store?.stop()
+            await stopFixture(hub, input: input, directory: directory)
+            throw error
         }
-        let client = try JSONSerialization.data(withJSONObject: ["publicKey": identity.publicKeyBase64])
-        try input.fileHandleForWriting.write(contentsOf: client + Data([10]))
-        let metadata = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
-        let encodedKey = try #require(metadata["publicKey"] as? String)
-        let key = try #require(Data(base64Encoded: encodedKey))
-        let port = try #require(metadata["hubPort"] as? Int)
-        let endpoint = MachineEndpoint(host: tail, port: port)
-        let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
-            routes: [endpoint], connectionPreference: .tailscaleOnly, machinePublicKey: RelayCrypto.b64(key))
-        let store = MachineStore(profiles: [profile], identity: identity, clientVersion: "owned-locked-recovery", clientId: "owned-locked-recovery")
-        store.start(); defer { store.stop() }
-        let connected = ContinuousClock.now.advanced(by: .seconds(10))
-        while (store.machines.first?.status != .connected || store.machines.first?.hasLoadedSessions != true), ContinuousClock.now < connected {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(store.machines.first?.status == .connected && store.machines.first?.hasLoadedSessions == true)
-        let active = try #require(store.machines.first?.endpoint)
-        let generation = try #require(store.connectionGenerations[active])
-        let socket = try #require(store.ownedConnectionID(active))
-        let before = store.persistableProfiles
-        store.foregroundRecoveryActivated()
-        // Exercise the real debounce and coordinator, rather than only testing
-        // the target list. The active owned source hub stays reachable.
-        try await Task.sleep(for: MachineRecoverySchedule.debounce + .milliseconds(500))
-        #expect(store.machines.first?.status == .connected)
-        #expect(store.machines.first?.connectionPreference == .tailscaleOnly)
-        #expect(store.machines.first?.routes.contains { $0.connectionLayer == .tailscale } == true)
-        #expect(store.recoveryTargets().isEmpty)
-        #expect(store.machines.first?.recoveryProgress == nil,
-            Comment(rawValue: store.machines.first?.recoveryProgress?.message ?? "No spurious recovery warning"))
-        #expect(store.ownedRecoveryCoordinator?.ownedStarts.isEmpty == true)
-        #expect(store.connectionGenerations[active] == generation && store.ownedConnectionID(active) == socket)
-        #expect(store.persistableProfiles == before)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_OWNED_RECOVERY_NETWORK_TEST"] == "1",
@@ -614,72 +639,80 @@ struct MachineRecoveryIntegrationTests {
             arguments: ["tail"], environment: ["REMI_RECOVERY_SOURCE_BIND": tail])
         hub.standardInput = hubInput; hub.standardOutput = hubOutput; hub.standardError = FileHandle.standardError
         try hub.run()
-        defer {
-            try? hubInput.fileHandleForWriting.close()
-            if hub.isRunning { hub.terminate() }; hub.waitUntilExit()
-            try? FileManager.default.removeItem(at: hubDirectory)
+        var store: MachineStore?
+        var peerProcess: Process?
+        var peerInputPipe: Pipe?
+        var peerFolder: URL?
+        do {
+            let client = try JSONSerialization.data(withJSONObject: ["publicKey": identity.publicKeyBase64])
+            try hubInput.fileHandleForWriting.write(contentsOf: client + Data([10]))
+            let metadata = try #require(try await readLine(hubOutput.fileHandleForReading) as? [String: Any])
+            let encoded = try #require(metadata["publicKey"] as? String)
+            let key = try #require(Data(base64Encoded: encoded))
+            let port = try #require(metadata["hubPort"] as? Int)
+            let saved = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
+                routes: [MachineEndpoint(host: tail, port: port)], displayName: "Real owned hub", machinePublicKey: RelayCrypto.b64(key))
+            let activeStore = MachineStore(profiles: [saved], identity: identity, clientVersion: "owned-recovery", clientId: "owned-recovery")
+            store = activeStore
+            activeStore.start()
+            let connected = ContinuousClock.now.advanced(by: .seconds(10))
+            while (activeStore.machines.first?.status != .connected || activeStore.machines.first?.hasLoadedSessions != true), ContinuousClock.now < connected {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(activeStore.machines.first?.status == .connected)
+            let active = try #require(activeStore.machines.first?.endpoint)
+            #expect(active.host == tail)
+            let generation = try #require(activeStore.connectionGenerations[active])
+            let socket = try #require(activeStore.ownedConnectionID(active))
+            let before = activeStore.persistableProfiles
+            let peer = Process(), input = Pipe(), output = Pipe()
+            let peerDirectory = try OwnedRecoveryFixture.configure(peer, script: integration.appendingPathComponent("recovery-probe-peer.ts"),
+                arguments: ["wrong-key", encoded], environment: ["REMI_RECOVERY_PEER_BIND": local])
+            peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
+            try peer.run()
+            peerProcess = peer; peerInputPipe = input; peerFolder = peerDirectory
+            _ = try await readLine(output.fileHandleForReading)
+            activeStore.retryConnection(for: active)
+            let refused = ContinuousClock.now.advanced(by: .seconds(12))
+            while (activeStore.ownedRecoveryCoordinator?.ownedRefusalReasons.contains(where: { $0.contains("saved machine identity") }) != true
+                   || activeStore.machines.first?.recoveryProgress?.message.contains("saved machine identity") != true
+                   || activeStore.ownedRecoveryCoordinator?.ownedActiveProbes != 0), ContinuousClock.now < refused {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let message = activeStore.machines.first?.recoveryProgress?.message ?? "missing recovery progress"
+            #expect(message.contains("saved machine identity"), Comment(rawValue: message))
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedRefusalReasons.contains(where: { $0.contains("saved machine identity") }) == true,
+                Comment(rawValue: "Terminal probe refusals: \(activeStore.ownedRecoveryCoordinator?.ownedRefusalReasons ?? [])"))
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedStarts.allSatisfy { $0.1 == .local && $0.2 } == true)
+            #expect(activeStore.ownedRecoveryCoordinator?.ownedStarts.isEmpty == false)
+            #expect(activeStore.connectionGenerations[active] == generation && activeStore.ownedConnectionID(active) == socket)
+            #expect(activeStore.machines.first?.status == .connected && activeStore.machines.first?.endpoint.id == active.id)
+            #expect(activeStore.persistableProfiles == before)
+            let request = try #require(activeStore.ownedRequestSessions(active))
+            let receipt = ContinuousClock.now.advanced(by: .seconds(3))
+            while !activeStore.ownedSessionListReceipts.contains(request), ContinuousClock.now < receipt {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(activeStore.ownedSessionListReceipts.contains(request))
+            #expect(activeStore.connectionGenerations[active] == generation && activeStore.ownedConnectionID(active) == socket)
+            try await Task.sleep(for: .milliseconds(1200))
+            try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
+            let stats = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
+            #expect(stats["authenticationResponses"] as? Int == 0)
+            #expect(stats["operations"] as? Int == 0)
+            let opens = try #require(stats["opens"] as? Int)
+            #expect((1...4).contains(opens))
+            activeStore.stop()
+            await stopFixture(peer, input: input, directory: peerDirectory)
+            await stopFixture(hub, input: hubInput, directory: hubDirectory)
+        } catch {
+            store?.stop()
+            if let peer = peerProcess, let input = peerInputPipe, let dir = peerFolder {
+                await stopFixture(peer, input: input, directory: dir)
+            }
+            await stopFixture(hub, input: hubInput, directory: hubDirectory)
+            throw error
         }
-        let client = try JSONSerialization.data(withJSONObject: ["publicKey": identity.publicKeyBase64])
-        try hubInput.fileHandleForWriting.write(contentsOf: client + Data([10]))
-        let metadata = try #require(try await readLine(hubOutput.fileHandleForReading) as? [String: Any])
-        let encoded = try #require(metadata["publicKey"] as? String)
-        let key = try #require(Data(base64Encoded: encoded))
-        let port = try #require(metadata["hubPort"] as? Int)
-        let saved = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key),
-            routes: [MachineEndpoint(host: tail, port: port)], displayName: "Real owned hub", machinePublicKey: RelayCrypto.b64(key))
-        let store = MachineStore(profiles: [saved], identity: identity, clientVersion: "owned-recovery", clientId: "owned-recovery")
-        store.start(); defer { store.stop() }
-        let connected = ContinuousClock.now.advanced(by: .seconds(10))
-        while (store.machines.first?.status != .connected || store.machines.first?.hasLoadedSessions != true), ContinuousClock.now < connected {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(store.machines.first?.status == .connected)
-        let active = try #require(store.machines.first?.endpoint)
-        #expect(active.host == tail)
-        let generation = try #require(store.connectionGenerations[active])
-        let socket = try #require(store.ownedConnectionID(active))
-        let before = store.persistableProfiles
-        let peer = Process(), input = Pipe(), output = Pipe()
-        let peerDirectory = try OwnedRecoveryFixture.configure(peer, script: integration.appendingPathComponent("recovery-probe-peer.ts"),
-            arguments: ["wrong-key", encoded], environment: ["REMI_RECOVERY_PEER_BIND": local])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        defer {
-            try? input.fileHandleForWriting.close()
-            if peer.isRunning { peer.terminate() }; peer.waitUntilExit()
-            try? FileManager.default.removeItem(at: peerDirectory)
-        }
-        _ = try await readLine(output.fileHandleForReading)
-        store.retryConnection(for: active)
-        let refused = ContinuousClock.now.advanced(by: .seconds(12))
-        while (store.ownedRecoveryCoordinator?.ownedRefusalReasons.contains(where: { $0.contains("saved machine identity") }) != true
-               || store.machines.first?.recoveryProgress?.message.contains("saved machine identity") != true
-               || store.ownedRecoveryCoordinator?.ownedActiveProbes != 0), ContinuousClock.now < refused {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        let message = store.machines.first?.recoveryProgress?.message ?? "missing recovery progress"
-        #expect(message.contains("saved machine identity"), Comment(rawValue: message))
-        #expect(store.ownedRecoveryCoordinator?.ownedRefusalReasons.contains(where: { $0.contains("saved machine identity") }) == true,
-            Comment(rawValue: "Terminal probe refusals: \(store.ownedRecoveryCoordinator?.ownedRefusalReasons ?? [])"))
-        #expect(store.ownedRecoveryCoordinator?.ownedStarts.allSatisfy { $0.1 == .local && $0.2 } == true)
-        #expect(store.ownedRecoveryCoordinator?.ownedStarts.isEmpty == false)
-        #expect(store.connectionGenerations[active] == generation && store.ownedConnectionID(active) == socket)
-        #expect(store.machines.first?.status == .connected && store.machines.first?.endpoint.id == active.id)
-        #expect(store.persistableProfiles == before)
-        let request = try #require(store.ownedRequestSessions(active))
-        let receipt = ContinuousClock.now.advanced(by: .seconds(3))
-        while !store.ownedSessionListReceipts.contains(request), ContinuousClock.now < receipt {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(store.ownedSessionListReceipts.contains(request))
-        #expect(store.connectionGenerations[active] == generation && store.ownedConnectionID(active) == socket)
-        try await Task.sleep(for: .milliseconds(1200))
-        try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
-        let stats = try #require(try await readLine(output.fileHandleForReading) as? [String: Any])
-        #expect(stats["authenticationResponses"] as? Int == 0)
-        #expect(stats["operations"] as? Int == 0)
-        let opens = try #require(stats["opens"] as? Int)
-        #expect((1...4).contains(opens))
     }
     #endif
 }

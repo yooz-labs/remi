@@ -27,23 +27,25 @@ private final class CapturedRemovals: @unchecked Sendable {
         }
     }
 
-    @Test func validSignedCarrierStillOpensAfterCapture() throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let vector = try #require((oracle["cases"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "question" }))
-        let original = try OwnedPushContext.carrier(vector)
-        let object = try JSONSerialization.jsonObject(with: original)
-        let card = NativePushNotificationConsumer.DeliveredCard(identifier: "secure", userInfo: ["remiPush": object])
-        let captured = try #require(card.carrier)
-        #expect(try NativePushCodec.parseCarrier(captured) == NativePushCodec.parseCarrier(original))
-        let context = try OwnedPushContext(vector: vector, oracle: oracle)
-        defer { try? context.cleanup() }
-        #expect(try context.store.open(carrier: captured, now: 1_700_000_001).kind == .question)
-        let forged = try OwnedPushContext.resealed(vector, oracle: oracle,
-            payload: RelayOracle.hex(#require(vector["payloadHex"] as? String)), corruptSignature: true)
-        let forgedObject = try JSONSerialization.jsonObject(with: forged)
-        let forgedCard = NativePushNotificationConsumer.DeliveredCard(identifier: "forged", userInfo: ["remiPush": forgedObject])
-        let forgedCapture = try #require(forgedCard.carrier)
-        #expect(throws: (any Error).self) { try context.store.open(carrier: forgedCapture, now: 1_700_000_001) }
+    @Test func validSignedCarrierStillOpensAfterCapture() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let vector = try #require((oracle["cases"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "question" }))
+            let original = try OwnedPushContext.carrier(vector)
+            let object = try JSONSerialization.jsonObject(with: original)
+            let card = NativePushNotificationConsumer.DeliveredCard(identifier: "secure", userInfo: ["remiPush": object])
+            let captured = try #require(card.carrier)
+            #expect(try NativePushCodec.parseCarrier(captured) == NativePushCodec.parseCarrier(original))
+            let context = try OwnedPushContext(vector: vector, oracle: oracle)
+            defer { try? context.cleanup() }
+            #expect(try context.store.open(carrier: captured, now: 1_700_000_001).kind == .question)
+            let forged = try OwnedPushContext.resealed(vector, oracle: oracle,
+                payload: RelayOracle.hex(#require(vector["payloadHex"] as? String)), corruptSignature: true)
+            let forgedObject = try JSONSerialization.jsonObject(with: forged)
+            let forgedCard = NativePushNotificationConsumer.DeliveredCard(identifier: "forged", userInfo: ["remiPush": forgedObject])
+            let forgedCapture = try #require(forgedCard.carrier)
+            #expect(throws: (any Error).self) { try context.store.open(carrier: forgedCapture, now: 1_700_000_001) }
+        }
     }
 
     @Test func invalidDismissInputIsUnavailableWithoutReadingOrRemovingNotifications() async throws {
@@ -80,40 +82,50 @@ private final class CapturedRemovals: @unchecked Sendable {
     }
 
     @Test func mixedDeliveredScanRemovesOnlyMatchingAuthenticCard() async throws {
-        let oracle = try NativePushOracle.load("push-vectors.json")
-        let cases = try #require(oracle["cases"] as? [[String: Any]])
-        let question = try #require(cases.first(where: { $0["name"] as? String == "question" }))
-        let dismiss = try #require(cases.first(where: { $0["name"] as? String == "dismiss" }))
-        let dismissContent = try #require(dismiss["content"] as? [String: Any])
-        let collapseID = try #require(dismissContent["collapseId"] as? String)
-        let context = try OwnedPushContext(vector: question, oracle: oracle)
-        defer { try? context.cleanup() }
-        let state = try NativePushState(file: context.directory.appendingPathComponent("public.sqlite"))
-        let keys = NativePushKeyStore(service: context.service, account: context.account, accessGroup: nil)
-        func info(_ data: Data) throws -> [AnyHashable: Any] {
-            ["remiPush": try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])]
+        let context = try await OwnedBlockingWork.runKeychain {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let cases = try #require(oracle["cases"] as? [[String: Any]])
+            let question = try #require(cases.first(where: { $0["name"] as? String == "question" }))
+            return try OwnedPushContext(vector: question, oracle: oracle)
         }
-        let matching = try resealQuestion(question, oracle: oracle, collapseID: collapseID, forged: false)
-        let forged = try resealQuestion(question, oracle: oracle, collapseID: collapseID, forged: true)
-        let other = try OwnedPushContext.carrier(question)
-        let cards = [
-            NativePushNotificationConsumer.DeliveredCard(identifier: "ordinary", userInfo: [:]),
-            NativePushNotificationConsumer.DeliveredCard(identifier: "malformed", userInfo: ["remiPush": "bad"]),
-            NativePushNotificationConsumer.DeliveredCard(identifier: "matching", userInfo: try info(matching)),
-            NativePushNotificationConsumer.DeliveredCard(identifier: "forged", userInfo: try info(forged)),
-            NativePushNotificationConsumer.DeliveredCard(identifier: "other", userInfo: try info(other)),
-        ]
-        let removals = CapturedRemovals()
-        let consumer = NativePushNotificationConsumer(state: state, keys: keys, now: { 1_700_000_001 },
-            readDelivered: { callback in callback(cards) }, removeDelivered: { removals.append($0) })
-        let dismissInfo = try info(OwnedPushContext.carrier(dismiss))
-        let removedOne = await withCheckedContinuation { continuation in
-            consumer.receiveDismiss(userInfo: dismissInfo) { outcome in
-                continuation.resume(returning: outcome == .removed(1))
+        do {
+            let oracle = try NativePushOracle.load("push-vectors.json")
+            let cases = try #require(oracle["cases"] as? [[String: Any]])
+            let question = try #require(cases.first(where: { $0["name"] as? String == "question" }))
+            let dismiss = try #require(cases.first(where: { $0["name"] as? String == "dismiss" }))
+            let dismissContent = try #require(dismiss["content"] as? [String: Any])
+            let collapseID = try #require(dismissContent["collapseId"] as? String)
+            let state = try NativePushState(file: context.directory.appendingPathComponent("public.sqlite"))
+            let keys = NativePushKeyStore(service: context.service, account: context.account, accessGroup: nil)
+            func info(_ data: Data) throws -> [AnyHashable: Any] {
+                ["remiPush": try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])]
             }
+            let matching = try resealQuestion(question, oracle: oracle, collapseID: collapseID, forged: false)
+            let forged = try resealQuestion(question, oracle: oracle, collapseID: collapseID, forged: true)
+            let other = try OwnedPushContext.carrier(question)
+            let cards = [
+                NativePushNotificationConsumer.DeliveredCard(identifier: "ordinary", userInfo: [:]),
+                NativePushNotificationConsumer.DeliveredCard(identifier: "malformed", userInfo: ["remiPush": "bad"]),
+                NativePushNotificationConsumer.DeliveredCard(identifier: "matching", userInfo: try info(matching)),
+                NativePushNotificationConsumer.DeliveredCard(identifier: "forged", userInfo: try info(forged)),
+                NativePushNotificationConsumer.DeliveredCard(identifier: "other", userInfo: try info(other)),
+            ]
+            let removals = CapturedRemovals()
+            let consumer = NativePushNotificationConsumer(state: state, keys: keys, now: { 1_700_000_001 },
+                readDelivered: { callback in callback(cards) }, removeDelivered: { removals.append($0) })
+            let dismissInfo = try info(OwnedPushContext.carrier(dismiss))
+            let removedOne = await withCheckedContinuation { continuation in
+                consumer.receiveDismiss(userInfo: dismissInfo) { outcome in
+                    continuation.resume(returning: outcome == .removed(1))
+                }
+            }
+            #expect(removedOne)
+            #expect(removals.snapshot() == ["matching"])
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+        } catch {
+            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
+            throw error
         }
-        #expect(removedOne)
-        #expect(removals.snapshot() == ["matching"])
     }
 
     /// Reseal the reviewed synthetic question with the dismiss fixture's collapse ID.

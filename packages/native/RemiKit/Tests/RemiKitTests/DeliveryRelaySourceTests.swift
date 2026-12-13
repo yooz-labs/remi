@@ -114,14 +114,15 @@ struct DeliveryRelaySourceTests {
     }
 
     private nonisolated static func readLine(_ handle: FileHandle) async throws -> Data {
-        try await Task.detached {
+        let box = OwnedBlockingWork.UncheckedTransfer(handle)
+        return try await OwnedBlockingWork.runIO {
             var data = Data()
-            while data.count < 4096, let next = try handle.read(upToCount: 1), let byte = next.first {
+            while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
                 if byte == 10 { return data }
                 data.append(byte)
             }
             throw Failure.deadline("owned relay metadata")
-        }.value
+        }
     }
 }
 #endif
