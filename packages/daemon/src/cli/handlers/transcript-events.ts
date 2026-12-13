@@ -76,6 +76,8 @@ class RequesterGone extends Error {
 
 export type TranscriptHandlers = ReturnType<typeof createTranscriptHandlers>;
 
+const TRANSCRIPT_NOT_FOUND_MESSAGE = "This session's history is not available yet.";
+
 export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
   const {
     transcriptDiscovery,
@@ -91,17 +93,17 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
 
   function notFound(connectionId: UUID, sessionId: string): void {
     const current = currentOwnedSession();
-    const details: Record<string, unknown> | undefined = current
-      ? ({
-          currentSessionId: current.sessionId,
-          currentClaudeSessionId: current.claudeSessionId,
-          currentTranscriptPath: current.transcriptPath,
-        } satisfies StaleSessionErrorDetails)
-      : undefined;
-    send(
-      connectionId,
-      createError('NOT_FOUND', `Transcript for session ${sessionId} not found`, details),
-    );
+    const details: Record<string, unknown> = current
+      ? {
+          sessionId,
+          ...({
+            currentSessionId: current.sessionId,
+            currentClaudeSessionId: current.claudeSessionId,
+            currentTranscriptPath: current.transcriptPath,
+          } satisfies StaleSessionErrorDetails),
+        }
+      : { sessionId };
+    send(connectionId, createError('NOT_FOUND', TRANSCRIPT_NOT_FOUND_MESSAGE, details));
   }
 
   /**
@@ -250,7 +252,7 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
             log(`[TranscriptLoad] Subagent ${sessionId} transcript not written yet: ${subPath}`);
             send(
               connectionId,
-              createError('NOT_FOUND', `Subagent transcript not ready: ${sessionId}`),
+              createError('NOT_FOUND', TRANSCRIPT_NOT_FOUND_MESSAGE, { sessionId }),
             );
             return;
           }

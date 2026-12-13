@@ -2198,6 +2198,30 @@ public final class MachineStore {
     /// The hub sends CLOSING while it shuts down (a restart, an update).
     nonisolated static func isExpectedClosure(_ error: ErrorMessage) -> Bool { error.code == "CLOSING" }
 
+    /// Human-facing copy for daemon errors whose wire code should not be shown verbatim (#1868).
+    nonisolated static func displayMessage(for error: ErrorMessage) -> String {
+        switch error.code {
+        case "NOT_FOUND":
+            "This session's history is not available yet."
+        default:
+            error.message
+        }
+    }
+
+    /// Maps wire errors to human-facing copy while preserving wire code, id, and structured details.
+    nonisolated static func displayError(_ error: ErrorMessage) -> ErrorMessage {
+        let message = displayMessage(for: error)
+        guard message != error.message else { return error }
+        return ErrorMessage(
+            type: error.type,
+            id: error.id,
+            timestamp: error.timestamp,
+            code: error.code,
+            message: message,
+            details: error.details
+        )
+    }
+
     public func clearLatestError() {
         latestError = nil
         latestOperationError = nil
@@ -3940,7 +3964,7 @@ public final class MachineStore {
             // A hub announcing that it is closing is expected, not an error: the machine's own
             // offline row says what the person needs to know (#1603).
             if !Self.isExpectedClosure(error) {
-                latestError = error
+                latestError = Self.displayError(error)
                 latestErrorScope = (machines[index].pairingLifetime, parentByConnection[endpoint] ?? endpoint)
             }
             finishTranscriptLoadFailed(by: error, machineID: machines[index].id)
