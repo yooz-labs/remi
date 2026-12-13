@@ -696,7 +696,10 @@ public actor RemiConnection {
     private static let imageIngressQualified = false
 
     func imageBeginAuthority(for begin: ImageUploadBegin, machineKey: Data) -> ImageBeginAuthority? {
+        // A production grant also needs the secure (signed wss://) profile; only the DEBUG
+        // owned fixture, which already pins a loopback wss:// session, stands in for it.
         var qualified = Self.imageIngressQualified && PaneTransportPolicy.current.directSecureTransport
+            && configuration.secureTransport
         #if DEBUG
         qualified = qualified || ownedImageFixture
         #endif
@@ -1721,10 +1724,11 @@ public actor RemiConnection {
     }
 
     /// Errors this client raises itself when the peer breaks the protocol, as opposed to the
-    /// system reporting that the transport went away.
+    /// system reporting that the transport went away. `WireFrameError` covers a malformed
+    /// inbound image-family frame, which `handle` rethrows as-is: it rejects, never retries.
     static func isLocalProtocolViolation(_ error: any Error) -> Bool {
         error is RemiConnectionError || error is AuthenticationHandshakeError
-            || error is RelayFailure || error is DecodingError
+            || error is RelayFailure || error is DecodingError || error is WireFrameError
     }
 
     /// Only network reachability failures may activate a relay fallback. TLS trust,
