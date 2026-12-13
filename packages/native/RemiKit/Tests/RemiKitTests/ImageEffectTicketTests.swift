@@ -11,9 +11,16 @@ import Testing
     @Test func cancellationBeforeQueuedEffectForbidsInvocation() async {
         let ticket = ImageEffectTicket()
         let queued = DispatchSemaphore(value: 0)
-        let effect = Task.detached {
-            guard Self.waitForQueuedEffect(queued) else { return false }
-            return ticket.enter()
+        let effect = Task {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    guard Self.waitForQueuedEffect(queued) else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    continuation.resume(returning: ticket.enter())
+                }
+            }
         }
         #expect(ticket.retire() == .noEffect)
         queued.signal()

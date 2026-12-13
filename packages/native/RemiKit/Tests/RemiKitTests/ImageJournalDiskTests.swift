@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import RemiKit
 
-@Suite struct ImageJournalDiskTests {
+@Suite(.serialized) struct ImageJournalDiskTests {
     private let secret = Data(repeating: 0x41, count: 32)
 
     private func withStore(_ body: (URL, ImageJournalDisk) throws -> Void) throws {

@@ -1,42 +1,58 @@
 import Darwin
+import Dispatch
 import Foundation
 import Testing
 @testable import RemiKit
 
-@Suite struct ImageDirectoryLeaseTests {
-    private func withDirectory(_ body: (URL, Int32, Int32) throws -> Void) throws {
+@Suite(.serialized) struct ImageDirectoryLeaseTests {
+    private func makeDirectory() throws -> (url: URL, parent: Int32, descriptor: Int32) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-lease-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: url) }
         let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard descriptor >= 0 else { throw POSIXError(.EIO) }
-        defer { close(descriptor) }
+        guard descriptor >= 0 else { try? FileManager.default.removeItem(at: url); throw POSIXError(.EIO) }
         let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard parent >= 0 else { throw POSIXError(.EIO) }
-        defer { close(parent) }
-        try body(url, parent, descriptor)
+        guard parent >= 0 else { close(descriptor); try? FileManager.default.removeItem(at: url); throw POSIXError(.EIO) }
+        return (url, parent, descriptor)
+    }
+
+    private func withDirectory(_ body: (URL, Int32, Int32) throws -> Void) throws {
+        let dir = try makeDirectory()
+        defer { close(dir.parent); close(dir.descriptor); try? FileManager.default.removeItem(at: dir.url) }
+        try body(dir.url, dir.parent, dir.descriptor)
     }
 
     #if os(macOS)
-    @Test func lockIsExclusiveAcrossProcessesAndReleasesOnClose() throws {
-        try withDirectory { url, parent, directory in
-            var lease: ImageDirectoryLease? = try ImageDirectoryLease(parent: parent, rootName: url.lastPathComponent, directory: directory)
-            #expect(lease != nil)
-            let lockPath = url.appendingPathComponent(".image-lock").path
-            func childAcquiresLock() throws -> Bool {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-                process.arguments = ["-MFcntl=:flock", "-e", "open(my $f, '+<', $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)", lockPath]
-                try process.run()
-                process.waitUntilExit()
-                guard process.terminationReason == .exit, [0, 1].contains(process.terminationStatus) else { throw POSIXError(.EIO) }
-                return process.terminationStatus == 0
+    private static func childAcquiresLock(at lockPath: String) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+                    process.arguments = ["-MFcntl=:flock", "-e", "open(my $f, '+<', $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)", lockPath]
+                    try process.run()
+                    process.waitUntilExit()
+                    guard process.terminationReason == .exit, [0, 1].contains(process.terminationStatus) else {
+                        continuation.resume(throwing: POSIXError(.EIO))
+                        return
+                    }
+                    continuation.resume(returning: process.terminationStatus == 0)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-            #expect(try !childAcquiresLock())
-            lease = nil
-            #expect(try childAcquiresLock())
         }
+    }
+
+    @Test func lockIsExclusiveAcrossProcessesAndReleasesOnClose() async throws {
+        let dir = try makeDirectory()
+        defer { close(dir.parent); close(dir.descriptor); try? FileManager.default.removeItem(at: dir.url) }
+        var lease: ImageDirectoryLease? = try ImageDirectoryLease(parent: dir.parent, rootName: dir.url.lastPathComponent, directory: dir.descriptor)
+        #expect(lease != nil)
+        let lockPath = dir.url.appendingPathComponent(".image-lock").path
+        #expect(try !(await Self.childAcquiresLock(at: lockPath)))
+        lease = nil
+        #expect(try await Self.childAcquiresLock(at: lockPath))
     }
     #endif
 

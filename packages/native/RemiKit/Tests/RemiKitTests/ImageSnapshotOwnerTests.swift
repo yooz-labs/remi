@@ -7,7 +7,7 @@ import Testing
 #if os(macOS)
 /// Real synthetic files only. iOS data protection, provider lifetimes and the full cleanup
 /// owner are separate gates; these tests do not authorize an image transport.
-@Suite struct ImageSnapshotOwnerTests {
+@Suite(.serialized) struct ImageSnapshotOwnerTests {
     private let secret = Data(repeating: 0x41, count: 32)
 
     private func withFixture(_ bytes: Data, body: (URL, URL, Int32, ImageRecoveryJournal, ImageSnapshotOwner) throws -> Void) throws {

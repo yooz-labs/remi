@@ -6,7 +6,7 @@ import Testing
 
 /// These own only synthetic files. The caller still has to reserve and persist the slot,
 /// protect the directory, validate media and clean up any partial destination.
-@Suite struct ImageSnapshotCopyTests {
+@Suite(.serialized) struct ImageSnapshotCopyTests {
     private func withFiles(_ bytes: Data, body: (Int32, Int32, URL) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-copy-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

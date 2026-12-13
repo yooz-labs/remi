@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import Dispatch
 import Foundation
 import Security
 import Testing
@@ -36,8 +37,40 @@ private actor OwnedImageSendGate {
     func release() { released = true }
 }
 
-@MainActor @Suite(.serialized) struct ImageBeginSourceTLSTests {
+private struct ImageSourceUncheckedBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private struct PreparedImageInstallation: @unchecked Sendable {
+    let parent: URL
+    let service: String
+    let account: String
+    let installation: ImageInstallationOwner
+    let id: UUID
+}
+
+@Suite(.serialized) struct ImageBeginSourceTLSTests {
     private enum Failure: Error { case deadline }
+
+    private static func configureProcess(_ process: Process, script: URL, arguments: [String],
+                                         bunExecutable: String?) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-recovery-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let bin = directory.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        for name in ["claude", "codex"] {
+            try Data("#!/bin/sh\nexit 88\n".utf8).write(to: bin.appendingPathComponent(name))
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.appendingPathComponent(name).path)
+        }
+        let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
+            .split(separator: ":").filter { $0.hasPrefix("/") }.joined(separator: ":")
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [bunExecutable ?? "bun", script.path] + arguments
+        process.currentDirectoryURL = directory
+        process.environment = ["HOME": directory.path, "REMI_HOME": directory.appendingPathComponent("state").path,
+            "PATH": bin.path + ":" + inherited, "TMPDIR": FileManager.default.temporaryDirectory.path]
+        return directory
+    }
 
     @Test(arguments: [("fixture.png", "insert"), ("fixture.jpg", "insert"), ("fixture.png", "cancel"),
                       ("fixture.png", "stale"), ("fixture.png", "disconnect"), ("fixture.png", "timeout"),
@@ -51,7 +84,7 @@ private actor OwnedImageSendGate {
         let bytes = try Data(contentsOf: repository.appendingPathComponent("scripts/tunnel-decoder-proof/\(filename)"))
         let identity = ClientIdentity()
         let process = Process()
-        let own = try OwnedRecoveryFixture.configure(process, script: script,
+        let own = try Self.configureProcess(process, script: script,
             arguments: [identity.publicIdentity.publicKey], bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let input = Pipe(), output = Pipe()
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
@@ -80,6 +113,8 @@ private actor OwnedImageSendGate {
             #expect(!process.isRunning)
             try? errors.close()
         }
+        let writer = ImageSourceUncheckedBox(value: input.fileHandleForWriting)
+        let reader = ImageSourceUncheckedBox(value: output.fileHandleForReading)
         do {
             let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
             let port = try #require(ready["port"] as? Int)
@@ -117,7 +152,7 @@ private actor OwnedImageSendGate {
                     try await Task.sleep(for: .milliseconds(200))
                     #expect(await client.imageBeginProgress(authority: authority) == .uncertain)
                     try await client.ownedSetImageAfterSend(nil)
-                    let lost = try await stats(input: input, output: output)
+                    let lost = try await stats(writer: writer, reader: reader)
                     #expect(lost["begins"] as? Int == 1)
                     #expect(lost["chunks"] as? Int == 0)
                     #expect(installation.journal.snapshot.records.first?.exposure == .partialPossible)
@@ -138,7 +173,7 @@ private actor OwnedImageSendGate {
                     try await Task.sleep(for: .milliseconds(10))
                 }
                 guard case .staged(let stagedExpiry) = transfer.state else { throw Failure.deadline }
-                let observed = try await stats(input: input, output: output)
+                let observed = try await stats(writer: writer, reader: reader)
                 #expect(observed["begins"] as? Int == 1)
                 #expect(observed["chunks"] as? Int == (bytes.count + ImageStagingLimits.chunkBytes - 1) / ImageStagingLimits.chunkBytes)
                 #expect(observed["completes"] as? Int == 1)
@@ -156,15 +191,14 @@ private actor OwnedImageSendGate {
                     await inserting.value
                     try await client.ownedSetImageBeforeSend(nil)
                     await transfer.addToDraft()
-                    let cancelled = try await stats(input: input, output: output)
+                    let cancelled = try await stats(writer: writer, reader: reader)
                     #expect(cancelled["insertions"] as? Int == 0)
                     #expect(cancelled["outputBytes"] as? Int == 0)
                     #expect(installation.journal.snapshot.records.first?.exposure == .insertionUncertain(expiry: stagedExpiry))
                     return
                 }
                 if mode == "stale" {
-                    try input.fileHandleForWriting.write(contentsOf: Data("rotate-binding\n".utf8))
-                    let rotated = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
+                    let rotated = try await Self.sendControl("rotate-binding\n", writer: writer, reader: reader)
                     #expect(rotated["rotated"] as? Bool == true)
                     await transfer.addToDraft()
                     try await until {
@@ -174,7 +208,7 @@ private actor OwnedImageSendGate {
                     }
                     #expect(transfer.state == .insertionRefused(.bindingChanged, expiry: stagedExpiry))
                     await transfer.addToDraft()
-                    let refused = try await stats(input: input, output: output)
+                    let refused = try await stats(writer: writer, reader: reader)
                     #expect(refused["insertions"] as? Int == 1)
                     #expect(refused["outputBytes"] as? Int == 0)
                     #expect(installation.journal.snapshot.records.first?.exposure == .insertionRefusedAwaitingOrigin(expiry: stagedExpiry))
@@ -185,15 +219,14 @@ private actor OwnedImageSendGate {
                     await transfer.addToDraft()
                     #expect(transfer.state == .insertionUncertain(expiry: stagedExpiry))
                     await transfer.addToDraft()
-                    let disconnected = try await stats(input: input, output: output)
+                    let disconnected = try await stats(writer: writer, reader: reader)
                     #expect(disconnected["insertions"] as? Int == 0)
                     #expect(disconnected["outputBytes"] as? Int == 0)
                     #expect(installation.journal.snapshot.records.first?.exposure == .insertionUncertain(expiry: stagedExpiry))
                     return
                 }
                 if mode == "timeout" {
-                    try input.fileHandleForWriting.write(contentsOf: Data("drop-insertion-result\n".utf8))
-                    let armed = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
+                    let armed = try await Self.sendControl("drop-insertion-result\n", writer: writer, reader: reader)
                     #expect(armed["dropArmed"] as? Bool == true)
                     await transfer.addToDraft()
                     let timeout = ContinuousClock.now.advanced(by: .seconds(20))
@@ -204,7 +237,7 @@ private actor OwnedImageSendGate {
                     }
                     #expect(transfer.state == .insertionUncertain(expiry: stagedExpiry))
                     await transfer.addToDraft()
-                    let lost = try await stats(input: input, output: output)
+                    let lost = try await stats(writer: writer, reader: reader)
                     #expect(lost["insertions"] as? Int == 1)
                     #expect(lost["referenceOnly"] as? Bool == true)
                     #expect(lost["containsNewline"] as? Bool == false)
@@ -240,14 +273,14 @@ private actor OwnedImageSendGate {
                     try await Task.sleep(for: .milliseconds(10))
                 }
                 guard case .inserted(let expiry) = transfer.state else { throw Failure.deadline }
-                try await until { try await stats(input: input, output: output)["referenceOnly"] as? Bool == true }
-                let inserted = try await stats(input: input, output: output)
+                try await until { try await stats(writer: writer, reader: reader)["referenceOnly"] as? Bool == true }
+                let inserted = try await stats(writer: writer, reader: reader)
                 #expect(inserted["insertions"] as? Int == 1)
                 #expect(inserted["referenceOnly"] as? Bool == true)
                 #expect(inserted["containsNewline"] as? Bool == false)
                 let outputBytes = try #require(inserted["outputBytes"] as? Int)
                 await transfer.addToDraft() // An explicit second tap must not replay the effect.
-                let repeated = try await stats(input: input, output: output)
+                let repeated = try await stats(writer: writer, reader: reader)
                 #expect(repeated["insertions"] as? Int == 1)
                 #expect(repeated["outputBytes"] as? Int == outputBytes)
                 #expect(installation.journal.snapshot.records.first?.exposure == .insertionConfirmed(expiry: expiry))
@@ -265,7 +298,7 @@ private actor OwnedImageSendGate {
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let identity = ClientIdentity()
         let process = Process()
-        let own = try OwnedRecoveryFixture.configure(process, script: script,
+        let own = try Self.configureProcess(process, script: script,
             arguments: ["image-tls", identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let input = Pipe(), output = Pipe()
@@ -295,6 +328,8 @@ private actor OwnedImageSendGate {
             #expect(!process.isRunning)
             try? errors.close()
         }
+        let writer = ImageSourceUncheckedBox(value: input.fileHandleForWriting)
+        let reader = ImageSourceUncheckedBox(value: output.fileHandleForReading)
         do {
             let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
             let port = try #require(ready["port"] as? Int)
@@ -335,7 +370,7 @@ private actor OwnedImageSendGate {
             #expect(cancelledTicket.retire() == .noEffect)
             await cancelGate.release()
             #expect(await cancelled.value == .notInvoked)
-            #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
+            #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
 
             let replaceGate = OwnedImageSendGate()
             try await client.ownedSetImageBeforeSend { try await replaceGate.hold() }
@@ -350,12 +385,12 @@ private actor OwnedImageSendGate {
             }
             await replaceGate.release()
             #expect(await stale.value == .notInvoked)
-            #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
+            #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
             try await client.ownedSetImageBeforeSend(nil)
 
             // Cancellation after the durable partial boundary and before socket entry: nothing
             // is sent, and the state names the local cleanup the record still needs.
-            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
+            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey, abandonAfter: true) { installation, record in
                 let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
                                                        begin: begin, machineKey: machineKey, now: 0)
                 let entryGate = OwnedImageSendGate()
@@ -370,13 +405,12 @@ private actor OwnedImageSendGate {
                 await sending.value
                 #expect(transfer.state == .notInvokedCleanupPending)
                 try await client.ownedSetImageBeforeSend(nil)
-                #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
-                try installation.snapshots.abandon(id: record, confirmed: true)
+                #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
             }
 
             // Real source server, real WSS and the composed storage owner; only a begin frame
             // is exercised. No image bytes or Claude insertion are asserted by this fixture.
-            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
+            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey, abandonAfter: true) { installation, record in
                 let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
                                                        begin: begin, machineKey: machineKey, now: 0)
                 let returnGate = OwnedImageSendGate()
@@ -392,10 +426,9 @@ private actor OwnedImageSendGate {
                 await sending.value
                 #expect(transfer.state == .refused(.unavailable, remoteCleanupUnconfirmed: true))
                 await transfer.begin() // Refusal is never automatically replayed.
-                try await until { try await stats(input: input, output: output)["images"] as? Int == 1 }
-                #expect(try await stats(input: input, output: output)["images"] as? Int == 1)
+                try await until { try await stats(writer: writer, reader: reader)["images"] as? Int == 1 }
+                #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 1)
                 #expect(installation.journal.snapshot.records.first?.exposure == .partialPossible)
-                try installation.snapshots.abandon(id: record, confirmed: true)
             }
             await stop()
         } catch {
@@ -412,7 +445,7 @@ private actor OwnedImageSendGate {
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let identity = ClientIdentity()
         let process = Process()
-        let own = try OwnedRecoveryFixture.configure(process, script: script,
+        let own = try Self.configureProcess(process, script: script,
             arguments: ["image-tls", identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let input = Pipe(), output = Pipe()
@@ -442,6 +475,8 @@ private actor OwnedImageSendGate {
             #expect(!process.isRunning)
             try? errors.close()
         }
+        let writer = ImageSourceUncheckedBox(value: input.fileHandleForWriting)
+        let reader = ImageSourceUncheckedBox(value: output.fileHandleForReading)
         do {
             let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
             let port = try #require(ready["port"] as? Int)
@@ -476,15 +511,14 @@ private actor OwnedImageSendGate {
             let begin = ImageUploadBegin(header: header, binding: binding, mediaType: .png, byteLength: payload.count,
                                          digest: WireGuards.encodeBase64URL(Data(SHA256.hash(data: payload))))
             #expect(await client.imageBeginAuthority(for: begin, machineKey: machineKey) == nil)
-            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey) { installation, record in
+            try await withPreparedInstallation(payload: payload, begin: begin, machineKey: machineKey, abandonAfter: true) { installation, record in
                 let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
                                                        begin: begin, machineKey: machineKey, now: 0)
                 await transfer.begin()
                 #expect(transfer.state == .unavailable)
                 #expect(installation.journal.snapshot.records.first?.exposure == .prepared)
-                try installation.snapshots.abandon(id: record, confirmed: true)
             }
-            #expect(try await stats(input: input, output: output)["images"] as? Int == 0)
+            #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
             await stop()
         } catch {
             print("Owned production-gate fixture failed; inspect \(log.path)")
@@ -493,23 +527,40 @@ private actor OwnedImageSendGate {
         }
     }
 
-    private func stats(input: Pipe, output: Pipe) async throws -> [String: Any] {
-        try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
-        return try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
+    private func stats(writer: ImageSourceUncheckedBox<FileHandle>,
+                       reader: ImageSourceUncheckedBox<FileHandle>) async throws -> [String: Any] {
+        try await Self.sendControl("stats\n", writer: writer, reader: reader)
     }
 
-    private nonisolated static func readLine(_ handle: FileHandle) async throws -> Data {
-        try await Task.detached {
-            var data = Data()
-            while data.count < 4096, let part = try handle.read(upToCount: 1), let byte = part.first {
-                if byte == 10 { return data }
-                data.append(byte)
+    private static func sendControl(_ command: String, writer: ImageSourceUncheckedBox<FileHandle>,
+                                    reader: ImageSourceUncheckedBox<FileHandle>) async throws -> [String: Any] {
+        try writer.value.write(contentsOf: Data(command.utf8))
+        return try #require(JSONSerialization.jsonObject(with: await Self.readLine(reader.value)) as? [String: Any])
+    }
+
+    private static func readLine(_ handle: FileHandle) async throws -> Data {
+        let box = ImageSourceUncheckedBox(value: handle)
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    var data = Data()
+                    while data.count < 4096, let part = try box.value.read(upToCount: 1), let byte = part.first {
+                        if byte == 10 {
+                            continuation.resume(returning: data)
+                            return
+                        }
+                        data.append(byte)
+                    }
+                    continuation.resume(throwing: Failure.deadline)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-            throw Failure.deadline
-        }.value
+        }
     }
 
-    private func until(_ condition: () async throws -> Bool) async throws {
+    private func until(isolation: isolated (any Actor)? = #isolation,
+                       _ condition: () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while ContinuousClock.now < deadline {
             if try await condition() { return }
@@ -518,50 +569,93 @@ private actor OwnedImageSendGate {
         throw Failure.deadline
     }
 
+    private static func keychainQuery(service: String, account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
     private func withPreparedInstallation(payload: Data, begin: ImageUploadBegin, machineKey: Data,
+                                          abandonAfter: Bool = false,
                                           _ body: @MainActor (ImageInstallationOwner, UUID) async throws -> Void) async throws {
-        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-tls-\(UUID().uuidString)")
-        let root = parent.appendingPathComponent("images")
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: parent) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        let rootFD = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard parentFD >= 0, rootFD >= 0 else { throw POSIXError(.EIO) }
-        defer { close(parentFD); close(rootFD) }
-        let service = "live.yooz.remi.tests.image-tls.\(UUID().uuidString)", account = UUID().uuidString
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
-        defer {
-            let status = SecItemDelete(query as CFDictionary)
-            #expect(status == errSecSuccess || status == errSecItemNotFound)
+        let prepared: PreparedImageInstallation = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let parent = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-tls-\(UUID().uuidString)")
+                let root = parent.appendingPathComponent("images")
+                let service = "live.yooz.remi.tests.image-tls.\(UUID().uuidString)"
+                let account = UUID().uuidString
+                let query = Self.keychainQuery(service: service, account: account)
+                do {
+                    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                    let rootFD = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                    guard parentFD >= 0, rootFD >= 0 else {
+                        if parentFD >= 0 { close(parentFD) }
+                        if rootFD >= 0 { close(rootFD) }
+                        throw POSIXError(.EIO)
+                    }
+                    defer { close(parentFD); close(rootFD) }
+                    let system = NativeKeychainOperations.system
+                    func redirected(_ input: CFDictionary) -> CFDictionary {
+                        var values = input as! [String: Any]
+                        values.removeValue(forKey: kSecAttrAccessGroup as String)
+                        values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
+                        return values as CFDictionary
+                    }
+                    let operations = NativeKeychainOperations(copyMatching: { system.copyMatching(redirected($0), $1) },
+                        add: { system.add(redirected($0), $1) }, update: { system.update(redirected($0), $1) })
+                    let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
+                    let keys = ImageInstallationKeyStore(lease: lease, accessGroup: "owned", service: service,
+                                                         account: account, operations: operations)
+                    let installation = try ImageInstallationOwner.open(lease: lease, keys: keys)
+                    let selected = parent.appendingPathComponent("synthetic")
+                    try payload.write(to: selected)
+                    let source = open(selected.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                    guard source >= 0 else { throw POSIXError(.EIO) }
+                    defer { close(source) }
+                    let id = try installation.journal.reserveCopy()
+                    let copy = try installation.snapshots.capture(id: id, source: source)
+                    guard let key = try keys.load() else { throw Failure.deadline }
+                    let fingerprint = try ImageRecoveryFingerprint.make(secret: key.secret, machineKey: machineKey,
+                        sessionID: begin.header.sessionId, binding: begin.binding, imageDigest: copy.digest)
+                    try installation.journal.finishCopy(id, fingerprint: fingerprint)
+                    continuation.resume(returning: PreparedImageInstallation(
+                        parent: parent, service: service, account: account, installation: installation, id: id))
+                } catch {
+                    _ = SecItemDelete(query as CFDictionary)
+                    try? FileManager.default.removeItem(at: parent)
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        let system = NativeKeychainOperations.system
-        func redirected(_ input: CFDictionary) -> CFDictionary {
-            var values = input as! [String: Any]
-            values.removeValue(forKey: kSecAttrAccessGroup as String)
-            values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-            return values as CFDictionary
+
+        var bodyError: (any Error)?
+        do {
+            try await { @MainActor in
+                try await body(prepared.installation, prepared.id)
+            }()
+        } catch {
+            bodyError = error
         }
-        let operations = NativeKeychainOperations(copyMatching: { system.copyMatching(redirected($0), $1) },
-            add: { system.add(redirected($0), $1) }, update: { system.update(redirected($0), $1) })
-        let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
-        let keys = ImageInstallationKeyStore(lease: lease, accessGroup: "owned", service: service,
-                                             account: account, operations: operations)
-        let installation = try ImageInstallationOwner.open(lease: lease, keys: keys)
-        let selected = parent.appendingPathComponent("synthetic")
-        try payload.write(to: selected)
-        let source = open(selected.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-        guard source >= 0 else { throw POSIXError(.EIO) }
-        defer { close(source) }
-        let id = try installation.journal.reserveCopy()
-        let copy = try installation.snapshots.capture(id: id, source: source)
-        let loaded = try keys.load()
-        let key = try #require(loaded)
-        let fingerprint = try ImageRecoveryFingerprint.make(secret: key.secret, machineKey: machineKey,
-            sessionID: begin.header.sessionId, binding: begin.binding, imageDigest: copy.digest)
-        try installation.journal.finishCopy(id, fingerprint: fingerprint)
-        try await body(installation, id)
+
+        let shouldAbandon = abandonAfter && bodyError == nil
+        let cleanup: (status: OSStatus, error: (any Error)?) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var abandonError: (any Error)?
+                if shouldAbandon {
+                    do { try prepared.installation.snapshots.abandon(id: prepared.id, confirmed: true) }
+                    catch { abandonError = error }
+                }
+                let query = Self.keychainQuery(service: prepared.service, account: prepared.account)
+                let status = SecItemDelete(query as CFDictionary)
+                try? FileManager.default.removeItem(at: prepared.parent)
+                continuation.resume(returning: (status, abandonError))
+            }
+        }
+        #expect(cleanup.status == errSecSuccess || cleanup.status == errSecItemNotFound)
+        if let bodyError { throw bodyError }
+        if let abandonError = cleanup.error { throw abandonError }
     }
 }
 #endif
