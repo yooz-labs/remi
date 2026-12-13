@@ -66,6 +66,8 @@ export interface AgyLaunchDeps {
     reason: 'answered' | 'cancelled',
     resolvedBy?: ResolvedBy,
   ) => void;
+  /** Fed every chunk forwarded to the wrapper's local terminal (#932). */
+  readonly observeLocalPtyOutput?: (data: Uint8Array) => void;
   readonly log: (message: string) => void;
   readonly turnEvents?: TurnEventSink;
   readonly runtime?: { readonly envPrefix: string; readonly executable: string };
@@ -443,13 +445,16 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      ...(deps.observeLocalPtyOutput !== undefined
+        ? { observeLocalPtyOutput: deps.observeLocalPtyOutput }
+        : {}),
     },
     {
       sessionId,
       workingDirectory: checked.directory,
       extraArgs: checked.args,
       passThrough: ctx.passThrough,
-      reservedRows: 0,
+      reservedRows: ctx.reservedRows,
       launch: {
         command: deps.command ?? 'agy',
         childEnv: deps.completeEnv ? deps.env() : {},
