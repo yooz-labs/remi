@@ -24,6 +24,7 @@ import { resolveDaemonWsTarget } from './daemon-target.ts';
 import { DetachScanner } from './detach-scanner.ts';
 import { PtyQuiescenceGate } from './pty-quiescence-gate.ts';
 import { StatusBar, childRows } from './status-bar.ts';
+import { createTtyRawOutput } from './tty-raw-output.ts';
 
 export interface AttachClientOptions {
   host: string;
@@ -78,6 +79,17 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
   let ws: WebSocket;
   let attachedSessionId: UUID | null = null;
   let rawModeSet = false;
+  const rawOutput = createTtyRawOutput({ fd: outputFd });
+  let rawOutputRestoreFailed = false;
+  let exitListenerAttached = false;
+  const onProcessExit = (): void => {
+    rawOutput.restore();
+  };
+  function restoreRawOutput(): void {
+    if (!rawOutput.restore()) {
+      rawOutputRestoreFailed = true;
+    }
+  }
   let detachScannerInstance: DetachScanner | null = null;
   let stdinListener: ((data: Buffer) => void) | null = null;
   let resizeListener: (() => void) | null = null;
@@ -153,6 +165,17 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
     if (resizeNudgeTimer) {
       clearTimeout(resizeNudgeTimer);
       resizeNudgeTimer = null;
+    }
+    if (exitListenerAttached) {
+      exitListenerAttached = false;
+      process.removeListener('exit', onProcessExit);
+    }
+    restoreRawOutput();
+    if (rawOutputRestoreFailed) {
+      rawOutputRestoreFailed = false;
+      process.stderr.write(
+        "[remi] warning: failed to restore terminal output processing (run 'reset' to fix)\n",
+      );
     }
     // Print a newline after detach so the user's shell prompt starts clean
     if (attachedSessionId) {
@@ -419,7 +442,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
         }
       },
       error: (m) => {
-        writeOutput(`\n[error: ${m.code} - ${m.message}]\n`);
+        writeOutput(`\r\n[error: ${m.code} - ${m.message}]\r\n`);
       },
       // Suppressed; raw PTY output already provides the full terminal view.
       // Already-explicit no-ops in the pre-#898 switch (same behavior here).
@@ -545,6 +568,11 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           process.stdin.setRawMode(true);
           rawModeSet = true;
         }
+        if (!exitListenerAttached) {
+          exitListenerAttached = true;
+          process.on('exit', onProcessExit);
+        }
+        rawOutput.enter();
         process.stdin.resume();
 
         // Use DetachScanner for Ctrl+B d detection (supports both standard
@@ -558,10 +586,12 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
               sendMessage(createDetachSession(attachedSessionId));
               detachPending = true;
               detachAckTimer = setTimeout(() => {
+                restoreRawOutput();
                 process.stderr.write('[detached]\n');
                 finish({ exitCode: 0, reason: 'detached' });
               }, 500);
             } else {
+              restoreRawOutput();
               process.stderr.write('[detached]\n');
               finish({ exitCode: 0, reason: 'detached' });
             }
@@ -607,7 +637,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           rawPtyTimer = null;
           if (!receivedRawPty && !resolved) {
             process.stderr.write(
-              '[remi] warning: no raw PTY output received; session may not be producing terminal data\n',
+              '\r\n[remi] warning: no raw PTY output received; session may not be producing terminal data\r\n',
             );
           }
         }, 3000);
@@ -626,18 +656,21 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           clearTimeout(detachAckTimer);
           detachAckTimer = null;
         }
+        restoreRawOutput();
         process.stderr.write('[detached]\n');
         finish({ exitCode: 0, reason: 'detached' });
         return;
       }
 
       if (msg.type === 'error' && msg.code === 'SESSION_ENDED') {
+        restoreRawOutput();
         writeOutput('\n[session ended]\n');
         finish({ exitCode: 0, reason: 'session_ended' });
         return;
       }
 
       if (msg.type === 'error' && msg.code === 'SESSION_BUSY') {
+        restoreRawOutput();
         writeOutput(`\n${msg.message}\n`);
         finish({ exitCode: 1, reason: 'error' });
         return;
@@ -686,6 +719,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       clearTimeout(connectionTimer);
       if (!resolved) {
         if (attachedSessionId) {
+          restoreRawOutput();
           writeOutput('\n[connection lost]\n');
         }
         finish({ exitCode: 1, reason: 'connection_closed' });

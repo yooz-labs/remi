@@ -12,6 +12,9 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   type SuspendHandlerController,
   installSuspendHandler,
@@ -305,6 +308,101 @@ describe('installSuspendHandler', () => {
       expect(received).toBe(1);
     } finally {
       process.removeListener('SIGTSTP', noop);
+    }
+  });
+
+  test('SIGTSTP restores OPOST before SIGSTOP and SIGCONT re-disables OPOST on a real PTY', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-suspend-opost-'));
+    const resultPath = path.join(dir, 'result.json');
+    const suspendMod = path.resolve(import.meta.dir, '../../src/cli/suspend-handler.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+    const script = `
+      import * as fs from 'node:fs';
+      import { installSuspendHandler } from ${JSON.stringify(suspendMod)};
+      import { createTtyRawOutput, parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+      function readOpost(): boolean | null {
+        const res = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        return parseOpostEnabled(Buffer.from(res.stdout).toString('utf8'));
+      }
+
+      const rawOutput = createTtyRawOutput({ fd: 1 });
+      process.stdin.setRawMode(true);
+      const enteredInitial = rawOutput.enter();
+      const opostInitial = readOpost();
+      fs.writeSync(1, 'BEFORE_STOP\\n');
+
+      let opostAtSigstop: boolean | null = null;
+      const ctl = installSuspendHandler({
+        rawOutput,
+        kill: (_pid, sig) => {
+          if (sig === 'SIGSTOP') {
+            opostAtSigstop = readOpost();
+          }
+        },
+      });
+
+      process.kill(process.pid, 'SIGTSTP');
+      await new Promise((r) => setTimeout(r, 40));
+      const opostWhileStopped = readOpost();
+
+      process.kill(process.pid, 'SIGCONT');
+      await new Promise((r) => setTimeout(r, 40));
+      const opostAfterCont = readOpost();
+      fs.writeSync(1, 'AFTER_CONT\\n');
+
+      ctl.dispose();
+      rawOutput.restore();
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      const opostFinal = readOpost();
+
+      fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+        enteredInitial,
+        opostInitial,
+        opostAtSigstop,
+        opostWhileStopped,
+        opostAfterCont,
+        opostFinal,
+      }));
+    `;
+
+    const chunks: Buffer[] = [];
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+      terminal: {
+        cols: 80,
+        rows: 24,
+        data(_term, chunk) {
+          chunks.push(Buffer.from(chunk));
+        },
+      },
+    });
+    try {
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+      expect(result).toEqual({
+        enteredInitial: true,
+        opostInitial: false,
+        opostAtSigstop: true,
+        opostWhileStopped: true,
+        opostAfterCont: false,
+        opostFinal: true,
+      });
+      const text = Buffer.concat(chunks).toString('latin1');
+      expect(text).toContain('BEFORE_STOP\n');
+      expect(text).toContain('AFTER_CONT\n');
+      expect(text).toContain("remi: suspended. To resume, run 'fg'");
+      expect(text).toContain('\r\n');
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

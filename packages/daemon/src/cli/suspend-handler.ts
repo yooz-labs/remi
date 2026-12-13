@@ -35,6 +35,7 @@
 
 import { errorToString } from '@remi/shared';
 import { log, logError } from './logger.ts';
+import type { TtyRawOutput } from './tty-raw-output.ts';
 
 export interface SuspendHandlerOptions {
   /**
@@ -60,6 +61,12 @@ export interface SuspendHandlerOptions {
    * Defaults to `process.stderr.write`.
    */
   readonly writeStderr?: (msg: string) => void;
+  /**
+   * Optional outer-PTY raw-output controller (#1885). When provided, `OPOST`
+   * is restored before `SIGSTOP` and re-disabled after `setRawMode(true)` on
+   * `SIGCONT`.
+   */
+  readonly rawOutput?: TtyRawOutput;
 }
 
 export interface SuspendHandlerController {
@@ -128,6 +135,7 @@ export function installSuspendHandler(
         ok = false;
       }
     }
+    options.rawOutput?.restore();
     try {
       process.stdin.pause();
     } catch (err) {
@@ -151,6 +159,9 @@ export function installSuspendHandler(
         onError(err);
         result.rawMode = false;
       }
+    }
+    if (result.rawMode) {
+      options.rawOutput?.enter();
     }
     try {
       process.stdin.resume();
