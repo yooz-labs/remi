@@ -8,7 +8,9 @@ import {
   verify,
 } from 'node:crypto';
 import { renameSync, writeFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle();
 
 const mode = process.argv[2];
 const statsPath = process.argv[3];
@@ -218,7 +220,16 @@ const child2Server = listener('child2');
 const reserved = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('owned') });
 const closedPort = reserved.port;
 reserved.stop(true);
-const deadline = setTimeout(() => process.exit(1), 30_000);
+const deadline = setTimeout(() => {
+  void lifecycle.cleanup().then(() => process.exit(1));
+}, 30_000);
+deadline.unref();
+lifecycle.addCleanup(() => {
+  root.stop(true);
+  root2.stop(true);
+  childServer.stop(true);
+  child2Server.stop(true);
+});
 process.stdout.write(
   `${JSON.stringify({
     rootPort: root.port,
@@ -233,7 +244,7 @@ process.stdout.write(
   })}\n`,
 );
 try {
-  for await (const line of createInterface({ input: process.stdin })) {
+  for await (const line of lifecycle.lines) {
     if (line === 'release') for (const challenge of heldChallenges.splice(0)) challenge();
     if (line === 'release-root') for (const hello of heldRootHellos.splice(0)) hello();
     if (line === 'switch-legacy' || line === 'switch-valid' || line === 'switch-wrong') {
@@ -245,8 +256,6 @@ try {
   }
 } finally {
   clearTimeout(deadline);
-  root.stop(true);
-  root2.stop(true);
-  childServer.stop(true);
-  child2Server.stop(true);
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }

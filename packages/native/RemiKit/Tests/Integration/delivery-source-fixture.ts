@@ -2,7 +2,6 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { createError, createHelloAck, createSessionListResponse, generateId } from '@remi/shared';
 import { MessageAPI } from '../../../../daemon/src/api/message-api';
 import { Authenticator } from '../../../../daemon/src/auth/authenticator';
@@ -16,6 +15,9 @@ import { SessionRegistry } from '../../../../daemon/src/session/session-registry
 import { SessionRegistryFile } from '../../../../daemon/src/session/session-registry-file';
 import { SessionStore } from '../../../../daemon/src/session/session-store';
 import { TranscriptDiscovery } from '../../../../daemon/src/transcript/transcript-discovery';
+import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle();
 
 const mode = process.argv[2];
 const publicKey = process.argv[3];
@@ -31,7 +33,7 @@ const identity = await trust.unlock();
 const sessionId = generateId();
 const registry = new SessionRegistry(
   {},
-  { onSessionClosed: (session) => lifecycle?.resolveStopOnClose(session) },
+  { onSessionClosed: (session) => sessionLifecycle?.resolveStopOnClose(session) },
 );
 let prompt = false;
 let inputs = 0;
@@ -55,8 +57,6 @@ const pty = new PTYSession(
     },
   },
 );
-await pty.start();
-registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
 const binding = new SessionBindingStore(new SessionStore(join(directory, 'sessions.json')));
 const handlers = createInputHandlers({
   sessionRegistry: registry,
@@ -88,7 +88,7 @@ const server = new WebSocketServer(
       inputs++;
       await handlers.onUserInput(...args);
     },
-    onKillSessionRequest: (...args) => lifecycle?.onKillSessionRequest(...args),
+    onKillSessionRequest: (...args) => sessionLifecycle?.onKillSessionRequest(...args),
     onTranscriptLoadRequest(id, session) {
       server.sendTo(
         id,
@@ -97,7 +97,7 @@ const server = new WebSocketServer(
     },
   },
 );
-const lifecycle = createSessionHandlers({
+const sessionLifecycle = createSessionHandlers({
   sessionRegistry: registry,
   bindingStore: binding,
   transcriptDiscovery: new TranscriptDiscovery({
@@ -113,12 +113,28 @@ const lifecycle = createSessionHandlers({
     server.sendTo(id, message);
   },
 });
-await server.start();
-process.stdout.write(`${JSON.stringify({ port: server.port, sessionId })}\n`);
-for await (const line of createInterface({ input: process.stdin })) {
-  if (line === 'stats') process.stdout.write(`${JSON.stringify({ inputs, outputBytes })}\n`);
-  if (line === 'stop') break;
+lifecycle.addCleanup(async () => {
+  await server.stop();
+  const pid = pty.childPid;
+  await registry.shutdown();
+  if (pid) {
+    await reapRemiHomeProcesses(undefined, {
+      extraPids: [pid],
+      allowedCommandSubstrings: ['/bin/cat'],
+    });
+  }
+});
+try {
+  await pty.start();
+  registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
+  await server.start();
+  process.stdout.write(`${JSON.stringify({ port: server.port, sessionId })}\n`);
+  for await (const line of lifecycle.lines) {
+    if (line === 'stats') process.stdout.write(`${JSON.stringify({ inputs, outputBytes })}\n`);
+    if (line === 'stop') break;
+  }
+} finally {
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }
-await server.stop();
-await registry.shutdown();
 // The owned profile and logs are deliberately retained for review; no user state is read.

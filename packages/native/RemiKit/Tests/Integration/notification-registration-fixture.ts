@@ -5,9 +5,10 @@ import { createServer } from 'node:https';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import type { Duplex } from 'node:stream';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
+const lifecycle = createFixtureLifecycle();
 const root = resolve(process.argv[2] ?? '');
 const { resumedHub } = await import(`${root}/packages/daemon/tests/remote/hub-relay-fixture.ts`);
 const { WebSocketServer } = await import(`${root}/packages/daemon/src/server/websocket-server.ts`);
@@ -22,6 +23,7 @@ const { createHelloAck, createNotificationHostResponse, relayV2 } = await import
   `${root}/packages/shared/src/index.ts`
 );
 const own = mkdtempSync(join(tmpdir(), 'remi-native-notifications-'));
+lifecycle.addCleanup(() => rmSync(own, { recursive: true, force: true }));
 const { RelayDeviceStore } = await import(
   `${root}/packages/daemon/src/remote/relay-device-store.ts`
 );
@@ -186,14 +188,19 @@ const service = new NotificationHostService({
 });
 await direct.start();
 out({ kind: 'ready', directPort: direct.port, machineKey: machine.publicKeyRaw, relayUrl, ca });
-const lines = createInterface({ input: process.stdin });
-const terminate = () => lines.close();
-process.on('SIGTERM', terminate);
+lifecycle.addCleanup(async () => {
+  releaseEnable?.();
+  await direct.stop();
+  for (const socket of tunnels) socket.destroy();
+  await new Promise<void>((yes) => gateway.close(() => yes()));
+  await Promise.race([hub.cleanup(), Bun.sleep(10000)]);
+});
 const deadline = setTimeout(() => {
-  lines.close();
+  void lifecycle.cleanup().then(() => process.exit(1));
 }, 60_000);
+deadline.unref();
 try {
-  for await (const line of lines) {
+  for await (const line of lifecycle.lines) {
     const message = JSON.parse(line);
     if (message.kind === 'authorize') {
       await hub.trust.addAuthorizedKey(message.publicKey, 'owned Swift device');
@@ -293,13 +300,7 @@ try {
     } else if (message.kind === 'stop') break;
   }
 } finally {
-  process.off('SIGTERM', terminate);
   clearTimeout(deadline);
-  lines.close();
-  releaseEnable?.();
-  await direct.stop();
-  for (const socket of tunnels) socket.destroy();
-  await new Promise<void>((yes) => gateway.close(() => yes()));
-  await hub.cleanup();
-  rmSync(own, { recursive: true, force: true });
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }

@@ -1,5 +1,8 @@
 /** Adversarial wire peer, not a daemon substitute. Exercises the real Swift socket/handshake. */
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle();
 
 const mode = process.argv[2];
 const trusted = generateKeyPairSync('ed25519');
@@ -78,8 +81,13 @@ const server = Bun.serve({
     },
   },
 });
-process.stdout.write(
-  `${JSON.stringify({ port: server.port, machineID: digest(trusted.publicKey).slice(0, 32) })}\n`,
-);
-for await (const _ of Bun.stdin.stream()) break;
-server.stop(true);
+lifecycle.addCleanup(() => server.stop(true));
+try {
+  process.stdout.write(
+    `${JSON.stringify({ port: server.port, machineID: digest(trusted.publicKey).slice(0, 32) })}\n`,
+  );
+  for await (const _ of lifecycle.lines) break;
+} finally {
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
+}
