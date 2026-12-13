@@ -395,9 +395,18 @@ describe('CodexHarness', () => {
       expect(codexResumeCommand('/work', "it's")).toBe("cd /work && remi codex resume 'it'\\''s'");
     });
 
-    test('the notice for the user names the minimum version and what is lost', () => {
+    test('the notice for the user names the minimum version, what is lost, and any findings', () => {
       expect(olderRemiNotice()).toContain(IDENTITY_SHIM_MIN_VERSION);
       expect(olderRemiNotice()).toContain('erases');
+      const withFindings = olderRemiNotice([
+        { source: 'path', path: '/tmp/old-bin/remi', version: '0.7.15' },
+        { source: 'launch-agent', path: '/usr/local/bin/remi', version: null },
+      ]);
+      expect(withFindings).toContain(IDENTITY_SHIM_MIN_VERSION);
+      expect(withFindings).toContain('/tmp/old-bin/remi');
+      expect(withFindings).toContain('0.7.15');
+      expect(withFindings).toContain('/usr/local/bin/remi');
+      expect(withFindings).toContain('unknown version');
     });
   });
 

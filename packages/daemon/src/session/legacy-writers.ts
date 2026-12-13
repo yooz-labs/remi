@@ -36,8 +36,10 @@
  *   --sessions`, `--resume`, any wrapper start, a LaunchAgent hub restarting
  *   on its old binary) can still purge and rewrite `sessions.json` and drop
  *   `harness` and `harnessSessionId` from a Codex record (reproduced on
- *   `b8c7b096~1`, the commit before the shim). The Codex launch must tell the
- *   user so; no sidecar identity file is planned.
+ *   `b8c7b096~1`, the commit before the shim). When a remi binary or
+ *   non-live recorded writer with an older or unknown/unparsable version is
+ *   found on the machine, the launch warns the user (`findOlderRemi`,
+ *   `olderRemiNotice`, `agyOlderRemiNotice`); no sidecar identity file is planned.
  * - Risk R12 in the epic plan: an older binary run from another install path
  *   that registered in none of the three places, or one whose status file is
  *   unreadable.
@@ -72,6 +74,7 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { boundedEscape } from '@remi/shared';
 
 import { isProcessAlive } from './process-alive.ts';
 import type { SessionRegistryFile } from './session-registry-file.ts';
@@ -130,6 +133,20 @@ export function compareRemiVersion(a: string, b: string): number | null {
   if (left.dev === null) return 1;
   if (right.dev === null) return -1;
   return left.dev < right.dev ? -1 : 1;
+}
+
+/**
+ * Whether `version` is absent/unknown, unparsable (unless equal to `ownVersion`),
+ * or older than `IDENTITY_SHIM_MIN_VERSION`.
+ */
+export function isOlderOrUnknownRemiVersion(
+  version: string | undefined | null,
+  ownVersion?: string,
+): boolean {
+  if (version === undefined || version === null) return true;
+  if (ownVersion !== undefined && version === ownVersion) return false;
+  const order = compareRemiVersion(version, IDENTITY_SHIM_MIN_VERSION);
+  return order === null || order < 0;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -263,11 +280,7 @@ export function findLegacyWriters(deps: FindLegacyWritersDeps): LegacyWriter[] {
   ): void => {
     if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return;
     if (pid === deps.selfPid || found.has(pid)) return;
-    if (version !== undefined && version === deps.ownVersion) return;
-    if (version !== undefined) {
-      const order = compareRemiVersion(version, IDENTITY_SHIM_MIN_VERSION);
-      if (order !== null && order >= 0) return;
-    }
+    if (!isOlderOrUnknownRemiVersion(version, deps.ownVersion)) return;
     if (!isAlive(pid)) return;
 
     // A record older than the process now holding the pid belongs to a dead
@@ -335,4 +348,52 @@ export function readStatusFiles(remiDir: string): StatusFileEntry[] {
     }
   }
   return entries;
+}
+
+export type OlderRemiSource =
+  | 'launch-agent'
+  | 'path'
+  | 'live-session'
+  | 'hub-status'
+  | 'session-status';
+
+/** An older or unknown-version remi binary or recorded writer found on this machine. */
+export interface OlderRemiFinding {
+  readonly source: OlderRemiSource;
+  readonly path: string;
+  readonly version: string | null;
+}
+
+function sanitizeNoticeField(value: string, max: number): string {
+  return boundedEscape(value.replace(/[\r\n\t]/g, ' '), max);
+}
+
+function formatFindingLine(finding: OlderRemiFinding): string {
+  const version =
+    finding.version === null
+      ? 'unknown version'
+      : `version ${sanitizeNoticeField(finding.version, 64)}`;
+  const sourceLabel =
+    finding.source === 'launch-agent'
+      ? 'LaunchAgent'
+      : finding.source === 'path'
+        ? 'on PATH'
+        : finding.source === 'hub-status'
+          ? 'recorded hub status'
+          : finding.source === 'session-status'
+            ? 'recorded session status'
+            : 'recorded live session';
+  return `  ${sanitizeNoticeField(finding.path, 500)} (${sourceLabel}, ${version})`;
+}
+
+/**
+ * Append discovered older-remi paths and versions to a harness's notice when
+ * findings are provided; returns `baseNotice` unchanged when empty or omitted.
+ */
+export function formatOlderRemiNotice(
+  baseNotice: string,
+  findings?: readonly OlderRemiFinding[],
+): string {
+  if (!findings || findings.length === 0) return baseNotice;
+  return [baseNotice, 'Found:', ...findings.map(formatFindingLine)].join('\n');
 }
