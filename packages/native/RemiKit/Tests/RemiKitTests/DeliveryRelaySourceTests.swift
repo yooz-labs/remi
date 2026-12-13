@@ -29,37 +29,28 @@ struct DeliveryRelaySourceTests {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-relay-fixture.ts")
         let identity = ClientIdentity()
-        let process = Process()
-        let own = try OwnedRecoveryFixture.configure(process, script: script, arguments: [identity.publicKeyBase64],
-            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
-        let input = Pipe(), output = Pipe()
+        let own = try OwnedRecoveryFixture.prepareDirectory()
         let log = own.appendingPathComponent("source-relay.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        process.standardInput = input; process.standardOutput = output; process.standardError = errors
-        try process.run()
+        let process = try OwnedRecoveryFixture.launch(script: script, arguments: [identity.publicKeyBase64],
+            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
+            directory: own, standardError: errors, removeDirectoryOnStop: false)
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(45))
-            if !Task.isCancelled, process.isRunning { process.terminate() }
+            if !Task.isCancelled, process.isRunning { process.terminateGroup() }
         }
         defer { watchdog.cancel() }
         var connection: RemiConnection?
         func stop() async {
             await connection?.stop()
-            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-            while process.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if process.isRunning { process.terminate() }
-            let terminated = ContinuousClock.now.advanced(by: .seconds(4))
-            while process.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+            _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(8), termTimeout: .seconds(4))
             #expect(!process.isRunning, "Owned workerd fixture did not stop before its cleanup deadline")
             try? errors.close()
         }
         do {
             func line() async throws -> [String: Any] {
-                let data = try await Self.readLine(output.fileHandleForReading)
-                return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                try await process.readJSONObject()
             }
             let ready = try await line()
             #expect(ready["kind"] as? String == "ready")
@@ -74,7 +65,7 @@ struct DeliveryRelaySourceTests {
             await active.start()
             try await until("original relay hello") { probe.helloCount == 1 }
             let oldOrigin = try #require(await active.chatOrigin())
-            try input.fileHandleForWriting.write(contentsOf: Data("restart\n".utf8))
+            try process.writeLine("restart")
             #expect(try await line()["kind"] as? String == "restarted")
             try await until("replacement relay hello") { probe.helloCount == 2 }
             let replacement = try #require(await active.chatOrigin())
@@ -96,7 +87,7 @@ struct DeliveryRelaySourceTests {
             #expect(await active.chatOrigin() == replacement)
             #expect(probe.helloCount == 2)
             #expect(!probe.errorSessions.contains(stale.sessionId))
-            try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
+            try process.writeLine("stats")
             let stats = try await line()
             #expect(stats["inputs"] as? [String] == [current.id])
             print("Owned relay stale-origin control: one current ingress, no stale ingress, unchanged replacement socket; log \(log.path)")
@@ -111,18 +102,6 @@ struct DeliveryRelaySourceTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         throw Failure.deadline(label)
-    }
-
-    private nonisolated static func readLine(_ handle: FileHandle) async throws -> Data {
-        let box = OwnedBlockingWork.UncheckedTransfer(handle)
-        return try await OwnedBlockingWork.runIO {
-            var data = Data()
-            while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
-                if byte == 10 { return data }
-                data.append(byte)
-            }
-            throw Failure.deadline("owned relay metadata")
-        }
     }
 }
 #endif

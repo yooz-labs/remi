@@ -32,11 +32,9 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
 }
 
 @MainActor private final class SecureFixtureIPC {
-    let process: Process
-    let input: Pipe
-    let output: Pipe
+    let process: OwnedFixtureProcess
     let launchDirectory: URL
-    var buffer = Data()
+    let errorLog: FileHandle
     init(reference: String) throws {
         // Opt-in callers select installed runtimes. The helper requires proxy Bun
         // 1.4.2 and validates its source CLI runtime plus exact owned TLS health.
@@ -47,40 +45,27 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
         try #require(FileManager.default.isExecutableFile(atPath: cliRuntime), "REMI_NATIVE_SECURE_CLI_BUN must name an executable supported source Bun")
         launchDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-secure-launch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: launchDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        process = Process(); input = Pipe(); output = Pipe()
-        process.executableURL = URL(fileURLWithPath: proxyRuntime)
-        process.arguments = [URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/secure-push-fixture.ts").path, reference]
-        process.currentDirectoryURL = launchDirectory
-        process.environment = ["PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": "/private/tmp",
-            "REVIEW_CLI_BUN": cliRuntime]
-        process.standardInput = input; process.standardOutput = output
         // No owner log; helper diagnostics live only in this private test directory.
         let log = launchDirectory.deletingLastPathComponent().appendingPathComponent(launchDirectory.lastPathComponent + ".log")
         FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        process.standardError = try FileHandle(forWritingTo: log)
-        try process.run()
-        guard fcntl(output.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) != -1 else { throw CocoaError(.fileReadUnknown) }
+        errorLog = try FileHandle(forWritingTo: log)
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/secure-push-fixture.ts")
+        process = try OwnedFixtureProcess(
+            executablePath: proxyRuntime,
+            arguments: [script.path, reference],
+            currentDirectoryURL: launchDirectory,
+            environment: ["PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": "/private/tmp",
+                "REVIEW_CLI_BUN": cliRuntime],
+            standardError: errorLog,
+            ownedDirectory: launchDirectory
+        )
     }
     func send(_ message: [String: String]) throws {
-        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: message) + Data([10]))
-    }
-    func next() async throws -> Data {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(35))
-        while ContinuousClock.now < deadline {
-            if let end = buffer.firstIndex(of: 10) {
-                let line = Data(buffer[..<end]); buffer.removeSubrange(...end); return line
-            }
-            var bytes = [UInt8](repeating: 0, count: 4096)
-            let count = Darwin.read(output.fileHandleForReading.fileDescriptor, &bytes, bytes.count)
-            if count > 0 { buffer.append(contentsOf: bytes.prefix(count)); guard buffer.count <= 16384 else { throw CocoaError(.fileReadUnknown) } }
-            else if count == 0 || (errno != EAGAIN && errno != EINTR) { throw CocoaError(.fileReadUnknown) }
-            else { try await Task.sleep(for: .milliseconds(20)) }
-        }
-        throw CocoaError(.fileReadUnknown)
+        try process.writeJSONLine(message)
     }
     func message() async throws -> [String: Any] {
-        try #require(JSONSerialization.jsonObject(with: await next()) as? [String: Any])
+        try await process.readJSONObject(timeout: .seconds(35), maxBytes: 16_384)
     }
     func armLoss(id: String) async throws {
         try send(["kind": "lose_result", "requestId": id])
@@ -93,16 +78,11 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
         try #require(response["kind"] as? String == "client-result-stall-armed", "Owned client stall control must acknowledge before sending")
     }
     func stop() async throws {
-        if process.isRunning { try? send(["kind": "stop"]) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        while process.isRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        if process.isRunning { process.terminate() }
-        let termination = ContinuousClock.now.advanced(by: .seconds(12))
-        while process.isRunning, ContinuousClock.now < termination { try await Task.sleep(for: .milliseconds(25)) }
+        let stopPayload = try? JSONSerialization.data(withJSONObject: ["kind": "stop"]) + Data([10])
+        let code = await process.stop(gracefulData: stopPayload, graceTimeout: .seconds(12), termTimeout: .seconds(12))
+        try? errorLog.close()
         #expect(!process.isRunning)
-        #expect(process.terminationStatus == 0)
-        try input.fileHandleForWriting.close(); try output.fileHandleForReading.close()
-        try FileManager.default.removeItem(at: launchDirectory)
+        #expect(code == 0)
     }
 }
 

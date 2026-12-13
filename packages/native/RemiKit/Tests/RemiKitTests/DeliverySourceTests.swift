@@ -23,38 +23,29 @@ struct DeliverySourceTests {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let identity = ClientIdentity()
-        let peer = Process()
-        let own = try OwnedRecoveryFixture.configure(peer, script: script,
-            arguments: [mode, identity.publicIdentity.publicKey],
-            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
-        let output = Pipe(), input = Pipe()
+        let own = try OwnedRecoveryFixture.prepareDirectory()
         let log = own.appendingPathComponent("source.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        peer.standardOutput = output; peer.standardInput = input; peer.standardError = errors
-        try peer.run()
+        let peer = try OwnedRecoveryFixture.launch(script: script,
+            arguments: [mode, identity.publicIdentity.publicKey],
+            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
+            directory: own, standardError: errors, removeDirectoryOnStop: false)
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(30))
-            if !Task.isCancelled, peer.isRunning { peer.terminate() }
+            if !Task.isCancelled, peer.isRunning { peer.terminateGroup() }
         }
         defer { watchdog.cancel() }
         var store: MachineStore?
         func stop() async {
             store?.stop()
-            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while peer.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let terminated = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+            _ = await peer.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(4))
             #expect(!peer.isRunning, "Owned delivery fixture cleanup deadline")
             try? errors.close()
         }
         do {
             func line() async throws -> [String: Any] {
-                let data = try await Self.readLine(from: output.fileHandleForReading)
-                return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                try await peer.readJSONObject()
             }
             let ready = try await line()
             let port = try #require(ready["port"] as? Int)
@@ -108,7 +99,7 @@ struct DeliverySourceTests {
                 #expect(active.latestOperationError == MachineStore.outgoingCapacityMessage)
                 #expect(active.outgoingBySession[key]?.items.count == 50)
             }
-            try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
+            try peer.writeLine("stats")
             let stats = try await line()
             #expect(stats["inputs"] as? Int == 1) // Reconnect and stale origin never replay input.
             let outputBytes = try #require(stats["outputBytes"] as? Int)
@@ -133,20 +124,6 @@ struct DeliverySourceTests {
         } catch {
             await stop()
             throw error
-        }
-    }
-
-    /// Pipe reads can block while the owned source starts. Keep those reads off MainActor
-    /// and Swift's cooperative pool so notification callbacks continue to run.
-    private nonisolated static func readLine(from handle: FileHandle) async throws -> Data {
-        let box = OwnedBlockingWork.UncheckedTransfer(handle)
-        return try await OwnedBlockingWork.runIO {
-            var data = Data()
-            while data.count < 4096, let next = try box.value.read(upToCount: 1), let byte = next.first {
-                if byte == 10 { return data }
-                data.append(byte)
-            }
-            throw Failure.deadline("owned source metadata")
         }
     }
 

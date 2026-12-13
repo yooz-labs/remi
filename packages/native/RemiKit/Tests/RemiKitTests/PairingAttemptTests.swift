@@ -217,58 +217,39 @@ import Testing
 #if os(macOS)
 @MainActor
 private final class PairingSourceFixture {
-    let process = Process()
-    let input = Pipe(), output = Pipe()
+    let process: OwnedFixtureProcess
     let directory: URL
-    private var buffer = Data()
     init(mode: String) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-pairing-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["bun", URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/pairing-source-fixture.ts").path, mode]
-        process.currentDirectoryURL = directory
-        process.environment = ["HOME": directory.path,
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/pairing-source-fixture.ts")
+        var env = [
+            "HOME": directory.path,
             "REMI_HOME": directory.appendingPathComponent("state").path,
             "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
-            "TMPDIR": FileManager.default.temporaryDirectory.path]
+            "TMPDIR": FileManager.default.temporaryDirectory.path,
+        ]
         if mode == "v2" {
-            process.environment?["REMI_NATIVE_PAIRING_LOCAL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_LOCAL"]
-            process.environment?["REMI_NATIVE_PAIRING_TAIL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_TAIL"]
+            env["REMI_NATIVE_PAIRING_LOCAL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_LOCAL"]
+            env["REMI_NATIVE_PAIRING_TAIL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_TAIL"]
         }
-        process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.standardError
-        try process.run()
-        guard fcntl(output.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) != -1 else { throw CocoaError(.fileReadUnknown) }
+        process = try OwnedFixtureProcess(
+            executablePath: "/usr/bin/env",
+            arguments: ["bun", script.path, mode],
+            currentDirectoryURL: directory,
+            environment: env,
+            ownedDirectory: directory
+        )
     }
-    func send(_ text: String) throws { try input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8)) }
+    func send(_ text: String) throws { try process.writeLine(text) }
     func message() async throws -> [String: Any] {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-        while ContinuousClock.now < deadline {
-            if let end = buffer.firstIndex(of: 10) {
-                let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
-                return try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
-            }
-            var bytes = [UInt8](repeating: 0, count: 8192)
-            let count = Darwin.read(output.fileHandleForReading.fileDescriptor, &bytes, bytes.count)
-            if count > 0 { buffer.append(contentsOf: bytes.prefix(count)) }
-            else if count == 0 || (errno != EAGAIN && errno != EINTR) { throw CocoaError(.fileReadUnknown) }
-            else { try await Task.sleep(for: .milliseconds(20)) }
-        }
-        throw CocoaError(.fileReadUnknown)
+        try await process.readJSONObject(timeout: .seconds(20), maxBytes: 16_384)
     }
     func stop() async {
-        try? input.fileHandleForWriting.close()
-        let end = ContinuousClock.now.advanced(by: .seconds(8))
-        while process.isRunning, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-        if process.isRunning { process.terminate() }
-        let terminated = ContinuousClock.now.advanced(by: .seconds(3))
-        while process.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+        let code = await process.stop(graceTimeout: .seconds(8), termTimeout: .seconds(3))
         #expect(!process.isRunning)
-        try? output.fileHandleForReading.close()
-        if !process.isRunning {
-            #expect(process.terminationStatus == 0)
-            try? FileManager.default.removeItem(at: directory)
-        }
+        #expect(code == 0)
     }
 }
 

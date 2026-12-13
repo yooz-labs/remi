@@ -166,58 +166,36 @@ struct PairedNotificationTests {
 
 #if os(macOS)
 @MainActor private final class NotificationFixture {
-    let process = Process(), input = Pipe(), output = Pipe()
+    let process: OwnedFixtureProcess
     let directory: URL
-    var buffer = Data()
+    let errorLog: FileHandle
     init(root: String) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-notification-launch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        process.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/bun")
-        process.arguments = ["--no-env-file", URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/notification-registration-fixture.ts").path, root]
-        process.currentDirectoryURL = directory
-        process.environment = ["PATH": "/opt/homebrew/bin:/usr/bin:/bin", "TMPDIR": "/private/tmp"]
-        process.standardInput = input; process.standardOutput = output
         let log = directory.appendingPathComponent("stderr.log")
         FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        process.standardError = try FileHandle(forWritingTo: log)
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { throw RemiPushError.unavailable }
-        guard fcntl(output.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) != -1 else { throw RemiPushError.unavailable }
-        try process.run()
+        errorLog = try FileHandle(forWritingTo: log)
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/notification-registration-fixture.ts")
+        process = try OwnedFixtureProcess(
+            executablePath: "/opt/homebrew/bin/bun",
+            arguments: ["--no-env-file", script.path, root],
+            currentDirectoryURL: directory,
+            environment: ["PATH": "/opt/homebrew/bin:/usr/bin:/bin", "TMPDIR": "/private/tmp"],
+            standardError: errorLog,
+            ownedDirectory: directory
+        )
     }
-    func send(_ value: [String: String]) throws { try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: value) + Data([10])) }
+    func send(_ value: [String: String]) throws { try process.writeJSONLine(value) }
     func next() async throws -> [String: Any] {
-        let until = ContinuousClock.now.advanced(by: .seconds(15))
-        while .now < until {
-            if let end = buffer.firstIndex(of: 10) {
-                let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
-                return try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
-            }
-            var bytes = [UInt8](repeating: 0, count: 4096)
-            let count = Darwin.read(output.fileHandleForReading.fileDescriptor, &bytes, bytes.count)
-            if count > 0 { buffer.append(contentsOf: bytes.prefix(count)); guard buffer.count < 16384 else { throw RemiPushError.invalid } }
-            else if count == 0 || (errno != EAGAIN && errno != EINTR) { throw RemiPushError.unavailable }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        throw RemiPushError.unavailable
+        try await process.readJSONObject(timeout: .seconds(15), maxBytes: 16_384)
     }
     func stop() async throws {
-        try? send(["kind": "stop"])
-        let until = ContinuousClock.now.advanced(by: .seconds(10))
-        while process.isRunning, .now < until { try? await Task.sleep(for: .milliseconds(20)) }
-        if process.isRunning {
-            process.terminate()
-            let terminated = ContinuousClock.now.advanced(by: .seconds(3))
-            while process.isRunning, .now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
-        }
-        if process.isRunning {
-            Darwin.kill(process.processIdentifier, SIGKILL)
-            let killed = ContinuousClock.now.advanced(by: .seconds(3))
-            while process.isRunning, .now < killed { try? await Task.sleep(for: .milliseconds(20)) }
-        }
-        #expect(!process.isRunning && process.terminationStatus == 0)
+        let stopPayload = try? JSONSerialization.data(withJSONObject: ["kind": "stop"]) + Data([10])
+        let code = await process.stop(gracefulData: stopPayload, graceTimeout: .seconds(10), termTimeout: .seconds(3))
+        try? errorLog.close()
+        #expect(!process.isRunning && code == 0)
         guard !process.isRunning else { throw RemiPushError.unavailable }
-        try FileManager.default.removeItem(at: directory)
     }
 }
 

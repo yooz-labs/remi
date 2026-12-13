@@ -160,124 +160,43 @@ struct DirectTerminalPaneSourceTests {
         return URLSession(configuration: .ephemeral, delegate: OwnedMultiCATrust(anchors: certs), delegateQueue: nil)
     }
 
-    private actor CommandChannel {
-        private let input: FileHandle
-        private let output: FileHandle
-        private var buffer = Data()
-        private var tail: Task<Void, Never>?
-
-        init(input: FileHandle, output: FileHandle) {
-            self.input = input
-            self.output = output
-        }
-
-        func initialLineData() async throws -> Data {
-            try await serialized(writeData: nil)
-        }
-
-        func sendLineData(_ writeData: Data) async throws -> Data {
-            try await serialized(writeData: writeData)
-        }
-
-        // Serialize concurrent callers (e.g. pumpTask + test commands) so replies never swap.
-        private func serialized(writeData: Data?) async throws -> Data {
-            let prior = tail
-            let job = Task<Data, Error> {
-                await prior?.value
-                if let writeData {
-                    try input.write(contentsOf: writeData)
-                }
-                return try await readLine()
-            }
-            tail = Task { _ = try? await job.value }
-            return try await job.value
-        }
-
-        private func readLine() async throws -> Data {
-            while true {
-                if let newline = buffer.firstIndex(of: 10) {
-                    let line = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
-                    return line
-                }
-                let box = OwnedBlockingWork.UncheckedTransfer(output)
-                let chunk = try await OwnedBlockingWork.runIO { () throws -> Data in
-                    try withExtendedLifetime(box.value) {
-                        var chunkBuffer = [UInt8](repeating: 0, count: 4096)
-                        while true {
-                            let count = Darwin.read(box.value.fileDescriptor, &chunkBuffer, chunkBuffer.count)
-                            if count > 0 {
-                                return Data(chunkBuffer[..<count])
-                            }
-                            if count == 0 {
-                                return Data()
-                            }
-                            if errno == EINTR {
-                                continue
-                            }
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                        }
-                    }
-                }
-                if chunk.isEmpty {
-                    guard !buffer.isEmpty else { throw CocoaError(.fileReadUnknown) }
-                    let rest = buffer
-                    buffer.removeAll()
-                    return rest
-                }
-                buffer.append(chunk)
-            }
-        }
-    }
-
     @MainActor
     private final class FixtureIPC {
-        let process: Process
-        let input: Pipe
-        let output: Pipe
+        let process: OwnedFixtureProcess
         let folder: URL
-        private let channel: CommandChannel
         var meta: [String: Any]
 
         init(mode: String, client: ClientIdentity, options: [String: Any] = [:]) async throws {
             let script = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("Integration/direct-terminal-pane-fixture.ts")
-            let p = Process(), inp = Pipe(), out = Pipe()
             let jsonData = try JSONSerialization.data(withJSONObject: options)
             let jsonText = String(decoding: jsonData, as: UTF8.self)
             let args = [mode, client.publicKeyBase64] + (options.isEmpty ? [] : [jsonText])
-            let dir = try OwnedRecoveryFixture.configure(p, script: script, arguments: args)
-            p.environment?["TMPDIR"] = dir.path
-            p.standardInput = inp; p.standardOutput = out; p.standardError = FileHandle.standardError
-            _ = fcntl(inp.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-            let commandChannel = CommandChannel(input: inp.fileHandleForWriting, output: out.fileHandleForReading)
-            self.process = p; self.input = inp; self.output = out; self.folder = dir; self.channel = commandChannel; self.meta = [:]
-            try p.run()
-            self.meta = try Self.decodeJSONObject(await commandChannel.initialLineData())
-        }
-
-        private static func decodeJSONObject(_ line: Data) throws -> [String: Any] {
-            guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                throw CocoaError(.coderReadCorrupt)
+            let dir = try OwnedRecoveryFixture.prepareDirectory()
+            let proc = try OwnedRecoveryFixture.launch(
+                script: script,
+                arguments: args,
+                environment: ["TMPDIR": dir.path],
+                directory: dir
+            )
+            self.process = proc
+            self.folder = dir
+            self.meta = [:]
+            do {
+                self.meta = try await proc.readJSONObject()
+            } catch {
+                await proc.stop()
+                throw error
             }
-            return object
         }
 
         func command(_ payload: [String: Any]) async throws -> [String: Any] {
-            let data = try JSONSerialization.data(withJSONObject: payload) + Data([10])
-            return try Self.decodeJSONObject(await channel.sendLineData(data))
+            try await process.commandJSON(payload)
         }
 
         func stop() async {
-            if process.isRunning {
-                _ = try? input.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
-            }
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-            while process.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if process.isRunning { process.terminate() }
-            try? FileManager.default.removeItem(at: folder)
+            _ = await process.stop(gracefulData: Data("{\"cmd\":\"stop\"}\n".utf8))
         }
     }
 
