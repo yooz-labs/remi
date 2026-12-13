@@ -29,7 +29,12 @@ import { shellQuote } from '../../session/shell-quote.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
-import { type AgyHookPayload, AgyHooksBridge, isSubagentCall } from './agy-hooks.ts';
+import {
+  type AgyHookPayload,
+  AgyHooksBridge,
+  isSubagentCall,
+  normalizeConversationId,
+} from './agy-hooks.ts';
 import { AgyTranscriptWatcher } from './agy-transcript.ts';
 
 const AGENT_NAME = 'Antigravity';
@@ -128,10 +133,15 @@ function heldConversationRefusal(
   conversationId: string,
 ): string | null {
   try {
+    const target = normalizeConversationId(conversationId);
     const owner = sessionStore
       .list()
       .find(
-        (s) => s.harness === 'agy' && s.harnessSessionId === conversationId && s.exitedAt === null,
+        (s) =>
+          s.harness === 'agy' &&
+          target !== null &&
+          normalizeConversationId(s.harnessSessionId) === target &&
+          s.exitedAt === null,
       );
     if (owner === undefined) return null;
     return `Antigravity conversation ${conversationId} is already open in remi session ${owner.remiSessionId.slice(0, 8)} (port ${owner.port}); attach to it with \`remi attach localhost:${owner.port}/${owner.remiSessionId.slice(0, 8)}\` or close it first.`;
@@ -193,7 +203,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   let disposed = false;
   let hookSeen = false;
-  let boundConversationId: string | null = checked.resumeConversationId;
+  let boundConversationId: string | null = normalizeConversationId(checked.resumeConversationId);
   let turnStartedAtMs: number | null = null;
   let baseStatus: AgentStatus = 'idle';
   let promptStatusOverride: AgentStatus | null = null;
@@ -264,10 +274,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
   });
 
   const bindPayloadMetadata = (payload: AgyHookPayload): void => {
-    const convId =
-      typeof payload.conversationId === 'string' && payload.conversationId.length > 0
-        ? payload.conversationId
-        : null;
+    const convId = normalizeConversationId(payload.conversationId);
     if (convId !== null && convId !== boundConversationId) {
       const rotating = boundConversationId !== null;
       boundConversationId = convId;
@@ -305,7 +312,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       cancelTrustNotice();
     }
     messageApi.noteWorkEvent({ type: 'activity' });
-    if (!isSubagentCall(payload)) {
+    if (!isSubagentCall(payload, checked.resumeConversationId)) {
       bindPayloadMetadata(payload);
     }
   };
@@ -315,6 +322,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     workingDirectory: checked.directory,
     hooksDir: deps.hooksDir,
     permissionTimeoutSec: deps.permissionTimeoutSec(ctx.passThrough),
+    resumeConversationId: checked.resumeConversationId,
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
@@ -400,7 +408,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       rawAssistant !== undefined && rawAssistant.trim().length > 0
         ? pushProse(rawAssistant)
         : undefined;
-    const convId = payload.conversationId ?? boundConversationId ?? sessionId;
+    const convId =
+      normalizeConversationId(payload.conversationId) ?? boundConversationId ?? sessionId;
     const execNum = typeof payload.executionNum === 'number' ? payload.executionNum : 0;
 
     turnEvents.turnCompleted({

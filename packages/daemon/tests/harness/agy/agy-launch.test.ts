@@ -27,6 +27,7 @@ import { SessionStore } from '../../../src/session/session-store.ts';
 
 const CONV_ID = '019abcde-1111-7222-8333-444455556666';
 const SUB_CONV_ID = '019abcde-9999-7222-8333-444455557777';
+const CHILD_CONV_ID = '019abcde-cccc-7222-8333-444455558888';
 const CLI_PATH = path.resolve(import.meta.dir, '../../../src/cli.ts');
 
 function mustItem<T>(item: T | undefined, label: string): T {
@@ -286,6 +287,55 @@ if (mode === 'lifecycle') {
   runCmd(spec.PostToolUse[0].hooks[0].command, { hookEventName: 'PostToolUse', ...main, toolCall: { id: 'main-tc-run', name: 'run_command' } });
   step(mainT, 2, 'MODEL', 'PLANNER_RESPONSE', 'Main turn finished.');
   runCmd(spec.Stop[0].command, { hookEventName: 'Stop', ...main, executionNum: 0, terminationReason: 'NONE' });
+  fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
+} else if (mode === 'resume-subagent-root') {
+  const { spawn } = await import('node:child_process');
+  const cwd = process.cwd();
+  const doc = JSON.parse(fs.readFileSync(path.join(cwd, '.agents', 'hooks.json'), 'utf8'));
+  const spec = doc[Object.keys(doc).find((k) => k.startsWith('remi-bridge-'))];
+  const parentRoot = ${JSON.stringify(CONV_ID)};
+  const resumedUpper = ${JSON.stringify(SUB_CONV_ID.toUpperCase())};
+  const childConv = ${JSON.stringify(CHILD_CONV_ID)};
+  const mainT = path.join(d, 'transcript_full.jsonl');
+  const childT = path.join(d, 'child_transcript_full.jsonl');
+  const resumed = { conversationId: resumedUpper, rootConversationId: parentRoot, transcriptPath: mainT };
+  const child = { conversationId: childConv, rootConversationId: parentRoot, transcriptPath: childT };
+  const step = (file, i, source, type, content) =>
+    fs.appendFileSync(file, JSON.stringify({ step_index: i, source, type, status: 'DONE', created_at: '2026-12-13T00:00:00Z', content }) + '\\n');
+  const runCmd = (cmd, payload) => {
+    const res = spawnSync('/bin/sh', ['-c', cmd], { input: JSON.stringify(payload), encoding: 'utf8' });
+    return { status: res.status, stdout: (res.stdout || '').trim() };
+  };
+  const runAsync = (cmd, payload) => new Promise((resolve) => {
+    const p = spawn('/bin/sh', ['-c', cmd]);
+    let out = '';
+    p.stdout.on('data', (c) => { out += c; });
+    p.on('close', (status) => resolve({ status, stdout: out.trim() }));
+    p.stdin.end(JSON.stringify(payload));
+  });
+
+  runCmd(spec.SessionStart[0].command, { hookEventName: 'SessionStart', ...resumed });
+  runCmd(spec.PreInvocation[0].command, { hookEventName: 'PreInvocation', ...resumed, invocationNum: 1 });
+  step(mainT, 2, 'USER_EXPLICIT', 'USER_INPUT', '<USER_REQUEST>\\nContinue here\\n</USER_REQUEST>');
+
+  const held = runAsync(spec.PreToolUse[0].hooks[0].command, {
+    hookEventName: 'PreToolUse', ...resumed,
+    toolCall: { id: 'resumed-tc-run', name: 'run_command', args: { CommandLine: 'npm test' } },
+  });
+  while (!fs.existsSync(path.join(d, 'card-seen'))) await Bun.sleep(20);
+
+  const childRun = runCmd(spec.PreToolUse[0].hooks[0].command, {
+    hookEventName: 'PreToolUse', ...child,
+    toolCall: { id: 'resumed-tc-run', name: 'run_command', args: { CommandLine: 'echo CHILD' } },
+  });
+  fs.writeFileSync(path.join(d, 'child_run.json'), JSON.stringify(childRun));
+  runCmd(spec.Stop[0].command, { hookEventName: 'Stop', ...child, executionNum: 0, terminationReason: 'NONE' });
+  fs.writeFileSync(path.join(d, 'child-done'), '1');
+
+  fs.writeFileSync(path.join(d, 'resumed_run.json'), JSON.stringify(await held));
+  runCmd(spec.PostToolUse[0].hooks[0].command, { hookEventName: 'PostToolUse', ...resumed, toolCall: { id: 'resumed-tc-run', name: 'run_command' } });
+  step(mainT, 3, 'MODEL', 'PLANNER_RESPONSE', 'Resumed turn finished.');
+  runCmd(spec.Stop[0].command, { hookEventName: 'Stop', ...resumed, executionNum: 0, terminationReason: 'NONE' });
   fs.writeFileSync(path.join(d, 'lifecycle-done'), '1');
 } else if (mode === 'hold-until-release') {
   while (!fs.existsSync(path.join(d, 'release'))) {
@@ -842,6 +892,157 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     expect(
       logs.filter((l) => l.includes('subagent run_command left to the terminal')),
     ).toHaveLength(1);
+    session.dispose();
+  }, 20000);
+
+  test('#1882: remi agy -r <id> stays main-agent when persisted rootConversationId points to an earlier parent, while its own child subagent still gets ask', async () => {
+    process.env['FAKE_AGY_MODE'] = 'resume-subagent-root';
+
+    const pushRequests: Array<{ kind?: string; body?: string }> = [];
+    const pushServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      pushRequests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200);
+      res.end('{}');
+    });
+    servers.push(pushServer);
+    await new Promise<void>((resolve) => pushServer.listen(0, '127.0.0.1', resolve));
+    const signalingUrl = `http://127.0.0.1:${(pushServer.address() as { port: number }).port}`;
+
+    const sessionId = generateId();
+    const deviceTokens = new Map<string, DeviceTokenEntry>([
+      [
+        'c'.repeat(64),
+        {
+          token: 'c'.repeat(64),
+          platform: 'ios',
+          registeredAt: Date.now(),
+          connectionId: generateId(),
+        },
+      ],
+    ]);
+    const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
+    const bindingStore = new SessionBindingStore(sessionStore);
+    const liveRegistry = new SessionRegistryFile(path.join(tmpDir, 'live.json'));
+    const dispatcher = new NotificationDispatcher(
+      {
+        sessionRegistry: registry,
+        deviceTokens,
+        pushConfig: () => ({
+          signalingUrl,
+          legacyEnabled: true,
+          authorityDirectory: tmpDir,
+          pushSecret: 'test-push-secret',
+        }),
+        getPrimarySessionId: () => sessionId,
+      },
+      sessionId,
+    );
+    const turnEvents = createTurnEventSink({
+      config: () => ({ onTurnComplete: true, turnCompleteMinSeconds: 0 }),
+      deviceTokens: () => deviceTokens.values(),
+      sessionName: () => 'repo',
+      notifiers: new Map([[sessionId, dispatcher]]),
+      signalingUrl: () => signalingUrl,
+      pushSecret: () => 'test-push-secret',
+      legacyPolicy: () => ({ legacyEnabled: true, authorityDirectory: tmpDir }),
+      send: sendPushTrigger,
+      log: () => {},
+      onError: () => {},
+    });
+
+    const presented: Question[] = [];
+    const resolved: Array<{ reason: string }> = [];
+    const recordedTranscript: TranscriptContentMessage[] = [];
+    const messageApi = new MessageAPI(
+      { sessionId },
+      {
+        onQuestion: (question, opts) => {
+          presented.push(question);
+          registry.addQuestion(sessionId, {
+            ...question,
+            ...(opts?.held === true ? { held: true } : {}),
+          });
+        },
+      },
+    );
+
+    const harness = new AgyHarness({
+      hooksDir,
+      sessionRegistry: registry,
+      sessionStore,
+      bindingStore,
+      liveSessionsRegistry: liveRegistry,
+      currentPort: () => 19303,
+      wsPort: () => 19303,
+      cleanup: () => new Promise<void>(() => {}),
+      env: () => process.env,
+      legacyWriters: () => [],
+      permissionTimeoutSec: () => 90,
+      holdMsForTool: () => 8000,
+      maxBulletLength: () => 200,
+      onQuestionResolved: (_sid, _qid, reason) => resolved.push({ reason }),
+      log: () => {},
+      turnEvents,
+      trustNoticeDelayMs: 5000,
+    });
+    const session = harness.createSession({
+      sessionId,
+      workingDirectory: workDir,
+      extraArgs: ['-r', SUB_CONV_ID.toUpperCase()],
+      passThrough: false,
+      reservedRows: 0,
+      messageApi,
+      sendMessage: () => {},
+      sendAndRecord: (msg) => {
+        if (msg.type === 'transcript_content') {
+          recordedTranscript.push(msg as TranscriptContentMessage);
+        }
+      },
+    });
+    launched.push(session);
+    registry.registerSession(sessionId, workDir, session.pty, messageApi, true, false);
+    await session.start();
+
+    await until(() => presented.length === 1, 'resumed session held card');
+    const card = mustItem(presented[0], 'resumed main card');
+    expect(card.text).toBe('Allow run_command: npm test');
+    expect(session.decisions.isHeld(card.id)).toBe(true);
+    fs.writeFileSync(path.join(fakeDir, 'card-seen'), '1');
+
+    await until(() => fs.existsSync(path.join(fakeDir, 'child-done')), 'child subagent completion');
+    // Child subagent got ask with no card and did not release the resumed session's hold.
+    expect(session.decisions.isHeld(card.id)).toBe(true);
+    expect(presented).toHaveLength(1);
+    expect(resolved).toHaveLength(0);
+    const childRun = JSON.parse(fs.readFileSync(path.join(fakeDir, 'child_run.json'), 'utf8')) as {
+      status: number;
+      stdout: string;
+    };
+    expect(childRun.status).toBe(0);
+    expect(JSON.parse(childRun.stdout)).toEqual({ decision: 'ask' });
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(session.decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    await until(() => fs.existsSync(path.join(fakeDir, 'lifecycle-done')), 'resumed turn end');
+    const resumedRun = JSON.parse(
+      fs.readFileSync(path.join(fakeDir, 'resumed_run.json'), 'utf8'),
+    ) as { stdout: string };
+    expect(JSON.parse(resumedRun.stdout)).toEqual({ decision: 'allow' });
+
+    await until(
+      () => pushRequests.some((r) => r.kind === 'turn_complete'),
+      'resumed turn_complete push',
+    );
+    await until(() => !session.pty.isRunning, 'fake agy exit');
+    expect(pushRequests.filter((r) => r.kind === 'turn_complete')).toHaveLength(1);
+    expect(pushRequests[0]?.body).toContain('Resumed turn finished.');
+    expect(sessionStore.findByRemiSessionId(sessionId)?.harnessSessionId).toBe(SUB_CONV_ID);
+    expect(recordedTranscript.some((m) => m.content.includes('Resumed turn finished.'))).toBe(true);
     session.dispose();
   }, 20000);
 

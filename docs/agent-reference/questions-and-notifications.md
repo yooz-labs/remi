@@ -382,7 +382,12 @@ its hook is held (verified live), so the gate takes a required
   escalation as for Claude, so in daemon or hub mode answer it through
   `remi attach`). agy fires `PreToolUse` before its own policy, so these calls
   are not prompts. A call counts as a subagent's only when `conversationId`
-  and `rootConversationId` are both present and differ; see "Antigravity
+  and `rootConversationId` are both non-empty after trimming and differ
+  case-insensitively (exempting `conversationId` matching an explicit `-r <id>`
+  resume target). Only headless `-p` and `remi agy --mode auto -i` subagent
+  `run_command` were probed live; interactive PTY subagent prompting
+  (`ask`/`ask_question`), `-r` resume with a differing `rootConversationId`, and
+  multi-turn post-subagent re-entry remain unverified live. See "Antigravity
   (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
 
 **`subagent_alert` covers what never prompts** (#807, #1155;

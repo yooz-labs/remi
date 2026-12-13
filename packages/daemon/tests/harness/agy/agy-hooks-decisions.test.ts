@@ -13,7 +13,11 @@ import {
   ensureAgyHookBridgeScript,
   resolveAgyBridgeRuntime,
 } from '../../../src/harness/agy/agy-hook-bridge.ts';
-import { type AgyHookPayload, AgyHooksBridge } from '../../../src/harness/agy/agy-hooks.ts';
+import {
+  type AgyHookPayload,
+  AgyHooksBridge,
+  isSubagentCall,
+} from '../../../src/harness/agy/agy-hooks.ts';
 import { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 
@@ -301,7 +305,12 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
   });
 
   function setupHarness(
-    opts: { holdMs?: number; permissionTimeoutSec?: number; terminalPromptTtlMs?: number } = {},
+    opts: {
+      holdMs?: number;
+      permissionTimeoutSec?: number;
+      terminalPromptTtlMs?: number;
+      resumeConversationId?: string | null;
+    } = {},
   ) {
     const sessionId = generateId();
     const resolved: Array<{
@@ -312,6 +321,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     const promptStates: Array<string | null> = [];
     const sessionStartCalls: AgyHookPayload[] = [];
     const preInvocations: AgyHookPayload[] = [];
+    const postInvocations: AgyHookPayload[] = [];
     const postToolCalls: AgyHookPayload[] = [];
     const stopCalls: AgyHookPayload[] = [];
     const bridgeLogs: string[] = [];
@@ -349,11 +359,14 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       workingDirectory: workDir,
       hooksDir,
       permissionTimeoutSec: opts.permissionTimeoutSec ?? 45,
+      ...(opts.resumeConversationId !== undefined
+        ? { resumeConversationId: opts.resumeConversationId }
+        : {}),
       decisions,
       onAnyHook: () => {},
       onSessionStart: (p) => sessionStartCalls.push(p),
       onPreInvocation: (p) => preInvocations.push(p),
-      onPostInvocation: () => {},
+      onPostInvocation: (p) => postInvocations.push(p),
       onPostToolUse: (p) => postToolCalls.push(p),
       onStop: (p) => stopCalls.push(p),
       log: (message) => bridgeLogs.push(message),
@@ -372,6 +385,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       promptStates,
       sessionStartCalls,
       preInvocations,
+      postInvocations,
       postToolCalls,
       stopCalls,
       bridgeLogs,
@@ -794,6 +808,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
   // conversationId and the main conversation as rootConversationId.
   const MAIN_CONV = '019c0000-0000-7000-8000-00000000a29f';
   const SUB_CONV = '019c0000-0000-7000-8000-00000000735a';
+  const CHILD_CONV = '019c0000-0000-7000-8000-00000000c41d';
 
   test('#1881: subagent run_command/write_file/edit_file answer ask at once with no card, push or hold, and dedupe by toolCall.id', async () => {
     const { bridge, decisions, presented, currentQuestions, bridgeLogs } = setupHarness({
@@ -887,7 +902,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(JSON.parse(res.stdout)).toEqual({ decision: 'allow' });
   });
 
-  test('#1881: a payload missing rootConversationId (or conversationId) stays a main-agent call and is held', async () => {
+  test('#1881: a payload missing or whitespace-only rootConversationId/conversationId, or matching mixed-case UUIDs, stays a main-agent call and is held', async () => {
     const { bridge, decisions, presented } = setupHarness({ holdMs: 5000 });
     await bridge.start();
     const scriptPath = ensureAgyHookBridgeScript(hooksDir);
@@ -895,7 +910,10 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     const variants: Array<Record<string, unknown>> = [
       { conversationId: SUB_CONV },
       { conversationId: SUB_CONV, rootConversationId: '' },
+      { conversationId: SUB_CONV, rootConversationId: '   \t\n ' },
+      { conversationId: '   ', rootConversationId: MAIN_CONV },
       { rootConversationId: MAIN_CONV },
+      { conversationId: MAIN_CONV.toUpperCase(), rootConversationId: ` ${MAIN_CONV} ` },
     ];
     for (const [i, ids] of variants.entries()) {
       const proc = runBridgeProcess({
@@ -957,6 +975,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       presented,
       sessionStartCalls,
       preInvocations,
+      postInvocations,
       postToolCalls,
       stopCalls,
       resolved,
@@ -996,6 +1015,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
 
     expect(sessionStartCalls).toHaveLength(0);
     expect(preInvocations).toHaveLength(0);
+    expect(postInvocations).toHaveLength(0);
     expect(postToolCalls).toHaveLength(0);
     expect(stopCalls).toHaveLength(0);
     expect(resolved).toHaveLength(0);
@@ -1012,6 +1032,324 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
 
     // The main agent's own Stop still runs the main handler, once.
     await send('Stop', { conversationId: MAIN_CONV, rootConversationId: MAIN_CONV });
+    expect(stopCalls).toHaveLength(1);
+  });
+
+  test('#1882: cross-conversation toolCall.id collisions stay isolated across main allow, subagent ask, concurrent in-flight hold, toolName, and PostToolUse', async () => {
+    const { bridge, decisions, presented, postToolCalls, bridgeLogs } = setupHarness({
+      holdMs: 5000,
+    });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    // 1) Main allow does not leak to subagent run_command (or a different main toolName) with the same toolCall.id.
+    const mainApprove = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-1', name: 'run_command', args: { CommandLine: 'echo main' } },
+      },
+    });
+    await until(() => presented.length === 1, 'first main card');
+    const c1 = mustItem(presented[0], 'first main card');
+    const c1Yes = mustItem(
+      c1.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(c1.id, { kind: 'option', option: c1Yes })).toBe('resolved');
+    expect(JSON.parse((await mainApprove).stdout)).toEqual({ decision: 'allow' });
+
+    const subSameId = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-1', name: 'run_command', args: { CommandLine: 'echo sub' } },
+      },
+    });
+    expect(subSameId.code).toBe(0);
+    expect(JSON.parse(subSameId.stdout)).toEqual({ decision: 'ask' });
+    expect(presented).toHaveLength(1);
+    expect(bridgeLogs).toContain('[Agy] subagent run_command left to the terminal (no card)');
+
+    const mainEditSameId = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: {
+          id: 'shared-id-1',
+          name: 'edit_file',
+          args: { Path: '/repo/a.ts', Target: 'a', Replacement: 'b' },
+        },
+      },
+    });
+    await until(() => presented.length === 2, 'main edit_file with shared toolCall.id');
+    const c2 = mustItem(presented[1], 'edit_file card');
+    const c2Yes = mustItem(
+      c2.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(c2.id, { kind: 'option', option: c2Yes })).toBe('resolved');
+    expect(JSON.parse((await mainEditSameId).stdout)).toEqual({ decision: 'allow' });
+
+    // 2) Subagent ask does not drop a subsequent main-agent hold with the same toolCall.id.
+    const subFirst = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-2', name: 'run_command', args: { CommandLine: 'echo sub2' } },
+      },
+    });
+    expect(subFirst.code).toBe(0);
+    expect(JSON.parse(subFirst.stdout)).toEqual({ decision: 'ask' });
+    expect(presented).toHaveLength(2);
+
+    const mainAfterSub = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-2', name: 'run_command', args: { CommandLine: 'echo main2' } },
+      },
+    });
+    await until(() => presented.length === 3, 'main hold after subagent ask with same id');
+    const c3 = mustItem(presented[2], 'main card after subagent');
+    expect(decisions.isHeld(c3.id)).toBe(true);
+    const c3Yes = mustItem(
+      c3.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(c3.id, { kind: 'option', option: c3Yes })).toBe('resolved');
+    expect(JSON.parse((await mainAfterSub).stdout)).toEqual({ decision: 'allow' });
+
+    // 3) Concurrent in-flight main hold does not capture a subagent call with the same toolCall.id.
+    const inFlightMain = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-3', name: 'run_command', args: { CommandLine: 'sleep 1' } },
+      },
+    });
+    await until(() => presented.length === 4, 'in-flight main hold');
+    const c4 = mustItem(presented[3], 'in-flight main card');
+    expect(decisions.isHeld(c4.id)).toBe(true);
+
+    const concurrentSub = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-id-3', name: 'run_command', args: { CommandLine: 'echo sub3' } },
+      },
+    });
+    expect(concurrentSub.code).toBe(0);
+    expect(JSON.parse(concurrentSub.stdout)).toEqual({ decision: 'ask' });
+    expect(concurrentSub.elapsedMs).toBeLessThan(2500);
+    expect(decisions.isHeld(c4.id)).toBe(true);
+    expect(presented).toHaveLength(4);
+
+    const c4Yes = mustItem(
+      c4.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(c4.id, { kind: 'option', option: c4Yes })).toBe('resolved');
+    expect(JSON.parse((await inFlightMain).stdout)).toEqual({ decision: 'allow' });
+
+    // 4) Subagent PostToolUse with matching toolCall.id neither closes main ask_question nor poisons main PostToolUse dedupe.
+    const mainAsk = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: {
+          id: 'shared-ask-1',
+          name: 'ask_question',
+          args: { questions: [{ question: 'Proceed?' }] },
+        },
+      },
+    });
+    expect(JSON.parse(mainAsk.stdout)).toEqual({ decision: 'allow' });
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PostToolUse',
+      stdinJson: {
+        hookEventName: 'PostToolUse',
+        conversationId: SUB_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-ask-1', name: 'ask_question' },
+      },
+    });
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+    expect(postToolCalls).toHaveLength(0);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PostToolUse',
+      stdinJson: {
+        hookEventName: 'PostToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'shared-ask-1', name: 'ask_question' },
+      },
+    });
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+    expect(postToolCalls).toHaveLength(1);
+  });
+
+  test('#1882: isSubagentCall normalizes whitespace/case and exempts explicit -r resumeConversationId with a differing rootConversationId', async () => {
+    expect(isSubagentCall({ conversationId: SUB_CONV, rootConversationId: '   \t\n ' })).toBe(
+      false,
+    );
+    expect(isSubagentCall({ conversationId: '   ', rootConversationId: MAIN_CONV })).toBe(false);
+    expect(
+      isSubagentCall({
+        conversationId: MAIN_CONV.toUpperCase(),
+        rootConversationId: ` ${MAIN_CONV.toLowerCase()} `,
+      }),
+    ).toBe(false);
+    expect(
+      isSubagentCall({
+        conversationId: SUB_CONV.toUpperCase(),
+        rootConversationId: MAIN_CONV.toLowerCase(),
+      }),
+    ).toBe(true);
+    expect(
+      isSubagentCall(
+        { conversationId: ` ${SUB_CONV.toUpperCase()} `, rootConversationId: MAIN_CONV },
+        SUB_CONV,
+      ),
+    ).toBe(false);
+    expect(
+      isSubagentCall({ conversationId: CHILD_CONV, rootConversationId: MAIN_CONV }, SUB_CONV),
+    ).toBe(true);
+
+    const { bridge, decisions, presented, sessionStartCalls, stopCalls } = setupHarness({
+      holdMs: 5000,
+      resumeConversationId: SUB_CONV,
+    });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    // Resumed conversation with a differing persisted rootConversationId stays main-agent.
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'SessionStart',
+      stdinJson: {
+        hookEventName: 'SessionStart',
+        conversationId: ` ${SUB_CONV.toUpperCase()} `,
+        rootConversationId: MAIN_CONV,
+      },
+    });
+    expect(sessionStartCalls).toHaveLength(1);
+
+    const resumedHold = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: SUB_CONV.toUpperCase(),
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'resumed-run-1', name: 'run_command', args: { CommandLine: 'pwd' } },
+      },
+    });
+    await until(() => presented.length === 1, 'held card for resumed conversation');
+    const card = mustItem(presented[0], 'resumed main card');
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    // A child subagent spawned by the resumed conversation still gets ask with no card or Stop.
+    const childSub = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        conversationId: CHILD_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'child-run-1', name: 'run_command', args: { CommandLine: 'echo child' } },
+      },
+    });
+    expect(JSON.parse(childSub.stdout)).toEqual({ decision: 'ask' });
+    expect(presented).toHaveLength(1);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'Stop',
+      stdinJson: {
+        hookEventName: 'Stop',
+        conversationId: CHILD_CONV,
+        rootConversationId: MAIN_CONV,
+      },
+    });
+    expect(stopCalls).toHaveLength(0);
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    expect(JSON.parse((await resumedHold).stdout)).toEqual({ decision: 'allow' });
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'Stop',
+      stdinJson: {
+        hookEventName: 'Stop',
+        conversationId: SUB_CONV.toUpperCase(),
+        rootConversationId: MAIN_CONV,
+      },
+    });
     expect(stopCalls).toHaveLength(1);
   });
 
