@@ -100,6 +100,14 @@ export interface PtySessionSetupDeps {
    * pre-durable-fix behavior (always paintable).
    */
   observeLocalPtyOutput?: (data: Uint8Array) => void;
+  /**
+   * Called once when a local terminal write in `onRawData` fails and forces
+   * wrapper detach (`setWrapperDetached(true)`). Used to restore outer TTY
+   * `OPOST`, stop the status bar, and dispose suspend listeners because a later
+   * `detachLocalTerminal()` call sees `isWrapperDetached() === true` and exits
+   * early (#1885).
+   */
+  onLocalWriteDetach?: () => void;
 }
 
 export interface PtySessionSetupArgs {
@@ -231,6 +239,7 @@ export function createPtySessionForSession(
     cleanup,
     exitProcess = (code: number) => process.exit(code),
     observeLocalPtyOutput,
+    onLocalWriteDetach,
   } = deps;
   const { sessionId, workingDirectory, extraArgs, passThrough, reservedRows = 0, launch } = args;
 
@@ -290,6 +299,11 @@ export function createPtySessionForSession(
               } catch {
                 // stdin may already be unusable
               }
+            }
+            try {
+              onLocalWriteDetach?.();
+            } catch (detachErr) {
+              logError(`Local write-detach callback failed: ${errorToString(detachErr)}`);
             }
             process.stdin.pause();
             process.stdin.removeAllListeners('data');

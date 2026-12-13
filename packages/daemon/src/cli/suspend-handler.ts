@@ -135,7 +135,9 @@ export function installSuspendHandler(
         ok = false;
       }
     }
-    options.rawOutput?.restore();
+    if (options.rawOutput && !options.rawOutput.restore()) {
+      ok = false;
+    }
     try {
       process.stdin.pause();
     } catch (err) {

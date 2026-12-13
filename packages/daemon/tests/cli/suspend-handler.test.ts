@@ -405,4 +405,101 @@ describe('installSuspendHandler', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('SIGTSTP aborts SIGSTOP and warns when rawOutput.restore() returns false on a real PTY', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-suspend-restore-fail-'));
+    const resultPath = path.join(dir, 'result.json');
+    const sttyLink = path.join(dir, 'stty');
+    const realStty = fs.existsSync('/bin/stty') ? '/bin/stty' : '/usr/bin/stty';
+    fs.symlinkSync(realStty, sttyLink);
+
+    const suspendMod = path.resolve(import.meta.dir, '../../src/cli/suspend-handler.ts');
+    const rawOutputMod = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
+    const script = `
+      import * as fs from 'node:fs';
+      import { installSuspendHandler } from ${JSON.stringify(suspendMod)};
+      import { createTtyRawOutput, parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+
+      function readOpost(): boolean | null {
+        const res = Bun.spawnSync([${JSON.stringify(realStty)}, '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        return parseOpostEnabled(Buffer.from(res.stdout).toString('utf8'));
+      }
+
+      const errors: string[] = [];
+      const rawOutput = createTtyRawOutput({
+        fd: 1,
+        sttyPath: ${JSON.stringify(sttyLink)},
+        onError: (err) => errors.push(err.message),
+      });
+      process.stdin.setRawMode(true);
+      const entered = rawOutput.enter();
+      const opostAfterEnter = readOpost();
+
+      // Remove the stty symlink so rawOutput.restore() fails with ENOENT and returns false.
+      fs.unlinkSync(${JSON.stringify(sttyLink)});
+
+      const signals: Array<NodeJS.Signals | number> = [];
+      const stderrLines: string[] = [];
+      const ctl = installSuspendHandler({
+        rawOutput,
+        kill: (_pid, sig) => signals.push(sig),
+        writeStderr: (msg) => stderrLines.push(msg),
+      });
+
+      process.kill(process.pid, 'SIGTSTP');
+      await new Promise((r) => setTimeout(r, 40));
+
+      ctl.dispose();
+      // Restore real OPOST before leaving the PTY.
+      Bun.spawnSync([${JSON.stringify(realStty)}, 'opost'], {
+        stdin: Bun.file(1),
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+
+      fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+        entered,
+        opostAfterEnter,
+        signals,
+        stderr: stderrLines.join(''),
+        errorCount: errors.length,
+      }));
+    `;
+
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+      terminal: {
+        cols: 80,
+        rows: 24,
+        data() {},
+      },
+    });
+    try {
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      const result = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+        entered: boolean;
+        opostAfterEnter: boolean | null;
+        signals: Array<string | number>;
+        stderr: string;
+        errorCount: number;
+      };
+      expect(result.entered).toBe(true);
+      expect(result.opostAfterEnter).toBe(false);
+      expect(result.signals.filter((s) => s === 'SIGSTOP')).toEqual([]);
+      expect(result.stderr).toContain('cannot suspend (terminal teardown failed)');
+      expect(result.stderr).toContain('Ctrl+B d');
+      expect(result.errorCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

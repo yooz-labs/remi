@@ -26,6 +26,13 @@ import { PtyQuiescenceGate } from './pty-quiescence-gate.ts';
 import { StatusBar, childRows } from './status-bar.ts';
 import { createTtyRawOutput } from './tty-raw-output.ts';
 
+const SIGNAL_EXIT_CODES = {
+  SIGINT: 130,
+  SIGTERM: 143,
+  SIGHUP: 129,
+} as const;
+type AttachSignal = keyof typeof SIGNAL_EXIT_CODES;
+
 export interface AttachClientOptions {
   host: string;
   port: number;
@@ -82,6 +89,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
   const rawOutput = createTtyRawOutput({ fd: outputFd });
   let rawOutputRestoreFailed = false;
   let exitListenerAttached = false;
+  const signalListeners: Array<{ signal: AttachSignal; listener: () => void }> = [];
   const onProcessExit = (): void => {
     rawOutput.restore();
   };
@@ -169,6 +177,9 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
     if (exitListenerAttached) {
       exitListenerAttached = false;
       process.removeListener('exit', onProcessExit);
+    }
+    for (const { signal, listener } of signalListeners.splice(0)) {
+      process.removeListener(signal, listener);
     }
     restoreRawOutput();
     if (rawOutputRestoreFailed) {
@@ -545,6 +556,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
     ws = new WebSocket(target.url, target.options as never);
 
     const connectionTimer = setTimeout(() => {
+      if (resolved) return;
+      restoreRawOutput();
       writeOutput(`\n[timed out connecting to daemon at ${host}:${port}]\n`);
       finish({ exitCode: 1, reason: 'timeout' });
     }, timeout);
@@ -571,6 +584,15 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
         if (!exitListenerAttached) {
           exitListenerAttached = true;
           process.on('exit', onProcessExit);
+        }
+        if (signalListeners.length === 0) {
+          for (const signal of Object.keys(SIGNAL_EXIT_CODES) as AttachSignal[]) {
+            const listener = (): void => {
+              finish({ exitCode: SIGNAL_EXIT_CODES[signal], reason: 'error' });
+            };
+            signalListeners.push({ signal, listener });
+            process.on(signal, listener);
+          }
         }
         rawOutput.enter();
         process.stdin.resume();
@@ -702,6 +724,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           })
           .catch((err) => {
             clearTimeout(connectionTimer);
+            if (resolved) return;
+            restoreRawOutput();
             writeOutput(`\n[auth failed: ${errorToString(err)}]\n`);
             finish({ exitCode: 1, reason: 'error' });
           });
@@ -728,6 +752,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
 
     ws.onerror = () => {
       clearTimeout(connectionTimer);
+      if (resolved) return;
+      restoreRawOutput();
       writeOutput(`\n[cannot connect to daemon at ${host}:${port}]\n`);
       finish({ exitCode: 1, reason: 'error' });
     };

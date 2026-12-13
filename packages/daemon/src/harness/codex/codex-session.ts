@@ -774,6 +774,9 @@ export function createCodexSession(
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      ...(ctx.onLocalWriteDetach !== undefined && {
+        onLocalWriteDetach: ctx.onLocalWriteDetach,
+      }),
     },
     {
       sessionId,

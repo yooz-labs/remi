@@ -231,7 +231,7 @@ import { probeDaemonSessionPort, probeWrapperSessionPort } from './cli/session-p
 import { startSessionPort } from './cli/session-port-start.ts';
 import { StatusBar, childRows } from './cli/status-bar.ts';
 import { installStatusLineForLaunch } from './cli/statusline-installer.ts';
-import { installSuspendHandler } from './cli/suspend-handler.ts';
+import { type SuspendHandlerController, installSuspendHandler } from './cli/suspend-handler.ts';
 import { createTtyRawOutput } from './cli/tty-raw-output.ts';
 import { isRemiBinaryPath, startUpdateWatcher } from './cli/update-watcher.ts';
 import { loadDaemonTls } from './config/daemon-tls.ts';
@@ -2112,6 +2112,15 @@ const outerRawOutput = createTtyRawOutput({
   fd: 1,
   onError: (err) => logError(`[TTY] ${err.message}`),
 });
+let activeSuspendController: SuspendHandlerController | null = null;
+
+function handleLocalWriteDetach(): void {
+  activeSuspendController?.dispose();
+  activeSuspendController = null;
+  statusBar?.stop();
+  statusBar = null;
+  outerRawOutput.restore();
+}
 
 // Best-effort synchronous cleanup on any exit path. SIGINT/SIGTERM already
 // run the async cleanup() which calls hookConfigManager.uninstall(); this
@@ -2353,6 +2362,7 @@ async function createNewSession(
       messageApi,
       sendAndRecord,
       sendMessage,
+      ...(passThrough && { onLocalWriteDetach: handleLocalWriteDetach }),
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
@@ -4312,6 +4322,8 @@ async function performCleanup(): Promise<void> {
 
   // Stop and clear the reserved-row status bar (#565) before the rest of
   // teardown so the terminal is left clean. No-op in daemon mode (null).
+  activeSuspendController?.dispose();
+  activeSuspendController = null;
   statusBar?.stop();
   statusBar = null;
 
@@ -5142,6 +5154,7 @@ if (cliDaemonMode) {
       process.stdin.resume();
     },
   });
+  activeSuspendController = suspendController;
 
   const detachScanner = new DetachScanner({
     onDetach: () => {
@@ -5206,6 +5219,9 @@ if (cliDaemonMode) {
     // Tear down the wrapper-mode SIGTSTP/SIGCONT listeners; once the local
     // terminal is gone there is no value in suspending the process.
     suspendController.dispose();
+    if (activeSuspendController === suspendController) {
+      activeSuspendController = null;
+    }
 
     // Stop the reserved-row bar and clear it while the real fd is still valid
     // (the sighup branch nulls it below). Restore Claude's full winsize so the
