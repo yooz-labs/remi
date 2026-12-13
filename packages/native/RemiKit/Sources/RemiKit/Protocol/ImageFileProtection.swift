@@ -6,6 +6,12 @@ import Foundation
 /// does not grant transfer authority or prove behavior while the device locks. The future
 /// owner must close protected descriptors on lifecycle changes and reapply/check attributes
 /// after renames. Backup exclusion is advisory, not proof that a file cannot be backed up.
+///
+/// Follow-up before any iOS enablement (PR #1877 review): the protection and backup values
+/// are applied and read through the path URL, not the verified descriptor, so a swap between
+/// the descriptor check and the URL read is not excluded. Move these checks to descriptor-based
+/// reads. Not reachable today: iOS image storage is disabled at compile time
+/// (`ImageInstallationKeyStore.beginPending`, `ImageInstallationOwner.open`, `ImageSnapshotOwner`).
 enum ImageFileProtection {
     enum Failure: Error { case unavailable }
 

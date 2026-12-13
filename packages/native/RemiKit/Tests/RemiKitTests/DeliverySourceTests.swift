@@ -36,6 +36,8 @@ struct DeliverySourceTests {
             arguments: ["image", identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let output = Pipe(), input = Pipe()
+        // A peer that already exited must not kill the test runner with SIGPIPE.
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
         let log = own.appendingPathComponent("image-source.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
@@ -49,7 +51,7 @@ struct DeliverySourceTests {
         var connection: RemiConnection?
         func stop() async {
             await connection?.stop()
-            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            if peer.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8)) }
             try? input.fileHandleForWriting.close()
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while peer.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
@@ -99,6 +101,8 @@ struct DeliverySourceTests {
             arguments: [mode, identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let output = Pipe(), input = Pipe()
+        // A peer that already exited must not kill the test runner with SIGPIPE.
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
         let log = own.appendingPathComponent("source.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
@@ -112,7 +116,7 @@ struct DeliverySourceTests {
         var store: MachineStore?
         func stop() async {
             store?.stop()
-            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            if peer.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8)) }
             try? input.fileHandleForWriting.close()
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while peer.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
