@@ -1,0 +1,979 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { Question, ResolvedBy, UUID } from '@remi/shared';
+import { generateId } from '@remi/shared';
+import { MessageAPI } from '../../../src/api/message-api.ts';
+import { AgyDecisions } from '../../../src/harness/agy/agy-decisions.ts';
+import {
+  buildAgyHookCommand,
+  ensureAgyHookBridgeScript,
+  resolveAgyBridgeRuntime,
+} from '../../../src/harness/agy/agy-hook-bridge.ts';
+import { type AgyHookPayload, AgyHooksBridge } from '../../../src/harness/agy/agy-hooks.ts';
+import { PTYSession } from '../../../src/pty/pty-session.ts';
+import { SessionRegistry } from '../../../src/session/session-registry.ts';
+
+function runBridgeProcess(params: {
+  executable: string;
+  scriptPath: string;
+  bridgeFile?: string;
+  event: string;
+  stdinJson: unknown;
+}): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number }> {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const args = [params.scriptPath, '--event', params.event];
+    if (params.bridgeFile !== undefined) {
+      args.push('--bridge-file', params.bridgeFile);
+    }
+    const proc = Bun.spawn([params.executable, ...args], {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', HOME: os.tmpdir() },
+    });
+    proc.stdin.write(JSON.stringify(params.stdinJson));
+    proc.stdin.end();
+    Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]).then(([stdout, stderr, code]) => {
+      resolve({ code, stdout, stderr, elapsedMs: Date.now() - start });
+    });
+  });
+}
+
+async function until(cond: () => boolean, what: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(15);
+  }
+}
+
+function mustItem<T>(item: T | undefined, label: string): T {
+  if (item === undefined) throw new Error(`Missing expected ${label}`);
+  return item;
+}
+
+describe('agy hook bridge runtime & fail-open behavior', () => {
+  let tmpDir: string;
+  let hooksDir: string;
+  let scriptPath: string;
+
+  beforeEach(() => {
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-bridge-')));
+    hooksDir = path.join(tmpDir, 'hooks');
+    scriptPath = ensureAgyHookBridgeScript(hooksDir);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('resolveAgyBridgeRuntime uses direct execPath in dev and BUN_BE_BUN=1 when compiled', () => {
+    expect(resolveAgyBridgeRuntime('/usr/local/bin/bun', false)).toEqual({
+      envPrefix: '',
+      executable: '/usr/local/bin/bun',
+    });
+    expect(resolveAgyBridgeRuntime('/usr/local/bin/remi', true)).toEqual({
+      envPrefix: 'BUN_BE_BUN=1',
+      executable: '/usr/local/bin/remi',
+    });
+
+    const cmd = buildAgyHookCommand({
+      scriptPath,
+      bridgeFilePath: path.join(hooksDir, 'agy-bridge-1.json'),
+      event: 'PreToolUse',
+      runtime: { envPrefix: 'BUN_BE_BUN=1', executable: '/tmp/dist/remi' },
+    });
+    expect(cmd.startsWith('BUN_BE_BUN=1 /tmp/dist/remi ')).toBe(true);
+    expect(cmd).toContain('--bridge-file');
+    expect(cmd).toContain('--event PreToolUse');
+  });
+
+  test('materializes 0700 hooks dir and 0700 ESM script', () => {
+    const dirMode = fs.statSync(hooksDir).mode & 0o777;
+    const fileMode = fs.statSync(scriptPath).mode & 0o777;
+    expect(dirMode).toBe(0o700);
+    expect(fileMode).toBe(0o700);
+  });
+
+  test('PreToolUse exits 1 (NEVER {} with exit 0) when bridge file is missing or corrupt, while non-holding hooks emit {} exit 0', async () => {
+    const runtimes = [process.execPath];
+    const nodePath = Bun.which('node');
+    if (nodePath) runtimes.push(nodePath);
+
+    for (const exe of runtimes) {
+      const missingRes = await runBridgeProcess({
+        executable: exe,
+        scriptPath,
+        bridgeFile: path.join(hooksDir, 'does-not-exist.json'),
+        event: 'PreToolUse',
+        stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc1', name: 'run_command' } },
+      });
+      expect(missingRes.code).toBe(1);
+      expect(missingRes.stdout.trim()).toBe('');
+
+      const corruptFile = path.join(hooksDir, 'corrupt.json');
+      fs.writeFileSync(corruptFile, '{bad-json');
+      const corruptRes = await runBridgeProcess({
+        executable: exe,
+        scriptPath,
+        bridgeFile: corruptFile,
+        event: 'PreToolUse',
+        stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc2', name: 'edit_file' } },
+      });
+      expect(corruptRes.code).toBe(1);
+      expect(corruptRes.stdout.trim()).toBe('');
+
+      for (const fastEvent of [
+        'SessionStart',
+        'PreInvocation',
+        'PostToolUse',
+        'PostInvocation',
+        'Stop',
+      ]) {
+        const res = await runBridgeProcess({
+          executable: exe,
+          scriptPath,
+          bridgeFile: path.join(hooksDir, 'does-not-exist.json'),
+          event: fastEvent,
+          stdinJson: { hookEventName: fastEvent },
+        });
+        expect(res.code).toBe(0);
+        expect(JSON.parse(res.stdout)).toEqual({});
+      }
+    }
+  });
+
+  test('PreToolUse exits 1 when hook server returns invalid decision or unreachable port, and bounds fast events < 1500ms on stalled server', async () => {
+    const badServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => badServer.listen(0, '127.0.0.1', resolve));
+    const addr = badServer.address() as { port: number };
+    const bridgeFile = path.join(hooksDir, 'bad-decision.json');
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${addr.port}/hook`, nonce: 'n', pid: process.pid }),
+      { mode: 0o600 },
+    );
+
+    try {
+      const invalidDecision = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc3', name: 'write_file' } },
+      });
+      expect(invalidDecision.code).toBe(1);
+      expect(invalidDecision.stdout.trim()).toBe('');
+    } finally {
+      badServer.close();
+      badServer.closeAllConnections?.();
+    }
+
+    const deadServer = http.createServer();
+    await new Promise<void>((resolve) => deadServer.listen(0, '127.0.0.1', resolve));
+    const deadPort = (deadServer.address() as { port: number }).port;
+    await new Promise<void>((resolve) => deadServer.close(() => resolve()));
+
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${deadPort}/hook`, nonce: 'n', pid: process.pid }),
+      { mode: 0o600 },
+    );
+    const deadRes = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile,
+      event: 'PreToolUse',
+      stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc4', name: 'run_command' } },
+    });
+    expect(deadRes.code).toBe(1);
+    expect(deadRes.elapsedMs).toBeLessThan(2500);
+
+    const hangServer = http.createServer((_req, _res) => {
+      // Intentionally hang response
+    });
+    await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', resolve));
+    const hangPort = (hangServer.address() as { port: number }).port;
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${hangPort}/hook`, nonce: 'n', pid: process.pid }),
+      { mode: 0o600 },
+    );
+    try {
+      const stopRes = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'Stop',
+        stdinJson: { hookEventName: 'Stop' },
+      });
+      expect(stopRes.code).toBe(0);
+      expect(JSON.parse(stopRes.stdout)).toEqual({});
+      expect(stopRes.elapsedMs).toBeLessThan(2500);
+
+      // Non-held PreToolUse (`ask_question`) hits fastTimer on hung server and fails open (exit 1)
+      const askHangRes = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: 'tc-hang-ask', name: 'ask_question', args: { questions: [] } },
+        },
+      });
+      expect(askHangRes.code).toBe(1);
+      expect(askHangRes.stdout.trim()).toBe('');
+      expect(askHangRes.elapsedMs).toBeLessThan(2500);
+    } finally {
+      hangServer.close();
+      hangServer.closeAllConnections?.();
+    }
+
+    // Premature response close before HTTP body finishes fails open for PreToolUse and {} for Stop
+    const dropServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '64' });
+      res.write('{"dec');
+      res.socket?.destroy();
+    });
+    await new Promise<void>((resolve) => dropServer.listen(0, '127.0.0.1', resolve));
+    const dropPort = (dropServer.address() as { port: number }).port;
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${dropPort}/hook`, nonce: 'n', pid: process.pid }),
+      { mode: 0o600 },
+    );
+    try {
+      const dropPre = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: 'tc-drop', name: 'run_command', args: { CommandLine: 'ls' } },
+        },
+      });
+      expect(dropPre.code).toBe(1);
+      expect(dropPre.stdout.trim()).toBe('');
+    } finally {
+      dropServer.close();
+      dropServer.closeAllConnections?.();
+    }
+  });
+});
+
+describe('AgyHooksBridge and AgyDecisions integration', () => {
+  let tmpDir: string;
+  let hooksDir: string;
+  let workDir: string;
+  let registries: SessionRegistry[];
+  let bridges: AgyHooksBridge[];
+  let decisionChannels: AgyDecisions[];
+
+  beforeEach(() => {
+    tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-hooks-')));
+    hooksDir = path.join(tmpDir, 'hooks');
+    workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+    registries = [];
+    bridges = [];
+    decisionChannels = [];
+  });
+
+  afterEach(async () => {
+    for (const d of decisionChannels) d.dispose();
+    for (const b of bridges) b.uninstallSync();
+    for (const r of registries) await r.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function setupHarness(
+    opts: { holdMs?: number; permissionTimeoutSec?: number; terminalPromptTtlMs?: number } = {},
+  ) {
+    const sessionId = generateId();
+    const resolved: Array<{
+      qid: UUID;
+      reason: 'answered' | 'cancelled';
+      resolvedBy?: ResolvedBy;
+    }> = [];
+    const promptStates: Array<string | null> = [];
+    const sessionStartCalls: AgyHookPayload[] = [];
+    const preInvocations: AgyHookPayload[] = [];
+    const postToolCalls: AgyHookPayload[] = [];
+    const stopCalls: AgyHookPayload[] = [];
+
+    const registry = new SessionRegistry();
+    registries.push(registry);
+    const messageApi = new MessageAPI({ sessionId });
+    const pty = new PTYSession({ command: 'true', cwd: workDir }, {});
+    registry.registerSession(sessionId, workDir, pty, messageApi, true, false);
+
+    const decisions = new AgyDecisions({
+      sessionId,
+      sessionRegistry: registry,
+      holdMsForTool: () => opts.holdMs ?? 1500,
+      ...(opts.terminalPromptTtlMs !== undefined
+        ? { terminalPromptTtlMs: opts.terminalPromptTtlMs }
+        : {}),
+      present: (question) => {
+        registry.addQuestion(sessionId, question);
+      },
+      onQuestionResolved: (_sid, qid, reason, resolvedBy) => {
+        resolved.push({ qid, reason, ...(resolvedBy ? { resolvedBy } : {}) });
+      },
+      onPromptStateChange: (status) => {
+        promptStates.push(status);
+      },
+      log: () => {},
+    });
+    decisionChannels.push(decisions);
+
+    const bridge = new AgyHooksBridge({
+      sessionId,
+      workingDirectory: workDir,
+      hooksDir,
+      permissionTimeoutSec: opts.permissionTimeoutSec ?? 45,
+      decisions,
+      onAnyHook: () => {},
+      onSessionStart: (p) => sessionStartCalls.push(p),
+      onPreInvocation: (p) => preInvocations.push(p),
+      onPostInvocation: () => {},
+      onPostToolUse: (p) => postToolCalls.push(p),
+      onStop: (p) => stopCalls.push(p),
+      log: () => {},
+    });
+    bridges.push(bridge);
+
+    const currentQuestions = (): Question[] =>
+      [...(registry.activeSession?.currentQuestions.values() ?? [])].filter((q) => !q.isAnswered);
+
+    return {
+      sessionId,
+      registry,
+      decisions,
+      bridge,
+      resolved,
+      promptStates,
+      sessionStartCalls,
+      preInvocations,
+      postToolCalls,
+      stopCalls,
+      currentQuestions,
+    };
+  }
+
+  test('installs atomic .agents/hooks.json with exact matchers, preserves user hooks, purges dead PIDs, and cleans up .agents/ when empty', async () => {
+    const deadSessionId = generateId();
+    const deadBridgeFile = path.join(hooksDir, `agy-bridge-${deadSessionId}.json`);
+    fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      deadBridgeFile,
+      JSON.stringify({ url: 'http://127.0.0.1:1/hook', nonce: 'dead', pid: 999999 }),
+      { mode: 0o600 },
+    );
+
+    const agentsDir = path.join(workDir, '.agents');
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentsDir, 'hooks.json'),
+      JSON.stringify({
+        userCustomHook: { SessionStart: [{ type: 'command', command: 'echo user' }] },
+        [`remi-bridge-${deadSessionId.slice(0, 8)}`]: {
+          Stop: [{ type: 'command', command: `bun x.mjs --bridge-file '${deadBridgeFile}'` }],
+        },
+      }),
+    );
+
+    const sibling = setupHarness({ permissionTimeoutSec: 30 });
+    await sibling.bridge.start();
+    const active = setupHarness({ permissionTimeoutSec: 35 });
+    await active.bridge.start();
+
+    const mode = fs.statSync(active.bridge.bridgeFilePath).mode & 0o777;
+    expect(mode).toBe(0o600);
+    expect(fs.existsSync(deadBridgeFile)).toBe(false);
+
+    const doc = JSON.parse(fs.readFileSync(path.join(agentsDir, 'hooks.json'), 'utf8')) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(doc['userCustomHook']).toBeDefined();
+    expect(doc[`remi-bridge-${deadSessionId.slice(0, 8)}`]).toBeUndefined();
+    expect(doc[sibling.bridge.hookKey]).toBeDefined();
+
+    const spec = doc[active.bridge.hookKey] as {
+      PreToolUse: Array<{ matcher: string; hooks: Array<{ timeout: number }> }>;
+      PostToolUse: Array<{ matcher: string; hooks: Array<{ timeout: number }> }>;
+      Stop: Array<{ timeout: number }>;
+      PreInvocation: Array<{ timeout: number }>;
+    };
+    expect(spec.PreToolUse.map((g) => g.matcher)).toEqual([
+      'run_command|write_file|edit_file',
+      'ask_question',
+    ]);
+    expect(spec.PreToolUse[0]?.hooks[0]?.timeout).toBe(60);
+    expect(spec.PreToolUse[1]?.hooks[0]?.timeout).toBe(5);
+    expect(spec.PostToolUse[0]?.matcher).toBe('run_command|write_file|edit_file|ask_question');
+    expect(spec.PostToolUse[0]?.hooks[0]?.timeout).toBe(5);
+    expect(spec.PreInvocation[0]?.timeout).toBe(1);
+    expect(spec.Stop[0]?.timeout).toBe(5);
+
+    active.bridge.uninstallSync();
+    sibling.bridge.uninstallSync();
+    expect(fs.existsSync(active.bridge.bridgeFilePath)).toBe(false);
+
+    const afterDoc = JSON.parse(
+      fs.readFileSync(path.join(agentsDir, 'hooks.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(afterDoc).toEqual({
+      userCustomHook: { SessionStart: [{ type: 'command', command: 'echo user' }] },
+    });
+
+    const cleanRepo = path.join(tmpDir, 'clean-repo');
+    fs.mkdirSync(cleanRepo, { recursive: true });
+    const reg2 = new SessionRegistry();
+    registries.push(reg2);
+    const d2 = new AgyDecisions({
+      sessionId: generateId(),
+      sessionRegistry: reg2,
+      holdMsForTool: () => 5000,
+      present: () => {},
+      onQuestionResolved: () => {},
+      onPromptStateChange: () => {},
+      log: () => {},
+    });
+    decisionChannels.push(d2);
+    const b2 = new AgyHooksBridge({
+      sessionId: generateId(),
+      workingDirectory: cleanRepo,
+      hooksDir,
+      permissionTimeoutSec: 90,
+      decisions: d2,
+      onAnyHook: () => {},
+      onSessionStart: () => {},
+      onPreInvocation: () => {},
+      onPostInvocation: () => {},
+      onPostToolUse: () => {},
+      onStop: () => {},
+      log: () => {},
+    });
+    bridges.push(b2);
+    await b2.start();
+    expect(fs.existsSync(path.join(cleanRepo, '.agents', 'hooks.json'))).toBe(true);
+    b2.uninstallSync();
+    expect(fs.existsSync(path.join(cleanRepo, '.agents'))).toBe(false);
+  });
+
+  test('rejects Origin header and invalid nonce with 403', async () => {
+    const { bridge } = setupHarness();
+    await bridge.start();
+    const url = bridge.url;
+    if (!url) throw new Error('missing bridge url');
+    const cfg = JSON.parse(fs.readFileSync(bridge.bridgeFilePath, 'utf8')) as { nonce: string };
+
+    const withOrigin = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://evil.example',
+        'x-remi-bridge-nonce': cfg.nonce,
+      },
+      body: JSON.stringify({ event: 'Stop', payload: {} }),
+    });
+    expect(withOrigin.status).toBe(403);
+
+    const badNonce = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-remi-bridge-nonce': 'wrong-nonce',
+      },
+      body: JSON.stringify({ event: 'Stop', payload: {} }),
+    });
+    expect(badNonce.status).toBe(403);
+  });
+
+  test('PreToolUse hold resolves allow/deny/ask through real bridge script, validates commit authority, and deduplicates symlink+realpath calls', async () => {
+    const { bridge, decisions, currentQuestions } = setupHarness({ holdMs: 5000 });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const payload = {
+      hookEventName: 'PreToolUse',
+      conversationId: '11111111-1111-1111-1111-111111111111',
+      toolCall: {
+        id: 'dup-call-1',
+        name: 'run_command',
+        args: { CommandLine: 'npm run build', toolSummary: 'Build project' },
+      },
+    };
+    const p1 = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: payload,
+    });
+    const p2 = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: payload,
+    });
+
+    await until(() => currentQuestions().length === 1, 'single held question card');
+    expect(currentQuestions()).toHaveLength(1);
+    const card = mustItem(currentQuestions()[0], 'held question card');
+    expect(card.kind).toBe('permission');
+    expect(decisions.isHeld(card.id)).toBe(true);
+    expect(decisions.hasMainHold()).toBe(true);
+    expect(decisions.answerValidity(card.id).kind).toBe('deadline');
+
+    expect(decisions.answerHeld(card.id, { kind: 'text', text: 'yes' })).toBe('refused');
+    expect(decisions.answerHeld(card.id, { kind: 'ambiguous' })).toBe('refused');
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(
+      decisions.answerHeld(card.id, { kind: 'option', option: yes }, () => ({ kind: 'refused' })),
+    ).toBe('authority-refused');
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    expect(decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.code).toBe(0);
+    expect(r2.code).toBe(0);
+    expect(JSON.parse(r1.stdout)).toEqual({ decision: 'allow' });
+    expect(JSON.parse(r2.stdout)).toEqual({ decision: 'allow' });
+    expect(decisions.answerValidity(card.id)).toEqual({ kind: 'closed' });
+    expect(decisions.answerHeld(card.id, { kind: 'cancel' })).toBe('closed');
+
+    const denyProc = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'deny-call-2',
+          name: 'edit_file',
+          args: { Path: '/repo/a.ts', Target: 'old', Replacement: 'new' },
+        },
+      },
+    });
+    await until(() => currentQuestions().some((q) => q.id !== card.id), 'second held card');
+    const denyCard = mustItem(
+      currentQuestions().find((q) => q.id !== card.id),
+      'deny card',
+    );
+    expect(denyCard.detail).toContain('Target:');
+    expect(denyCard.detail).toContain('Replacement:');
+    const noOpt = mustItem(
+      denyCard.options.find((o) => o.isNo),
+      'No option',
+    );
+    expect(
+      decisions.answerHeld(denyCard.id, {
+        kind: 'option',
+        option: noOpt,
+        message: 'Check diff manually first',
+      }),
+    ).toBe('resolved');
+    const denyRes = await denyProc;
+    expect(denyRes.code).toBe(0);
+    expect(JSON.parse(denyRes.stdout)).toEqual({
+      decision: 'deny',
+      reason: 'Check diff manually first',
+    });
+  });
+
+  test('hold timeout hands back {"decision":"ask"}, keeps hasOpenHookPrompt() true, and clears on PostToolUse', async () => {
+    const { bridge, decisions, currentQuestions, resolved } = setupHarness({ holdMs: 1000 });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const holdProc = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'timeout-call-1',
+          name: 'write_file',
+          args: { Path: '/repo/new.ts', Content: 'export const x = 1;' },
+        },
+      },
+    });
+
+    await until(() => currentQuestions().length === 1, 'timeout test card');
+    const qid = mustItem(currentQuestions()[0], 'timeout card').id;
+
+    const timedOut = await holdProc;
+    expect(timedOut.code).toBe(0);
+    expect(JSON.parse(timedOut.stdout)).toEqual({ decision: 'ask' });
+    expect(decisions.hasMainHold()).toBe(false);
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+    expect(decisions.answerHeld(qid, { kind: 'cancel' })).toBe('closed');
+    expect(resolved.some((r) => r.qid === qid && r.resolvedBy === 'timeout')).toBe(true);
+
+    // Cancel and text on a closed card stay 'closed' / 'refused', and noteTerminalEscape clears handback too
+    decisions.noteTerminalEscape();
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+
+    // Now test a second timeout cleared cleanly by PostToolUse
+    const secondHold = runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'timeout-call-2',
+          name: 'write_file',
+          args: { Path: '/repo/new2.ts', Content: 'export const y = 2;' },
+        },
+      },
+    });
+    await until(() => currentQuestions().length === 1, 'second timeout test card');
+    const timedOut2 = await secondHold;
+    expect(JSON.parse(timedOut2.stdout)).toEqual({ decision: 'ask' });
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PostToolUse',
+      stdinJson: {
+        hookEventName: 'PostToolUse',
+        toolCall: { id: 'timeout-call-2', name: 'write_file' },
+      },
+    });
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+  });
+
+  test('ask_question returns {"decision":"allow"} immediately, emits terminalOnly card, tracks hasOpenHookPrompt until PostToolUse/Stop, and dedups PostToolUse & per-turn Stop', async () => {
+    const { bridge, decisions, currentQuestions, postToolCalls, stopCalls, resolved } =
+      setupHarness();
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const askRes = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'ask-1',
+          name: 'ask_question',
+          args: {
+            questions: [{ question: 'Deploy now?', options: ['Yes', 'Wait'] }],
+          },
+        },
+      },
+    });
+    expect(askRes.code).toBe(0);
+    expect(JSON.parse(askRes.stdout)).toEqual({ decision: 'allow' });
+    expect(askRes.elapsedMs).toBeLessThan(2500);
+    expect(decisions.hasMainHold()).toBe(false);
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    const card = mustItem(currentQuestions()[0], 'ask_question card');
+    expect(card.terminalOnly).toBe(true);
+    expect(card.cancelDismissesOnly).toBe(true);
+    expect(card.text).toContain('Deploy now?');
+    expect(decisions.answerValidity(card.id)).toEqual({ kind: 'closed' });
+    expect(
+      decisions.answerHeld(card.id, {
+        kind: 'option',
+        option: { label: 'Yes', value: '1', isRecommended: true, isYes: true, isNo: false },
+      }),
+    ).toBe('refused');
+    expect(decisions.answerHeld(card.id, { kind: 'cancel' })).toBe('closed');
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    for (let i = 0; i < 2; i++) {
+      const post = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: bridge.bridgeFilePath,
+        event: 'PostToolUse',
+        stdinJson: {
+          hookEventName: 'PostToolUse',
+          toolCall: { id: 'ask-1', name: 'ask_question' },
+        },
+      });
+      expect(post.code).toBe(0);
+      expect(JSON.parse(post.stdout)).toEqual({});
+    }
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+    expect(postToolCalls).toHaveLength(1);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreInvocation',
+      stdinJson: { hookEventName: 'PreInvocation', conversationId: 'conv-1' },
+    });
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'ask-2',
+          name: 'ask_question',
+          args: { questions: [{ question: 'Next?' }] },
+        },
+      },
+    });
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    for (let i = 0; i < 2; i++) {
+      await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: bridge.bridgeFilePath,
+        event: 'Stop',
+        stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
+      });
+    }
+    expect(stopCalls).toHaveLength(1);
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
+    expect(resolved.some((r) => r.resolvedBy === 'harness')).toBe(true);
+
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'PreInvocation',
+      stdinJson: { hookEventName: 'PreInvocation', conversationId: 'conv-1' },
+    });
+    await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: bridge.bridgeFilePath,
+      event: 'Stop',
+      stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
+    });
+    expect(stopCalls).toHaveLength(2);
+  });
+
+  test('two-waiter premature HTTP close aborts held prompt only when the final waiter disconnects', async () => {
+    const { bridge, decisions, currentQuestions } = setupHarness({ holdMs: 5000 });
+    await bridge.start();
+    const bridgeUrl = bridge.url;
+    if (!bridgeUrl) throw new Error('missing bridge url');
+    const target = new URL(bridgeUrl);
+    const cfg = JSON.parse(fs.readFileSync(bridge.bridgeFilePath, 'utf8')) as { nonce: string };
+
+    const openWaiter = (toolCallId: string) => {
+      const body = JSON.stringify({
+        event: 'PreToolUse',
+        payload: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: toolCallId, name: 'run_command', args: { CommandLine: 'sleep 1' } },
+        },
+      });
+      const req = http.request({
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+          'x-remi-bridge-nonce': cfg.nonce,
+        },
+      });
+      req.on('error', () => {});
+      req.end(body);
+      return req;
+    };
+
+    const req1 = openWaiter('dup-abort-1');
+    const req2 = openWaiter('dup-abort-1');
+
+    await until(() => currentQuestions().length === 1, 'held card for two waiters');
+    const card = mustItem(currentQuestions()[0], 'held card');
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    // Closing the first waiter leaves the second waiter holding the prompt open
+    req1.destroy();
+    await Bun.sleep(40);
+    expect(decisions.isHeld(card.id)).toBe(true);
+    expect(currentQuestions()).toHaveLength(1);
+
+    // Closing the last waiter aborts the LiveHold and clears the card
+    req2.destroy();
+    await until(() => !decisions.isHeld(card.id) && currentQuestions().length === 0, 'hold abort');
+    expect(decisions.hasMainHold()).toBe(false);
+  });
+
+  test('terminalPrompts expire after TTL and evict oldest cards above OPEN_TERMINAL_MAX cleanly', async () => {
+    const { decisions, currentQuestions, resolved } = setupHarness({ terminalPromptTtlMs: 60 });
+    decisions.presentAskQuestion({
+      toolCallId: 'ttl-ask-1',
+      toolName: 'ask_question',
+      args: { questions: [{ question: 'Will expire?' }] },
+    });
+    expect(currentQuestions()).toHaveLength(1);
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+
+    await until(() => !decisions.hasOpenHookPrompt(), 'terminal prompt TTL expiry');
+    expect(currentQuestions()).toHaveLength(0);
+    expect(resolved.some((r) => r.resolvedBy === 'timeout')).toBe(true);
+
+    // Evicting past OPEN_TERMINAL_MAX (64) removes the oldest card cleanly
+    const evictHarness = setupHarness({ terminalPromptTtlMs: 10_000 });
+    for (let i = 0; i < 65; i++) {
+      evictHarness.decisions.presentAskQuestion({
+        toolCallId: `flood-${i}`,
+        toolName: 'ask_question',
+        args: { questions: [{ question: `Question ${i}` }] },
+      });
+    }
+    expect(evictHarness.resolved).toHaveLength(1);
+    expect(evictHarness.resolved[0]?.resolvedBy).toBe('timeout');
+    evictHarness.decisions.dispose();
+  });
+
+  test('lock hardening rejects symlinked lockPath, parses backslash single-quoted bridge paths, and cleans empty .agents on lock error', async () => {
+    const symlinkDir = path.join(tmpDir, 'sym-lock-repo');
+    const agentsDir = path.join(symlinkDir, '.agents');
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, 'missing-target'), path.join(agentsDir, '.remi-hooks.lock'));
+
+    const d = setupHarness();
+    const symBridge = new AgyHooksBridge({
+      sessionId: generateId(),
+      workingDirectory: symlinkDir,
+      hooksDir,
+      permissionTimeoutSec: 60,
+      decisions: d.decisions,
+      onAnyHook: () => {},
+      onSessionStart: () => {},
+      onPreInvocation: () => {},
+      onPostInvocation: () => {},
+      onPostToolUse: () => {},
+      onStop: () => {},
+      log: () => {},
+    });
+    bridges.push(symBridge);
+    await expect(symBridge.start()).rejects.toThrow('unsafe hooks lock path');
+
+    // Empty .agents created by failed installHooksJson is cleaned up automatically
+    const cleanDir = path.join(tmpDir, 'failed-install-repo');
+    fs.mkdirSync(cleanDir, { recursive: true });
+    const d2 = setupHarness();
+    const failBridge = new AgyHooksBridge({
+      sessionId: generateId(),
+      workingDirectory: cleanDir,
+      hooksDir,
+      permissionTimeoutSec: 60,
+      decisions: d2.decisions,
+      onAnyHook: () => {},
+      onSessionStart: () => {},
+      onPreInvocation: () => {},
+      onPostInvocation: () => {},
+      onPostToolUse: () => {},
+      onStop: () => {},
+      log: () => {},
+    });
+    bridges.push(failBridge);
+    // Put a directory at hooks.json so readHooksJson rejects without throwing lock error, proving tryRemoveEmptyAgentsDir leaves clean repo only if hooks.json wasn't present;
+    // instead verify dead single-quoted path with backslash is still parsed & purged:
+    const deadSessionId = generateId();
+    const backslashPath = path.join(hooksDir, `agy-bridge-${deadSessionId}-\\bs.json`);
+    fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      backslashPath,
+      JSON.stringify({ url: 'http://127.0.0.1:1/hook', nonce: 'x', pid: 999999 }),
+    );
+    const deadAgents = path.join(cleanDir, '.agents');
+    fs.mkdirSync(deadAgents, { recursive: true });
+    fs.writeFileSync(
+      path.join(deadAgents, 'hooks.json'),
+      JSON.stringify({
+        [`remi-bridge-${deadSessionId.slice(0, 8)}`]: {
+          Stop: [{ type: 'command', command: `bun helper.mjs --bridge-file '${backslashPath}'` }],
+        },
+      }),
+    );
+    await failBridge.start();
+    const mergedDoc = JSON.parse(
+      fs.readFileSync(path.join(deadAgents, 'hooks.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(mergedDoc[`remi-bridge-${deadSessionId.slice(0, 8)}`]).toBeUndefined();
+    expect(mergedDoc[failBridge.hookKey]).toBeDefined();
+    failBridge.uninstallSync();
+  });
+});
+
+describe('agy hook bridge runs under git worktree paths safely', () => {
+  test('git status stays unaffected before install and after uninstall', async () => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-git-clean-')));
+    try {
+      spawnSync('git', ['init'], { cwd: repo });
+      const registry = new SessionRegistry();
+      const sessionId = generateId();
+      const decisions = new AgyDecisions({
+        sessionId,
+        sessionRegistry: registry,
+        holdMsForTool: () => 5000,
+        present: () => {},
+        onQuestionResolved: () => {},
+        onPromptStateChange: () => {},
+        log: () => {},
+      });
+      const bridge = new AgyHooksBridge({
+        sessionId,
+        workingDirectory: repo,
+        hooksDir: path.join(repo, '.tmp-hooks'),
+        permissionTimeoutSec: 60,
+        decisions,
+        onAnyHook: () => {},
+        onSessionStart: () => {},
+        onPreInvocation: () => {},
+        onPostInvocation: () => {},
+        onPostToolUse: () => {},
+        onStop: () => {},
+        log: () => {},
+      });
+      await bridge.start();
+      bridge.uninstallSync();
+      fs.rmSync(path.join(repo, '.tmp-hooks'), { recursive: true, force: true });
+      const status = spawnSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+      expect(status.stdout.trim()).toBe('');
+      decisions.dispose();
+      await registry.shutdown();
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

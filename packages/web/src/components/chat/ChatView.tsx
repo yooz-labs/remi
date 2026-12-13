@@ -231,7 +231,7 @@ export function ChatView({
           </div>}
           {browserLinks && <BrowserLinks {...browserLinks} />}
           {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
-          {imageUpload && session.harness !== 'codex' && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
+          {imageUpload && (session.harness === undefined || session.harness === 'claude') && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
           <InputArea
             onSend={onSend}
             hasImageDraft={

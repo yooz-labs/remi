@@ -116,6 +116,9 @@ export interface ClientMessageEventArgs {
     messageId?: UUID,
   ];
 
+  /** Request compaction of the attached session (#1751). */
+  onCompactRequest: [sessionId: UUID, requestId: UUID, instructions?: string];
+
   /** Answer to question received. `extra` carries the structured AskUserQuestion
    *  selections / cancel flag (#627); omitted for a plain single answer. */
   onAnswer: [
@@ -200,6 +203,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onNativeAnswer',
   'onNotificationHostRequest',
   'onUserInput',
+  'onCompactRequest',
   'onAnswer',
   'onBulletExpandRequest',
   'onSessionListRequest',

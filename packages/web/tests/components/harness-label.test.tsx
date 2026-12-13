@@ -11,6 +11,7 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { HarnessId } from '@remi/shared';
 import { ChatHeader } from '../../src/components/chat/ChatHeader';
+import { ChatView } from '../../src/components/chat/ChatView';
 import { SessionCard } from '../../src/components/session/SessionCard';
 import { harnessLabel } from '../../src/lib/session-display';
 import type { ConnectionId, UISession } from '../../src/types';
@@ -34,14 +35,16 @@ const card = (harness?: HarnessId): string =>
 const header = (harness?: HarnessId): string =>
   renderToStaticMarkup(<ChatHeader session={session(harness)} />);
 
-/** The one label chip, which is all a Codex session may add. */
+/** The one label chip, which is all a non-Claude session may add. */
 const CHIP = /<span class="[^"]*">Codex<\/span>/;
+const AGY_CHIP = /<span class="[^"]*">Antigravity<\/span>/;
 
 describe('harnessLabel', () => {
   test('names a harness other than Claude, and nothing for Claude or no harness', () => {
     expect(harnessLabel(undefined)).toBeNull();
     expect(harnessLabel('claude')).toBeNull();
     expect(harnessLabel('codex')).toBe('Codex');
+    expect(harnessLabel('agy')).toBe('Antigravity');
     expect(harnessLabel('opencode')).toBe('OpenCode');
   });
 });
@@ -73,6 +76,7 @@ describe('harnessLabel for a harness this build does not know (G13)', () => {
   test('the known harnesses are unchanged', () => {
     expect(label('claude')).toBeNull();
     expect(label('codex')).toBe('Codex');
+    expect(label('agy')).toBe('Antigravity');
     expect(label('opencode')).toBe('OpenCode');
     expect(label(undefined)).toBeNull();
   });
@@ -96,6 +100,10 @@ describe.each([
     expect(render('codex')).toMatch(CHIP);
   });
 
+  test('an Antigravity session shows its label', () => {
+    expect(render('agy')).toMatch(AGY_CHIP);
+  });
+
   test('a Claude session, and one with no harness, is exactly what it was: no label, identical markup', () => {
     expect(render('claude')).toBe(render(undefined));
     expect(render(undefined)).not.toContain('Codex');
@@ -104,5 +112,31 @@ describe.each([
 
   test('a Codex session differs from a Claude one by the label and nothing else', () => {
     expect(render('codex').replace(CHIP, '')).toBe(render('claude'));
+  });
+});
+
+describe('ChatView ImageUpload visibility by harness', () => {
+  const renderChat = (harness?: HarnessId): string =>
+    renderToStaticMarkup(
+      <ChatView
+        session={session(harness)}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        imageUpload={{
+          enabled: true,
+          state: { phase: 'idle' },
+          onSelect: () => {},
+          onCancel: () => {},
+          onDismiss: () => {},
+        }}
+      />,
+    );
+
+  test('renders ImageUpload for Claude and legacy sessions, and hides it for agy and codex', () => {
+    expect(renderChat(undefined)).toContain('Upload an image');
+    expect(renderChat('claude')).toContain('Upload an image');
+    expect(renderChat('agy')).not.toContain('Upload an image');
+    expect(renderChat('codex')).not.toContain('Upload an image');
   });
 });

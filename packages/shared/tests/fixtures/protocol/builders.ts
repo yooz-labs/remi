@@ -35,6 +35,8 @@ import {
   createAuthResult,
   createBulletExpandRequest,
   createBulletExpandResponse,
+  createCompactRequest,
+  createCompactResult,
   createCreateSessionRequest,
   createCreateSessionResponse,
   createDaemonUpdateAvailable,
@@ -467,6 +469,18 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   secure_push_unregister_response: () =>
     createSecurePushUnregisterResponse(REQUEST_ID, { success: true }),
   user_input_result: () => createUserInputResult(SESSION_ID, MESSAGE_ID, 'accepted'),
+  compact_request: () => ({
+    ...createCompactRequest(SESSION_ID, 'Focus on remaining test failures'),
+    id: REQUEST_ID,
+    timestamp: FIXED_TIME,
+  }),
+  compact_result: () => ({
+    ...createCompactResult(REQUEST_ID, SESSION_ID, 'completed', {
+      summary: 'Compacted earlier build output and kept current tasks.',
+    }),
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+  }),
   answer_result: () => ({
     type: 'answer_result',
     id: MESSAGE_ID,
@@ -566,7 +580,7 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   session_profiles_response: () =>
     createSessionProfilesResponse(
       REQUEST_ID,
-      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] }],
+      [{ id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] }],
       { id: 'default', source: 'built_in' },
     ),
   profile_status_request: () => createProfileStatusRequest(),
@@ -866,7 +880,7 @@ const variants: Record<
     type: 'session_profiles_response',
     build: () =>
       createSessionProfilesResponse(REQUEST_ID, [
-        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] },
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
       ]),
   },
   session_profiles_response_refused: {

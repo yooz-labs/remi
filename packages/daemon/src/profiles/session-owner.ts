@@ -159,7 +159,7 @@ export interface SessionOwnerSources {
 
 /**
  * `startSession`'s `resumeOwner` (design item 6), as `cli.ts` wires it: a record (Claude by its
- * Claude id, Codex by its thread id) or a record-less Claude transcript, through the resolver.
+ * Claude id, other harnesses by their harness session id) or a record-less Claude transcript, through the resolver.
  */
 export function makeResumeOwner(sources: SessionOwnerSources) {
   return (
@@ -177,7 +177,8 @@ export function makeResumeOwner(sources: SessionOwnerSources) {
                 .list()
                 .find(
                   (entry) =>
-                    entry.harness === 'codex' && entry.harnessSessionId?.toLowerCase() === id,
+                    entry.harness === harness &&
+                    entry.harnessSessionId?.toLowerCase() === id.toLowerCase(),
                 );
         const input =
           record ??

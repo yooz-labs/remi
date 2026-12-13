@@ -56,7 +56,7 @@ import { resolveDaemonPort } from '@/lib/port-discovery';
 import { sendNewSessionRequest, sendSessionProfilesRequest } from '@/lib/profile-requests';
 export { parseConnectionId } from '@/lib/connection-id';
 import { createAuthResponse, fingerprint, fromBase64, importPublicKey, isEncrypted, isSmallOrderPublicKey, toBase64, verify } from '@remi/shared';
-import type { AnswerSelection, ProtocolMessage } from '@remi/shared/protocol.ts';
+import type { AnswerSelection, HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
 import {
   createAnswer,
   createAuqAnswer,
@@ -87,13 +87,102 @@ function makeConnectionId(raw: string): ConnectionId {
 const CONNECTION_STAGGER_STEP_MS = 300;
 const FORCE_RECONNECT_STAGGER_JITTER_MS = 2000;
 
+export type RelayChatContext = {
+  harness: string;
+  threadId: string | null;
+  capabilities: readonly string[];
+  protocolVersion: unknown;
+  attachState: 'attached' | 'queued' | undefined;
+  readonly helloId: string;
+  readonly attachment: object;
+};
+
+export interface RelayHelloAckTarget {
+  capabilities?: readonly string[];
+  protocolVersion?: unknown;
+  sessionAttachments?: Map<string, 'attached' | 'queued'>;
+  relayChatSessions?: Map<string, RelayChatContext>;
+  structuredChatController?: { invalidateSession: (sessionId: string) => void };
+}
+
+export function applyMachineHelloAckCapabilities(
+  mc: { capabilities?: readonly string[]; protocolVersion?: unknown },
+  message: Pick<HelloAckMessage, 'capabilities' | 'protocolVersion'>,
+): boolean {
+  const rawCapabilities: unknown = message.capabilities;
+  const nextCapabilities = Array.isArray(rawCapabilities)
+    ? rawCapabilities.filter((capability): capability is string => typeof capability === 'string')
+    : [];
+  const nextProtocolVersion: unknown = message.protocolVersion;
+  const changed =
+    (mc.capabilities?.length ?? 0) !== nextCapabilities.length ||
+    (mc.capabilities ?? []).some((capability, index) => capability !== nextCapabilities[index]) ||
+    !Object.is(mc.protocolVersion, nextProtocolVersion);
+  mc.capabilities = nextCapabilities;
+  mc.protocolVersion = nextProtocolVersion;
+  return changed;
+}
+
+export function clearConnectionCapabilities(mc: {
+  capabilities?: readonly string[];
+  protocolVersion?: unknown;
+}): void {
+  mc.capabilities = undefined;
+  mc.protocolVersion = undefined;
+}
+
+export function clearRelaySessionState(
+  mc: Pick<
+    RelayHelloAckTarget,
+    'capabilities' | 'protocolVersion' | 'relayChatSessions' | 'sessionAttachments'
+  >,
+): void {
+  clearConnectionCapabilities(mc);
+  mc.relayChatSessions?.clear();
+  mc.sessionAttachments?.clear();
+}
+
+export function applyRelayHelloAck(mc: RelayHelloAckTarget, message: HelloAckMessage): void {
+  if (message.sessionId && message.attachState) {
+    mc.sessionAttachments?.set(message.sessionId, message.attachState);
+  }
+  if (!message.sessionId) {
+    applyMachineHelloAckCapabilities(mc, message);
+    return;
+  }
+  const previous = mc.relayChatSessions?.get(message.sessionId);
+  const next: RelayChatContext = {
+    helloId: message.id,
+    // Selecting an already attached child returns its cached verified hello.
+    // Only a new source hello establishes a new file attachment lifetime.
+    attachment: previous?.helloId === message.id ? previous.attachment : {},
+    harness: message.harness ?? 'claude',
+    threadId: message.harnessSessionId ?? message.claudeSessionId ?? null,
+    capabilities: Array.isArray(message.capabilities)
+      ? message.capabilities.filter((c): c is string => typeof c === 'string')
+      : [],
+    protocolVersion: message.protocolVersion as unknown,
+    attachState: message.attachState,
+  };
+  if (
+    previous &&
+    (previous.threadId !== next.threadId ||
+      previous.harness !== next.harness ||
+      previous.attachState !== next.attachState ||
+      previous.protocolVersion !== next.protocolVersion ||
+      JSON.stringify(previous.capabilities) !== JSON.stringify(next.capabilities))
+  ) {
+    mc.structuredChatController?.invalidateSession(message.sessionId);
+  }
+  const contexts = mc.relayChatSessions;
+  if (contexts && (contexts.has(message.sessionId) || contexts.size < 64)) {
+    contexts.set(message.sessionId, next);
+  }
+}
+
 /** Internal per-connection state */
 interface ManagedConnection {
-  relayChatSessions?: Map<string, {
-    harness: string; threadId: string | null; capabilities: readonly string[];
-    protocolVersion: unknown; attachState: 'attached' | 'queued' | undefined;
-    readonly helloId: string; readonly attachment: object;
-  }>;
+  relayChatSessions?: Map<string, RelayChatContext>;
   /** Explicit session selection to reattach after a fresh verified machine channel. */
   relayResumeSessionId?: string;
   client: ConnectionTransport;
@@ -185,7 +274,7 @@ function invalidateIdentityConnection(mc: ManagedConnection, message = 'Identity
   mc.browserStopSaturatedSession = undefined;
   mc.relayCancel?.(); mc.relayRequests?.closed(); mc.client.disconnect();
   mc.status = 'disconnected'; mc.helloSent = false; mc.pendingChallenge = null; mc.authAttempt = null;
-  mc.sessionAttachments?.clear(); mc.error = new Error(message);
+  clearRelaySessionState(mc); mc.error = new Error(message);
 }
 
 function supportsImageStaging(mc: ManagedConnection): boolean {
@@ -745,28 +834,7 @@ export function useConnectionManager(
         // Track session ID + attach state from hello_ack
         if (message.type === 'hello_ack') {
           if (mc.mode === 'relay') {
-            if (message.sessionId && message.attachState) mc.sessionAttachments?.set(message.sessionId, message.attachState);
-            if (message.sessionId) {
-              const previous = mc.relayChatSessions?.get(message.sessionId);
-              const next = {
-                helloId: message.id,
-                // Selecting an already attached child returns its cached verified hello.
-                // Only a new source hello establishes a new file attachment lifetime.
-                attachment: previous?.helloId === message.id ? previous.attachment : {},
-                harness: message.harness ?? 'claude',
-                threadId: message.harnessSessionId ?? message.claudeSessionId ?? null,
-                capabilities: Array.isArray(message.capabilities) ? message.capabilities.filter((c): c is string => typeof c === 'string') : [],
-                protocolVersion: message.protocolVersion as unknown,
-                attachState: message.attachState,
-              };
-              if (previous && (previous.threadId !== next.threadId || previous.harness !== next.harness ||
-                previous.attachState !== next.attachState || previous.protocolVersion !== next.protocolVersion ||
-                JSON.stringify(previous.capabilities) !== JSON.stringify(next.capabilities)))
-                mc.structuredChatController?.invalidateSession(message.sessionId);
-              const contexts = mc.relayChatSessions;
-              if (contexts && (contexts.has(message.sessionId) || contexts.size < 64))
-                contexts.set(message.sessionId, next);
-            }
+            applyRelayHelloAck(mc, message);
           } else {
             // Every observed attached hello starts a fresh client attachment scope.
             // A stop confirms the Remi session lifetime, including across a same-session hello.
@@ -784,21 +852,13 @@ export function useConnectionManager(
                 : nextHarness === 'claude'
                   ? message.claudeSessionId ?? null
                   : null;
-            const rawCapabilities: unknown = message.capabilities;
-            const nextCapabilities = Array.isArray(rawCapabilities)
-              ? rawCapabilities.filter((capability): capability is string => typeof capability === 'string')
-              : [];
-            const nextProtocolVersion: unknown = message.protocolVersion;
-            const capabilitiesChanged =
-              (mc.capabilities?.length ?? 0) !== nextCapabilities.length ||
-              (mc.capabilities ?? []).some((capability, index) => capability !== nextCapabilities[index]);
+            const capabilitiesChanged = applyMachineHelloAckCapabilities(mc, message);
             if (
               mc.sessionId !== message.sessionId ||
               mc.attachState !== message.attachState ||
               mc.harness !== nextHarness ||
               mc.harnessSessionId !== nextHarnessSessionId ||
-              capabilitiesChanged ||
-              !Object.is(mc.protocolVersion, nextProtocolVersion)
+              capabilitiesChanged
             ) {
               mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
             }
@@ -806,8 +866,6 @@ export function useConnectionManager(
             mc.attachState = message.attachState;
             mc.harness = nextHarness;
             mc.harnessSessionId = nextHarnessSessionId;
-            mc.capabilities = nextCapabilities;
-            mc.protocolVersion = nextProtocolVersion;
             mc.fileDownloadBinding = message.sessionId && nextHarnessSessionId &&
               (nextHarness === 'claude' || nextHarness === 'codex')
               ? {harness: nextHarness, harnessSessionId: nextHarnessSessionId} : undefined;
@@ -1074,8 +1132,7 @@ export function useConnectionManager(
             mc.attachState = undefined;
             mc.harness = undefined;
             mc.harnessSessionId = undefined;
-            mc.capabilities = undefined;
-            mc.protocolVersion = undefined;
+            clearConnectionCapabilities(mc);
           }
 
           if (newStatus === 'disconnected' || newStatus === 'reconnecting') {
@@ -1334,9 +1391,10 @@ export function useConnectionManager(
       onClose: () => {
         cancelNativeAttempt();
         if (connectionsMapRef.current.get(connectionId) === mc) {
-          mc.relayRequests?.closed(); mc.structuredChatController?.disconnect(); mc.relayChatSessions?.clear();
+          mc.relayRequests?.closed(); mc.structuredChatController?.disconnect();
           mc.relayBrowserLinks?.disconnect();
           invalidateFileDownload(mc);
+          clearRelaySessionState(mc);
         }
       },
       onStatus: status => {
@@ -1352,10 +1410,9 @@ export function useConnectionManager(
           mc.structuredChatController?.disconnect();
           mc.relayBrowserLinks?.disconnect();
           invalidateFileDownload(mc);
-          mc.relayChatSessions?.clear();
-          mc.sessionAttachments?.clear();
+          clearRelaySessionState(mc);
         }
-        if (status === 'disconnected') { mc.helloSent = false; mc.sessionAttachments?.clear(); mc.relayChatSessions?.clear(); }
+        if (status === 'disconnected') { mc.helloSent = false; clearRelaySessionState(mc); }
         syncState();
       },
     }, typeof tokenOrPin !== 'string');

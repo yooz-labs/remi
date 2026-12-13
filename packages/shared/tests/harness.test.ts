@@ -29,8 +29,8 @@ import type {
 } from '../src/index.ts';
 
 describe('HARNESS_IDS', () => {
-  test('names exactly claude, codex and opencode, in that order', () => {
-    expect([...HARNESS_IDS]).toEqual(['claude', 'codex', 'opencode']);
+  test('names exactly claude, codex, agy and opencode, in that order', () => {
+    expect([...HARNESS_IDS]).toEqual(['claude', 'codex', 'agy', 'opencode']);
   });
 });
 
@@ -74,6 +74,7 @@ describe('isHarnessId', () => {
     const labels: Record<HarnessId, string> = {
       claude: 'Claude Code',
       codex: 'Codex',
+      agy: 'Antigravity',
       opencode: 'OpenCode',
     };
     const stored: unknown = 'codex';

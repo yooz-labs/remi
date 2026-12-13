@@ -31,11 +31,13 @@ interface HookMatcher {
 export const DAEMON_PERMISSION_REQUEST_HOOK_TIMEOUT = 3600;
 const DEFAULT_HOOK_TIMEOUT = 5;
 /** Per-event timeout overrides (seconds), below `DEFAULT_HOOK_TIMEOUT` (#893,
- *  Epic #885 Risk 3). `UserPromptSubmit`'s listener only drives the binder --
- *  it never needs the full 5s fail-fast budget, and a short one still gates
- *  the human's prompt submission for less wall-clock time when the daemon is
- *  slow/dead. */
-const SHORT_HOOK_TIMEOUTS: Readonly<Record<string, number>> = { UserPromptSubmit: 1 };
+ *  Epic #885 Risk 3, #1751). `UserPromptSubmit` and `PostCompact` listeners are
+ *  non-blocking map/binder updates -- they never need the full 5s fail-fast
+ *  budget, and a 1s cap keeps Claude responsive when the daemon is slow or dead. */
+const SHORT_HOOK_TIMEOUTS: Readonly<Record<string, number>> = {
+  UserPromptSubmit: 1,
+  PostCompact: 1,
+};
 
 interface ClaudeSettings {
   hooks?: Record<string, HookMatcher[]>;

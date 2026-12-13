@@ -295,9 +295,15 @@ function selectClaudeSessionMatch(
 export class SessionHarnessMismatchError extends Error {
   constructor(session: StoredSession) {
     const harness = storedHarness(session);
-    super(
+    const resumeHint =
       harness === 'codex' && session.harnessSessionId
-        ? `this session ran under codex; resume it with \`remi codex resume ${shellQuote(session.harnessSessionId)}\``
+        ? `remi codex resume ${shellQuote(session.harnessSessionId)}`
+        : harness === 'agy' && session.harnessSessionId
+          ? `remi agy -r ${shellQuote(session.harnessSessionId)}`
+          : null;
+    super(
+      resumeHint
+        ? `this session ran under ${harness}; resume it with \`${resumeHint}\``
         : `this session ran under ${harness}; this build cannot resume it`,
     );
     this.name = 'SessionHarnessMismatchError';

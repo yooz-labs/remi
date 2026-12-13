@@ -274,6 +274,7 @@ public actor RemiConnection {
     private var ownedImageBeforeSend: (@Sendable () async throws -> Void)?
     private var ownedImageAfterSend: (@Sendable () async throws -> Void)?
     private var ownedBeforeChildSignature: (@Sendable () async throws -> Void)?
+    private var ownedBeforeStop: (@Sendable () async throws -> Void)?
     #endif
     private var ready = false
     private var readyWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
@@ -299,6 +300,7 @@ public actor RemiConnection {
     private var initialDirectHelloPending = false
     private var directOpeningCompleted = false
     private var shouldRun = false
+    private var hasStopped = false
     private var relayHandshake: RelayHandshake?
     private var relayChannel: RelayChannel?
     private var relaySecret: Data?
@@ -313,6 +315,8 @@ public actor RemiConnection {
     private var sendTail: Task<Void, Never>?
     private var pendingSends = 0
     private var relayClosing = false
+    private var stopEpoch: UInt64 = 0
+    private var stopTask: Task<Void, Never>?
 
     public init(
         configuration: RemiConnectionConfiguration,
@@ -375,6 +379,8 @@ public actor RemiConnection {
     #if DEBUG
     nonisolated var ownedExpectedMachineID: String? { expectedMachineID }
     var ownedConfiguration: RemiConnectionConfiguration { configuration }
+    var ownedCurrentState: RemiConnectionState { state }
+    var ownedShouldRun: Bool { shouldRun }
     /// Owned integration sessions only; production always uses normal URLSession trust.
     func useOwnedTestSession(_ session: URLSession) throws {
         guard !shouldRun else { throw RelayFailure.state }
@@ -401,10 +407,16 @@ public actor RemiConnection {
     func beforeOwnedChildSignature(_ callback: @escaping @Sendable () async throws -> Void) throws {
         guard !shouldRun else { throw RelayFailure.state }; ownedBeforeChildSignature = callback
     }
+    func beforeOwnedStop(_ callback: @escaping @Sendable () async throws -> Void) {
+        ownedBeforeStop = callback
+    }
     #endif
 
     func waitForRelayReady(until deadline: ContinuousClock.Instant) async throws {
         if ready { return }
+        guard shouldRun, !Task.isCancelled else {
+            throw Task.isCancelled ? CancellationError() : RelayFailure.closed
+        }
         guard deadline > .now else { throw RelayFailure.expired }
         let id = UUID()
         let timeout = Task {
@@ -445,13 +457,63 @@ public actor RemiConnection {
     }
 
     public func start() {
-        guard !shouldRun else { return }
+        guard !shouldRun, !hasStopped else { return }
         shouldRun = true
         runTask = Task { await run() }
     }
 
+    func startIf(_ shouldStart: @Sendable () async -> Bool) async {
+        let capturedStopEpoch = stopEpoch
+        guard !shouldRun, !hasStopped else { return }
+        guard await shouldStart() else { return }
+        guard !shouldRun, !hasStopped, stopEpoch == capturedStopEpoch else { return }
+        start()
+    }
+
     public func stop() async {
+        await stop(retire: false)
+    }
+
+    package func stop(retire: Bool) async {
         shouldRun = false
+        if retire {
+            hasStopped = true
+        }
+        stopEpoch &+= 1
+        if let existing = stopTask {
+            await awaitStopTask(existing)
+            return
+        }
+        let task = Task {
+            await self.performStop()
+        }
+        stopTask = task
+        await awaitStopTask(task)
+    }
+
+    private func awaitStopTask(_ task: Task<Void, Never>) async {
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+            Task { await self.forceCloseOnDrainTimeout() }
+        }
+    }
+
+    private func forceCloseOnDrainTimeout() {
+        shouldRun = false
+        runTask?.cancel()
+        closeSocket()
+        transition(to: .stopped)
+    }
+
+    private func performStop() async {
+        defer { stopTask = nil }
+        #if DEBUG
+        if let ownedBeforeStop {
+            do { try await ownedBeforeStop() } catch {}
+        }
+        #endif
         if configuration.relayPin != nil, let task = socket, relayChannel != nil, !relayClosing {
             relayClosing = true
             // The deadline also bounds an in-flight transport send; a BYE is attempted behind it.
@@ -488,6 +550,7 @@ public actor RemiConnection {
     }
 
     private func restart() {
+        guard !hasStopped else { return }
         shouldRun = true
         runTask?.cancel()
         runTask = Task { await run() }

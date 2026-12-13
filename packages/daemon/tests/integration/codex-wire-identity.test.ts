@@ -142,6 +142,8 @@ describe('a Codex daemon on the wire (#1179)', () => {
       expect('claudeSessionId' in (ack as object)).toBe(false);
       // Only the fake `codex` is on this PATH.
       expect(ack?.harnesses).toEqual(['codex']);
+      // A Codex session daemon advertises session_compaction (#1751).
+      expect(ack?.capabilities).toContain('session_compaction');
     } finally {
       early.ws.close();
     }

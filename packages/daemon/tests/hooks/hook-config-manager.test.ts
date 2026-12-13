@@ -58,6 +58,8 @@ describe('HookConfigManager', () => {
     expect(events).not.toContain('WorktreeCreate');
     expect(events).not.toContain('WorktreeRemove');
     expect(events).not.toContain('PreCompact');
+    expect(events).not.toContain('SessionStart');
+    expect(events).toContain('PostCompact');
     // UserPromptSubmit WAS in this skip list before #893; it is now registered
     // (the turn timer's anchor and a binder input; it was also the removed
     // auto-approve authority summary's source, #1125) — see the
@@ -91,7 +93,11 @@ describe('HookConfigManager', () => {
       // its listener is a single array push, so it never needs 5s to fail fast;
       // every other hook keeps the plain fail-fast timeout (#203).
       const expectedTimeout =
-        event === 'PermissionRequest' ? 1234 : event === 'UserPromptSubmit' ? 1 : 5;
+        event === 'PermissionRequest'
+          ? 1234
+          : event === 'UserPromptSubmit' || event === 'PostCompact'
+            ? 1
+            : 5;
       expect(hooks?.[0]?.timeout).toBe(expectedTimeout);
     }
   });
@@ -139,6 +145,10 @@ describe('HookConfigManager', () => {
       ?.find((m) => m.hooks.some((h) => h.url === hookUrl))
       ?.hooks.find((h) => h.url === hookUrl);
     expect(promptHook?.timeout).toBe(1);
+    const postCompactHook = settings.hooks['PostCompact']
+      ?.find((m) => m.hooks.some((h) => h.url === hookUrl))
+      ?.hooks.find((h) => h.url === hookUrl);
+    expect(postCompactHook?.timeout).toBe(1);
     // A representative non-permission, non-UserPromptSubmit hook is unaffected.
     const stopHook = settings.hooks['Stop']
       ?.find((m) => m.hooks.some((h) => h.url === hookUrl))

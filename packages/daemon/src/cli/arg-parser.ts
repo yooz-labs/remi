@@ -38,10 +38,16 @@ const SUBCOMMAND_LIST = [
   'migrate-permissions',
   'codex',
   'claude',
+  'agy',
   'pair',
 ] as const;
 
 export type Subcommand = (typeof SUBCOMMAND_LIST)[number];
+
+const HARNESS_SUBCOMMANDS: ReadonlySet<string> = new Set(['claude', 'codex', 'agy']);
+
+const isHarnessSubcommand = (value: string | undefined): boolean =>
+  value !== undefined && HARNESS_SUBCOMMANDS.has(value);
 
 const SUBCOMMANDS: ReadonlySet<string> = new Set(SUBCOMMAND_LIST);
 
@@ -227,6 +233,8 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   const passthroughArgs: string[] = [];
   const explicitArgs: string[] = [];
   let harness: HarnessId | undefined;
+  let sawAgyFlag = false;
+  let sawHarnessFlag = false;
   let remiProfile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
@@ -423,12 +431,22 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         remiProfile = nextArg;
         i++;
       }
+    } else if (arg === '--agy') {
+      sawAgyFlag = true;
+      if (harness === undefined) {
+        harness = 'agy';
+      } else if (harness !== 'agy' && error === undefined) {
+        error = `Error: --agy conflicts with --harness ${harness}.`;
+      }
     } else if (arg === '--harness') {
       if (!nextArg || nextArg.startsWith('-')) {
         error = 'Error: --harness requires a value.';
       } else if (!isHarnessId(nextArg)) {
         error = `Error: unknown harness "${nextArg}". Known: ${HARNESS_IDS.join(', ')}.`;
+      } else if (sawAgyFlag && nextArg !== 'agy' && error === undefined) {
+        error = `Error: --agy conflicts with --harness ${nextArg}.`;
       } else {
+        sawHarnessFlag = true;
         harness = nextArg;
         i++;
       }
@@ -445,9 +463,8 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
       showHelp = true;
     } else if (
       isSubcommand(arg as string) &&
-      subcommand !== 'codex' &&
-      subcommand !== 'claude' &&
-      !((arg === 'codex' || arg === 'claude') && subcommand !== undefined)
+      !isHarnessSubcommand(subcommand) &&
+      !(isHarnessSubcommand(arg) && subcommand !== undefined)
     ) {
       // Once either harness alias is selected, later command-looking words are its arguments.
       // An alias only starts a command when none was given: `remi stop codex` still stops.
@@ -510,11 +527,12 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
 
   if (
     error === undefined &&
-    (subcommand === 'codex' || subcommand === 'claude') &&
+    isHarnessSubcommand(subcommand) &&
     harness !== undefined &&
     harness !== subcommand
   ) {
-    error = `Error: --harness ${harness} conflicts with the ${subcommand} subcommand.`;
+    const flagName = sawAgyFlag && !sawHarnessFlag ? '--agy' : `--harness ${harness}`;
+    error = `Error: ${flagName} conflicts with the ${subcommand} subcommand.`;
   }
   if (error === undefined && qrVersion !== undefined && subcommand !== 'pair') {
     error = 'Error: --qr-version is only valid with remi pair.';

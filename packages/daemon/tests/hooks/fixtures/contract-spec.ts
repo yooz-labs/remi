@@ -10,7 +10,7 @@
  * drift test silently stop checking the changed field, not fail loudly —
  * so treat any such edit as also touching this file.
  *
- * SCOPE: only the 14 events in `REMI_REGISTERED_HOOK_EVENTS` are spec'd
+ * SCOPE: only the 15 events in `REMI_REGISTERED_HOOK_EVENTS` are spec'd
  * below. Every other one of the 31 names in `HOOK_EVENT_NAMES` is
  * structurally uncapturable in `~/.remi/hook-diag.jsonl` — Claude Code only
  * POSTs a hook Claude Code has a configured URL for, and remi registers
@@ -162,6 +162,11 @@ export const EVENT_SPECS: Record<RemiRegisteredHookEvent, EventSpec> = {
     required: ['prompt', 'session_title'],
     optional: [],
   },
+  PostCompact: {
+    // Binary-derived (#886) and registered for the first time in #1751.
+    required: ['trigger'],
+    optional: ['compact_summary'],
+  },
 };
 
 /**
@@ -191,4 +196,7 @@ export const EVENTS_WITHOUT_FIXTURES: Partial<Record<RemiRegisteredHookEvent, st
     'is binary-derived only (#886); do not read its presence as evidence the ' +
     'shape was capture-verified. A future corpus rebuild on a session run ' +
     'after this PR merges is what would close that gap.',
+  PostCompact:
+    'registered by #1751 for session compaction completion; binary-derived (#886) ' +
+    'and not yet present in the pre-#1751 hook corpus.',
 };

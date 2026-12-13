@@ -37,7 +37,7 @@ export function createSessionProfilesHandlers(deps: {
         return;
       }
       const available: { id: string; label: string; harnesses: HarnessId[] }[] = [
-        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex'] },
+        { id: 'default', label: 'Default sign-in', harnesses: ['claude', 'codex', 'agy'] },
       ];
       if ('entries' in profiles) {
         for (const [id, profile] of Object.entries(profiles.entries)) {
