@@ -71,15 +71,27 @@ final class ImageSnapshotOwner {
                 guard fd >= 0 else { throw Failure.unavailable }
                 defer { close(fd) }
                 var info = stat()
-                guard fstat(fd, &info) == 0, Self.validFile(info), info.st_size == 0,
-                      Self.sameEntry(directory: directory, name: name, descriptor: info), fsync(directory) == 0 else {
-                    throw Failure.unavailable
+                var registering = false
+                do {
+                    guard fstat(fd, &info) == 0, Self.validFile(info), info.st_size == 0,
+                          Self.sameEntry(directory: directory, name: name, descriptor: info), fsync(directory) == 0 else {
+                        throw Failure.unavailable
+                    }
+                    let device = UInt64(UInt32(bitPattern: info.st_dev))
+                    let inode = UInt64(info.st_ino)
+                    guard device > 0, inode > 0 else { throw Failure.unavailable }
+                    // Persist the new file identity before the first selected byte is written.
+                    registering = true
+                    try journal.registerSnapshot(id, device: device, inode: inode)
+                } catch {
+                    // Before the registration can be on disk, the empty file this call created
+                    // is unknown to the journal and would block the next startup; remove it.
+                    // Once the journal file may hold the identity, keep it for recovery.
+                    if !registering || !journal.lastTransitionReachedDisk {
+                        Self.removeUnregisteredEmpty(directory: directory, name: name, descriptor: fd)
+                    }
+                    throw error
                 }
-                let device = UInt64(UInt32(bitPattern: info.st_dev))
-                let inode = UInt64(info.st_ino)
-                guard device > 0, inode > 0 else { throw Failure.unavailable }
-                // Persist the new file identity before the first selected byte is written.
-                try journal.registerSnapshot(id, device: device, inode: inode)
                 guard Self.sameEntry(directory: directory, name: name, descriptor: info) else { throw Failure.unavailable }
                 let result = try ImageSnapshotCopy.capture(source: source, destination: fd, cancelled: cancelled)
                 var after = stat()
@@ -232,6 +244,16 @@ final class ImageSnapshotOwner {
                 return true
             }
         }
+    }
+
+    /// Unlink only the entry this call created: still the descriptor's inode, still empty.
+    /// Anything else is left in place for explicit recovery.
+    private static func removeUnregisteredEmpty(directory: Int32, name: String, descriptor fd: Int32) {
+        var current = stat()
+        guard fstat(fd, &current) == 0, validFile(current), current.st_size == 0,
+              sameEntry(directory: directory, name: name, descriptor: current),
+              unlinkat(directory, name, 0) == 0 else { return }
+        _ = fsync(directory)
     }
 
     private static func sameEntry(directory: Int32, name: String, descriptor: stat) -> Bool {

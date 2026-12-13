@@ -503,6 +503,49 @@ private final class BlockingImageCopy: @unchecked Sendable {
         }
     }
 
+    /// 1 promote, 2-3 reserve, 4-5 register the snapshot identity.
+    private func captureWithFailedRegistration(update: Int,
+                                               _ check: (URL, ImageDirectoryLease, ImageInstallationKeyStore, UUID) throws -> Void) throws {
+        try withStore(operations: Self.failing(update: update, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+            let selected = root.deletingLastPathComponent().appendingPathComponent("selected")
+            try Data([1, 2, 3, 4]).write(to: selected)
+            let fd = open(selected.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            defer { close(fd) }
+            let id: UUID = try {
+                let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
+                let id = try owner.journal.reserveCopy()
+                #expect(throws: (any Error).self) { try owner.snapshots.capture(id: id, source: fd) }
+                #expect(owner.journal.retired)
+                return id
+            }()
+            try check(root, lease, store, id)
+        }
+    }
+
+    @Test func unregisteredEmptySnapshotIsRemovedWhenRegistrationNeverReachedDisk() throws {
+        try captureWithFailedRegistration(update: 4) { root, lease, store, id in
+            let name = root.appendingPathComponent("image-\(id.uuidString.lowercased())")
+            #expect(!FileManager.default.fileExists(atPath: name.path))
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.first?.snapshotIdentity == nil)
+            try reopened.snapshots.abandon(id: id, confirmed: true)
+            #expect(reopened.journal.snapshot.records.isEmpty)
+        }
+    }
+
+    @Test func snapshotWhoseRegistrationMayBeDurableIsKeptForRecovery() throws {
+        try captureWithFailedRegistration(update: 5) { root, lease, store, id in
+            let name = root.appendingPathComponent("image-\(id.uuidString.lowercased())")
+            let attributes = try FileManager.default.attributesOfItem(atPath: name.path)
+            #expect(attributes[.size] as? Int == 0)
+            let reopened = try ImageInstallationOwner.open(lease: lease, keys: store)
+            #expect(reopened.journal.snapshot.records.first?.snapshotIdentity != nil)
+            try reopened.snapshots.abandon(id: id, confirmed: true)
+            #expect(!FileManager.default.fileExists(atPath: name.path))
+        }
+    }
+
     @Test func versionTwoRecordWithoutPendingDigestStillLoads() throws {
         try withStore { _, _, store, query in
             let secret = WireGuards.encodeBase64URL(Data(repeating: 0x11, count: 32))

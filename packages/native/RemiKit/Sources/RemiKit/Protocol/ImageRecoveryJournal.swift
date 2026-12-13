@@ -16,8 +16,12 @@ final class ImageRecoveryJournal {
     private var isRetired = false
     private var copyActive = false
     private var activeReader: UUID?
+    private var transitionReachedDisk = false
     var snapshot: ImageRecoveryLedger { claim.synchronized { storedSnapshot } }
     var retired: Bool { claim.synchronized { isRetired } }
+    /// Whether the latest transition got as far as replacing the journal file. False means a
+    /// failure left the file untouched (including a failed first witness phase).
+    var lastTransitionReachedDisk: Bool { claim.synchronized { transitionReachedDisk } }
 
     /// Restart never revives a pending copy or old socket. The normalized record is made
     /// durable before this object returns; failure cannot be retried through this object.
@@ -169,12 +173,14 @@ final class ImageRecoveryJournal {
         try claim.synchronized {
             guard !isRetired else { throw Failure.retired }
             guard allowDuringCopy || !copyActive else { throw Failure.copyActive }
+            transitionReachedDisk = false
             var candidate = storedSnapshot
             let result = try apply(&candidate)
             let next = try candidate.encodeJournal(secret: secret)
             do {
                 // Two-phase witness: pending digest, durable file, then commit.
                 try witness?.prepare(from: bytes, to: next)
+                transitionReachedDisk = true
                 try disk.replace(expected: bytes, with: next)
                 try witness?.commit(next)
             } catch {
