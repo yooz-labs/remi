@@ -9,8 +9,10 @@ enum OwnedBlockingWork {
         init(_ value: Value) { self.value = value }
     }
 
+    static let keychainQueueLabel = "live.yooz.remi.tests.keychain.serial"
+
     private static let keychainQueue = DispatchQueue(
-        label: "live.yooz.remi.tests.keychain.serial",
+        label: keychainQueueLabel,
         qos: .userInitiated
     )
     private static let concurrentKeychainQueue = DispatchQueue(
@@ -48,6 +50,7 @@ enum OwnedBlockingWork {
         workers: Int,
         _ operation: @Sendable @escaping (Int) -> Void
     ) async {
+        guard workers > 0 else { return }
         await withCheckedContinuation { continuation in
             let group = DispatchGroup()
             for worker in 0..<workers {

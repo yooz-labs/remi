@@ -400,20 +400,15 @@ struct NativePushActionTests {
 
     @Test @MainActor func unverifiedCooperativeCallCannotPublishSecureIDs() async throws {
         let (context, _) = try await OwnedBlockingWork.runKeychain { try Self.inputs() }
-        do {
-            let category = UNNotificationCategory(identifier: NativePushActionPolicy.prefix + "forged", actions: [], intentIdentifiers: [])
-            #expect(!NativePushActionPolicy.acceptsUnverifiedCategories([category]))
-            let foreign = UNNotificationCategory(identifier: "other-feature", actions: [], intentIdentifiers: [])
-            #expect(NativePushActionPolicy.acceptsUnverifiedCategories([foreign]))
-            let accepted = await withCheckedContinuation { continuation in
-                context.store.mergeNotificationCategories([foreign]) { continuation.resume(returning: $0) }
-            }
-            #expect(!accepted, "The owned facade refuses before the OS boundary, independent of secure-ID validation")
-            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
-        } catch {
-            await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
-            throw error
+        let category = UNNotificationCategory(identifier: NativePushActionPolicy.prefix + "forged", actions: [], intentIdentifiers: [])
+        #expect(!NativePushActionPolicy.acceptsUnverifiedCategories([category]))
+        let foreign = UNNotificationCategory(identifier: "other-feature", actions: [], intentIdentifiers: [])
+        #expect(NativePushActionPolicy.acceptsUnverifiedCategories([foreign]))
+        let accepted = await withCheckedContinuation { continuation in
+            context.store.mergeNotificationCategories([foreign]) { continuation.resume(returning: $0) }
         }
+        #expect(!accepted, "The owned facade refuses before the OS boundary, independent of secure-ID validation")
+        await OwnedBlockingWork.runKeychainNoThrow { try? context.cleanup() }
     }
 
     @Test(arguments: ["missing", "raw", "corrupt", "protected"])
@@ -455,6 +450,12 @@ struct NativePushActionTests {
         let service = query[kSecAttrService as String] as! String
         let account = query[kSecAttrAccount as String] as! String
         let cleanupBox = OwnedBlockingWork.UncheckedTransfer(query)
+        func cleanup() async {
+            await OwnedBlockingWork.runKeychainNoThrow {
+                SecItemDelete(cleanupBox.value as CFDictionary)
+                try? context.cleanup()
+            }
+        }
         do {
             let identityStore = ClientIdentityStore(service: service, account: account, pushStore: context.store)
             let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
@@ -464,23 +465,19 @@ struct NativePushActionTests {
             let outcome = await coordinator.receiveAction(content: content, identifier: try #require(set.actions.first).identifier)
             #expect(outcome == .refused && coordinator.lastBackgroundActionOutcome == .refused)
             #expect(coordinator.store == nil && !coordinator.presentsRelayNotification)
-            await OwnedBlockingWork.runKeychainNoThrow {
-                defer {
-                    SecItemDelete(cleanupBox.value as CFDictionary)
-                    try? context.cleanup()
-                }
-                #expect((try? context.store.generation()) == generation && (try? context.store.authority()) == authority)
+            try await OwnedBlockingWork.runKeychain {
+                let currentGeneration = try context.store.generation()
+                let currentAuthority = try context.store.authority()
+                #expect(currentGeneration == generation && currentAuthority == authority)
                 var read = cleanupBox.value; read[kSecReturnData as String] = true
                 var actual: CFTypeRef?
                 let status = SecItemCopyMatching(read as CFDictionary, &actual)
                 if let bytes { #expect(status == errSecSuccess && actual as? Data == bytes) }
                 else { #expect(status == errSecItemNotFound) }
             }
+            await cleanup()
         } catch {
-            await OwnedBlockingWork.runKeychainNoThrow {
-                SecItemDelete(cleanupBox.value as CFDictionary)
-                try? context.cleanup()
-            }
+            await cleanup()
             throw error
         }
     }

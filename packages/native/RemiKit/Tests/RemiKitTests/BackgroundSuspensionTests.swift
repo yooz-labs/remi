@@ -1221,20 +1221,15 @@ struct BackgroundSuspensionTests {
         // 1. Cold store initialization when identity.loadCurrent() throws still closes SQLite via defer.
         let throwingContext = try await OwnedBlockingWork.runKeychain {
             let context = try OwnedIdentityContext()
-            do {
-                let corruptItem: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: context.service,
-                    kSecAttrAccount as String: context.account,
-                    kSecValueData as String: Data("corrupt-identity".utf8),
-                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                ]
-                #expect(SecItemAdd(corruptItem as CFDictionary, nil) == errSecSuccess)
-                return context
-            } catch {
-                try? context.cleanup()
-                throw error
-            }
+            let corruptItem: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: context.service,
+                kSecAttrAccount as String: context.account,
+                kSecValueData as String: Data("corrupt-identity".utf8),
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            #expect(SecItemAdd(corruptItem as CFDictionary, nil) == errSecSuccess)
+            return context
         }
         do {
             let throwingSuite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
