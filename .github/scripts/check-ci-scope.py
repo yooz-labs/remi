@@ -4165,6 +4165,11 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
                         steps=[s for s in w["jobs"]["local-relay"]["steps"] if s.get("name") != "Report scoped soak skip"]))
         routing_refusal("relay-r7.yml", lambda w: w["on"].pop("workflow_dispatch"))
         relay_cadence_start = count
+        routing_refusal("relay-r7.yml", lambda w: w["concurrency"].update(group="${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"))
+        routing_refusal("relay-r7.yml", lambda w: w["concurrency"].update(**{"cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}))
+        routing_refusal("relay-r7.yml", lambda w: next(s for s in w["jobs"]["local-relay"]["steps"]
+                        if s.get("name") == "Check completed soak evidence").update(
+                        **{"if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false'"}))
         routing_refusal("relay-r7.yml", lambda w: w["on"].pop("schedule"))
         routing_refusal("relay-r7.yml", lambda w: w["on"]["pull_request"].pop("types"))
         routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"].pop("if"))

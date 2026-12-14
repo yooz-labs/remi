@@ -184,11 +184,14 @@ def validate():
     assert mac["jobs"]["build-test"]["runs-on"] == "macos-latest"
     assert set(mac["jobs"]) == {"build-test"}
     assert "needs" not in mac["jobs"]["build-test"]
-    for workflow in (ci, relay):
-        assert workflow["concurrency"] == {
-            "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
-            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-        }
+    assert ci["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    assert relay["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' && github.event.pull_request.number) || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' }}",
+    }
     names = {"spelling": "Spelling", "lint": "Lint", "typecheck": "Type Check", "test": "Test"}
     for key, name in names.items():
         assert ci["jobs"][key]["name"] == name, key

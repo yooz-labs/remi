@@ -788,8 +788,8 @@ other comment, executable, path or mode changes still restore all gates.
 The relay workflow runner pin `9fa98da6` likewise also accepts three reviewed
 `relay-r7.yml` blobs at that path and regular `100644` mode: `7d7cc4af` (the
 #1623 Worker listener setup) and `915d257e`, which differs from it only in the
-relay job's `BUN_VERSION` moving from 1.3.11 to 1.4.2 (#1273), and `3ca13e04`
-(the #1900 cadence and shared checkout change). Any other runner
+relay job's `BUN_VERSION` moving from 1.3.11 to 1.4.2 (#1273), and `12549b6d`
+(the #1900 cadence, shared checkout and label-specific concurrency change). Any other runner
 content, executable, path or mode change still restores all gates.
 
 ## Complete Test execution experiment (#1206)

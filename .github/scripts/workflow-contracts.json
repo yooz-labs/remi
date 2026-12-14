@@ -201,7 +201,7 @@
       {
         "name": "Check completed soak evidence",
         "id": "reuse",
-        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false'",
+        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && github.event_name != 'pull_request'",
         "env": {
           "GH_TOKEN": "${{ github.token }}"
         },

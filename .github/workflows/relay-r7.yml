@@ -8,10 +8,10 @@ on:
     branches: [main, develop]
     types: [labeled]
 
-# Scheduled and manual runs stay independent; only a newer head of this PR cancels its old soak.
+# Only reapplying relay-soak cancels an in-progress soak for the same PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' && github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' }}
 
 permissions:
   contents: read
@@ -85,7 +85,7 @@ jobs:
             tests/integration/relay-r7*.test.ts 2>&1 | tee r7-receipts/controls.log
       - name: Check completed soak evidence
         id: reuse
-        if: needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false'
+        if: needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/relay-soak-reuse.py
