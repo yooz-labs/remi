@@ -122,7 +122,7 @@ struct MacPreferencesView: View {
                     message: secureIssue,
                     systemImage: "lock.trianglebadge.exclamationmark",
                     tint: .red,
-                    actionTitle: "Retry Save",
+                    actionTitle: store.secureProfilesReconciled ? "Retry Save" : "Reload & Retry Save",
                     onAction: retrySecureProfilePersistence,
                     onDismiss: {
                         securePersistenceFailure = nil
@@ -477,7 +477,10 @@ struct MacPreferencesView: View {
     }
 
     private func retrySecureProfilePersistence() {
-        if store.persistSecureProfiles() {
+        if !store.secureProfilesReconciled {
+            store.reconcileSecureProfiles(from: .shared)
+        }
+        if store.secureProfilesReconciled && store.persistSecureProfiles() {
             securePersistenceFailure = nil
         } else {
             securePersistenceFailure = store.secureProfileIssue

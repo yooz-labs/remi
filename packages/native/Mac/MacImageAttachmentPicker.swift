@@ -85,44 +85,114 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     let attachment: MacSessionImageAttachment?
     let coordinator: RemiMacPaneSessionCoordinator
     let allowsDrop: Bool
-    @Binding var presentingPhotoPicker: Bool
-    @Binding var presentingFilePicker: Bool
+    @Binding var photoPickerPresentationID: UUID?
+    @Binding var filePickerPresentationID: UUID?
     @Binding var localErrorMessage: String?
 
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var lastPhotoPresentationID: UUID?
+    @State private var lastFilePresentationID: UUID?
     @State private var isDropTargeted = false
 
     private static let allowedFileTypes: [UTType] = [.png, .jpeg, .heic, .heif]
     private static let dropTypes: [UTType] = [.png, .jpeg, .heic, .heif, .tiff, .image]
 
+    private var photoPickerIsPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { photoPickerPresentationID != nil },
+            set: { isPresented in
+                if !isPresented {
+                    guard let dismissedID = photoPickerPresentationID else { return }
+                    lastPhotoPresentationID = dismissedID
+                    photoPickerPresentationID = nil
+                    schedulePhotoPickerDismissCleanup(presentationID: dismissedID)
+                }
+            }
+        )
+    }
+
+    private var photoSelectionBinding: Binding<PhotosPickerItem?> {
+        let activeID = photoPickerPresentationID
+        return Binding(
+            get: { selectedPhotoItem },
+            set: { newItem in
+                selectedPhotoItem = nil
+                guard let newItem else { return }
+                let presentationID = activeID ?? lastPhotoPresentationID
+                if lastPhotoPresentationID == presentationID {
+                    lastPhotoPresentationID = nil
+                }
+                if photoPickerPresentationID == presentationID {
+                    photoPickerPresentationID = nil
+                }
+                guard let presentationID else { return }
+                handlePickedPhoto(newItem, presentationID: presentationID)
+            }
+        )
+    }
+
+    private var filePickerIsPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { filePickerPresentationID != nil },
+            set: { isPresented in
+                if !isPresented {
+                    if let activeID = filePickerPresentationID {
+                        lastFilePresentationID = activeID
+                    }
+                    filePickerPresentationID = nil
+                }
+            }
+        )
+    }
+
     func body(content: Content) -> some View {
+        let activeFileID = filePickerPresentationID
         content
             .photosPicker(
-                isPresented: $presentingPhotoPicker,
-                selection: $selectedPhotoItem,
+                isPresented: photoPickerIsPresentedBinding,
+                selection: photoSelectionBinding,
                 matching: .images,
                 preferredItemEncoding: .compatible
             )
-            .onChange(of: selectedPhotoItem) { _, item in
-                guard let item else { return }
-                selectedPhotoItem = nil
-                handlePickedPhoto(item)
-            }
-            .onChange(of: presentingPhotoPicker) { wasPresented, isPresented in
-                if wasPresented && !isPresented {
-                    releaseUnclaimedPickerAfterYield(.photoPicker)
+            .onChange(of: photoPickerPresentationID, initial: true) { _, newID in
+                if let newID {
+                    lastPhotoPresentationID = newID
                 }
             }
             .fileImporter(
-                isPresented: $presentingFilePicker,
+                isPresented: filePickerIsPresentedBinding,
                 allowedContentTypes: Self.allowedFileTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                handlePickedFile(result)
-            }
-            .onChange(of: presentingFilePicker) { wasPresented, isPresented in
-                if wasPresented && !isPresented {
-                    releaseUnclaimedPickerAfterYield(.filePicker)
+                allowsMultipleSelection: false,
+                onCompletion: { result in
+                    let presentationID = activeFileID ?? lastFilePresentationID
+                    if lastFilePresentationID == presentationID {
+                        lastFilePresentationID = nil
+                    }
+                    if filePickerPresentationID == presentationID {
+                        filePickerPresentationID = nil
+                    }
+                    guard let presentationID else { return }
+                    handlePickedFile(result, presentationID: presentationID)
+                },
+                onCancellation: {
+                    let presentationID = activeFileID ?? lastFilePresentationID
+                    if lastFilePresentationID == presentationID {
+                        lastFilePresentationID = nil
+                    }
+                    if filePickerPresentationID == presentationID {
+                        filePickerPresentationID = nil
+                    }
+                    guard let presentationID, let attachment else { return }
+                    coordinator.releaseUnclaimedPickerAdmission(
+                        presentationID: presentationID,
+                        kind: .filePicker,
+                        releaseAdmission: attachment.onReleaseSelection
+                    )
+                }
+            )
+            .onChange(of: filePickerPresentationID, initial: true) { _, newID in
+                if let newID {
+                    lastFilePresentationID = newID
                 }
             }
             .onDrop(of: Self.dropTypes, isTargeted: $isDropTargeted) { providers in
@@ -135,9 +205,13 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
             }
             .onChange(of: attachment?.route) { _, _ in
                 isDropTargeted = false
+                lastPhotoPresentationID = nil
+                lastFilePresentationID = nil
             }
             .onDisappear {
                 isDropTargeted = false
+                lastPhotoPresentationID = nil
+                lastFilePresentationID = nil
             }
             .alert(
                 "Could not load image",
@@ -158,19 +232,21 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     static func beginPhotoPicker(
         attachment: MacSessionImageAttachment,
         coordinator: RemiMacPaneSessionCoordinator,
-        presentingPhotoPicker: Binding<Bool>,
+        photoPickerPresentationID: Binding<UUID?>,
         localErrorMessage: Binding<String?>
     ) {
+        let presentationID = UUID()
         switch coordinator.beginImageGesture(
             kind: .photoPicker,
             route: attachment.route,
+            presentationID: presentationID,
             isDisplayed: attachment.isDisplayed,
             beginSelection: attachment.onBeginSelection
         ) {
         case .blocked(let reason):
             localErrorMessage.wrappedValue = reason
         case .admitted:
-            presentingPhotoPicker.wrappedValue = true
+            photoPickerPresentationID.wrappedValue = presentationID
         }
     }
 
@@ -178,19 +254,21 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     static func beginFilePicker(
         attachment: MacSessionImageAttachment,
         coordinator: RemiMacPaneSessionCoordinator,
-        presentingFilePicker: Binding<Bool>,
+        filePickerPresentationID: Binding<UUID?>,
         localErrorMessage: Binding<String?>
     ) {
+        let presentationID = UUID()
         switch coordinator.beginImageGesture(
             kind: .filePicker,
             route: attachment.route,
+            presentationID: presentationID,
             isDisplayed: attachment.isDisplayed,
             beginSelection: attachment.onBeginSelection
         ) {
         case .blocked(let reason):
             localErrorMessage.wrappedValue = reason
         case .admitted:
-            presentingFilePicker.wrappedValue = true
+            filePickerPresentationID.wrappedValue = presentationID
         }
     }
 
@@ -275,13 +353,15 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     }
 
     @MainActor
-    private func releaseUnclaimedPickerAfterYield(_ kind: RemiMacImageGestureKind) {
+    private func schedulePhotoPickerDismissCleanup(presentationID: UUID) {
         Task { @MainActor in
-            await Task.yield()
-            if kind == .photoPicker && selectedPhotoItem != nil { return }
+            if lastPhotoPresentationID == presentationID {
+                lastPhotoPresentationID = nil
+            }
             guard let attachment else { return }
             coordinator.releaseUnclaimedPickerAdmission(
-                kind: kind,
+                presentationID: presentationID,
+                kind: .photoPicker,
                 releaseAdmission: attachment.onReleaseSelection
             )
         }
@@ -290,10 +370,11 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     // MARK: PhotosPicker (Bounded FileRepresentation)
 
     @MainActor
-    private func handlePickedPhoto(_ item: PhotosPickerItem) {
+    private func handlePickedPhoto(_ item: PhotosPickerItem, presentationID: UUID) {
         guard let attachment else { return }
-        // Require the exact admission captured when the user opened the picker.
+        // Require the exact presentation-bound admission captured when the user opened the picker.
         guard let admission = coordinator.claimPendingPickerAdmission(
+            presentationID: presentationID,
             kind: .photoPicker,
             route: attachment.route
         ) else { return }
@@ -339,10 +420,11 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
     // MARK: User-Selected Read-Only File Picker (J11)
 
     @MainActor
-    private func handlePickedFile(_ result: Result<[URL], Error>) {
+    private func handlePickedFile(_ result: Result<[URL], Error>, presentationID: UUID) {
         guard let attachment else { return }
-        // Require the exact admission captured when the user opened the file picker.
+        // Require the exact presentation-bound admission captured when the user opened the file picker.
         guard let admission = coordinator.claimPendingPickerAdmission(
+            presentationID: presentationID,
             kind: .filePicker,
             route: attachment.route
         ) else { return }
@@ -652,16 +734,16 @@ extension View {
         attachment: MacSessionImageAttachment?,
         coordinator: RemiMacPaneSessionCoordinator,
         allowsDrop: Bool,
-        presentingPhotoPicker: Binding<Bool>,
-        presentingFilePicker: Binding<Bool>,
+        photoPickerPresentationID: Binding<UUID?>,
+        filePickerPresentationID: Binding<UUID?>,
         localErrorMessage: Binding<String?>
     ) -> some View {
         modifier(MacImageAttachmentPickerModifier(
             attachment: attachment,
             coordinator: coordinator,
             allowsDrop: allowsDrop,
-            presentingPhotoPicker: presentingPhotoPicker,
-            presentingFilePicker: presentingFilePicker,
+            photoPickerPresentationID: photoPickerPresentationID,
+            filePickerPresentationID: filePickerPresentationID,
             localErrorMessage: localErrorMessage
         ))
     }

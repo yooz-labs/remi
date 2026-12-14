@@ -646,6 +646,11 @@ struct MacLiveRootView: View {
             },
             onRetireInFlightStaging: { departingRoute in
                 Task { @MainActor in
+                    let phase = store.imageAttachment(
+                        machineID: departingRoute.machineID,
+                        sessionID: departingRoute.sessionID
+                    ).phase
+                    guard RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: phase) else { return }
                     await store.cancelImageAttachment(
                         machineID: departingRoute.machineID,
                         sessionID: departingRoute.sessionID

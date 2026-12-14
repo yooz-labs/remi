@@ -134,8 +134,9 @@ public enum RemiImagePastePolicy {
         return .unavailable("No PNG, JPEG, or HEIC image is on the clipboard.")
     }
 
-    /// Reads an already-inspected pasteboard image type once (checking `changeCount`, raw byte cap,
-    /// and image container type via `CGImageSource` without decoding raster pixels).
+    /// Reads an already-inspected pasteboard image type once (checking `changeCount` both before
+    /// and after `data(forType:)`, raw byte cap, and image container type via `CGImageSource`
+    /// without decoding raster pixels).
     public static func readInspectedMacPasteboardImage(
         pasteboardNameRawValue: String,
         pasteboardTypeRawValue: String,
@@ -145,11 +146,17 @@ public enum RemiImagePastePolicy {
         try Task.checkCancellation()
         let pasteboard = NSPasteboard(name: NSPasteboard.Name(pasteboardNameRawValue))
         guard pasteboard.changeCount == expectedChangeCount else {
-            throw RemiBoundedImageFileReader.Failure.readFailed
+            throw RemiBoundedImageFileReader.Failure.staleClipboard
         }
         let pbType = NSPasteboard.PasteboardType(pasteboardTypeRawValue)
         guard let data = pasteboard.data(forType: pbType), !data.isEmpty else {
+            guard pasteboard.changeCount == expectedChangeCount else {
+                throw RemiBoundedImageFileReader.Failure.staleClipboard
+            }
             throw RemiImageNormalizer.Failure.empty
+        }
+        guard pasteboard.changeCount == expectedChangeCount else {
+            throw RemiBoundedImageFileReader.Failure.staleClipboard
         }
         guard data.count <= maxBytes else {
             throw RemiImageNormalizer.Failure.tooLarge
@@ -172,6 +179,7 @@ public enum RemiBoundedImageFileReader {
         case accessDenied
         case notRegularFile
         case tiffUnsupported
+        case staleClipboard
         case readFailed
 
         public var userMessage: String {
@@ -182,6 +190,8 @@ public enum RemiBoundedImageFileReader {
                 "Choose a regular PNG, JPEG, or HEIC image file."
             case .tiffUnsupported:
                 "TIFF images are not supported. Choose a PNG, JPEG, or HEIC image."
+            case .staleClipboard:
+                "The clipboard changed while reading the image. Copy the image and paste again."
             case .readFailed:
                 "Could not read the selected image file. Choose a PNG, JPEG, or HEIC image."
             }

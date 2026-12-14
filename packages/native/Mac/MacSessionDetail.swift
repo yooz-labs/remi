@@ -27,8 +27,8 @@ struct MacSessionDetail: View {
     @State private var selectedViewID = ""
     @State private var sessionCoordinator = RemiMacPaneSessionCoordinator(viewerRegistry: .shared)
     @State private var sendController = RemiSessionSendController()
-    @State private var presentingPhotoPicker = false
-    @State private var presentingFilePicker = false
+    @State private var photoPickerPresentationID: UUID?
+    @State private var filePickerPresentationID: UUID?
     @State private var localImagePickerError: String?
     @State private var focusedQuestionID: String?
     @State private var confirmingTermination = false
@@ -370,8 +370,8 @@ struct MacSessionDetail: View {
             attachment: imageAttachment,
             coordinator: sessionCoordinator,
             allowsDrop: allowsImageDrop,
-            presentingPhotoPicker: $presentingPhotoPicker,
-            presentingFilePicker: $presentingFilePicker,
+            photoPickerPresentationID: $photoPickerPresentationID,
+            filePickerPresentationID: $filePickerPresentationID,
             localErrorMessage: $localImagePickerError
         )
     }
@@ -393,8 +393,8 @@ struct MacSessionDetail: View {
             imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
             retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
             onRevokePresentedPickers: {
-                presentingPhotoPicker = false
-                presentingFilePicker = false
+                photoPickerPresentationID = nil
+                filePickerPresentationID = nil
             }
         )
     }
@@ -423,8 +423,8 @@ struct MacSessionDetail: View {
             imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
             retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
             onRevokePresentedPickers: {
-                presentingPhotoPicker = false
-                presentingFilePicker = false
+                photoPickerPresentationID = nil
+                filePickerPresentationID = nil
             }
         )
     }
@@ -444,7 +444,7 @@ struct MacSessionDetail: View {
                 MacImageAttachmentPickerModifier.beginPhotoPicker(
                     attachment: attachment,
                     coordinator: sessionCoordinator,
-                    presentingPhotoPicker: $presentingPhotoPicker,
+                    photoPickerPresentationID: $photoPickerPresentationID,
                     localErrorMessage: $localImagePickerError
                 )
             },
@@ -452,7 +452,7 @@ struct MacSessionDetail: View {
                 MacImageAttachmentPickerModifier.beginFilePicker(
                     attachment: attachment,
                     coordinator: sessionCoordinator,
-                    presentingFilePicker: $presentingFilePicker,
+                    filePickerPresentationID: $filePickerPresentationID,
                     localErrorMessage: $localImagePickerError
                 )
             },

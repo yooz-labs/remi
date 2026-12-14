@@ -650,7 +650,12 @@ import AppKit
             Issue.record("Expected gesture-time admission on machine A")
             return
         }
-        let claimedA = try #require(coordinator.claimPendingPickerAdmission(kind: .filePicker, route: routeA))
+        let presentationA = try #require(admissionA.presentationID)
+        let claimedA = try #require(coordinator.claimPendingPickerAdmission(
+            presentationID: presentationA,
+            kind: .filePicker,
+            route: routeA
+        ))
         #expect(claimedA == admissionA)
         let providerTaskA = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(30))
@@ -703,7 +708,7 @@ import AppKit
         #expect(harness.store.imageAttachment(machineID: harness.machineB, sessionID: Self.sharedSession).phase != .idle)
     }
 
-    @Test func productionLeaveSessionPathRevokesAdmissionsAndRetiresOnlyPreInsertionStaging() {
+    @Test func productionLeaveSessionPathRevokesAdmissionsAndRetiresOnlyPreInsertionStaging() async {
         #expect(RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .preparing))
         #expect(RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .uploading(sentBytes: 10, totalBytes: 100)))
         #expect(RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .checking))
@@ -717,7 +722,8 @@ import AppKit
         #expect(!RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .staged(expiry: Self.stamp)))
         #expect(!RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: .idle))
 
-        // Verify coordinator invokes retireInFlightStaging ONLY when phase is staging-in-flight.
+        // Verify coordinator invokes retireInFlightStaging ONLY when THIS coordinator owns
+        // an in-flight staging transfer and the phase is pre-insertion staging.
         let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
         let coordinator = RemiMacPaneSessionCoordinator(viewerRegistry: RemiMacTerminalViewerRegistry())
         var retiredRoutes: [RemiSessionPaneRoute] = []
@@ -737,17 +743,35 @@ import AppKit
 
         let token = ImageAttachmentAdmissionToken()
         let gesture = coordinator.beginImageGesture(
-            kind: .photoPicker,
+            kind: .paste,
             route: routeA,
             isDisplayed: { _, _ in true },
             beginSelection: { .admitted(token) }
         )
-        guard case .admitted = gesture else {
-            Issue.record("Expected photo picker gesture admission")
+        guard case .admitted(let admission) = gesture else {
+            Issue.record("Expected paste gesture admission")
             return
         }
 
-        // Leaving while `.uploading` retires staging AND revokes the pending picker admission.
+        var resumeStage: CheckedContinuation<Void, Never>?
+        let handoffTask = Task { @MainActor in
+            await coordinator.handoffImage(
+                admission: admission,
+                data: Data([1, 2, 3]),
+                contentType: .png,
+                isDisplayed: { _, _ in true },
+                releaseAdmission: { releasedTokens.append($0) },
+                stage: { _, _, _ in
+                    await withCheckedContinuation { continuation in
+                        resumeStage = continuation
+                    }
+                }
+            )
+        }
+        await Task.yield()
+        #expect(coordinator.ownsStagingTransfer(for: routeA.sessionKey))
+
+        // Leaving while `.uploading` retires owned staging AND revokes the admission.
         coordinator.leaveCurrentSession(
             leaveTerminal: { _ in },
             releaseAdmission: { releasedTokens.append($0) },
@@ -758,9 +782,38 @@ import AppKit
         #expect(releasedTokens == [token])
         #expect(retiredRoutes == [routeA])
         #expect(pickerRevokes == 1)
+        resumeStage?.resume()
+        let completedWithoutRevocation = await handoffTask.value
+        #expect(!completedWithoutRevocation)
 
         // Leaving while `.inserting` preserves insertion uncertainty and does NOT retire staging.
         retiredRoutes.removeAll()
+        let token2 = ImageAttachmentAdmissionToken()
+        guard case .admitted(let admission2) = coordinator.beginImageGesture(
+            kind: .paste,
+            route: routeA,
+            isDisplayed: { _, _ in true },
+            beginSelection: { .admitted(token2) }
+        ) else {
+            Issue.record("Expected second gesture admission")
+            return
+        }
+        var resumeStage2: CheckedContinuation<Void, Never>?
+        let handoffTask2 = Task { @MainActor in
+            await coordinator.handoffImage(
+                admission: admission2,
+                data: Data([1, 2, 3]),
+                contentType: .png,
+                isDisplayed: { _, _ in true },
+                releaseAdmission: { releasedTokens.append($0) },
+                stage: { _, _, _ in
+                    await withCheckedContinuation { continuation in
+                        resumeStage2 = continuation
+                    }
+                }
+            )
+        }
+        await Task.yield()
         coordinator.leaveCurrentSession(
             leaveTerminal: { _ in },
             releaseAdmission: { releasedTokens.append($0) },
@@ -769,6 +822,335 @@ import AppKit
             onRevokePresentedPickers: { pickerRevokes += 1 }
         )
         #expect(retiredRoutes.isEmpty)
+        resumeStage2?.resume()
+        _ = await handoffTask2.value
+    }
+
+    @Test func leavingSessionDuringHandoffStageAwaitRevokesAdmissionBeforeUploadStarts() async throws {
+        let harness = try MachineHarness()
+        defer { harness.cleanup() }
+
+        let pngBytes = try Self.makeMinimalImageData(type: .png)
+        let routeA = harness.route(machineID: harness.machineA, sessionID: Self.sharedSession)
+        let coordinator = harness.makeCoordinator()
+        harness.synchronize(coordinator, to: routeA)
+
+        guard case .admitted(let admission) = harness.beginGesture(.paste, in: coordinator, route: routeA) else {
+            Issue.record("Expected paste admission on machine A")
+            return
+        }
+        #expect(coordinator.activeAdmissionCount == 1)
+
+        var resumePreInstallAwait: CheckedContinuation<Void, Never>?
+        var releasedTokens: [ImageAttachmentAdmissionToken] = []
+        let handoffTask = Task { @MainActor in
+            await coordinator.handoffImage(
+                admission: admission,
+                data: pngBytes,
+                contentType: .png,
+                isDisplayed: { [harness] m, s in harness.isDisplayed(m, s) },
+                releaseAdmission: { [harness] token in
+                    releasedTokens.append(token)
+                    harness.store.releaseImageAdmission(token)
+                },
+                stage: { [harness] token, data, type in
+                    // Simulate `MachineImageAttachments.stageImage` awaiting cleanup before
+                    // installing the runtime while `imagePhase` is still `.idle`.
+                    await withCheckedContinuation { continuation in
+                        resumePreInstallAwait = continuation
+                    }
+                    await harness.store.stageImage(admissionToken: token, data: data, sourceContentType: type)
+                }
+            )
+        }
+        await Task.yield()
+
+        // Admission MUST remain registered and revocable in the coordinator during the stage await.
+        #expect(coordinator.activeAdmissionCount == 1)
+        #expect(harness.store.imageAttachment(machineID: harness.machineA, sessionID: Self.sharedSession).phase == .idle)
+
+        // User leaves the session during the pre-install await.
+        coordinator.leaveCurrentSession(
+            leaveTerminal: { [harness] leaving in
+                harness.store.leaveTerminal(machineID: leaving.machineID, sessionID: leaving.sessionID)
+            },
+            releaseAdmission: { [harness] token in
+                releasedTokens.append(token)
+                harness.store.releaseImageAdmission(token)
+            },
+            imagePhase: { [harness] target in
+                harness.store.imageAttachment(machineID: target.machineID, sessionID: target.sessionID).phase
+            },
+            retireInFlightStaging: { [harness] departing in
+                harness.retiredStagingRoutes.append(departing)
+            },
+            onRevokePresentedPickers: { [harness] in
+                harness.revokedPickerCount += 1
+            }
+        )
+        #expect(releasedTokens == [admission.token])
+        #expect(coordinator.activeAdmissionCount == 0)
+
+        // Once the pre-install await resumes, `stageImage` MUST NOT start an upload because its
+        // admission token was revoked synchronously by `leaveCurrentSession`.
+        resumePreInstallAwait?.resume()
+        let completed = await handoffTask.value
+        #expect(!completed)
+        #expect(harness.store.imageAttachment(machineID: harness.machineA, sessionID: Self.sharedSession).phase == .idle)
+    }
+
+    @Test func pickerCallbacksBindStrictlyToPresentationIDAndCannotHijackOrDropNewerPresentation() throws {
+        let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
+        let coordinator = RemiMacPaneSessionCoordinator(viewerRegistry: RemiMacTerminalViewerRegistry())
+        coordinator.synchronize(
+            route: routeA,
+            availability: Self.terminalOnlyAvailability,
+            openTerminal: { .started },
+            leaveTerminal: { _ in },
+            releaseAdmission: { _ in },
+            imagePhase: { _ in .idle },
+            retireInFlightStaging: { _ in },
+            onRevokePresentedPickers: {}
+        )
+
+        // Open file picker presentation #1, then supersede with presentation #2.
+        let presentation1 = UUID()
+        let presentation2 = UUID()
+        let token1 = ImageAttachmentAdmissionToken()
+        let token2 = ImageAttachmentAdmissionToken()
+
+        guard case .admitted(let admission1) = coordinator.beginImageGesture(
+            kind: .filePicker,
+            route: routeA,
+            presentationID: presentation1,
+            isDisplayed: { _, _ in true },
+            beginSelection: { .admitted(token1) }
+        ) else {
+            Issue.record("Expected admission for presentation #1")
+            return
+        }
+        #expect(admission1.presentationID == presentation1)
+
+        guard case .admitted(let admission2) = coordinator.beginImageGesture(
+            kind: .filePicker,
+            route: routeA,
+            presentationID: presentation2,
+            isDisplayed: { _, _ in true },
+            beginSelection: { .admitted(token2) }
+        ) else {
+            Issue.record("Expected admission for presentation #2")
+            return
+        }
+        #expect(admission2.presentationID == presentation2)
+
+        // Stale dismiss/cancel for presentation #1 MUST NOT drop presentation #2's admission.
+        var released: [ImageAttachmentAdmissionToken] = []
+        let droppedOld = coordinator.releaseUnclaimedPickerAdmission(
+            presentationID: presentation1,
+            kind: .filePicker,
+            releaseAdmission: { released.append($0) }
+        )
+        #expect(!droppedOld)
+        #expect(released.isEmpty)
+        #expect(coordinator.activeAdmissionCount == 1)
+
+        // Stale completion callback for presentation #1 MUST NOT hijack presentation #2's admission.
+        let hijacked = coordinator.claimPendingPickerAdmission(
+            presentationID: presentation1,
+            kind: .filePicker,
+            route: routeA
+        )
+        #expect(hijacked == nil)
+
+        // Presentation #2's own completion claims presentation #2 cleanly.
+        let claimed2 = coordinator.claimPendingPickerAdmission(
+            presentationID: presentation2,
+            kind: .filePicker,
+            route: routeA
+        )
+        #expect(claimed2 == admission2)
+
+        // Once claimed (`.loading`), cancelling presentation #2 does not drop the loading admission.
+        let droppedAfterClaim = coordinator.releaseUnclaimedPickerAdmission(
+            presentationID: presentation2,
+            kind: .filePicker,
+            releaseAdmission: { released.append($0) }
+        )
+        #expect(!droppedAfterClaim)
+        #expect(released.isEmpty)
+
+        // Positive control for PhotosPicker: exact presentationID dismiss releases an unclaimed admission.
+        let photoPresentation = UUID()
+        let photoToken = ImageAttachmentAdmissionToken()
+        guard case .admitted = coordinator.beginImageGesture(
+            kind: .photoPicker,
+            route: routeA,
+            presentationID: photoPresentation,
+            isDisplayed: { _, _ in true },
+            beginSelection: { .admitted(photoToken) }
+        ) else {
+            Issue.record("Expected photo picker admission")
+            return
+        }
+        let droppedPhoto = coordinator.releaseUnclaimedPickerAdmission(
+            presentationID: photoPresentation,
+            kind: .photoPicker,
+            releaseAdmission: { released.append($0) }
+        )
+        #expect(droppedPhoto)
+        #expect(released == [photoToken])
+        #expect(coordinator.activeAdmissionCount == 0)
+    }
+
+    @Test func departingWindowThatDidNotInitiateUploadDoesNotCancelOtherWindowsActiveUpload() async {
+        let routeA = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.sharedSession, routeGeneration: UUID())
+        let registry = RemiMacTerminalViewerRegistry()
+        let windowA = RemiMacPaneSessionCoordinator(viewerRegistry: registry)
+        let windowB = RemiMacPaneSessionCoordinator(viewerRegistry: registry)
+
+        var sharedPhase: ImageAttachmentState.Phase = .idle
+        var retiredByWindow: [(String, RemiSessionPaneRoute)] = []
+
+        func sync(_ coordinator: RemiMacPaneSessionCoordinator, label: String, to route: RemiSessionPaneRoute) {
+            coordinator.synchronize(
+                route: route,
+                availability: Self.terminalOnlyAvailability,
+                openTerminal: { .started },
+                leaveTerminal: { _ in },
+                releaseAdmission: { _ in },
+                imagePhase: { _ in sharedPhase },
+                retireInFlightStaging: { departing in
+                    retiredByWindow.append((label, departing))
+                    sharedPhase = .cancelled
+                },
+                onRevokePresentedPickers: {}
+            )
+        }
+
+        sync(windowA, label: "A", to: routeA)
+        sync(windowB, label: "B", to: routeA)
+
+        // Window A initiates an image upload on the shared session.
+        let tokenA = ImageAttachmentAdmissionToken()
+        guard case .admitted(let admissionA) = windowA.beginImageGesture(
+            kind: .paste,
+            route: routeA,
+            isDisplayed: { _, _ in true },
+            beginSelection: { .admitted(tokenA) }
+        ) else {
+            Issue.record("Expected admission in Window A")
+            return
+        }
+
+        var finishWindowAUpload: CheckedContinuation<Void, Never>?
+        let uploadTaskA = Task { @MainActor in
+            await windowA.handoffImage(
+                admission: admissionA,
+                data: Data([1, 2, 3]),
+                contentType: .png,
+                isDisplayed: { _, _ in true },
+                releaseAdmission: { _ in },
+                stage: { _, _, _ in
+                    sharedPhase = .uploading(sentBytes: 40, totalBytes: 100)
+                    await withCheckedContinuation { continuation in
+                        finishWindowAUpload = continuation
+                    }
+                }
+            )
+        }
+        await Task.yield()
+
+        #expect(sharedPhase == .uploading(sentBytes: 40, totalBytes: 100))
+        #expect(windowA.ownsStagingTransfer(for: routeA.sessionKey))
+        #expect(!windowB.ownsStagingTransfer(for: routeA.sessionKey))
+
+        // Window B leaves the session (e.g., closes or switches away): Window A's upload MUST stay active!
+        windowB.leaveCurrentSession(
+            leaveTerminal: { _ in },
+            releaseAdmission: { _ in },
+            imagePhase: { _ in sharedPhase },
+            retireInFlightStaging: { departing in
+                retiredByWindow.append(("B", departing))
+                sharedPhase = .cancelled
+            },
+            onRevokePresentedPickers: {}
+        )
+        #expect(retiredByWindow.isEmpty)
+        #expect(sharedPhase == .uploading(sentBytes: 40, totalBytes: 100))
+
+        // Also switching Window B to a different session MUST NOT cancel Window A's upload.
+        let routeOther = RemiSessionPaneRoute(machineID: "mA", sessionID: Self.otherSession, routeGeneration: UUID())
+        sync(windowB, label: "B", to: routeOther)
+        #expect(retiredByWindow.isEmpty)
+        #expect(sharedPhase == .uploading(sentBytes: 40, totalBytes: 100))
+
+        // When Window A (the owner) leaves while still `.uploading`, Window A DOES cancel its upload.
+        windowA.leaveCurrentSession(
+            leaveTerminal: { _ in },
+            releaseAdmission: { _ in },
+            imagePhase: { _ in sharedPhase },
+            retireInFlightStaging: { departing in
+                retiredByWindow.append(("A", departing))
+                sharedPhase = .cancelled
+            },
+            onRevokePresentedPickers: {}
+        )
+        #expect(retiredByWindow.count == 1)
+        #expect(retiredByWindow.first?.0 == "A")
+        #expect(retiredByWindow.first?.1 == routeA)
+        #expect(sharedPhase == .cancelled)
+
+        finishWindowAUpload?.resume()
+        _ = await uploadTaskA.value
+        #expect(!windowA.ownsStagingTransfer(for: routeA.sessionKey))
+    }
+
+    @Test func staleRevisionForgetRecoversByReconcilingBeforePersisting() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-stale-forget-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secureStore = SecureDirectProfileStore(directory: dir)
+        let keyA = Data(repeating: 11, count: 32).base64EncodedString()
+        let keyB = Data(repeating: 22, count: 32).base64EncodedString()
+        let endpointA = MachineEndpoint.secureDirect(host: "192.0.2.31", port: 28310, expectedPublicKey: keyA)
+        let endpointB = MachineEndpoint.secureDirect(host: "192.0.2.32", port: 28320, expectedPublicKey: keyB)
+
+        // Seed store A with endpointA and persist.
+        let storeA = MachineStore(profiles: [], identity: ClientIdentity(), clientVersion: "test", clientId: "mac-a")
+        storeA.reconcileSecureProfiles(from: secureStore)
+        storeA.ownedSuppressConnectionStart = true
+        storeA.addMachine(endpointA, displayName: "Alpha")
+        #expect(storeA.persistSecureProfiles())
+
+        // A second writer (store B) loads the file, adds endpointB, and advances the file revision.
+        let storeB = MachineStore(profiles: [], identity: ClientIdentity(), clientVersion: "test", clientId: "mac-b")
+        storeB.reconcileSecureProfiles(from: secureStore)
+        storeB.ownedSuppressConnectionStart = true
+        storeB.addMachine(endpointB, displayName: "Beta")
+        #expect(storeB.persistSecureProfiles())
+
+        // Store A forgets endpointA on its stale revision: initial persist fails and marks unreconciled.
+        #expect(storeA.removeMachine(endpointA))
+        #expect(!storeA.persistSecureProfiles())
+        #expect(!storeA.secureProfilesReconciled)
+        #expect(storeA.secureProfileIssue != nil)
+
+        // Calling persistSecureProfiles() directly without reconciling cannot recover.
+        #expect(!storeA.persistSecureProfiles())
+
+        // Recovery path (mirroring MacPreferencesView.retrySecureProfilePersistence): reconcile then persist.
+        if !storeA.secureProfilesReconciled {
+            storeA.reconcileSecureProfiles(from: secureStore)
+        }
+        #expect(storeA.secureProfilesReconciled)
+        #expect(storeA.persistSecureProfiles())
+        #expect(storeA.secureProfileIssue == nil)
+
+        // Reloading from disk confirms endpointA stayed forgotten while endpointB was preserved.
+        let snapshot = try secureStore.load()
+        #expect(snapshot.profiles.map(\.endpoint.host) == ["192.0.2.32"])
     }
 
     @Test func multiWindowViewerRegistryClosesStoreTerminalOnlyWhenLastViewerLeaves() throws {
@@ -893,10 +1275,12 @@ import AppKit
         #expect(preferences.contains("machine.applicableConnectionPreferences"))
         #expect(preferences.contains("machine.allowsConnectionRetry"))
         #expect(preferences.contains("if store.persistSecureProfiles()"))
+        #expect(preferences.contains("store.reconcileSecureProfiles(from: .shared)"))
         #expect(preferences.contains("securePersistenceFailure"))
         #expect(preferences.contains("Retry Save"))
+        #expect(preferences.contains("Reload & Retry Save"))
 
-        // Image picker uses FileRepresentation, bounded POSIX FD reader, synchronous drop load, and no NSBitmapImageRep/fileURL fallback.
+        // Image picker uses FileRepresentation, bounded POSIX FD reader, synchronous drop load, presentationID binding, and no NSBitmapImageRep/fileURL/Task.yield fallback.
         #expect(imagePicker.contains("BoundedPhotoFileTransfer"))
         #expect(imagePicker.contains("FileRepresentation(importedContentType:"))
         #expect(imagePicker.contains("RemiBoundedImageFileReader.readRegularFileBounded"))
@@ -905,6 +1289,9 @@ import AppKit
         #expect(imagePicker.contains("RemiImagePastePolicy.inspectMacPasteboard"))
         #expect(imagePicker.contains("coordinator.beginImageGesture"))
         #expect(imagePicker.contains("coordinator.handoffImage"))
+        #expect(imagePicker.contains("presentationID: presentationID"))
+        #expect(imagePicker.contains("onCancellation:"))
+        #expect(!imagePicker.contains("Task.yield()"))
         #expect(!imagePicker.contains("NSBitmapImageRep"))
         #expect(!imagePicker.contains("loadGrantedDropFileURL"))
         #expect(!imagePicker.contains("loadTransferable(type: Data.self)"))

@@ -152,9 +152,14 @@ import UniformTypeIdentifiers
     private final class SpyPasteboardDataProvider: NSObject, NSPasteboardItemDataProvider {
         var providedTypes: [NSPasteboard.PasteboardType] = []
         let payloads: [NSPasteboard.PasteboardType: Data]
+        let onProvide: ((NSPasteboard?, NSPasteboard.PasteboardType) -> Void)?
 
-        init(payloads: [NSPasteboard.PasteboardType: Data]) {
+        init(
+            payloads: [NSPasteboard.PasteboardType: Data],
+            onProvide: ((NSPasteboard?, NSPasteboard.PasteboardType) -> Void)? = nil
+        ) {
             self.payloads = payloads
+            self.onProvide = onProvide
         }
 
         func pasteboard(
@@ -166,6 +171,7 @@ import UniformTypeIdentifiers
             if let data = payloads[type] {
                 item.setData(data, forType: type)
             }
+            onProvide?(pasteboard, type)
         }
     }
 
@@ -307,6 +313,43 @@ import UniformTypeIdentifiers
             #expect(loaded.data == pngData)
             #expect(spy.providedTypes == [.png])
         }
+    }
+
+    @MainActor
+    @Test func macPasteboardReadDiscardsBytesWhenClipboardChangeCountMutatesDuringDataRead() throws {
+        let originalPNG = try Self.makeMinimalPNGData()
+        let pasteboardName = NSPasteboard.Name("live.yooz.remi.test.stale-paste.\(UUID().uuidString)")
+        let pasteboard = NSPasteboard(name: pasteboardName)
+        defer { pasteboard.releaseGlobally() }
+
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        let spy = SpyPasteboardDataProvider(payloads: [.png: originalPNG]) { _, _ in
+            // Mutate the same named pasteboard while `data(forType:)` is materializing bytes,
+            // simulating another app replacing the clipboard mid-read.
+            let target = NSPasteboard(name: pasteboardName)
+            target.clearContents()
+            target.setString("replacement clipboard payload", forType: .string)
+        }
+        item.setDataProvider(spy, forTypes: [.png])
+        #expect(pasteboard.writeObjects([item]))
+
+        let inspection = RemiImagePastePolicy.inspectMacPasteboard(pasteboard)
+        guard case .supported(let pbTypeRaw, _, let pbNameRaw, let initialChangeCount) = inspection else {
+            Issue.record("Expected supported PNG pasteboard inspection")
+            return
+        }
+        #expect(spy.providedTypes.isEmpty)
+
+        #expect(throws: RemiBoundedImageFileReader.Failure.staleClipboard) {
+            _ = try RemiImagePastePolicy.readInspectedMacPasteboardImage(
+                pasteboardNameRawValue: pbNameRaw,
+                pasteboardTypeRawValue: pbTypeRaw,
+                expectedChangeCount: initialChangeCount
+            )
+        }
+        #expect(spy.providedTypes == [.png])
+        #expect(pasteboard.changeCount > initialChangeCount)
     }
     #endif
 

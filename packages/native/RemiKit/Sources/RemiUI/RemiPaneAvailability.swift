@@ -244,17 +244,20 @@ public struct RemiMacCapturedImageAdmission: Equatable, Hashable, Sendable {
     public let kind: RemiMacImageGestureKind
     public let route: RemiSessionPaneRoute
     public let token: ImageAttachmentAdmissionToken
+    public let presentationID: UUID?
 
     public init(
         id: UUID = UUID(),
         kind: RemiMacImageGestureKind,
         route: RemiSessionPaneRoute,
-        token: ImageAttachmentAdmissionToken
+        token: ImageAttachmentAdmissionToken,
+        presentationID: UUID? = nil
     ) {
         self.id = id
         self.kind = kind
         self.route = route
         self.token = token
+        self.presentationID = presentationID
     }
 }
 
@@ -268,9 +271,10 @@ public enum RemiMacImageGestureAdmissionResult: Equatable, Sendable {
 @MainActor
 @Observable
 public final class RemiMacPaneSessionCoordinator {
-    private enum AdmissionState {
-        case pendingPicker
+    private enum AdmissionState: Equatable {
+        case pendingPicker(presentationID: UUID)
         case loading
+        case staging
     }
 
     private struct CapturedEntry {
@@ -283,6 +287,7 @@ public final class RemiMacPaneSessionCoordinator {
     public let viewerID: UUID
     private let viewerRegistry: RemiMacTerminalViewerRegistry
     private var capturedAdmissions: [UUID: CapturedEntry] = [:]
+    private var ownedStagingTransfers: [RemiSessionKey: Set<UUID>] = [:]
 
     public init(
         viewerID: UUID = UUID(),
@@ -295,6 +300,10 @@ public final class RemiMacPaneSessionCoordinator {
     public var selectedPane: RemiSessionPane { router.selectedPane }
     public var currentRoute: RemiSessionPaneRoute? { router.currentRoute }
     public var activeAdmissionCount: Int { capturedAdmissions.count }
+
+    public func ownsStagingTransfer(for sessionKey: RemiSessionKey) -> Bool {
+        ownedStagingTransfers[sessionKey]?.isEmpty == false
+    }
 
     /// True ONLY for in-flight staging phases that have not yet attempted draft insertion.
     /// Already-handed-off insertion or send states preserve their uncertainty on session switch.
@@ -385,7 +394,13 @@ public final class RemiMacPaneSessionCoordinator {
             releaseAdmission(entry.admission.token)
         }
         onRevokePresentedPickers()
-        if let departingRoute, Self.shouldRetireInFlightStaging(phase: imagePhase(departingRoute)) {
+        let ownedTransferForDepartingRoute = departingRoute.map {
+            ownedStagingTransfers.removeValue(forKey: $0.sessionKey)?.isEmpty == false
+        } ?? false
+        ownedStagingTransfers.removeAll()
+        if let departingRoute,
+           ownedTransferForDepartingRoute,
+           Self.shouldRetireInFlightStaging(phase: imagePhase(departingRoute)) {
             retireInFlightStaging(departingRoute)
         }
     }
@@ -395,6 +410,7 @@ public final class RemiMacPaneSessionCoordinator {
     public func beginImageGesture(
         kind: RemiMacImageGestureKind,
         route: RemiSessionPaneRoute,
+        presentationID: UUID? = nil,
         isDisplayed: (_ machineID: String, _ sessionID: String) -> Bool,
         beginSelection: () -> ImageAttachmentAdmissionResult
     ) -> RemiMacImageGestureAdmissionResult {
@@ -412,22 +428,37 @@ public final class RemiMacPaneSessionCoordinator {
             capturedAdmissions = capturedAdmissions.filter { _, entry in
                 entry.admission.route.sessionKey != route.sessionKey
             }
-            let captured = RemiMacCapturedImageAdmission(kind: kind, route: route, token: token)
-            let state: AdmissionState = (kind == .photoPicker || kind == .filePicker) ? .pendingPicker : .loading
+            let isPicker = kind == .photoPicker || kind == .filePicker
+            let resolvedPresentationID = isPicker ? (presentationID ?? UUID()) : nil
+            let captured = RemiMacCapturedImageAdmission(
+                kind: kind,
+                route: route,
+                token: token,
+                presentationID: resolvedPresentationID
+            )
+            let state: AdmissionState = if let resolvedPresentationID {
+                .pendingPicker(presentationID: resolvedPresentationID)
+            } else {
+                .loading
+            }
             capturedAdmissions[captured.id] = CapturedEntry(admission: captured, state: state)
             return .admitted(captured)
         }
     }
 
-    /// Claims the gesture-time admission when PhotosPicker or fileImporter delivers a selection.
-    /// Returns nil if the admission was revoked by a session, machine, or route switch.
+    /// Claims the gesture-time admission bound strictly to `presentationID` when PhotosPicker
+    /// or fileImporter delivers a selection. Returns nil if the presentation was superseded,
+    /// cancelled, or revoked by a session, machine, or route switch.
     public func claimPendingPickerAdmission(
+        presentationID: UUID,
         kind: RemiMacImageGestureKind,
         route: RemiSessionPaneRoute
     ) -> RemiMacCapturedImageAdmission? {
         guard router.currentRoute == route else { return nil }
         guard let match = capturedAdmissions.values.first(where: {
-            $0.admission.kind == kind && $0.state == .pendingPicker && $0.admission.route == route
+            $0.admission.kind == kind
+                && $0.state == .pendingPicker(presentationID: presentationID)
+                && $0.admission.route == route
         }) else {
             return nil
         }
@@ -435,18 +466,23 @@ public final class RemiMacPaneSessionCoordinator {
         return match.admission
     }
 
-    /// Releases an unused gesture-time admission when a picker closes without delivering an item.
+    /// Releases an unused gesture-time admission bound strictly to `presentationID` when a
+    /// picker closes or cancels without delivering an item.
+    @discardableResult
     public func releaseUnclaimedPickerAdmission(
+        presentationID: UUID,
         kind: RemiMacImageGestureKind,
         releaseAdmission: (ImageAttachmentAdmissionToken) -> Void
-    ) {
+    ) -> Bool {
         let unclaimed = capturedAdmissions.values.filter {
-            $0.admission.kind == kind && $0.state == .pendingPicker
+            $0.admission.kind == kind && $0.state == .pendingPicker(presentationID: presentationID)
         }
+        guard !unclaimed.isEmpty else { return false }
         for entry in unclaimed {
             capturedAdmissions.removeValue(forKey: entry.admission.id)
             releaseAdmission(entry.admission.token)
         }
+        return true
     }
 
     /// Associates a provider load task with a live gesture-time admission, or cancels immediately
@@ -476,7 +512,10 @@ public final class RemiMacPaneSessionCoordinator {
     }
 
     /// Rechecks cancellation, admission liveness, exact route match, and displayed session at
-    /// handoff before staging. A late provider completion from another session/machine is dropped.
+    /// handoff before staging. Keeps the admission registered and revocable in this coordinator
+    /// throughout `stage(...)` so leaving the session during `stageImage`'s pre-install await
+    /// immediately revokes it, and tracks per-coordinator staging transfer ownership so only the
+    /// initiating window retires an in-flight upload on leave.
     @discardableResult
     public func handoffImage(
         admission: RemiMacCapturedImageAdmission,
@@ -486,17 +525,36 @@ public final class RemiMacPaneSessionCoordinator {
         releaseAdmission: (ImageAttachmentAdmissionToken) -> Void,
         stage: (ImageAttachmentAdmissionToken, Data, UTType?) async -> Void
     ) async -> Bool {
-        let entry = capturedAdmissions.removeValue(forKey: admission.id)
         guard !Task.isCancelled,
-              entry != nil,
+              var entry = capturedAdmissions[admission.id],
+              entry.state != .staging,
               router.currentRoute == admission.route,
               isDisplayed(admission.route.machineID, admission.route.sessionID)
         else {
+            capturedAdmissions.removeValue(forKey: admission.id)
             releaseAdmission(admission.token)
             return false
         }
+        entry.state = .staging
+        capturedAdmissions[admission.id] = entry
+        let sessionKey = admission.route.sessionKey
+        ownedStagingTransfers[sessionKey, default: []].insert(admission.id)
+        defer {
+            capturedAdmissions.removeValue(forKey: admission.id)
+            removeOwnedStagingTransfer(admission.id, for: sessionKey)
+        }
         await stage(admission.token, data, contentType)
-        return true
+        return capturedAdmissions[admission.id] != nil
+    }
+
+    private func removeOwnedStagingTransfer(_ admissionID: UUID, for sessionKey: RemiSessionKey) {
+        guard var transfers = ownedStagingTransfers[sessionKey] else { return }
+        transfers.remove(admissionID)
+        if transfers.isEmpty {
+            ownedStagingTransfers.removeValue(forKey: sessionKey)
+        } else {
+            ownedStagingTransfers[sessionKey] = transfers
+        }
     }
 
     private func startTerminal(
@@ -527,7 +585,8 @@ public final class RemiMacPaneSessionCoordinator {
             releaseAdmission(entry.admission.token)
         }
         onRevokePresentedPickers()
-        if Self.shouldRetireInFlightStaging(phase: imagePhase(departingRoute)) {
+        let ownedTransfer = ownedStagingTransfers.removeValue(forKey: departingRoute.sessionKey)?.isEmpty == false
+        if ownedTransfer, Self.shouldRetireInFlightStaging(phase: imagePhase(departingRoute)) {
             retireInFlightStaging(departingRoute)
         }
     }
