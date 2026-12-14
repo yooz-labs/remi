@@ -27,14 +27,17 @@ export interface DaemonTlsConfig {
   readonly private_key_file: string;
 }
 
-/** Native pane feature gates (#1641). Restart required to apply changes. */
+/** Native pane feature gates (#1641, #1313). Restart required to apply changes. */
 export interface DaemonPanesConfig {
   readonly terminal_view: boolean;
+  readonly native_images: boolean;
 }
 
 const DEFAULT_DAEMON_PANES: DaemonPanesConfig = {
   // Signed direct WSS read-only terminal pane (#1641). Restart required to change.
   terminal_view: false,
+  // Signed direct WSS native Claude image staging and draft insertion (#1313). Restart required.
+  native_images: false,
 };
 
 /** Daemon settings (restart required to apply changes) */
@@ -718,7 +721,7 @@ function validateTerminal(cfg: TerminalConfig, configPath: string): void {
   }
 }
 
-/** Validate `[daemon.panes]` before merging discards unknown keys or non-table values (#1641). */
+/** Validate `[daemon.panes]` before merging discards unknown keys or non-table values (#1641, #1313). */
 function validateDaemonPanesTable(table: unknown): void {
   if (typeof table !== 'object' || table === null || Array.isArray(table)) {
     throw new Error('PANES_CONFIG_INVALID: daemon.panes must be a table');
@@ -729,16 +732,19 @@ function validateDaemonPanesTable(table: unknown): void {
   }
   const record = table as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key !== 'terminal_view') {
+    if (key !== 'terminal_view' && key !== 'native_images') {
       throw new Error('PANES_CONFIG_INVALID: daemon.panes contains an unsupported key');
     }
   }
   if ('terminal_view' in record && typeof record['terminal_view'] !== 'boolean') {
     throw new Error('PANES_CONFIG_INVALID: daemon.panes.terminal_view must be a boolean');
   }
+  if ('native_images' in record && typeof record['native_images'] !== 'boolean') {
+    throw new Error('PANES_CONFIG_INVALID: daemon.panes.native_images must be a boolean');
+  }
 }
 
-/** Validate the merged `daemon.panes` settings fail-closed (#1641). */
+/** Validate the merged `daemon.panes` settings fail-closed (#1641, #1313). */
 export function assertDaemonPanesConfig(
   value: unknown,
   configPath: string = CONFIG_PATH,
@@ -753,7 +759,7 @@ export function assertDaemonPanesConfig(
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key !== 'terminal_view') {
+    if (key !== 'terminal_view' && key !== 'native_images') {
       throw new Error(
         `PANES_CONFIG_INVALID: daemon.panes in ${configPath} contains an unsupported key`,
       );
@@ -762,6 +768,11 @@ export function assertDaemonPanesConfig(
   if (typeof record['terminal_view'] !== 'boolean') {
     throw new Error(
       `PANES_CONFIG_INVALID: daemon.panes.terminal_view in ${configPath} must be a boolean`,
+    );
+  }
+  if (typeof record['native_images'] !== 'boolean') {
+    throw new Error(
+      `PANES_CONFIG_INVALID: daemon.panes.native_images in ${configPath} must be a boolean`,
     );
   }
 }
@@ -954,6 +965,8 @@ allowed_origins = []
 # [daemon.panes]
 # Signed direct WSS read-only terminal pane (restart required). Kept off by default (#1641).
 # terminal_view = ${DEFAULT_DAEMON_PANES.terminal_view}
+# Signed direct WSS native Claude image staging and draft insertion (restart required). Kept off by default (#1313).
+# native_images = ${DEFAULT_DAEMON_PANES.native_images}
 
 [network]
 mdns = ${DEFAULT_CONFIG.network.mdns}
@@ -1082,6 +1095,7 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[daemon.panes]');
   lines.push(`  terminal_view = ${config.daemon.panes?.terminal_view ?? false}`);
+  lines.push(`  native_images = ${config.daemon.panes?.native_images ?? false}`);
   lines.push('');
   lines.push('[network]');
   lines.push(`  mdns = ${config.network.mdns}`);

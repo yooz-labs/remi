@@ -12,14 +12,36 @@
  * checking can't fail when that thing is wrong.
  */
 import { describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import type { UUID } from '@remi/shared';
-import { generateId } from '@remi/shared';
+import {
+  createAuthResponse,
+  createHello,
+  createIdentity,
+  encodeImageInsertionFrame,
+  encodeImageStagingFrame,
+  fromBase64,
+  generateId,
+  now,
+  serialize,
+  sign,
+  unlockIdentity,
+} from '@remi/shared';
+import { Authenticator } from '../../src/auth/authenticator.ts';
+import { IdentityStore } from '../../src/auth/identity-store.ts';
 import {
   CLIENT_MESSAGE_EVENT_KEYS,
   type ClientMessageEventsWithConnectionId,
   bindConnectionId,
   pickClientMessageEvents,
 } from '../../src/server/client-message-events.ts';
+import {
+  Connection,
+  type ConnectionListenerTransport,
+  type ConnectionTransport,
+} from '../../src/server/connection.ts';
 
 /** Hand-transcribed, verbatim, from the pre-#900 `ConnectionEvents` /
  *  `ServerEvents` / `AdapterEvents` per-message field names. */
@@ -247,5 +269,212 @@ describe('bindConnectionId', () => {
       { connId: connA, sessionId: '80' },
       { connId: connB, sessionId: '100' },
     ]);
+  });
+});
+
+describe('Connection native_image_ingress boundary (#1313)', () => {
+  async function connectSigned(options: {
+    listenerTransport: ConnectionListenerTransport;
+    clientCapabilities?: readonly string[];
+    nativeImageIngressEnabled?: boolean;
+    relayProxy?: boolean;
+  }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-conn-native-img-'));
+    try {
+      const store = new IdentityStore(dir);
+      await store.generate();
+      const serverIdentity = await store.unlock();
+      const client = await createIdentity();
+      await store.addAuthorizedKey(client.publicKey, 'test-device');
+      const unlockedClient = await unlockIdentity(client);
+      const sent: Record<string, unknown>[] = [];
+      let uploadCalls = 0;
+      let insertCalls = 0;
+      const transport: ConnectionTransport = {
+        readyState: WebSocket.OPEN,
+        send: (data: string) => {
+          sent.push(JSON.parse(data) as Record<string, unknown>);
+        },
+        close: () => {},
+      };
+      const conn = new Connection(
+        transport,
+        {
+          onImageUpload: () => {
+            uploadCalls += 1;
+          },
+          onImageInsert: () => {
+            insertCalls += 1;
+          },
+        },
+        {
+          skipHelloAck: true,
+          authenticator: new Authenticator({ identity: serverIdentity, identityStore: store }),
+          ...(options.nativeImageIngressEnabled !== undefined && {
+            nativeImageIngressEnabled: options.nativeImageIngressEnabled,
+          }),
+        },
+        undefined,
+        '127.0.0.1',
+        options.relayProxy
+          ? {
+              publicKey: unlockedClient.publicKeyRaw,
+              fingerprint: unlockedClient.fingerprint,
+              authorizationEpoch: 'epoch-1',
+              enrollmentEpoch: 'enroll-1',
+            }
+          : undefined,
+        options.listenerTransport,
+      );
+      const challenge = sent.find((m) => m['type'] === 'auth_challenge') as { challenge: string };
+      const authResp = createAuthResponse(
+        unlockedClient.publicKeyRaw,
+        await sign(unlockedClient.privateKey, fromBase64(challenge.challenge)),
+        unlockedClient.fingerprint,
+      );
+      conn.handleMessage(serialize(authResp));
+      // Wait for async auth verification to settle.
+      for (let i = 0; i < 50 && conn.connectionState !== 'connecting'; i++) {
+        await Bun.sleep(10);
+      }
+      conn.handleMessage(
+        serialize(
+          createHello(
+            generateId(),
+            'test-client',
+            options.clientCapabilities
+              ? { clientCapabilities: options.clientCapabilities }
+              : undefined,
+          ),
+        ),
+      );
+      return {
+        conn,
+        sent,
+        counts: () => ({ uploadCalls, insertCalls }),
+        cleanup: () => {
+          conn.close('done');
+          fs.rmSync(dir, { recursive: true, force: true });
+        },
+      };
+    } catch (err) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  function sampleFrames() {
+    const sessionId = generateId().toLowerCase();
+    const beginId = generateId().toLowerCase();
+    const insertId = generateId().toLowerCase();
+    const beginFrame = encodeImageStagingFrame({
+      type: 'image_upload_begin',
+      id: beginId,
+      timestamp: now(),
+      sessionId,
+      binding: { harness: 'claude', harnessSessionId: generateId().toLowerCase() },
+      mediaType: 'image/png',
+      byteLength: 16,
+      digest: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    });
+    const insertFrame = encodeImageInsertionFrame({
+      type: 'image_insert_request',
+      id: insertId,
+      timestamp: now(),
+      sessionId,
+      binding: { harness: 'claude', harnessSessionId: generateId().toLowerCase() },
+      artifactId: 'AAAAAAAAAAAAAAAAAAAAAA',
+    });
+    return { beginId, insertId, beginFrame, insertFrame };
+  }
+
+  test('refuses opted-in native caller on plain WS, relay proxy, or disabled flag without invoking handlers', async () => {
+    const cases: Array<{
+      name: string;
+      listenerTransport: ConnectionListenerTransport;
+      nativeImageIngressEnabled?: boolean;
+      relayProxy?: boolean;
+    }> = [
+      { name: 'plain-ws', listenerTransport: 'public-plain', nativeImageIngressEnabled: true },
+      {
+        name: 'private-control',
+        listenerTransport: 'private-control',
+        nativeImageIngressEnabled: true,
+      },
+      {
+        name: 'relay-proxy',
+        listenerTransport: 'public-tls',
+        nativeImageIngressEnabled: true,
+        relayProxy: true,
+      },
+      { name: 'disabled-flag', listenerTransport: 'public-tls', nativeImageIngressEnabled: false },
+    ];
+    for (const c of cases) {
+      const ctx = await connectSigned({
+        listenerTransport: c.listenerTransport,
+        clientCapabilities: ['native_image_ingress'],
+        ...(c.nativeImageIngressEnabled !== undefined && {
+          nativeImageIngressEnabled: c.nativeImageIngressEnabled,
+        }),
+        ...(c.relayProxy !== undefined && { relayProxy: c.relayProxy }),
+      });
+      try {
+        expect(ctx.conn.requestsNativeImageIngress).toBe(true);
+        const { beginId, insertId, beginFrame, insertFrame } = sampleFrames();
+        ctx.conn.handleMessage(beginFrame);
+        ctx.conn.handleMessage(insertFrame);
+        expect(ctx.counts()).toEqual({ uploadCalls: 0, insertCalls: 0 });
+        expect(
+          ctx.sent.some(
+            (m) =>
+              m['type'] === 'image_upload_refused' &&
+              m['requestId'] === beginId &&
+              m['code'] === 'unavailable',
+          ),
+        ).toBe(true);
+        expect(
+          ctx.sent.some(
+            (m) =>
+              m['type'] === 'image_insert_result' &&
+              m['requestId'] === insertId &&
+              m['outcome'] === 'refused' &&
+              m['code'] === 'unavailable',
+          ),
+        ).toBe(true);
+      } finally {
+        ctx.cleanup();
+      }
+    }
+  });
+
+  test('admits opted-in native caller on signed public-tls when enabled, and preserves web callers without native_image_ingress', async () => {
+    const nativeCtx = await connectSigned({
+      listenerTransport: 'public-tls',
+      clientCapabilities: ['native_image_ingress'],
+      nativeImageIngressEnabled: true,
+    });
+    try {
+      expect(nativeCtx.conn.allowsNativeImageIngressTransport).toBe(true);
+      const { beginFrame, insertFrame } = sampleFrames();
+      nativeCtx.conn.handleMessage(beginFrame);
+      nativeCtx.conn.handleMessage(insertFrame);
+      expect(nativeCtx.counts()).toEqual({ uploadCalls: 1, insertCalls: 1 });
+    } finally {
+      nativeCtx.cleanup();
+    }
+
+    const webCtx = await connectSigned({
+      listenerTransport: 'public-plain',
+      nativeImageIngressEnabled: false,
+    });
+    try {
+      expect(webCtx.conn.requestsNativeImageIngress).toBe(false);
+      const { beginFrame, insertFrame } = sampleFrames();
+      webCtx.conn.handleMessage(beginFrame);
+      webCtx.conn.handleMessage(insertFrame);
+      expect(webCtx.counts()).toEqual({ uploadCalls: 1, insertCalls: 1 });
+    } finally {
+      webCtx.cleanup();
+    }
   });
 });

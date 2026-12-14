@@ -81,6 +81,7 @@ import {
   type FileFetchRead,
   encodeFileDownloadFrame,
 } from '@remi/shared';
+import { NATIVE_IMAGE_INGRESS_CAPABILITY } from '../../../shared/src/protocol-version.ts';
 import type { Authenticator } from '../auth/authenticator.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { terminalIngress } from '../terminal/ingress.ts';
@@ -154,6 +155,13 @@ export interface ConnectionConfig {
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
+
+  /**
+   * Startup `[daemon.panes].native_images` gate (#1313). When false, callers that opted into
+   * `native_image_ingress` are refused at the connection boundary; web callers without that
+   * client capability keep their existing direct staging/insertion path.
+   */
+  readonly nativeImageIngressEnabled?: boolean | undefined;
 }
 
 const DEFAULT_PING_INTERVAL = 30000;
@@ -207,11 +215,12 @@ export class Connection {
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
   private readonly config: Omit<
     Required<ConnectionConfig>,
-    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent'
+    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent' | 'nativeImageIngressEnabled'
   > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
     profileUsageRelayCurrent?: () => boolean;
+    nativeImageIngressEnabled?: boolean | undefined;
   };
   private readonly events: Partial<ConnectionEvents>;
   private readonly messageTracker: MessageIdTracker;
@@ -250,6 +259,9 @@ export class Connection {
       authenticator: config.authenticator,
       ...(config.profileUsageRelayCurrent && {
         profileUsageRelayCurrent: config.profileUsageRelayCurrent,
+      }),
+      ...(config.nativeImageIngressEnabled !== undefined && {
+        nativeImageIngressEnabled: config.nativeImageIngressEnabled,
       }),
     };
 
@@ -332,6 +344,32 @@ export class Connection {
 
   get connectionListenerTransport(): ConnectionListenerTransport {
     return this.listenerTransport;
+  }
+
+  /** Whether this peer opted into native image ingress gating via `hello.clientCapabilities` (#1313). */
+  get requestsNativeImageIngress(): boolean {
+    return this.clientCapabilities.includes(NATIVE_IMAGE_INGRESS_CAPABILITY);
+  }
+
+  /**
+   * Native direct image ingress requires an admitted signed direct public-TLS socket (#1313).
+   * Plain WS, private control and relay-proxy connections never qualify here.
+   */
+  get allowsNativeImageIngressTransport(): boolean {
+    return (
+      this.isConnected &&
+      this.listenerTransport === 'public-tls' &&
+      this.relayChatAuthority === null &&
+      this.authenticatedPublicKey !== null &&
+      this.authenticatedFingerprint !== null
+    );
+  }
+
+  /** True when an opted-in native caller is blocked at the connection boundary (#1313). */
+  private isNativeImageIngressRefused(): boolean {
+    if (!this.requestsNativeImageIngress) return false;
+    if (this.config.nativeImageIngressEnabled === false) return true;
+    return !this.allowsNativeImageIngressTransport;
   }
 
   /** Check if connection is active */
@@ -802,7 +840,7 @@ export class Connection {
       }
     };
     try {
-      if (!this.events.onImageInsert) {
+      if (this.isNativeImageIngressRefused() || !this.events.onImageInsert) {
         failed();
         return;
       }
@@ -841,7 +879,7 @@ export class Connection {
         code: 'unavailable',
       });
     try {
-      if (!this.events.onImageUpload) {
+      if (this.isNativeImageIngressRefused() || !this.events.onImageUpload) {
         unavailable();
         return;
       }
