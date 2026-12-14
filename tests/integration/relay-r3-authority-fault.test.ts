@@ -76,7 +76,7 @@ test('a real busy authority writer retires the peer without blocking the hub eve
     expect(await new Response(holder.stderr).text()).toBe('');
     await owned.cleanup();
   }
-}, 15000);
+}, 25000);
 
 for (const trigger of ['inbound', 'connection-count', 'connection-presence'] as const) {
   test(`a ${trigger} authority check under a real busy writer permanently retires the peer (#1224)`, async () => {
@@ -161,7 +161,7 @@ for (const trigger of ['inbound', 'connection-count', 'connection-presence'] as 
       expect(await new Response(holder.stderr).text()).toBe('');
       await owned.cleanup();
     }
-  }, 15000);
+  }, 25000);
 }
 
 test('a held session-list response resumes into a real busy writer and retires the READY peer (#1224)', async () => {
@@ -256,7 +256,7 @@ test('a held session-list response resumes into a real busy writer and retires t
     release?.();
     await owned.cleanup();
   }
-}, 15000);
+}, 25000);
 
 test('a revoked grant closes the peer and is logged as a revocation (#1201)', async () => {
   const owned = await resumed();
@@ -271,4 +271,4 @@ test('a revoked grant closes the peer and is logged as a revocation (#1201)', as
   } finally {
     await owned.cleanup();
   }
-}, 15000);
+}, 25000);

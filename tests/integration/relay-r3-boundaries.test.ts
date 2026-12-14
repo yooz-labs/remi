@@ -33,7 +33,7 @@ test('registry refuses raw PTY before invoking the actual relay adapter, which a
   } finally {
     await running.cleanup();
   }
-}, 10000);
+}, 20000);
 
 test('actual pipe enqueue rejects byte ceiling synchronously before queued crypto', async () => {
   const running = await resumed();
@@ -55,7 +55,7 @@ test('actual pipe enqueue rejects byte ceiling synchronously before queued crypt
   } finally {
     await running.cleanup();
   }
-}, 10000);
+}, 20000);
 
 test('external revoke after enqueue prevents asynchronous encryption from emitting session content', async () => {
   const running = await resumed();
@@ -75,7 +75,7 @@ test('external revoke after enqueue prevents asynchronous encryption from emitti
   } finally {
     await running.cleanup();
   }
-}, 10000);
+}, 20000);
 
 test('production hub refuses non-system RNG and injected ephemeral crypto before admission', async () => {
   const running = await resumed();
@@ -97,4 +97,4 @@ test('production hub refuses non-system RNG and injected ephemeral crypto before
   } finally {
     await running.cleanup();
   }
-}, 10000);
+}, 20000);

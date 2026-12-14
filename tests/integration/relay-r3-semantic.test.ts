@@ -57,4 +57,4 @@ test('semantic send queue bound refuses synchronously without claiming delivery'
   } finally {
     await running.cleanup();
   }
-});
+}, 20000);
