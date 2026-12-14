@@ -7,6 +7,7 @@ import type { Question, TranscriptContentMessage } from '@remi/shared';
 import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
 import type { DeviceTokenEntry } from '../../../src/cli/handlers/trivial-events.ts';
+import { buildLaunchAgentPlist, launchAgentPath } from '../../../src/cli/service-templates.ts';
 import { HEARTBEAT_MS, childRows } from '../../../src/cli/status-bar.ts';
 import {
   __resetWrapperStateForTests,
@@ -371,18 +372,26 @@ if (mode === 'lifecycle') {
     const res = spawnSync('stty', ['size'], { stdio: ['inherit', 'pipe', 'pipe'], encoding: 'utf8' });
     return (res.stdout || '').trim() || \`\${process.stdout.rows ?? ''} \${process.stdout.columns ?? ''}\`.trim();
   };
-  const sizes = [readSize()];
+  const writeAtomic = (name, text) => {
+    const tmp = path.join(d, \`\${name}.\${process.pid}.tmp\`);
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, path.join(d, name));
+  };
+  const sizes = [];
   const recordSize = () => {
     sizes.push(readSize());
-    fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+    writeAtomic('sizes.json', JSON.stringify(sizes));
   };
-  fs.writeFileSync(path.join(d, 'size'), sizes[0]);
-  fs.writeFileSync(path.join(d, 'sizes.json'), JSON.stringify(sizes));
+  // Register resize/exit listeners before publishing readiness (size and stdout) so an immediate
+  // resize or SIGHUP detach from the caller cannot beat the SIGWINCH listener.
   process.stdout.on('resize', recordSize);
   process.on('SIGTERM', () => {
     recordSize();
     process.exit(0);
   });
+  sizes.push(readSize());
+  writeAtomic('sizes.json', JSON.stringify(sizes));
+  writeAtomic('size', sizes[0]);
   process.stdout.write('hello-from-fake-agy\\n');
   let sentReset = false;
   let sentAltEnter = false;
@@ -470,6 +479,15 @@ describe('AgyHarness descriptors and preflight gates', () => {
       `cd '/tmp/my app' && remi agy -r ${CONV_ID}`,
     );
     expect(agyOlderRemiNotice()).toContain(IDENTITY_SHIM_MIN_VERSION);
+    const withFindings = agyOlderRemiNotice([
+      { source: 'path', path: '/tmp/old/remi', version: '0.7.15' },
+      { source: 'launch-agent', path: '/usr/local/bin/remi', version: null },
+    ]);
+    expect(withFindings).toContain(IDENTITY_SHIM_MIN_VERSION);
+    expect(withFindings).toContain('/tmp/old/remi');
+    expect(withFindings).toContain('0.7.15');
+    expect(withFindings).toContain('/usr/local/bin/remi');
+    expect(withFindings).toContain('unknown version');
     expect(agyLaunchRefusal(new AgyLaunchRefusal('bad', 2))).toEqual({
       message: 'bad',
       exitCode: 2,
@@ -563,9 +581,10 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     fs.mkdirSync(fakeBin, { recursive: true });
     fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
     fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+    fs.symlinkSync(process.execPath, path.join(fakeBin, 'bun'));
 
     originalPath = process.env['PATH'];
-    process.env['PATH'] = `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+    process.env['PATH'] = `${fakeBin}:/usr/bin:/bin`;
     process.env['FAKE_AGY_DIR'] = fakeDir;
     process.env['REMI_PASSPHRASE'] = 'secret-passphrase';
     process.env['REMI_PUSH_SECRET'] = 'secret-push-token';
@@ -1336,6 +1355,7 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
 
 describe('cli.ts agy integration paths', () => {
   let tmpDir: string;
+  let userHome: string;
   let workDir: string;
   let remiHome: string;
   let fakeDir: string;
@@ -1345,16 +1365,19 @@ describe('cli.ts agy integration paths', () => {
   beforeEach(() => {
     restoreAmbientEnv = scrubAmbientClaudeEnv();
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-cli-')));
+    userHome = path.join(tmpDir, 'user-home');
     workDir = path.join(tmpDir, 'repo');
     remiHome = path.join(tmpDir, 'home');
     fakeDir = path.join(tmpDir, 'fake');
     fakeBin = path.join(tmpDir, 'bin');
+    fs.mkdirSync(userHome, { recursive: true });
     fs.mkdirSync(workDir, { recursive: true });
     fs.mkdirSync(remiHome, { recursive: true });
     fs.mkdirSync(fakeDir, { recursive: true });
     fs.mkdirSync(fakeBin, { recursive: true });
     fs.writeFileSync(path.join(fakeBin, 'agy'), FAKE_AGY_SCRIPT);
     fs.chmodSync(path.join(fakeBin, 'agy'), 0o755);
+    fs.symlinkSync(process.execPath, path.join(fakeBin, 'bun'));
   });
 
   afterEach(() => {
@@ -1366,7 +1389,8 @@ describe('cli.ts agy integration paths', () => {
   test('launches via remi --agy, remi agy, and --harness agy, refuses invalid flags & profiles, and formats --sessions / mismatch guidance', async () => {
     const baseEnv: Record<string, string | undefined> = {
       ...process.env,
-      PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: userHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
       REMI_HOME: remiHome,
       REMI_HUB_AUTOSTART: '0',
       FAKE_AGY_DIR: fakeDir,
@@ -1396,6 +1420,7 @@ describe('cli.ts agy integration paths', () => {
       baseEnv,
     );
     expect(launchRes.code).toBe(0);
+    expect(launchRes.stderr).not.toContain(agyOlderRemiNotice());
     expect(JSON.parse(fs.readFileSync(path.join(fakeDir, 'argv.json'), 'utf8'))).toEqual([
       '--model',
       'gemini-2.5-pro',
@@ -1497,6 +1522,90 @@ describe('cli.ts agy integration paths', () => {
     expect(mismatch.stderr).toContain(`remi agy -r ${CONV_ID}`);
   }, 25000);
 
+  test('prints the older-remi notice only when an older remi is found on PATH or in the LaunchAgent plist', async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dir, '../../../../../package.json'), 'utf8'),
+    ) as { version: string };
+    const currentBin = path.join(tmpDir, 'current-bin');
+    const oldPathBin = path.join(tmpDir, 'old-path-bin');
+    const plistBin = path.join(tmpDir, 'plist-bin');
+    fs.mkdirSync(currentBin, { recursive: true });
+    fs.mkdirSync(oldPathBin, { recursive: true });
+    fs.mkdirSync(plistBin, { recursive: true });
+
+    const currentRemi = path.join(currentBin, 'remi');
+    fs.writeFileSync(currentRemi, `#!/bin/sh\nprintf 'remi ${pkg.version}\\n'\n`);
+    fs.chmodSync(currentRemi, 0o755);
+
+    const commonArgs = (port: string) => [
+      '--daemon',
+      '--agy',
+      '--port',
+      port,
+      '--local',
+      '--no-auth',
+      '--no-relay',
+      '--no-telegram',
+      '--no-mdns',
+    ];
+    const makeEnv = (extraPath: string): Record<string, string | undefined> => {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        HOME: userHome,
+        PATH: `${fakeBin}:${extraPath}:/usr/bin:/bin`,
+        REMI_HOME: remiHome,
+        REMI_HUB_AUTOSTART: '0',
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
+        FAKE_AGY_DIR: fakeDir,
+        FAKE_AGY_MODE: 'fast-exit',
+      };
+      for (const key of AMBIENT_CLAUDE_ENV_VARS) {
+        Reflect.deleteProperty(env, key);
+      }
+      return env;
+    };
+
+    // Current-version remi only -> no notice
+    const currentOnly = await runCli(
+      commonArgs(String(await freeLoopbackPort())),
+      workDir,
+      makeEnv(currentBin),
+    );
+    expect(currentOnly.code).toBe(0);
+    expect(currentOnly.stderr).not.toContain(agyOlderRemiNotice());
+
+    // Older remi on PATH -> notice names path and version
+    const oldPathRemi = path.join(oldPathBin, 'remi');
+    fs.writeFileSync(oldPathRemi, "#!/bin/sh\nprintf 'remi 0.7.15\\n'\n");
+    fs.chmodSync(oldPathRemi, 0o755);
+    const withOldPath = await runCli(
+      commonArgs(String(await freeLoopbackPort())),
+      workDir,
+      makeEnv(`${currentBin}:${oldPathBin}`),
+    );
+    expect(withOldPath.code).toBe(0);
+    expect(withOldPath.stderr).toContain(agyOlderRemiNotice());
+    expect(withOldPath.stderr).toContain(oldPathRemi);
+    expect(withOldPath.stderr).toContain('0.7.15');
+
+    // Older remi in LaunchAgent plist (clean PATH) -> notice names plist program path and version
+    const plistRemi = path.join(plistBin, 'remi');
+    fs.writeFileSync(plistRemi, "#!/bin/sh\nprintf 'remi 0.7.14\\n'\n");
+    fs.chmodSync(plistRemi, 0o755);
+    const plistFile = launchAgentPath(userHome);
+    fs.mkdirSync(path.dirname(plistFile), { recursive: true });
+    fs.writeFileSync(plistFile, buildLaunchAgentPlist(plistRemi, userHome));
+    const withOldPlist = await runCli(
+      commonArgs(String(await freeLoopbackPort())),
+      workDir,
+      makeEnv(currentBin),
+    );
+    expect(withOldPlist.code).toBe(0);
+    expect(withOldPlist.stderr).toContain(agyOlderRemiNotice());
+    expect(withOldPlist.stderr).toContain(plistRemi);
+    expect(withOldPlist.stderr).toContain('0.7.14');
+  }, 20000);
+
   test('#1884: wrapper mode (remi --agy) reserves row N for status bar, repaints immediately on ESC[r, tracks resize, and restores winsize on detach', async () => {
     const spawnWrapper = async (port: string, subFakeDir: string, subRemiHome: string) => {
       fs.mkdirSync(subFakeDir, { recursive: true });
@@ -1504,7 +1613,8 @@ describe('cli.ts agy integration paths', () => {
       const chunks: Buffer[] = [];
       const env: Record<string, string | undefined> = {
         ...process.env,
-        PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: userHome,
+        PATH: `${fakeBin}:/usr/bin:/bin`,
         REMI_HOME: subRemiHome,
         REMI_HUB_AUTOSTART: '0',
         FAKE_AGY_DIR: subFakeDir,
@@ -1626,6 +1736,7 @@ describe('cli.ts agy integration paths', () => {
       await until(
         () =>
           w2.output().includes(`\x1b[1;29r\x1b[30;1H\x1b[2K\x1b[7mremi:${port2} `) &&
+          w2.output().includes('hello-from-fake-agy') &&
           fs.existsSync(path.join(fakeDir2, 'size')) &&
           fs.readFileSync(path.join(fakeDir2, 'size'), 'utf8').trim() !== '',
         'second wrapper status bar paint and child size',
@@ -1640,6 +1751,10 @@ describe('cli.ts agy integration paths', () => {
         }
       };
       await until(() => readSizes2().includes('30 100'), 'SIGHUP winsize restore to 30x100');
+      await until(
+        () => w2.output().includes('\x1b7\x1b[?6l\x1b[r\x1b[30;1H\x1b[2K\x1b8'),
+        'SIGHUP status bar clear sequence',
+      );
       expect(w2.output()).toContain('\x1b7\x1b[?6l\x1b[r\x1b[30;1H\x1b[2K\x1b8');
       fs.writeFileSync(path.join(fakeDir2, 'release'), '1');
       const code2 = await Promise.race([

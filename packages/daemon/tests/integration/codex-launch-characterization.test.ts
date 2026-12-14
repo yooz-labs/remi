@@ -46,6 +46,7 @@ import {
   serialize,
 } from '@remi/shared/protocol.ts';
 import { formatQuestionBanner } from '../../src/cli/attach-client.ts';
+import { buildLaunchAgentPlist, launchAgentPath } from '../../src/cli/service-templates.ts';
 import { olderRemiNotice } from '../../src/harness/codex/codex-session.ts';
 import { IDENTITY_SHIM_MIN_VERSION } from '../../src/session/legacy-writers.ts';
 import {
@@ -419,8 +420,8 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
     expect(fs.existsSync(path.join(r.home, '.claude', 'settings.json'))).toBe(false);
     expect(fs.existsSync(path.join(r.home, '.remi', 'statusline.sh'))).toBe(false);
     expect(r.output.text).not.toContain('Hook server');
-    // The launch says once what it cannot protect: an older remi writing sessions.json later.
-    expect(r.output.text).toContain(olderRemiNotice());
+    // Clean temp HOME and PATH with no older remi produce no older-remi notice.
+    expect(r.output.text).not.toContain(olderRemiNotice());
 
     // hello_ack: a session with no Claude id.
     const { ws, received } = await connectAndHello(r.port);
@@ -696,6 +697,99 @@ describe('remi codex launch (daemon, black-box characterization, #1177)', () => 
     expect(storedSessions(r)).toEqual([]);
     expect(fileExists(r, 'pid')).toBe(false);
     expect(server.clientIds()).toEqual([]);
+  }, 40000);
+
+  test('prints the older-remi notice only when an older remi is found on PATH, in LaunchAgent plist, or in recorded status files', async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dir, '../../../../package.json'), 'utf8'),
+    ) as { version: string };
+
+    // 1. PATH holding only a current-version binary -> no notice
+    const { home: cleanHome, work: cleanWork } = makeIsolatedDirs();
+    const cleanBin = path.join(cleanHome, 'current-bin');
+    fs.mkdirSync(cleanBin, { recursive: true });
+    const currentRemi = path.join(cleanBin, 'remi');
+    fs.writeFileSync(currentRemi, `#!/bin/sh\nprintf 'remi ${pkg.version}\\n'\n`);
+    fs.chmodSync(currentRemi, 0o755);
+    const { fakeDir: cleanFakeDir, env: cleanEnv } = makeFakes(cleanHome);
+    const cleanServer = FakeAppServer.start();
+    const cleanSpawned = await spawnDaemon(
+      cleanHome,
+      cleanWork,
+      {
+        ...cleanEnv,
+        PATH: `${cleanBin}:${cleanEnv['PATH']}`,
+        CODEX_HOME: cleanServer.codexHome,
+        REMI_HOME: path.join(cleanHome, '.remi'),
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
+      },
+      ['--harness', 'codex'],
+    );
+    const cleanOutput = { text: '' };
+    collect(cleanSpawned.proc.stdout, cleanOutput);
+    collect(cleanSpawned.proc.stderr, cleanOutput);
+    const cleanRun: Running = {
+      ...cleanSpawned,
+      home: cleanHome,
+      work: cleanWork,
+      fakeDir: cleanFakeDir,
+      server: cleanServer,
+      output: cleanOutput,
+    };
+    running.push(cleanRun);
+    await waitForFakeCodex(cleanRun);
+    expect(cleanOutput.text).not.toContain(olderRemiNotice());
+
+    // 2. Older remi on PATH + LaunchAgent plist + non-live status file -> notice names each path and version
+    const { home, work } = makeIsolatedDirs();
+    const oldPathBin = path.join(home, 'old-path-bin');
+    const plistBin = path.join(home, 'plist-bin');
+    fs.mkdirSync(oldPathBin, { recursive: true });
+    fs.mkdirSync(plistBin, { recursive: true });
+    const oldPathRemi = path.join(oldPathBin, 'remi');
+    const oldPlistRemi = path.join(plistBin, 'remi');
+    fs.writeFileSync(oldPathRemi, "#!/bin/sh\nprintf 'remi 0.7.15\\n'\n");
+    fs.writeFileSync(oldPlistRemi, "#!/bin/sh\nprintf 'remi 0.7.14\\n'\n");
+    fs.chmodSync(oldPathRemi, 0o755);
+    fs.chmodSync(oldPlistRemi, 0o755);
+
+    const plistFile = launchAgentPath(home);
+    fs.mkdirSync(path.dirname(plistFile), { recursive: true });
+    fs.writeFileSync(plistFile, buildLaunchAgentPlist(oldPlistRemi, home));
+
+    const remiStateDir = path.join(home, '.remi');
+    fs.mkdirSync(remiStateDir, { recursive: true });
+    const staleStatus = path.join(remiStateDir, 'status-19998.json');
+    fs.writeFileSync(staleStatus, JSON.stringify({ pid: 2_147_483_000, version: '0.7.10' }));
+
+    const { fakeDir, env } = makeFakes(home);
+    const server = FakeAppServer.start();
+    const spawned = await spawnDaemon(
+      home,
+      work,
+      {
+        ...env,
+        PATH: `${oldPathBin}:${env['PATH']}`,
+        CODEX_HOME: server.codexHome,
+        REMI_HOME: remiStateDir,
+        REMI_OLDER_PROBE_TIMEOUT_MS: '2000',
+      },
+      ['--harness', 'codex'],
+    );
+    const output = { text: '' };
+    collect(spawned.proc.stdout, output);
+    collect(spawned.proc.stderr, output);
+    const r: Running = { ...spawned, home, work, fakeDir, server, output };
+    running.push(r);
+    await waitForFakeCodex(r);
+
+    expect(output.text).toContain(olderRemiNotice());
+    expect(output.text).toContain(oldPathRemi);
+    expect(output.text).toContain('0.7.15');
+    expect(output.text).toContain(oldPlistRemi);
+    expect(output.text).toContain('0.7.14');
+    expect(output.text).toContain(staleStatus);
+    expect(output.text).toContain('0.7.10');
   }, 40000);
 });
 

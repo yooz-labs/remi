@@ -16,7 +16,12 @@ import {
   createPtySessionForSession,
 } from '../../cli/session-phases/pty-session-setup.ts';
 import type { TurnEventSink } from '../../notifications/turn-events.ts';
-import { IDENTITY_SHIM_MIN_VERSION, type LegacyWriter } from '../../session/legacy-writers.ts';
+import {
+  IDENTITY_SHIM_MIN_VERSION,
+  type LegacyWriter,
+  type OlderRemiFinding,
+  formatOlderRemiNotice,
+} from '../../session/legacy-writers.ts';
 import type { SessionBindingStore } from '../../session/session-binding-store.ts';
 import type { SessionRegistryFile } from '../../session/session-registry-file.ts';
 import type { SessionRegistry } from '../../session/session-registry.ts';
@@ -111,8 +116,11 @@ export function agyResumeCommand(
   return `cd ${shellQuote(projectPath)} && remi agy ${profile ? `--remi-profile ${shellQuote(profile)} ` : ''}-r ${shellQuote(conversationId)}`;
 }
 
-export function agyOlderRemiNotice(): string {
-  return `remi agy: the Antigravity conversation id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi agy -r <id>\` could no longer find this session.`;
+export function agyOlderRemiNotice(findings?: readonly OlderRemiFinding[]): string {
+  return formatOlderRemiNotice(
+    `remi agy: the Antigravity conversation id is saved in sessions.json, and a remi older than ${IDENTITY_SHIM_MIN_VERSION} that writes that file later (remi --sessions, remi --resume, a restarted hub on an old binary) erases it, so \`remi agy -r <id>\` could no longer find this session.`,
+    findings,
+  );
 }
 
 function legacyWriterRefusal(writers: readonly LegacyWriter[]): string {
