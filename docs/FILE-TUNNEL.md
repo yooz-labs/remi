@@ -913,3 +913,44 @@ checks cover 390×844, 768×1024 and 1440×900, including natural lease expiry.
 These results do not establish deployed Cloudflare behavior, signed native
 clients, physical-device UI, Codex link production or installed-host browser
 opening. Keep #1170 open for those remaining scopes.
+
+## Native direct Claude image ingress, iOS protection and rollback (#1313)
+
+Native iPhone and iPad direct Claude image paste and attach now compose the
+existing direct staging and insertion services behind startup-only
+`[daemon.panes].native_images` (default `false`, fail-closed on invalid config).
+Opted-in native callers declare `native_image_ingress` in
+`hello.clientCapabilities` and require positive server echo alongside
+`image_staging` and `image_insertion` on the exact signed direct WSS attached
+Claude child. Plain `ws://`, relay, Codex, hub/query and disabled-flag routes
+fail closed at both capability advertisement and receive/effect entry while
+preserving existing validated web callers and ordinary chat/approval traffic.
+
+Inbound native frames enforce a 65,536-byte preflight ceiling on image and pane
+families before field allocation or general `JSONDecoder` dispatch, while
+preserving large ordinary transcript traffic. Client inputs apply J12
+normalization (HEIC to JPEG, bounded downscale to fit 10 MiB / 8,192 px per side
+/ 32M total pixels with visible transformation notes, and location metadata
+removal), keep filesystem metadata out of wire/logs/push, and declare file
+timestamp reason `3B52.1` in both native app privacy manifests.
+
+On iOS, the private transfer root, installation marker, recovery journal and
+local snapshot copies apply and verify `FileProtectionType.complete` and backup
+exclusion across atomic replacements. Backup exclusion is advisory and requests
+exclusion of app-managed copies only; original Photos or provider files, OS
+caches, prior backups and bytes already handed to the host are outside its
+guarantee. The installation witness key uses the app-only default Keychain
+access group (distinct from the shared secure-push extension group) with
+`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, failing closed when locked or
+misconfigured without regenerating authority or weakening accessibility.
+Background and protected-data lock transitions close open readers and descriptors
+without resending; lost insertion results stay durably uncertain across relaunch.
+
+Rollback sets `[daemon.panes].native_images = false` (keeping `[daemon.tls]`
+enabled) and restarts the hub and session daemons: native callers immediately
+lose `native_image_ingress`, cannot stage or insert on the gated path, and never
+replay retired work on re-enablement, while existing web callers and ordinary
+chat/approval paths continue working. Source and iOS Simulator protection suites
+establish fail-closed code paths; `OG-VIS`, Mac UI (M1), encrypted relay (R2)
+and physical Release device `OG-DIRECT-IMAGE` (real Claude image consumption
+and hardware protected-data lock behavior) remain separate owner gates.
