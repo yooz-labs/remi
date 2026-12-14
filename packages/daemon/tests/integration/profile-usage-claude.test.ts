@@ -67,6 +67,26 @@ done
       'work',
     ]);
     children.push({ ...a, ...dirs });
+    // Capture admission precedes the Claude launch. Let this daemon finish
+    // initializing the shared terminal namespace before starting its sibling:
+    // concurrent first opens can leave the observed session without a capture.
+    await pollUntil(() => fs.existsSync(path.join(first, 'argv')), 15000, 'first fake session');
+    const firstRecords = JSON.parse(
+      fs.readFileSync(path.join(remi, 'sessions.json'), 'utf8'),
+    ).sessions;
+    const firstSession = firstRecords.find(
+      (item: { projectPath: string }) => item.projectPath === dirs.work,
+    );
+    if (!firstSession) throw new Error('missing first session');
+    const reservations = JSON.parse(
+      fs.readFileSync(path.join(remi, 'terminal-view', 'reservations.json'), 'utf8'),
+    ).records;
+    expect(
+      reservations.some(
+        (item: { kind: string; session: string }) =>
+          item.kind === 'model' && item.session === firstSession.remiSessionId,
+      ),
+    ).toBe(true);
     const b = await spawnDaemon(dirs.home, secondWork, { ...env, FAKE_OUTPUT: second }, [
       '--remi-profile',
       'work',
