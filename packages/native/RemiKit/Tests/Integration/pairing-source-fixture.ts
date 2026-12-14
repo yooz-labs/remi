@@ -1,11 +1,13 @@
 /** Owned source hub; IPC controls only terminal approval and transport retirement (#1574). */
 import * as fs from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const own = fs.realpathSync(process.cwd());
 if (!basename(own).startsWith('remi-swift-pairing-') || fs.readdirSync(own).length !== 0)
   throw new Error('owned empty launch directory required');
 if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
+const lifecycle = createFixtureLifecycle();
 const state = join(own, 'state');
 process.env['REMI_HOME'] = state;
 const { IdentityStore } = await import('../../../../daemon/src/auth/identity-store.ts');
@@ -37,36 +39,41 @@ if (mode === 'v2') {
   v2Hosts.push(local, tail);
 }
 const port = await reserveRange(1, 50, bind);
-const hub = Bun.spawn(
-  [
-    process.execPath,
-    resolve(import.meta.dir, '../../../../daemon/src/cli.ts'),
-    'serve',
-    '--port',
-    String(port),
-    '--bind',
-    bind,
-    '--no-mdns',
-    '--no-relay',
-    '--no-telegram',
-    ...(mode === 'noauth' ? ['--no-auth'] : []),
-  ],
-  {
-    env,
-    cwd: own,
-    stdout: 'ignore',
-    stderr: 'ignore',
-  },
-);
 const emit = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let approval = false;
 let timer: ReturnType<typeof setInterval> | undefined;
+lifecycle.addCleanup(async () => {
+  if (timer) clearInterval(timer);
+  await lifecycle.stopTrackedSubprocesses();
+});
 try {
-  const until = Date.now() + 15000;
-  while (!fs.existsSync(join(state, 'daemon-status.json'))) {
-    if (Date.now() > until || hub.exitCode !== null) throw new Error('source hub did not start');
-    await Bun.sleep(20);
-  }
+  const hub = lifecycle.spawnTracked(() =>
+    Bun.spawn(
+      [
+        process.execPath,
+        resolve(import.meta.dir, '../../../../daemon/src/cli.ts'),
+        'serve',
+        '--port',
+        String(port),
+        '--bind',
+        bind,
+        '--no-mdns',
+        '--no-relay',
+        '--no-telegram',
+        ...(mode === 'noauth' ? ['--no-auth'] : []),
+      ],
+      {
+        env,
+        cwd: own,
+        stdout: 'ignore',
+        stderr: 'ignore',
+      },
+    ),
+  );
+  await lifecycle.until(() => {
+    if (hub.exitCode !== null) throw new Error('source hub did not start');
+    return fs.existsSync(join(state, 'daemon-status.json'));
+  }, 'source hub did not start');
   const machine = store.load();
   if (!machine) throw new Error('source hub identity absent');
   const pairing = store.createPairing();
@@ -107,29 +114,28 @@ try {
       await store.approvePairing(pairing.nonce, record.claim.fingerprint);
     }
   }, 20);
-  for await (const chunk of Bun.stdin.stream()) {
-    for (const line of new TextDecoder().decode(chunk).trim().split('\n')) {
-      if (line === 'receipts') {
-        const record = store.peekPairing(pairing.nonce);
-        emit({
-          state: record?.state,
-          claim: record?.claim?.fingerprint,
-          label: record?.claim?.label,
-          authorized: store.listAuthorizedKeys().length,
-        });
-      } else if (line === 'approve') {
-        const claim = store.peekPairing(pairing.nonce)?.claim;
-        if (claim) await store.approvePairing(pairing.nonce, claim.fingerprint);
-      } else if (line === 'recover') {
-        fs.rmSync(join(state, 'pending_keys.json'), { force: true });
-        automatic = true;
-      } else if (line === 'cancel') store.cancelPairing(pairing.nonce);
-      else if (line === 'stop') process.stdin.destroy();
-    }
+  for await (const rawLine of lifecycle.lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === 'receipts') {
+      const record = store.peekPairing(pairing.nonce);
+      emit({
+        state: record?.state,
+        claim: record?.claim?.fingerprint,
+        label: record?.claim?.label,
+        authorized: store.listAuthorizedKeys().length,
+      });
+    } else if (line === 'approve') {
+      const claim = store.peekPairing(pairing.nonce)?.claim;
+      if (claim) await store.approvePairing(pairing.nonce, claim.fingerprint);
+    } else if (line === 'recover') {
+      fs.rmSync(join(state, 'pending_keys.json'), { force: true });
+      automatic = true;
+    } else if (line === 'cancel') store.cancelPairing(pairing.nonce);
+    else if (line === 'stop') break;
   }
 } finally {
-  if (timer) clearInterval(timer);
-  hub.kill('SIGTERM');
-  await hub.exited;
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }
 if (fs.existsSync(join(own, '.remi'))) throw new Error('default home touched');

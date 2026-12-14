@@ -1,8 +1,9 @@
 /** Hostile owned wire peer plus real Bonjour publisher; never substitutes for a source hub. */
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { createInterface } from 'node:readline';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
+const lifecycle = createFixtureLifecycle();
 const { MdnsPublisher } = await import('../../../../daemon/src/mdns/mdns-publisher.ts');
 
 const mode = process.argv[2] ?? 'wrong-key';
@@ -89,26 +90,23 @@ const publisher = new MdnsPublisher({
   probe: false,
 });
 const out = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
-let cleanup: Promise<void> | undefined;
-const stop = () => {
-  cleanup ??= publisher.stop().finally(() => {
+lifecycle.addCleanup(async () => {
+  await publisher.stop().finally(() => {
     server.stop(true);
   });
-  return cleanup;
-};
-const deadline = setTimeout(() => {
-  void stop().then(() => process.exit(1));
-}, 45000);
-process.on('SIGTERM', () => {
-  void stop().then(() => process.exit(0));
 });
+const deadline = setTimeout(() => {
+  void lifecycle.cleanup().then(() => process.exit(1));
+}, 45000);
+deadline.unref();
 try {
   await publisher.start();
   out({ port: server.port, publicKey: expected.toString('base64') });
-  for await (const line of createInterface({ input: process.stdin })) {
+  for await (const line of lifecycle.lines) {
     if (line === 'stats') out({ opens, authenticationResponses, operations });
   }
 } finally {
   clearTimeout(deadline);
-  await stop();
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }

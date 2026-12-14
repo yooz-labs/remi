@@ -86,6 +86,12 @@ enum OwnedBlockingWork {
         }
     }
 
+    static func dispatchDetachedIO(
+        _ operation: @Sendable @escaping () -> Void
+    ) {
+        ioQueue.async(execute: operation)
+    }
+
     static func waitUntilExit(_ process: Process) async {
         let box = UncheckedTransfer(process)
         await runIONoThrow {

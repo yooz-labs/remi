@@ -12,6 +12,9 @@ import { connect as connectTcp } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle({ allowPostLoopFinally: true });
 
 // The Swift launcher must choose this empty private cwd BEFORE Bun can load any .env file.
 const launchDirectory = fs.realpathSync(process.cwd());
@@ -100,7 +103,6 @@ let apnsCount = 0;
 let gatewayFailures = 0;
 let admitted = false;
 let admissionWindow = '';
-let cleanupPromise: Promise<void> | undefined;
 let revokeResolve: ((message: Record<string, unknown>) => void) | undefined;
 
 async function bounded<T>(promise: Promise<T>, label: string, milliseconds = 10000): Promise<T> {
@@ -117,11 +119,7 @@ async function bounded<T>(promise: Promise<T>, label: string, milliseconds = 100
   }
 }
 async function until(check: () => boolean, label: string, milliseconds = 20000) {
-  const deadline = Date.now() + milliseconds;
-  while (!check()) {
-    if (Date.now() >= deadline) throw new Error(`deadline:${label}`);
-    await Bun.sleep(20);
-  }
+  await lifecycle.until(check, label, milliseconds);
 }
 function description(pid: number) {
   return execFileSync('/bin/ps', ['-p', String(pid), '-o', 'pid=,ppid=,lstart=,command='], {
@@ -223,91 +221,90 @@ async function childEntry() {
   capture(entry.claudeChildPid, join(bin, 'claude'), entry.pid);
   return entry;
 }
-async function cleanup() {
-  cleanupPromise ??= (async () => {
-    ending = true;
-    const cleanupFailures: string[] = [];
-    const attempt = async (label: string, operation: () => void | Promise<void>) => {
-      try {
-        await operation();
-      } catch {
-        failed = true;
-        cleanupFailures.push(label);
-      }
-    };
-    await attempt('hook-abort', () => hookAbort?.abort());
-    await attempt('control-close', () => control?.close());
-    let children: LiveEntry[] = [];
-    await attempt('registry-read', () => {
-      children = entries();
-    });
-    for (const entry of children) {
-      await attempt('child-proof', () => {
-        if (!hub) throw new Error('owned-child-without-hub');
-        captureIfAlive(entry.pid, `${reference}/packages/daemon/src/cli.ts`, hub.pid);
-      });
-      await attempt('driver-proof', () => {
-        if (Number.isSafeInteger(entry.claudeChildPid))
-          captureIfAlive(entry.claudeChildPid, join(bin, 'claude'), entry.pid);
-      });
+async function runOwnedCleanup() {
+  ending = true;
+  const cleanupFailures: string[] = [];
+  const attempt = async (label: string, operation: () => void | Promise<void>) => {
+    try {
+      await operation();
+    } catch {
+      failed = true;
+      cleanupFailures.push(label);
     }
-    await attempt('driver-release', () => {
-      fs.writeFileSync(join(driver, 'release'), '', { mode: 0o600 });
+  };
+  await attempt('hook-abort', () => hookAbort?.abort());
+  await attempt('control-close', () => control?.close());
+  let children: LiveEntry[] = [];
+  await attempt('registry-read', () => {
+    children = entries();
+  });
+  for (const entry of children) {
+    await attempt('child-proof', () => {
+      if (!hub) throw new Error('owned-child-without-hub');
+      captureIfAlive(entry.pid, `${reference}/packages/daemon/src/cli.ts`, hub.pid);
     });
-    // Driver exits first so its verified parent is still alive if a forced stop is necessary.
-    for (const entry of children) {
-      const driverProof = proofs.get(entry.claudeChildPid);
-      if (driverProof)
-        await attempt('driver-stop', async () => {
-          try {
-            await until(() => !alive(driverProof.pid), 'owned-driver-natural-exit', 2000);
-          } catch {
-            await stopProcess(driverProof);
-          }
-        });
-      const childProof = proofs.get(entry.pid);
-      if (childProof) await attempt('child-stop', () => stopProcess(childProof));
-    }
-    for (const proof of [...proofs.values()].reverse())
-      await attempt('process-stop', () => stopProcess(proof));
-    for (const tunnel of tunnels)
-      await attempt('tunnel-close', () => {
-        tunnel.destroy();
+    await attempt('driver-proof', () => {
+      if (Number.isSafeInteger(entry.claudeChildPid))
+        captureIfAlive(entry.claudeChildPid, join(bin, 'claude'), entry.pid);
+    });
+  }
+  await attempt('driver-release', () => {
+    fs.writeFileSync(join(driver, 'release'), '', { mode: 0o600 });
+  });
+  // Driver exits first so its verified parent is still alive if a forced stop is necessary.
+  for (const entry of children) {
+    const driverProof = proofs.get(entry.claudeChildPid);
+    if (driverProof)
+      await attempt('driver-stop', async () => {
+        try {
+          await until(() => !alive(driverProof.pid), 'owned-driver-natural-exit', 2000);
+        } catch {
+          await stopProcess(driverProof);
+        }
       });
-    await attempt('tls-connections-close', () => gateway.closeAllConnections());
-    await attempt('apns-connections-close', () => apns.closeAllConnections());
-    if (gateway.listening)
-      await attempt('tls-close', () =>
-        bounded(
-          new Promise<void>((done, reject) =>
-            gateway.close((error) => (error ? reject(error) : done())),
-          ),
-          'tls-close',
+    const childProof = proofs.get(entry.pid);
+    if (childProof) await attempt('child-stop', () => stopProcess(childProof));
+  }
+  for (const proof of [...proofs.values()].reverse())
+    await attempt('process-stop', () => stopProcess(proof));
+  await attempt('hub-stop', () => lifecycle.stopTrackedSubprocesses());
+  for (const tunnel of tunnels)
+    await attempt('tunnel-close', () => {
+      tunnel.destroy();
+    });
+  await attempt('tls-connections-close', () => gateway.closeAllConnections());
+  await attempt('apns-connections-close', () => apns.closeAllConnections());
+  if (gateway.listening)
+    await attempt('tls-close', () =>
+      bounded(
+        new Promise<void>((done, reject) =>
+          gateway.close((error) => (error ? reject(error) : done())),
         ),
-      );
-    if (apns.listening)
-      await attempt('apns-close', () =>
-        bounded(
-          new Promise<void>((done, reject) =>
-            apns.close((error) => (error ? reject(error) : done())),
-          ),
-          'apns-close',
-        ),
-      );
-    const ownedWorker = worker;
-    if (ownedWorker)
-      await attempt('workerd-stop', () => bounded(ownedWorker.stop(), 'workerd-stop', 15000));
-    // Retain private scratch receipts on success and failure; never print fixture private keys.
-    await attempt('cleanup-receipt', () =>
-      fs.writeFileSync(
-        join(own, 'result.json'),
-        JSON.stringify({ sourceHead, failed, apnsCount, gatewayFailures, cleanupFailures }),
-        { mode: 0o600 },
+        'tls-close',
       ),
     );
-  })();
-  return cleanupPromise;
+  if (apns.listening)
+    await attempt('apns-close', () =>
+      bounded(
+        new Promise<void>((done, reject) =>
+          apns.close((error) => (error ? reject(error) : done())),
+        ),
+        'apns-close',
+      ),
+    );
+  const ownedWorker = worker;
+  if (ownedWorker)
+    await attempt('workerd-stop', () => bounded(ownedWorker.stop(), 'workerd-stop', 15000));
+  // Retain private scratch receipts on success and failure; never print fixture private keys.
+  await attempt('cleanup-receipt', () =>
+    fs.writeFileSync(
+      join(own, 'result.json'),
+      JSON.stringify({ sourceHead, failed, apnsCount, gatewayFailures, cleanupFailures }),
+      { mode: 0o600 },
+    ),
+  );
 }
+lifecycle.addCleanup(runOwnedCleanup);
 
 // Only a real owned child WebSocket result delivery changes. The source core and outcome stay real.
 const preloadPath = join(own, 'owned-result-boundary.ts');
@@ -498,12 +495,9 @@ gateway.on('upgrade', (request, socket, head) => {
 
 const deadline = setTimeout(() => {
   failed = true;
-  void cleanup().finally(() => process.exit(1));
+  void lifecycle.cleanup().finally(() => process.exit(1));
 }, 180000);
-process.on('SIGTERM', () => {
-  failed = true;
-  void cleanup().finally(() => process.exit(1));
-});
+deadline.unref();
 try {
   await new Promise<void>((done) => apns.listen(0, '127.0.0.1', done));
   await new Promise<void>((done) => gateway.listen(0, '127.0.0.1', done));
@@ -573,23 +567,25 @@ try {
     `[daemon]\nbase_port = ${port}\nport_range = 20\n[network]\nrelay = true\nsignaling_url = "${relayOrigin}"\nmdns = false\ntelegram = false\n[auth]\nenabled = true\n`,
     { mode: 0o600 },
   );
-  hub = Bun.spawn(
-    [
-      cliRuntime,
-      '--preload',
-      preloadPath,
-      `${reference}/packages/daemon/src/cli.ts`,
-      'serve',
-      '--relay',
-      '--auth',
-      '--signaling-url',
-      relayOrigin,
-      '--port',
-      String(port),
-      '--no-mdns',
-      '--no-telegram',
-    ],
-    { cwd: directory, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+  hub = lifecycle.spawnTracked(() =>
+    Bun.spawn(
+      [
+        cliRuntime,
+        '--preload',
+        preloadPath,
+        `${reference}/packages/daemon/src/cli.ts`,
+        'serve',
+        '--relay',
+        '--auth',
+        '--signaling-url',
+        relayOrigin,
+        '--port',
+        String(port),
+        '--no-mdns',
+        '--no-telegram',
+      ],
+      { cwd: directory, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    ),
   );
   capture(hub.pid, `${reference}/packages/daemon/src/cli.ts`, process.pid);
   const consume = async (stream: ReadableStream<Uint8Array>, path: string) => {
@@ -636,162 +632,158 @@ try {
     'source-local-control',
   );
   control.send(JSON.stringify({ t: 'pair', id: 'swift-pair' }));
-  let pending = '';
-  for await (const chunk of Bun.stdin.stream()) {
-    pending += new TextDecoder().decode(chunk);
-    if (Buffer.byteLength(pending) > 16384) throw new Error('ipc-byte-bound');
-    let newline = pending.indexOf('\n');
-    while (newline >= 0) {
-      const command = JSON.parse(pending.slice(0, newline)) as Record<string, unknown>;
-      pending = pending.slice(newline + 1);
-      if (command['kind'] === 'confirm') {
-        if (
-          !offer ||
-          !comparison ||
-          command['fingerprint'] !== comparison['fingerprint'] ||
-          typeof comparison['fingerprint'] !== 'string' ||
-          typeof command['devicePublicKey'] !== 'string' ||
-          Buffer.from(command['devicePublicKey'], 'base64').length !== 32 ||
-          Buffer.from(command['devicePublicKey'], 'base64').toString('base64') !==
-            command['devicePublicKey']
-        )
-          throw new Error('pair-comparison-refused');
-        confirmedFingerprint = comparison['fingerprint'];
-        confirmedDevicePublicKey = command['devicePublicKey'];
-        control.send(
-          JSON.stringify({
-            t: 'confirm',
-            id: 'swift-pair',
-            offerId: offer['offerId'],
-            connectionId: comparison['connectionId'],
-            fingerprint: confirmedFingerprint,
-            accept: true,
-          }),
+  let stoppedCleanly = false;
+  for await (const rawLine of lifecycle.lines) {
+    if (Buffer.byteLength(rawLine) > 16384) throw new Error('ipc-byte-bound');
+    if (!rawLine.trim()) continue;
+    const command = JSON.parse(rawLine) as Record<string, unknown>;
+    if (command['kind'] === 'confirm') {
+      if (
+        !offer ||
+        !comparison ||
+        command['fingerprint'] !== comparison['fingerprint'] ||
+        typeof comparison['fingerprint'] !== 'string' ||
+        typeof command['devicePublicKey'] !== 'string' ||
+        Buffer.from(command['devicePublicKey'], 'base64').length !== 32 ||
+        Buffer.from(command['devicePublicKey'], 'base64').toString('base64') !==
+          command['devicePublicKey']
+      )
+        throw new Error('pair-comparison-refused');
+      confirmedFingerprint = comparison['fingerprint'];
+      confirmedDevicePublicKey = command['devicePublicKey'];
+      control.send(
+        JSON.stringify({
+          t: 'confirm',
+          id: 'swift-pair',
+          offerId: offer['offerId'],
+          connectionId: comparison['connectionId'],
+          fingerprint: confirmedFingerprint,
+          accept: true,
+        }),
+      );
+    } else if (command['kind'] === 'question') {
+      if (hookPending) throw new Error('previous-hook-pending');
+      const entry = await childEntry();
+      let binding: { remiSessionId: string; claudeSessionId: string } | undefined;
+      await until(() => {
+        const store = JSON.parse(fs.readFileSync(join(state, 'sessions.json'), 'utf8')) as {
+          sessions: { remiSessionId: string; claudeSessionId: string }[];
+        };
+        binding = store.sessions.find(
+          (record) =>
+            record.remiSessionId === entry.sessionId &&
+            typeof record.claudeSessionId === 'string' &&
+            record.claudeSessionId.length > 0,
         );
-      } else if (command['kind'] === 'question') {
-        if (hookPending) throw new Error('previous-hook-pending');
-        const entry = await childEntry();
-        let binding: { remiSessionId: string; claudeSessionId: string } | undefined;
-        await until(() => {
-          const store = JSON.parse(fs.readFileSync(join(state, 'sessions.json'), 'utf8')) as {
-            sessions: { remiSessionId: string; claudeSessionId: string }[];
-          };
-          binding = store.sessions.find(
-            (record) =>
-              record.remiSessionId === entry.sessionId &&
-              typeof record.claudeSessionId === 'string' &&
-              record.claudeSessionId.length > 0,
-          );
-          return !!binding;
-        }, 'source-session-binding');
-        if (!binding) throw new Error('source-binding-missing');
-        hookAbort = new AbortController();
-        hookPending = true;
-        void fetch(`http://127.0.0.1:${entry.hookPort}/hooks`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          signal: hookAbort.signal,
-          body: JSON.stringify({
-            hook_event_name: 'PermissionRequest',
-            session_id: binding.claudeSessionId,
-            cwd: directory,
-            permission_mode: 'default',
-            tool_name: 'Bash',
-            tool_input: { command: 'printf OWNED_SWIFT_SECURE_PUSH' },
-            permission_suggestions: [],
-          }),
+        return !!binding;
+      }, 'source-session-binding');
+      if (!binding) throw new Error('source-binding-missing');
+      hookAbort = new AbortController();
+      hookPending = true;
+      void fetch(`http://127.0.0.1:${entry.hookPort}/hooks`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: hookAbort.signal,
+        body: JSON.stringify({
+          hook_event_name: 'PermissionRequest',
+          session_id: binding.claudeSessionId,
+          cwd: directory,
+          permission_mode: 'default',
+          tool_name: 'Bash',
+          tool_input: { command: 'printf OWNED_SWIFT_SECURE_PUSH' },
+          permission_suggestions: [],
+        }),
+      })
+        .then((response) => response.json())
+        .then((body) => {
+          hookPending = false;
+          if (!ending) out({ kind: 'effect', body });
         })
-          .then((response) => response.json())
-          .then((body) => {
-            hookPending = false;
-            if (!ending) out({ kind: 'effect', body });
-          })
-          .catch(() => {
-            hookPending = false;
-            if (!ending) out({ kind: 'hook-aborted' });
-          });
-      } else if (command['kind'] === 'question_cancel') {
-        if (!hookPending || !hookAbort) throw new Error('no-pending-hook');
-        hookAbort.abort();
-      } else if (command['kind'] === 'revoke') {
-        if (command['fingerprint'] !== confirmedFingerprint || !confirmedFingerprint)
-          throw new Error('revoke-owned-device-refused');
-        const authorized = JSON.parse(
-          fs.readFileSync(join(state, 'authorized_keys.json'), 'utf8'),
-        ) as {
-          keys: { publicKey: string; fingerprint: string }[];
-        };
-        if (
-          !confirmedDevicePublicKey ||
-          authorized.keys.length !== 1 ||
-          authorized.keys[0]?.publicKey !== confirmedDevicePublicKey ||
-          !/^[0-9a-f]{16}$/.test(authorized.keys[0]?.fingerprint ?? '')
-        )
-          throw new Error('revoke-owned-grant-mismatch');
-        const deviceFingerprint = authorized.keys[0].fingerprint;
-        const result = new Promise<Record<string, unknown>>((done) => {
-          revokeResolve = done;
+        .catch(() => {
+          hookPending = false;
+          if (!ending) out({ kind: 'hook-aborted' });
         });
-        control.send(
-          JSON.stringify({ t: 'revoke', id: 'swift-revoke', fingerprint: deviceFingerprint }),
-        );
-        const revoked = await bounded(result, 'source-revoke');
-        out({
-          kind: 'revoked',
-          success: revoked['success'],
-          edgeAcknowledged: revoked['edgeAcknowledged'],
-          ...(revoked['error'] ? { error: revoked['error'] } : {}),
-        });
-      } else if (command['kind'] === 'lose_result') {
-        if (
-          typeof command['requestId'] !== 'string' ||
-          command['requestId'].length < 1 ||
-          command['requestId'].length > 128
-        )
-          throw new Error('loss-request-id-refused');
-        const entry = await childEntry();
-        fs.writeFileSync(
-          faultPath,
-          JSON.stringify({ childPort: entry.wsPort, requestId: command['requestId'], armed: true }),
-          { mode: 0o600 },
-        );
-        out({ kind: 'lost-result-armed' });
-      } else if (command['kind'] === 'stall_client_result') {
-        await until(() => clients.size === 1, 'owned-prior-client-retired', 2000);
-        if (clients.size !== 1 || clientConnectionsAtStall !== 0)
-          throw new Error('owned-single-ready-client-required');
-        for (const client of clients) client.discard = true;
-        clientConnectionsAtStall = clientConnections;
-        out({ kind: 'client-result-stall-armed' });
-      } else if (command['kind'] === 'receipts') {
-        const transport = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as {
-          nativeForwards: number;
-          lostResults: number;
-        };
-        out({
-          kind: 'receipts',
-          ...transport,
-          apnsCount,
-          gatewayFailures,
-          clientConnections,
-          clientConnectionsAtStall,
-          activeClients: clients.size,
-          discardedClientBytes,
-        });
-      } else if (command['kind'] === 'stop') {
-        await cleanup();
-        process.exit(failed ? 1 : 0);
-      } else throw new Error('ipc-command-refused');
-      newline = pending.indexOf('\n');
-    }
+    } else if (command['kind'] === 'question_cancel') {
+      if (!hookPending || !hookAbort) throw new Error('no-pending-hook');
+      hookAbort.abort();
+    } else if (command['kind'] === 'revoke') {
+      if (command['fingerprint'] !== confirmedFingerprint || !confirmedFingerprint)
+        throw new Error('revoke-owned-device-refused');
+      const authorized = JSON.parse(
+        fs.readFileSync(join(state, 'authorized_keys.json'), 'utf8'),
+      ) as {
+        keys: { publicKey: string; fingerprint: string }[];
+      };
+      if (
+        !confirmedDevicePublicKey ||
+        authorized.keys.length !== 1 ||
+        authorized.keys[0]?.publicKey !== confirmedDevicePublicKey ||
+        !/^[0-9a-f]{16}$/.test(authorized.keys[0]?.fingerprint ?? '')
+      )
+        throw new Error('revoke-owned-grant-mismatch');
+      const deviceFingerprint = authorized.keys[0].fingerprint;
+      const result = new Promise<Record<string, unknown>>((done) => {
+        revokeResolve = done;
+      });
+      control.send(
+        JSON.stringify({ t: 'revoke', id: 'swift-revoke', fingerprint: deviceFingerprint }),
+      );
+      const revoked = await bounded(result, 'source-revoke');
+      out({
+        kind: 'revoked',
+        success: revoked['success'],
+        edgeAcknowledged: revoked['edgeAcknowledged'],
+        ...(revoked['error'] ? { error: revoked['error'] } : {}),
+      });
+    } else if (command['kind'] === 'lose_result') {
+      if (
+        typeof command['requestId'] !== 'string' ||
+        command['requestId'].length < 1 ||
+        command['requestId'].length > 128
+      )
+        throw new Error('loss-request-id-refused');
+      const entry = await childEntry();
+      fs.writeFileSync(
+        faultPath,
+        JSON.stringify({ childPort: entry.wsPort, requestId: command['requestId'], armed: true }),
+        { mode: 0o600 },
+      );
+      out({ kind: 'lost-result-armed' });
+    } else if (command['kind'] === 'stall_client_result') {
+      await until(() => clients.size === 1, 'owned-prior-client-retired', 2000);
+      if (clients.size !== 1 || clientConnectionsAtStall !== 0)
+        throw new Error('owned-single-ready-client-required');
+      for (const client of clients) client.discard = true;
+      clientConnectionsAtStall = clientConnections;
+      out({ kind: 'client-result-stall-armed' });
+    } else if (command['kind'] === 'receipts') {
+      const transport = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as {
+        nativeForwards: number;
+        lostResults: number;
+      };
+      out({
+        kind: 'receipts',
+        ...transport,
+        apnsCount,
+        gatewayFailures,
+        clientConnections,
+        clientConnectionsAtStall,
+        activeClients: clients.size,
+        discardedClientBytes,
+      });
+    } else if (command['kind'] === 'stop') {
+      stoppedCleanly = true;
+      break;
+    } else throw new Error('ipc-command-refused');
   }
-  throw new Error('ipc-ended-before-stop');
+  if (!stoppedCleanly) throw new Error('ipc-ended-before-stop');
 } catch {
   failed = true;
   out({ kind: 'failed', reason: 'owned-fixture-failed', scratchRoot: own });
   process.exitCode = 1;
 } finally {
   clearTimeout(deadline);
-  await cleanup();
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
   if (failed) process.exitCode = 1;
 }

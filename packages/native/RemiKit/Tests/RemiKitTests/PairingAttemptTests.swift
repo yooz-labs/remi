@@ -217,58 +217,39 @@ import Testing
 #if os(macOS)
 @MainActor
 private final class PairingSourceFixture {
-    let process = Process()
-    let input = Pipe(), output = Pipe()
+    let process: OwnedFixtureProcess
     let directory: URL
-    private var buffer = Data()
-    init(mode: String) throws {
+    init(mode: String) async throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-swift-pairing-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["bun", URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/pairing-source-fixture.ts").path, mode]
-        process.currentDirectoryURL = directory
-        process.environment = ["HOME": directory.path,
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/pairing-source-fixture.ts")
+        var env = [
+            "HOME": directory.path,
             "REMI_HOME": directory.appendingPathComponent("state").path,
             "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
-            "TMPDIR": FileManager.default.temporaryDirectory.path]
+            "TMPDIR": FileManager.default.temporaryDirectory.path,
+        ]
         if mode == "v2" {
-            process.environment?["REMI_NATIVE_PAIRING_LOCAL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_LOCAL"]
-            process.environment?["REMI_NATIVE_PAIRING_TAIL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_TAIL"]
+            env["REMI_NATIVE_PAIRING_LOCAL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_LOCAL"]
+            env["REMI_NATIVE_PAIRING_TAIL"] = ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_TAIL"]
         }
-        process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.standardError
-        try process.run()
-        guard fcntl(output.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) != -1 else { throw CocoaError(.fileReadUnknown) }
+        process = try await OwnedFixtureProcess(
+            executablePath: "/usr/bin/env",
+            arguments: ["bun", script.path, mode],
+            currentDirectoryURL: directory,
+            environment: env,
+            ownedDirectory: directory
+        )
     }
-    func send(_ text: String) throws { try input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8)) }
+    func send(_ text: String) async throws { try await process.writeLine(text) }
     func message() async throws -> [String: Any] {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-        while ContinuousClock.now < deadline {
-            if let end = buffer.firstIndex(of: 10) {
-                let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
-                return try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
-            }
-            var bytes = [UInt8](repeating: 0, count: 8192)
-            let count = Darwin.read(output.fileHandleForReading.fileDescriptor, &bytes, bytes.count)
-            if count > 0 { buffer.append(contentsOf: bytes.prefix(count)) }
-            else if count == 0 || (errno != EAGAIN && errno != EINTR) { throw CocoaError(.fileReadUnknown) }
-            else { try await Task.sleep(for: .milliseconds(20)) }
-        }
-        throw CocoaError(.fileReadUnknown)
+        try await process.readJSONObject(timeout: .seconds(20), maxBytes: 16_384)
     }
     func stop() async {
-        try? input.fileHandleForWriting.close()
-        let end = ContinuousClock.now.advanced(by: .seconds(8))
-        while process.isRunning, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-        if process.isRunning { process.terminate() }
-        let terminated = ContinuousClock.now.advanced(by: .seconds(3))
-        while process.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+        let code = await process.stop(graceTimeout: .seconds(8), termTimeout: .seconds(3))
         #expect(!process.isRunning)
-        try? output.fileHandleForReading.close()
-        if !process.isRunning {
-            #expect(process.terminationStatus == 0)
-            try? FileManager.default.removeItem(at: directory)
-        }
+        #expect(code == 0)
     }
 }
 
@@ -281,7 +262,7 @@ private final class PairingSourceFixture {
     }
 
     @Test func sourceApprovalAdoptsSameSocketClearsClaimAndPersistsFullPin() async throws {
-        let fixture = try PairingSourceFixture(mode: "approve")
+        let fixture = try await PairingSourceFixture(mode: "approve")
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         do {
             let info = try await fixture.message()
@@ -303,7 +284,7 @@ private final class PairingSourceFixture {
             #expect(config.directHelloTimeout == .seconds(5))
             #expect(store.persistableProfiles.first?.machinePublicKey == RelayCrypto.b64(Data(base64Encoded: payload.daemonPublicKey)!))
             #expect(store.persistableEndpoints.allSatisfy { $0.pairingNonce == nil && $0.pairingLabel == nil })
-            try fixture.send("receipts")
+            try await fixture.send("receipts")
             let receipts = try await fixture.message()
             #expect(receipts["authorized"] as? Int == 1)
             #expect(receipts["label"] as? String == "Owned phone")
@@ -313,7 +294,7 @@ private final class PairingSourceFixture {
 
     @Test(arguments: ["pending", "queue", "store"])
     func actualRetryCodesStayOnCandidateThenAdmit(mode: String) async throws {
-        let fixture = try PairingSourceFixture(mode: mode)
+        let fixture = try await PairingSourceFixture(mode: mode)
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         do {
             let info = try await fixture.message()
@@ -326,7 +307,7 @@ private final class PairingSourceFixture {
             }, seconds: 25)
             #expect(store.persistableProfiles.isEmpty)
             #expect(store.pairingAttempt(id: id)?.address == payload.endpoint.displayAddress)
-            try fixture.send(mode == "pending" ? "approve" : "recover")
+            try await fixture.send(mode == "pending" ? "approve" : "recover")
             try await wait { store.pairingAttempt(id: id)?.phase.isTerminal == true }
             #expect(store.machines.count == 1)
             #expect(store.machines.first?.status == .connected)
@@ -336,7 +317,7 @@ private final class PairingSourceFixture {
 
     @Test(arguments: ["cancel", "suspend", "forget", "layer"])
     func lateVerifiedHelloCannotAdmitRetiredAttempt(change: String) async throws {
-        let fixture = try PairingSourceFixture(mode: "approve")
+        let fixture = try await PairingSourceFixture(mode: "approve")
         var store: MachineStore?
         do {
             let info = try await fixture.message()
@@ -363,7 +344,7 @@ private final class PairingSourceFixture {
     }
 
     @Test func coordinatorFallbackUsesRealSourceHubAndStore() async throws {
-        let fixture = try PairingSourceFixture(mode: "approve")
+        let fixture = try await PairingSourceFixture(mode: "approve")
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         var coordinator: PairingAttemptCoordinator?
         do {
@@ -400,7 +381,7 @@ private final class PairingSourceFixture {
 
     @Test(arguments: ["wrong-key", "cancelled", "expired", "noauth"])
     func identityAndAuthRefusalsNeverAdvance(mode: String) async throws {
-        let fixture = try PairingSourceFixture(mode: mode)
+        let fixture = try await PairingSourceFixture(mode: mode)
         var coordinator: PairingAttemptCoordinator?
         do {
             let info = try await fixture.message()
@@ -429,7 +410,7 @@ private final class PairingSourceFixture {
     }
 
     @Test func originalExpiryBoundsTheEntireAttempt() async throws {
-        let fixture = try PairingSourceFixture(mode: "pending")
+        let fixture = try await PairingSourceFixture(mode: "pending")
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         do {
             let info = try await fixture.message()
@@ -448,7 +429,7 @@ private final class PairingSourceFixture {
     }
 
     @Test func refreshPreservesAliasPolicyRelayHintAndNavigationAcrossReload() async throws {
-        let fixture = try PairingSourceFixture(mode: "approve")
+        let fixture = try await PairingSourceFixture(mode: "approve")
         var store: MachineStore?
         let configurationKey = "remi.pairing.refresh.\(UUID())"
         defer { UserDefaults.standard.removeObject(forKey: configurationKey) }
@@ -485,7 +466,7 @@ private final class PairingSourceFixture {
         && ProcessInfo.processInfo.environment["REMI_NATIVE_PAIRING_TAIL"] != nil,
         "Requires two explicitly selected existing owned interfaces; no network administration."), arguments: MachineConnectionPreference.allCases)
     func v2SamePortLocalRefusalThenTailscaleAdmissionThroughStore(preference: MachineConnectionPreference) async throws {
-        let fixture = try PairingSourceFixture(mode: "v2")
+        let fixture = try await PairingSourceFixture(mode: "v2")
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         do {
             let info = try await fixture.message()
@@ -513,7 +494,7 @@ private final class PairingSourceFixture {
             #expect(store.ownedPairingCoordinator?.ownedAttemptedAddresses == attempted)
             #expect(machine.routes.count == 2)
             #expect(machine.routes.allSatisfy { $0.expectedPublicKey == payload.daemonPublicKey && $0.pairingNonce == nil })
-            try fixture.send("receipts")
+            try await fixture.send("receipts")
             let receipt = try await fixture.message()
             #expect(receipt["authorized"] as? Int == 1)
             #expect(receipt["claim"] as? String == store.publicIdentity.fingerprint)
@@ -522,7 +503,7 @@ private final class PairingSourceFixture {
     }
 
     @Test func authDisabledSourceNeverAdmitsPinnedQR() async throws {
-        let fixture = try PairingSourceFixture(mode: "noauth")
+        let fixture = try await PairingSourceFixture(mode: "noauth")
         let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
         do {
             let info = try await fixture.message()

@@ -100,9 +100,7 @@ struct PaneConnectionDecodeTests {
 
     @MainActor
     private final class FixtureIPC {
-        let process: Process
-        let input: Pipe
-        let output: Pipe
+        let process: OwnedFixtureProcess
         let folder: URL
         var meta: [String: Any] = [:]
 
@@ -110,45 +108,30 @@ struct PaneConnectionDecodeTests {
             let script = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("Integration/direct-terminal-pane-fixture.ts")
-            let p = Process(), inp = Pipe(), out = Pipe()
             let args = [mode, client.publicKeyBase64] + (optionsJSON.map { [$0] } ?? [])
-            let dir = try OwnedRecoveryFixture.configure(p, script: script, arguments: args)
-            p.environment?["TMPDIR"] = dir.path
-            p.standardInput = inp; p.standardOutput = out; p.standardError = FileHandle.standardError
-            _ = fcntl(inp.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-            self.process = p; self.input = inp; self.output = out; self.folder = dir
-            try p.run()
-            let line = try await Self.readLine(out.fileHandleForReading)
-            self.meta = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
-        }
-
-        static func readLine(_ handle: FileHandle) async throws -> Data {
-            try await Task.detached {
-                var line = Data()
-                for try await byte in handle.bytes {
-                    if byte == 10 { break }
-                    line.append(byte)
-                }
-                return line
-            }.value
+            let dir = try OwnedRecoveryFixture.prepareDirectory()
+            let proc = try await OwnedRecoveryFixture.launch(
+                script: script,
+                arguments: args,
+                environment: ["TMPDIR": dir.path],
+                directory: dir
+            )
+            self.process = proc
+            self.folder = dir
+            do {
+                self.meta = try await proc.readJSONObject()
+            } catch {
+                await proc.stop()
+                throw error
+            }
         }
 
         func command(_ payload: [String: Any]) async throws -> [String: Any] {
-            let data = try JSONSerialization.data(withJSONObject: payload) + Data([10])
-            try input.fileHandleForWriting.write(contentsOf: data)
-            let line = try await Self.readLine(output.fileHandleForReading)
-            return try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            try await process.commandJSON(payload)
         }
 
         func stop() async {
-            if process.isRunning {
-                _ = try? input.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
-            }
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-            while process.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if process.isRunning { process.terminate() }
-            try? FileManager.default.removeItem(at: folder)
+            _ = await process.stop(gracefulData: Data("{\"cmd\":\"stop\"}\n".utf8))
         }
     }
 

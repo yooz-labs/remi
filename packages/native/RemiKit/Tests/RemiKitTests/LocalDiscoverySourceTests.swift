@@ -22,26 +22,15 @@ struct LocalDiscoverySourceTests {
         let identity = ClientIdentity()
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Integration/local-discovery-fixture.ts")
-        let fixture = Process(), input = Pipe(), output = Pipe()
-        let directory = try OwnedRecoveryFixture.configure(fixture, script: script)
-        fixture.standardInput = input; fixture.standardOutput = output; fixture.standardError = FileHandle.standardError
-        try fixture.run()
+        let fixture = try await OwnedRecoveryFixture.launch(script: script)
         func stopFixture() async {
-            try? input.fileHandleForWriting.close()
-            if fixture.isRunning { fixture.terminate() }
-            await OwnedBlockingWork.waitUntilExit(fixture)
-            try? FileManager.default.removeItem(at: directory)
+            _ = await fixture.stop()
         }
         var discovery: LocalMachineDiscovery?
         var store: MachineStore?
         do {
-            let client = try JSONSerialization.data(withJSONObject: ["publicKey": identity.publicKeyBase64])
-            try input.fileHandleForWriting.write(contentsOf: client + Data([10]))
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes {
-                if byte == 10 { break }; line.append(byte)
-            }
-            let metadata = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            try await fixture.writeJSONLine(["publicKey": identity.publicKeyBase64])
+            let metadata = try await fixture.readJSONObject()
             let encodedKey = try #require(metadata["publicKey"] as? String)
             let key = try #require(Data(base64Encoded: encodedKey))
             let hubPort = try #require(metadata["hubPort"] as? Int)

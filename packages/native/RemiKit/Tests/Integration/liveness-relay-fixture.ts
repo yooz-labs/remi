@@ -2,7 +2,6 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import {
   type ProtocolMessage,
   createHelloAck,
@@ -16,17 +15,25 @@ import { SessionRegistryFile } from '../../../../daemon/src/session/session-regi
 import { noProfilesRelayPolicy } from '../../../../daemon/tests/helpers/no-profiles-policy';
 import { decodeHello } from '../../../../shared/src/relay/envelope';
 import { startWorker } from '../../../../signaling/tests/e2e/harness';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
+const lifecycle = createFixtureLifecycle();
 const publicKey = process.argv[2];
 if (!publicKey) throw new Error('owned public identity required');
 console.log = (...args) => console.error(...args);
 const directory = mkdtempSync(join(tmpdir(), 'remi-idle-relay-'));
+lifecycle.addCleanup(() => rmSync(directory, { recursive: true, force: true }));
 const trust = new IdentityStore(directory);
 await trust.generate();
 await trust.addAuthorizedKey(publicKey, 'owned-native-idle');
 await new RelayDeviceStore(directory, trust).add(publicKey, 'owned-native-idle');
 const identity = await trust.unlock();
 const worker = await startWorker();
+lifecycle.addCleanup(() => Promise.race([worker.stop(), Bun.sleep(10000)]));
+let delayedTimer: ReturnType<typeof setTimeout> | undefined;
+lifecycle.addCleanup(() => {
+  if (delayedTimer) clearTimeout(delayedTimer);
+});
 let admissions = 0;
 let preHelloMode = process.argv[3] === 'prehello' ? 'drop' : 'off';
 let preHelloDrops = 0;
@@ -53,7 +60,11 @@ const relay = new HubRelay(
         if (preHelloMode === 'bye') void peer.channel?.bye();
         else if (preHelloMode === 'delayed') {
           preHelloMode = 'drop';
-          setTimeout(() => peer.ws.close(1011, 'owned delayed loss before hello_ack'), 30_100);
+          delayedTimer = setTimeout(
+            () => peer.ws.close(1011, 'owned delayed loss before hello_ack'),
+            30_100,
+          );
+          delayedTimer.unref();
         } else peer.ws.close(1011, 'owned loss before application hello');
         return;
       }
@@ -99,29 +110,9 @@ observable.route = async (peer, message) => {
   if (message.type === 'user_input') inputs.push(message.id);
   await route(peer, message);
 };
-const lines = createInterface({ input: process.stdin });
-let cleanup: Promise<void> | undefined;
-function stop() {
-  cleanup ??= (async () => {
-    lines.close();
-    await relay.stop();
-    await worker.stop();
-    rmSync(directory, { recursive: true, force: true });
-  })();
-  return cleanup;
-}
-process.once('SIGTERM', () => {
-  void stop();
-});
-process.once('SIGINT', () => {
-  void stop();
-});
+lifecycle.addCleanup(() => relay.stop());
 async function admitted(after: number) {
-  const deadline = Date.now() + 10000;
-  while (admissions <= after) {
-    if (Date.now() >= deadline) throw new Error('owned relay admission deadline');
-    await Bun.sleep(10);
-  }
+  await lifecycle.until(() => admissions > after, 'owned relay admission deadline', 10000);
 }
 const out = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 try {
@@ -140,7 +131,7 @@ try {
     relayURL: worker.wsUrl,
     machinePublicKey: relayV2.b64u(new Uint8Array(Buffer.from(identity.publicKeyRaw, 'base64'))),
   });
-  for await (const line of lines) {
+  for await (const line of lifecycle.lines) {
     if (line === 'prehello-on') {
       preHelloMode = 'drop';
       out({ kind: 'prehello-on' });
@@ -175,5 +166,6 @@ try {
     else if (line === 'stop') break;
   }
 } finally {
-  await stop();
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }

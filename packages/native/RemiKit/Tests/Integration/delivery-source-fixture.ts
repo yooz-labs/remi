@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { createError, createHelloAck, createSessionListResponse, generateId } from '@remi/shared';
 import { MessageAPI } from '../../../../daemon/src/api/message-api';
 import { Authenticator } from '../../../../daemon/src/auth/authenticator';
@@ -17,6 +16,9 @@ import { SessionRegistry } from '../../../../daemon/src/session/session-registry
 import { SessionRegistryFile } from '../../../../daemon/src/session/session-registry-file';
 import { SessionStore } from '../../../../daemon/src/session/session-store';
 import { TranscriptDiscovery } from '../../../../daemon/src/transcript/transcript-discovery';
+import { FixtureStoppedError, createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle();
 
 const mode = process.argv[2];
 const publicKey = process.argv[3];
@@ -65,7 +67,7 @@ if (mode === 'image-tls') {
 }
 const registry = new SessionRegistry(
   {},
-  { onSessionClosed: (session) => lifecycle?.resolveStopOnClose(session) },
+  { onSessionClosed: (session) => sessionLifecycle?.resolveStopOnClose(session) },
 );
 let prompt = false;
 let inputs = 0;
@@ -90,8 +92,6 @@ const pty = new PTYSession(
     },
   },
 );
-await pty.start();
-registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
 const binding = new SessionBindingStore(new SessionStore(join(directory, 'sessions.json')));
 const handlers = createInputHandlers({
   sessionRegistry: registry,
@@ -142,7 +142,7 @@ const server = new WebSocketServer(
     onImageInsert() {
       images++;
     },
-    onKillSessionRequest: (...args) => lifecycle?.onKillSessionRequest(...args),
+    onKillSessionRequest: (...args) => sessionLifecycle?.onKillSessionRequest(...args),
     onTranscriptLoadRequest(id, session) {
       server.sendTo(
         id,
@@ -151,7 +151,7 @@ const server = new WebSocketServer(
     },
   },
 );
-const lifecycle = createSessionHandlers({
+const sessionLifecycle = createSessionHandlers({
   sessionRegistry: registry,
   bindingStore: binding,
   transcriptDiscovery: new TranscriptDiscovery({
@@ -167,15 +167,65 @@ const lifecycle = createSessionHandlers({
     server.sendTo(id, message);
   },
 });
-await server.start();
-process.stdout.write(
-  `${JSON.stringify({ port: server.port, sessionId, publicKey: identity.publicKeyRaw, ...(tls && { certPath, imageBinding }) })}\n`,
-);
-for await (const line of createInterface({ input: process.stdin })) {
-  if (line === 'stats')
-    process.stdout.write(`${JSON.stringify({ inputs, outputBytes, images })}\n`);
-  if (line === 'stop') break;
+const preReadyBarrierReceipt = process.env['REMI_DELIVERY_PRE_READY_BARRIER_RECEIPT'];
+lifecycle.addCleanup(async () => {
+  await server.stop();
+  await pty.close(2000);
+  await registry.shutdown();
+});
+try {
+  if (!(await lifecycle.checkParentAlive())) {
+    throw new FixtureStoppedError('stdin closed before pty start');
+  }
+  await pty.start();
+  if (!(await lifecycle.checkParentAlive())) {
+    throw new FixtureStoppedError('stdin closed after pty start');
+  }
+  registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
+  await server.start();
+  const livePtyPid = pty.childPid;
+  if (preReadyBarrierReceipt) {
+    process.stdout.write(`${JSON.stringify({ barrier: 'pre-ready', ptyChildPid: livePtyPid })}\n`);
+    await new Promise<void>((resolve) => {
+      if (lifecycle.isStdinClosed() || lifecycle.isStopping()) {
+        resolve();
+        return;
+      }
+      const release = () => {
+        lifecycle.signal.removeEventListener('abort', release);
+        process.stdin.off('end', release);
+        process.stdin.off('close', release);
+        resolve();
+      };
+      lifecycle.signal.addEventListener('abort', release, { once: true });
+      process.stdin.once('end', release);
+      process.stdin.once('close', release);
+    });
+  }
+  if (!(await lifecycle.checkParentAlive())) {
+    if (preReadyBarrierReceipt) {
+      writeFileSync(
+        preReadyBarrierReceipt,
+        JSON.stringify({ guard: 'pre-ready', rejected: true, ptyChildPid: livePtyPid }),
+        { mode: 0o600 },
+      );
+    }
+    throw new FixtureStoppedError('stdin closed before ready');
+  }
+  process.stdout.write(
+    `${JSON.stringify({ port: server.port, sessionId, publicKey: identity.publicKeyRaw, ...(tls && { certPath, imageBinding }) })}\n`,
+  );
+  for await (const line of lifecycle.lines) {
+    if (line === 'stats')
+      process.stdout.write(`${JSON.stringify({ inputs, outputBytes, images })}\n`);
+    if (line === 'stop') break;
+  }
+} catch (err) {
+  if (!(err instanceof FixtureStoppedError)) throw err;
+  process.exitCode = 1;
+} finally {
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }
-await server.stop();
-await registry.shutdown();
+process.exit(process.exitCode ?? 0);
 // The owned profile and logs are deliberately retained for review; no user state is read.

@@ -40,33 +40,20 @@ struct DirectAdmissionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-admission-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let peer = Process()
-        peer.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        peer.arguments = ["bun", script.path, mode]
-        peer.currentDirectoryURL = directory
-        peer.environment = ["PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"]
-        let output = Pipe(), input = Pipe()
-        peer.standardOutput = output; peer.standardInput = input; peer.standardError = FileHandle.standardError
-        try peer.run()
-        // #1574 R1: owned XCTest sampling found waitUntilExit blocked after
-        // child exit. Keep fixture teardown asynchronous and bounded.
+        let peer = try await OwnedFixtureProcess(
+            executablePath: "/usr/bin/env",
+            arguments: ["bun", script.path, mode],
+            currentDirectoryURL: directory,
+            environment: ["PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"],
+            ownedDirectory: directory
+        )
         func stopPeer() async {
-            try? input.fileHandleForWriting.close()
-            let graceful = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning, ContinuousClock.now < graceful { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let terminated = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+            _ = await peer.stop(graceTimeout: .seconds(3), termTimeout: .seconds(2))
             #expect(!peer.isRunning, "Owned wire peer did not exit before its cleanup deadline")
         }
         var activeConnection: RemiConnection?
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes {
-                if byte == 10 { break }; line.append(byte)
-            }
-            let metadata = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let metadata = try OwnedFixtureProcess.decodeJSONObject(await peer.readLineData())
             let port = try #require(metadata["port"] as? Int)
             let machineID = try #require(metadata["machineID"] as? String)
             let recorder = AdmissionRecorder()

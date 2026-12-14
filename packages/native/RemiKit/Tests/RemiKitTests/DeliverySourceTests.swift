@@ -120,42 +120,30 @@ struct DeliverySourceTests {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let identity = ClientIdentity()
-        let peer = Process()
-        let own = try Self.configureProcess(peer, script: script,
-            arguments: [mode, identity.publicIdentity.publicKey],
-            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
-        let output = Pipe(), input = Pipe()
-        // A peer that already exited must not kill the test runner with SIGPIPE.
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
+        let own = try OwnedRecoveryFixture.prepareDirectory()
         let log = own.appendingPathComponent("source.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        peer.standardOutput = output; peer.standardInput = input; peer.standardError = errors
-        try peer.run()
+        let peer = try await OwnedRecoveryFixture.launch(script: script,
+            arguments: [mode, identity.publicIdentity.publicKey],
+            bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
+            directory: own, standardError: errors, removeDirectoryOnStop: false)
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(30))
-            if !Task.isCancelled, peer.isRunning { peer.terminate() }
+            if !Task.isCancelled, peer.isRunning { peer.terminateGroup() }
         }
         defer { watchdog.cancel() }
         func stop() async {
-            if peer.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8)) }
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while peer.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let terminated = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning, ContinuousClock.now < terminated { try? await Task.sleep(for: .milliseconds(20)) }
+            _ = await peer.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(4))
             #expect(!peer.isRunning, "Owned delivery fixture cleanup deadline")
             try? errors.close()
         }
         do {
-            let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(from: output.fileHandleForReading)) as? [String: Any])
+            let ready = try OwnedFixtureProcess.decodeJSONObject(await peer.readLineData())
             let port = try #require(ready["port"] as? Int)
             let session = try #require(ready["sessionId"] as? String)
             #expect(port != 18765)
-            try await exerciseStore(mode: mode, port: port, session: session, identity: identity, log: log,
-                writer: DeliveryUncheckedBox(value: input.fileHandleForWriting),
-                reader: DeliveryUncheckedBox(value: output.fileHandleForReading))
+            try await exerciseStore(mode: mode, port: port, session: session, identity: identity, log: log, peer: peer)
             await stop()
         } catch {
             await stop()
@@ -165,7 +153,7 @@ struct DeliverySourceTests {
 
     @MainActor
     private func exerciseStore(mode: String, port: Int, session: String, identity: ClientIdentity, log: URL,
-                               writer: DeliveryUncheckedBox<FileHandle>, reader: DeliveryUncheckedBox<FileHandle>) async throws {
+                               peer: OwnedFixtureProcess) async throws {
         let endpoint = MachineEndpoint(host: "127.0.0.1", port: port)
         let active = MachineStore(endpoints: [endpoint], identity: identity,
             clientVersion: "owned-delivery-test", clientId: UUID().uuidString)
@@ -214,7 +202,8 @@ struct DeliverySourceTests {
             #expect(active.latestOperationError == MachineStore.outgoingCapacityMessage)
             #expect(active.outgoingBySession[key]?.items.count == 50)
         }
-        let stats = try await Self.readStats(writingTo: writer, readingFrom: reader)
+        try await peer.writeLine("stats")
+        let stats = try await peer.readJSONObject()
         #expect(stats["inputs"] as? Int == 1) // Reconnect and stale origin never replay input.
         let outputBytes = try #require(stats["outputBytes"] as? Int)
         #expect(mode == "refuse" ? outputBytes == 0 : outputBytes > 0)
