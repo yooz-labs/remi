@@ -423,6 +423,10 @@ final class ImageAttachmentStorageHandle {
     let lease: ImageDirectoryLease
     let keys: ImageInstallationKeyStore
     private var owner: ImageInstallationOwner?
+    /// Uncertain-insertion record IDs explicitly acknowledged via confirmed Clear Status during
+    /// this app run only. Never persisted; durable `.insertionUncertain` records stay in the
+    /// journal so replay stays blocked and a future relaunch restores `.uncertain` again (#1313).
+    var acknowledgedUncertainInsertionIDs: Set<UUID> = []
 
     init(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore) {
         self.lease = lease
@@ -534,6 +538,7 @@ final class ActiveImageAttachmentAdmission {
     let admission: SecureDirectAdmission
     let machineKey: Data
     var providerTask: Task<Void, Never>?
+    var claimed = false
     var cancelled = false
 
     init(
@@ -755,7 +760,7 @@ extension MachineStore {
 
     /// Associates an async OS provider load task with a live admission token so retirement cancels it.
     public func registerImageProviderTask(_ task: Task<Void, Never>, for token: ImageAttachmentAdmissionToken) {
-        guard let active = activeImageAdmissions[token.id], !active.cancelled else {
+        guard let active = activeImageAdmissions[token.id], !active.cancelled, !active.claimed else {
             task.cancel()
             return
         }
@@ -782,11 +787,42 @@ extension MachineStore {
         data: Data,
         sourceContentType: UTType? = nil
     ) async {
-        guard let active = activeImageAdmissions.removeValue(forKey: admissionToken.id),
-              !active.cancelled
+        guard let active = activeImageAdmissions[admissionToken.id],
+              !active.cancelled,
+              !active.claimed
         else { return }
         let key = active.key
         if let existing = imageAttachments[key], !existing.canStartNewSelection {
+            activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
+            return
+        }
+        guard case .ready(let preCleanupRoute) = imageRoute(machineID: key.machineID, sessionID: key.sessionID),
+              preCleanupRoute.endpoint == active.endpoint,
+              preCleanupRoute.generation == active.generation,
+              preCleanupRoute.binding == active.binding,
+              preCleanupRoute.machineKey == active.machineKey,
+              revalidateSecureDirectAdmission(active.admission) == nil
+        else {
+            activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
+            imageAttachments[key] = ImageAttachmentState(
+                phase: .refused(message: "The session changed before upload began. Choose the image again.", canRetry: true)
+            )
+            return
+        }
+
+        // Claim the picker token once while keeping it registered through the cleanup await
+        // so background/lock, disconnect, or rebind retires it before upload can begin.
+        active.claimed = true
+        await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
+
+        // Require the exact same uncancelled token after cleanup, revalidate route and admission,
+        // then consume the token and install the runtime synchronously without another suspension.
+        guard let stillActive = activeImageAdmissions[admissionToken.id],
+              stillActive === active,
+              !stillActive.cancelled
+        else { return }
+        if let existing = imageAttachments[key], !existing.canStartNewSelection {
+            activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
             return
         }
         guard case .ready(let currentRoute) = imageRoute(machineID: key.machineID, sessionID: key.sessionID),
@@ -796,12 +832,21 @@ extension MachineStore {
               currentRoute.machineKey == active.machineKey,
               revalidateSecureDirectAdmission(active.admission) == nil
         else {
+            activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: "The session changed before upload began. Choose the image again.", canRetry: true)
             )
             return
         }
-        await startImageStage(key: key, initialRoute: currentRoute, data: data, sourceContentType: sourceContentType)
+
+        _ = activeImageAdmissions.removeValue(forKey: admissionToken.id)
+        let stageTask = installImageStage(
+            key: key,
+            initialRoute: currentRoute,
+            data: data,
+            sourceContentType: sourceContentType
+        )
+        await stageTask.value
     }
 
     /// Validates, normalizes (J12), copies into iOS-protected private storage and stages an image
@@ -827,15 +872,12 @@ extension MachineStore {
         }
     }
 
-    private func startImageStage(
+    private func installImageStage(
         key: MachineSessionKey,
         initialRoute: ImageRoute,
         data: Data,
         sourceContentType: UTType?
-    ) async {
-        // Clean up any prior settled record before starting a fresh upload.
-        await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
-
+    ) -> Task<Void, Never> {
         let runtime = SessionImageAttachmentRuntime(
             key: key,
             endpoint: initialRoute.endpoint,
@@ -850,14 +892,15 @@ extension MachineStore {
         let normalizeTask = Task.detached(priority: .userInitiated) {
             try RemiImageNormalizer.normalize(data: data, sourceContentType: sourceContentType)
         }
-        runtime.task = Task { [weak self] in
+        let stageTask: Task<Void, Never> = Task { [weak self] in
             await self?.runImageStage(
                 runtime: runtime,
                 initialRoute: initialRoute,
                 normalizeTask: normalizeTask
             )
         }
-        await runtime.task?.value
+        runtime.task = stageTask
+        return stageTask
     }
 
     private func runImageStage(
@@ -960,6 +1003,15 @@ extension MachineStore {
                 try? installation.snapshots.abandon(id: id, confirmed: true)
                 runtime.recordID = nil
                 if ledgerError == .sameImageInsertionUncertain {
+                    let scope = ImageRecoveryScope(machineKey: currentRoute.machineKey, binding: currentRoute.binding)
+                    let liveIDs = liveImageRuntimeRecordIDs
+                    for record in installation.journal.snapshot.records where !liveIDs.contains(record.id) {
+                        if case .insertionUncertain = record.exposure,
+                           let fp = record.fingerprint,
+                           installation.matchesScope(fp, machineKey: scope.machineKey, sessionID: key.sessionID, binding: scope.binding) {
+                            retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
+                        }
+                    }
                     imageAttachments[key] = ImageAttachmentState(
                         phase: .uncertain(
                             message: "This image may already be in your draft from an earlier attempt. Check the session before uploading it again.",
@@ -993,24 +1045,38 @@ extension MachineStore {
         } catch {
             if let ledgerError = error as? ImageRecoveryLedger.Failure,
                ledgerError == .stagedActionOutstanding {
-                captureBlockingRecoveryRecords(from: installation, for: key)
+                let liveIDs = liveImageRuntimeRecordIDs
+                captureBlockingRecoveryRecords(from: installation, for: key, excluding: liveIDs, handle: handle)
                 let blockingExpiry = installation.journal.snapshot.records.compactMap { record -> String? in
-                    switch record.exposure {
-                    case .staged(let exp), .stagedOrphaned(let exp), .insertionRefusedAwaitingOrigin(let exp):
-                        exp
-                    default: nil
+                    guard !liveIDs.contains(record.id) else { return nil }
+                    if case .stagedOrphaned(let exp) = record.exposure {
+                        return exp
                     }
+                    return nil
                 }.first
-                imageAttachments[key] = ImageAttachmentState(
-                    phase: .uncertain(
-                        message: "An earlier staged image must be cleared before uploading a new image.",
-                        expiry: blockingExpiry
-                    ),
-                    mediaType: normalized.mediaType,
-                    byteLength: normalized.byteLength,
-                    transformations: normalized.transformations,
-                    requiresClearConfirmation: false
-                )
+                if let blockingExpiry {
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: "An earlier staged image must be cleared before uploading a new image.",
+                            expiry: blockingExpiry
+                        ),
+                        mediaType: normalized.mediaType,
+                        byteLength: normalized.byteLength,
+                        transformations: normalized.transformations,
+                        requiresClearConfirmation: false
+                    )
+                } else {
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .refused(
+                            message: "Finish or clear the current image attachment before starting another.",
+                            canRetry: true
+                        ),
+                        mediaType: normalized.mediaType,
+                        byteLength: normalized.byteLength,
+                        transformations: normalized.transformations,
+                        requiresClearConfirmation: false
+                    )
+                }
                 return
             }
             imageAttachments[key] = ImageAttachmentState(
@@ -1236,6 +1302,7 @@ extension MachineStore {
         requestedClaudeSessionId: String?
     ) -> ImageDraftSendClaim {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        rehydrateImageRecoveryIfNeeded(machineID: machineID, sessionID: sessionID)
         let state = imageAttachments[key] ?? .idle
 
         switch state.phase {
@@ -1302,9 +1369,7 @@ extension MachineStore {
                 : .notApplicable
 
         case .sendRequested:
-            return contentIsEmpty
-                ? .blocked("This image draft was already submitted.")
-                : .notApplicable
+            return .blocked("This image draft was already submitted. Clear the image status before sending again.")
 
         case .idle, .preparing, .uploading, .checking, .cancelling, .staged, .cancelled, .expired, .refused:
             return contentIsEmpty
@@ -1908,52 +1973,185 @@ extension MachineStore {
         }
     }
 
-    /// Rehydrates cleanup-only record IDs after app relaunch so explicit Clear Status can compact
-    /// orphaned staged/refused/pre-staging records that would otherwise block every new upload (#1313).
+    private struct ImageRecoveryScope {
+        let machineKey: Data
+        let binding: AttachedBinding
+    }
+
+    private enum RestoredInsertionStatus {
+        case confirmed(expiry: String)
+        case uncertain(expiry: String)
+    }
+
+    private var liveImageRuntimeRecordIDs: Set<UUID> {
+        Set(imageAttachmentRuntimes.values.compactMap(\.recordID))
+    }
+
+    private static func isOrphanedPreInsertion(_ exposure: ImageRecoveryLedger.Exposure) -> Bool {
+        switch exposure {
+        case .copyOrphaned, .preparedOrphaned, .partialOrphaned, .stagingOrphaned, .stagedOrphaned:
+            true
+        default:
+            false
+        }
+    }
+
+    private func imageRecoveryScope(machineID: String, sessionID: String) -> ImageRecoveryScope? {
+        if case .ready(let route) = imageRoute(machineID: machineID, sessionID: sessionID) {
+            return ImageRecoveryScope(machineKey: route.machineKey, binding: route.binding)
+        }
+        guard let machine = machine(withIdentifier: machineID),
+              let binding = attachedBinding(of: machine, sessionID: sessionID),
+              binding.harness == .claude
+        else { return nil }
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let route = routeBySession[key],
+              let generation = connectionGenerations[route],
+              let hello = helloAcksByEndpoint[route],
+              hello.generation == generation,
+              let authorityKey = hello.authorityKey
+        else { return nil }
+        if let ackSessionID = hello.sessionId, !WireGuards.same(ackSessionID, sessionID) {
+            return nil
+        }
+        if let helloHarnessSessionID = hello.harnessSessionId,
+           !WireGuards.same(helloHarnessSessionID, binding.harnessSessionId) {
+            return nil
+        }
+        return ImageRecoveryScope(machineKey: authorityKey, binding: binding)
+    }
+
+    /// Rehydrates cleanup-only record IDs after app relaunch so scope-matched confirmed or
+    /// uncertain insertions block ordinary Send until confirmed Clear Status, and orphaned
+    /// pre-insertion records can be compacted via Clear Status (#1313).
     /// Never revives transfer/insertion authority and never compacts `.insertionUncertain`.
     func rehydrateImageRecoveryIfNeeded(machineID: String, sessionID: String) {
         guard hasExistingImageRecoveryStorage() else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard case .ready = imageRoute(machineID: machineID, sessionID: sessionID) else { return }
+        guard imageAttachmentRuntimes[key] == nil else { return }
+        let routeReady: Bool
+        if case .ready = imageRoute(machineID: machineID, sessionID: sessionID) {
+            routeReady = true
+        } else {
+            routeReady = false
+        }
+        let scope = imageRecoveryScope(machineID: machineID, sessionID: sessionID)
+        guard routeReady || scope != nil else { return }
         guard let handle = try? resolvedImageStorageHandle() else { return }
-        let blockingExpiry: String? = {
+        let liveIDs = liveImageRuntimeRecordIDs
+
+        let result: (insertion: RestoredInsertionStatus?, orphanedStagedExpiry: String?)? = {
             guard let owner = try? handle.activeOwner() else { return nil }
-            captureBlockingRecoveryRecords(from: owner, for: key)
-            return owner.journal.snapshot.records.compactMap { record -> String? in
+            captureBlockingRecoveryRecords(from: owner, for: key, scope: scope, excluding: liveIDs, handle: handle)
+
+            var restoredInsertion: RestoredInsertionStatus?
+            var orphanedStagedExpiry: String?
+            for record in owner.journal.snapshot.records where !liveIDs.contains(record.id) {
                 switch record.exposure {
-                case .staged(let exp), .stagedOrphaned(let exp), .insertionRefusedAwaitingOrigin(let exp):
-                    exp
+                case .insertionUncertain(let expiry):
+                    guard !handle.acknowledgedUncertainInsertionIDs.contains(record.id),
+                          let scope,
+                          let fp = record.fingerprint,
+                          owner.matchesScope(fp, machineKey: scope.machineKey, sessionID: key.sessionID, binding: scope.binding)
+                    else { continue }
+                    restoredInsertion = .uncertain(expiry: expiry)
+                case .insertionConfirmed(let expiry):
+                    guard let scope,
+                          let fp = record.fingerprint,
+                          owner.matchesScope(fp, machineKey: scope.machineKey, sessionID: key.sessionID, binding: scope.binding)
+                    else { continue }
+                    if case .uncertain = restoredInsertion {
+                        // Preserve uncertain precedence when both exist in this scope.
+                    } else {
+                        restoredInsertion = .confirmed(expiry: expiry)
+                    }
+                case .stagedOrphaned(let expiry):
+                    if orphanedStagedExpiry == nil {
+                        orphanedStagedExpiry = expiry
+                    }
                 default:
-                    nil
+                    break
                 }
-            }.first
+            }
+            return (restoredInsertion, orphanedStagedExpiry)
         }()
-        if imageAttachmentRuntimes.values.allSatisfy({ $0.transfer == nil }) {
+
+        if imageAttachmentRuntimes.values.allSatisfy({ $0.transfer == nil && $0.recordID == nil }) {
             handle.closeOwner()
         }
-        if let blockingExpiry, (imageAttachments[key] ?? .idle).phase == .idle {
+
+        guard let result else { return }
+        let current = imageAttachments[key] ?? .idle
+        if let insertion = result.insertion {
+            let canRestoreInsertion: Bool = {
+                switch current.phase {
+                case .idle, .cancelled, .expired, .refused:
+                    true
+                case .uncertain:
+                    !current.requiresClearConfirmation
+                default:
+                    false
+                }
+            }()
+            if canRestoreInsertion {
+                switch insertion {
+                case .confirmed(let expiry):
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: "An image reference was added to this draft before restart. Check the session and clear this status before sending.",
+                            expiry: expiry
+                        ),
+                        requiresClearConfirmation: true
+                    )
+                case .uncertain(let expiry):
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: "An image reference may already be in this draft from before restart. Check the session and clear this status before sending.",
+                            expiry: expiry
+                        ),
+                        requiresClearConfirmation: true
+                    )
+                }
+            }
+            return
+        }
+
+        if routeReady, let orphanedStagedExpiry = result.orphanedStagedExpiry, current.phase == .idle {
             imageAttachments[key] = ImageAttachmentState(
                 phase: .uncertain(
                     message: "An earlier staged image from before restart needs to be cleared before uploading a new image.",
-                    expiry: blockingExpiry
+                    expiry: orphanedStagedExpiry
                 ),
                 requiresClearConfirmation: false
             )
         }
     }
 
-    private func captureBlockingRecoveryRecords(from owner: ImageInstallationOwner, for key: MachineSessionKey) {
-        for record in owner.journal.snapshot.records {
+    private func captureBlockingRecoveryRecords(
+        from owner: ImageInstallationOwner,
+        for key: MachineSessionKey,
+        scope: ImageRecoveryScope? = nil,
+        excluding liveIDs: Set<UUID>? = nil,
+        handle: ImageAttachmentStorageHandle? = nil
+    ) {
+        let excludedIDs = liveIDs ?? liveImageRuntimeRecordIDs
+        let resolvedScope = scope ?? imageRecoveryScope(machineID: key.machineID, sessionID: key.sessionID)
+        let acknowledged = handle?.acknowledgedUncertainInsertionIDs ?? imageStorageHandle?.acknowledgedUncertainInsertionIDs ?? []
+        for record in owner.journal.snapshot.records where !excludedIDs.contains(record.id) {
             switch record.exposure {
-            case .staged, .stagedOrphaned, .insertionRefusedAwaitingOrigin,
-                 .copyOrphaned, .preparedOrphaned, .partialOrphaned, .stagingOrphaned:
+            case .copyOrphaned, .preparedOrphaned, .partialOrphaned, .stagingOrphaned, .stagedOrphaned:
                 rehydratedBlockingImageRecordIDs.insert(record.id)
-                retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
             case .insertionConfirmed:
-                // Only scope-matched confirmed records belong to this session's clear confirmation.
-                if let fp = record.fingerprint,
-                   case .ready(let route) = imageRoute(machineID: key.machineID, sessionID: key.sessionID),
-                   owner.matchesScope(fp, machineKey: route.machineKey, sessionID: key.sessionID, binding: route.binding) {
+                if let resolvedScope,
+                   let fp = record.fingerprint,
+                   owner.matchesScope(fp, machineKey: resolvedScope.machineKey, sessionID: key.sessionID, binding: resolvedScope.binding) {
+                    retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
+                }
+            case .insertionUncertain:
+                if !acknowledged.contains(record.id),
+                   let resolvedScope,
+                   let fp = record.fingerprint,
+                   owner.matchesScope(fp, machineKey: resolvedScope.machineKey, sessionID: key.sessionID, binding: resolvedScope.binding) {
                     retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
                 }
             default:
@@ -1979,8 +2177,7 @@ extension MachineStore {
         if let slotTask = retiredImageSlotTasks.removeValue(forKey: key) {
             await slotTask.value
         }
-        let sessionRecordIDs = retiredImageCleanupRecordIDs.removeValue(forKey: key) ?? []
-        var recordIDs = sessionRecordIDs
+        var sessionRecordIDs = retiredImageCleanupRecordIDs.removeValue(forKey: key) ?? []
         if let runtime = imageAttachmentRuntimes.removeValue(forKey: key) {
             runtime.cancelTasks()
             _ = runtime.sendPermit?.retire()
@@ -1988,43 +2185,79 @@ extension MachineStore {
             await runtime.transfer?.releaseSettledConnectionSlot()
             runtime.transfer = nil
             if let recordID = runtime.recordID {
-                recordIDs.insert(recordID)
+                sessionRecordIDs.insert(recordID)
             }
         }
-        recordIDs.formUnion(rehydratedBlockingImageRecordIDs)
+        let liveIDsBeforeOpen = liveImageRuntimeRecordIDs
+        sessionRecordIDs.subtract(liveIDsBeforeOpen)
+        rehydratedBlockingImageRecordIDs.subtract(liveIDsBeforeOpen)
+        let globalCandidateIDs = rehydratedBlockingImageRecordIDs.subtracting(liveIDsBeforeOpen)
+        var recordIDs = sessionRecordIDs.union(globalCandidateIDs)
         guard !recordIDs.isEmpty else { return }
         guard let handle = imageStorageHandle ?? (hasExistingImageRecoveryStorage() ? (try? resolvedImageStorageHandle()) : nil) else {
-            retiredImageCleanupRecordIDs[key, default: []].formUnion(recordIDs)
+            retiredImageCleanupRecordIDs[key, default: []].formUnion(sessionRecordIDs)
             return
         }
         // Inspect and abandon local snapshots in an inner scope so `owner` (and its lease claim)
-        // is released before maintenance compaction claims the lease.
+        // can be released before maintenance compaction claims the lease.
         let exposuresByID: [UUID: ImageRecoveryLedger.Exposure]? = {
             guard let owner = try? handle.activeOwner() else { return nil }
+            let liveIDsBeforeAbandon = liveImageRuntimeRecordIDs
             var map: [UUID: ImageRecoveryLedger.Exposure] = [:]
-            for recordID in recordIDs {
+            for recordID in recordIDs where !liveIDsBeforeAbandon.contains(recordID) {
+                guard let exposure = owner.journal.snapshot.records.first(where: { $0.id == recordID })?.exposure else {
+                    continue
+                }
+                let isSessionOwned = sessionRecordIDs.contains(recordID)
+                guard isSessionOwned || Self.isOrphanedPreInsertion(exposure) else {
+                    continue
+                }
                 if owner.journal.snapshot.localSnapshotID == recordID {
                     try? owner.snapshots.abandon(id: recordID, confirmed: true)
                 }
-                if let exposure = owner.journal.snapshot.records.first(where: { $0.id == recordID })?.exposure {
-                    map[recordID] = exposure
+                if let updatedExposure = owner.journal.snapshot.records.first(where: { $0.id == recordID })?.exposure {
+                    map[recordID] = updatedExposure
                 }
             }
             return map
         }()
-        handle.closeOwner()
         guard let exposuresByID else {
-            // Storage unavailable (for example locked Keychain): retain cleanup IDs for a later retry.
-            retiredImageCleanupRecordIDs[key, default: []].formUnion(recordIDs)
+            // Storage unavailable (for example locked Keychain): retain session cleanup IDs for a later retry.
+            retiredImageCleanupRecordIDs[key, default: []].formUnion(sessionRecordIDs)
             return
         }
-        for recordID in recordIDs {
+        if confirmClearPossibleReference {
+            for recordID in sessionRecordIDs {
+                if case .insertionUncertain = exposuresByID[recordID] {
+                    handle.acknowledgedUncertainInsertionIDs.insert(recordID)
+                } else if case .insertionInFlight = exposuresByID[recordID] {
+                    handle.acknowledgedUncertainInsertionIDs.insert(recordID)
+                }
+            }
+        }
+        let liveIDsBeforeCompaction = liveImageRuntimeRecordIDs
+        recordIDs.subtract(liveIDsBeforeCompaction)
+        if imageAttachmentRuntimes.values.contains(where: { $0.transfer != nil || $0.recordID != nil }) {
+            for recordID in sessionRecordIDs where !liveIDsBeforeCompaction.contains(recordID) {
+                guard let exposure = exposuresByID[recordID] else { continue }
+                switch exposure {
+                case .insertionInFlight, .insertionUncertain:
+                    break
+                default:
+                    retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+                }
+            }
+            return
+        }
+        handle.closeOwner()
+        for recordID in recordIDs where !liveImageRuntimeRecordIDs.contains(recordID) {
             guard let exposure = exposuresByID[recordID] else {
                 rehydratedBlockingImageRecordIDs.remove(recordID)
                 continue
             }
+            let isSessionOwned = sessionRecordIDs.contains(recordID)
             switch exposure {
-            case .insertionConfirmed where confirmClearPossibleReference:
+            case .insertionConfirmed where confirmClearPossibleReference && isSessionOwned:
                 if (try? handle.compactConfirmedInsertion(recordID: recordID, confirmed: true)) != nil {
                     rehydratedBlockingImageRecordIDs.remove(recordID)
                 } else {
@@ -2032,11 +2265,14 @@ extension MachineStore {
                 }
             case .insertionInFlight, .insertionUncertain, .insertionConfirmed:
                 // Never compact an uncertain insertion; retain its durable fence across relaunch.
-                break
+                if case .insertionConfirmed = exposure, isSessionOwned {
+                    retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+                }
             default:
+                guard isSessionOwned || Self.isOrphanedPreInsertion(exposure) else { continue }
                 if (try? handle.compactNoInsertion(recordID: recordID, confirmed: true)) != nil {
                     rehydratedBlockingImageRecordIDs.remove(recordID)
-                } else {
+                } else if isSessionOwned {
                     retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
                 }
             }

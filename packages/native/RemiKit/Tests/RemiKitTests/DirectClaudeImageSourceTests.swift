@@ -266,6 +266,46 @@ import UniformTypeIdentifiers
         }
     }
 
+    private final class OwnedMultiRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
+        let certificates: [SecCertificate]
+
+        init(paths: [String]) throws {
+            var loaded: [SecCertificate] = []
+            for path in paths {
+                let pem = try String(contentsOfFile: path, encoding: .utf8)
+                let text = pem.replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "")
+                    .replacingOccurrences(of: "-----END CERTIFICATE-----", with: "")
+                    .components(separatedBy: .whitespacesAndNewlines).joined()
+                let bytes = try #require(Data(base64Encoded: text))
+                loaded.append(try #require(SecCertificateCreateWithData(nil, bytes as CFData)))
+            }
+            self.certificates = loaded
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  challenge.protectionSpace.host == "127.0.0.1",
+                  let trust = challenge.protectionSpace.serverTrust
+            else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            guard SecTrustSetAnchorCertificates(trust, certificates as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+                  SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "127.0.0.1" as CFString)) == errSecSuccess,
+                  SecTrustEvaluateWithError(trust, nil)
+            else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        }
+    }
+
     private final class IsolatedStoreEnv {
         let tempDir: URL
         let imageParent: URL
@@ -277,7 +317,16 @@ import UniformTypeIdentifiers
         let store: MachineStore
 
         @MainActor
-        init(identity: ClientIdentity, certPath: String?, useOwnedFixtureControl: Bool = true) throws {
+        convenience init(identity: ClientIdentity, certPath: String?, useOwnedFixtureControl: Bool = true) throws {
+            try self.init(
+                identity: identity,
+                certPaths: certPath.map { [$0] } ?? [],
+                useOwnedFixtureControl: useOwnedFixtureControl
+            )
+        }
+
+        @MainActor
+        init(identity: ClientIdentity, certPaths: [String], useOwnedFixtureControl: Bool = true) throws {
             let temp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("remi-direct-image-store-\(UUID())")
             let profile = temp.appendingPathComponent("profiles")
@@ -293,8 +342,11 @@ import UniformTypeIdentifiers
             self.keychainAccount = UUID().uuidString
 
             let urlSession: URLSession?
-            if let certPath {
-                let ca = try OwnedRelayCA(path: certPath)
+            if certPaths.count == 1 {
+                let ca = try OwnedRelayCA(path: certPaths[0])
+                urlSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            } else if !certPaths.isEmpty {
+                let ca = try OwnedMultiRelayCA(paths: certPaths)
                 urlSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
             } else {
                 urlSession = nil
@@ -458,16 +510,28 @@ import UniformTypeIdentifiers
             #expect(afterSend["emptyInputs"] as? Int == 1)
             #expect(afterSend["containsNewline"] as? Bool == true)
 
-            // Repeat tap on empty Send must be refused with zero extra PTY input (once-only claim).
+            // Repeat empty and nonempty Send while `.sendRequested` must both be blocked until confirmed Clear Status.
             let sentTwice = await store.sendChat(
                 machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
             )
             #expect(!sentTwice)
+            let captionBeforeClear = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "caption must wait for confirmed clear",
+                claudeSessionId: fixture.bindingID
+            )
+            #expect(!captionBeforeClear)
             let afterSecondSend = try await fixture.stats()
+            #expect(afterSecondSend["wireInputs"] as? Int == 1)
             #expect(afterSecondSend["inputs"] as? Int == 1)
             #expect(afterSecondSend["emptyInputs"] as? Int == 1)
 
-            // Ordinary text chat still works cleanly afterward (text regression control).
+            // Clearing without confirmation is refused when a possible reference exists; confirmed clear succeeds.
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase != .idle)
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            // Ordinary text chat works cleanly after confirmed Clear Status (text regression control).
             let textSent = await store.sendChat(
                 machineID: machineID, sessionId: fixture.sessionID, content: "ordinary text still works",
                 claudeSessionId: fixture.bindingID
@@ -481,12 +545,6 @@ import UniformTypeIdentifiers
             }
             #expect(afterText["inputs"] as? Int == 2)
             #expect(afterText["emptyInputs"] as? Int == 1)
-
-            // Clearing without confirmation is refused when a possible reference exists; confirmed clear succeeds.
-            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
-            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase != .idle)
-            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
-            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
 
             await fixture.stop()
         } catch {
@@ -909,14 +967,19 @@ import UniformTypeIdentifiers
                 machineID: machineID, sessionId: fixture.sessionID, content: "describe this image", claudeSessionId: nil
             )
             #expect(sentTextPlusImage)
-            let repeatEmpty = await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "")
-            #expect(!repeatEmpty)
             try await Self.waitUntil(5) {
                 if case .sendRequested = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
                     return true
                 }
                 return false
             }
+            // Both empty and caption retries after handoff MUST be blocked until confirmed Clear Status.
+            let repeatEmpty = await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "")
+            #expect(!repeatEmpty)
+            let repeatCaption = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "retry caption after handoff", claudeSessionId: nil
+            )
+            #expect(!repeatCaption)
             let sendDeadline = ContinuousClock.now.advanced(by: .seconds(5))
             var afterTextPlusImage = try await fixture.stats()
             while (afterTextPlusImage["inputs"] as? Int ?? 0) < 1 && ContinuousClock.now < sendDeadline {
@@ -1129,6 +1192,304 @@ import UniformTypeIdentifiers
             await fixture.stop()
         } catch {
             await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [true, false])
+    func freshStoreRelaunchRestoresInsertedAndUncertainAndBlocksCaptionUntilConfirmedClear(_ confirmedOutcome: Bool) async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged(let originalExpiry) = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged before insertion")
+                await fixture.stop()
+                return
+            }
+
+            if !confirmedOutcome {
+                _ = try await fixture.command("drop-insertion-result")
+            }
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            let preRelaunchState = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID)
+            if confirmedOutcome {
+                #expect(preRelaunchState.phase == .inserted(expiry: originalExpiry))
+            } else {
+                guard case .uncertain(_, let expiry) = preRelaunchState.phase else {
+                    Issue.record("Expected uncertain after dropped insertion result, got \(preRelaunchState.phase)")
+                    await fixture.stop()
+                    return
+                }
+                #expect(expiry == originalExpiry)
+            }
+
+            // Simulate full app relaunch with a brand-new MachineStore sharing the same storage + Keychain.
+            store.retireImageAttachmentsForLifecycle()
+            store.stop()
+            store.imageStorageHandle = nil
+
+            let imgParent = env.imageParent
+            let imgRoot = imgParent.appendingPathComponent("images")
+            let relaunchProfileDir = env.tempDir.appendingPathComponent("profiles-relaunch-insertion")
+            try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let ca = try OwnedRelayCA(path: fixture.certPath)
+            let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            defer { relaunchSession.invalidateAndCancel() }
+            let relaunchedStore = MachineStore(
+                profiles: [],
+                identity: identity,
+                clientVersion: "test",
+                clientId: "direct-image-relaunch-insertion-test"
+            )
+            relaunchedStore.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: relaunchProfileDir))
+            relaunchedStore.useOwnedTestSession(relaunchSession)
+            relaunchedStore.ownedSecureFixtureAdmissionControl = true
+            let backend = env.keychainBackend
+            let service = env.keychainService
+            let account = env.keychainAccount
+            relaunchedStore.imageStorageFactory = {
+                try IsolatedStoreEnv.openStorageHandle(
+                    parent: imgParent, root: imgRoot, backend: backend, service: service, account: account
+                )
+            }
+            defer { relaunchedStore.stop() }
+            relaunchedStore.start()
+            relaunchedStore.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = relaunchedStore.machines.first?.id else { return false }
+                return relaunchedStore.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let relaunchedMachineID = try #require(relaunchedStore.machines.first?.id)
+
+            // Ordinary caption Send MUST be blocked with zero frames sent, restoring `.uncertain`
+            // with the original expiry and `requiresClearConfirmation: true`.
+            let blockedCaption = await relaunchedStore.sendChat(
+                machineID: relaunchedMachineID,
+                sessionId: fixture.sessionID,
+                content: "caption must not bypass relaunched insertion",
+                claudeSessionId: fixture.bindingID
+            )
+            #expect(!blockedCaption)
+            let restoredState = relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID)
+            guard case .uncertain(_, let restoredExpiry) = restoredState.phase else {
+                Issue.record("Expected restored .uncertain after relaunch, got \(restoredState.phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(restoredExpiry == originalExpiry)
+            #expect(restoredState.requiresClearConfirmation)
+            let afterBlockedCaption = try await fixture.stats()
+            #expect(afterBlockedCaption["wireInputs"] as? Int == 0)
+            #expect(afterBlockedCaption["inputs"] as? Int == 0)
+
+            // Unconfirmed Clear Status is refused; confirmed Clear Status unblocks Send for this app run.
+            await relaunchedStore.dismissImageAttachment(
+                machineID: relaunchedMachineID, sessionID: fixture.sessionID, confirmedPossibleReference: false
+            )
+            #expect(relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase != .idle)
+            await relaunchedStore.dismissImageAttachment(
+                machineID: relaunchedMachineID, sessionID: fixture.sessionID, confirmedPossibleReference: true
+            )
+            #expect(relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase == .idle)
+
+            // Verify durable journal state after confirmed Clear Status.
+            let journalRecords: [ImageRecoveryLedger.Record] = try {
+                let handle = try #require(relaunchedStore.imageStorageHandle)
+                let owner = try handle.activeOwner()
+                let records = owner.journal.snapshot.records
+                handle.closeOwner()
+                return records
+            }()
+            if confirmedOutcome {
+                #expect(journalRecords.isEmpty)
+            } else {
+                #expect(journalRecords.contains { $0.exposure == .insertionUncertain(expiry: originalExpiry) })
+            }
+
+            // Ordinary caption Send succeeds in this app run after confirmed Clear Status.
+            let sentAfterClear = await relaunchedStore.sendChat(
+                machineID: relaunchedMachineID,
+                sessionId: fixture.sessionID,
+                content: "caption after confirmed clear",
+                claudeSessionId: fixture.bindingID
+            )
+            #expect(sentAfterClear)
+            let sendDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var afterClearSend = try await fixture.stats()
+            while (afterClearSend["inputs"] as? Int ?? 0) < 1 && ContinuousClock.now < sendDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+                afterClearSend = try await fixture.stats()
+            }
+            #expect(afterClearSend["wireInputs"] as? Int == 1)
+            #expect(afterClearSend["inputs"] as? Int == 1)
+
+            // For uncertain insertions, durable replay fence remains active even after confirmed Clear.
+            if !confirmedOutcome {
+                await relaunchedStore.stageImage(
+                    machineID: relaunchedMachineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png
+                )
+                guard case .uncertain = relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase else {
+                    Issue.record("Expected durable uncertain fence to stay enforced after confirmed Clear")
+                    await fixture.stop()
+                    return
+                }
+                #expect(try await fixture.stats()["begins"] as? Int == 1)
+            }
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func stagingRetirementDuringCleanupPreventsUploadFromBeginning() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+            let key = store.sessionKey(machineID: machineID, sessionID: fixture.sessionID)
+
+            guard case .admitted(let token) = store.beginImageSelection(machineID: machineID, sessionID: fixture.sessionID) else {
+                Issue.record("Expected live admission token")
+                await fixture.stop()
+                return
+            }
+
+            actor CleanupGate {
+                var released = false
+                func hold() async {
+                    while !released { try? await Task.sleep(for: .milliseconds(5)) }
+                }
+                func release() { released = true }
+            }
+            let gate = CleanupGate()
+            // Pause `cleanupSettledRuntime` at its retired slot task await.
+            store.retiredImageSlotTasks[key] = Task {
+                await gate.hold()
+            }
+
+            let stageTask = Task { @MainActor in
+                await store.stageImage(admissionToken: token, data: bytes, sourceContentType: .png)
+            }
+            // Wait until `cleanupSettledRuntime` removed the slot task and suspended on it.
+            try await Self.waitUntil(10) {
+                store.retiredImageSlotTasks[key] == nil
+            }
+            #expect(store.activeImageAdmissions[token.id] != nil)
+            #expect(store.imageAttachmentRuntimes[key] == nil)
+
+            // Trigger background/lock retirement while cleanup is suspended, then release cleanup.
+            store.retireImageAttachmentsForLifecycle()
+            #expect(store.activeImageAdmissions[token.id] == nil)
+            await gate.release()
+            await stageTask.value
+
+            #expect(try await fixture.stats()["begins"] as? Int == 0)
+            #expect(store.imageAttachmentRuntimes[key] == nil)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func clearInSessionBLeavesSessionAStagedRecordIntactAndAddToDraftWorks() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixtureA = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let fixtureB = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPaths: [fixtureA.certPath, fixtureB.certPath])
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixtureA.rootPort, expectedPublicKey: fixtureA.publicKey))
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixtureB.rootPort, expectedPublicKey: fixtureB.publicKey))
+            try await Self.waitUntil(20) {
+                guard let mA = store.machines.first(where: { $0.endpoint.port == fixtureA.rootPort }),
+                      let mB = store.machines.first(where: { $0.endpoint.port == fixtureB.rootPort })
+                else { return false }
+                return store.imageAttachmentBlock(machineID: mA.id, sessionID: fixtureA.sessionID) == nil
+                    && store.imageAttachmentBlock(machineID: mB.id, sessionID: fixtureB.sessionID) == nil
+            }
+            let machineA = try #require(store.machines.first(where: { $0.endpoint.port == fixtureA.rootPort })?.id)
+            let machineB = try #require(store.machines.first(where: { $0.endpoint.port == fixtureB.rootPort })?.id)
+            let keyA = store.sessionKey(machineID: machineA, sessionID: fixtureA.sessionID)
+            let keyB = store.sessionKey(machineID: machineB, sessionID: fixtureB.sessionID)
+
+            // 1. Stage an image in Session A.
+            await store.stageImage(machineID: machineA, sessionID: fixtureA.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged(let expiryA) = store.imageAttachment(machineID: machineA, sessionID: fixtureA.sessionID).phase else {
+                Issue.record("Expected Session A to be staged")
+                await fixtureA.stop()
+                await fixtureB.stop()
+                return
+            }
+            let recordA = try #require(store.imageAttachmentRuntimes[keyA]?.recordID)
+
+            // 2. Recovery rehydration in Session B must ignore Session A's live `.staged` record.
+            store.rehydrateImageRecoveryIfNeeded(machineID: machineB, sessionID: fixtureB.sessionID)
+            #expect(store.imageAttachment(machineID: machineB, sessionID: fixtureB.sessionID).phase == .idle)
+            #expect(!store.rehydratedBlockingImageRecordIDs.contains(recordA))
+            #expect(!(store.retiredImageCleanupRecordIDs[keyB]?.contains(recordA) ?? false))
+
+            // 3. Staging in Session B hits `stagedActionOutstanding`; clearing Session B must leave
+            //    Session A's live journal record and storage owner intact.
+            await store.stageImage(machineID: machineB, sessionID: fixtureB.sessionID, data: bytes, sourceContentType: .png)
+            #expect(store.imageAttachment(machineID: machineB, sessionID: fixtureB.sessionID).phase != .idle)
+            await store.dismissImageAttachment(machineID: machineB, sessionID: fixtureB.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineB, sessionID: fixtureB.sessionID).phase == .idle)
+            #expect(!store.rehydratedBlockingImageRecordIDs.contains(recordA))
+            #expect(!(store.retiredImageCleanupRecordIDs[keyB]?.contains(recordA) ?? false))
+
+            let ownerAfterBClear = try #require(try store.imageStorageHandle?.activeOwner())
+            #expect(ownerAfterBClear.journal.snapshot.records.contains {
+                $0.id == recordA && $0.exposure == .staged(expiry: expiryA)
+            })
+            #expect(store.imageAttachment(machineID: machineA, sessionID: fixtureA.sessionID).phase == .staged(expiry: expiryA))
+
+            // 4. Add to Draft still succeeds in Session A.
+            await store.addStagedImageToDraft(machineID: machineA, sessionID: fixtureA.sessionID)
+            #expect(store.imageAttachment(machineID: machineA, sessionID: fixtureA.sessionID).phase == .inserted(expiry: expiryA))
+            let statsA = try await fixtureA.stats()
+            #expect(statsA["insertions"] as? Int == 1)
+            #expect(statsA["referenceOnly"] as? Bool == true)
+            #expect(statsA["containsNewline"] as? Bool == false)
+
+            await fixtureA.stop()
+            await fixtureB.stop()
+        } catch {
+            await fixtureA.stop()
+            await fixtureB.stop()
             throw error
         }
     }

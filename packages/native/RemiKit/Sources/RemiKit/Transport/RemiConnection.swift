@@ -930,6 +930,9 @@ public actor RemiConnection {
             try await ownedImageBeforeSend?()
             #endif
             try await deliver(Data(frame.utf8), validateBeforeSend: nil, imageAttempt: attempt)
+            #if DEBUG
+            try await ownedImageAfterSend?()
+            #endif
             wakeImageProgressWaiters()
             return .handedOff
         } catch {
