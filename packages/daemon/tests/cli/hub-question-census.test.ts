@@ -9,12 +9,20 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { buildHubQuestionCensus } from '../../src/cli/hub-question-census.ts';
+import { generateId } from '@remi/shared';
+import {
+  buildHubQuestionCensus,
+  buildVisibleHubQuestionCensus,
+} from '../../src/cli/hub-question-census.ts';
+import { parseProfiles } from '../../src/profiles/profile-config.ts';
+import { readProfileSidecar } from '../../src/profiles/session-owner.ts';
+import { SessionProfilesFile } from '../../src/session/session-profiles-file.ts';
 import {
   DEFAULT_BASE_PORT,
   type LiveSessionEntry,
   SessionRegistryFile,
 } from '../../src/session/session-registry-file.ts';
+import { SessionStore } from '../../src/session/session-store.ts';
 
 function makeTmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'remi-hub-census-test-'));
@@ -118,4 +126,61 @@ describe('buildHubQuestionCensus (#786/#787, real fs)', () => {
     expect(census.sessions).toBe(0);
     expect(census.questions).toEqual([]);
   });
+});
+
+test('visible census checks real ownership evidence, including record-less sessions', () => {
+  const root = makeTmpDir();
+  try {
+    const registry = new SessionRegistryFile(path.join(root, 'live'));
+    const store = new SessionStore(path.join(root, 'sessions.json'));
+    const profiles = parseProfiles({
+      secret: { label: 'Secret', remote_visible: false, claude: { expects: 'subscription' } },
+      work: { label: 'Work', claude: { expects: 'subscription' } },
+    });
+    const ids = [generateId(), generateId(), generateId(), generateId()];
+    for (const [index, id] of ids.entries()) {
+      const profile = ['secret', 'work', undefined, undefined][index];
+      const record = {
+        remiSessionId: id,
+        claudeSessionId: null,
+        projectPath: root,
+        port: DEFAULT_BASE_PORT + index,
+        pid: null,
+        startedAt: new Date().toISOString(),
+        exitedAt: null,
+        exitCode: null,
+      };
+      if (index < 3)
+        store.save(
+          profile ? { ...record, profile, profileSnapshot: { revision: 'r' } } : record,
+          profile ? { profile, revision: 'r' } : undefined,
+        );
+      registry.register(makeEntry({ sessionId: id, name: `name-${index}`, wsPort: record.port }));
+      registry.setPendingQuestions(id, [
+        { id: `q-${index}`, label: `label-${index}`, createdAt: record.startedAt },
+      ]);
+    }
+    const census = (policy = profiles) =>
+      buildVisibleHubQuestionCensus(registry.listLive(), {
+        profileOfSession: (id) => store.findByRemiSessionId(id),
+        profiles: () => policy,
+        sidecar: () => readProfileSidecar(new SessionProfilesFile(root)),
+      });
+    expect(census().sessions).toBe(4);
+    expect(
+      census()
+        .questions.map((q) => q.id)
+        .sort(),
+    ).toEqual(['q-1', 'q-2']);
+    expect(
+      census(parseProfiles(undefined))
+        .questions.map((q) => q.id)
+        .sort(),
+    ).toEqual(['q-2', 'q-3']);
+    fs.writeFileSync(path.join(root, 'session-profiles.json'), '{');
+    expect(census().questions).toEqual([]);
+    expect(census(parseProfiles(undefined)).questions).toEqual([]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

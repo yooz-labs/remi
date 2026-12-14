@@ -206,7 +206,7 @@ import {
 import { type TrivialHandlers, createTrivialHandlers } from './cli/handlers/trivial-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
 import { HubClientTracker } from './cli/hub-client-tracker.ts';
-import { buildHubQuestionCensus } from './cli/hub-question-census.ts';
+import { buildVisibleHubQuestionCensus } from './cli/hub-question-census.ts';
 import type { LiveSessionsCollectResult } from './cli/live-sessions-watcher.ts';
 import { startLiveSessionsWatcher } from './cli/live-sessions-watcher.ts';
 import {
@@ -3511,9 +3511,15 @@ const hubClientTracker: HubClientTracker | null = serveMode
         sendToConnection(connectionId, message);
       },
       broadcast: (message) => registry.broadcast(message),
-      // #786/#787: the same listLive() read the plain session count used,
-      // now also flattened into the pending-question census.
-      getCensus: () => buildHubQuestionCensus(liveSessionsRegistry.listLive()),
+      // All WebSocket clients, including loopback and relay, share this filtered census (#1833).
+      getCensus: () =>
+        remotePolicy.run(() =>
+          buildVisibleHubQuestionCensus(liveSessionsRegistry.listLive(), {
+            profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+            profiles: remotePolicy.profiles,
+            sidecar: remotePolicy.sidecar,
+          }),
+        ),
       // Re-checked on every census build/change-check (#788): a cheap fs
       // stat, cheap enough to not bother caching across calls.
       getAutostartState: () => detectAutostartState(process.platform, os.homedir()),
