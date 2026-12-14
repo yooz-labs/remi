@@ -2,6 +2,25 @@
 
 All notable changes to Remi are documented here.
 
+## [0.9.3] - 2026-12-13
+
+- **Session compaction (`#1876`, part of #1751):** Session daemons advertise `session_compaction` except Claude sessions without a hook server; the request/result protocol implements compaction for Claude and Codex.
+  Requests are guarded against active prompts, turns and stale bindings; a missing confirmation after 60 seconds is reported as `not_confirmed`.
+  This slice adds no app control.
+  Real-account compaction verification for both harnesses remains open.
+- **Antigravity (`#1882`, `#1886`, `#1887`):** Subagent tool requests stay at the terminal rather than producing phone cards, and subagent lifecycle hooks no longer alter the main session.
+  Main-agent calls that agy would run without asking can still produce a held card (#1881).
+  The wrapper now reserves a status-bar row for agy and restores terminal output processing on detach; multi-turn live status-bar verification remains open.
+- **Chat and history (`#1892`, `#1890`):** Human mid-turn queued prompts with structured text and image blocks now appear in history and session previews.
+  Relay machine hellos forward chat acceptance capabilities to child sessions; relay clients can still show Delivery uncertain after 15 seconds until a late confirmation arrives (#1893).
+  Missing transcript errors use readable copy instead of exposing a session UUID.
+- **Older installation notice (`#1895`):** Codex and agy launches show the older-remi session-store warning only when an older or unknown installation or recorded writer is found.
+  Probe failures do not block launch; this check does not eliminate the older-writer hazard.
+- **Native app source (`#1877`):** Integrated image-transfer infrastructure remains dormant: production image ingress and insertion are not enabled.
+  App metadata advances to build 31 (`0.2.0`); signing, distribution and device acceptance remain separate owner gates.
+- **Internal (`#1889`, `#1894`, `#1897`, `#1899`):** Improved relay and agy test timing and isolated blocking native test work.
+  The Native Apps workflow is manual-only; Swift tests and four unsigned builds are an internal local Mac checkpoint rather than a hosted PR gate.
+
 ## [0.9.2] - 2026-12-11
 
 - **Antigravity (`agy`) harness (`#1875`):** Added `remi --agy`, `remi agy`, and `--harness agy` support behind the harness seam, with a local `.agents/hooks.json` bridge (`run_command`, `write_file`, and `edit_file` held cards plus `ask_question` as `terminalOnly`), `transcript_full.jsonl` streaming, hub remote session creation with a strict `--mode plan` argument allowlist, and Web/Native harness picker labels. Typed chat remains refused (`PROMPT_WAITING`). Live smoke verification against `agy 1.5.28` remains pending.
