@@ -1564,7 +1564,7 @@ const capabilitiesForConnection = (
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
   // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
-  ...(!serveMode && (harnessId !== 'claude' || hookServer !== null)
+  ...(!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))
     ? [SESSION_COMPACTION_CAPABILITY]
     : []),
   ...(notificationHostService?.isAvailable(id) ? ['notifications'] : []),
