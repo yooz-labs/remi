@@ -354,7 +354,7 @@ test('real TLS hub/child, actual ChildProxy, seven CLI paths, pairing refusal an
     f.home,
   );
   try {
-    const response = await proxy.list(child.sessionId, false);
+    const { response } = await proxy.list(child.sessionId, false);
     expect(response.type).toBe('session_list_response');
     received.push(response);
   } finally {

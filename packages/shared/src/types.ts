@@ -600,6 +600,9 @@ export interface DiscoverableSession {
   /** Whether this session can be attached to (daemon-managed only) */
   readonly canAttach: boolean;
 
+  /** True when the relay hub verified chat acceptance on this attachable child for this peer. */
+  readonly chatAcceptance?: boolean;
+
   /** Whether this dead session can be resumed via Claude Code --resume */
   readonly canResume: boolean;
 

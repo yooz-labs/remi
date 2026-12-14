@@ -1108,7 +1108,11 @@ export interface SessionListResponseMessage {
   readonly type: 'session_list_response';
   readonly id: UUID;
   readonly timestamp: Timestamp;
-  /** Discovered sessions */
+  /**
+   * Discovered sessions. On the relay, chatAcceptance is true only on the attachable
+   * child's own row when its verified list socket negotiated chat_acceptance for this peer
+   * (#1893). Absent or false means use the short unconfirmed-delivery wait.
+   */
   readonly sessions: readonly DiscoverableSession[];
   /** ID of the request this responds to */
   readonly requestId: UUID;
