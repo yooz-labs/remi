@@ -29,20 +29,22 @@ public struct RemiTerminalScreenView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var appResignedActive = false
     @State private var appHidden = false
+    @State private var windowMiniaturized = false
 
     public init(snapshot: SessionTerminalSnapshot) {
         presentation = RemiTerminalScreenPresentation(snapshot)
     }
 
-    /// Whether the terminal grid should be blanked to avoid app-switcher, screen-lock, or
-    /// background window capture on both iOS/iPadOS and macOS (#1641).
+    /// Whether the terminal grid should be blanked to avoid app-switcher, screen-lock,
+    /// window-minimization, or background window capture on both iOS/iPadOS and macOS (#1641).
     static func shouldConcealDisplay(
         scenePhase: ScenePhase,
         resignedActive: Bool,
         hiddenOrBackgrounded: Bool = false,
+        windowMiniaturized: Bool = false,
         runningForPreviews: Bool = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
     ) -> Bool {
-        if resignedActive || hiddenOrBackgrounded { return true }
+        if resignedActive || hiddenOrBackgrounded || windowMiniaturized { return true }
         if runningForPreviews { return false }
         return scenePhase != .active
     }
@@ -69,7 +71,8 @@ public struct RemiTerminalScreenView: View {
         Self.shouldConcealDisplay(
             scenePhase: scenePhase,
             resignedActive: appResignedActive,
-            hiddenOrBackgrounded: appHidden
+            hiddenOrBackgrounded: appHidden,
+            windowMiniaturized: windowMiniaturized
         )
     }
 
@@ -134,6 +137,13 @@ public struct RemiTerminalScreenView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
             appHidden = false
         }
+        .background(
+            RemiMacWindowMiniaturizeObserver { miniaturized in
+                windowMiniaturized = miniaturized
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         #endif
     }
 
@@ -190,6 +200,112 @@ public struct RemiTerminalScreenView: View {
         #endif
     }
 }
+
+#if canImport(AppKit)
+/// Observes the containing `NSWindow` for minimization so the terminal grid blanks
+/// synchronously in `willMiniaturizeNotification` before Dock thumbnail capture (#1641).
+struct RemiMacWindowMiniaturizeObserver: NSViewRepresentable {
+    let onMiniaturizeChange: @MainActor (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onMiniaturizeChange: onMiniaturizeChange)
+    }
+
+    func makeNSView(context: Context) -> ObservingNSView {
+        let view = ObservingNSView()
+        let coordinator = context.coordinator
+        view.onWindowChange = { window in
+            coordinator.attach(to: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ObservingNSView, context: Context) {
+        context.coordinator.onMiniaturizeChange = onMiniaturizeChange
+        context.coordinator.attach(to: nsView.window)
+    }
+
+    static func dismantleNSView(_ nsView: ObservingNSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ObservingNSView: NSView {
+        var onWindowChange: (@MainActor (NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onMiniaturizeChange: @MainActor (Bool) -> Void
+        private weak var observedWindow: NSWindow?
+        nonisolated(unsafe) private var willMiniaturizeObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var didDeminiaturizeObserver: NSObjectProtocol?
+
+        init(onMiniaturizeChange: @escaping @MainActor (Bool) -> Void) {
+            self.onMiniaturizeChange = onMiniaturizeChange
+        }
+
+        func attach(to window: NSWindow?) {
+            guard observedWindow !== window else { return }
+            detach()
+            observedWindow = window
+            guard let window else {
+                onMiniaturizeChange(false)
+                return
+            }
+            onMiniaturizeChange(window.isMiniaturized)
+            let center = NotificationCenter.default
+            // Deliver synchronously on the posting (main) thread so concealment applies
+            // before AppKit captures the Dock miniaturization thumbnail.
+            willMiniaturizeObserver = center.addObserver(
+                forName: NSWindow.willMiniaturizeNotification,
+                object: window,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onMiniaturizeChange(true)
+                }
+            }
+            didDeminiaturizeObserver = center.addObserver(
+                forName: NSWindow.didDeminiaturizeNotification,
+                object: window,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onMiniaturizeChange(false)
+                }
+            }
+        }
+
+        func detach() {
+            let center = NotificationCenter.default
+            if let observer = willMiniaturizeObserver {
+                center.removeObserver(observer)
+                willMiniaturizeObserver = nil
+            }
+            if let observer = didDeminiaturizeObserver {
+                center.removeObserver(observer)
+                didDeminiaturizeObserver = nil
+            }
+            observedWindow = nil
+        }
+
+        deinit {
+            let center = NotificationCenter.default
+            if let observer = willMiniaturizeObserver {
+                center.removeObserver(observer)
+            }
+            if let observer = didDeminiaturizeObserver {
+                center.removeObserver(observer)
+            }
+        }
+    }
+}
+#endif
 
 #if DEBUG
 #Preview("Golden snapshot, wide and combining") {

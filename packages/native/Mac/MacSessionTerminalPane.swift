@@ -76,7 +76,7 @@ struct MacSessionPanePicker: View {
 ///
 /// Zero keyboard events reach the PTY: there is no input field, no PTY write path, and no remote
 /// resize. Escape returns to Chat locally. The shared `RemiTerminalScreenView` blanks the grid
-/// when the app resigns active or hides.
+/// when the app resigns active or hides, or when its containing window miniaturizes.
 struct MacSessionTerminalPane: View {
     let panes: MacSessionPanes
     let startIssue: String?

@@ -1,4 +1,5 @@
 import AppKit
+import os
 import PhotosUI
 import RemiKit
 import RemiUI
@@ -6,29 +7,30 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Session-scoped direct Claude image attachment bridge handed from `MacLiveRootView`
-/// to `MacSessionDetail` (#1313, #1641). Captures a live admission token before reading
-/// provider, pasteboard, drop, or user-selected file bytes; registers load tasks for
-/// synchronous cancellation on retirement; and requires that exact token when staging.
+/// to `MacSessionDetail` (#1313, #1641). Carries route-qualified identity, displayed-session
+/// revalidation, revocable gesture-time admissions, and session-scoped staging retirement.
 struct MacSessionImageAttachment {
-    var machineID: String
-    var sessionID: String
+    var route: RemiSessionPaneRoute
     var state: ImageAttachmentState
     var unavailableReason: String?
     var canSendImageOnly: Bool
+    var isDisplayed: @MainActor (_ machineID: String, _ sessionID: String) -> Bool
     var onBeginSelection: @MainActor () -> ImageAttachmentAdmissionResult
     var onRegisterProviderTask: @MainActor (ImageAttachmentAdmissionToken, Task<Void, Never>) -> Void
     var onReleaseSelection: @MainActor (ImageAttachmentAdmissionToken) -> Void
     var onStageWithToken: @MainActor (ImageAttachmentAdmissionToken, Data, UTType?) async -> Void
+    var imagePhaseForRoute: @MainActor (RemiSessionPaneRoute) -> ImageAttachmentState.Phase
+    var onRetireInFlightStaging: @MainActor (RemiSessionPaneRoute) -> Void
     var onCancel: () async -> Void
     var onAddToDraft: () async -> Void
     var onClearStatus: (Bool) async -> Void
 
     init(
-        machineID: String = "",
-        sessionID: String = "",
+        route: RemiSessionPaneRoute = RemiSessionPaneRoute(machineID: "", sessionID: "", routeGeneration: nil),
         state: ImageAttachmentState = .idle,
         unavailableReason: String? = nil,
         canSendImageOnly: Bool = false,
+        isDisplayed: @escaping @MainActor (_ machineID: String, _ sessionID: String) -> Bool = { _, _ in false },
         onBeginSelection: @escaping @MainActor () -> ImageAttachmentAdmissionResult = {
             .blocked("Image attachments are unavailable for this session.")
         },
@@ -37,27 +39,31 @@ struct MacSessionImageAttachment {
         },
         onReleaseSelection: @escaping @MainActor (ImageAttachmentAdmissionToken) -> Void = { _ in },
         onStageWithToken: @escaping @MainActor (ImageAttachmentAdmissionToken, Data, UTType?) async -> Void = { _, _, _ in },
+        imagePhaseForRoute: @escaping @MainActor (RemiSessionPaneRoute) -> ImageAttachmentState.Phase = { _ in .idle },
+        onRetireInFlightStaging: @escaping @MainActor (RemiSessionPaneRoute) -> Void = { _ in },
         onCancel: @escaping () async -> Void = {},
         onAddToDraft: @escaping () async -> Void = {},
         onClearStatus: @escaping (Bool) async -> Void = { _ in }
     ) {
-        self.machineID = machineID
-        self.sessionID = sessionID
+        self.route = route
         self.state = state
         self.unavailableReason = unavailableReason
         self.canSendImageOnly = canSendImageOnly
+        self.isDisplayed = isDisplayed
         self.onBeginSelection = onBeginSelection
         self.onRegisterProviderTask = onRegisterProviderTask
         self.onReleaseSelection = onReleaseSelection
         self.onStageWithToken = onStageWithToken
+        self.imagePhaseForRoute = imagePhaseForRoute
+        self.onRetireInFlightStaging = onRetireInFlightStaging
         self.onCancel = onCancel
         self.onAddToDraft = onAddToDraft
         self.onClearStatus = onClearStatus
     }
 
-    var targetKey: RemiSessionKey {
-        RemiSessionKey(machineID: machineID, sessionID: sessionID)
-    }
+    var machineID: String { route.machineID }
+    var sessionID: String { route.sessionID }
+    var targetKey: RemiSessionKey { route.sessionKey }
 
     var canAcceptNewInput: Bool {
         unavailableReason == nil && !state.isInFlight && state.canStartNewSelection
@@ -67,22 +73,27 @@ struct MacSessionImageAttachment {
 /// Explicit macOS PhotosPicker, user-selected read-only file picker (J11), explicit drag-and-drop,
 /// and Pasteboard image entry (#1313, #1641).
 ///
-/// Every input path captures a store admission token before reading untrusted bytes, enforces
-/// `RemiImageNormalizer.maxRawInputBytes`, never retains or transmits file paths or filesystem
-/// metadata, and hands raw bytes through the shared private bounded image owner.
+/// All four input paths route through `RemiMacPaneSessionCoordinator`:
+/// - Capture `(machineID, sessionID, routeGeneration, revocableAdmission)` AT THE GESTURE.
+/// - Read files via `RemiBoundedImageFileReader` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstat`
+///   `S_IFREG` + size ceiling before reading), PhotosPicker via `FileRepresentation`, drops via
+///   synchronous provider `loadFileRepresentation` inside `onDrop` (never ungranted file URLs),
+///   and Pasteboard by inspecting advertised types before reading bytes.
+/// - Cleanly reject TIFF without unbounded bitmap or main-actor raster allocation.
+/// - Recheck the displayed `(machineID, sessionID)` and captured route at handoff.
 struct MacImageAttachmentPickerModifier: ViewModifier {
     let attachment: MacSessionImageAttachment?
+    let coordinator: RemiMacPaneSessionCoordinator
     let allowsDrop: Bool
     @Binding var presentingPhotoPicker: Bool
     @Binding var presentingFilePicker: Bool
     @Binding var localErrorMessage: String?
 
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var activeToken: ImageAttachmentAdmissionToken?
     @State private var isDropTargeted = false
 
     private static let allowedFileTypes: [UTType] = [.png, .jpeg, .heic, .heif]
-    private static let dropTypes: [UTType] = [.png, .jpeg, .heic, .heif, .tiff, .image, .fileURL]
+    private static let dropTypes: [UTType] = [.png, .jpeg, .heic, .heif, .tiff, .image]
 
     func body(content: Content) -> some View {
         content
@@ -97,12 +108,22 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
                 selectedPhotoItem = nil
                 handlePickedPhoto(item)
             }
+            .onChange(of: presentingPhotoPicker) { wasPresented, isPresented in
+                if wasPresented && !isPresented {
+                    releaseUnclaimedPickerAfterYield(.photoPicker)
+                }
+            }
             .fileImporter(
                 isPresented: $presentingFilePicker,
                 allowedContentTypes: Self.allowedFileTypes,
                 allowsMultipleSelection: false
             ) { result in
                 handlePickedFile(result)
+            }
+            .onChange(of: presentingFilePicker) { wasPresented, isPresented in
+                if wasPresented && !isPresented {
+                    releaseUnclaimedPickerAfterYield(.filePicker)
+                }
             }
             .onDrop(of: Self.dropTypes, isTargeted: $isDropTargeted) { providers in
                 handleDroppedProviders(providers)
@@ -112,12 +133,10 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
                     MacImageDropOverlay()
                 }
             }
-            .onChange(of: attachment?.targetKey) { _, _ in
-                releaseActiveToken()
+            .onChange(of: attachment?.route) { _, _ in
                 isDropTargeted = false
             }
             .onDisappear {
-                releaseActiveToken()
                 isDropTargeted = false
             }
             .alert(
@@ -133,112 +152,260 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
             }
     }
 
+    // MARK: Gesture-Time Entry Points (Photo, File, Paste)
+
     @MainActor
-    private func releaseActiveToken() {
-        if let token = activeToken {
-            activeToken = nil
-            attachment?.onReleaseSelection(token)
+    static func beginPhotoPicker(
+        attachment: MacSessionImageAttachment,
+        coordinator: RemiMacPaneSessionCoordinator,
+        presentingPhotoPicker: Binding<Bool>,
+        localErrorMessage: Binding<String?>
+    ) {
+        switch coordinator.beginImageGesture(
+            kind: .photoPicker,
+            route: attachment.route,
+            isDisplayed: attachment.isDisplayed,
+            beginSelection: attachment.onBeginSelection
+        ) {
+        case .blocked(let reason):
+            localErrorMessage.wrappedValue = reason
+        case .admitted:
+            presentingPhotoPicker.wrappedValue = true
         }
     }
 
-    // MARK: PhotosPicker
+    @MainActor
+    static func beginFilePicker(
+        attachment: MacSessionImageAttachment,
+        coordinator: RemiMacPaneSessionCoordinator,
+        presentingFilePicker: Binding<Bool>,
+        localErrorMessage: Binding<String?>
+    ) {
+        switch coordinator.beginImageGesture(
+            kind: .filePicker,
+            route: attachment.route,
+            isDisplayed: attachment.isDisplayed,
+            beginSelection: attachment.onBeginSelection
+        ) {
+        case .blocked(let reason):
+            localErrorMessage.wrappedValue = reason
+        case .admitted:
+            presentingFilePicker.wrappedValue = true
+        }
+    }
+
+    /// Explicit paste entry (both menu action and Command-V) routed through the shared
+    /// session-scoped admission and retirement coordinator. Inspects advertised pasteboard
+    /// types before reading any bytes and reads image bytes once off the main actor.
+    @MainActor
+    static func beginPasteImage(
+        attachment: MacSessionImageAttachment,
+        coordinator: RemiMacPaneSessionCoordinator,
+        pasteboard: NSPasteboard = .general,
+        localErrorMessage: Binding<String?>
+    ) {
+        let admission: RemiMacCapturedImageAdmission
+        switch coordinator.beginImageGesture(
+            kind: .paste,
+            route: attachment.route,
+            isDisplayed: attachment.isDisplayed,
+            beginSelection: attachment.onBeginSelection
+        ) {
+        case .blocked(let reason):
+            localErrorMessage.wrappedValue = reason
+            return
+        case .admitted(let captured):
+            admission = captured
+        }
+
+        switch RemiImagePastePolicy.inspectMacPasteboard(pasteboard) {
+        case .unavailable(let message):
+            coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+            localErrorMessage.wrappedValue = message
+            return
+        case .tiffUnsupported:
+            coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+            localErrorMessage.wrappedValue = RemiBoundedImageFileReader.Failure.tiffUnsupported.userMessage
+            return
+        case .supported(let pbTypeRaw, _, let pbNameRaw, let expectedChangeCount):
+            let loadTask = Task { @MainActor in
+                do {
+                    try Task.checkCancellation()
+                    let reader = Task.detached(priority: .userInitiated) {
+                        try RemiImagePastePolicy.readInspectedMacPasteboardImage(
+                            pasteboardNameRawValue: pbNameRaw,
+                            pasteboardTypeRawValue: pbTypeRaw,
+                            expectedChangeCount: expectedChangeCount
+                        )
+                    }
+                    let loaded = try await withTaskCancellationHandler {
+                        try await reader.value
+                    } onCancel: {
+                        reader.cancel()
+                    }
+                    try Task.checkCancellation()
+                    await coordinator.handoffImage(
+                        admission: admission,
+                        data: loaded.data,
+                        contentType: loaded.contentType,
+                        isDisplayed: attachment.isDisplayed,
+                        releaseAdmission: attachment.onReleaseSelection,
+                        stage: attachment.onStageWithToken
+                    )
+                } catch is CancellationError {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                } catch let failure as RemiBoundedImageFileReader.Failure {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                    localErrorMessage.wrappedValue = failure.userMessage
+                } catch let failure as RemiImageNormalizer.Failure {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                    localErrorMessage.wrappedValue = failure.userMessage
+                } catch {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                    localErrorMessage.wrappedValue = "Could not read the pasted image. Copy a PNG, JPEG, or HEIC image."
+                }
+            }
+            coordinator.registerImageLoadTask(
+                loadTask,
+                for: admission,
+                registerOnStore: attachment.onRegisterProviderTask,
+                releaseAdmission: attachment.onReleaseSelection
+            )
+        }
+    }
+
+    @MainActor
+    private func releaseUnclaimedPickerAfterYield(_ kind: RemiMacImageGestureKind) {
+        Task { @MainActor in
+            await Task.yield()
+            if kind == .photoPicker && selectedPhotoItem != nil { return }
+            guard let attachment else { return }
+            coordinator.releaseUnclaimedPickerAdmission(
+                kind: kind,
+                releaseAdmission: attachment.onReleaseSelection
+            )
+        }
+    }
+
+    // MARK: PhotosPicker (Bounded FileRepresentation)
 
     @MainActor
     private func handlePickedPhoto(_ item: PhotosPickerItem) {
-        guard let attachment else {
-            localErrorMessage = "Image attachments are unavailable for this session."
-            return
-        }
-        let token: ImageAttachmentAdmissionToken
-        switch attachment.onBeginSelection() {
-        case .blocked(let reason):
-            localErrorMessage = reason
-            return
-        case .admitted(let admitted):
-            token = admitted
-        }
-        activeToken = token
-        let contentType = item.supportedContentTypes.first
+        guard let attachment else { return }
+        // Require the exact admission captured when the user opened the picker.
+        guard let admission = coordinator.claimPendingPickerAdmission(
+            kind: .photoPicker,
+            route: attachment.route
+        ) else { return }
+
         let loadTask = Task { @MainActor in
-            defer {
-                if activeToken == token { activeToken = nil }
-            }
             do {
                 try Task.checkCancellation()
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    attachment.onReleaseSelection(token)
+                guard let transferred = try await item.loadTransferable(type: BoundedPhotoFileTransfer.self) else {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
                     localErrorMessage = "Could not load the selected photo. Choose a PNG, JPEG, or HEIC image."
                     return
                 }
                 try Task.checkCancellation()
-                guard data.count <= RemiImageNormalizer.maxRawInputBytes else {
-                    attachment.onReleaseSelection(token)
-                    localErrorMessage = RemiImageNormalizer.Failure.tooLarge.userMessage
-                    return
-                }
-                await attachment.onStageWithToken(token, data, contentType)
+                await coordinator.handoffImage(
+                    admission: admission,
+                    data: transferred.data,
+                    contentType: transferred.contentType,
+                    isDisplayed: attachment.isDisplayed,
+                    releaseAdmission: attachment.onReleaseSelection,
+                    stage: attachment.onStageWithToken
+                )
             } catch is CancellationError {
-                attachment.onReleaseSelection(token)
-                return
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+            } catch let failure as RemiBoundedImageFileReader.Failure {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                localErrorMessage = failure.userMessage
+            } catch let failure as RemiImageNormalizer.Failure {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                localErrorMessage = failure.userMessage
             } catch {
-                attachment.onReleaseSelection(token)
-                localErrorMessage = "Could not load the selected photo. Try choosing another image."
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                localErrorMessage = "Could not load the selected photo. Choose a PNG, JPEG, or HEIC image."
             }
         }
-        attachment.onRegisterProviderTask(token, loadTask)
+        coordinator.registerImageLoadTask(
+            loadTask,
+            for: admission,
+            registerOnStore: attachment.onRegisterProviderTask,
+            releaseAdmission: attachment.onReleaseSelection
+        )
     }
 
     // MARK: User-Selected Read-Only File Picker (J11)
 
     @MainActor
     private func handlePickedFile(_ result: Result<[URL], Error>) {
-        guard let attachment else {
-            localErrorMessage = "Image attachments are unavailable for this session."
-            return
-        }
+        guard let attachment else { return }
+        // Require the exact admission captured when the user opened the file picker.
+        guard let admission = coordinator.claimPendingPickerAdmission(
+            kind: .filePicker,
+            route: attachment.route
+        ) else { return }
+
         switch result {
         case .failure(let error):
+            coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
             let nsError = error as NSError
             if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
                 return
             }
             localErrorMessage = "Could not open the selected file. Choose a PNG, JPEG, or HEIC image."
         case .success(let urls):
-            guard let url = urls.first else { return }
-            let token: ImageAttachmentAdmissionToken
-            switch attachment.onBeginSelection() {
-            case .blocked(let reason):
-                localErrorMessage = reason
+            guard let url = urls.first else {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
                 return
-            case .admitted(let admitted):
-                token = admitted
             }
-            activeToken = token
             let loadTask = Task { @MainActor in
-                defer {
-                    if activeToken == token { activeToken = nil }
-                }
                 do {
                     try Task.checkCancellation()
-                    let loaded = try await Self.readScopedFileBounded(url: url, allowTIFFConversion: false)
+                    let reader = Task.detached(priority: .userInitiated) {
+                        try RemiBoundedImageFileReader.readRegularFileBounded(
+                            url: url,
+                            requireSecurityScope: true
+                        )
+                    }
+                    let loaded = try await withTaskCancellationHandler {
+                        try await reader.value
+                    } onCancel: {
+                        reader.cancel()
+                    }
                     try Task.checkCancellation()
-                    await attachment.onStageWithToken(token, loaded.data, loaded.type)
-                } catch let failure as RemiImageNormalizer.Failure {
-                    attachment.onReleaseSelection(token)
-                    localErrorMessage = failure.userMessage
+                    await coordinator.handoffImage(
+                        admission: admission,
+                        data: loaded.data,
+                        contentType: loaded.contentType,
+                        isDisplayed: attachment.isDisplayed,
+                        releaseAdmission: attachment.onReleaseSelection,
+                        stage: attachment.onStageWithToken
+                    )
                 } catch is CancellationError {
-                    attachment.onReleaseSelection(token)
-                    return
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                } catch let failure as RemiBoundedImageFileReader.Failure {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                    localErrorMessage = failure.userMessage
+                } catch let failure as RemiImageNormalizer.Failure {
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                    localErrorMessage = failure.userMessage
                 } catch {
-                    attachment.onReleaseSelection(token)
+                    coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
                     localErrorMessage = "Could not read the selected file. Choose a PNG, JPEG, or HEIC image."
                 }
             }
-            attachment.onRegisterProviderTask(token, loadTask)
+            coordinator.registerImageLoadTask(
+                loadTask,
+                for: admission,
+                registerOnStore: attachment.onRegisterProviderTask,
+                releaseAdmission: attachment.onReleaseSelection
+            )
         }
     }
 
-    // MARK: Explicit Drag-and-Drop
+    // MARK: Explicit Drag-and-Drop (Synchronous Provider Load Inside onDrop)
 
     @MainActor
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
@@ -257,223 +424,198 @@ struct MacImageAttachmentPickerModifier: ViewModifier {
             return false
         }
 
-        let token: ImageAttachmentAdmissionToken
-        switch attachment.onBeginSelection() {
+        let matchedType: UTType
+        let directTypes: [UTType] = [.png, .jpeg, .heic, .heif]
+        if let direct = directTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) {
+            matchedType = direct
+        } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
+            localErrorMessage = RemiBoundedImageFileReader.Failure.tiffUnsupported.userMessage
+            return false
+        } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            matchedType = .image
+        } else {
+            localErrorMessage = RemiImageNormalizer.Failure.unsupportedFormat.userMessage
+            return false
+        }
+
+        let admission: RemiMacCapturedImageAdmission
+        switch coordinator.beginImageGesture(
+            kind: .drop,
+            route: attachment.route,
+            isDisplayed: attachment.isDisplayed,
+            beginSelection: attachment.onBeginSelection
+        ) {
         case .blocked(let reason):
             localErrorMessage = reason
             return false
-        case .admitted(let admitted):
-            token = admitted
+        case .admitted(let captured):
+            admission = captured
         }
-        activeToken = token
-        let box = UncheckedSendableProvider(provider: provider)
-        let loadTask = Task { @MainActor in
-            defer {
-                if activeToken == token { activeToken = nil }
+
+        // Start provider-owned loadFileRepresentation SYNCHRONOUSLY inside onDrop before returning
+        // true so the drag grant window stays open. Never deserialize ungranted fileURL paths.
+        let bridge = SynchronousDropLoadBridge()
+        let progress = provider.loadFileRepresentation(forTypeIdentifier: matchedType.identifier) { url, error in
+            guard !bridge.isCancelled else { return }
+            if let error {
+                bridge.finish(.failure(error))
+                return
+            }
+            guard let url else {
+                bridge.finish(.failure(RemiImageNormalizer.Failure.corruptImage))
+                return
             }
             do {
-                try Task.checkCancellation()
-                let loaded = try await Self.readDroppedProviderBounded(box)
-                try Task.checkCancellation()
-                await attachment.onStageWithToken(token, loaded.data, loaded.type)
-            } catch let failure as RemiImageNormalizer.Failure {
-                attachment.onReleaseSelection(token)
-                localErrorMessage = failure.userMessage
-            } catch is CancellationError {
-                attachment.onReleaseSelection(token)
-                return
+                let loaded = try RemiBoundedImageFileReader.readRegularFileBounded(
+                    url: url,
+                    requireSecurityScope: false
+                )
+                bridge.finish(.success(loaded))
             } catch {
-                attachment.onReleaseSelection(token)
+                bridge.finish(.failure(error))
+            }
+        }
+        bridge.attachProgress(progress)
+
+        let loadTask = Task { @MainActor in
+            do {
+                try Task.checkCancellation()
+                let loaded = try await bridge.value()
+                try Task.checkCancellation()
+                await coordinator.handoffImage(
+                    admission: admission,
+                    data: loaded.data,
+                    contentType: loaded.contentType,
+                    isDisplayed: attachment.isDisplayed,
+                    releaseAdmission: attachment.onReleaseSelection,
+                    stage: attachment.onStageWithToken
+                )
+            } catch is CancellationError {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+            } catch let failure as RemiBoundedImageFileReader.Failure {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                localErrorMessage = failure.userMessage
+            } catch let failure as RemiImageNormalizer.Failure {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
+                localErrorMessage = failure.userMessage
+            } catch {
+                coordinator.releaseImageAdmission(admission, releaseAdmission: attachment.onReleaseSelection)
                 localErrorMessage = "Could not read the dropped image. Drop a PNG, JPEG, or HEIC image."
             }
         }
-        attachment.onRegisterProviderTask(token, loadTask)
+        coordinator.registerImageLoadTask(
+            loadTask,
+            for: admission,
+            registerOnStore: attachment.onRegisterProviderTask,
+            releaseAdmission: attachment.onReleaseSelection
+        )
         return true
-    }
-
-    /// Reads either a direct image representation or a drag-granted file URL from an explicit drop,
-    /// enforcing the hard raw byte bound off the main actor.
-    private static func readDroppedProviderBounded(
-        _ box: UncheckedSendableProvider
-    ) async throws -> (data: Data, type: UTType?) {
-        let preferredDirectTypes: [UTType] = [.png, .jpeg, .heic, .heif, .tiff]
-        for type in preferredDirectTypes where box.provider.hasItemConformingToTypeIdentifier(type.identifier) {
-            return try await loadBoundedRepresentation(box: box, type: type)
-        }
-        if box.provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            let url = try await loadGrantedDropFileURL(box: box)
-            return try await readScopedFileBounded(url: url, allowTIFFConversion: true)
-        }
-        throw RemiImageNormalizer.Failure.unsupportedFormat
-    }
-
-    private static func loadBoundedRepresentation(
-        box: UncheckedSendableProvider,
-        type: UTType
-    ) async throws -> (data: Data, type: UTType?) {
-        try await withCheckedThrowingContinuation { continuation in
-            _ = box.provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let url else {
-                    continuation.resume(throwing: RemiImageNormalizer.Failure.corruptImage)
-                    return
-                }
-                do {
-                    let data = try Self.readURLSynchronouslyBounded(url: url)
-                    if type.conforms(to: .tiff) {
-                        let png = try Self.convertTIFFToPNG(data)
-                        continuation.resume(returning: (png, .png))
-                    } else {
-                        continuation.resume(returning: (data, type))
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    private static func loadGrantedDropFileURL(box: UncheckedSendableProvider) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            box.provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else if let text = item as? String, let url = URL(string: text), url.isFileURL {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(throwing: RemiImageNormalizer.Failure.unsupportedFormat)
-                }
-            }
-        }
-    }
-
-    // MARK: Bounded Security-Scoped File Reader
-
-    /// Reads a user-selected or drag-granted security-scoped file with a hard byte bound off the
-    /// main actor. Does not retain or transmit the file path, filename, or filesystem timestamps.
-    private static func readScopedFileBounded(
-        url: URL,
-        allowTIFFConversion: Bool
-    ) async throws -> (data: Data, type: UTType?) {
-        let reader = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey])
-            guard values.isRegularFile == true else {
-                throw RemiImageNormalizer.Failure.unsupportedFormat
-            }
-            let detectedType = values.contentType ?? UTType(filenameExtension: url.pathExtension)
-            guard let detectedType else {
-                throw RemiImageNormalizer.Failure.unsupportedFormat
-            }
-            let isDirectSupported = detectedType.conforms(to: .png)
-                || detectedType.conforms(to: .jpeg)
-                || detectedType.conforms(to: .heic)
-                || detectedType.conforms(to: .heif)
-            let isTIFF = allowTIFFConversion && detectedType.conforms(to: .tiff)
-            guard isDirectSupported || isTIFF else {
-                throw RemiImageNormalizer.Failure.unsupportedFormat
-            }
-
-            let collected = try Self.readURLSynchronouslyBounded(url: url)
-            if isTIFF {
-                let png = try Self.convertTIFFToPNG(collected)
-                return (png, UTType.png)
-            }
-            return (collected, detectedType)
-        }
-        return try await withTaskCancellationHandler {
-            try await reader.value
-        } onCancel: {
-            reader.cancel()
-        }
-    }
-
-    nonisolated private static func readURLSynchronouslyBounded(url: URL) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let limit = RemiImageNormalizer.maxRawInputBytes
-        var collected = Data()
-        while true {
-            try Task.checkCancellation()
-            let remaining = limit - collected.count + 1
-            let chunkSize = min(65_536, remaining)
-            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                break
-            }
-            if collected.count + chunk.count > limit {
-                throw RemiImageNormalizer.Failure.tooLarge
-            }
-            collected.append(chunk)
-        }
-        guard !collected.isEmpty else { throw RemiImageNormalizer.Failure.empty }
-        return collected
-    }
-
-    nonisolated private static func convertTIFFToPNG(_ tiffData: Data) throws -> Data {
-        guard tiffData.count <= RemiImageNormalizer.maxRawInputBytes else {
-            throw RemiImageNormalizer.Failure.tooLarge
-        }
-        guard let rep = NSBitmapImageRep(data: tiffData),
-              let pngData = rep.representation(using: .png, properties: [:]),
-              !pngData.isEmpty
-        else {
-            throw RemiImageNormalizer.Failure.corruptImage
-        }
-        guard pngData.count <= RemiImageNormalizer.maxRawInputBytes else {
-            throw RemiImageNormalizer.Failure.tooLarge
-        }
-        return pngData
-    }
-
-    // MARK: Explicit Pasteboard Read
-
-    enum PasteboardImageRead {
-        case image(data: Data, type: UTType?)
-        case unavailable(String)
-    }
-
-    /// Explicit paste action reading raw image bytes from `NSPasteboard` when admitted.
-    /// Requires in-memory image data on the clipboard; never reads file URLs silently.
-    @MainActor
-    static func readPasteboardImage(from pasteboard: NSPasteboard = .general) -> PasteboardImageRead {
-        let preferredTypes: [UTType] = [.png, .jpeg, .heic, .heif]
-        for type in preferredTypes {
-            let pbType = NSPasteboard.PasteboardType(type.identifier)
-            if let data = pasteboard.data(forType: pbType), !data.isEmpty {
-                if data.count > RemiImageNormalizer.maxRawInputBytes {
-                    return .unavailable(RemiImageNormalizer.Failure.tooLarge.userMessage)
-                }
-                return .image(data: data, type: type)
-            }
-        }
-        if let tiffData = pasteboard.data(forType: .tiff), !tiffData.isEmpty {
-            do {
-                let pngData = try convertTIFFToPNG(tiffData)
-                return .image(data: pngData, type: .png)
-            } catch let failure as RemiImageNormalizer.Failure {
-                return .unavailable(failure.userMessage)
-            } catch {
-                return .unavailable(RemiImageNormalizer.Failure.corruptImage.userMessage)
-            }
-        }
-        return .unavailable("No PNG, JPEG, or HEIC image is on the clipboard.")
     }
 }
 
-private struct UncheckedSendableProvider: @unchecked Sendable {
-    let provider: NSItemProvider
+/// Transfers `PhotosPickerItem` through a temporary file instead of materializing unbounded
+/// `Data` in memory, then reads the file through `RemiBoundedImageFileReader` (#1313, #1641).
+private struct BoundedPhotoFileTransfer: Transferable, Sendable {
+    let data: Data
+    let contentType: UTType
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .png) { received in
+            try Self.loadBounded(received.file)
+        }
+        FileRepresentation(importedContentType: .jpeg) { received in
+            try Self.loadBounded(received.file)
+        }
+        FileRepresentation(importedContentType: .heic) { received in
+            try Self.loadBounded(received.file)
+        }
+        FileRepresentation(importedContentType: .heif) { received in
+            try Self.loadBounded(received.file)
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.loadBounded(received.file)
+        }
+    }
+
+    private static func loadBounded(_ url: URL) throws -> BoundedPhotoFileTransfer {
+        let loaded = try RemiBoundedImageFileReader.readRegularFileBounded(
+            url: url,
+            requireSecurityScope: false
+        )
+        return BoundedPhotoFileTransfer(data: loaded.data, contentType: loaded.contentType)
+    }
+}
+
+/// Coordinates a synchronously-started `NSItemProvider.loadFileRepresentation` callback with
+/// structured Swift concurrency cancellation so retirement aborts the `Progress` immediately.
+private final class SynchronousDropLoadBridge: Sendable {
+    private struct State: @unchecked Sendable {
+        var cancelled = false
+        var progress: Progress?
+        var result: Result<RemiBoundedImageFileReader.LoadedImage, Error>?
+        var continuation: CheckedContinuation<RemiBoundedImageFileReader.LoadedImage, Error>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isCancelled: Bool {
+        state.withLock { $0.cancelled }
+    }
+
+    func attachProgress(_ progress: Progress) {
+        let shouldCancel = state.withLock { current -> Bool in
+            current.progress = progress
+            return current.cancelled
+        }
+        if shouldCancel {
+            progress.cancel()
+        }
+    }
+
+    func finish(_ result: Result<RemiBoundedImageFileReader.LoadedImage, Error>) {
+        let continuation = state.withLock { current -> CheckedContinuation<RemiBoundedImageFileReader.LoadedImage, Error>? in
+            guard current.result == nil, !current.cancelled else { return nil }
+            current.result = result
+            let pending = current.continuation
+            current.continuation = nil
+            return pending
+        }
+        continuation?.resume(with: result)
+    }
+
+    func cancel() {
+        let (progress, continuation) = state.withLock { current -> (Progress?, CheckedContinuation<RemiBoundedImageFileReader.LoadedImage, Error>?) in
+            current.cancelled = true
+            let prog = current.progress
+            let pending = current.continuation
+            current.continuation = nil
+            return (prog, pending)
+        }
+        progress?.cancel()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    func value() async throws -> RemiBoundedImageFileReader.LoadedImage {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let immediate = state.withLock { current -> Result<RemiBoundedImageFileReader.LoadedImage, Error>? in
+                    if current.cancelled {
+                        return .failure(CancellationError())
+                    }
+                    if let result = current.result {
+                        return result
+                    }
+                    current.continuation = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
 }
 
 private struct MacImageDropOverlay: View {
@@ -508,6 +650,7 @@ private struct MacImageDropOverlay: View {
 extension View {
     func macImageAttachmentPickers(
         attachment: MacSessionImageAttachment?,
+        coordinator: RemiMacPaneSessionCoordinator,
         allowsDrop: Bool,
         presentingPhotoPicker: Binding<Bool>,
         presentingFilePicker: Binding<Bool>,
@@ -515,6 +658,7 @@ extension View {
     ) -> some View {
         modifier(MacImageAttachmentPickerModifier(
             attachment: attachment,
+            coordinator: coordinator,
             allowsDrop: allowsDrop,
             presentingPhotoPicker: presentingPhotoPicker,
             presentingFilePicker: presentingFilePicker,

@@ -16,6 +16,7 @@ struct MacPreferencesView: View {
     @State private var machineToForget: MachineState?
     @State private var machineToRename: MachineState?
     @State private var proposedName = ""
+    @State private var securePersistenceFailure: String?
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
@@ -115,40 +116,59 @@ struct MacPreferencesView: View {
     }
 
     private var machineSettings: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                if store.machines.isEmpty {
-                    ContentUnavailableView(
-                        "No saved machines",
-                        systemImage: "desktopcomputer",
-                        description: Text("Add a machine from the main Remi window.")
-                    )
-                } else {
-                    List(store.machines, selection: $selectedMachineID) { machine in
-                        MachinePreferencesRow(machine: machine)
-                            .tag(machine.id)
-                            .contextMenu { machineMenu(machine) }
+        VStack(spacing: 0) {
+            if let secureIssue = securePersistenceFailure ?? store.secureProfileIssue {
+                PreferencesFeedback(
+                    message: secureIssue,
+                    systemImage: "lock.trianglebadge.exclamationmark",
+                    tint: .red,
+                    actionTitle: "Retry Save",
+                    onAction: retrySecureProfilePersistence,
+                    onDismiss: {
+                        securePersistenceFailure = nil
+                        store.clearLatestError()
                     }
-                    .listStyle(.sidebar)
-                }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+                Divider()
             }
-            .frame(minWidth: 210, idealWidth: 230, maxWidth: 280)
+            HSplitView {
+                VStack(spacing: 0) {
+                    if store.machines.isEmpty {
+                        ContentUnavailableView(
+                            "No saved machines",
+                            systemImage: "desktopcomputer",
+                            description: Text("Add a machine from the main Remi window.")
+                        )
+                    } else {
+                        List(store.machines, selection: $selectedMachineID) { machine in
+                            MachinePreferencesRow(machine: machine)
+                                .tag(machine.id)
+                                .contextMenu { machineMenu(machine) }
+                        }
+                        .listStyle(.sidebar)
+                    }
+                }
+                .frame(minWidth: 210, idealWidth: 230, maxWidth: 280)
 
-            Group {
-                if let machine = selectedMachine {
-                    machineDetail(machine)
-                } else {
-                    ContentUnavailableView("Select a machine", systemImage: "desktopcomputer")
+                Group {
+                    if let machine = selectedMachine {
+                        machineDetail(machine)
+                    } else {
+                        ContentUnavailableView("Select a machine", systemImage: "desktopcomputer")
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     private func machineDetail(_ machine: MachineState) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let message = store.latestOperationError ?? store.latestError?.message ?? store.secureProfileIssue {
+                if let message = store.latestOperationError ?? store.latestError?.message {
                     PreferencesFeedback(
                         message: message,
                         systemImage: "exclamationmark.circle.fill",
@@ -443,12 +463,26 @@ struct MacPreferencesView: View {
         if store.removeMachine(machine.endpoint) {
             relayNotifications.didForget(machine.endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
-            _ = store.persistSecureProfiles()
+            if store.persistSecureProfiles() {
+                securePersistenceFailure = nil
+            } else {
+                securePersistenceFailure = store.secureProfileIssue
+                    ?? "Could not save the removed secure connection. Try saving again so it does not return on relaunch."
+            }
             persistDisplayNames()
         }
         relayNotifications.reconcileEndpoints()
         machineToForget = nil
         selectAvailableMachine()
+    }
+
+    private func retrySecureProfilePersistence() {
+        if store.persistSecureProfiles() {
+            securePersistenceFailure = nil
+        } else {
+            securePersistenceFailure = store.secureProfileIssue
+                ?? "Could not save the removed secure connection. Try saving again so it does not return on relaunch."
+        }
     }
 
     private func persistDisplayNames() {
@@ -633,6 +667,8 @@ private struct PreferencesFeedback: View {
     let message: String
     let systemImage: String
     let tint: Color
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     var body: some View {
@@ -643,6 +679,11 @@ private struct PreferencesFeedback: View {
             Text(message)
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let actionTitle, let onAction {
+                Button(actionTitle, action: onAction)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
             Button("Dismiss", systemImage: "xmark", action: onDismiss)
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)

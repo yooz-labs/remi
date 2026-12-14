@@ -25,8 +25,8 @@ struct MacSessionDetail: View {
 
     @State private var draft: String
     @State private var selectedViewID = ""
-    @State private var paneRouter = RemiSessionPaneRouter()
-    @State private var terminalStartIssue: String?
+    @State private var sessionCoordinator = RemiMacPaneSessionCoordinator(viewerRegistry: .shared)
+    @State private var sendController = RemiSessionSendController()
     @State private var presentingPhotoPicker = false
     @State private var presentingFilePicker = false
     @State private var localImagePickerError: String?
@@ -103,12 +103,12 @@ struct MacSessionDetail: View {
                 onCopyDirectory: { copyToPasteboard(session.projectPath) },
                 onResume: onResume,
                 onTerminate: { confirmingTermination = true },
-                canJumpToFirst: paneRouter.selectedPane == .chat && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
-                canJumpToLatest: paneRouter.selectedPane == .chat && latestActivityID != nil && !atLatest,
+                canJumpToFirst: sessionCoordinator.selectedPane == .chat && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
+                canJumpToLatest: sessionCoordinator.selectedPane == .chat && latestActivityID != nil && !atLatest,
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
-            if paneRouter.selectedPane == .chat && !views.isEmpty {
+            if sessionCoordinator.selectedPane == .chat && !views.isEmpty {
                 MacConversationPicker(views: views, selectedViewID: $selectedViewID)
                     .padding(.horizontal, RemiTheme.Spacing.m)
                     .padding(.vertical, RemiTheme.Spacing.xxs)
@@ -119,15 +119,21 @@ struct MacSessionDetail: View {
         }
         .onChange(of: panes.route, initial: true) { _, _ in
             localImagePickerError = nil
-            synchronizePaneRouter()
+            synchronizeSessionCoordinator()
         }
         .onChange(of: panes.availability) { _, _ in
-            synchronizePaneRouter()
+            synchronizeSessionCoordinator()
+        }
+        .onAppear {
+            sendController.observeDraft(draft)
         }
         .onDisappear {
-            leaveCurrentTerminal()
+            leaveCurrentSession()
         }
-        .onChange(of: draft) { _, text in onDraftChange(text) }
+        .onChange(of: draft) { _, text in
+            sendController.observeDraft(text)
+            onDraftChange(text)
+        }
         .onChange(of: selectedViewID) { oldValue, newValue in
             focusedQuestionID = nil
             accessibilityQuestionID = nil
@@ -179,7 +185,7 @@ struct MacSessionDetail: View {
         // list has focus. The toolbar's search button works regardless of focus.
         .focusedValue(
             \.macConversations,
-            paneRouter.selectedPane == .chat && !views.isEmpty ? MacConversationActions(move: { offset in
+            sessionCoordinator.selectedPane == .chat && !views.isEmpty ? MacConversationActions(move: { offset in
                 selectedViewID = RemiConversationSelection.shiftedViewID(
                     selectedViewID: selectedViewID,
                     views: views,
@@ -189,7 +195,7 @@ struct MacSessionDetail: View {
         )
         .focusedValue(
             \.macFind,
-            paneRouter.selectedPane == .chat && RemiMacCommandAvailability.canFind(
+            sessionCoordinator.selectedPane == .chat && RemiMacCommandAvailability.canFind(
                 hasOpenConversation: true,
                 entryCount: visibleTranscript.count
             ) ? MacFindActions(find: openSearch) : nil
@@ -211,21 +217,21 @@ struct MacSessionDetail: View {
     /// Navigation and search only mean something once there is a conversation to move through.
     @ViewBuilder
     private var transcriptToolbarButtons: some View {
-        if paneRouter.selectedPane == .chat && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
+        if sessionCoordinator.selectedPane == .chat && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
             searchButton
         }
     }
 
     @ViewBuilder
     private var paneContent: some View {
-        switch paneRouter.selectedPane {
+        switch sessionCoordinator.selectedPane {
         case .chat, .files:
             chatPane
         case .terminal:
             MacSessionTerminalPane(
                 panes: panes,
-                startIssue: terminalStartIssue,
-                onRetry: startTerminal,
+                startIssue: sessionCoordinator.terminalStartIssue,
+                onRetry: retryTerminal,
                 onReturnToChat: { selectPane(.chat) }
             )
         }
@@ -356,11 +362,13 @@ struct MacSessionDetail: View {
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
             imageAttachment: imageAttachmentActions,
+            sendController: sendController,
             onSend: onSend,
             onInterrupt: nil
         )
         .macImageAttachmentPickers(
             attachment: imageAttachment,
+            coordinator: sessionCoordinator,
             allowsDrop: allowsImageDrop,
             presentingPhotoPicker: $presentingPhotoPicker,
             presentingFilePicker: $presentingFilePicker,
@@ -370,50 +378,55 @@ struct MacSessionDetail: View {
 
     private var paneSelectionBinding: Binding<RemiSessionPane> {
         Binding(
-            get: { paneRouter.selectedPane },
+            get: { sessionCoordinator.selectedPane },
             set: { selectPane($0) }
         )
     }
 
-    private func synchronizePaneRouter() {
-        let transition = paneRouter.synchronize(route: panes.route, availability: panes.availability)
-        applyPaneTransition(transition)
+    private func synchronizeSessionCoordinator() {
+        sessionCoordinator.synchronize(
+            route: panes.route,
+            availability: panes.availability,
+            openTerminal: panes.openTerminal,
+            leaveTerminal: panes.leaveTerminalForRoute,
+            releaseAdmission: { token in imageAttachment?.onReleaseSelection(token) },
+            imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
+            retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
+            onRevokePresentedPickers: {
+                presentingPhotoPicker = false
+                presentingFilePicker = false
+            }
+        )
     }
 
     private func selectPane(_ pane: RemiSessionPane) {
-        let transition = paneRouter.select(pane, route: panes.route, availability: panes.availability)
-        applyPaneTransition(transition)
+        sessionCoordinator.selectPane(
+            pane,
+            route: panes.route,
+            availability: panes.availability,
+            openTerminal: panes.openTerminal,
+            leaveTerminal: panes.leaveTerminalForRoute
+        )
     }
 
-    private func applyPaneTransition(_ transition: RemiSessionPaneRouter.Transition) {
-        if transition.discardPaneState {
-            terminalStartIssue = nil
-        }
-        if let previous = transition.leaveTerminal {
-            panes.leaveTerminalForRoute(previous)
-        }
-        if let target = transition.openTerminal, target == panes.route {
-            startTerminal()
-        }
+    private func retryTerminal() {
+        sessionCoordinator.retryTerminal(
+            route: panes.route,
+            openTerminal: panes.openTerminal
+        )
     }
 
-    private func startTerminal() {
-        guard paneRouter.selectedPane == .terminal, paneRouter.currentRoute == panes.route else { return }
-        switch panes.openTerminal() {
-        case .started:
-            terminalStartIssue = nil
-        case .blocked(let reason):
-            terminalStartIssue = reason
-        case .invalidPath(let issue):
-            terminalStartIssue = issue.text
-        }
-    }
-
-    private func leaveCurrentTerminal() {
-        terminalStartIssue = nil
-        if let previous = paneRouter.leaveCurrentTerminal() {
-            panes.leaveTerminalForRoute(previous)
-        }
+    private func leaveCurrentSession() {
+        sessionCoordinator.leaveCurrentSession(
+            leaveTerminal: panes.leaveTerminalForRoute,
+            releaseAdmission: { token in imageAttachment?.onReleaseSelection(token) },
+            imagePhase: { route in imageAttachment?.imagePhaseForRoute(route) ?? .idle },
+            retireInFlightStaging: { route in imageAttachment?.onRetireInFlightStaging(route) },
+            onRevokePresentedPickers: {
+                presentingPhotoPicker = false
+                presentingFilePicker = false
+            }
+        )
     }
 
     private var allowsImageDrop: Bool {
@@ -427,35 +440,33 @@ struct MacSessionDetail: View {
             state: attachment.state,
             unavailableReason: attachment.unavailableReason,
             canSendImageOnly: attachment.canSendImageOnly,
-            onChoosePhoto: { presentingPhotoPicker = true },
-            onChooseFile: { presentingFilePicker = true },
-            onPasteImage: { handlePasteImage(attachment) },
+            onChoosePhoto: {
+                MacImageAttachmentPickerModifier.beginPhotoPicker(
+                    attachment: attachment,
+                    coordinator: sessionCoordinator,
+                    presentingPhotoPicker: $presentingPhotoPicker,
+                    localErrorMessage: $localImagePickerError
+                )
+            },
+            onChooseFile: {
+                MacImageAttachmentPickerModifier.beginFilePicker(
+                    attachment: attachment,
+                    coordinator: sessionCoordinator,
+                    presentingFilePicker: $presentingFilePicker,
+                    localErrorMessage: $localImagePickerError
+                )
+            },
+            onPasteImage: {
+                MacImageAttachmentPickerModifier.beginPasteImage(
+                    attachment: attachment,
+                    coordinator: sessionCoordinator,
+                    localErrorMessage: $localImagePickerError
+                )
+            },
             onCancel: { Task { await attachment.onCancel() } },
             onAddToDraft: { Task { await attachment.onAddToDraft() } },
             onClearStatus: { confirmed in Task { await attachment.onClearStatus(confirmed) } }
         )
-    }
-
-    private func handlePasteImage(_ attachment: MacSessionImageAttachment) {
-        // Capture a live admission token from the store BEFORE reading NSPasteboard.
-        let token: ImageAttachmentAdmissionToken
-        switch attachment.onBeginSelection() {
-        case .blocked(let reason):
-            localImagePickerError = reason
-            return
-        case .admitted(let admitted):
-            token = admitted
-        }
-        switch MacImageAttachmentPickerModifier.readPasteboardImage() {
-        case .image(let data, let type):
-            let task = Task { @MainActor in
-                await attachment.onStageWithToken(token, data, type)
-            }
-            attachment.onRegisterProviderTask(token, task)
-        case .unavailable(let message):
-            attachment.onReleaseSelection(token)
-            localImagePickerError = message
-        }
     }
 
     /// What stands in for the entries: loading, empty, or nothing. Open questions count as content.

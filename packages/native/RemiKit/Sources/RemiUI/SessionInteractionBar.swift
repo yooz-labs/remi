@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 public enum RemiSessionInteractionState: Equatable, Sendable {
@@ -130,6 +131,87 @@ struct RemiImageAttachmentButton: View {
     }
 }
 
+/// Tracks in-flight chat submission and draft revision across pane switches (#1641).
+///
+/// Hoisting this controller to the session detail prevents Chat -> Terminal -> Chat transitions
+/// from unmounting and resetting `isSending` while a send is in flight, and clears the draft ONLY
+/// when the current draft still matches the exact revision that was submitted.
+@MainActor
+@Observable
+public final class RemiSessionSendController {
+    public private(set) var isSending = false
+    public private(set) var sendFailed = false
+    /// Counts failures, so a second one restarts the notice's timer.
+    public private(set) var sendFailureCount = 0
+    /// Monotonically incremented whenever the draft text changes.
+    public private(set) var draftRevision: UInt64 = 0
+
+    private var lastObservedDraft: String?
+    private var inFlightTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func observeDraft(_ draft: String) {
+        if lastObservedDraft != draft {
+            lastObservedDraft = draft
+            draftRevision &+= 1
+        }
+    }
+
+    public func clearFailure() {
+        sendFailed = false
+    }
+
+    @discardableResult
+    public func submit(
+        state: RemiSessionInteractionState,
+        currentDraft: @escaping @MainActor () -> String,
+        clearDraft: @escaping @MainActor () -> Void,
+        hasConfirmedImageDraft: Bool,
+        onSend: @escaping (String) async -> Bool
+    ) -> Bool {
+        let promptWaiting: Bool
+        if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return false }
+        guard !promptWaiting else { return false }
+        let draftText = currentDraft()
+        guard let content = RemiComposerSubmission.submissionContent(
+            from: draftText,
+            hasConfirmedImageDraft: hasConfirmedImageDraft
+        ) else { return false }
+        guard !isSending else { return false }
+
+        observeDraft(draftText)
+        let submittedRevision = draftRevision
+        let submittedDraft = draftText
+        isSending = true
+        sendFailed = false
+
+        inFlightTask = Task { @MainActor [weak self] in
+            let sent = await onSend(content)
+            guard let self else { return }
+            if sent {
+                // Clear ONLY when the draft still matches the exact revision that was submitted.
+                if !content.isEmpty,
+                   self.draftRevision == submittedRevision,
+                   currentDraft() == submittedDraft {
+                    clearDraft()
+                }
+            } else {
+                self.sendFailed = true
+                self.sendFailureCount += 1
+            }
+            self.isSending = false
+            self.inFlightTask = nil
+        }
+        return true
+    }
+
+    /// Awaits any in-flight submission (used by unit tests).
+    func waitForInFlightSubmission() async {
+        await inFlightTask?.value
+    }
+}
+
 public struct RemiSessionInteractionBar: View {
     struct FailureNoticeTaskID: Equatable {
         let failureCount: Int
@@ -149,10 +231,8 @@ public struct RemiSessionInteractionBar: View {
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
     private let imageAttachment: RemiImageAttachmentActions?
-    @State private var isSending = false
-    @State private var sendFailed = false
-    /// Counts failures, so a second one restarts the notice's timer.
-    @State private var sendFailureCount = 0
+    private let sendController: RemiSessionSendController?
+    @State private var fallbackSendController = RemiSessionSendController()
 
     /// How long the "not sent" notice stays before it clears itself. The draft is untouched, and
     /// the notice can be dismissed sooner.
@@ -164,6 +244,7 @@ public struct RemiSessionInteractionBar: View {
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        sendController: RemiSessionSendController? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) {
@@ -172,8 +253,13 @@ public struct RemiSessionInteractionBar: View {
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.imageAttachment = imageAttachment
+        self.sendController = sendController
         self.onSend = onSend
         self.onInterrupt = onInterrupt
+    }
+
+    private var activeSendController: RemiSessionSendController {
+        sendController ?? fallbackSendController
     }
 
     public var body: some View {
@@ -189,7 +275,7 @@ public struct RemiSessionInteractionBar: View {
                     RemiComposer(
                         text: $draft,
                         promptWaiting: promptWaiting,
-                        isSending: isSending,
+                        isSending: activeSendController.isSending,
                         hasConfirmedImageDraft: hasConfirmedImageDraft(promptWaiting: promptWaiting),
                         atLatest: atLatest,
                         onJumpToLatest: onJumpToLatest,
@@ -205,11 +291,11 @@ public struct RemiSessionInteractionBar: View {
                             }
                         }
                     }
-                    if sendFailed {
+                    if activeSendController.sendFailed {
                         RemiFeedbackBanner(
                             message: Self.failureMessage,
                             tone: .error,
-                            onDismiss: { sendFailed = false }
+                            onDismiss: { activeSendController.clearFailure() }
                         )
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
@@ -234,19 +320,22 @@ public struct RemiSessionInteractionBar: View {
         // (read-only notes, the send-failure caption) keeps the bar material so it stays legible
         // over transcript content scrolling underneath.
         .background(floatsOverTranscript ? AnyShapeStyle(.clear) : barMaterial)
-        .animation(RemiTheme.Motion.quick, value: sendFailed)
+        .animation(RemiTheme.Motion.quick, value: activeSendController.sendFailed)
+        .onChange(of: draft, initial: true) { _, text in
+            activeSendController.observeDraft(text)
+        }
         // Said once when it appears, so VoiceOver does not depend on landing on the banner.
-        .onChange(of: sendFailureCount) { _, _ in
+        .onChange(of: activeSendController.sendFailureCount) { _, _ in
             AccessibilityNotification.Announcement(Self.failureMessage).post()
         }
         // Clears itself; a new failure restarts the wait. A dismiss or a send clears the flag, so
         // the timer finds nothing left to do. Not while VoiceOver or Switch Control is on: those
         // users may need longer than any fixed time to reach it, and Dismiss is there.
         .task(id: failureNoticeTaskID) {
-            guard sendFailed, failureNoticeTaskID.permitsDismissal else { return }
+            guard activeSendController.sendFailed, failureNoticeTaskID.permitsDismissal else { return }
             try? await Task.sleep(for: Self.failureNoticeDuration)
             guard !Task.isCancelled else { return }
-            sendFailed = false
+            activeSendController.clearFailure()
         }
     }
 
@@ -254,7 +343,7 @@ public struct RemiSessionInteractionBar: View {
 
     private var failureNoticeTaskID: FailureNoticeTaskID {
         FailureNoticeTaskID(
-            failureCount: sendFailureCount,
+            failureCount: activeSendController.sendFailureCount,
             voiceOverEnabled: voiceOverEnabled,
             switchControlEnabled: switchControlEnabled
         )
@@ -262,7 +351,7 @@ public struct RemiSessionInteractionBar: View {
 
     private var floatsOverTranscript: Bool {
         let hasImageStrip = imageAttachment.map { $0.state.phase != .idle } ?? false
-        guard !reduceTransparency, !sendFailed, !hasImageStrip else { return false }
+        guard !reduceTransparency, !activeSendController.sendFailed, !hasImageStrip else { return false }
         if case .liveMain = state { return true }
         return false
     }
@@ -285,7 +374,7 @@ public struct RemiSessionInteractionBar: View {
 
     private func composerPasteImageAction(promptWaiting: Bool) -> (() -> Void)? {
         guard !promptWaiting,
-              !isSending,
+              !activeSendController.isSending,
               let imageAttachment,
               imageAttachment.unavailableReason == nil,
               !imageAttachment.state.isInFlight,
@@ -297,25 +386,14 @@ public struct RemiSessionInteractionBar: View {
     private func sendDraft() {
         let promptWaiting: Bool
         if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return }
-        guard !promptWaiting else { return }
         let allowEmpty = hasConfirmedImageDraft(promptWaiting: promptWaiting)
-        guard let content = RemiComposerSubmission.submissionContent(
-            from: draft,
-            hasConfirmedImageDraft: allowEmpty
-        ) else { return }
-        guard !isSending else { return }
-        isSending = true
-        sendFailed = false
-        Task {
-            let sent = await onSend(content)
-            if sent {
-                if !content.isEmpty { draft = "" }
-            } else {
-                sendFailed = true
-                sendFailureCount += 1
-            }
-            isSending = false
-        }
+        _ = activeSendController.submit(
+            state: state,
+            currentDraft: { draft },
+            clearDraft: { draft = "" },
+            hasConfirmedImageDraft: allowEmpty,
+            onSend: onSend
+        )
     }
 }
 
@@ -326,6 +404,7 @@ public extension View {
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
+        sendController: RemiSessionSendController? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) -> some View {
@@ -337,6 +416,7 @@ public extension View {
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
                     imageAttachment: imageAttachment,
+                    sendController: sendController,
                     onSend: onSend,
                     onInterrupt: onInterrupt
                 )

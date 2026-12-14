@@ -113,18 +113,18 @@ public struct RemiComposer<LeadingAccessory: View>: View {
                         ))
                         .disabled(promptWaiting || isSending)
                         #if os(macOS)
-                        // Explicit Command-V with image data (and no plain text) routes to direct Claude
-                        // image staging without interfering with normal text paste (#1313, #1641).
+                        // Explicit Command-V checks eligibility and advertised NSPasteboard types
+                        // without materializing image bytes, routing to direct Claude image staging
+                        // only when admitted and clipboard carries supported image-only types (#1313, #1641).
                         .onKeyPress(characters: CharacterSet(charactersIn: "vV"), phases: .down) { press in
-                            guard press.modifiers == .command,
-                                  RemiImagePastePolicy.shouldHandleComposerPaste(
-                                      hasPlainText: Self.pasteboardHasPlainText(),
-                                      hasImageData: Self.pasteboardHasImageData(),
-                                      canPasteImage: !promptWaiting && !isSending && onPasteImage != nil
-                                  )
-                            else { return .ignored }
-                            onPasteImage?()
-                            return .handled
+                            let handling = RemiImagePastePolicy.handleMacComposerPaste(
+                                modifiers: press.modifiers,
+                                canPasteImage: !promptWaiting && !isSending && onPasteImage != nil,
+                                pasteboard: .general
+                            ) {
+                                onPasteImage?()
+                            }
+                            return handling == .handled ? .handled : .ignored
                         }
                         // Return sends and Shift+Return is a new line, as in a chat app.
                         .onKeyPress(.return, phases: [.down, .repeat]) { press in
@@ -183,26 +183,6 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         if flags.contains(.command) { modifiers.insert(.command) }
         if flags.contains(.control) { modifiers.insert(.control) }
         return modifiers
-    }
-
-    private static func pasteboardHasPlainText() -> Bool {
-        guard let text = NSPasteboard.general.string(forType: .string) else { return false }
-        return !text.isEmpty
-    }
-
-    private static func pasteboardHasImageData() -> Bool {
-        let pasteboard = NSPasteboard.general
-        let types: [NSPasteboard.PasteboardType] = [
-            .png,
-            NSPasteboard.PasteboardType("public.jpeg"),
-            NSPasteboard.PasteboardType("public.heic"),
-            NSPasteboard.PasteboardType("public.heif"),
-            .tiff,
-        ]
-        return types.contains { type in
-            if let data = pasteboard.data(forType: type), !data.isEmpty { return true }
-            return false
-        }
     }
     #endif
 

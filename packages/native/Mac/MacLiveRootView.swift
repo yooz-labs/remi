@@ -559,11 +559,17 @@ struct MacLiveRootView: View {
         return store.secureAddressConflict(endpoint)
     }
 
+    private var displayedSessionGuard: RemiMacDisplayedSessionGuard {
+        RemiMacDisplayedSessionGuard(
+            showingBoard: showingBoard,
+            showingInbox: showingInbox,
+            selectedMachineID: selectedMachine?.id,
+            selectedSessionID: selectedSessionID
+        )
+    }
+
     private func isDisplayedSession(machineID: String, sessionID: String) -> Bool {
-        !showingBoard
-            && !showingInbox
-            && selectedMachine?.id == machineID
-            && selectedSessionID == sessionID
+        displayedSessionGuard.isDisplayed(machineID: machineID, sessionID: sessionID)
     }
 
     /// Machine- and route-qualified terminal pane bridge for the displayed session (#1641).
@@ -603,12 +609,19 @@ struct MacLiveRootView: View {
     private func sessionImageAttachment(for session: RemiSessionSummary) -> MacSessionImageAttachment {
         let machineID = session.machineID
         let sessionID = session.id
-        return MacSessionImageAttachment(
+        let route = RemiSessionPaneRoute(
             machineID: machineID,
             sessionID: sessionID,
+            routeGeneration: store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
+        )
+        return MacSessionImageAttachment(
+            route: route,
             state: store.imageAttachment(machineID: machineID, sessionID: sessionID),
             unavailableReason: store.imageAttachmentBlock(machineID: machineID, sessionID: sessionID),
             canSendImageOnly: store.canSendImageOnlyDraft(machineID: machineID, sessionID: sessionID),
+            isDisplayed: { targetMachineID, targetSessionID in
+                isDisplayedSession(machineID: targetMachineID, sessionID: targetSessionID)
+            },
             onBeginSelection: {
                 guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
                     return .blocked("This session is no longer active.")
@@ -622,7 +635,22 @@ struct MacLiveRootView: View {
                 store.releaseImageAdmission(token)
             },
             onStageWithToken: { token, data, type in
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
+                    store.releaseImageAdmission(token)
+                    return
+                }
                 await store.stageImage(admissionToken: token, data: data, sourceContentType: type)
+            },
+            imagePhaseForRoute: { targetRoute in
+                store.imageAttachment(machineID: targetRoute.machineID, sessionID: targetRoute.sessionID).phase
+            },
+            onRetireInFlightStaging: { departingRoute in
+                Task { @MainActor in
+                    await store.cancelImageAttachment(
+                        machineID: departingRoute.machineID,
+                        sessionID: departingRoute.sessionID
+                    )
+                }
             },
             onCancel: {
                 guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else { return }
