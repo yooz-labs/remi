@@ -245,16 +245,16 @@ struct RelaySourceIntegrationTests {
     }
 
     private func next(from pipe: Pipe) async throws -> [String: Any] {
-        let handle = pipe.fileHandleForReading
-        let data = try await Task.detached {
+        let box = OwnedBlockingWork.UncheckedTransfer(pipe.fileHandleForReading)
+        let data = try await OwnedBlockingWork.runIO {
             var result = Data()
             while result.count < 4096 {
-                guard let byte = try handle.read(upToCount: 1), !byte.isEmpty else { throw CocoaError(.fileReadUnknown) }
+                guard let byte = try box.value.read(upToCount: 1), !byte.isEmpty else { throw CocoaError(.fileReadUnknown) }
                 if byte == Data([10]) { return result }
                 result.append(byte)
             }
             throw CocoaError(.fileReadTooLarge)
-        }.value
+        }
         return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }

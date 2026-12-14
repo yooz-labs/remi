@@ -20,7 +20,7 @@ private final class ResponseEvents: @unchecked Sendable {
 @Suite struct NotificationResponseCompletionTests {
     @Test func completionRunsOnMainAfterSuspendedHandling() async {
         let events = ResponseEvents()
-        let finished = await Task.detached { runProbe(events) }.value
+        let finished = await OwnedBlockingWork.runIONoThrow { Self.runProbe(events) }
         #expect(finished)
         let result = events.snapshot()
         #expect(result.map { $0.0 } == ["start", "end", "completion"])
@@ -28,7 +28,7 @@ private final class ResponseEvents: @unchecked Sendable {
         #expect(allOnMain)
     }
 
-    private func runProbe(_ events: ResponseEvents) -> Bool {
+    private static func runProbe(_ events: ResponseEvents) -> Bool {
         let semaphore = DispatchSemaphore(value: 0)
         NotificationResponseCompletion.perform({
             events.record("start")
