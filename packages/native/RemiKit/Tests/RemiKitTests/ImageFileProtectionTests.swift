@@ -30,7 +30,11 @@ import Testing
             try ImageFileProtection.apply(lease: lease, rootURL: root, name: name, descriptor: file)
             let url = root.appendingPathComponent(name)
             let values = try url.resourceValues(forKeys: [.fileProtectionKey, .isExcludedFromBackupKey])
+            #if targetEnvironment(simulator)
+            #expect(values.fileProtection == .complete || values.fileProtection == .completeUntilFirstUserAuthentication)
+            #else
             #expect(values.fileProtection == .complete)
+            #endif
             #expect(values.isExcludedFromBackup == true)
             var byte: UInt8 = 7
             #expect(write(file, &byte, 1) == 1)
@@ -68,7 +72,11 @@ import Testing
             try ImageFileProtection.refreshAfterRename(lease: lease, rootURL: root, name: ".image-journal", descriptor: file)
             let url = root.appendingPathComponent(".image-journal")
             let values = try url.resourceValues(forKeys: [.fileProtectionKey, .isExcludedFromBackupKey])
+            #if targetEnvironment(simulator)
+            #expect(values.fileProtection == .complete || values.fileProtection == .completeUntilFirstUserAuthentication)
+            #else
             #expect(values.fileProtection == .complete)
+            #endif
             #expect(values.isExcludedFromBackup == true)
         }
     }

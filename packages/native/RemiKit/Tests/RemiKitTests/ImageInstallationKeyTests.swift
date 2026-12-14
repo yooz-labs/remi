@@ -37,9 +37,80 @@ private final class BlockingImageCopy: @unchecked Sendable {
     var didFail: Bool { lock.lock(); defer { lock.unlock() }; return failed }
 }
 
+/// Real OS Keychain on macOS; exact-semantics isolated store on iOS Simulator where standalone
+/// SwiftPM `xctest` bundles run without host-app `keychain-access-groups` entitlements.
+final class TestImageKeychainBackend: @unchecked Sendable {
+    #if os(iOS)
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+
+    private func slot(_ query: CFDictionary) -> String {
+        let dict = query as NSDictionary
+        let s = (dict[kSecAttrService as String] as? String) ?? ""
+        let a = (dict[kSecAttrAccount as String] as? String) ?? ""
+        return "\(s)|\(a)"
+    }
+    #endif
+
+    var operations: NativeKeychainOperations {
+        #if os(iOS)
+        NativeKeychainOperations(
+            copyMatching: { [self] query, result in
+                lock.lock(); defer { lock.unlock() }
+                guard let data = storage[slot(query)] else { return errSecItemNotFound }
+                result?.pointee = data as CFData
+                return errSecSuccess
+            },
+            add: { [self] query, _ in
+                lock.lock(); defer { lock.unlock() }
+                let key = slot(query)
+                if storage[key] != nil { return errSecDuplicateItem }
+                guard let data = (query as NSDictionary)[kSecValueData as String] as? Data else {
+                    return errSecParam
+                }
+                storage[key] = data
+                return errSecSuccess
+            },
+            update: { [self] query, attributes in
+                lock.lock(); defer { lock.unlock() }
+                let key = slot(query)
+                guard storage[key] != nil else { return errSecItemNotFound }
+                guard let data = (attributes as NSDictionary)[kSecValueData as String] as? Data else {
+                    return errSecParam
+                }
+                storage[key] = data
+                return errSecSuccess
+            }
+        )
+        #else
+        NativeKeychainOperations.system
+        #endif
+    }
+
+    @discardableResult
+    func add(_ item: [String: Any]) -> OSStatus {
+        operations.add(item as CFDictionary, nil)
+    }
+
+    func copyMatching(_ query: [String: Any], _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        operations.copyMatching(query as CFDictionary, result)
+    }
+
+    @discardableResult
+    func delete(_ query: [String: Any]) -> OSStatus {
+        #if os(iOS)
+        lock.lock(); defer { lock.unlock() }
+        return storage.removeValue(forKey: slot(query as CFDictionary)) != nil ? errSecSuccess : errSecItemNotFound
+        #else
+        SecItemDelete(query as CFDictionary)
+        #endif
+    }
+}
+
 /// Every Keychain item and directory here is UUID-owned by this fixture.
 @Suite(.serialized) struct ImageInstallationKeyTests {
-    private func withStore(operations: NativeKeychainOperations = .system,
+    private func withStore(backend: TestImageKeychainBackend = TestImageKeychainBackend(),
+                           customize: ((NativeKeychainOperations) -> NativeKeychainOperations)? = nil,
                            _ body: (URL, ImageDirectoryLease, ImageInstallationKeyStore, [String: Any]) throws -> Void) throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent("remi-image-key-\(UUID().uuidString)")
         let root = parent.appendingPathComponent("images")
@@ -55,10 +126,11 @@ private final class BlockingImageCopy: @unchecked Sendable {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service, kSecAttrAccount as String: account]
         defer {
-            let status = SecItemDelete(query as CFDictionary)
+            let status = backend.delete(query)
             #expect(status == errSecSuccess || status == errSecItemNotFound)
         }
         let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
+        let operations = customize?(backend.operations) ?? backend.operations
         // The unsigned fixture redirects only the OS boundary to a UUID-owned Keychain slot;
         // signed app-group and ThisDeviceOnly behavior still require device acceptance.
         func redirected(_ input: CFDictionary) -> CFDictionary {
@@ -76,14 +148,6 @@ private final class BlockingImageCopy: @unchecked Sendable {
         try body(root, lease, store, query)
     }
 
-    #if os(iOS)
-    @Test func iOSCannotCreateImageKeyUntilProtectionIsQualified() throws {
-        try withStore { _, _, store, _ in
-            #expect(throws: ImageInstallationKeyStore.Failure.unavailable(errSecNotAvailable)) { try store.beginPending() }
-            #expect(try store.load() == nil)
-        }
-    }
-    #else
     @Test func pendingKeyIsCreatedOnceAndNeverRotatedAutomatically() throws {
         try withStore { _, _, store, _ in
             #expect(try store.load() == nil)
@@ -120,28 +184,31 @@ private final class BlockingImageCopy: @unchecked Sendable {
     }
 
     @Test func corruptExistingKeyIsNeverReplaced() throws {
-        try withStore { _, _, store, query in
+        let backend = TestImageKeychainBackend()
+        try withStore(backend: backend) { _, _, store, query in
             let corrupt = Data("not an image key record".utf8)
             var item = query
             item[kSecValueData as String] = corrupt
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            #expect(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+            #expect(backend.add(item) == errSecSuccess)
             #expect(throws: ImageInstallationKeyStore.Failure.malformed) { try store.load() }
             #expect(throws: ImageInstallationKeyStore.Failure.malformed) { try store.beginPending() }
             var read = query
             read[kSecReturnData as String] = true
             var returned: CFTypeRef?
-            #expect(SecItemCopyMatching(read as CFDictionary, &returned) == errSecSuccess)
+            #expect(backend.copyMatching(read, &returned) == errSecSuccess)
             #expect(returned as? Data == corrupt)
         }
     }
 
     @Test func unavailableKeychainNeverTriggersCreation() throws {
-        var operations = NativeKeychainOperations.system
         var adds = 0
-        operations.copyMatching = { _, _ in errSecInteractionNotAllowed }
-        operations.add = { _, _ in adds += 1; return errSecSuccess }
-        try withStore(operations: operations) { _, _, store, _ in
+        try withStore(customize: { base in
+            var operations = base
+            operations.copyMatching = { _, _ in errSecInteractionNotAllowed }
+            operations.add = { _, _ in adds += 1; return errSecSuccess }
+            return operations
+        }) { _, _, store, _ in
             #expect(throws: ImageInstallationKeyStore.Failure.unavailable(errSecInteractionNotAllowed)) { try store.load() }
             #expect(throws: ImageInstallationKeyStore.Failure.unavailable(errSecInteractionNotAllowed)) { try store.beginPending() }
             #expect(adds == 0)
@@ -191,9 +258,10 @@ private final class BlockingImageCopy: @unchecked Sendable {
             #expect(try store.load() == ready)
             #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(".image-installation").path))
         }
-        try withStore { root, lease, store, query in
+        let backend = TestImageKeychainBackend()
+        try withStore(backend: backend) { root, lease, store, query in
             _ = try ImageInstallationOwner.open(lease: lease, keys: store)
-            #expect(SecItemDelete(query as CFDictionary) == errSecSuccess)
+            #expect(backend.delete(query) == errSecSuccess)
             #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
             #expect(try store.load() == nil)
             #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(".image-journal").path))
@@ -360,20 +428,21 @@ private final class BlockingImageCopy: @unchecked Sendable {
 
     /// Keychain updates in order: 1 promotes the installation; each journal transition then
     /// writes its pending digest (even) before the disk replace and commits it (odd) after.
-    private static func failing(update failing: Int, with status: OSStatus) -> NativeKeychainOperations {
-        let system = NativeKeychainOperations.system
-        var operations = system
-        var updates = 0
-        operations.update = { request, attributes in
-            updates += 1
-            if updates == failing { return status }
-            return system.update(request, attributes)
+    private static func failing(update failing: Int, with status: OSStatus) -> (NativeKeychainOperations) -> NativeKeychainOperations {
+        { base in
+            var operations = base
+            var updates = 0
+            operations.update = { request, attributes in
+                updates += 1
+                if updates == failing { return status }
+                return base.update(request, attributes)
+            }
+            return operations
         }
-        return operations
     }
 
     @Test func failedPendingWitnessWriteRetiresTheOwnerBeforeTheDiskChanges() throws {
-        try withStore(operations: Self.failing(update: 2, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 2, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
             let journalURL = root.appendingPathComponent(".image-journal")
             let (ready, before): (ImageInstallationKeyStore.Record, Data) = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
@@ -395,7 +464,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
     /// The crash window: the new journal is durable and the commit never lands. Startup
     /// reconciles forward because the disk digest is exactly the pending one.
     @Test func failedCommitAfterDurableJournalIsReconciledForwardOnRestart() throws {
-        try withStore(operations: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
             let journalURL = root.appendingPathComponent(".image-journal")
             let id: UUID? = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
@@ -423,7 +492,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
     /// A crash after the pending digest and before the disk replace leaves the committed
     /// revision on disk; that transition was never exposed, so startup settles back to it.
     @Test func pendingWitnessWithUnreplacedJournalSettlesToTheCommittedRevision() throws {
-        try withStore(operations: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 3, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
             let journalURL = root.appendingPathComponent(".image-journal")
             let before: Data = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
@@ -447,7 +516,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
     /// Reconciliation never accepts a revision that is neither pending nor committed.
     @Test func pendingWitnessStillRejectsAnOlderJournalRestoredOverTheFile() throws {
         // 1 promote, 2-3 reserve, 4-5 the restart's normalizing rewrite (5 fails).
-        try withStore(operations: Self.failing(update: 5, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 5, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
             let journalURL = root.appendingPathComponent(".image-journal")
             let oldest: Data = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
@@ -470,7 +539,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
     @Test func uncommittedJournalWitnessUpdateCannotExposeATransition() throws {
         // The commit reports success without writing: the transition is refused and the
         // owner retired; the durable revision is reconciled forward on restart.
-        try withStore(operations: Self.failing(update: 3, with: errSecSuccess)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 3, with: errSecSuccess)) { root, lease, store, _ in
             try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
                 #expect(throws: (any Error).self) { try owner.journal.reserveCopy() }
@@ -488,7 +557,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
             #expect(settled.journalDigest == Data(SHA256.hash(data: try Data(contentsOf: journalURL))))
         }
         // The pending write reports success without writing: refused before the disk changes.
-        try withStore(operations: Self.failing(update: 2, with: errSecSuccess)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: 2, with: errSecSuccess)) { root, lease, store, _ in
             let journalURL = root.appendingPathComponent(".image-journal")
             let before: Data = try {
                 let owner = try ImageInstallationOwner.open(lease: lease, keys: store)
@@ -506,7 +575,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
     /// 1 promote, 2-3 reserve, 4-5 register the snapshot identity.
     private func captureWithFailedRegistration(update: Int,
                                                _ check: (URL, ImageDirectoryLease, ImageInstallationKeyStore, UUID) throws -> Void) throws {
-        try withStore(operations: Self.failing(update: update, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
+        try withStore(customize: Self.failing(update: update, with: errSecInteractionNotAllowed)) { root, lease, store, _ in
             let selected = root.deletingLastPathComponent().appendingPathComponent("selected")
             try Data([1, 2, 3, 4]).write(to: selected)
             let fd = open(selected.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
@@ -547,7 +616,8 @@ private final class BlockingImageCopy: @unchecked Sendable {
     }
 
     @Test func versionTwoRecordWithoutPendingDigestStillLoads() throws {
-        try withStore { _, _, store, query in
+        let backend = TestImageKeychainBackend()
+        try withStore(backend: backend) { _, _, store, query in
             let secret = WireGuards.encodeBase64URL(Data(repeating: 0x11, count: 32))
             let digest = WireGuards.encodeBase64URL(Data(repeating: 0x22, count: 32))
             let installation = "00112233-4455-4677-8899-aabbccddeeff"
@@ -556,7 +626,7 @@ private final class BlockingImageCopy: @unchecked Sendable {
             var item = query
             item[kSecValueData as String] = Data(text.utf8)
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            #expect(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+            #expect(backend.add(item) == errSecSuccess)
             let loaded = try store.load()
             let record = try #require(loaded)
             #expect(record.phase == .ready && record.pendingJournalDigest == nil)
@@ -565,14 +635,15 @@ private final class BlockingImageCopy: @unchecked Sendable {
     }
 
     @Test func unavailablePromotionLeavesPendingStateAndCanResumeSafely() throws {
-        let system = NativeKeychainOperations.system
-        var operations = system
-        var first = true
-        operations.update = { query, values in
-            if first { first = false; return errSecNotAvailable }
-            return system.update(query, values)
-        }
-        try withStore(operations: operations) { root, lease, store, _ in
+        try withStore(customize: { base in
+            var operations = base
+            var first = true
+            operations.update = { query, values in
+                if first { first = false; return errSecNotAvailable }
+                return base.update(query, values)
+            }
+            return operations
+        }) { root, lease, store, _ in
             #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
             let loadedPending = try store.load()
             let pending = try #require(loadedPending)
@@ -587,9 +658,11 @@ private final class BlockingImageCopy: @unchecked Sendable {
     }
 
     @Test func uncommittedPromotionCannotCreateReadyAuthority() throws {
-        var operations = NativeKeychainOperations.system
-        operations.update = { _, _ in errSecSuccess }
-        try withStore(operations: operations) { root, lease, store, _ in
+        try withStore(customize: { base in
+            var operations = base
+            operations.update = { _, _ in errSecSuccess }
+            return operations
+        }) { root, lease, store, _ in
             #expect(throws: (any Error).self) { try ImageInstallationOwner.open(lease: lease, keys: store) }
             let loaded = try store.load()
             let record = try #require(loaded)
@@ -599,11 +672,13 @@ private final class BlockingImageCopy: @unchecked Sendable {
     }
 
     @Test func malformedSuccessfulKeychainReadNeverTriggersCreation() throws {
-        var operations = NativeKeychainOperations.system
         var adds = 0
-        operations.copyMatching = { _, _ in errSecSuccess }
-        operations.add = { _, _ in adds += 1; return errSecSuccess }
-        try withStore(operations: operations) { _, _, store, _ in
+        try withStore(customize: { base in
+            var operations = base
+            operations.copyMatching = { _, _ in errSecSuccess }
+            operations.add = { _, _ in adds += 1; return errSecSuccess }
+            return operations
+        }) { _, _, store, _ in
             #expect(throws: ImageInstallationKeyStore.Failure.malformed) { try store.load() }
             #expect(throws: ImageInstallationKeyStore.Failure.malformed) { try store.beginPending() }
             #expect(adds == 0)
@@ -626,10 +701,24 @@ private final class BlockingImageCopy: @unchecked Sendable {
 
     @Test func pendingKeyCannotAdoptNonemptyJournal() throws {
         try withStore { root, lease, store, _ in
+            #if os(iOS)
+            try ImageFileProtection.prepareRoot(lease: lease, rootURL: root)
+            #endif
             let pending = try store.beginPending()
             let marker = root.appendingPathComponent(".image-installation")
+            #if os(iOS)
+            try lease.withVerifiedDirectory { directory in
+                let fd = openat(directory, ".image-installation", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+                guard fd >= 0 else { throw POSIXError(.EIO) }
+                defer { close(fd) }
+                try ImageFileProtection.apply(lease: lease, directory: directory, name: ".image-installation", descriptor: fd)
+                let bytes = Data("remi-image-installation-v1:\(pending.installation)\n".utf8)
+                _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            }
+            #else
             try Data("remi-image-installation-v1:\(pending.installation)\n".utf8).write(to: marker)
             #expect(chmod(marker.path, 0o600) == 0)
+            #endif
             let disk = ImageJournalDisk(lease: lease, secret: pending.secret)
             try disk.initializeIfProvenFresh(ImageRecoveryLedger().encodeJournal(secret: pending.secret))
             try {
@@ -641,5 +730,4 @@ private final class BlockingImageCopy: @unchecked Sendable {
             #expect(try store.load() == pending)
         }
     }
-    #endif
 }

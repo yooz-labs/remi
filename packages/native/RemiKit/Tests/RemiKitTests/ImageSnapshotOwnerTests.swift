@@ -4,9 +4,9 @@ import Foundation
 import Testing
 @testable import RemiKit
 
-#if os(macOS)
-/// Real synthetic files only. iOS data protection, provider lifetimes and the full cleanup
-/// owner are separate gates; these tests do not authorize an image transport.
+/// Real synthetic files only. On iOS, complete file protection and backup exclusion are
+/// applied and verified before writing snapshot bytes; hardware locked-device behavior still
+/// requires owner Release device testing.
 @Suite(.serialized) struct ImageSnapshotOwnerTests {
     private let secret = Data(repeating: 0x41, count: 32)
 
@@ -359,4 +359,3 @@ import Testing
         }
     }
 }
-#endif

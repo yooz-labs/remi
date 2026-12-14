@@ -27,12 +27,12 @@ final class ImageJournalDisk {
 
     func load() throws -> Data {
         try lease.synchronized {
-            try Self.requireSupportedProtection()
+            try requireSupportedProtection()
             guard !retired else { throw Failure.unavailable }
             retired = true
             let result = try lease.withVerifiedDirectory { directory in
                 try Self.refuseOrphans(directory: directory)
-                let record = try Self.read(directory: directory)
+                let record = try read(directory: directory)
                 try authenticate(record.bytes)
                 return record.bytes
             }
@@ -45,19 +45,30 @@ final class ImageJournalDisk {
     /// entry in place, so a partial initialization cannot be silently interpreted as fresh.
     func initializeIfProvenFresh(_ bytes: Data) throws {
         try lease.synchronized {
-            try Self.requireSupportedProtection()
             guard !retired else { throw Failure.unavailable }
             try authenticate(bytes)
             retired = true
             try lease.withVerifiedDirectory { directory in
                 try Self.refuseOrphans(directory: directory)
+                #if os(iOS)
+                do { try ImageFileProtection.prepareRoot(lease: lease) }
+                catch { throw Failure.unavailable }
+                #endif
                 let fd = openat(directory, Self.name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
                 guard fd >= 0 else { throw Failure.unavailable }
                 defer { close(fd) }
+                #if os(iOS)
+                do { try ImageFileProtection.apply(lease: lease, directory: directory, name: Self.name, descriptor: fd) }
+                catch { throw Failure.unavailable }
+                #endif
                 try Self.write(bytes, to: fd)
                 guard Self.sameEntry(directory: directory, name: Self.name, fd: fd), fsync(directory) == 0 else {
                     throw Failure.unavailable
                 }
+                #if os(iOS)
+                do { try ImageFileProtection.verify(lease: lease, directory: directory, name: Self.name, descriptor: fd) }
+                catch { throw Failure.unavailable }
+                #endif
             }
             retired = false
         }
@@ -69,7 +80,7 @@ final class ImageJournalDisk {
     /// the lease, not an arbitrary project path.
     func replace(expected: Data, with bytes: Data) throws {
         try lease.synchronized {
-            try Self.requireSupportedProtection()
+            try requireSupportedProtection()
             guard !retired else { throw Failure.unavailable }
             try authenticate(expected)
             try authenticate(bytes)
@@ -77,7 +88,7 @@ final class ImageJournalDisk {
             do {
                 try lease.withVerifiedDirectory { directory in
                     try Self.refuseOrphans(directory: directory)
-                    let current = try Self.read(directory: directory)
+                    let current = try read(directory: directory)
                     try authenticate(current.bytes)
                     guard current.bytes == expected else { throw Failure.stale }
                     let temporary = ".image-journal-\(UUID().uuidString.lowercased())"
@@ -91,6 +102,10 @@ final class ImageJournalDisk {
                         }
                         close(fd)
                     }
+                    #if os(iOS)
+                    do { try ImageFileProtection.apply(lease: lease, directory: directory, name: temporary, descriptor: fd) }
+                    catch { throw Failure.unavailable }
+                    #endif
                     try Self.write(bytes, to: fd)
                     guard Self.sameEntry(directory: directory, name: temporary, fd: fd),
                           Self.sameIdentity(directory: directory, name: Self.name, identity: current.identity) else {
@@ -101,6 +116,12 @@ final class ImageJournalDisk {
                     guard fsync(directory) == 0, Self.sameEntry(directory: directory, name: Self.name, fd: fd) else {
                         throw Failure.unavailable
                     }
+                    #if os(iOS)
+                    do {
+                        try ImageFileProtection.refreshAfterRename(
+                            lease: lease, directory: directory, name: Self.name, descriptor: fd)
+                    } catch { throw Failure.unavailable }
+                    #endif
                 }
             } catch Failure.stale {
                 retired = false
@@ -116,11 +137,12 @@ final class ImageJournalDisk {
         catch { throw Failure.invalid }
     }
 
-    /// iOS remains closed until the owner applies complete protection and requests backup
-    /// exclusion for each generation. The exclusion flag is not a guarantee of no backup.
-    private static func requireSupportedProtection() throws {
+    /// On iOS, verify that the private transfer root carries complete protection and backup
+    /// exclusion before reading or replacing the journal (#1313).
+    private func requireSupportedProtection() throws {
         #if os(iOS)
-        throw Failure.unavailable
+        do { try ImageFileProtection.verifyRootProtection(lease: lease) }
+        catch { throw Failure.unavailable }
         #endif
     }
 
@@ -154,12 +176,16 @@ final class ImageJournalDisk {
         }
     }
 
-    private static func read(directory: Int32) throws -> ReadResult {
-        let fd = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+    private func read(directory: Int32) throws -> ReadResult {
+        let fd = openat(directory, Self.name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { throw Failure.unavailable }
         defer { close(fd) }
+        #if os(iOS)
+        do { try ImageFileProtection.verify(lease: lease, directory: directory, name: Self.name, descriptor: fd) }
+        catch { throw Failure.unavailable }
+        #endif
         var initial = stat()
-        guard fstat(fd, &initial) == 0, validFile(initial), initial.st_size > 0, initial.st_size <= limit else {
+        guard fstat(fd, &initial) == 0, Self.validFile(initial), initial.st_size > 0, initial.st_size <= Self.limit else {
             throw Failure.invalid
         }
         var bytes = Data()
@@ -171,12 +197,12 @@ final class ImageJournalDisk {
                 throw Failure.unavailable
             }
             if count == 0 { break }
-            guard bytes.count + count <= limit else { throw Failure.invalid }
+            guard bytes.count + count <= Self.limit else { throw Failure.invalid }
             bytes.append(contentsOf: buffer.prefix(count))
         }
         var final = stat()
-        guard fstat(fd, &final) == 0, validFile(final), final.st_size == initial.st_size,
-              bytes.count == initial.st_size, sameEntry(directory: directory, name: name, fd: fd) else {
+        guard fstat(fd, &final) == 0, Self.validFile(final), final.st_size == initial.st_size,
+              bytes.count == initial.st_size, Self.sameEntry(directory: directory, name: Self.name, fd: fd) else {
             throw Failure.invalid
         }
         return ReadResult(bytes: bytes, identity: final)

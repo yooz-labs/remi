@@ -64,4 +64,40 @@ enum ImageSnapshotCopy {
               (output.st_mode & 0o7777) == 0o600, output.st_size == total else { throw Failure.io }
         return Result(byteCount: total, digest: Data(hash.finalize()))
     }
+
+    /// Bounded write of already-normalized in-memory image bytes to an owned protected descriptor.
+    static func capture(data: Data, destination: Int32, cancelled: () -> Bool = { false }) throws -> Result {
+        var output = stat()
+        guard fstat(destination, &output) == 0,
+              (output.st_mode & S_IFMT) == S_IFREG,
+              output.st_uid == geteuid(), output.st_nlink == 1, (output.st_mode & 0o7777) == 0o600,
+              output.st_size == 0, lseek(destination, 0, SEEK_CUR) == 0 else {
+            throw Failure.invalidFile
+        }
+        guard !data.isEmpty else { throw Failure.invalidFile }
+        guard data.count <= ImageStagingLimits.imageBytes else { throw Failure.tooLarge }
+        var hash = SHA256()
+        var offset = 0
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { throw Failure.io }
+            while offset < data.count {
+                guard !cancelled() else { throw Failure.cancelled }
+                let chunkSize = min(ImageStagingLimits.chunkBytes, data.count - offset)
+                var writtenInChunk = 0
+                while writtenInChunk < chunkSize {
+                    let written = Darwin.write(destination, base.advanced(by: offset + writtenInChunk), chunkSize - writtenInChunk)
+                    if written < 0, errno == EINTR { continue }
+                    guard written > 0 else { throw Failure.io }
+                    writtenInChunk += written
+                }
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: chunkSize))
+                offset += chunkSize
+            }
+        }
+        guard !cancelled() else { throw Failure.cancelled }
+        guard fsync(destination) == 0, fstat(destination, &output) == 0,
+              (output.st_mode & S_IFMT) == S_IFREG, output.st_uid == geteuid(), output.st_nlink == 1,
+              (output.st_mode & 0o7777) == 0o600, output.st_size == data.count else { throw Failure.io }
+        return Result(byteCount: data.count, digest: Data(hash.finalize()))
+    }
 }

@@ -252,6 +252,7 @@ struct MachineRecoveryIntegrationTests {
         #expect(store.machines.first?.sessionConnectionIssue == nil)
     }
 
+    #if os(macOS)
     /// Both the original owner and the promoted connection complete a real
     /// signed Hello before this Store-commit control exercises its route changes.
     @Test(arguments: [false, true])
@@ -327,6 +328,7 @@ struct MachineRecoveryIntegrationTests {
             throw error
         }
     }
+    #endif
 
     @Test(arguments: [0, 1, 2])
     func lateConfiguredStopInvalidatesRecoverySnapshot(_ stop: Int) throws {

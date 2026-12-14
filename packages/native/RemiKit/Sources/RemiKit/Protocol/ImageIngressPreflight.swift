@@ -1,16 +1,54 @@
 import Foundation
 
-/// Classifies oversized inbound envelopes before the general JSON decoder (#1313).
-/// Small frames still reach the existing decoder. The connection does not yet dispatch image
-/// replies to the strict image codec; that remains a prerequisite for the transfer owner.
-/// A large image frame, or a large frame whose top-level type cannot be identified safely,
-/// is refused. The scanner does not build a JSON object; Data may materialize a contiguous view.
+/// Classifies inbound envelopes before the general JSON decoder (#1313).
+/// Oversized image frames (> 65,536 bytes), oversized pane frames (> 65,536 bytes), and large
+/// frames whose top-level type cannot be identified safely are refused before copying or
+/// structured decoding. Small image frames are also identified here so `RemiConnection` routes
+/// them directly to the strict image codec without passing them through `JSONDecoder`.
 enum ImageIngressPreflight {
+    enum InboundClass: Equatable {
+        case image(type: String)
+        case other
+    }
+
     static let imageTypePrefixes = ["image_upload_", "image_insert_"]
+    static let paneTypePrefixes = ["session_terminal_", "file_fetch_"]
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
+    private static let maxTypeCaptureBytes = 64
 
     static func isImageType(_ type: String) -> Bool {
         imageTypePrefixes.contains { type.hasPrefix($0) }
+    }
+
+    static func isPaneType(_ type: String) -> Bool {
+        paneTypePrefixes.contains { type.hasPrefix($0) }
+    }
+
+    /// Classifies an inbound frame without building a JSON object or allocating image fields (#1313).
+    /// - Frames > 65,536 bytes: refuses image families (`oversize`), pane families (`invalid("pane_oversize")`),
+    ///   and malformed/duplicate-type envelopes (`malformedJSON`). Valid ordinary frames return `.other`.
+    /// - Frames <= 65,536 bytes: identifies `image_upload_*` / `image_insert_*` directly so they bypass
+    ///   `JSONDecoder` and enter the strict image codec directly.
+    static func classifyInbound(_ data: Data) throws -> InboundClass {
+        if data.count > ImageStagingLimits.frameBytes {
+            try data.withUnsafeBytes { bytes in
+                var scanner = FrameTypeScanner(bytes: bytes)
+                try scanner.scanOversized()
+            }
+            return .other
+        }
+        return try data.withUnsafeBytes { bytes in
+            var scanner = FrameTypeScanner(bytes: bytes)
+            do {
+                return try scanner.scanSmallInbound()
+            } catch WireFrameError.malformedJSON where scanner.sawImageType {
+                throw WireFrameError.malformedJSON
+            } catch {
+                // Small malformed non-image frames proceed to the existing decoder so their
+                // established error mapping stays unchanged.
+                return .other
+            }
+        }
     }
 
     /// Refuses oversized image envelopes before the general decoder sees their fields (#1313).
@@ -39,6 +77,7 @@ enum ImageIngressPreflight {
 
         let bytes: UnsafeRawBufferPointer
         var index = 0
+        var sawImageType = false
 
         /// Only the first few ASCII bytes matter for either key or type comparison.
         private struct ShortString {
@@ -74,6 +113,109 @@ enum ImageIngressPreflight {
                     whitespace()
                     guard foundType, index == bytes.count else { throw WireFrameError.malformedJSON }
                     return
+                }
+                try take(0x2c) // ,
+                whitespace()
+            }
+        }
+
+        mutating func scanOversized() throws {
+            let prefixLimit = max(
+                ImageIngressPreflight.imageTypePrefixLimit,
+                ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0
+            )
+            whitespace()
+            try take(0x7b) // {
+            whitespace()
+            guard peek != 0x7d else { throw WireFrameError.malformedJSON }
+            var foundType = false
+            while true {
+                let key = try string(limit: Self.typeKey.count)
+                whitespace()
+                try take(0x3a) // :
+                whitespace()
+                if key.prefixIsASCII, key.length == Self.typeKey.count, key.prefix == Self.typeKey {
+                    guard !foundType else { throw WireFrameError.malformedJSON }
+                    foundType = true
+                    let type = try string(limit: prefixLimit)
+                    if type.prefixIsASCII {
+                        let text = String(decoding: type.prefix, as: UTF8.self)
+                        if ImageIngressPreflight.isImageType(text) {
+                            throw WireFrameError.oversize
+                        }
+                        if ImageIngressPreflight.isPaneType(text) {
+                            throw WireFrameError.invalid("pane_oversize")
+                        }
+                    }
+                } else {
+                    try skipValue()
+                }
+                whitespace()
+                if peek == 0x7d {
+                    index += 1
+                    whitespace()
+                    guard foundType, index == bytes.count else { throw WireFrameError.malformedJSON }
+                    return
+                }
+                try take(0x2c) // ,
+                whitespace()
+            }
+        }
+
+        mutating func scanSmallInbound() throws -> ImageIngressPreflight.InboundClass {
+            whitespace()
+            guard peek == 0x7b else { return .other }
+            index += 1
+            whitespace()
+            if peek == 0x7d { return .other }
+            var foundType = false
+            var matchedImageType: String?
+            while true {
+                let key = try string(limit: Self.typeKey.count)
+                whitespace()
+                try take(0x3a) // :
+                whitespace()
+                if key.prefixIsASCII, key.length == Self.typeKey.count, key.prefix == Self.typeKey {
+                    guard !foundType else {
+                        // Duplicate top-level type: if either was an image type, fail closed.
+                        if matchedImageType != nil {
+                            sawImageType = true
+                            throw WireFrameError.malformedJSON
+                        }
+                        let duplicate = try string(limit: ImageIngressPreflight.maxTypeCaptureBytes)
+                        if duplicate.prefixIsASCII,
+                           ImageIngressPreflight.isImageType(String(decoding: duplicate.prefix, as: UTF8.self)) {
+                            sawImageType = true
+                            throw WireFrameError.malformedJSON
+                        }
+                        return .other
+                    }
+                    foundType = true
+                    if peek == 0x22 {
+                        let type = try string(limit: ImageIngressPreflight.maxTypeCaptureBytes)
+                        if type.prefixIsASCII {
+                            let text = String(decoding: type.prefix, as: UTF8.self)
+                            if ImageIngressPreflight.isImageType(text) {
+                                sawImageType = true
+                                matchedImageType = text
+                            }
+                        }
+                    } else {
+                        try skipValue()
+                    }
+                } else {
+                    try skipValue()
+                }
+                whitespace()
+                if peek == 0x7d {
+                    index += 1
+                    whitespace()
+                    guard index == bytes.count else {
+                        if matchedImageType != nil { throw WireFrameError.malformedJSON }
+                        return .other
+                    }
+                    if let matchedImageType { return .image(type: matchedImageType) }
+                    return .other
                 }
                 try take(0x2c) // ,
                 whitespace()
