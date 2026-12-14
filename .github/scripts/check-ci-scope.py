@@ -1520,6 +1520,10 @@ def isolated_test_controls():
             )
             bodies = {path: actual("show", f"{source_head}:{path}") for path in inputs}
             updates = [(path, bodies[path] + b"\n// owned isolated modification\n", "100644") for path in inputs]
+            runner = "scripts/ci/run-bun-test-batches.ts"
+            previous_runner = actual("cat-file", "blob", "7660a13989f02ed3e69ccafa683cad19d84845fa")
+            previous_base = tree(source_head, [(runner, previous_runner, "100644")])
+            check(previous_base, tree(previous_base, [updates[0]]), "previous reviewed runner", True)
             comments = {path: pin for producer in inputs
                         for path, pin in module["ISOLATED_TEST_INPUTS"][producer].items()}
             for update in updates:
@@ -1819,7 +1823,7 @@ def isolated_family_controls():
                          "packages/daemon/tests/cli/unknown.test.ts", "scripts/owned-proof-clock.ts"):
                 content = body(base, path) if path not in (
                     "packages/daemon/tests/helpers/unknown.ts", "packages/daemon/tests/cli/unknown.test.ts",
-                    "scripts/owned-proof-clock.ts") else b""
+                    "scripts/owned-proof-clock.ts", "scripts/ci/run-bun-test-batches.ts") else b""
                 changed = tree(base, [(path, content + b"\n// browser-link-service-fixture literal reader\n", "100644")])
                 check(changed, tree(changed, updates), ("preexisting runner/config/source reference", path))
                 check(base, tree(base, [*updates, (path, content + b"\n", "100644")]),
@@ -2176,7 +2180,8 @@ def source_reader_controls():
                 bad = tree(corrected, removals=(path,))
                 check(bad, tree(bad, updates), ("immutable dependency missing", path))
             for path in module["ISOLATED_TEST_RUNNERS"]:
-                bad = tree(corrected, [(path, body(corrected, path) + b"\n// changed runner\n", "100644")])
+                content = b"" if path == "scripts/ci/run-bun-test-batches.ts" else body(corrected, path)
+                bad = tree(corrected, [(path, content + b"\n// changed runner\n", "100644")])
                 check(bad, tree(bad, updates), ("pre-existing runner drift", path))
             for path in ("packages/daemon/src/cli.ts", "packages/shared/src/owned.ts",
                          "packages/signaling/src/owned.ts", "packages/web/src/owned.ts",
