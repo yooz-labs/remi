@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   scope:
+    timeout-minutes: 30
     name: Relay Scope
     if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'relay-soak' }}
     runs-on: ubuntu-latest
