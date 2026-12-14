@@ -158,52 +158,65 @@ describe('createTranscriptHandlers', () => {
   });
 
   test('sends NOT_FOUND when the session id has no transcript and no active watcher', async () => {
-    makeHandlers().onTranscriptLoadRequest(CID, 'bogus0-0000-0000-0000-000000000000', REQ);
+    const missingId = 'bogus0-0000-0000-0000-000000000000';
+    makeHandlers().onTranscriptLoadRequest(CID, missingId, REQ);
 
     // Synchronous early-return path; no microtasks needed.
     expect(sendCalls).toHaveLength(1);
-    const msg = sendCalls[0]?.message as { type: string; code?: string };
+    const msg = sendCalls[0]?.message as {
+      type: string;
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+    };
     expect(msg.type).toBe('error');
     expect(msg.code).toBe('NOT_FOUND');
+    expect(msg.message).toBe("This session's history is not available yet.");
+    expect(msg.message).not.toContain(missingId);
+    expect(msg.details).toEqual({ sessionId: missingId });
   });
 
   test('NOT_FOUND redirects to the daemon current session (#499)', async () => {
     // A stale request must not dead-end: the error carries the current session
     // so the client can re-bind + re-fetch instead of getting stuck.
+    const requestedId = 'd8f1613d-15a3-4f16-94e2-667b740d5fd0';
     const current: CurrentOwnedSession = {
       sessionId: 'cccccccc-0000-0000-0000-000000000000' as UUID,
       claudeSessionId: '22222222-2222-2222-2222-222222222222' as UUID,
       transcriptPath: '/p/22222222-2222-2222-2222-222222222222.jsonl',
       identity: identityFromClaudeId('22222222-2222-2222-2222-222222222222'),
     };
-    makeHandlers(() => current).onTranscriptLoadRequest(
-      CID,
-      'd8f1613d-15a3-4f16-94e2-667b740d5fd0',
-      REQ,
-    );
+    makeHandlers(() => current).onTranscriptLoadRequest(CID, requestedId, REQ);
 
     expect(sendCalls).toHaveLength(1);
     const msg = sendCalls[0]?.message as {
       code?: string;
+      message?: string;
       details?: Record<string, unknown>;
     };
     expect(msg.code).toBe('NOT_FOUND');
+    expect(msg.message).toBe("This session's history is not available yet.");
+    expect(msg.message).not.toContain(requestedId);
     expect(msg.details).toEqual({
+      sessionId: requestedId,
       currentSessionId: current.sessionId,
       currentClaudeSessionId: current.claudeSessionId,
       currentTranscriptPath: current.transcriptPath,
     });
   });
 
-  test('NOT_FOUND details omitted when the daemon has no owned session', async () => {
-    makeHandlers(() => null).onTranscriptLoadRequest(
-      CID,
-      'bogus0-0000-0000-0000-000000000000',
-      REQ,
-    );
-    const msg = sendCalls[0]?.message as { code?: string; details?: unknown };
+  test('NOT_FOUND carries sessionId in details and omits redirect fields when the daemon has no owned session', async () => {
+    const requestedId = 'bogus0-0000-0000-0000-000000000000';
+    makeHandlers(() => null).onTranscriptLoadRequest(CID, requestedId, REQ);
+    const msg = sendCalls[0]?.message as {
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+    };
     expect(msg.code).toBe('NOT_FOUND');
-    expect(msg.details).toBeUndefined();
+    expect(msg.message).toBe("This session's history is not available yet.");
+    expect(msg.message).not.toContain(requestedId);
+    expect(msg.details).toEqual({ sessionId: requestedId });
   });
 
   test('resolves a subagent view by agentId and loads its transcript (#499 phase 3)', async () => {
@@ -251,9 +264,17 @@ describe('createTranscriptHandlers', () => {
 
     // Synchronous early-return; no microtasks.
     expect(sendCalls).toHaveLength(1);
-    const msg = sendCalls[0]?.message as { type: string; code?: string };
+    const msg = sendCalls[0]?.message as {
+      type: string;
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+    };
     expect(msg.type).toBe('error');
     expect(msg.code).toBe('NOT_FOUND');
+    expect(msg.message).toBe("This session's history is not available yet.");
+    expect(msg.message).not.toContain(agentId);
+    expect(msg.details).toEqual({ sessionId: agentId });
     expect(sendCalls.some((c) => c.message.type === 'transcript_load_complete')).toBe(false);
   });
 

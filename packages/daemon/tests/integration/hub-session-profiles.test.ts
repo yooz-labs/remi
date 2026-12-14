@@ -245,11 +245,13 @@ test('hub lists selectable profiles, starts work and conceals a hidden session',
     const unknownLoad = await ask(createTranscriptLoadRequest(unknown), 'error');
     expect(hiddenLoad).toMatchObject({
       code: 'NOT_FOUND',
-      message: `Transcript for session ${secretId} not found`,
+      message: "This session's history is not available yet.",
+      details: { sessionId: secretId },
     });
     expect(unknownLoad).toMatchObject({
       code: 'NOT_FOUND',
-      message: `Transcript for session ${unknown} not found`,
+      message: "This session's history is not available yet.",
+      details: { sessionId: unknown },
     });
     const hiddenResume = await ask(createResumeSessionRequest(secretId), 'resume_session_response');
     const unknownResume = await ask(createResumeSessionRequest(unknown), 'resume_session_response');

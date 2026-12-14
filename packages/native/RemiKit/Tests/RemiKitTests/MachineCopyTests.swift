@@ -26,4 +26,61 @@ struct MachineCopyTests {
         #expect(!MachineStore.isExpectedClosure(try error("AUTH_REQUIRED")))
         #expect(!MachineStore.isExpectedClosure(try error("INTERNAL")))
     }
+
+    @Test func notFoundErrorMapsToHumanCopyWithoutExposingSessionID() throws {
+        let sessionID = "11111111-1111-1111-1111-111111111111"
+        let raw = ErrorMessage(
+            type: "error",
+            id: "err-1",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Transcript for session \(sessionID) not found",
+            details: ["sessionId": .string(sessionID)]
+        )
+        let mapped = MachineStore.displayError(raw)
+        #expect(mapped.code == "NOT_FOUND")
+        #expect(mapped.message == "This session's history is not available yet.")
+        #expect(!mapped.message.contains(sessionID))
+        #expect(mapped.details?["sessionId"] == .string(sessionID))
+
+        let subagent = ErrorMessage(
+            type: "error",
+            id: "err-subagent",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Subagent transcript not ready: abc123",
+            details: nil
+        )
+        #expect(MachineStore.displayError(subagent).message == "This session's history is not available yet.")
+
+        let redirect = ErrorMessage(
+            type: "error",
+            id: "err-redirect",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Custom text",
+            details: ["currentSessionId": .string(sessionID)]
+        )
+        #expect(MachineStore.displayError(redirect).message == "This session's history is not available yet.")
+
+        let bulletExpand = ErrorMessage(
+            type: "error",
+            id: "err-bullet",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "NOT_FOUND",
+            message: "Session \(sessionID) not found",
+            details: nil
+        )
+        #expect(MachineStore.displayError(bulletExpand) == bulletExpand)
+
+        let other = ErrorMessage(
+            type: "error",
+            id: "err-2",
+            timestamp: "2026-12-13T00:00:00Z",
+            code: "LOAD_FAILED",
+            message: "Failed to load transcript: EACCES",
+            details: nil
+        )
+        #expect(MachineStore.displayError(other) == other)
+    }
 }
