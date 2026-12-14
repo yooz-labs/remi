@@ -1282,7 +1282,12 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           }),
         );
       }
-    } else peer.connection?.handleMessage(serialize(message));
+    } else {
+      if (message.type === 'hello' && peer.connection?.connectionState === 'connecting') {
+        peer.proxy?.setClientCapabilities(message.clientCapabilities);
+      }
+      peer.connection?.handleMessage(serialize(message));
+    }
   }
   private async routeNativeAnswer(peer: Peer, message: NativeAnswerMessage): Promise<void> {
     const machine = this.machine;
