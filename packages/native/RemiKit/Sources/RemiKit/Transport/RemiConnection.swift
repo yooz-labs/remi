@@ -296,6 +296,8 @@ public actor RemiConnection {
     private var relayAdmittedAt: ContinuousClock.Instant?
     private var chatSocketID: UUID?
     private var chatSocketAuthenticated = false
+    private var relayChatAcceptanceSessions: Set<Data> = []
+    private var relayKillRequests: [String: Data] = [:]
     /// Absolute bounded direct WebSocket receive limit (#1313): preserves valid ordinary
     /// transcript frames while bounding direct transport buffering before any frame decoding.
     /// Image and pane frames remain separately capped at `ImageStagingLimits.frameBytes` (65,536 B).
@@ -659,6 +661,27 @@ public actor RemiConnection {
 
     /// A local socket identity, never a wire field or an authorization grant (#1710).
     func chatOrigin() -> UUID? { applicationAdmitted ? chatSocketID : nil }
+
+    func chatOrigin(for sessionID: String) -> (socket: UUID, relayAwaitsAcceptance: Bool)? {
+        guard let socket = chatOrigin() else { return nil }
+        return (socket, relayChatAcceptanceSessions.contains(Data(sessionID.utf8)))
+    }
+
+    func sendKillSession(_ request: KillSessionRequestMessage) async throws {
+        guard configuration.relayPin != nil else {
+            try await send(request)
+            return
+        }
+        guard let origin = chatOrigin() else { throw RelayFailure.closed }
+        relayKillRequests[request.id] = Data(request.sessionId.utf8)
+        do {
+            try await deliver(try encoder.encode(request), validateBeforeSend: nil,
+                              chatAttempt: ChatAttempt(origin: origin))
+        } catch {
+            if chatSocketID == origin { relayKillRequests[request.id] = nil }
+            throw error
+        }
+    }
 
     /// Revocable permit carried by an image-draft `user_input` Send all the way to the final
     /// synchronous socket-write boundary (#1313).
@@ -1500,6 +1523,8 @@ public actor RemiConnection {
             let authority = configuration.relayPin.flatMap { try? RelayCrypto.unb64($0.machinePublicKey) }
                 ?? authenticatedServerPublicKey
             if configuration.relayPin == nil { _ = directParentHelloFence.observeHello(authority) }
+            relayChatAcceptanceSessions.removeAll()
+            relayKillRequests.removeAll()
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
             imageChildHello = message
@@ -1521,6 +1546,13 @@ public actor RemiConnection {
         case "session_list_response":
             let message = try decoder.decode(SessionListResponse.self, from: data)
             guard acceptMachineIdentity(descriptor: message.machine, sessions: message.sessions) else { return }
+            if configuration.relayPin != nil, chatSocketAuthenticated {
+                relayChatAcceptanceSessions = Set(message.sessions.compactMap { session in
+                    guard session.chatAcceptance == true, session.source == "daemon",
+                          session.canAttach == true else { return nil }
+                    return Data(session.sessionId.utf8)
+                })
+            }
             eventHandler(.sessions(message))
         case "image_upload_accepted", "image_upload_chunk_ack", "image_upload_result",
             "image_upload_cancel_result", "image_upload_refused", "image_insert_result":
@@ -1556,9 +1588,11 @@ public actor RemiConnection {
                 try decoder.decode(ResumeSessionResponseMessage.self, from: data)
             ))
         case "kill_session_response":
-            eventHandler(.killSessionResponse(
-                try decoder.decode(KillSessionResponseMessage.self, from: data)
-            ))
+            let response = try decoder.decode(KillSessionResponseMessage.self, from: data)
+            if let sessionID = relayKillRequests.removeValue(forKey: response.requestId), response.success {
+                relayChatAcceptanceSessions.remove(sessionID)
+            }
+            eventHandler(.killSessionResponse(response))
         case "session_update":
             eventHandler(.sessionUpdate(try decoder.decode(SessionUpdateMessage.self, from: data)))
         case "remi_status":
@@ -1573,6 +1607,13 @@ public actor RemiConnection {
                 return
             }
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            if configuration.relayPin != nil, chatSocketAuthenticated, message.code == "SESSION_NOT_FOUND",
+               case .string(let sessionID)? = message.details?["sessionId"] {
+                relayChatAcceptanceSessions.remove(Data(sessionID.utf8))
+            }
+            if case .string(let requestID)? = message.details?["requestId"] {
+                relayKillRequests[requestID] = nil
+            }
             eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
         case "user_input_result":
             let result = try decoder.decode(UserInputResultMessage.self, from: data)
@@ -1694,6 +1735,8 @@ public actor RemiConnection {
     private func retireChatOrigin() {
         chatSocketID = nil
         chatSocketAuthenticated = false
+        relayChatAcceptanceSessions.removeAll()
+        relayKillRequests.removeAll()
         imageChildHello = nil
         imageBeginOperation = nil
         wakeImageProgressWaiters()

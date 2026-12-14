@@ -1,10 +1,3 @@
-/**
- * A chat acceptance reaches only the relay peer that asked for it (#1818). Real Worker, HubRelay,
- * ChildProxy and an actual child WebSocket adapter. The peer's own hello lists `chat_acceptance`;
- * the ChildProxy carries that list to the child in the hello it makes for it, and the child's
- * tracker records and sends a result only for a connection that listed it. A peer whose hello does
- * not (an older client, or an older hub's proxy, which carries nothing) gets nothing.
- */
 import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,70 +5,18 @@ import { join } from 'node:path';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
   createHello,
-  createIdentity,
+  createSessionListRequest,
+  createSessionUpdate,
   createUserInput,
-  createUserInputResult,
   generateId,
-  unlockIdentity,
+  relayV2,
 } from '@remi/shared';
-import { ChatAcceptanceTracker } from '../../src/cli/handlers/chat-acceptance.ts';
+import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from '../../src/cli/capabilities.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { ChildProxy, childHello } from '../../src/remote/child-proxy.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { relayBrowserFixture } from '../helpers/browser-link-service-fixture.ts';
-
-test('only the relay peer whose hello lists chat_acceptance gets a result, through the child proxy', async () => {
-  const other = await unlockIdentity(await createIdentity());
-  const f = await relayBrowserFixture([other]);
-  try {
-    const asking = await f.connect();
-    const silent = await f.connect(other);
-    await asking.send(
-      createHello('owned', 'T4', {
-        resumeSessionId: f.sessionId,
-        clientCapabilities: [CHAT_ACCEPTANCE_CAPABILITY],
-      }),
-    );
-    await silent.send(createHello('owned', 'T4', { resumeSessionId: f.sessionId }));
-    expect((await asking.next()).type).toBe('hello_ack');
-    expect((await silent.next()).type).toBe('hello_ack');
-
-    // What the child learned from each proxy's hello, read from its real connections.
-    const attached = [...(f.registry.getSession(f.sessionId)?.attachedConnections ?? [])];
-    const listed = (id: string) =>
-      f.adapter.getDirectConnection(id)?.connectionClientCapabilities ?? [];
-    const askingId = attached.find((id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY));
-    const silentIds = attached.filter((id) => listed(id).length === 0);
-    if (!askingId) throw new Error('the child never learned what the peer asked for');
-    expect(silentIds.length).toBeGreaterThanOrEqual(1);
-
-    const tracker = new ChatAcceptanceTracker({
-      send: (connectionId, message) => f.adapter.sendRaw(connectionId, message),
-      canReceive: (id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY),
-    });
-    const messageId = generateId();
-    expect(tracker.record(f.sessionId, messageId, 'hello', askingId, tracker.sentTime())).toBe(
-      true,
-    );
-    for (const id of silentIds) {
-      expect(tracker.record(f.sessionId, generateId(), 'hello', id, tracker.sentTime())).toBe(
-        false,
-      );
-    }
-    expect(tracker.promptSubmitted(f.sessionId, 'hello')).toBe(true);
-
-    const result = await asking.next();
-    expect(result).toMatchObject({
-      type: 'user_input_result',
-      sessionId: f.sessionId,
-      messageId,
-      outcome: 'accepted',
-    });
-    expect(await silent.socket.quiet(150)).toBe(true);
-  } finally {
-    await f.close();
-  }
-}, 30000);
+import { relayChatAcceptanceFixture } from '../helpers/relay-chat-acceptance-fixture.ts';
 
 test('a verified child frame of an unregistered type is dropped; a malformed registered frame still closes the child', async () => {
   const lines: string[] = [];
@@ -108,9 +49,9 @@ test('a verified child frame of an unregistered type is dropped; a malformed reg
     });
     for (let n = 0; n < 5; n++) send(future('a_future_message'));
     send(future('another_future_message'));
-    const result = createUserInputResult(f.sessionId, generateId());
+    const result = createSessionUpdate(f.sessionId, 'idle');
     expect(send(result)).toBe(true);
-    expect(await peer.next()).toMatchObject({ type: 'user_input_result', id: result.id });
+    expect(await peer.next()).toMatchObject({ type: 'session_update', id: result.id });
     expect(peer.socket.isClosed).toBe(false);
     expect(f.relay.connectionCount).toBe(1);
     const dropped = lines.filter((line) => line.includes('dropped child frames of unknown type'));
@@ -133,136 +74,111 @@ test('a verified child frame of an unregistered type is dropped; a malformed reg
   }
 }, 30000);
 
-test('only a sessionless relay peer whose machine hello lists chat_acceptance gets user_input_result from a child (#1838)', async () => {
-  const other = await unlockIdentity(await createIdentity());
-  const third = await unlockIdentity(await createIdentity());
-  const f = await relayBrowserFixture([other, third]);
+test('a sessionless relay census advertises acceptance only for its opted-in capable child (#1893)', async () => {
+  const [senderKey, observerKey, legacyKey] = await Promise.all([
+    relayV2.generateIdentity(),
+    relayV2.generateIdentity(),
+    relayV2.generateIdentity(),
+  ]);
+  const keys = [senderKey, observerKey, legacyKey].map(({ signer }) =>
+    Buffer.from(signer.publicKey).toString('base64'),
+  );
+  const f = await relayChatAcceptanceFixture(keys, true);
   try {
-    // connect() sends createHello('owned-machine', 'T4') with no resumeSessionId and no capabilities.
-    const asking = await f.connect();
-    const silent = await f.connect(other);
+    const { capable, codex, hookless } = f;
+    if (!codex || !hookless) throw new Error('Mixed children missing');
+    const [capableAck, codexAck, hooklessAck] = await Promise.all([
+      f.childHello(capable),
+      f.childHello(codex),
+      f.childHello(hookless),
+    ]);
+    expect(capableAck).toMatchObject({ sessionId: capable.sessionId, harness: 'claude' });
+    expect(capableAck.capabilities).toContain(CHAT_ACCEPTANCE_CAPABILITY);
+    expect(codexAck).toMatchObject({ sessionId: codex.sessionId, harness: 'codex' });
+    expect(codexAck.capabilities).not.toContain(CHAT_ACCEPTANCE_CAPABILITY);
+    expect(hooklessAck).toMatchObject({ sessionId: hookless.sessionId, harness: 'claude' });
+    expect(hooklessAck.capabilities).not.toContain(CHAT_ACCEPTANCE_CAPABILITY);
 
-    // Connect a third enrolled peer whose initial sessionless machine hello carries chat_acceptance
-    // (the exact hello RemiConnection.swift sends over the relay).
-    const { relayV2, deserialize, serialize } = await import('@remi/shared');
-    const { Socket, admit, clientUrl } = await import('../../../signaling/tests/e2e/endpoints.ts');
-    const signer = await relayV2.signerFromKey(
-      third.privateKey,
-      new Uint8Array(Buffer.from(third.publicKeyRaw, 'base64')),
+    const [sender, observer, legacy] = await Promise.all([
+      f.connect(senderKey.signer, true),
+      f.connect(observerKey.signer, true),
+      f.connect(legacyKey.signer, false),
+    ]);
+    async function census(peer: typeof sender) {
+      const request = createSessionListRequest(false);
+      await peer.send(request);
+      return peer.waitFor('session_list_response', (message) => message.requestId === request.id);
+    }
+    const [list, , legacyList] = await Promise.all([
+      census(sender),
+      census(observer),
+      census(legacy),
+    ]);
+    expect(list.sessions.map((row) => row.sessionId).sort()).toEqual(
+      [capable.sessionId, codex.sessionId, hookless.sessionId].sort(),
     );
-    const socket = await Socket.open(clientUrl(f.worker, Buffer.from(f.rid).toString('hex')));
-    try {
-      await admit(socket, { signer, publicKey: signer.publicKey }, 'client', f.rid);
-      await socket.json();
-      await socket.json();
-      const start = await relayV2.clientStart(
-        {
-          machinePublicKey: f.machinePublicKey,
-          device: signer,
-          mode: 'resume',
-          random: relayV2.systemRandom,
-        },
-        Date.now(),
-      );
-      socket.sendText(start.hello);
-      const auth = await start.onHelloAck(await socket.text(), Date.now());
-      socket.sendText(auth.auth);
-      const channel = await auth.onReady(await socket.text(), Date.now(), {
-        emit: (bytes) => socket.sendBinary(bytes),
-        close: (code) => socket.close(code),
-      });
-      const machineHello = createHello('native-app', 'T4', {
-        clientCapabilities: [CHAT_ACCEPTANCE_CAPABILITY],
-      });
-      await channel.send(new TextEncoder().encode(serialize(machineHello)));
-      for (let i = 0; i < 16; i++) {
-        const bytes = await channel.receive(await socket.binary(3000));
-        if (!bytes) throw new Error('Relay closed before machine hello ack');
-        const msg = deserialize(
-          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
-        );
-        if (msg?.type === 'ack' && msg.ack.messageId === machineHello.id) break;
-      }
+    for (const row of list.sessions) {
+      expect(row).toMatchObject({ source: 'daemon', canAttach: true });
+      if (row.sessionId === capable.sessionId) expect(row.chatAcceptance).toBe(true);
+      else expect(row).not.toHaveProperty('chatAcceptance');
+    }
+    expect(legacyList.sessions).toHaveLength(3);
+    expect(legacyList.sessions.every((row) => !('chatAcceptance' in row))).toBe(true);
 
-      // Now send session-scoped user_input through the relay WITHOUT sending a session-bound hello.
-      const thirdInput = createUserInput(f.sessionId, 'mid-turn message');
-      const silentInput = createUserInput(f.sessionId, 'mid-turn silent');
-      const askingInput = createUserInput(f.sessionId, 'mid-turn asking');
-      await channel.send(new TextEncoder().encode(serialize(thirdInput)));
-      await silent.send(silentInput);
-      await asking.send(askingInput);
+    const input = createUserInput(capable.sessionId, 'owned mid-turn chat');
+    const legacyInput = createUserInput(capable.sessionId, 'owned legacy chat');
+    await sender.send(input);
+    await f.awaitInput(input.content);
+    await legacy.send(legacyInput);
+    await f.awaitInput(legacyInput.content);
+    await f.submitPrompt(input.content);
+    const result = await sender.waitFor('user_input_result');
+    expect(result).toMatchObject({
+      sessionId: capable.sessionId,
+      messageId: input.id,
+      outcome: 'accepted',
+    });
+    await f.submitPrompt(input.content);
+    await f.submitPrompt(legacyInput.content);
+    // A correlated census on each pipe is a barrier for earlier child traffic.
+    await Promise.all([census(sender), census(observer), census(legacy)]);
+    expect(sender.received.filter((msg) => msg.type === 'user_input_result')).toEqual([result]);
+    expect(observer.received.filter((msg) => msg.type === 'user_input_result')).toEqual([]);
+    expect(legacy.received.filter((msg) => msg.type === 'user_input_result')).toEqual([]);
 
-      // Wait until all three child proxy connections are attached to the child daemon.
-      const deadline = Date.now() + 3000;
-      let attached: string[] = [];
-      while (Date.now() < deadline) {
-        attached = [...(f.registry.getSession(f.sessionId)?.attachedConnections ?? [])];
-        if (attached.length >= 3) break;
-        await Bun.sleep(10);
-      }
-      const listed = (id: string) =>
-        f.adapter.getDirectConnection(id)?.connectionClientCapabilities ?? [];
-      const capableIds = attached.filter((id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY));
-      const silentIds = attached.filter((id) => listed(id).length === 0);
-      expect(capableIds).toHaveLength(1);
-      expect(silentIds.length).toBeGreaterThanOrEqual(2);
+    const beforeReplacement = sender.received.length;
+    const replacement = await f.replaceCapable();
+    expect(replacement.sessionId).toBe(capable.sessionId);
+    expect(replacement.pid).not.toBe(capable.pid);
+    expect(replacement.startedAt).not.toBe(capable.startedAt);
+    await sender.waitFor(
+      'session_list_response',
+      (message) => message.sessions.every((row) => row.chatAcceptance !== true),
+      beforeReplacement,
+    );
+    const replacementAck = await f.childHello(replacement);
+    expect(replacementAck.capabilities).not.toContain(CHAT_ACCEPTANCE_CAPABILITY);
+    const refreshed = await census(sender);
+    expect(refreshed.sessions.find((row) => row.sessionId === capable.sessionId)).toMatchObject({
+      harness: 'claude',
+      source: 'daemon',
+      canAttach: true,
+    });
+    expect(refreshed.sessions.every((row) => !('chatAcceptance' in row))).toBe(true);
 
-      const capableId = capableIds[0];
-      if (!capableId) throw new Error('Capable child connection missing');
-      const tracker = new ChatAcceptanceTracker({
-        send: (connectionId, message) => f.adapter.sendRaw(connectionId, message),
-        canReceive: (id) => listed(id).includes(CHAT_ACCEPTANCE_CAPABILITY),
+    for (const peer of [sender, observer, legacy]) {
+      const hellos = peer.received.filter((msg) => msg.type === 'hello_ack');
+      expect(hellos).toHaveLength(1);
+      expect(hellos[0]).toMatchObject({
+        sessionId: null,
+        protocolVersion: 1,
+        capabilities: [...DAEMON_CAPABILITIES, ...HUB_CAPABILITIES],
       });
-      const messageId = generateId();
-      const sentAt = tracker.sentTime();
-      expect(tracker.record(f.sessionId, messageId, 'mid-turn message', capableId, sentAt)).toBe(
-        true,
-      );
-      for (const id of silentIds) {
-        expect(tracker.record(f.sessionId, generateId(), 'mid-turn message', id, sentAt)).toBe(
-          false,
-        );
-      }
-      expect(
-        tracker.queuedCommand(
-          f.sessionId,
-          'mid-turn message',
-          new Date(sentAt + 100).toISOString(),
-          'att-uuid-1',
-        ),
-      ).toBe(true);
-
-      // Capable sessionless relay peer receives user_input_result; silent peers receive nothing beyond their user_input ack.
-      let receivedResult: unknown = null;
-      for (let i = 0; i < 8; i++) {
-        const bytes = await channel.receive(await socket.binary(3000));
-        if (!bytes) break;
-        const msg = deserialize(
-          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
-        );
-        if (msg?.type === 'user_input_result') {
-          receivedResult = msg;
-          break;
-        }
-      }
-      expect(receivedResult).toMatchObject({
-        type: 'user_input_result',
-        sessionId: f.sessionId,
-        messageId,
-        outcome: 'accepted',
-      });
-      // f.connect().next() skips ack frames and throws if nothing else arrives, so confirm no non-ack frame arrived on either silent peer.
-      expect(await asking.next(200).catch((e: Error) => e.message)).toContain('timed out');
-      expect(await silent.next(200).catch((e: Error) => e.message)).toContain('timed out');
-      socket.close();
-      await channel.transportClosed();
-    } finally {
-      socket.close();
     }
   } finally {
     await f.close();
   }
-}, 30000);
+}, 60000);
 
 test('the hub bounds the client capabilities it forwards to a child (#1818)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'remi-child-proxy-caps-'));

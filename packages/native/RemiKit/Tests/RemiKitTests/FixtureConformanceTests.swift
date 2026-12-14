@@ -122,6 +122,15 @@ struct FixtureConformanceTests {
         #expect(list.daemonPorts == [19924, 19925])
     }
 
+    @Test func relayChatAcceptanceDecodesAsAnOptionalSessionField() throws {
+        let list = try JSONDecoder().decode(
+            SessionListResponse.self, from: Self.fixture("session_list_response_chat_acceptance"))
+        #expect(list.sessions.map(\.chatAcceptance) == [true, nil, false])
+        let legacy = try JSONDecoder().decode(
+            SessionListResponse.self, from: Self.fixture("session_list_response"))
+        #expect(legacy.sessions.first?.chatAcceptance == nil)
+    }
+
     @Test func machineFixturesDecodeWithStableIdentity() throws {
         let hello = try JSONDecoder().decode(
             HelloAckMessage.self, from: Self.fixture("hello_ack_machine"))

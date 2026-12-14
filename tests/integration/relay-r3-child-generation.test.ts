@@ -132,7 +132,7 @@ for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as c
       const request = await owned.requests.next(MESSAGE_WAIT_MS);
       const response = createSessionListResponse([], request.message.id);
       request.reply(response);
-      expect(await result).toEqual(response);
+      expect((await result).response).toEqual(response);
       // A duplicate or late issued response must not cause a refresh loop.
       request.reply(response);
       await Bun.sleep(40);
@@ -167,7 +167,7 @@ test('issued child list correlations retain at most 128 recent IDs (#1285)', asy
       }
       const response = createSessionListResponse([], request.message.id);
       request.reply(response);
-      expect(await result).toEqual(response);
+      expect((await result).response).toEqual(response);
     }
     const issued = (owned.proxy as unknown as { issuedLists: Set<string> }).issuedLists;
     expect(issued.size).toBe(128);

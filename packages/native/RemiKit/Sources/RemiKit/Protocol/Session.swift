@@ -28,6 +28,8 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     public let lastMessage: String?
     public let harness: String?
     public let canAttach: Bool?
+    /// This relay census verified chat acceptance on the session's current child connection.
+    public var chatAcceptance: Bool?
     public let wsPort: Int?
     public let claudeSessionId: String?
     public let transcriptPath: String?

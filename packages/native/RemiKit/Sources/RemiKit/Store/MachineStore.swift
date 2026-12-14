@@ -577,12 +577,8 @@ public final class MachineStore {
     /// Tests shorten it.
     public nonisolated static let acceptanceWait: Duration = .seconds(45)
     @ObservationIgnored var outgoingAcceptanceDelay: Duration = MachineStore.acceptanceWait
-    /// The socket generation of each endpoint whose `hello_ack` listed `chat_acceptance`. A
-    /// generation that is no longer current never matches an origin, so nothing is cleared (#1818).
-    /// Known corner: over a relay one endpoint carries every session's connection, a capable
-    /// child's ack and an incapable sibling's share this one flag, so a message to the incapable
-    /// sibling reads "Sending to agent" for `acceptanceWait` and then shows the uncertain warning.
-    /// That is the cost of the flag being per endpoint, not per session; it never claims acceptance.
+    /// The socket generation of each direct endpoint whose `hello_ack` listed `chat_acceptance`. A
+    /// generation that is no longer current never matches an origin (#1818).
     @ObservationIgnored private var chatAcceptanceGenerations: [MachineEndpoint: UUID] = [:]
     /// The user transcript entries each session's client has received, in arrival order, for matching
     /// an accepted message to its own entry (#1818). Bounded; display reconciliation only.
@@ -2553,7 +2549,7 @@ public final class MachineStore {
     public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
         guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
-              let connection = connections[endpoint], let socket = await connection.chatOrigin(),
+              let connection = connections[endpoint], let chat = await connection.chatOrigin(for: sessionId),
               connectionGenerations[endpoint] == generation, connections[endpoint] === connection,
               routeBySession[key] == endpoint else {
             latestOperationError = "Cannot send message: this session is unavailable."
@@ -2562,7 +2558,7 @@ public final class MachineStore {
         guard let machine = machine(withIdentifier: key.machineID) else { return false }
         let scope = ensureOutgoingScope(for: machine)
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
-        let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
+        let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: chat.socket)
         let messageID = UUID().uuidString.lowercased()
         let isEmptyImageOnly = content.isEmpty
         let claim = claimInsertedImageDraftForSend(
@@ -2594,7 +2590,8 @@ public final class MachineStore {
             claudeSessionId: effectiveClaudeSessionID
         )
         let displayContent = isEmptyImageOnly ? "[Image draft]" : content
-        guard trackOutgoing(key: key, id: message.id, content: displayContent, origin: origin, scope: scope) else {
+        guard trackOutgoing(key: key, id: message.id, content: displayContent, origin: origin, scope: scope,
+                            relayAwaitsAcceptance: endpoint.relayPin == nil ? nil : chat.relayAwaitsAcceptance) else {
             finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: .notInvoked)
             latestOperationError = Self.outgoingCapacityMessage
             return false
@@ -2604,7 +2601,7 @@ public final class MachineStore {
         // direct WSS Claude child binding, and expiry right before the socket write. Returning
         // true transfers draft ownership to this retained row; it is not an acceptance claim and
         // never triggers a retry.
-        let sendResult = await connection.sendChat(message, origin: socket, imageSendPermit: imageSendPermit)
+        let sendResult = await connection.sendChat(message, origin: chat.socket, imageSendPermit: imageSendPermit)
         finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: sendResult)
         return recordOutgoingSendResult(sendResult, groupID: groupID, messageID: message.id, origin: origin)
     }
@@ -2687,7 +2684,8 @@ public final class MachineStore {
     /// An explicit scope is used by state-only controls without a configured machine.
     @discardableResult
     func trackOutgoing(key: MachineSessionKey, id: String, content: String, origin: OutgoingOrigin,
-                       scope suppliedScope: OutgoingProfileScope? = nil) -> Bool {
+                       scope suppliedScope: OutgoingProfileScope? = nil,
+                       relayAwaitsAcceptance: Bool? = nil) -> Bool {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
@@ -2696,8 +2694,8 @@ public final class MachineStore {
         let retained = outgoingItems(in: related, sessionID: key.sessionID).count
         guard outgoingCount < Self.outgoingRowLimit, retained < OutgoingMessages.limit,
               outgoingByGroup[groupID] != nil || outgoingByGroup.count < Self.outgoingSessionLimit else { return false }
-        // Only a connection that listed `chat_acceptance` will be told Claude's answer (#1818).
-        let awaitsAcceptance = chatAcceptanceGenerations[origin.endpoint] == origin.connection
+        let awaitsAcceptance = relayAwaitsAcceptance ??
+            (chatAcceptanceGenerations[origin.endpoint] == origin.connection)
         guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
             id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
             arrivalAtSend: userArrivals[key]?.count ?? 0) else { return false }
@@ -2865,7 +2863,7 @@ public final class MachineStore {
         sessionByKillRequest[request.id] = sessionKey(machineID: machineID, sessionID: sessionId)
         Task {
             do {
-                try await connection.send(request)
+                try await connection.sendKillSession(request)
             } catch {
                 await MainActor.run {
                     self.sessionByKillRequest[request.id] = nil
@@ -3680,8 +3678,7 @@ public final class MachineStore {
                   pending.sessionId == result.sessionId, pending.questionId == result.questionId else { return }
             finishAnswer(result.requestId, outcome: result.outcome)
         case .hello(let acknowledgment, let authority):
-            // Set only when listed: a relay carries a hub's ack and a child's on one endpoint.
-            if acknowledgment.capabilities?.contains(where: {
+            if endpoint.relayPin == nil, acknowledgment.capabilities?.contains(where: {
                 WireGuards.same($0, HubCapability.chatAcceptance.rawValue)
             }) == true {
                 chatAcceptanceGenerations[endpoint] = generation
