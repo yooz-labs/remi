@@ -2,6 +2,31 @@
 
 All notable changes to Remi are documented here.
 
+## [Unreleased]
+
+## [0.9.4] - 2026-12-14
+
+- **iPhone and iPad image attachments (`#1912`, for #1313):** Native Chat supports image paste and attachment from Photos or Files on a qualified signed direct WSS Claude session with native images enabled.
+  Images stage privately, with explicit Add to draft and a separate Send.
+  Normalization removes detected location metadata, including EXIF GPS, converts HEIC to JPEG, and bounds the output to 10 MiB.
+  Owner visual, physical-device and real Claude verification remain open.
+- **Mac session panes (`#1913`, for #1641 and #1313):** Native Mac sessions offer a read-only terminal pane when direct WSS terminal viewing is enabled and the child advertises it.
+  On a qualified direct WSS Claude session, the Chat pane supports image paste, drag-and-drop, PhotosPicker and an explicit file picker with the `com.apple.security.files.user-selected.read-only` entitlement.
+  Per-session image availability on Mac Board tiles remains unwired. Owner visual and installed Mac verification remain open.
+- **Relay chat confirmation (`#1914`, for #1893):** The hub includes per-session `DiscoverableSession.chatAcceptance` in relay `session_list_response` for eligible Claude sessions. `protocolVersion` stays at 1.
+  Compatible native clients allow up to 45 seconds for Claude to confirm, avoiding the premature 15-second “Delivery uncertain” flash on these sessions.
+- **Profile visibility (`#1915`, for #1833):** WebSocket `hub_status.questions` filters out questions from hidden or unverifiable profile sessions for direct, loopback and relay clients.
+  The local file-based `remi status` session listing remains unfiltered.
+- **Claude profile usage cleanup (`#1916`, for #1860):** Usage directories under `profile-usage/sessions` publish atomically and a bounded startup sweep retires eligible crash leftovers after a 10-minute grace period.
+  Published directories require an `ESRCH` result for the recorded owner and clearance from the live-session registry. PID-less legacy directories are preserved.
+  The sweep supports `0755` Remi homes and Intel macOS `$INODE64` directory calls. The hub continues the sweep in background batches.
+- **Internal CI (`#1905`, `#1906`, `#1907`, for #1900, #1793 and #1867):** The relay soak runs nightly, on manual dispatch, or when a PR receives the `relay-soak` label.
+  Five workers run the Bun tests, with daemon tests balanced across three of them. Scope validation runs in parallel, jobs have explicit timeouts, and native-only PRs retain spelling checks when runtime checks are skipped.
+  The successful #1916 CI run took 6 minutes 31 seconds.
+- **Test reliability and 0.9.3 follow-ups (`#1909`, `#1910`, `#1911`, including #1891 and #1908):** Relay R3 integration tests use explicit message wait budgets, and the Claude live-wait observer test waits for the first session to reserve terminal capture before starting its sibling.
+  The 0.9.3 follow-ups clarify queued image history and describe unconfirmed Claude or Codex compaction as an unknown outcome.
+- **Native app source:** App metadata advances to build 32 (`0.2.0`). Signing, distribution and device acceptance remain separate owner gates.
+
 ## [0.9.3] - 2026-12-13
 
 - **Session compaction (`#1876`, part of #1751):** Claude session daemons with a hook server and Codex session daemons advertise `session_compaction`; the request/result protocol implements compaction for those sessions.
@@ -3319,3 +3344,6 @@ the headline changes since the last documented release.
 
 ### Fixed
 - `remi ls --host` probes all ports and suppresses session-creation noise (#81)
+
+[Unreleased]: https://github.com/yooz-labs/remi/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/yooz-labs/remi/compare/v0.9.3...v0.9.4
