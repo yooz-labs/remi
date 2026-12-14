@@ -142,6 +142,8 @@ WORKER_LISTENER_RUNNERS = {
 WORKER_LISTENER_RELAY = "7d7cc4af1333789734d022f097b47c61913f9a62"
 # The reviewed #1273 pin moves only that runner's BUN_VERSION from 1.3.11 to 1.4.2.
 BUN_142_RELAY = "915d257ee25f0b7d41f9d68a5eca114166386e0f"
+# #1900 changes relay cadence and pins both jobs to one selected commit.
+RELAY_SOAK_CADENCE = "3ca13e04950c3cc551218aaaeb47b0a161439146"
 # The reviewed #1823 preload also sets REMI_HUB_AUTOSTART=0; the historical pin stays for old trees.
 HUB_AUTOSTART_PRELOAD = "2edf45a04ad1ca51c17fe7d9d40bdf838921dc2b"
 # The reviewed #1818 test keeps the origin-policy comment at line 124; the historical pin stays.
@@ -1209,7 +1211,8 @@ def isolated_test_runner_matches(path, expected_blob, entry):
     ) or (
         path == ".github/workflows/relay-r7.yml" and
         expected_blob == "9fa98da60f588ba52b7af22f6e09db8003e60700" and
-        entry in {("100644", WORKER_LISTENER_RELAY), ("100644", BUN_142_RELAY)}
+        entry in {("100644", WORKER_LISTENER_RELAY), ("100644", BUN_142_RELAY),
+                  ("100644", RELAY_SOAK_CADENCE)}
     ) or (
         path == "packages/daemon/tests/unset-remi-home.ts" and
         expected_blob == "5183f291018ec6e71d63708c35edcaddc926eb09" and

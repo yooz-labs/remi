@@ -2,10 +2,13 @@ name: Relay R7 local gate
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "17 8 * * *"
   pull_request:
     branches: [main, develop]
+    types: [labeled]
 
-# Manual runs stay independent; only a newer head of this PR cancels its old soak.
+# Scheduled and manual runs stay independent; only a newer head of this PR cancels its old soak.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -16,22 +19,26 @@ permissions:
 jobs:
   scope:
     name: Relay Scope
+    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'relay-soak' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      relay: ${{ steps.scope.outputs.relay }}
-      relay_soak: ${{ steps.scope.outputs.relay_soak }}
+      head: ${{ steps.checkout.outputs.commit }}
+      relay: ${{ github.event_name == 'pull_request' && 'true' || steps.scope.outputs.relay }}
+      relay_soak: ${{ github.event_name == 'pull_request' && 'true' || steps.scope.outputs.relay_soak }}
     steps:
       - uses: actions/checkout@v5
+        id: checkout
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.sha }}
       - uses: ./.github/actions/ci-scope
         id: scope
 
   local-relay:
     needs: [scope]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.scope.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 80
     permissions:
@@ -50,6 +57,7 @@ jobs:
         if: needs.scope.result == 'success' && needs.scope.outputs.relay != 'false'
         with:
           fetch-depth: 0
+          ref: ${{ needs.scope.outputs.head }}
       - uses: actions/setup-node@v4
         if: needs.scope.result == 'success' && needs.scope.outputs.relay != 'false'
         with:
@@ -83,7 +91,7 @@ jobs:
         run: python3 .github/scripts/relay-soak-reuse.py
       - name: Same attached session for 61 actual minutes
         id: soak
-        if: needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && steps.reuse.outputs.verified != 'true'
+        if: needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && (github.event_name == 'pull_request' || steps.reuse.outputs.verified != 'true')
         shell: bash
         env:
           REMI_RELAY_R7_SOAK: '1'

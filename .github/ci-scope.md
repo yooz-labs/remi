@@ -1,6 +1,9 @@
 # PR CI scope (#1359)
 
-CI and Relay R7 always start on PRs to develop/main. A shared Python classifier
+CI starts on PRs to develop/main. Relay R7 runs nightly against develop, on manual dispatch, and when the `relay-soak` label is applied to a PR (#1900).
+The schedule takes effect when this workflow reaches default branch `main` and checks out `develop`.
+The label forces the full relay controls and soak; remove and reapply it for a later PR head.
+Fast relay tests remain in CI Test worker 2 when tests are selected. A shared Python classifier
 reads the complete merge-base-to-head git diff, with deleted paths and both sides
 of renames. The existing check names remain present: unrelated steps report a
 successful scoped skip. A successful classifier selects full gates for missing history/event data or
@@ -190,8 +193,7 @@ Concurrency is per workflow and PR number. A newer PR head cancels only its
 superseded run. Main push and manual runs have unique groups, preserving release
 and explicit measurement work. Existing workflow triggers already avoid
 feature-branch push/PR duplication. Release, tag and publication job bodies are
-unchanged. The macOS check uses the same scope decision to skip routing-only
-changes while retaining its actual build/test steps for affected inputs.
+unchanged. The macOS check is manually dispatched.
 
 ## Owner correction: validate routing changes with their own checks
 
@@ -205,9 +207,9 @@ and step conditions as execution inputs; release/admin workflows also retain
 their triggers and concurrency. Auto-release/release-guard/sync prerequisites
 are explicitly validated. Unknown jobs/fields, malformed YAML or missing comparison data
 select full gates. Normal CI execution changes select the affected gate; R7
-execution changes select R7. Main push/manual R7 remain full.
+execution changes select R7. Scheduled/manual R7 and label-triggered PR runs retain full relay controls and soak.
 
-Both workflows and the macOS scope execute pinned PyYAML 6.0.3, checksum-verified
+CI and Relay R7 scope execute pinned PyYAML 6.0.3, checksum-verified
 actionlint 1.7.12, YAML contract checks and the real diff corpus in actual CI.
 Validation checks stable names, gate conditions and selected command preservation.
 The complete coverage/threshold/wire/soak bodies match SHA-256 contracts captured
@@ -312,8 +314,7 @@ artifacts. The separate mandatory `relay_soak` output defaults to `relay`; it is
 not part of `GATES`, so existing staging/accounting selections stay unchanged.
 Only the 61-minute step uses `relay_soak`. Its command/body hash, environment,
 assertion, runner and timeout remain unchanged. An explicit report records a
-scoped-out soak; it is not a receipt that the measurement passed. Manual/main
-and unknown-input fallbacks retain full behavior.
+scoped-out soak; it is not a receipt that the measurement passed. Scheduled/manual and label-triggered PR runs retain full behavior; unknown-input fallbacks remain conservative.
 
 Either or both exact M-only changes to `tests/integration/relay-r3-drain.test.ts`
 and `packages/signaling/tests/e2e/push.e2e.test.ts` may omit only the soak. Both
@@ -784,10 +785,11 @@ Those complete blobs differ solely in the cache comment: "once per test file"
 became "once per loaded harness module". The original pin tables remain intact;
 other comment, executable, path or mode changes still restore all gates.
 
-The relay workflow runner pin `9fa98da6` likewise also accepts exactly two reviewed
+The relay workflow runner pin `9fa98da6` likewise also accepts three reviewed
 `relay-r7.yml` blobs at that path and regular `100644` mode: `7d7cc4af` (the
 #1623 Worker listener setup) and `915d257e`, which differs from it only in the
-relay job's `BUN_VERSION` moving from 1.3.11 to 1.4.2 (#1273). Any other runner
+relay job's `BUN_VERSION` moving from 1.3.11 to 1.4.2 (#1273), and `3ca13e04`
+(the #1900 cadence and shared checkout change). Any other runner
 content, executable, path or mode change still restores all gates.
 
 ## Complete Test execution experiment (#1206)
