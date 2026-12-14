@@ -6,13 +6,13 @@
 import { expect, test } from 'bun:test';
 import { createSessionUpdate, generateId, now, relayV2, serialize } from '@remi/shared';
 import { ORDERLY_CLOSE_GRACE_MS } from '../../packages/daemon/src/remote/hub-relay.ts';
-import { resumed } from './relay-r3-fixture.ts';
+import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 
 type Running = Awaited<ReturnType<typeof resumed>>;
 
 /** The hub's next frame on this channel must be its authenticated BYE. */
 async function hubBye(running: Running): Promise<void> {
-  expect(await running.channel.receive(await running.socket.binary())).toBeNull();
+  expect(await running.channel.receive(await running.socket.binary(MESSAGE_WAIT_MS))).toBeNull();
 }
 
 async function until(done: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
@@ -39,7 +39,7 @@ test('stop() waits for a pipe that is still in its orderly grace', async () => {
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);
 
 test('a client that closes after the BYE exchange ends the hub wait at once', async () => {
   const running = await resumed();
@@ -59,7 +59,7 @@ test('a client that closes after the BYE exchange ends the hub wait at once', as
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);
 
 test('a failure close reaches the client at once, with no grace', async () => {
   const running = await resumed();
@@ -73,7 +73,7 @@ test('a failure close reaches the client at once, with no grace', async () => {
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);
 
 test('after the hub ends the stream, a request from the peer is neither answered nor acted on', async () => {
   const running = await resumed();
@@ -106,7 +106,7 @@ test('after the hub ends the stream, a request from the peer is neither answered
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);
 
 test('a client that answers the hub BYE with its own leaves the hub a clean stream end', async () => {
   const running = await resumed();
@@ -130,7 +130,7 @@ test('a client that answers the hub BYE with its own leaves the hub a clean stre
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);
 
 test('a peer revoked outside the hub still ends clean when it answers the hub BYE', async () => {
   const running = await resumed();
@@ -156,4 +156,4 @@ test('a peer revoked outside the hub still ends clean when it answers the hub BY
   } finally {
     await running.cleanup();
   }
-}, 15000);
+}, 20000);

@@ -16,6 +16,7 @@ import { CAPABILITY_HEADER } from '../../packages/daemon/src/auth/capability-tok
 import { ORDERLY_CLOSE_GRACE_MS } from '../../packages/daemon/src/remote/hub-relay.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 import { type TestWorker, startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
+import { MESSAGE_WAIT_MS, admitWithWait } from './relay-r3-fixture.ts';
 
 const homes: string[] = [];
 const processes: ReturnType<typeof Bun.spawn>[] = [];
@@ -191,7 +192,6 @@ import {
 import {
   Mailbox,
   Socket,
-  admit,
   clientUrl,
   hex,
   newIdentity,
@@ -240,7 +240,7 @@ async function paired() {
   await until(running.controlAdmitted, 'the hub relay control admission');
   const local = await localSocket(running);
   local.ws.send(JSON.stringify({ t: 'pair', id: 'pair-one' }));
-  const offer = await local.inbox.next();
+  const offer = await local.inbox.next(MESSAGE_WAIT_MS);
   expect(offer['t']).toBe('offer');
   const token = await relayV2.decodePairingToken(
     String(offer['token']),
@@ -253,9 +253,9 @@ async function paired() {
     'the client socket',
   );
   sockets.push(socket.ws);
-  await admit(socket, device, 'client', rid, await relayV2.admitTag(token.secret));
-  expect((await socket.json())['t']).toBe('admitted');
-  expect((await socket.json())['t']).toBe('open');
+  await admitWithWait(socket, device, 'client', rid, await relayV2.admitTag(token.secret));
+  expect((await socket.json(MESSAGE_WAIT_MS))['t']).toBe('admitted');
+  expect((await socket.json(MESSAGE_WAIT_MS))['t']).toBe('open');
   const start = await relayV2.clientStart(
     {
       machinePublicKey: token.machinePublicKey,
@@ -268,9 +268,9 @@ async function paired() {
     Date.now(),
   );
   socket.sendText(start.hello);
-  const auth = await start.onHelloAck(await socket.text(), Date.now());
+  const auth = await start.onHelloAck(await socket.text(MESSAGE_WAIT_MS), Date.now());
   socket.sendText(auth.auth);
-  const compare = await local.inbox.next();
+  const compare = await local.inbox.next(MESSAGE_WAIT_MS);
   expect(compare['t']).toBe('compare');
   expect(compare['fingerprint']).toBe(auth.fingerprint);
   expect(existsSync(join(running.dir, 'state/authorized_keys.json'))).toBe(false);
@@ -284,7 +284,7 @@ async function paired() {
       accept: true,
     }),
   );
-  const ready = await socket.text();
+  const ready = await socket.text(MESSAGE_WAIT_MS);
   expect(existsSync(join(running.dir, 'state/authorized_keys.json'))).toBe(true);
   const grants = JSON.parse(readFileSync(join(running.dir, 'state/authorized_keys.json'), 'utf8'));
   expect(
@@ -479,7 +479,7 @@ async function nextType(
   predicate: (message: ProtocolMessage) => boolean = () => true,
 ) {
   for (let i = 0; i < 64; i++) {
-    const message = await inbox.next();
+    const message = await inbox.next(MESSAGE_WAIT_MS);
     if (message?.type === 'raw_pty_output') throw new Error('RAW_PTY_REACHED_RELAY');
     if (message?.type === type && predicate(message)) return message;
   }

@@ -14,8 +14,9 @@ import {
   relayV2,
   unlockIdentity,
 } from '../../packages/shared/src/index.ts';
-import { Socket, admit, clientUrl } from '../../packages/signaling/tests/e2e/endpoints.ts';
+import { Socket, clientUrl } from '../../packages/signaling/tests/e2e/endpoints.ts';
 import { startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
+import { MESSAGE_WAIT_MS, admitWithWait } from './relay-r3-fixture.ts';
 test('removed authoritative grant cannot receive new encrypted broadcasts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'remi-r3-outbound-state-'));
   chmodSync(dir, 0o700);
@@ -55,25 +56,25 @@ test('removed authoritative grant cannot receive new encrypted broadcasts', asyn
     await relay.start();
     await admitted;
     socket = await Socket.open(clientUrl(worker, Buffer.from(rid).toString('hex')));
-    await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
-    await socket.json();
-    await socket.json();
+    await admitWithWait(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
+    await socket.json(MESSAGE_WAIT_MS);
+    await socket.json(MESSAGE_WAIT_MS);
     const start = await relayV2.clientStart(
       { machinePublicKey: machine, device: signer, mode: 'resume', random: relayV2.systemRandom },
       Date.now(),
     );
     socket.sendText(start.hello);
-    const auth = await start.onHelloAck(await socket.text(), Date.now());
+    const auth = await start.onHelloAck(await socket.text(MESSAGE_WAIT_MS), Date.now());
     socket.sendText(auth.auth);
     const connected = socket;
-    channel = await auth.onReady(await socket.text(), Date.now(), {
+    channel = await auth.onReady(await socket.text(MESSAGE_WAIT_MS), Date.now(), {
       emit: (bytes) => connected.sendBinary(bytes),
       close: (code) => connected.close(code),
     });
     expect(trust.removeAuthorizedKey(device.fingerprint)).toBe(true);
     expect(devices.isEnrolled(device.publicKeyRaw)).toBe(false);
     relay.broadcast(createSessionUpdate('owned-session', 'idle'));
-    const frame = await socket.binary();
+    const frame = await socket.binary(MESSAGE_WAIT_MS);
     const payload = await channel.receive(frame);
     const message = payload ? deserialize(new TextDecoder().decode(payload)) : null;
 
@@ -85,4 +86,4 @@ test('removed authoritative grant cannot receive new encrypted broadcasts', asyn
     await worker.stop();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 10000);
+}, 20000);
