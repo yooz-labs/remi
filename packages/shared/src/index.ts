@@ -356,6 +356,7 @@ export {
 export type { HubSupport, HubSupportAck } from './protocol-version.ts';
 export {
   CHAT_ACCEPTANCE_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
   hubSupport,
   PROTOCOL_CAPABILITIES,

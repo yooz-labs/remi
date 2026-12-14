@@ -15,6 +15,7 @@
 
 import {
   MessageIdTracker,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   createAck,
   createAnswerResult,
   createAuthResult,
@@ -83,7 +84,6 @@ import {
   type FileFetchRead,
   encodeFileDownloadFrame,
 } from '@remi/shared';
-import { NATIVE_IMAGE_INGRESS_CAPABILITY } from '../../../shared/src/protocol-version.ts';
 import type { Authenticator } from '../auth/authenticator.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import { terminalIngress } from '../terminal/ingress.ts';

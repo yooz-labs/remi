@@ -127,6 +127,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   boundedEscape,
@@ -135,7 +136,6 @@ import {
 } from '@remi/shared';
 import { type NotificationHostRequest, createNotificationHostResponse } from '@remi/shared';
 import { BROWSER_LINKS_CAPABILITY } from '@remi/shared/browser-links';
-import { NATIVE_IMAGE_INGRESS_CAPABILITY } from '../../shared/src/protocol-version.ts';
 import { AdapterRegistry, TelegramAdapter, WebSocketAdapter } from './adapters/index.ts';
 import type { WebSocketAdapterConfig } from './adapters/websocket-adapter.ts';
 import { Authenticator } from './auth/authenticator.ts';
