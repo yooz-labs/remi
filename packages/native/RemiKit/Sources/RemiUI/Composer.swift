@@ -58,6 +58,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
+    private let onPasteImage: (() -> Void)?
     private let leadingAccessory: LeadingAccessory
 
     public init(
@@ -67,6 +68,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         hasConfirmedImageDraft: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
+        onPasteImage: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
         onInterrupt: (() -> Void)?,
         @ViewBuilder leadingAccessory: () -> LeadingAccessory
@@ -77,6 +79,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         self.hasConfirmedImageDraft = hasConfirmedImageDraft
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
+        self.onPasteImage = onPasteImage
         self.onSend = onSend
         self.onInterrupt = onInterrupt
         self.leadingAccessory = leadingAccessory()
@@ -110,6 +113,19 @@ public struct RemiComposer<LeadingAccessory: View>: View {
                         ))
                         .disabled(promptWaiting || isSending)
                         #if os(macOS)
+                        // Explicit Command-V checks eligibility and advertised NSPasteboard types
+                        // without materializing image bytes, routing to direct Claude image staging
+                        // only when admitted and clipboard carries supported image-only types (#1313, #1641).
+                        .onKeyPress(characters: CharacterSet(charactersIn: "vV"), phases: .down) { press in
+                            let handling = RemiImagePastePolicy.handleMacComposerPaste(
+                                modifiers: press.modifiers,
+                                canPasteImage: !promptWaiting && !isSending && onPasteImage != nil,
+                                pasteboard: .general
+                            ) {
+                                onPasteImage?()
+                            }
+                            return handling == .handled ? .handled : .ignored
+                        }
                         // Return sends and Shift+Return is a new line, as in a chat app.
                         .onKeyPress(.return, phases: [.down, .repeat]) { press in
                             let action = RemiComposerReturnKey.action(

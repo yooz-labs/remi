@@ -1,5 +1,11 @@
+import Darwin
+import ImageIO
 import RemiKit
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#endif
 
 /// Explicit image-attachment callbacks and state supplied by a live session screen (#1313).
 public struct RemiImageAttachmentActions {
@@ -33,6 +39,283 @@ public struct RemiImageAttachmentActions {
         self.onCancel = onCancel
         self.onAddToDraft = onAddToDraft
         self.onClearStatus = onClearStatus
+    }
+}
+
+/// Decides whether an explicit Command-V key press in the Mac composer should route to
+/// direct Claude image paste rather than standard text paste (#1313, #1641).
+public enum RemiImagePastePolicy {
+    public static func shouldHandleComposerPaste(
+        hasPlainText: Bool,
+        hasImageData: Bool,
+        canPasteImage: Bool
+    ) -> Bool {
+        canPasteImage && hasImageData && !hasPlainText
+    }
+
+    #if os(macOS)
+    public enum MacPasteHandling: Equatable, Sendable {
+        case ignored
+        case handled
+    }
+
+    public enum MacPasteboardInspection: Equatable, Sendable {
+        case supported(
+            pasteboardTypeRawValue: String,
+            contentType: UTType,
+            pasteboardNameRawValue: String,
+            changeCount: Int
+        )
+        case tiffUnsupported
+        case unavailable(String)
+    }
+
+    public static let supportedPasteboardImageTypes: [NSPasteboard.PasteboardType] = [
+        .png,
+        NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+        NSPasteboard.PasteboardType(UTType.heic.identifier),
+        NSPasteboard.PasteboardType(UTType.heif.identifier),
+    ]
+
+    public static let plainTextPasteboardTypes: [NSPasteboard.PasteboardType] = [
+        .string,
+        NSPasteboard.PasteboardType("public.utf8-plain-text"),
+        NSPasteboard.PasteboardType("public.utf16-plain-text"),
+    ]
+
+    /// Production Mac Command-V paste handler (#1313, #1641).
+    ///
+    /// Checks modifier and eligibility FIRST, then inspects ONLY advertised `NSPasteboard` types
+    /// via `availableType(from:)` without materializing any image bytes. Invokes `onPasteImage`
+    /// at most once so image bytes are materialized once inside the admitted paste action.
+    @MainActor
+    public static func handleMacComposerPaste(
+        modifiers: EventModifiers,
+        canPasteImage: Bool,
+        pasteboard: NSPasteboard = .general,
+        onPasteImage: () -> Void
+    ) -> MacPasteHandling {
+        guard modifiers == .command, canPasteImage else { return .ignored }
+        let hasPlainText = pasteboard.availableType(from: plainTextPasteboardTypes) != nil
+        guard !hasPlainText else { return .ignored }
+        let hasSupportedImage = pasteboard.availableType(from: supportedPasteboardImageTypes) != nil
+        guard shouldHandleComposerPaste(
+            hasPlainText: hasPlainText,
+            hasImageData: hasSupportedImage,
+            canPasteImage: canPasteImage
+        ) else {
+            return .ignored
+        }
+        onPasteImage()
+        return .handled
+    }
+
+    /// Inspects ONLY advertised `NSPasteboard` types before reading any bytes (#1313, #1641).
+    @MainActor
+    public static func inspectMacPasteboard(_ pasteboard: NSPasteboard = .general) -> MacPasteboardInspection {
+        let supportedPairs: [(NSPasteboard.PasteboardType, UTType)] = [
+            (.png, .png),
+            (NSPasteboard.PasteboardType(UTType.jpeg.identifier), .jpeg),
+            (NSPasteboard.PasteboardType(UTType.heic.identifier), .heic),
+            (NSPasteboard.PasteboardType(UTType.heif.identifier), .heif),
+        ]
+        if let matched = pasteboard.availableType(from: supportedPairs.map(\.0)),
+           let pair = supportedPairs.first(where: { $0.0 == matched }) {
+            return .supported(
+                pasteboardTypeRawValue: pair.0.rawValue,
+                contentType: pair.1,
+                pasteboardNameRawValue: pasteboard.name.rawValue,
+                changeCount: pasteboard.changeCount
+            )
+        }
+        if pasteboard.availableType(from: [.tiff]) != nil {
+            return .tiffUnsupported
+        }
+        return .unavailable("No PNG, JPEG, or HEIC image is on the clipboard.")
+    }
+
+    /// Reads an already-inspected pasteboard image type once (checking `changeCount` both before
+    /// and after `data(forType:)`, raw byte cap, and image container type via `CGImageSource`
+    /// without decoding raster pixels).
+    public static func readInspectedMacPasteboardImage(
+        pasteboardNameRawValue: String,
+        pasteboardTypeRawValue: String,
+        expectedChangeCount: Int,
+        maxBytes: Int = RemiImageNormalizer.maxRawInputBytes
+    ) throws -> RemiBoundedImageFileReader.LoadedImage {
+        try Task.checkCancellation()
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name(pasteboardNameRawValue))
+        guard pasteboard.changeCount == expectedChangeCount else {
+            throw RemiBoundedImageFileReader.Failure.staleClipboard
+        }
+        let pbType = NSPasteboard.PasteboardType(pasteboardTypeRawValue)
+        guard let data = pasteboard.data(forType: pbType), !data.isEmpty else {
+            guard pasteboard.changeCount == expectedChangeCount else {
+                throw RemiBoundedImageFileReader.Failure.staleClipboard
+            }
+            throw RemiImageNormalizer.Failure.empty
+        }
+        guard pasteboard.changeCount == expectedChangeCount else {
+            throw RemiBoundedImageFileReader.Failure.staleClipboard
+        }
+        guard data.count <= maxBytes else {
+            throw RemiImageNormalizer.Failure.tooLarge
+        }
+        let contentType = try RemiBoundedImageFileReader.classifySupportedImageContainer(data)
+        return RemiBoundedImageFileReader.LoadedImage(data: data, contentType: contentType)
+    }
+    #endif
+}
+
+/// Bounded POSIX descriptor image reader for file picker, PhotosPicker `FileRepresentation`,
+/// and drag-and-drop temporary files (#1313, #1641).
+///
+/// Opens files with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, validates regular-file
+/// type and byte ceiling via `fstat` on the opened descriptor (preventing pathname TOCTOU,
+/// symlink traversal, and FIFO blocking), enforces hard chunked byte bounds, and rejects TIFF
+/// and unsupported formats via `CGImageSource` header inspection without raster allocation.
+public enum RemiBoundedImageFileReader {
+    public enum Failure: Error, Equatable, Sendable {
+        case accessDenied
+        case notRegularFile
+        case tiffUnsupported
+        case staleClipboard
+        case readFailed
+
+        public var userMessage: String {
+            switch self {
+            case .accessDenied:
+                "Could not access the selected file. Choose the file again."
+            case .notRegularFile:
+                "Choose a regular PNG, JPEG, or HEIC image file."
+            case .tiffUnsupported:
+                "TIFF images are not supported. Choose a PNG, JPEG, or HEIC image."
+            case .staleClipboard:
+                "The clipboard changed while reading the image. Copy the image and paste again."
+            case .readFailed:
+                "Could not read the selected image file. Choose a PNG, JPEG, or HEIC image."
+            }
+        }
+    }
+
+    public struct LoadedImage: Sendable, Equatable {
+        public let data: Data
+        public let contentType: UTType
+
+        public init(data: Data, contentType: UTType) {
+            self.data = data
+            self.contentType = contentType
+        }
+    }
+
+    public static func readRegularFileBounded(
+        url: URL,
+        requireSecurityScope: Bool,
+        maxBytes: Int = RemiImageNormalizer.maxRawInputBytes,
+        acquireSecurityScope: (URL) -> Bool = { $0.startAccessingSecurityScopedResource() },
+        releaseSecurityScope: (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
+    ) throws -> LoadedImage {
+        try Task.checkCancellation()
+        guard url.isFileURL else { throw Failure.notRegularFile }
+        let scoped: Bool
+        if requireSecurityScope {
+            scoped = acquireSecurityScope(url)
+            guard scoped else { throw Failure.accessDenied }
+        } else {
+            scoped = false
+        }
+        defer {
+            if scoped {
+                releaseSecurityScope(url)
+            }
+        }
+
+        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            if errno == ELOOP {
+                throw Failure.notRegularFile
+            }
+            if errno == EACCES || errno == EPERM {
+                throw Failure.accessDenied
+            }
+            throw Failure.readFailed
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw Failure.readFailed
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw Failure.notRegularFile
+        }
+        if st.st_size <= 0 {
+            throw RemiImageNormalizer.Failure.empty
+        }
+        if st.st_size > Int64(maxBytes) {
+            throw RemiImageNormalizer.Failure.tooLarge
+        }
+
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            try Task.checkCancellation()
+            let remaining = maxBytes - collected.count + 1
+            let toRead = min(buffer.count, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer -> Int in
+                guard let base = rawBuffer.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw Failure.readFailed
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if collected.count + bytesRead > maxBytes {
+                throw RemiImageNormalizer.Failure.tooLarge
+            }
+            collected.append(contentsOf: buffer[0..<bytesRead])
+        }
+
+        guard !collected.isEmpty else {
+            throw RemiImageNormalizer.Failure.empty
+        }
+        let contentType = try classifySupportedImageContainer(collected)
+        return LoadedImage(data: collected, contentType: contentType)
+    }
+
+    public static func classifySupportedImageContainer(_ data: Data) throws -> UTType {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldAllowFloat: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary),
+              let rawType = CGImageSourceGetType(source) as String?,
+              let detectedType = UTType(rawType)
+        else {
+            throw RemiImageNormalizer.Failure.corruptImage
+        }
+        if detectedType.conforms(to: .tiff) {
+            throw Failure.tiffUnsupported
+        }
+        if detectedType.conforms(to: .png) {
+            return .png
+        }
+        if detectedType.conforms(to: .jpeg) {
+            return .jpeg
+        }
+        if detectedType.conforms(to: .heic) {
+            return .heic
+        }
+        if detectedType.conforms(to: .heif) {
+            return .heif
+        }
+        throw RemiImageNormalizer.Failure.unsupportedFormat
     }
 }
 
@@ -110,7 +393,16 @@ public struct RemiImageAttachmentControl: View {
                 .frame(width: controlSize, height: controlSize)
                 .contentShape(.circle)
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(canPick
+            ? "Attach or paste an image for this Claude session"
+            : "Finish or clear the current image attachment first")
+        #else
         .buttonStyle(.plain)
+        #endif
         .foregroundStyle(canPick ? Color.primary : Color.secondary)
         .opacity(canPick ? 1 : 0.45)
         .disabled(!canPick)

@@ -16,6 +16,7 @@ struct MacPreferencesView: View {
     @State private var machineToForget: MachineState?
     @State private var machineToRename: MachineState?
     @State private var proposedName = ""
+    @State private var securePersistenceFailure: String?
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
@@ -115,33 +116,52 @@ struct MacPreferencesView: View {
     }
 
     private var machineSettings: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                if store.machines.isEmpty {
-                    ContentUnavailableView(
-                        "No saved machines",
-                        systemImage: "desktopcomputer",
-                        description: Text("Add a machine from the main Remi window.")
-                    )
-                } else {
-                    List(store.machines, selection: $selectedMachineID) { machine in
-                        MachinePreferencesRow(machine: machine)
-                            .tag(machine.id)
-                            .contextMenu { machineMenu(machine) }
+        VStack(spacing: 0) {
+            if let secureIssue = securePersistenceFailure ?? store.secureProfileIssue {
+                PreferencesFeedback(
+                    message: secureIssue,
+                    systemImage: "lock.trianglebadge.exclamationmark",
+                    tint: .red,
+                    actionTitle: store.secureProfilesReconciled ? "Retry Save" : "Reload & Retry Save",
+                    onAction: retrySecureProfilePersistence,
+                    onDismiss: {
+                        securePersistenceFailure = nil
+                        store.clearLatestError()
                     }
-                    .listStyle(.sidebar)
-                }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+                Divider()
             }
-            .frame(minWidth: 210, idealWidth: 230, maxWidth: 280)
+            HSplitView {
+                VStack(spacing: 0) {
+                    if store.machines.isEmpty {
+                        ContentUnavailableView(
+                            "No saved machines",
+                            systemImage: "desktopcomputer",
+                            description: Text("Add a machine from the main Remi window.")
+                        )
+                    } else {
+                        List(store.machines, selection: $selectedMachineID) { machine in
+                            MachinePreferencesRow(machine: machine)
+                                .tag(machine.id)
+                                .contextMenu { machineMenu(machine) }
+                        }
+                        .listStyle(.sidebar)
+                    }
+                }
+                .frame(minWidth: 210, idealWidth: 230, maxWidth: 280)
 
-            Group {
-                if let machine = selectedMachine {
-                    machineDetail(machine)
-                } else {
-                    ContentUnavailableView("Select a machine", systemImage: "desktopcomputer")
+                Group {
+                    if let machine = selectedMachine {
+                        machineDetail(machine)
+                    } else {
+                        ContentUnavailableView("Select a machine", systemImage: "desktopcomputer")
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -180,23 +200,29 @@ struct MacPreferencesView: View {
                 }
 
                 PreferencesCard(title: "Connection", systemImage: "point.3.connected.trianglepath.dotted") {
+                    // A secure entry offers only the choices its own wss:// routes can use (#1641).
                     Picker("Connection layer", selection: Binding(
                         get: { machine.connectionPreference },
                         set: { store.setConnectionPreference($0, for: machine.endpoint) }
                     )) {
-                        ForEach(MachineConnectionPreference.allCases) { preference in
+                        ForEach(machine.applicableConnectionPreferences) { preference in
                             Text(preference.title).tag(preference)
                         }
                     }
                     Text(machine.connectionPreference.guidance)
                         .font(.caption).foregroundStyle(.secondary)
-                    LabeledContent("Active layer", value: machine.activeConnectionLayer?.title ?? "Not connected")
+                    if machine.isSecureProfile {
+                        Label("Secure (WSS) only", systemImage: "lock.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Active layer", value: activeLayerText(machine))
                     if let attempted = machine.attemptedConnectionLayer {
                         LabeledContent("Attempted layer", value: attempted.title)
                     }
                     if let progress = machine.recoveryProgress {
                         Text(progress.message).font(.caption).foregroundStyle(.secondary)
-                        if progress.allowsRetry {
+                        if progress.allowsRetry && machine.allowsConnectionRetry {
                             Button("Retry recovery", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                         }
                     }
@@ -270,14 +296,14 @@ struct MacPreferencesView: View {
             PreferencesCard(title: "Connection unavailable", systemImage: "exclamationmark.triangle") {
                 Text(reason ?? recoveryGuidance(machine.endpoint))
                     .foregroundStyle(.secondary)
-                if machine.endpoint.relayPin == nil {
+                if machine.endpoint.relayPin == nil && machine.allowsConnectionRetry {
                     Button("Retry connection", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                 }
             }
         case .disconnected:
             PreferencesCard(title: "Machine offline", systemImage: "wifi.slash") {
                 Text(recoveryGuidance(machine.endpoint)).foregroundStyle(.secondary)
-                if machine.endpoint.relayPin == nil {
+                if machine.endpoint.relayPin == nil && machine.allowsConnectionRetry {
                     Button("Retry connection", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                 }
             }
@@ -437,11 +463,29 @@ struct MacPreferencesView: View {
         if store.removeMachine(machine.endpoint) {
             relayNotifications.didForget(machine.endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+            if store.persistSecureProfiles() {
+                securePersistenceFailure = nil
+            } else {
+                securePersistenceFailure = store.secureProfileIssue
+                    ?? "Could not save the removed secure connection. Try saving again so it does not return on relaunch."
+            }
             persistDisplayNames()
         }
         relayNotifications.reconcileEndpoints()
         machineToForget = nil
         selectAvailableMachine()
+    }
+
+    private func retrySecureProfilePersistence() {
+        if !store.secureProfilesReconciled {
+            store.reconcileSecureProfiles(from: .shared)
+        }
+        if store.secureProfilesReconciled && store.persistSecureProfiles() {
+            securePersistenceFailure = nil
+        } else {
+            securePersistenceFailure = store.secureProfileIssue
+                ?? "Could not save the removed secure connection. Try saving again so it does not return on relaunch."
+        }
     }
 
     private func persistDisplayNames() {
@@ -472,8 +516,14 @@ struct MacPreferencesView: View {
         }
     }
 
+    private func activeLayerText(_ machine: MachineState) -> String {
+        guard let layer = machine.activeConnectionLayer else { return "Not connected" }
+        return machine.isSecureProfile ? "Secure (WSS) over \(layer.title)" : layer.title
+    }
+
     private func transportLabel(_ endpoint: MachineEndpoint) -> String {
         if endpoint.relayPin != nil { return "Encrypted relay" }
+        if endpoint.secure { return "Secure WebSocket (WSS)" }
         if ["127.0.0.1", "::1", "localhost"].contains(endpoint.host.lowercased()) { return "Local tunnel" }
         return "Direct WebSocket"
     }
@@ -486,9 +536,13 @@ struct MacPreferencesView: View {
     }
 
     private func recoveryGuidance(_ endpoint: MachineEndpoint) -> String {
-        endpoint.relayPin == nil
-            ? "Check that Remi is running on the machine and that this endpoint is reachable. Direct connections are not encrypted by Remi; use a trusted network, VPN, or SSH tunnel."
-            : "Remi will reconnect through the encrypted relay when the machine is available. Pair again if its relay authorization changed."
+        if endpoint.relayPin != nil {
+            return "Remi will reconnect through the encrypted relay when the machine is available. Pair again if its relay authorization changed."
+        }
+        if endpoint.secure {
+            return "Check that Remi is running with TLS on the machine, that its certificate matches this address and is trusted by this Mac, and that the host is reachable. Secure connections never fall back to plain ws://."
+        }
+        return "Check that Remi is running on the machine and that this endpoint is reachable. Direct connections are not encrypted by Remi; use a trusted network, VPN, or SSH tunnel."
     }
 
     private func diagnostics(for machine: MachineState) -> String {
@@ -616,6 +670,8 @@ private struct PreferencesFeedback: View {
     let message: String
     let systemImage: String
     let tint: Color
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     var body: some View {
@@ -626,6 +682,11 @@ private struct PreferencesFeedback: View {
             Text(message)
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let actionTitle, let onAction {
+                Button(actionTitle, action: onAction)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
             Button("Dismiss", systemImage: "xmark", action: onDismiss)
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
