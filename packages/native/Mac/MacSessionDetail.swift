@@ -20,9 +20,16 @@ struct MacSessionDetail: View {
     let onResume: (() -> Void)?
     let onTerminate: () -> Void
     let onDraftChange: (String) -> Void
+    let panes: MacSessionPanes
+    let imageAttachment: MacSessionImageAttachment?
 
     @State private var draft: String
     @State private var selectedViewID = ""
+    @State private var paneRouter = RemiSessionPaneRouter()
+    @State private var terminalStartIssue: String?
+    @State private var presentingPhotoPicker = false
+    @State private var presentingFilePicker = false
+    @State private var localImagePickerError: String?
     @State private var focusedQuestionID: String?
     @State private var confirmingTermination = false
     @State private var isSearchPresented = false
@@ -58,10 +65,14 @@ struct MacSessionDetail: View {
         onResume: (() -> Void)? = nil,
         onTerminate: @escaping () -> Void = {},
         initialDraft: String = "",
-        onDraftChange: @escaping (String) -> Void = { _ in }
+        onDraftChange: @escaping (String) -> Void = { _ in },
+        panes: MacSessionPanes = .chatOnly,
+        imageAttachment: MacSessionImageAttachment? = nil
     ) {
         _draft = State(initialValue: initialDraft)
         self.onDraftChange = onDraftChange
+        self.panes = panes
+        self.imageAttachment = imageAttachment
         self.session = session
         self.transcript = transcript
         self.questions = questions
@@ -86,148 +97,35 @@ struct MacSessionDetail: View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
                 session: session,
+                offeredPanes: panes.offeredPanes,
+                selectedPane: paneSelectionBinding,
                 onCopyID: { copyToPasteboard(session.id) },
                 onCopyDirectory: { copyToPasteboard(session.projectPath) },
                 onResume: onResume,
                 onTerminate: { confirmingTermination = true },
-                canJumpToFirst: firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
-                canJumpToLatest: latestActivityID != nil && !atLatest,
+                canJumpToFirst: paneRouter.selectedPane == .chat && firstActivityID != nil && firstActivityID.map(displayRowID) != visibleEntryID,
+                canJumpToLatest: paneRouter.selectedPane == .chat && latestActivityID != nil && !atLatest,
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
-            if !views.isEmpty {
+            if paneRouter.selectedPane == .chat && !views.isEmpty {
                 MacConversationPicker(views: views, selectedViewID: $selectedViewID)
                     .padding(.horizontal, RemiTheme.Spacing.m)
                     .padding(.vertical, RemiTheme.Spacing.xxs)
             }
             Divider()
 
-            ScrollViewReader { proxy in
-                VStack(spacing: 0) {
-                    if isSearchPresented {
-                        RemiTranscriptSearchBar(
-                            query: searchQueryBinding,
-                            resultPosition: reviewState.resultPosition,
-                            resultCount: reviewState.matchingEntryIDs.count,
-                            onPrevious: { reviewState.selectPrevious() },
-                            onNext: { reviewState.selectNext() },
-                            onClose: closeSearch
-                        )
-                        .id(searchFocusRequest)
-                    }
-
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
-                            switch conversationPlaceholder {
-                            case .loading:
-                                MacConversationLoadingState()
-                            case .empty:
-                                MacConversationEmptyState(
-                                    isSubagent: !selectedViewID.isEmpty,
-                                    isFinished: !session.isLive
-                                )
-                            case .loadingMore:
-                                ProgressView("Loading earlier messages")
-                                    .controlSize(.small)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity)
-                            case .none:
-                                EmptyView()
-                            }
-
-                            ForEach(focusedQuestions) { question in
-                                questionCard(question)
-                            }
-
-                            let matchingEntryIDs = Set(reviewState.matchingEntryIDs)
-                            RemiTranscriptRowsView(
-                                rows: transcriptRows,
-                                expandedEntryIDs: $expandedEntryIDs
-                            ) { entry in
-                                RemiTranscriptEntryView(
-                                    entry: entry,
-                                    onDismissOutgoing: onDismissOutgoing,
-                                    isSearchMatch: matchingEntryIDs.contains(entry.id),
-                                    isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
-                                )
-                                .id(entry.id)
-                                .contextMenu {
-                                    Button("Copy", systemImage: "doc.on.doc") {
-                                        copyToPasteboard(entry.copyText)
-                                    }
-                                }
-                            }
-
-                            ForEach(remainingQuestions) { question in
-                                questionCard(question)
-                            }
-                            Color.clear.frame(height: 1)
-                                .padding(.bottom, RemiTheme.Spacing.m)
-                                .id(RemiTranscriptScrollTarget.latest)
-                        }
-                        .frame(maxWidth: 860)
-                        .padding(.horizontal, RemiTheme.Spacing.m)
-                        .padding(.top, RemiTheme.Spacing.m)
-                        .frame(maxWidth: .infinity)
-                        .scrollTargetLayout()
-                    }
-                    .modifier(RemiTranscriptScrollBehavior(followsLatest: followBinding, atLatest: $atLatest,
-                        isReviewing: isSearchPresented || focusedQuestionID != nil,
-                        onFollow: { scrollToLatest(using: proxy) }))
-                    // Do not let the saved top row compete with a jump to the tail (#1824).
-                    .scrollPosition(id: RemiScrollPositionPolicy.effectiveBinding(
-                        followsLatest: followsLatest, following: trackingPositionBinding, review: $visibleEntryID), anchor: .top)
-                    .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.001) { ids in
-                        let visible = Set(ids)
-                        if let row = orderedScrollTargetIDs.first(where: { visible.contains($0) }) {
-                            lastVisibleEntryID = row
-                        }
-                    }
-                    .onChange(of: visibleEntryID) { _, row in
-                        if let row { lastVisibleEntryID = row }
-                    }
-                    .onChange(of: followsLatest, initial: true) { _, following in
-                        if following {
-                            visibleEntryID = RemiScrollPositionPolicy.positionAfterFollowChange(
-                                followsLatest: true, visibleEntryID: visibleEntryID, lastVisibleEntryID: lastVisibleEntryID)
-                        }
-                    }
-                    .onAppear {
-                        focusQuestion(using: proxy)
-                        scrollToLatest(using: proxy)
-                    }
-                    .onChange(of: questions.map(\.questionID)) { _, questionIDs in
-                        guard let focusedQuestionID else { return }
-                        if questionIDs.contains(focusedQuestionID) {
-                            focusQuestion(using: proxy)
-                        } else {
-                            self.focusedQuestionID = nil
-                            accessibilityQuestionID = nil
-                        }
-                    }
-                    .onChange(of: reviewState.selectedEntryID) { _, entryID in
-                        scrollToSearchResult(entryID, using: proxy)
-                    }
-                    .onChange(of: visibleTranscript) { previous, entries in
-                        reviewState.refresh(entries: entries)
-                        if previous.last?.id != entries.last?.id { scrollToLatest(using: proxy) }
-                    }
-                    .onChange(of: latestScrollRequest) { _, _ in scheduleScrollToLatest(using: proxy) }
-                    .onChange(of: groupingInput, initial: true) { _, input in
-                        transcriptRows = input.rows
-                        scheduleScrollToLatest(using: proxy)
-                    }
-                }
-            }
-            .remiSessionInteractionBar(
-                draft: $draft,
-                state: interactionState,
-                atLatest: atLatest,
-                onJumpToLatest: jumpToLatestActivity,
-                onSend: onSend,
-                onInterrupt: nil
-            )
+            paneContent
+        }
+        .onChange(of: panes.route, initial: true) { _, _ in
+            localImagePickerError = nil
+            synchronizePaneRouter()
+        }
+        .onChange(of: panes.availability) { _, _ in
+            synchronizePaneRouter()
+        }
+        .onDisappear {
+            leaveCurrentTerminal()
         }
         .onChange(of: draft) { _, text in onDraftChange(text) }
         .onChange(of: selectedViewID) { oldValue, newValue in
@@ -281,17 +179,17 @@ struct MacSessionDetail: View {
         // list has focus. The toolbar's search button works regardless of focus.
         .focusedValue(
             \.macConversations,
-            views.isEmpty ? nil : MacConversationActions(move: { offset in
+            paneRouter.selectedPane == .chat && !views.isEmpty ? MacConversationActions(move: { offset in
                 selectedViewID = RemiConversationSelection.shiftedViewID(
                     selectedViewID: selectedViewID,
                     views: views,
                     offset: offset
                 )
-            })
+            }) : nil
         )
         .focusedValue(
             \.macFind,
-            RemiMacCommandAvailability.canFind(
+            paneRouter.selectedPane == .chat && RemiMacCommandAvailability.canFind(
                 hasOpenConversation: true,
                 entryCount: visibleTranscript.count
             ) ? MacFindActions(find: openSearch) : nil
@@ -313,8 +211,250 @@ struct MacSessionDetail: View {
     /// Navigation and search only mean something once there is a conversation to move through.
     @ViewBuilder
     private var transcriptToolbarButtons: some View {
-        if !visibleTranscript.isEmpty || !visibleQuestions.isEmpty {
+        if paneRouter.selectedPane == .chat && (!visibleTranscript.isEmpty || !visibleQuestions.isEmpty) {
             searchButton
+        }
+    }
+
+    @ViewBuilder
+    private var paneContent: some View {
+        switch paneRouter.selectedPane {
+        case .chat, .files:
+            chatPane
+        case .terminal:
+            MacSessionTerminalPane(
+                panes: panes,
+                startIssue: terminalStartIssue,
+                onRetry: startTerminal,
+                onReturnToChat: { selectPane(.chat) }
+            )
+        }
+    }
+
+    private var chatPane: some View {
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                if isSearchPresented {
+                    RemiTranscriptSearchBar(
+                        query: searchQueryBinding,
+                        resultPosition: reviewState.resultPosition,
+                        resultCount: reviewState.matchingEntryIDs.count,
+                        onPrevious: { reviewState.selectPrevious() },
+                        onNext: { reviewState.selectNext() },
+                        onClose: closeSearch
+                    )
+                    .id(searchFocusRequest)
+                }
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                        switch conversationPlaceholder {
+                        case .loading:
+                            MacConversationLoadingState()
+                        case .empty:
+                            MacConversationEmptyState(
+                                isSubagent: !selectedViewID.isEmpty,
+                                isFinished: !session.isLive
+                            )
+                        case .loadingMore:
+                            ProgressView("Loading earlier messages")
+                                .controlSize(.small)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                        case .none:
+                            EmptyView()
+                        }
+
+                        ForEach(focusedQuestions) { question in
+                            questionCard(question)
+                        }
+
+                        let matchingEntryIDs = Set(reviewState.matchingEntryIDs)
+                        RemiTranscriptRowsView(
+                            rows: transcriptRows,
+                            expandedEntryIDs: $expandedEntryIDs
+                        ) { entry in
+                            RemiTranscriptEntryView(
+                                entry: entry,
+                                onDismissOutgoing: onDismissOutgoing,
+                                isSearchMatch: matchingEntryIDs.contains(entry.id),
+                                isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
+                            )
+                            .id(entry.id)
+                            .contextMenu {
+                                Button("Copy", systemImage: "doc.on.doc") {
+                                    copyToPasteboard(entry.copyText)
+                                }
+                            }
+                        }
+
+                        ForEach(remainingQuestions) { question in
+                            questionCard(question)
+                        }
+                        Color.clear.frame(height: 1)
+                            .padding(.bottom, RemiTheme.Spacing.m)
+                            .id(RemiTranscriptScrollTarget.latest)
+                    }
+                    .frame(maxWidth: 860)
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.top, RemiTheme.Spacing.m)
+                    .frame(maxWidth: .infinity)
+                    .scrollTargetLayout()
+                }
+                .modifier(RemiTranscriptScrollBehavior(followsLatest: followBinding, atLatest: $atLatest,
+                    isReviewing: isSearchPresented || focusedQuestionID != nil,
+                    onFollow: { scrollToLatest(using: proxy) }))
+                // Do not let the saved top row compete with a jump to the tail (#1824).
+                .scrollPosition(id: RemiScrollPositionPolicy.effectiveBinding(
+                    followsLatest: followsLatest, following: trackingPositionBinding, review: $visibleEntryID), anchor: .top)
+                .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.001) { ids in
+                    let visible = Set(ids)
+                    if let row = orderedScrollTargetIDs.first(where: { visible.contains($0) }) {
+                        lastVisibleEntryID = row
+                    }
+                }
+                .onChange(of: visibleEntryID) { _, row in
+                    if let row { lastVisibleEntryID = row }
+                }
+                .onChange(of: followsLatest, initial: true) { _, following in
+                    if following {
+                        visibleEntryID = RemiScrollPositionPolicy.positionAfterFollowChange(
+                            followsLatest: true, visibleEntryID: visibleEntryID, lastVisibleEntryID: lastVisibleEntryID)
+                    }
+                }
+                .onAppear {
+                    focusQuestion(using: proxy)
+                    scrollToLatest(using: proxy)
+                }
+                .onChange(of: questions.map(\.questionID)) { _, questionIDs in
+                    guard let focusedQuestionID else { return }
+                    if questionIDs.contains(focusedQuestionID) {
+                        focusQuestion(using: proxy)
+                    } else {
+                        self.focusedQuestionID = nil
+                        accessibilityQuestionID = nil
+                    }
+                }
+                .onChange(of: reviewState.selectedEntryID) { _, entryID in
+                    scrollToSearchResult(entryID, using: proxy)
+                }
+                .onChange(of: visibleTranscript) { previous, entries in
+                    reviewState.refresh(entries: entries)
+                    if previous.last?.id != entries.last?.id { scrollToLatest(using: proxy) }
+                }
+                .onChange(of: latestScrollRequest) { _, _ in scheduleScrollToLatest(using: proxy) }
+                .onChange(of: groupingInput, initial: true) { _, input in
+                    transcriptRows = input.rows
+                    scheduleScrollToLatest(using: proxy)
+                }
+            }
+        }
+        .remiSessionInteractionBar(
+            draft: $draft,
+            state: interactionState,
+            atLatest: atLatest,
+            onJumpToLatest: jumpToLatestActivity,
+            imageAttachment: imageAttachmentActions,
+            onSend: onSend,
+            onInterrupt: nil
+        )
+        .macImageAttachmentPickers(
+            attachment: imageAttachment,
+            allowsDrop: allowsImageDrop,
+            presentingPhotoPicker: $presentingPhotoPicker,
+            presentingFilePicker: $presentingFilePicker,
+            localErrorMessage: $localImagePickerError
+        )
+    }
+
+    private var paneSelectionBinding: Binding<RemiSessionPane> {
+        Binding(
+            get: { paneRouter.selectedPane },
+            set: { selectPane($0) }
+        )
+    }
+
+    private func synchronizePaneRouter() {
+        let transition = paneRouter.synchronize(route: panes.route, availability: panes.availability)
+        applyPaneTransition(transition)
+    }
+
+    private func selectPane(_ pane: RemiSessionPane) {
+        let transition = paneRouter.select(pane, route: panes.route, availability: panes.availability)
+        applyPaneTransition(transition)
+    }
+
+    private func applyPaneTransition(_ transition: RemiSessionPaneRouter.Transition) {
+        if transition.discardPaneState {
+            terminalStartIssue = nil
+        }
+        if let previous = transition.leaveTerminal {
+            panes.leaveTerminalForRoute(previous)
+        }
+        if let target = transition.openTerminal, target == panes.route {
+            startTerminal()
+        }
+    }
+
+    private func startTerminal() {
+        guard paneRouter.selectedPane == .terminal, paneRouter.currentRoute == panes.route else { return }
+        switch panes.openTerminal() {
+        case .started:
+            terminalStartIssue = nil
+        case .blocked(let reason):
+            terminalStartIssue = reason
+        case .invalidPath(let issue):
+            terminalStartIssue = issue.text
+        }
+    }
+
+    private func leaveCurrentTerminal() {
+        terminalStartIssue = nil
+        if let previous = paneRouter.leaveCurrentTerminal() {
+            panes.leaveTerminalForRoute(previous)
+        }
+    }
+
+    private var allowsImageDrop: Bool {
+        if case .liveMain = interactionState { return true }
+        return false
+    }
+
+    private var imageAttachmentActions: RemiImageAttachmentActions? {
+        guard let attachment = imageAttachment else { return nil }
+        return RemiImageAttachmentActions(
+            state: attachment.state,
+            unavailableReason: attachment.unavailableReason,
+            canSendImageOnly: attachment.canSendImageOnly,
+            onChoosePhoto: { presentingPhotoPicker = true },
+            onChooseFile: { presentingFilePicker = true },
+            onPasteImage: { handlePasteImage(attachment) },
+            onCancel: { Task { await attachment.onCancel() } },
+            onAddToDraft: { Task { await attachment.onAddToDraft() } },
+            onClearStatus: { confirmed in Task { await attachment.onClearStatus(confirmed) } }
+        )
+    }
+
+    private func handlePasteImage(_ attachment: MacSessionImageAttachment) {
+        // Capture a live admission token from the store BEFORE reading NSPasteboard.
+        let token: ImageAttachmentAdmissionToken
+        switch attachment.onBeginSelection() {
+        case .blocked(let reason):
+            localImagePickerError = reason
+            return
+        case .admitted(let admitted):
+            token = admitted
+        }
+        switch MacImageAttachmentPickerModifier.readPasteboardImage() {
+        case .image(let data, let type):
+            let task = Task { @MainActor in
+                await attachment.onStageWithToken(token, data, type)
+            }
+            attachment.onRegisterProviderTask(token, task)
+        case .unavailable(let message):
+            attachment.onReleaseSelection(token)
+            localImagePickerError = message
         }
     }
 
@@ -661,6 +801,8 @@ private struct MacConversationEmptyState: View {
 private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
+    let offeredPanes: [RemiSessionPane]
+    @Binding var selectedPane: RemiSessionPane
     let onCopyID: () -> Void
     let onCopyDirectory: () -> Void
     let onResume: (() -> Void)?
@@ -717,6 +859,7 @@ private struct MacSessionToolbarHeader: View {
 
     private var sessionControls: some View {
         HStack(spacing: RemiTheme.Spacing.xs) {
+            MacSessionPanePicker(offered: offeredPanes, selection: $selectedPane)
             RemiStatusBadge(status: session.status)
             if let onResume {
                 Button(action: onResume) {
@@ -732,6 +875,22 @@ private struct MacSessionToolbarHeader: View {
                 .help("Resume this session")
             }
             Menu {
+                if offeredPanes.count > 1 {
+                    Section("View") {
+                        ForEach(offeredPanes, id: \.self) { pane in
+                            Button {
+                                selectedPane = pane
+                            } label: {
+                                Label(
+                                    MacSessionPanePicker.title(pane),
+                                    systemImage: MacSessionPanePicker.systemImage(pane)
+                                )
+                            }
+                            .disabled(pane == selectedPane)
+                        }
+                    }
+                    Divider()
+                }
                 // Not toolbar buttons or Command-arrow shortcuts: those moved the text cursor in
                 // the message field.
                 Button("Jump to first activity", systemImage: "arrow.up.to.line", action: onJumpToFirst)

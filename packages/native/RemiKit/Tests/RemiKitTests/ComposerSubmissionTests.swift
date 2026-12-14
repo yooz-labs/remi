@@ -116,4 +116,41 @@ import Testing
                 == .unavailable("Use a secure connection.")
         )
     }
+
+    @Test func macComposerPastePolicyRoutesOnlyExplicitImageWithoutPlainText() {
+        #expect(RemiImagePastePolicy.shouldHandleComposerPaste(
+            hasPlainText: false,
+            hasImageData: true,
+            canPasteImage: true
+        ))
+        // Normal text paste (or Finder copies carrying both text and icon data) stays text paste.
+        #expect(!RemiImagePastePolicy.shouldHandleComposerPaste(
+            hasPlainText: true,
+            hasImageData: true,
+            canPasteImage: true
+        ))
+        #expect(!RemiImagePastePolicy.shouldHandleComposerPaste(
+            hasPlainText: false,
+            hasImageData: false,
+            canPasteImage: true
+        ))
+        #expect(!RemiImagePastePolicy.shouldHandleComposerPaste(
+            hasPlainText: false,
+            hasImageData: true,
+            canPasteImage: false
+        ))
+    }
+
+    @Test func macComposerAndInteractionBarWireExplicitImagePastePolicy() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let uiSources = packageRoot.appendingPathComponent("Sources/RemiUI", isDirectory: true)
+        let composer = try String(contentsOf: uiSources.appendingPathComponent("Composer.swift"), encoding: .utf8)
+        let bar = try String(contentsOf: uiSources.appendingPathComponent("SessionInteractionBar.swift"), encoding: .utf8)
+
+        #expect(composer.contains("RemiImagePastePolicy.shouldHandleComposerPaste"))
+        #expect(bar.contains("onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting)"))
+    }
 }

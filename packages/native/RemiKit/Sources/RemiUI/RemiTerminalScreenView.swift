@@ -2,6 +2,8 @@ import RemiKit
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
 /// A read-only, monochrome view of a terminal screen (ADR 0046, #1639).
@@ -26,27 +28,49 @@ public struct RemiTerminalScreenView: View {
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 13
     @Environment(\.scenePhase) private var scenePhase
     @State private var appResignedActive = false
+    @State private var appHidden = false
 
     public init(snapshot: SessionTerminalSnapshot) {
         presentation = RemiTerminalScreenPresentation(snapshot)
     }
 
+    /// Whether the terminal grid should be blanked to avoid app-switcher, screen-lock, or
+    /// background window capture on both iOS/iPadOS and macOS (#1641).
+    static func shouldConcealDisplay(
+        scenePhase: ScenePhase,
+        resignedActive: Bool,
+        hiddenOrBackgrounded: Bool = false,
+        runningForPreviews: Bool = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
+    ) -> Bool {
+        if resignedActive || hiddenOrBackgrounded { return true }
+        if runningForPreviews { return false }
+        return scenePhase != .active
+    }
+
+    /// Legacy T1 UIKit-only helper retained for `DirectTerminalPaneSourceTests`; `isConcealed`
+    /// uses `shouldConcealDisplay` on both UIKit and AppKit (#1641).
     static func shouldConcealSnapshot(
         scenePhase: ScenePhase,
         resignedActive: Bool,
         runningForPreviews: Bool = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
     ) -> Bool {
         #if canImport(UIKit)
-        if resignedActive { return true }
-        if runningForPreviews { return false }
-        return scenePhase != .active
+        return shouldConcealDisplay(
+            scenePhase: scenePhase,
+            resignedActive: resignedActive,
+            runningForPreviews: runningForPreviews
+        )
         #else
         return false
         #endif
     }
 
     private var isConcealed: Bool {
-        Self.shouldConcealSnapshot(scenePhase: scenePhase, resignedActive: appResignedActive)
+        Self.shouldConcealDisplay(
+            scenePhase: scenePhase,
+            resignedActive: appResignedActive,
+            hiddenOrBackgrounded: appHidden
+        )
     }
 
     private var cellWidth: CGFloat { fontSize * 0.6 }
@@ -95,6 +119,20 @@ public struct RemiTerminalScreenView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             appResignedActive = false
+        }
+        #elseif canImport(AppKit)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+            appResignedActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appResignedActive = false
+            appHidden = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willHideNotification)) { _ in
+            appHidden = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+            appHidden = false
         }
         #endif
     }

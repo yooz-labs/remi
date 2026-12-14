@@ -193,6 +193,7 @@ public struct RemiSessionInteractionBar: View {
                         hasConfirmedImageDraft: hasConfirmedImageDraft(promptWaiting: promptWaiting),
                         atLatest: atLatest,
                         onJumpToLatest: onJumpToLatest,
+                        onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
                         onSend: sendDraft,
                         onInterrupt: onInterrupt
                     ) {
@@ -280,6 +281,17 @@ public struct RemiSessionInteractionBar: View {
     private func hasConfirmedImageDraft(promptWaiting: Bool) -> Bool {
         guard !promptWaiting, let imageAttachment else { return false }
         return imageAttachment.canSendImageOnly && imageAttachment.state.canSendImageOnly
+    }
+
+    private func composerPasteImageAction(promptWaiting: Bool) -> (() -> Void)? {
+        guard !promptWaiting,
+              !isSending,
+              let imageAttachment,
+              imageAttachment.unavailableReason == nil,
+              !imageAttachment.state.isInFlight,
+              imageAttachment.state.canStartNewSelection
+        else { return nil }
+        return imageAttachment.onPasteImage
     }
 
     private func sendDraft() {

@@ -36,6 +36,18 @@ public struct RemiImageAttachmentActions {
     }
 }
 
+/// Decides whether an explicit Command-V key press in the Mac composer should route to
+/// direct Claude image paste rather than standard text paste (#1313, #1641).
+public enum RemiImagePastePolicy {
+    public static func shouldHandleComposerPaste(
+        hasPlainText: Bool,
+        hasImageData: Bool,
+        canPasteImage: Bool
+    ) -> Bool {
+        canPasteImage && hasImageData && !hasPlainText
+    }
+}
+
 /// How a Board tile responds to its image-attachment button (#1313).
 /// A Board tile never owns a parallel upload or insertion flow; it either explains why
 /// attachments are unavailable or offers to open the owning session.
@@ -110,7 +122,16 @@ public struct RemiImageAttachmentControl: View {
                 .frame(width: controlSize, height: controlSize)
                 .contentShape(.circle)
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(canPick
+            ? "Attach or paste an image for this Claude session"
+            : "Finish or clear the current image attachment first")
+        #else
         .buttonStyle(.plain)
+        #endif
         .foregroundStyle(canPick ? Color.primary : Color.secondary)
         .opacity(canPick ? 1 : 0.45)
         .disabled(!canPick)

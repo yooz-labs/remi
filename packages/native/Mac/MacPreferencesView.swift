@@ -148,7 +148,7 @@ struct MacPreferencesView: View {
     private func machineDetail(_ machine: MachineState) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let message = store.latestOperationError ?? store.latestError?.message {
+                if let message = store.latestOperationError ?? store.latestError?.message ?? store.secureProfileIssue {
                     PreferencesFeedback(
                         message: message,
                         systemImage: "exclamationmark.circle.fill",
@@ -180,23 +180,29 @@ struct MacPreferencesView: View {
                 }
 
                 PreferencesCard(title: "Connection", systemImage: "point.3.connected.trianglepath.dotted") {
+                    // A secure entry offers only the choices its own wss:// routes can use (#1641).
                     Picker("Connection layer", selection: Binding(
                         get: { machine.connectionPreference },
                         set: { store.setConnectionPreference($0, for: machine.endpoint) }
                     )) {
-                        ForEach(MachineConnectionPreference.allCases) { preference in
+                        ForEach(machine.applicableConnectionPreferences) { preference in
                             Text(preference.title).tag(preference)
                         }
                     }
                     Text(machine.connectionPreference.guidance)
                         .font(.caption).foregroundStyle(.secondary)
-                    LabeledContent("Active layer", value: machine.activeConnectionLayer?.title ?? "Not connected")
+                    if machine.isSecureProfile {
+                        Label("Secure (WSS) only", systemImage: "lock.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Active layer", value: activeLayerText(machine))
                     if let attempted = machine.attemptedConnectionLayer {
                         LabeledContent("Attempted layer", value: attempted.title)
                     }
                     if let progress = machine.recoveryProgress {
                         Text(progress.message).font(.caption).foregroundStyle(.secondary)
-                        if progress.allowsRetry {
+                        if progress.allowsRetry && machine.allowsConnectionRetry {
                             Button("Retry recovery", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                         }
                     }
@@ -270,14 +276,14 @@ struct MacPreferencesView: View {
             PreferencesCard(title: "Connection unavailable", systemImage: "exclamationmark.triangle") {
                 Text(reason ?? recoveryGuidance(machine.endpoint))
                     .foregroundStyle(.secondary)
-                if machine.endpoint.relayPin == nil {
+                if machine.endpoint.relayPin == nil && machine.allowsConnectionRetry {
                     Button("Retry connection", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                 }
             }
         case .disconnected:
             PreferencesCard(title: "Machine offline", systemImage: "wifi.slash") {
                 Text(recoveryGuidance(machine.endpoint)).foregroundStyle(.secondary)
-                if machine.endpoint.relayPin == nil {
+                if machine.endpoint.relayPin == nil && machine.allowsConnectionRetry {
                     Button("Retry connection", systemImage: "arrow.clockwise") { store.retryConnection(for: machine.endpoint) }
                 }
             }
@@ -437,6 +443,7 @@ struct MacPreferencesView: View {
         if store.removeMachine(machine.endpoint) {
             relayNotifications.didForget(machine.endpoint)
             MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+            _ = store.persistSecureProfiles()
             persistDisplayNames()
         }
         relayNotifications.reconcileEndpoints()
@@ -472,8 +479,14 @@ struct MacPreferencesView: View {
         }
     }
 
+    private func activeLayerText(_ machine: MachineState) -> String {
+        guard let layer = machine.activeConnectionLayer else { return "Not connected" }
+        return machine.isSecureProfile ? "Secure (WSS) over \(layer.title)" : layer.title
+    }
+
     private func transportLabel(_ endpoint: MachineEndpoint) -> String {
         if endpoint.relayPin != nil { return "Encrypted relay" }
+        if endpoint.secure { return "Secure WebSocket (WSS)" }
         if ["127.0.0.1", "::1", "localhost"].contains(endpoint.host.lowercased()) { return "Local tunnel" }
         return "Direct WebSocket"
     }
@@ -486,9 +499,13 @@ struct MacPreferencesView: View {
     }
 
     private func recoveryGuidance(_ endpoint: MachineEndpoint) -> String {
-        endpoint.relayPin == nil
-            ? "Check that Remi is running on the machine and that this endpoint is reachable. Direct connections are not encrypted by Remi; use a trusted network, VPN, or SSH tunnel."
-            : "Remi will reconnect through the encrypted relay when the machine is available. Pair again if its relay authorization changed."
+        if endpoint.relayPin != nil {
+            return "Remi will reconnect through the encrypted relay when the machine is available. Pair again if its relay authorization changed."
+        }
+        if endpoint.secure {
+            return "Check that Remi is running with TLS on the machine, that its certificate matches this address and is trusted by this Mac, and that the host is reachable. Secure connections never fall back to plain ws://."
+        }
+        return "Check that Remi is running on the machine and that this endpoint is reachable. Direct connections are not encrypted by Remi; use a trusted network, VPN, or SSH tunnel."
     }
 
     private func diagnostics(for machine: MachineState) -> String {
