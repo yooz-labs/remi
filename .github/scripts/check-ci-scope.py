@@ -4442,7 +4442,15 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
                     assert steps[0] == WORKFLOW_TOOLS["FAIL_SCOPE"]
                     actual = subprocess.run(["bash", "-ec", steps[0]["run"]], capture_output=True, text=True)
                     assert actual.returncode == 1
-                    assert all("needs.scope.result == 'success'" in step["if"] for step in steps[1:])
+                    expected_guards = [WORKFLOW_TOOLS["FAIL_SCOPE"]]
+                    if name == "test":
+                        expected_guards.append(WORKFLOW_TOOLS["FAIL_VALIDATION"])
+                    guards = [step for step in steps if step.get("name") in {
+                        guard["name"] for guard in expected_guards
+                    }]
+                    assert guards == expected_guards
+                    assert all("needs.scope.result == 'success'" in step["if"]
+                               for step in steps if step not in guards)
                     count += 1
         for destination in (None, "docs/moved.md"):
             git("reset", "--hard", base)
