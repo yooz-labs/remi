@@ -198,7 +198,7 @@ Concurrency is per workflow and PR number. A newer PR head cancels only its
 superseded run. Main push and manual runs have unique groups, preserving release
 and explicit measurement work. Existing workflow triggers already avoid
 feature-branch push/PR duplication. Release, tag and publication job bodies are
-unchanged. The macOS check is manually dispatched.
+unchanged.
 
 ## Owner correction: validate routing changes with their own checks
 

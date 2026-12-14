@@ -907,7 +907,8 @@ export function createCodexSession(
         timer = setTimeout(() => {
           waiter.settle({
             outcome: 'not_confirmed',
-            reason: 'Compaction was not confirmed within 60 seconds; the session was left as is.',
+            reason:
+              'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
           });
         }, timeoutMs);
         timer.unref?.();

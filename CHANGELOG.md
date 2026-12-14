@@ -12,7 +12,7 @@ All notable changes to Remi are documented here.
   Main-agent calls that agy would run without asking can still produce a held card (#1881).
   The wrapper now reserves a status-bar row for agy; multi-turn live status-bar verification remains open.
 - **Terminal output (`#1887`):** Raw passthrough disables outer PTY `OPOST` for Claude, Codex and agy wrappers and `remi attach`, restoring it on detach or exit when Remi disabled it.
-- **Chat and history (`#1892`, `#1890`):** Human mid-turn queued prompts with structured text and image blocks now appear in history and session previews.
+- **Chat and history (`#1892`, `#1890`):** Human mid-turn queued prompts with text, including mixed text and image content, now appear in history and session previews; image-only prompts can count toward session discovery without appearing in either view.
   Relay machine hellos forward chat acceptance capabilities to child sessions; relay clients can still show Delivery uncertain after 15 seconds until a late confirmation arrives (#1893).
   Missing transcript errors use readable copy instead of exposing a session UUID.
 - **Older installation notice (`#1895`):** Codex and agy launches show the older-remi session-store warning only when an older or unknown installation or recorded writer is found.
