@@ -508,6 +508,59 @@ final class ImageAttachmentStorageHandle {
     }
 }
 
+/// Single-use live admission token captured before OS image provider access (#1313).
+/// Retired synchronously on background, lock, disconnect, binding rotation or leave so an
+/// in-flight photo/file/paste load can never stage onto a replacement binding or after pause.
+public struct ImageAttachmentAdmissionToken: Sendable, Equatable, Hashable {
+    public let id: UUID
+
+    public init(id: UUID = UUID()) {
+        self.id = id
+    }
+}
+
+public enum ImageAttachmentAdmissionResult: Sendable, Equatable {
+    case admitted(ImageAttachmentAdmissionToken)
+    case blocked(String)
+}
+
+@MainActor
+final class ActiveImageAttachmentAdmission {
+    let token: ImageAttachmentAdmissionToken
+    let key: MachineSessionKey
+    let endpoint: MachineEndpoint
+    let generation: UUID
+    let binding: AttachedBinding
+    let admission: SecureDirectAdmission
+    let machineKey: Data
+    var providerTask: Task<Void, Never>?
+    var cancelled = false
+
+    init(
+        token: ImageAttachmentAdmissionToken,
+        key: MachineSessionKey,
+        endpoint: MachineEndpoint,
+        generation: UUID,
+        binding: AttachedBinding,
+        admission: SecureDirectAdmission,
+        machineKey: Data
+    ) {
+        self.token = token
+        self.key = key
+        self.endpoint = endpoint
+        self.generation = generation
+        self.binding = binding
+        self.admission = admission
+        self.machineKey = machineKey
+    }
+
+    func cancel() {
+        cancelled = true
+        providerTask?.cancel()
+        providerTask = nil
+    }
+}
+
 /// Active per-session transfer and draft-send tracking owned by `MachineStore` (#1313).
 @MainActor
 final class SessionImageAttachmentRuntime {
@@ -524,6 +577,7 @@ final class SessionImageAttachmentRuntime {
     var sendClaimed = false
     var sendMessageID: String?
     var sendOrigin: OutgoingOrigin?
+    var sendPermit: ImageEffectTicket?
     var remoteCleanupPending = false
 
     init(
@@ -672,6 +726,84 @@ extension MachineStore {
 
     // MARK: Explicit Stage Action
 
+    /// Captures a live, revocable admission token BEFORE accessing PhotosPicker, Files, or Pasteboard.
+    /// Any disconnect, binding rotation, session leave, or background/lock cancels the token and its
+    /// registered provider load task synchronously.
+    public func beginImageSelection(machineID: String, sessionID: String) -> ImageAttachmentAdmissionResult {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        if let existing = imageAttachments[key], !existing.canStartNewSelection {
+            return .blocked("Finish or clear the current image attachment before starting another.")
+        }
+        switch imageRoute(machineID: machineID, sessionID: sessionID) {
+        case .blocked(let reason):
+            return .blocked(reason)
+        case .ready(let route):
+            cancelActiveImageAdmissions { $0 == key }
+            let token = ImageAttachmentAdmissionToken()
+            activeImageAdmissions[token.id] = ActiveImageAttachmentAdmission(
+                token: token,
+                key: key,
+                endpoint: route.endpoint,
+                generation: route.generation,
+                binding: route.binding,
+                admission: route.admission,
+                machineKey: route.machineKey
+            )
+            return .admitted(token)
+        }
+    }
+
+    /// Associates an async OS provider load task with a live admission token so retirement cancels it.
+    public func registerImageProviderTask(_ task: Task<Void, Never>, for token: ImageAttachmentAdmissionToken) {
+        guard let active = activeImageAdmissions[token.id], !active.cancelled else {
+            task.cancel()
+            return
+        }
+        active.providerTask?.cancel()
+        active.providerTask = task
+    }
+
+    /// Releases an unused admission token (for example, on picker error or view disappear).
+    public func releaseImageAdmission(_ token: ImageAttachmentAdmissionToken) {
+        activeImageAdmissions.removeValue(forKey: token.id)?.cancel()
+    }
+
+    func cancelActiveImageAdmissions(where predicate: (MachineSessionKey) -> Bool) {
+        for (id, active) in Array(activeImageAdmissions) where predicate(active.key) {
+            activeImageAdmissions.removeValue(forKey: id)?.cancel()
+        }
+    }
+
+    /// Validates, normalizes (J12), copies into iOS-protected private storage and stages an image
+    /// using the exact live admission token acquired before OS provider access. Never uploads onto a
+    /// replacement binding or after background/lock retirement.
+    public func stageImage(
+        admissionToken: ImageAttachmentAdmissionToken,
+        data: Data,
+        sourceContentType: UTType? = nil
+    ) async {
+        guard let active = activeImageAdmissions.removeValue(forKey: admissionToken.id),
+              !active.cancelled
+        else { return }
+        let key = active.key
+        if let existing = imageAttachments[key], !existing.canStartNewSelection {
+            return
+        }
+        guard case .ready(let currentRoute) = imageRoute(machineID: key.machineID, sessionID: key.sessionID),
+              currentRoute.endpoint == active.endpoint,
+              currentRoute.generation == active.generation,
+              currentRoute.binding == active.binding,
+              currentRoute.machineKey == active.machineKey,
+              revalidateSecureDirectAdmission(active.admission) == nil
+        else {
+            imageAttachments[key] = ImageAttachmentState(
+                phase: .refused(message: "The session changed before upload began. Choose the image again.", canRetry: true)
+            )
+            return
+        }
+        await startImageStage(key: key, initialRoute: currentRoute, data: data, sourceContentType: sourceContentType)
+    }
+
     /// Validates, normalizes (J12), copies into iOS-protected private storage and stages an image
     /// on the exact signed direct WSS Claude child. Never inserts into draft or sends a turn.
     public func stageImage(
@@ -684,39 +816,48 @@ extension MachineStore {
         if let existing = imageAttachments[key], !existing.canStartNewSelection {
             return
         }
-        switch imageRoute(machineID: machineID, sessionID: sessionID) {
+        switch beginImageSelection(machineID: machineID, sessionID: sessionID) {
         case .blocked(let reason):
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: reason, canRetry: false)
             )
             return
-        case .ready(let initialRoute):
-            // Clean up any prior settled record before starting a fresh upload.
-            await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
-
-            let runtime = SessionImageAttachmentRuntime(
-                key: key,
-                endpoint: initialRoute.endpoint,
-                generation: initialRoute.generation,
-                admission: initialRoute.admission,
-                binding: initialRoute.binding,
-                machineKey: initialRoute.machineKey
-            )
-            imageAttachmentRuntimes[key] = runtime
-            imageAttachments[key] = ImageAttachmentState(phase: .preparing)
-
-            let normalizeTask = Task.detached(priority: .userInitiated) {
-                try RemiImageNormalizer.normalize(data: data, sourceContentType: sourceContentType)
-            }
-            runtime.task = Task { [weak self] in
-                await self?.runImageStage(
-                    runtime: runtime,
-                    initialRoute: initialRoute,
-                    normalizeTask: normalizeTask
-                )
-            }
-            await runtime.task?.value
+        case .admitted(let token):
+            await stageImage(admissionToken: token, data: data, sourceContentType: sourceContentType)
         }
+    }
+
+    private func startImageStage(
+        key: MachineSessionKey,
+        initialRoute: ImageRoute,
+        data: Data,
+        sourceContentType: UTType?
+    ) async {
+        // Clean up any prior settled record before starting a fresh upload.
+        await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
+
+        let runtime = SessionImageAttachmentRuntime(
+            key: key,
+            endpoint: initialRoute.endpoint,
+            generation: initialRoute.generation,
+            admission: initialRoute.admission,
+            binding: initialRoute.binding,
+            machineKey: initialRoute.machineKey
+        )
+        imageAttachmentRuntimes[key] = runtime
+        imageAttachments[key] = ImageAttachmentState(phase: .preparing)
+
+        let normalizeTask = Task.detached(priority: .userInitiated) {
+            try RemiImageNormalizer.normalize(data: data, sourceContentType: sourceContentType)
+        }
+        runtime.task = Task { [weak self] in
+            await self?.runImageStage(
+                runtime: runtime,
+                initialRoute: initialRoute,
+                normalizeTask: normalizeTask
+            )
+        }
+        await runtime.task?.value
     }
 
     private func runImageStage(
@@ -850,6 +991,28 @@ extension MachineStore {
                 throw error
             }
         } catch {
+            if let ledgerError = error as? ImageRecoveryLedger.Failure,
+               ledgerError == .stagedActionOutstanding {
+                captureBlockingRecoveryRecords(from: installation, for: key)
+                let blockingExpiry = installation.journal.snapshot.records.compactMap { record -> String? in
+                    switch record.exposure {
+                    case .staged(let exp), .stagedOrphaned(let exp), .insertionRefusedAwaitingOrigin(let exp):
+                        exp
+                    default: nil
+                    }
+                }.first
+                imageAttachments[key] = ImageAttachmentState(
+                    phase: .uncertain(
+                        message: "An earlier staged image must be cleared before uploading a new image.",
+                        expiry: blockingExpiry
+                    ),
+                    mediaType: normalized.mediaType,
+                    byteLength: normalized.byteLength,
+                    transformations: normalized.transformations,
+                    requiresClearConfirmation: false
+                )
+                return
+            }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: Self.storageFailureMessage(for: error), canRetry: true),
                 mediaType: normalized.mediaType,
@@ -1054,52 +1217,105 @@ extension MachineStore {
 
     // MARK: Once-Only Claim for Separate Ordinary Send
 
-    /// Claims the confirmed image draft at most once for an ordinary `user_input` Send (including
-    /// empty-content image-only Send). Returns nil when no valid claim is possible; never replays.
+    enum ImageDraftSendClaim {
+        case notApplicable
+        case blocked(String)
+        case claimed(permit: RemiConnection.ImageSendPermit, bindingID: String)
+    }
+
+    /// Claims the confirmed image draft at most once for BOTH text-plus-image and image-only
+    /// `user_input` Send, deriving the wire binding from the claimed draft and issuing a revocable
+    /// send permit. Blocks ordinary Send while any reference may still be present in Claude's draft
+    /// and its status is unresolved.
     func claimInsertedImageDraftForSend(
         machineID: String,
         sessionID: String,
         messageID: String,
         origin: OutgoingOrigin,
-        requireConfirmedDraft: Bool
-    ) -> Bool {
+        contentIsEmpty: Bool,
+        requestedClaudeSessionId: String?
+    ) -> ImageDraftSendClaim {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard let state = imageAttachments[key], case .inserted(let expiry) = state.phase,
-              let runtime = imageAttachmentRuntimes[key]
-        else {
-            return !requireConfirmedDraft
-        }
+        let state = imageAttachments[key] ?? .idle
 
-        if let expiryDate = WireTimestamp.date(from: expiry), Date() >= expiryDate {
-            expireImageAttachment(for: key, runtime: runtime)
-            return !requireConfirmedDraft
-        }
+        switch state.phase {
+        case .inserted(let expiry):
+            guard let runtime = imageAttachmentRuntimes[key] else {
+                return .blocked("The image draft is no longer active. Clear the image status before sending.")
+            }
+            guard let expiryDate = WireTimestamp.date(from: expiry), Date() < expiryDate else {
+                expireImageAttachment(for: key, runtime: runtime)
+                return .blocked("The image draft expired. Clear the image status before sending.")
+            }
+            guard !runtime.sendClaimed else {
+                return .blocked("This image draft is already being submitted.")
+            }
+            guard !sessionHasWaitingQuestions(machineID: machineID, sessionID: sessionID) else {
+                return .blocked("Answer the waiting prompt before sending.")
+            }
+            if let requestedClaudeSessionId,
+               !WireGuards.same(requestedClaudeSessionId, runtime.binding.harnessSessionId) {
+                return .blocked("The session changed. Clear the image status before sending.")
+            }
+            guard runtime.endpoint == origin.endpoint,
+                  runtime.generation == origin.connection,
+                  case .ready(let route) = imageRoute(machineID: machineID, sessionID: sessionID),
+                  route.endpoint == runtime.endpoint,
+                  route.generation == runtime.generation,
+                  route.binding == runtime.binding,
+                  revalidateSecureDirectAdmission(runtime.admission) == nil
+            else {
+                return .blocked("The session changed. Clear the image status before sending.")
+            }
 
-        guard !runtime.sendClaimed,
-              !sessionHasWaitingQuestions(machineID: machineID, sessionID: sessionID),
-              runtime.endpoint == origin.endpoint,
-              runtime.generation == origin.connection,
-              case .ready(let route) = imageRoute(machineID: machineID, sessionID: sessionID),
-              route.endpoint == runtime.endpoint,
-              route.generation == runtime.generation,
-              route.binding == runtime.binding,
-              revalidateSecureDirectAdmission(runtime.admission) == nil
-        else {
-            return !requireConfirmedDraft
-        }
+            // One-effect fence: claim and mint a revocable socket-write permit before handoff so
+            // repeat taps cannot send twice and retirement/expiry synchronously blocks socket write.
+            let ticket = ImageEffectTicket()
+            let permit = RemiConnection.ImageSendPermit(
+                ticket: ticket,
+                sessionID: sessionID,
+                bindingID: runtime.binding.harnessSessionId,
+                expiresAt: expiryDate
+            )
+            runtime.sendClaimed = true
+            runtime.sendMessageID = messageID
+            runtime.sendOrigin = origin
+            runtime.sendPermit = ticket
+            imageAttachments[key] = ImageAttachmentState(
+                phase: .sendSubmitting(expiry: expiry),
+                mediaType: state.mediaType,
+                byteLength: state.byteLength,
+                transformations: state.transformations,
+                requiresClearConfirmation: true
+            )
+            return .claimed(permit: permit, bindingID: runtime.binding.harnessSessionId)
 
-        // One-effect fence: claim before socket handoff so repeat taps cannot send twice.
-        runtime.sendClaimed = true
-        runtime.sendMessageID = messageID
-        runtime.sendOrigin = origin
-        imageAttachments[key] = ImageAttachmentState(
-            phase: .sendSubmitting(expiry: expiry),
-            mediaType: state.mediaType,
-            byteLength: state.byteLength,
-            transformations: state.transformations,
-            requiresClearConfirmation: true
-        )
-        return true
+        case .inserting, .insertedExpired, .sendSubmitting, .sendUncertain:
+            return .blocked("Cannot send while an image reference in the draft is unresolved. Wait for it to finish or clear the image status first.")
+
+        case .uncertain, .insertionRefused:
+            if state.requiresClearConfirmation {
+                return .blocked("An image reference may still be in the draft. Check the session and clear the image status before sending.")
+            }
+            return contentIsEmpty
+                ? .blocked("Cannot send image draft: confirm an active image in the draft first.")
+                : .notApplicable
+
+        case .sendRequested:
+            return contentIsEmpty
+                ? .blocked("This image draft was already submitted.")
+                : .notApplicable
+
+        case .idle, .preparing, .uploading, .checking, .cancelling, .staged, .cancelled, .expired, .refused:
+            return contentIsEmpty
+                ? .blocked("Cannot send image draft: confirm an active image in the draft first.")
+                : .notApplicable
+        }
+    }
+
+    func revokeQueuedImageSend(for key: MachineSessionKey) {
+        guard let runtime = imageAttachmentRuntimes[key] else { return }
+        _ = runtime.sendPermit?.retire()
     }
 
     func finishImageDraftSend(
@@ -1110,10 +1326,15 @@ extension MachineStore {
     ) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let runtime = imageAttachmentRuntimes[key],
-              runtime.sendMessageID == messageID,
-              let state = imageAttachments[key],
-              let expiry = state.expiresAt
+              runtime.sendMessageID == messageID
         else { return }
+        let permitRetirement = runtime.sendPermit?.retire() ?? .noEffect
+        runtime.sendPermit = nil
+        // If retirement or expiry already transitioned the draft out of `.sendSubmitting`, preserve it.
+        guard let state = imageAttachments[key],
+              case .sendSubmitting(let expiry) = state.phase
+        else { return }
+
         switch result {
         case .handedOff:
             imageAttachments[key] = ImageAttachmentState(
@@ -1123,9 +1344,54 @@ extension MachineStore {
                 transformations: state.transformations,
                 requiresClearConfirmation: true
             )
-        case .notInvoked, .uncertain:
+        case .uncertain:
             imageAttachments[key] = ImageAttachmentState(
                 phase: .sendUncertain(expiry: expiry),
+                mediaType: state.mediaType,
+                byteLength: state.byteLength,
+                transformations: state.transformations,
+                requiresClearConfirmation: true
+            )
+        case .notInvoked:
+            // Only restore the unclaimed `.inserted` state when non-invocation is proven AND the
+            // original route, binding, admission and expiry still hold.
+            guard permitRetirement == .noEffect else {
+                imageAttachments[key] = ImageAttachmentState(
+                    phase: .sendUncertain(expiry: expiry),
+                    mediaType: state.mediaType,
+                    byteLength: state.byteLength,
+                    transformations: state.transformations,
+                    requiresClearConfirmation: true
+                )
+                return
+            }
+            guard let expiryDate = WireTimestamp.date(from: expiry), Date() < expiryDate else {
+                expireImageAttachment(for: key, runtime: runtime)
+                return
+            }
+            guard case .ready(let route) = imageRoute(machineID: machineID, sessionID: sessionID),
+                  route.endpoint == runtime.endpoint,
+                  route.generation == runtime.generation,
+                  route.binding == runtime.binding,
+                  revalidateSecureDirectAdmission(runtime.admission) == nil
+            else {
+                imageAttachments[key] = ImageAttachmentState(
+                    phase: .uncertain(
+                        message: "Added to draft, but the session changed before sending. Check the session before retrying.",
+                        expiry: expiry
+                    ),
+                    mediaType: state.mediaType,
+                    byteLength: state.byteLength,
+                    transformations: state.transformations,
+                    requiresClearConfirmation: true
+                )
+                return
+            }
+            runtime.sendClaimed = false
+            runtime.sendMessageID = nil
+            runtime.sendOrigin = nil
+            imageAttachments[key] = ImageAttachmentState(
+                phase: .inserted(expiry: expiry),
                 mediaType: state.mediaType,
                 byteLength: state.byteLength,
                 transformations: state.transformations,
@@ -1151,12 +1417,27 @@ extension MachineStore {
 
     // MARK: Lifecycle & Connection Retirement
 
-    /// Closes open file readers and protected descriptors on background/lock without resending.
+    /// Closes open file readers and protected descriptors on background/lock, revokes ALL action
+    /// authority and queued send permits, cancels active picker loads, drops transfer owners so the
+    /// installation owner releases cleanly, and retains only cleanup-only record IDs (#1313).
     public func retireImageAttachmentsForLifecycle() {
-        for (key, runtime) in imageAttachmentRuntimes {
-            runtime.task?.cancel()
-            runtime.task = nil
+        cancelActiveImageAdmissions { _ in true }
+        for (key, runtime) in Array(imageAttachmentRuntimes) {
+            runtime.cancelTasks()
+            let sendRetirement = runtime.sendPermit?.retire()
+            runtime.sendPermit = nil
+            let slot = runtime.transfer?.connectionSlot
             runtime.transfer?.retireForLifecycle()
+            runtime.transfer = nil
+            if let slot {
+                retiredImageSlotTasks[key] = Task {
+                    await slot.connection.retireImageOperationForLifecycle(authority: slot.authority)
+                }
+            }
+            if let recordID = runtime.recordID {
+                retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+            }
+            imageAttachmentRuntimes[key] = nil
             if let current = imageAttachments[key] {
                 switch current.phase {
                 case .preparing:
@@ -1166,6 +1447,17 @@ extension MachineStore {
                         phase: .uncertain(
                             message: "Upload stopped when the app paused. Check the session before retrying.",
                             expiry: current.expiresAt
+                        ),
+                        mediaType: current.mediaType,
+                        byteLength: current.byteLength,
+                        transformations: current.transformations,
+                        requiresClearConfirmation: false
+                    )
+                case .staged(let expiry):
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: "The app paused before this image was added to the draft. Clear this status and upload again.",
+                            expiry: expiry
                         ),
                         mediaType: current.mediaType,
                         byteLength: current.byteLength,
@@ -1183,6 +1475,49 @@ extension MachineStore {
                         transformations: current.transformations,
                         requiresClearConfirmation: true
                     )
+                case .inserted(let expiry):
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: "Added to draft, but the app paused. Check the session before sending.",
+                            expiry: expiry
+                        ),
+                        mediaType: current.mediaType,
+                        byteLength: current.byteLength,
+                        transformations: current.transformations,
+                        requiresClearConfirmation: true
+                    )
+                case .sendSubmitting(let expiry):
+                    if sendRetirement == .noEffect {
+                        imageAttachments[key] = ImageAttachmentState(
+                            phase: .uncertain(
+                                message: "Added to draft, but the app paused before sending. Check the session before sending.",
+                                expiry: expiry
+                            ),
+                            mediaType: current.mediaType,
+                            byteLength: current.byteLength,
+                            transformations: current.transformations,
+                            requiresClearConfirmation: true
+                        )
+                    } else {
+                        imageAttachments[key] = ImageAttachmentState(
+                            phase: .sendUncertain(expiry: expiry),
+                            mediaType: current.mediaType,
+                            byteLength: current.byteLength,
+                            transformations: current.transformations,
+                            requiresClearConfirmation: true
+                        )
+                    }
+                case .insertionRefused(let message, let expiry, _):
+                    imageAttachments[key] = ImageAttachmentState(
+                        phase: .uncertain(
+                            message: message,
+                            expiry: expiry
+                        ),
+                        mediaType: current.mediaType,
+                        byteLength: current.byteLength,
+                        transformations: current.transformations,
+                        requiresClearConfirmation: current.requiresClearConfirmation
+                    )
                 default:
                     break
                 }
@@ -1192,12 +1527,16 @@ extension MachineStore {
     }
 
     func imageAttachmentsConnectionLost(_ endpoint: MachineEndpoint) {
-        for (key, runtime) in imageAttachmentRuntimes where runtime.endpoint == endpoint {
+        for (id, active) in Array(activeImageAdmissions) where active.endpoint == endpoint {
+            activeImageAdmissions.removeValue(forKey: id)?.cancel()
+        }
+        for (key, runtime) in Array(imageAttachmentRuntimes) where runtime.endpoint == endpoint {
             retireSingleImageAttachment(key: key, runtime: runtime, sessionEnded: false)
         }
     }
 
     func retireImageAttachments(where predicate: (MachineSessionKey) -> Bool, sessionEnded: Bool = false) {
+        cancelActiveImageAdmissions(where: predicate)
         for (key, runtime) in Array(imageAttachmentRuntimes) where predicate(key) {
             retireSingleImageAttachment(key: key, runtime: runtime, sessionEnded: sessionEnded)
         }
@@ -1208,8 +1547,21 @@ extension MachineStore {
         runtime: SessionImageAttachmentRuntime,
         sessionEnded: Bool
     ) {
+        cancelActiveImageAdmissions { $0 == key }
         runtime.cancelTasks()
+        let sendRetirement = runtime.sendPermit?.retire()
+        runtime.sendPermit = nil
+        let slot = runtime.transfer?.connectionSlot
         runtime.transfer?.retireForLifecycle()
+        runtime.transfer = nil
+        if let slot {
+            retiredImageSlotTasks[key] = Task {
+                await slot.connection.retireImageOperationForLifecycle(authority: slot.authority)
+            }
+        }
+        if let recordID = runtime.recordID {
+            retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+        }
         guard let current = imageAttachments[key] else {
             imageAttachmentRuntimes[key] = nil
             return
@@ -1269,7 +1621,7 @@ extension MachineStore {
         case .staged(let expiry):
             imageAttachments[key] = ImageAttachmentState(
                 phase: .uncertain(
-                    message: "The connection changed. Upload this image again to add it to a draft.",
+                    message: "The connection changed. Clear this status and upload again to add it to a draft.",
                     expiry: expiry
                 ),
                 mediaType: current.mediaType,
@@ -1300,12 +1652,36 @@ extension MachineStore {
                 requiresClearConfirmation: true
             )
         case .sendSubmitting(let expiry):
+            if sendRetirement == .noEffect {
+                imageAttachments[key] = ImageAttachmentState(
+                    phase: .uncertain(
+                        message: "Added to draft, but the connection changed before sending. Check the session before sending.",
+                        expiry: expiry
+                    ),
+                    mediaType: current.mediaType,
+                    byteLength: current.byteLength,
+                    transformations: current.transformations,
+                    requiresClearConfirmation: true
+                )
+            } else {
+                imageAttachments[key] = ImageAttachmentState(
+                    phase: .sendUncertain(expiry: expiry),
+                    mediaType: current.mediaType,
+                    byteLength: current.byteLength,
+                    transformations: current.transformations,
+                    requiresClearConfirmation: true
+                )
+            }
+        case .insertionRefused(let message, let expiry, _):
             imageAttachments[key] = ImageAttachmentState(
-                phase: .sendUncertain(expiry: expiry),
+                phase: .uncertain(
+                    message: message,
+                    expiry: expiry
+                ),
                 mediaType: current.mediaType,
                 byteLength: current.byteLength,
                 transformations: current.transformations,
-                requiresClearConfirmation: true
+                requiresClearConfirmation: current.requiresClearConfirmation
             )
         default:
             break
@@ -1487,6 +1863,21 @@ extension MachineStore {
 
     private func expireImageAttachment(for key: MachineSessionKey, runtime: SessionImageAttachmentRuntime) {
         guard imageAttachmentRuntimes[key] === runtime, let current = imageAttachments[key] else { return }
+        runtime.cancelTasks()
+        _ = runtime.sendPermit?.retire()
+        runtime.sendPermit = nil
+        let slot = runtime.transfer?.connectionSlot
+        runtime.transfer?.retireForLifecycle()
+        runtime.transfer = nil
+        if let slot {
+            retiredImageSlotTasks[key] = Task {
+                await slot.connection.retireImageOperationForLifecycle(authority: slot.authority)
+            }
+        }
+        if let recordID = runtime.recordID {
+            retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+        }
+        imageAttachmentRuntimes[key] = nil
         switch current.phase {
         case .staged:
             imageAttachments[key] = ImageAttachmentState(
@@ -1517,31 +1908,138 @@ extension MachineStore {
         }
     }
 
-    private func cleanupSettledRuntime(for key: MachineSessionKey, confirmClearPossibleReference: Bool) async {
-        guard let runtime = imageAttachmentRuntimes.removeValue(forKey: key) else { return }
-        runtime.cancelTasks()
-        await runtime.transfer?.releaseSettledConnectionSlot()
-        runtime.transfer = nil
-        guard let recordID = runtime.recordID, let handle = imageStorageHandle else { return }
-        // Inspect and abandon local snapshot in an inner scope so `owner` (and its lease claim)
-        // is released before maintenance compaction claims the lease.
-        let exposure: ImageRecoveryLedger.Exposure? = {
+    /// Rehydrates cleanup-only record IDs after app relaunch so explicit Clear Status can compact
+    /// orphaned staged/refused/pre-staging records that would otherwise block every new upload (#1313).
+    /// Never revives transfer/insertion authority and never compacts `.insertionUncertain`.
+    func rehydrateImageRecoveryIfNeeded(machineID: String, sessionID: String) {
+        guard hasExistingImageRecoveryStorage() else { return }
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard case .ready = imageRoute(machineID: machineID, sessionID: sessionID) else { return }
+        guard let handle = try? resolvedImageStorageHandle() else { return }
+        let blockingExpiry: String? = {
             guard let owner = try? handle.activeOwner() else { return nil }
-            if owner.journal.snapshot.localSnapshotID == recordID {
-                try? owner.snapshots.abandon(id: recordID, confirmed: true)
+            captureBlockingRecoveryRecords(from: owner, for: key)
+            return owner.journal.snapshot.records.compactMap { record -> String? in
+                switch record.exposure {
+                case .staged(let exp), .stagedOrphaned(let exp), .insertionRefusedAwaitingOrigin(let exp):
+                    exp
+                default:
+                    nil
+                }
+            }.first
+        }()
+        if imageAttachmentRuntimes.values.allSatisfy({ $0.transfer == nil }) {
+            handle.closeOwner()
+        }
+        if let blockingExpiry, (imageAttachments[key] ?? .idle).phase == .idle {
+            imageAttachments[key] = ImageAttachmentState(
+                phase: .uncertain(
+                    message: "An earlier staged image from before restart needs to be cleared before uploading a new image.",
+                    expiry: blockingExpiry
+                ),
+                requiresClearConfirmation: false
+            )
+        }
+    }
+
+    private func captureBlockingRecoveryRecords(from owner: ImageInstallationOwner, for key: MachineSessionKey) {
+        for record in owner.journal.snapshot.records {
+            switch record.exposure {
+            case .staged, .stagedOrphaned, .insertionRefusedAwaitingOrigin,
+                 .copyOrphaned, .preparedOrphaned, .partialOrphaned, .stagingOrphaned:
+                rehydratedBlockingImageRecordIDs.insert(record.id)
+                retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
+            case .insertionConfirmed:
+                // Only scope-matched confirmed records belong to this session's clear confirmation.
+                if let fp = record.fingerprint,
+                   case .ready(let route) = imageRoute(machineID: key.machineID, sessionID: key.sessionID),
+                   owner.matchesScope(fp, machineKey: route.machineKey, sessionID: key.sessionID, binding: route.binding) {
+                    retiredImageCleanupRecordIDs[key, default: []].insert(record.id)
+                }
+            default:
+                break
             }
-            return owner.journal.snapshot.records.first(where: { $0.id == recordID })?.exposure
+        }
+    }
+
+    private func hasExistingImageRecoveryStorage() -> Bool {
+        if imageStorageHandle != nil || imageStorageFactory != nil { return true }
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return false
+        }
+        let journalPath = base
+            .appendingPathComponent("Remi", isDirectory: true)
+            .appendingPathComponent("image-transfers", isDirectory: true)
+            .appendingPathComponent(".image-journal", isDirectory: false)
+            .path
+        return FileManager.default.fileExists(atPath: journalPath)
+    }
+
+    private func cleanupSettledRuntime(for key: MachineSessionKey, confirmClearPossibleReference: Bool) async {
+        if let slotTask = retiredImageSlotTasks.removeValue(forKey: key) {
+            await slotTask.value
+        }
+        let sessionRecordIDs = retiredImageCleanupRecordIDs.removeValue(forKey: key) ?? []
+        var recordIDs = sessionRecordIDs
+        if let runtime = imageAttachmentRuntimes.removeValue(forKey: key) {
+            runtime.cancelTasks()
+            _ = runtime.sendPermit?.retire()
+            runtime.sendPermit = nil
+            await runtime.transfer?.releaseSettledConnectionSlot()
+            runtime.transfer = nil
+            if let recordID = runtime.recordID {
+                recordIDs.insert(recordID)
+            }
+        }
+        recordIDs.formUnion(rehydratedBlockingImageRecordIDs)
+        guard !recordIDs.isEmpty else { return }
+        guard let handle = imageStorageHandle ?? (hasExistingImageRecoveryStorage() ? (try? resolvedImageStorageHandle()) : nil) else {
+            retiredImageCleanupRecordIDs[key, default: []].formUnion(recordIDs)
+            return
+        }
+        // Inspect and abandon local snapshots in an inner scope so `owner` (and its lease claim)
+        // is released before maintenance compaction claims the lease.
+        let exposuresByID: [UUID: ImageRecoveryLedger.Exposure]? = {
+            guard let owner = try? handle.activeOwner() else { return nil }
+            var map: [UUID: ImageRecoveryLedger.Exposure] = [:]
+            for recordID in recordIDs {
+                if owner.journal.snapshot.localSnapshotID == recordID {
+                    try? owner.snapshots.abandon(id: recordID, confirmed: true)
+                }
+                if let exposure = owner.journal.snapshot.records.first(where: { $0.id == recordID })?.exposure {
+                    map[recordID] = exposure
+                }
+            }
+            return map
         }()
         handle.closeOwner()
-        guard let exposure else { return }
-        switch exposure {
-        case .insertionConfirmed where confirmClearPossibleReference:
-            try? handle.compactConfirmedInsertion(recordID: recordID, confirmed: true)
-        case .insertionInFlight, .insertionUncertain, .insertionConfirmed:
-            // Never compact an uncertain insertion; retain its durable fence across relaunch.
-            break
-        default:
-            try? handle.compactNoInsertion(recordID: recordID, confirmed: true)
+        guard let exposuresByID else {
+            // Storage unavailable (for example locked Keychain): retain cleanup IDs for a later retry.
+            retiredImageCleanupRecordIDs[key, default: []].formUnion(recordIDs)
+            return
+        }
+        for recordID in recordIDs {
+            guard let exposure = exposuresByID[recordID] else {
+                rehydratedBlockingImageRecordIDs.remove(recordID)
+                continue
+            }
+            switch exposure {
+            case .insertionConfirmed where confirmClearPossibleReference:
+                if (try? handle.compactConfirmedInsertion(recordID: recordID, confirmed: true)) != nil {
+                    rehydratedBlockingImageRecordIDs.remove(recordID)
+                } else {
+                    retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+                }
+            case .insertionInFlight, .insertionUncertain, .insertionConfirmed:
+                // Never compact an uncertain insertion; retain its durable fence across relaunch.
+                break
+            default:
+                if (try? handle.compactNoInsertion(recordID: recordID, confirmed: true)) != nil {
+                    rehydratedBlockingImageRecordIDs.remove(recordID)
+                } else {
+                    retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
+                }
+            }
         }
     }
 

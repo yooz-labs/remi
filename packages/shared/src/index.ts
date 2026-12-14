@@ -380,6 +380,10 @@ export {
   isImageStagingCandidate,
   isImageInsertionCandidate,
   isStructuredChatCandidate,
+  extractImageStagingRefusalCorrelation,
+  extractImageInsertionRefusalCorrelation,
+  type BoundedImageStagingRefusalCorrelation,
+  type BoundedImageInsertionRefusalCorrelation,
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.

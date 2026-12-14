@@ -332,24 +332,12 @@ import UniformTypeIdentifiers
             }
             defer { close(parentFD); close(rootFD) }
             let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
-            let backing = backend.operations
-            func strip(_ input: CFDictionary) -> CFDictionary {
-                var values = input as! [String: Any]
-                values.removeValue(forKey: kSecAttrAccessGroup as String)
-                values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-                return values as CFDictionary
-            }
-            let ops = NativeKeychainOperations(
-                copyMatching: { backing.copyMatching(strip($0), $1) },
-                add: { backing.add(strip($0), $1) },
-                update: { backing.update(strip($0), $1) }
-            )
             let keys = ImageInstallationKeyStore(
                 lease: lease,
                 accessGroup: "9DQ459HAZB.live.yooz.remi",
                 service: service,
                 account: account,
-                operations: ops
+                operations: backend.operations
             )
             return ImageAttachmentStorageHandle(lease: lease, keys: keys)
         }
@@ -485,7 +473,12 @@ import UniformTypeIdentifiers
                 claudeSessionId: fixture.bindingID
             )
             #expect(textSent)
-            let afterText = try await fixture.stats()
+            let textDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var afterText = try await fixture.stats()
+            while (afterText["inputs"] as? Int ?? 0) < 2 && ContinuousClock.now < textDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+                afterText = try await fixture.stats()
+            }
             #expect(afterText["inputs"] as? Int == 2)
             #expect(afterText["emptyInputs"] as? Int == 1)
 
@@ -570,7 +563,42 @@ import UniformTypeIdentifiers
             _ = try await fixture.command("release-prompt")
             try await Self.waitUntil(10) { store.machines.first?.questions.isEmpty ?? false }
 
-            // Binding rotation after insertion retires image-only Send (zero Send).
+            // Force ACTUAL child socket loss while `.inserted`: retires draft and blocks both empty & text Send.
+            let disconnectResp = try await fixture.command("disconnect-child")
+            #expect(disconnectResp["disconnected"] as? Bool == true)
+            try await Self.waitUntil(10) {
+                if case .uncertain = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
+                    return true
+                }
+                return false
+            }
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let sentAfterDisconnect = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: nil
+            )
+            #expect(!sentAfterDisconnect)
+            let textBlockedAfterDisconnect = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "text must not bypass uncertain reference"
+            )
+            #expect(!textBlockedAfterDisconnect)
+            let afterDisconnect = try await fixture.stats()
+            #expect(afterDisconnect["wireInputs"] as? Int == 0)
+            #expect(afterDisconnect["inputs"] as? Int == 0)
+
+            // Wait for reconnect, clear confirmed-possible-reference status, stage + insert again,
+            // then test binding rotation after insertion (zero wire + zero PTY).
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
+            try await Self.waitUntil(20) {
+                store.imageAttachmentBlock(machineID: machineID, sessionID: fixture.sessionID) == nil
+            }
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected inserted before binding rotation")
+                await fixture.stop()
+                return
+            }
+
             _ = try await fixture.command("rotate-binding")
             try await Self.waitUntil(10) {
                 !store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID)
@@ -579,7 +607,9 @@ import UniformTypeIdentifiers
                 machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
             )
             #expect(!sentAfterRotation)
-            #expect(try await fixture.stats()["inputs"] as? Int == 0)
+            let afterRotation = try await fixture.stats()
+            #expect(afterRotation["wireInputs"] as? Int == 0)
+            #expect(afterRotation["inputs"] as? Int == 0)
 
             await fixture.stop()
         } catch {
@@ -738,6 +768,369 @@ import UniformTypeIdentifiers
         let active = try reopened.activeOwner()
         #expect(active.journal.snapshot.localSnapshotID == nil)
         #expect(!FileManager.default.fileExists(atPath: orphanPath.path))
+    }
+
+    @MainActor
+    @Test func naturalExpiryRetiresInsertedDraftAndBlocksEmptyAndTextSendWithZeroWireOrPTYInput() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            // Arm real short expiry (450ms) on host staged result, stage, and insert before expiry.
+            _ = try await fixture.command("short-expiry")
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected inserted before short expiry")
+                await fixture.stop()
+                return
+            }
+
+            // Wait for real expiry timer to transition to `.insertedExpired`.
+            try await Self.waitUntil(10) {
+                if case .insertedExpired = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
+                    return true
+                }
+                return false
+            }
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+
+            // Both empty image-only AND nonempty text Send MUST be blocked while expired reference is unresolved.
+            #expect(!(await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "")))
+            #expect(!(await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "caption must not submit expired draft")))
+            let stats = try await fixture.stats()
+            #expect(stats["wireInputs"] as? Int == 0)
+            #expect(stats["inputs"] as? Int == 0)
+            #expect(stats["containsNewline"] as? Bool == false)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func queuedImageSendPermitRevokesOnLifecycleAndNotInvokedRestoresClaim() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+            let key = store.sessionKey(machineID: machineID, sessionID: fixture.sessionID)
+            let endpoint = try #require(store.ownedSessionRoutes[key])
+            let conn = try #require(store.connections[endpoint])
+
+            // Stage + insert.
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .inserted(let expiry) = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected inserted")
+                await fixture.stop()
+                return
+            }
+
+            // 1. Proven `.notInvoked` (transport fails before socket entry) restores unclaimed `.inserted`
+            //    when original admission and expiry still hold (#1313 F12).
+            await conn.ownedSetChatBeforeSend { throw FixtureError.deadline }
+            let failedBeforeWrite = await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "")
+            await conn.ownedSetChatBeforeSend(nil)
+            #expect(!failedBeforeWrite)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .inserted(expiry: expiry))
+            #expect(store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let afterNotInvoked = try await fixture.stats()
+            #expect(afterNotInvoked["wireInputs"] as? Int == 0)
+            #expect(afterNotInvoked["inputs"] as? Int == 0)
+
+            // 2. Queued Send paused right before socket entry: synchronous lifecycle retirement revokes
+            //    the permit so ZERO bytes enter the socket, AND repeated text-plus-image Send is blocked (#1313 F6, F7, F8).
+            actor Gate {
+                var entered = false
+                var released = false
+                func hold() async throws {
+                    entered = true
+                    while !released { try await Task.sleep(for: .milliseconds(5)) }
+                }
+                func release() { released = true }
+            }
+            let gate = Gate()
+            await conn.ownedSetChatBeforeSend { try await gate.hold() }
+            // Pass claudeSessionId: nil to prove wire binding is derived from the claimed draft.
+            let queuedSend = Task { @MainActor in
+                await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "caption with image", claudeSessionId: nil)
+            }
+            try await Self.waitUntil(10) {
+                store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .sendSubmitting(expiry: expiry)
+            }
+            while !(await gate.entered) { try await Task.sleep(for: .milliseconds(5)) }
+
+            // Repeated text-plus-image Send while `.sendSubmitting` MUST be blocked.
+            let repeatWhileSubmitting = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "second tap while submitting"
+            )
+            #expect(!repeatWhileSubmitting)
+
+            // Retire for background/lock while the first Send is still paused before socket entry.
+            store.retireImageAttachmentsForLifecycle()
+            await gate.release()
+            let queuedResult = await queuedSend.value
+            await conn.ownedSetChatBeforeSend(nil)
+            #expect(!queuedResult)
+            let afterLifecycleRevoke = try await fixture.stats()
+            #expect(afterLifecycleRevoke["wireInputs"] as? Int == 0)
+            #expect(afterLifecycleRevoke["inputs"] as? Int == 0)
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+
+            // 3. Verify text-plus-image Send claims once when permitted (claudeSessionId: nil derives binding).
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            let sentTextPlusImage = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "describe this image", claudeSessionId: nil
+            )
+            #expect(sentTextPlusImage)
+            let repeatEmpty = await store.sendChat(machineID: machineID, sessionId: fixture.sessionID, content: "")
+            #expect(!repeatEmpty)
+            try await Self.waitUntil(5) {
+                if case .sendRequested = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
+                    return true
+                }
+                return false
+            }
+            let sendDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var afterTextPlusImage = try await fixture.stats()
+            while (afterTextPlusImage["inputs"] as? Int ?? 0) < 1 && ContinuousClock.now < sendDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+                afterTextPlusImage = try await fixture.stats()
+            }
+            #expect(afterTextPlusImage["wireInputs"] as? Int == 1)
+            #expect(afterTextPlusImage["inputs"] as? Int == 1)
+            #expect(afterTextPlusImage["emptyInputs"] as? Int == 0)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func lifecycleAndDisconnectDropOwnerRetainCleanupRecordAndRelaunchRehydratesClear() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            // 1. Stage image, then trigger lifecycle retirement: `.staged` MUST become non-actionable
+            //    and `ImageTransferOwner` MUST be dropped so `ImageInstallationOwner` releases its lease (#1313 F8).
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged")
+                await fixture.stop()
+                return
+            }
+            store.retireImageAttachmentsForLifecycle()
+            guard case .uncertain = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged draft to retire on lifecycle, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            // Add to draft MUST be a no-op after lifecycle retirement (0 insertions).
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            #expect(try await fixture.stats()["insertions"] as? Int == 0)
+
+            // Prove `ImageInstallationOwner` was actually released (reopening lease succeeds immediately).
+            try {
+                let reopenedLeaseHandle = try #require(store.imageStorageHandle)
+                let reopenedOwner = try ImageInstallationOwner.open(lease: reopenedLeaseHandle.lease, keys: reopenedLeaseHandle.keys)
+                #expect(reopenedOwner.journal.snapshot.records.count == 1)
+                reopenedLeaseHandle.closeOwner()
+            }()
+
+            // Explicit Clear Status compacts the retired staged record so a new upload succeeds (#1313 F9).
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            // 2. Stage again, then force ACTUAL child socket disconnect; Clear Status MUST compact the
+            //    retained record ID so a fresh upload succeeds after reconnect (#1313 F9).
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected second staged upload after Clear Status")
+                await fixture.stop()
+                return
+            }
+            _ = try await fixture.command("disconnect-child")
+            try await Self.waitUntil(10) {
+                if case .uncertain = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
+                    return true
+                }
+                return false
+            }
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            // Wait for reconnect, then stage a 3rd time to prove the ledger is NOT wedged by stagedActionOutstanding.
+            try await Self.waitUntil(20) {
+                store.imageAttachmentBlock(machineID: machineID, sessionID: fixture.sessionID) == nil
+            }
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected third staged upload after disconnect + Clear, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            // Leave this 3rd record `.staged` and simulate app relaunch with a brand-new MachineStore
+            // pointing to the exact same storage directory + Keychain backend (#1313 F9 relaunch rehydration).
+            store.retireImageAttachmentsForLifecycle()
+            store.stop()
+            store.imageStorageHandle = nil
+
+            let imgParent = env.imageParent
+            let imgRoot = imgParent.appendingPathComponent("images")
+            let relaunchProfileDir = env.tempDir.appendingPathComponent("profiles-relaunch")
+            try FileManager.default.createDirectory(at: relaunchProfileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let ca = try OwnedRelayCA(path: fixture.certPath)
+            let relaunchSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            defer { relaunchSession.invalidateAndCancel() }
+            let relaunchedStore = MachineStore(
+                profiles: [],
+                identity: identity,
+                clientVersion: "test",
+                clientId: "direct-image-relaunch-test"
+            )
+            relaunchedStore.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: relaunchProfileDir))
+            relaunchedStore.useOwnedTestSession(relaunchSession)
+            relaunchedStore.ownedSecureFixtureAdmissionControl = true
+            let backend = env.keychainBackend
+            let service = env.keychainService
+            let account = env.keychainAccount
+            relaunchedStore.imageStorageFactory = {
+                try IsolatedStoreEnv.openStorageHandle(
+                    parent: imgParent, root: imgRoot, backend: backend, service: service, account: account
+                )
+            }
+            defer { relaunchedStore.stop() }
+            relaunchedStore.start()
+            relaunchedStore.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = relaunchedStore.machines.first?.id else { return false }
+                return relaunchedStore.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+                    && relaunchedStore.imageAttachment(machineID: id, sessionID: fixture.sessionID).phase != ImageAttachmentState.Phase.idle
+            }
+            let relaunchedMachineID = try #require(relaunchedStore.machines.first?.id)
+            guard case .uncertain = relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected rehydrated blocking status after relaunch")
+                await fixture.stop()
+                return
+            }
+            // Clear Status on the relaunched store MUST compact `.stagedOrphaned` and unblock new uploads!
+            await relaunchedStore.dismissImageAttachment(
+                machineID: relaunchedMachineID, sessionID: fixture.sessionID, confirmedPossibleReference: false
+            )
+            #expect(relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase == ImageAttachmentState.Phase.idle)
+            await relaunchedStore.stageImage(
+                machineID: relaunchedMachineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png
+            )
+            guard case .staged = relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected upload to succeed after relaunch rehydration + Clear, got \(relaunchedStore.imageAttachment(machineID: relaunchedMachineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(try await fixture.stats()["begins"] as? Int == 4)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func liveAdmissionTokenCancelsProviderLoadAndBlocksStagingAfterRebindOrLifecycle() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            // 1. Acquire live admission token, register async provider load, then trigger background retirement.
+            guard case .admitted(let lifecycleToken) = store.beginImageSelection(machineID: machineID, sessionID: fixture.sessionID) else {
+                Issue.record("Expected live admission token")
+                await fixture.stop()
+                return
+            }
+            let lifecycleLoadTask: Task<Void, Never> = Task {
+                try? await Task.sleep(for: .seconds(30))
+                return
+            }
+            store.registerImageProviderTask(lifecycleLoadTask, for: lifecycleToken)
+            store.retireImageAttachmentsForLifecycle()
+            #expect(lifecycleLoadTask.isCancelled)
+            await store.stageImage(admissionToken: lifecycleToken, data: bytes, sourceContentType: .png)
+            #expect(try await fixture.stats()["begins"] as? Int == 0)
+
+            // 2. Acquire live admission token, register async provider load, then rotate session binding.
+            guard case .admitted(let rebindToken) = store.beginImageSelection(machineID: machineID, sessionID: fixture.sessionID) else {
+                Issue.record("Expected second live admission token")
+                await fixture.stop()
+                return
+            }
+            let rebindLoadTask: Task<Void, Never> = Task {
+                try? await Task.sleep(for: .seconds(30))
+                return
+            }
+            store.registerImageProviderTask(rebindLoadTask, for: rebindToken)
+            _ = try await fixture.command("rotate-binding")
+            try await Self.waitUntil(10) { rebindLoadTask.isCancelled }
+            #expect(rebindLoadTask.isCancelled)
+            // Staging with the pre-rebind token MUST send zero frames onto the replacement binding.
+            await store.stageImage(admissionToken: rebindToken, data: bytes, sourceContentType: .png)
+            #expect(try await fixture.stats()["begins"] as? Int == 0)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
     }
 
     // MARK: - OG-TRUST: System-Trusted WSS Direct Claude Image Control

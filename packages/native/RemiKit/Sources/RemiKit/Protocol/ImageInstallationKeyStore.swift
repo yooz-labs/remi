@@ -50,9 +50,14 @@ final class ImageInstallationKeyStore {
         let accessGroup: String
     }
 
-    /// Resolves the app-only signed default Keychain access group (distinct from the shared
-    /// secure-push extension group) or N2's Mac Debug fixture image-recovery namespace (#1313).
-    static func resolvedConfiguration(bundle: Bundle = .main) throws -> KeychainConfiguration {
+    /// Resolves the app-only signed default Keychain access group (matching `<AppIdentifierPrefix><bundleID>`,
+    /// distinct from the shared secure-push extension group and any other shared group) or N2's Mac Debug
+    /// fixture image-recovery namespace (#1313).
+    static func resolvedConfiguration(
+        bundle: Bundle = .main,
+        signedAppIdentifier: String? = currentSignedAppIdentifier(),
+        entitledAccessGroups: [String]? = currentEntitledAccessGroups()
+    ) throws -> KeychainConfiguration {
         #if os(macOS) && DEBUG
         if let fixture = try NativeFixtureKeychainScope.selected() {
             guard !fixture.image.accessGroup.isEmpty,
@@ -79,7 +84,57 @@ final class ImageInstallationKeyStore {
         guard !group.hasSuffix(".secure-push") else {
             throw Failure.unavailable(errSecMissingEntitlement)
         }
+        // Reject any plist-supplied group that does not match this app's own `<TeamPrefix>.<bundleIdentifier>`.
+        guard let bundleID = bundle.bundleIdentifier, !bundleID.isEmpty,
+              let dotIndex = group.firstIndex(of: ".") else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        let suffix = String(group[group.index(after: dotIndex)...])
+        guard WireGuards.same(suffix, bundleID) else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        if let signedAppIdentifier {
+            guard !signedAppIdentifier.isEmpty, WireGuards.same(group, signedAppIdentifier) else {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+        } else {
+            #if os(macOS)
+            if bundle.bundleURL.pathExtension == "app" {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+            #endif
+        }
+        if let entitledAccessGroups {
+            guard let defaultGroup = entitledAccessGroups.first,
+                  WireGuards.same(group, defaultGroup) else {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+        }
         return KeychainConfiguration(service: defaultService, account: defaultAccount, accessGroup: group)
+    }
+
+    static func currentSignedAppIdentifier() -> String? {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
+        for key in ["com.apple.application-identifier", "application-identifier"] {
+            if let value = SecTaskCopyValueForEntitlement(task, key as CFString, nil) as? String,
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    static func currentEntitledAccessGroups() -> [String]? {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
+        return SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil) as? [String]
+        #else
+        return nil
+        #endif
     }
 
     static func validateAccessGroup(_ accessGroup: String) throws {
@@ -89,15 +144,24 @@ final class ImageInstallationKeyStore {
     }
 
     /// A locked or unavailable Keychain is not an absent key and never triggers creation.
+    /// Verifies the returned item's access group and `WhenUnlockedThisDeviceOnly` accessibility
+    /// before accepting any existing witness.
     func load() throws -> Record? {
         try Self.validateAccessGroup(accessGroup)
         // One shared non-interactive context for every native Keychain read (#1768).
-        let request = NativeKeychainReadContext.readQuery(query)
+        var request = NativeKeychainReadContext.readQuery(query)
+        request[kSecReturnAttributes as String] = true
         var result: CFTypeRef?
         let status = operations.copyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw Failure.unavailable(status) }
-        guard let data = result as? Data else { throw Failure.malformed }
+        guard let attributes = result as? [String: Any],
+              let data = attributes[kSecValueData as String] as? Data,
+              let returnedGroup = attributes[kSecAttrAccessGroup as String] as? String,
+              let returnedAccessible = attributes[kSecAttrAccessible as String] as? String,
+              WireGuards.same(returnedGroup, accessGroup),
+              WireGuards.same(returnedAccessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+        else { throw Failure.malformed }
         return try Self.decode(data)
     }
 
@@ -375,6 +439,11 @@ final class ImageInstallationOwner {
     func fingerprint(machineKey: Data, sessionID: String, binding: AttachedBinding, imageDigest: Data) throws -> ImageRecoveryFingerprint {
         try ImageRecoveryFingerprint.make(secret: secret, machineKey: machineKey,
                                           sessionID: sessionID, binding: binding, imageDigest: imageDigest)
+    }
+
+    /// Checks whether a stored recovery fingerprint belongs to this session scope without exposing the secret.
+    func matchesScope(_ fingerprint: ImageRecoveryFingerprint, machineKey: Data, sessionID: String, binding: AttachedBinding) -> Bool {
+        fingerprint.matchesScope(secret: secret, machineKey: machineKey, sessionID: sessionID, binding: binding)
     }
 
     /// Applies an explicit ledger compaction or remote-cancellation receipt while no owner holds

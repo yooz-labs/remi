@@ -459,6 +459,10 @@ public final class MachineStore {
     /// Per-session direct Claude image attachment status (#1313).
     public internal(set) var imageAttachments: [MachineSessionKey: ImageAttachmentState] = [:]
     @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
+    @ObservationIgnored var retiredImageCleanupRecordIDs: [MachineSessionKey: Set<UUID>] = [:]
+    @ObservationIgnored var retiredImageSlotTasks: [MachineSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored var rehydratedBlockingImageRecordIDs: Set<UUID> = []
+    @ObservationIgnored var activeImageAdmissions: [UUID: ActiveImageAttachmentAdmission] = [:]
     @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?
     @ObservationIgnored var imageStorageFactory: (() throws -> ImageAttachmentStorageHandle)?
     /// Which routes may carry pane frames. Tests inject another; the app always uses `current`.
@@ -2103,6 +2107,11 @@ public final class MachineStore {
         // Terminal text and partial file bytes go with the machine.
         retireTerminalViews { keyMachineIDs.contains($0.machineID) }
         retireImageAttachments(where: { keyMachineIDs.contains($0.machineID) }, sessionEnded: true)
+        cancelActiveImageAdmissions { keyMachineIDs.contains($0.machineID) }
+        for (key, ids) in retiredImageCleanupRecordIDs where keyMachineIDs.contains(key.machineID) {
+            rehydratedBlockingImageRecordIDs.formUnion(ids)
+            retiredImageCleanupRecordIDs[key] = nil
+        }
         imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
@@ -2554,24 +2563,36 @@ public final class MachineStore {
         let scope = ensureOutgoingScope(for: machine)
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
         let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
+        let messageID = UUID().uuidString.lowercased()
+        let isEmptyImageOnly = content.isEmpty
+        let claim = claimInsertedImageDraftForSend(
+            machineID: machine.id,
+            sessionID: sessionId,
+            messageID: messageID,
+            origin: origin,
+            contentIsEmpty: isEmptyImageOnly,
+            requestedClaudeSessionId: claudeSessionId
+        )
+        let effectiveClaudeSessionID: String?
+        let imageSendPermit: RemiConnection.ImageSendPermit?
+        switch claim {
+        case .blocked(let reason):
+            latestOperationError = reason
+            return false
+        case .notApplicable:
+            effectiveClaudeSessionID = claudeSessionId
+            imageSendPermit = nil
+        case .claimed(let permit, let bindingID):
+            effectiveClaudeSessionID = bindingID
+            imageSendPermit = permit
+        }
         let message = UserInputMessage(
-            id: UUID().uuidString.lowercased(),
+            id: messageID,
             timestamp: Date().ISO8601Format(),
             sessionId: sessionId,
             content: content,
-            claudeSessionId: claudeSessionId
+            claudeSessionId: effectiveClaudeSessionID
         )
-        let isEmptyImageOnly = content.isEmpty
-        if !claimInsertedImageDraftForSend(
-            machineID: machine.id,
-            sessionID: sessionId,
-            messageID: message.id,
-            origin: origin,
-            requireConfirmedDraft: isEmptyImageOnly
-        ) {
-            latestOperationError = "Cannot send image draft: confirm an active image in the draft first."
-            return false
-        }
         let displayContent = isEmptyImageOnly ? "[Image draft]" : content
         guard trackOutgoing(key: key, id: message.id, content: displayContent, origin: origin, scope: scope) else {
             finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: .notInvoked)
@@ -2579,9 +2600,11 @@ public final class MachineStore {
             return false
         }
         // The transport fences the actual invocation to this concrete socket, including a
-        // queued relay send. Returning true transfers draft ownership to this retained row;
-        // it is not an acceptance claim and never triggers a retry.
-        let sendResult = await connection.sendChat(message, origin: socket)
+        // queued relay send, and for claimed image drafts also enforces the revocable permit,
+        // direct WSS Claude child binding, and expiry right before the socket write. Returning
+        // true transfers draft ownership to this retained row; it is not an acceptance claim and
+        // never triggers a retry.
+        let sendResult = await connection.sendChat(message, origin: socket, imageSendPermit: imageSendPermit)
         finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: sendResult)
         return recordOutgoingSendResult(sendResult, groupID: groupID, messageID: message.id, origin: origin)
     }
@@ -3792,7 +3815,8 @@ public final class MachineStore {
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
             for key in Set(terminalViews.keys)
                 .union(abandonedTerminalOpenRequestIDs.keys)
-                .union(imageAttachmentRuntimes.keys) where key.machineID == machineID {
+                .union(imageAttachmentRuntimes.keys)
+                .union(activeImageAdmissions.values.map(\.key)) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -3817,6 +3841,11 @@ public final class MachineStore {
                 if currentBinding == nil || currentBinding != previousBinding {
                     retireTerminalViews { $0 == key }
                     retireImageAttachments(where: { $0 == key }, sessionEnded: currentBinding == nil)
+                }
+            }
+            if activeOrigin {
+                for session in response.sessions where session.source == "daemon" {
+                    rehydrateImageRecoveryIfNeeded(machineID: machineID, sessionID: session.sessionId)
                 }
             }
             if endpoint != parent {
@@ -3883,6 +3912,7 @@ public final class MachineStore {
             } else {
                 machines[index].questions.append(message)
             }
+            revokeQueuedImageSend(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId))
             let resolvedID = Self.resolvedQuestionID(
                 machineID: machines[index].id,
                 sessionID: message.sessionId,
@@ -3909,6 +3939,9 @@ public final class MachineStore {
                 sessionId: snapshot.sessionId,
                 liveQuestionIDs: Set(snapshot.questionIds)
             )
+            if !snapshot.questionIds.isEmpty {
+                revokeQueuedImageSend(for: MachineSessionKey(machineID: machines[index].id, sessionID: snapshot.sessionId))
+            }
         case .transcript(let message):
             let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
             if message.role == "user" {

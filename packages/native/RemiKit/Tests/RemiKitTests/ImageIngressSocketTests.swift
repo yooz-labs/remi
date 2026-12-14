@@ -48,55 +48,72 @@ private struct GenericImageFrame: Encodable, Sendable {
     // runner's scheduling delay cannot turn this into a later short-timeout failure (#1634).
     private let eventWaitTimeout = Duration.seconds(30)
 
-    @Test func largeTranscriptStillPassesTheRealConnection() async throws {
+    @Test(arguments: [false, true])
+    func largeTranscriptStillPassesTheRealConnection(_ binary: Bool) async throws {
         var transcript = try #require(JSONSerialization.jsonObject(with: FixtureConformanceTests.fixture("transcript_content")) as? [String: Any])
         transcript["content"] = String(repeating: "x", count: WireJSON.maxFrameBytes + 2_048)
-        try await exercise(JSONSerialization.data(withJSONObject: transcript), expectTranscript: true)
+        try await exercise(JSONSerialization.data(withJSONObject: transcript), expectTranscript: true, binary: binary)
     }
 
-    @Test func oversizedImageIsRejectedBeforeGeneralEnvelopeDispatch() async throws {
+    @Test(arguments: [false, true])
+    func oversizedImageIsRejectedBeforeGeneralEnvelopeDispatch(_ binary: Bool) async throws {
         let frame = #"{"padding":""# + String(repeating: "x", count: WireJSON.maxFrameBytes) +
             #"","ty\u0070e":"image_\u0075pload_result"}"#
-        try await exercise(Data(frame.utf8), expectTranscript: false)
+        try await exercise(Data(frame.utf8), expectTranscript: false, binary: binary)
     }
 
-    @Test func duplicateTopLevelTypesDoNotHideAnOversizedImage() async throws {
+    @Test(arguments: [false, true])
+    func duplicateTopLevelTypesDoNotHideAnOversizedImage(_ binary: Bool) async throws {
         let frame = #"{"type":"transcript_content","padding":""# + String(repeating: "x", count: WireJSON.maxFrameBytes) +
             #"","type":"image_upload_result"}"#
-        try await exercise(Data(frame.utf8), expectTranscript: false)
+        try await exercise(Data(frame.utf8), expectTranscript: false, binary: binary)
     }
 
-    @Test(arguments: ["session_terminal_snapshot", "file_fetch_chunk"])
-    func oversizedPaneFamilyFrameIsRejectedAtReceiveBoundary(_ paneType: String) async throws {
+    @Test(arguments: [("session_terminal_snapshot", false), ("session_terminal_snapshot", true),
+                      ("file_fetch_chunk", false), ("file_fetch_chunk", true)])
+    func oversizedPaneFamilyFrameIsRejectedAtReceiveBoundary(_ scenario: (String, Bool)) async throws {
+        let (paneType, binary) = scenario
         let frame = #"{"padding":""# + String(repeating: "x", count: WireJSON.maxFrameBytes) +
             #"","type":""# + paneType + #""}"#
         #expect(frame.utf8.count > ImageStagingLimits.frameBytes)
-        try await exercise(Data(frame.utf8), expectTranscript: false)
+        try await exercise(Data(frame.utf8), expectTranscript: false, binary: binary)
     }
 
     @Test func inboundPreflightBoundsImageAndPaneFramesWithoutBlockingTranscripts() throws {
         let prefix = #"{"type":"image_upload_result","pad":""#
         let suffix = #""}"#
         let exactPad = ImageStagingLimits.frameBytes - prefix.utf8.count - suffix.utf8.count
-        let exactLimitImage = Data((prefix + String(repeating: "a", count: exactPad) + suffix).utf8)
+        let exactLimitText = prefix + String(repeating: "a", count: exactPad) + suffix
+        let exactLimitImage = Data(exactLimitText.utf8)
         #expect(exactLimitImage.count == ImageStagingLimits.frameBytes)
         #expect(try ImageIngressPreflight.classifyInbound(exactLimitImage) == .image(type: "image_upload_result"))
+        #expect(try ImageIngressPreflight.classifyInbound(exactLimitText) == .image(type: "image_upload_result"))
 
-        let overLimitImage = Data((prefix + String(repeating: "a", count: exactPad + 1) + suffix).utf8)
+        let overLimitText = prefix + String(repeating: "a", count: exactPad + 1) + suffix
+        let overLimitImage = Data(overLimitText.utf8)
         #expect(overLimitImage.count == ImageStagingLimits.frameBytes + 1)
         #expect(throws: WireFrameError.oversize) {
             _ = try ImageIngressPreflight.classifyInbound(overLimitImage)
         }
+        #expect(throws: WireFrameError.oversize) {
+            _ = try ImageIngressPreflight.classifyInbound(overLimitText)
+        }
 
-        let overLimitPane = Data((#"{"type":"session_terminal_snapshot","pad":""#
-            + String(repeating: "a", count: ImageStagingLimits.frameBytes) + #""}"#).utf8)
+        let overLimitPaneText = #"{"type":"session_terminal_snapshot","pad":""#
+            + String(repeating: "a", count: ImageStagingLimits.frameBytes) + #""}"#
+        let overLimitPane = Data(overLimitPaneText.utf8)
         #expect(throws: WireFrameError.invalid("pane_oversize")) {
             _ = try ImageIngressPreflight.classifyInbound(overLimitPane)
         }
+        #expect(throws: WireFrameError.invalid("pane_oversize")) {
+            _ = try ImageIngressPreflight.classifyInbound(overLimitPaneText)
+        }
 
-        let largeTranscript = Data((#"{"type":"transcript_content","content":""#
-            + String(repeating: "t", count: ImageStagingLimits.frameBytes + 4_096) + #""}"#).utf8)
+        let largeTranscriptText = #"{"type":"transcript_content","content":""#
+            + String(repeating: "t", count: ImageStagingLimits.frameBytes + 4_096) + #""}"#
+        let largeTranscript = Data(largeTranscriptText.utf8)
         #expect(try ImageIngressPreflight.classifyInbound(largeTranscript) == .other)
+        #expect(try ImageIngressPreflight.classifyInbound(largeTranscriptText) == .other)
     }
 
     @Test func smallImageResultStaysUnsupportedAndConnectionContinues() async throws {
@@ -231,7 +248,7 @@ private struct GenericImageFrame: Encodable, Sendable {
         #expect(await peer.stop())
     }
 
-    private func exercise(_ payload: Data, expectTranscript: Bool) async throws {
+    private func exercise(_ payload: Data, expectTranscript: Bool, binary: Bool = false) async throws {
         let peer = try OwnedAnswerPeer(mode: "image-ingress")
         peer.start()
         var connection: RemiConnection?
@@ -251,7 +268,7 @@ private struct GenericImageFrame: Encodable, Sendable {
                 try await Task.sleep(for: .milliseconds(10))
             }
             #expect(await observations.snapshot().admitted)
-            try #require(peer.sendImageIngressProbe(payload))
+            try #require(peer.sendImageIngressProbe(payload, binary: binary))
             let deadline = clock.now.advanced(by: eventWaitTimeout)
             while clock.now < deadline {
                 let observed = await observations.snapshot()

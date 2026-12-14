@@ -11,6 +11,7 @@ import { MessageAPI } from '../../../../daemon/src/api/message-api';
 import { Authenticator } from '../../../../daemon/src/auth/authenticator';
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
 import { createImageInsertionHandlers } from '../../../../daemon/src/cli/handlers/image-insertion-events';
+import { createInputHandlers } from '../../../../daemon/src/cli/handlers/input-events';
 import { machineIdForKey } from '../../../../daemon/src/cli/machine';
 import { PTYSession } from '../../../../daemon/src/pty/pty-session';
 import { SessionBindingStore } from '../../../../daemon/src/session/session-binding-store';
@@ -103,14 +104,31 @@ let completes = 0;
 let cancels = 0;
 let staged = 0;
 let insertions = 0;
+let wireInputs = 0;
 let inputs = 0;
 let emptyInputs = 0;
 let promptHeld = false;
 let refuseBegin = false;
+let shortExpiryMs: number | null = null;
 const nativeImagesEnabled = modeArg !== 'native-disabled' && modeArg !== 'hub-native-disabled';
 let dropInsertionResult = false;
 let droppedInsertionResults = 0;
 let activeChildConnectionId: string | null = null;
+
+// Observe actual PTY submits without altering production PTYSession or createInputHandlers behavior.
+const originalSubmitInput = pty.submitInput.bind(pty);
+pty.submitInput = async (content, guard) => {
+  let allowed = false;
+  await originalSubmitInput(content, (phase) => {
+    const ok = guard ? guard(phase) : true;
+    if (ok && phase === 'enter') allowed = true;
+    return ok;
+  });
+  if (allowed) {
+    inputs++;
+    if (content === '') emptyInputs++;
+  }
+};
 const machineId = await machineIdForKey(Buffer.from(identity.publicKeyRaw, 'base64'));
 const machineDescriptor = {
   id: machineId,
@@ -141,6 +159,7 @@ const adapter = new WebSocketAdapter(
     port,
     authenticator: new Authenticator({ identity, identityStore: auth }),
     tls: tlsConfig,
+    nativeImageIngressEnabled: nativeImagesEnabled && harness === 'claude',
   },
   {
     onConnect(id) {
@@ -183,36 +202,9 @@ const adapter = new WebSocketAdapter(
         createSessionListResponse([currentSessionEntry()], request, undefined, machineDescriptor),
       );
     },
-    async onUserInput(id, targetSession, content, _raw, claudeSessionId, messageId) {
-      if (targetSession !== sessionId) return;
-      if (promptHeld) {
-        adapter.sendRaw(id, {
-          type: 'error',
-          id: generateId(),
-          timestamp: new Date().toISOString(),
-          code: 'PROMPT_WAITING',
-          message: 'A prompt is waiting on screen.',
-          details: { sessionId, ...(messageId ? { messageId } : {}) },
-        });
-        return;
-      }
-      if (
-        claudeSessionId &&
-        claudeSessionId !== bindings.getIdentity(sessionId)?.harnessSessionId
-      ) {
-        adapter.sendRaw(id, {
-          type: 'error',
-          id: generateId(),
-          timestamp: new Date().toISOString(),
-          code: 'STALE_BINDING',
-          message: 'Binding changed.',
-          details: { sessionId, ...(messageId ? { messageId } : {}) },
-        });
-        return;
-      }
-      inputs++;
-      if (content === '') emptyInputs++;
-      await pty.submitInput(content);
+    async onUserInput(id, targetSession, content, raw, claudeSessionId, messageId) {
+      wireInputs++;
+      await inputHandlers.onUserInput(id, targetSession, content, raw, claudeSessionId, messageId);
     },
     async onImageUpload(id, ingress) {
       if (!service) throw new Error('owned staging unavailable');
@@ -255,7 +247,21 @@ const adapter = new WebSocketAdapter(
           return;
         }
         await service.handle(id, ingress.request, (message) => {
-          if (message.type === 'image_upload_result' && message.outcome === 'staged') staged++;
+          if (message.type === 'image_upload_result' && message.outcome === 'staged') {
+            staged++;
+            if (shortExpiryMs !== null) {
+              const nowMs = Date.now();
+              const overrideTimestamp = new Date(nowMs - 16_000).toISOString();
+              const overrideExpiry = new Date(nowMs + shortExpiryMs).toISOString();
+              shortExpiryMs = null;
+              adapter.sendRaw(id, {
+                ...message,
+                timestamp: overrideTimestamp,
+                artifactExpiresAt: overrideExpiry,
+              });
+              return;
+            }
+          }
           adapter.sendRaw(id, message);
         });
       } else {
@@ -285,6 +291,13 @@ const adapter = new WebSocketAdapter(
     },
   },
 );
+const inputHandlers = createInputHandlers({
+  sessionRegistry: registry,
+  bindingStore: bindings,
+  send: (id, message) => adapter.sendRaw(id, message),
+  promptUp: (targetSession) => (targetSession === sessionId && promptHeld ? 'held' : null),
+  acceptsTypedChat: () => harness === 'claude',
+});
 const service = await ImageStagingService.open({
   home,
   identityStore: auth,
@@ -406,6 +419,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     dropInsertionResult = true;
     process.stdout.write(`${JSON.stringify({ dropArmed: true })}\n`);
   }
+  if (line === 'disconnect-child') {
+    const conn = activeChildConnectionId
+      ? adapter.getDirectConnection(activeChildConnectionId)
+      : undefined;
+    conn?.close('fixture forced disconnect');
+    process.stdout.write(`${JSON.stringify({ disconnected: Boolean(conn) })}\n`);
+  }
+  if (line === 'short-expiry') {
+    shortExpiryMs = 1500;
+    process.stdout.write(`${JSON.stringify({ shortExpiryMs })}\n`);
+  }
   if (line === 'stats')
     process.stdout.write(
       `${JSON.stringify({
@@ -415,6 +439,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         cancels,
         staged,
         insertions,
+        wireInputs,
         inputs,
         emptyInputs,
         droppedInsertionResults,

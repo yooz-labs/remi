@@ -540,14 +540,23 @@ struct SessionScreen: View {
     }
 
     private func handlePasteImage(_ attachment: SessionImageAttachment) {
-        guard attachment.unavailableReason == nil else {
-            localImagePickerError = attachment.unavailableReason
+        // Capture a live admission token from the store BEFORE reading UIPasteboard.
+        let token: ImageAttachmentAdmissionToken
+        switch attachment.onBeginSelection() {
+        case .blocked(let reason):
+            localImagePickerError = reason
             return
+        case .admitted(let admitted):
+            token = admitted
         }
         switch PhoneImageAttachmentPickerModifier.readPasteboardImage() {
         case .image(let data, let type):
-            Task { await attachment.onStageData(data, type) }
+            let task = Task { @MainActor in
+                await attachment.onStageWithToken(token, data, type)
+            }
+            attachment.onRegisterProviderTask(token, task)
         case .unavailable(let message):
+            attachment.onReleaseSelection(token)
             localImagePickerError = message
         }
     }

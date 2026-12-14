@@ -217,6 +217,13 @@ final class ImageTransferOwner {
         cancel()
     }
 
+    /// Lightweight connection slot identifier (never retains `ImageInstallationOwner`) so the Store
+    /// can drop `ImageTransferOwner` synchronously while releasing the actor's operation slot.
+    var connectionSlot: (connection: RemiConnection, authority: ImageBeginAuthority)? {
+        guard let authority else { return nil }
+        return (connection, authority)
+    }
+
     func releaseSettledConnectionSlot() async {
         guard let authority else { return }
         await connection.clearSettledImageOperation(authority: authority)
@@ -321,7 +328,7 @@ final class ImageTransferOwner {
         }
     }
 
-    /// Synchronous retirement prevents a queued begin from entering after cancellation.
+    /// Synchronous retirement prevents a queued begin or cancel from entering after cancellation/lifecycle.
     func cancel() {
         if state == .beginning, let ticket {
             // Before socket entry nothing was sent. Once the partial boundary is durable the
@@ -331,14 +338,24 @@ final class ImageTransferOwner {
             } else {
                 state = .uncertain
             }
+            self.ticket = nil
             reader?.close(); reader = nil
         } else if case .inserting(let expiry) = state, let ticket {
             _ = ticket.retire()
+            self.ticket = nil
             recordInsertionUncertainty(expiry: expiry)
         } else if case .awaitingInsertion(let expiry) = state {
             recordInsertionUncertainty(expiry: expiry)
         } else if (state == .sendingChunk || state == .completing), let ticket {
             _ = ticket.retire()
+            self.ticket = nil
+            reader?.close(); reader = nil
+            state = .uncertain
+        } else if state == .cancelling {
+            // Retire any queued cancel synchronously so it cannot enter the socket after
+            // background/lock; if it was already invoked, preserve uncertainty.
+            _ = ticket?.retire()
+            self.ticket = nil
             reader?.close(); reader = nil
             state = .uncertain
         } else if state == .awaitingAcceptance || state == .awaitingChunkAck || state == .readyForComplete ||

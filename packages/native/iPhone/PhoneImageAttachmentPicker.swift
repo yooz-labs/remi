@@ -6,12 +6,17 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Session-scoped direct Claude image attachment bridge handed from `PhoneLiveRootView`
-/// to `SessionScreen` (#1313). Enforces admission at OS-input entry before reading provider bytes.
+/// to `SessionScreen` (#1313). Captures a live admission token before reading OS provider bytes,
+/// registers provider load tasks for synchronous cancellation on retirement, and requires that
+/// exact token when staging.
 struct SessionImageAttachment {
     var state: ImageAttachmentState
     var unavailableReason: String?
     var canSendImageOnly: Bool
-    var onStageData: (Data, UTType?) async -> Void
+    var onBeginSelection: @MainActor () -> ImageAttachmentAdmissionResult
+    var onRegisterProviderTask: @MainActor (ImageAttachmentAdmissionToken, Task<Void, Never>) -> Void
+    var onReleaseSelection: @MainActor (ImageAttachmentAdmissionToken) -> Void
+    var onStageWithToken: @MainActor (ImageAttachmentAdmissionToken, Data, UTType?) async -> Void
     var onCancel: () async -> Void
     var onAddToDraft: () async -> Void
     var onClearStatus: (Bool) async -> Void
@@ -20,7 +25,14 @@ struct SessionImageAttachment {
         state: ImageAttachmentState = .idle,
         unavailableReason: String? = nil,
         canSendImageOnly: Bool = false,
-        onStageData: @escaping (Data, UTType?) async -> Void = { _, _ in },
+        onBeginSelection: @escaping @MainActor () -> ImageAttachmentAdmissionResult = {
+            .blocked("Image attachments are unavailable for this session.")
+        },
+        onRegisterProviderTask: @escaping @MainActor (ImageAttachmentAdmissionToken, Task<Void, Never>) -> Void = { _, task in
+            task.cancel()
+        },
+        onReleaseSelection: @escaping @MainActor (ImageAttachmentAdmissionToken) -> Void = { _ in },
+        onStageWithToken: @escaping @MainActor (ImageAttachmentAdmissionToken, Data, UTType?) async -> Void = { _, _, _ in },
         onCancel: @escaping () async -> Void = {},
         onAddToDraft: @escaping () async -> Void = {},
         onClearStatus: @escaping (Bool) async -> Void = { _ in }
@@ -28,7 +40,10 @@ struct SessionImageAttachment {
         self.state = state
         self.unavailableReason = unavailableReason
         self.canSendImageOnly = canSendImageOnly
-        self.onStageData = onStageData
+        self.onBeginSelection = onBeginSelection
+        self.onRegisterProviderTask = onRegisterProviderTask
+        self.onReleaseSelection = onReleaseSelection
+        self.onStageWithToken = onStageWithToken
         self.onCancel = onCancel
         self.onAddToDraft = onAddToDraft
         self.onClearStatus = onClearStatus
@@ -44,6 +59,7 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
     @Binding var presentingFilePicker: Bool
     @Binding var localErrorMessage: String?
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var activeToken: ImageAttachmentAdmissionToken?
 
     private static let allowedFileTypes: [UTType] = [.png, .jpeg, .heic, .heif]
 
@@ -67,6 +83,12 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
             ) { result in
                 handlePickedFile(result)
             }
+            .onDisappear {
+                if let token = activeToken {
+                    activeToken = nil
+                    attachment?.onReleaseSelection(token)
+                }
+            }
             .alert(
                 "Could not load image",
                 isPresented: Binding(
@@ -80,40 +102,56 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
             }
     }
 
+    @MainActor
     private func handlePickedPhoto(_ item: PhotosPickerItem) {
-        guard let attachment, attachment.unavailableReason == nil else {
-            localErrorMessage = attachment?.unavailableReason ?? "Image attachments are unavailable for this session."
+        guard let attachment else {
+            localErrorMessage = "Image attachments are unavailable for this session."
             return
         }
+        // Capture a live admission token from the store BEFORE reading provider bytes.
+        let token: ImageAttachmentAdmissionToken
+        switch attachment.onBeginSelection() {
+        case .blocked(let reason):
+            localErrorMessage = reason
+            return
+        case .admitted(let admitted):
+            token = admitted
+        }
+        activeToken = token
         let contentType = item.supportedContentTypes.first
-        Task {
+        let loadTask = Task { @MainActor in
+            defer {
+                if activeToken == token { activeToken = nil }
+            }
             do {
+                try Task.checkCancellation()
                 guard let data = try await item.loadTransferable(type: Data.self) else {
-                    await MainActor.run {
-                        localErrorMessage = "Could not load the selected photo. Choose a PNG, JPEG, or HEIC image."
-                    }
+                    attachment.onReleaseSelection(token)
+                    localErrorMessage = "Could not load the selected photo. Choose a PNG, JPEG, or HEIC image."
                     return
                 }
+                try Task.checkCancellation()
                 guard data.count <= RemiImageNormalizer.maxRawInputBytes else {
-                    await MainActor.run {
-                        localErrorMessage = RemiImageNormalizer.Failure.tooLarge.userMessage
-                    }
+                    attachment.onReleaseSelection(token)
+                    localErrorMessage = RemiImageNormalizer.Failure.tooLarge.userMessage
                     return
                 }
-                await attachment.onStageData(data, contentType)
+                await attachment.onStageWithToken(token, data, contentType)
             } catch is CancellationError {
+                attachment.onReleaseSelection(token)
                 return
             } catch {
-                await MainActor.run {
-                    localErrorMessage = "Could not load the selected photo. Try choosing another image."
-                }
+                attachment.onReleaseSelection(token)
+                localErrorMessage = "Could not load the selected photo. Try choosing another image."
             }
         }
+        attachment.onRegisterProviderTask(token, loadTask)
     }
 
+    @MainActor
     private func handlePickedFile(_ result: Result<[URL], Error>) {
-        guard let attachment, attachment.unavailableReason == nil else {
-            localErrorMessage = attachment?.unavailableReason ?? "Image attachments are unavailable for this session."
+        guard let attachment else {
+            localErrorMessage = "Image attachments are unavailable for this session."
             return
         }
         switch result {
@@ -125,27 +163,45 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
             localErrorMessage = "Could not open the selected file. Choose a PNG, JPEG, or HEIC image."
         case .success(let urls):
             guard let url = urls.first else { return }
-            Task {
+            // Capture a live admission token BEFORE opening the security-scoped file.
+            let token: ImageAttachmentAdmissionToken
+            switch attachment.onBeginSelection() {
+            case .blocked(let reason):
+                localErrorMessage = reason
+                return
+            case .admitted(let admitted):
+                token = admitted
+            }
+            activeToken = token
+            let loadTask = Task { @MainActor in
+                defer {
+                    if activeToken == token { activeToken = nil }
+                }
                 do {
+                    try Task.checkCancellation()
                     let loaded = try await Self.readScopedFileBounded(url: url)
-                    await attachment.onStageData(loaded.data, loaded.type)
+                    try Task.checkCancellation()
+                    await attachment.onStageWithToken(token, loaded.data, loaded.type)
                 } catch let failure as RemiImageNormalizer.Failure {
-                    await MainActor.run { localErrorMessage = failure.userMessage }
+                    attachment.onReleaseSelection(token)
+                    localErrorMessage = failure.userMessage
                 } catch is CancellationError {
+                    attachment.onReleaseSelection(token)
                     return
                 } catch {
-                    await MainActor.run {
-                        localErrorMessage = "Could not read the selected file. Choose a PNG, JPEG, or HEIC image."
-                    }
+                    attachment.onReleaseSelection(token)
+                    localErrorMessage = "Could not read the selected file. Choose a PNG, JPEG, or HEIC image."
                 }
             }
+            attachment.onRegisterProviderTask(token, loadTask)
         }
     }
 
     /// Reads a user-granted security-scoped file with a hard byte bound off the main actor.
     /// Does not retain or transmit the file path, name or filesystem timestamps.
     private static func readScopedFileBounded(url: URL) async throws -> (data: Data, type: UTType?) {
-        try await Task.detached(priority: .userInitiated) {
+        let reader = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let type = UTType(filenameExtension: url.pathExtension)
@@ -154,6 +210,7 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
             let limit = RemiImageNormalizer.maxRawInputBytes
             var collected = Data()
             while true {
+                try Task.checkCancellation()
                 let remaining = limit - collected.count + 1
                 let chunkSize = min(65_536, remaining)
                 guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
@@ -166,7 +223,12 @@ struct PhoneImageAttachmentPickerModifier: ViewModifier {
             }
             guard !collected.isEmpty else { throw RemiImageNormalizer.Failure.empty }
             return (collected, type)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await reader.value
+        } onCancel: {
+            reader.cancel()
+        }
     }
 
     enum PasteboardImageRead {

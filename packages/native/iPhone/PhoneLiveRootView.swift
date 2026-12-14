@@ -1144,8 +1144,17 @@ struct PhoneLiveRootView: View {
             state: store.imageAttachment(machineID: machineID, sessionID: sessionID),
             unavailableReason: store.imageAttachmentBlock(machineID: machineID, sessionID: sessionID),
             canSendImageOnly: store.canSendImageOnlyDraft(machineID: machineID, sessionID: sessionID),
-            onStageData: { data, type in
-                await store.stageImage(machineID: machineID, sessionID: sessionID, data: data, sourceContentType: type)
+            onBeginSelection: {
+                store.beginImageSelection(machineID: machineID, sessionID: sessionID)
+            },
+            onRegisterProviderTask: { token, task in
+                store.registerImageProviderTask(task, for: token)
+            },
+            onReleaseSelection: { token in
+                store.releaseImageAdmission(token)
+            },
+            onStageWithToken: { token, data, type in
+                await store.stageImage(admissionToken: token, data: data, sourceContentType: type)
             },
             onCancel: {
                 await store.cancelImageAttachment(machineID: machineID, sessionID: sessionID)

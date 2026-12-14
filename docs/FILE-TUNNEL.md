@@ -934,17 +934,30 @@ normalization (HEIC to JPEG, bounded downscale to fit 10 MiB / 8,192 px per side
 removal), keep filesystem metadata out of wire/logs/push, and declare file
 timestamp reason `3B52.1` in both native app privacy manifests.
 
-On iOS, the private transfer root, installation marker, recovery journal and
-local snapshot copies apply and verify `FileProtectionType.complete` and backup
-exclusion across atomic replacements. Backup exclusion is advisory and requests
-exclusion of app-managed copies only; original Photos or provider files, OS
-caches, prior backups and bytes already handed to the host are outside its
-guarantee. The installation witness key uses the app-only default Keychain
-access group (distinct from the shared secure-push extension group) with
-`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, failing closed when locked or
-misconfigured without regenerating authority or weakening accessibility.
-Background and protected-data lock transitions close open readers and descriptors
-without resending; lost insertion results stay durably uncertain across relaunch.
+On iOS, directory and regular-file protection are applied and verified
+separately (`ImageFileProtection`): the private transfer root directory sets an
+advisory default `URLFileProtection.complete` attribute and verifies backup
+exclusion (`com.apple.metadata:com_apple_backup_excludeItem` xattr plus
+`isExcludedFromBackup == true`), because APFS directories keep Class C metadata.
+Each regular file inside (installation marker, recovery journal, and local
+snapshot copy) applies POSIX Class A (`F_SETPROTECTIONCLASS`, failing closed on
+physical iOS) plus `URLFileProtection.complete` and `isExcludedFromBackup = true`,
+and verifies complete protection and backup exclusion across atomic renames; on
+iOS Simulator, where host macOS APFS volumes can report Class C on regular files,
+verification falls back to accepting `.complete` or
+`.completeUntilFirstUserAuthentication` when `F_GETPROTECTIONCLASS` does not
+report Class A. Backup exclusion is advisory and requests exclusion of
+app-managed copies only; original Photos or provider files, OS caches, prior
+backups and bytes already handed to the host are outside its guarantee. The
+installation witness key uses the app-only default Keychain access group
+(verified against the app's bundle identifier / signed app identifier, distinct
+from the shared secure-push extension group) with
+`kSecAttrAccessibleWhenUnlockedThisDeviceOnly` verified on read as well as write,
+failing closed when locked or misconfigured without regenerating authority or
+weakening accessibility. Background and protected-data lock transitions close
+open readers and descriptors, revoke action authority and drop the transfer
+owner without resending; lost insertion results stay durably uncertain across
+relaunch.
 
 Rollback sets `[daemon.panes].native_images = false` (keeping `[daemon.tls]`
 enabled) and restarts the hub and session daemons: native callers immediately

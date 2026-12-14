@@ -529,6 +529,101 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         }
     }
 
+    @Test func lifecycleRetirementWhileCancelWaitingRetiresTicketWithoutSocketEntry() async throws {
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let script = tests.appendingPathComponent("Integration/image-staging-source-fixture.ts")
+        let repository = tests.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let bytes = try Data(contentsOf: repository.appendingPathComponent("scripts/tunnel-decoder-proof/fixture.png"))
+        let identity = ClientIdentity()
+        let process = Process()
+        let own = try Self.configureProcess(process, script: script,
+            arguments: [identity.publicIdentity.publicKey], bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
+        let input = Pipe(), output = Pipe()
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
+        let log = own.appendingPathComponent("image-cancel-lifecycle.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        let errors = try FileHandle(forWritingTo: log)
+        process.standardInput = input; process.standardOutput = output; process.standardError = errors
+        try process.run()
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(60))
+            if !Task.isCancelled, process.isRunning { process.terminate() }
+        }
+        defer { watchdog.cancel() }
+        var connection: RemiConnection?
+        var testSession: URLSession?
+        func stop() async {
+            await connection?.stop()
+            testSession?.invalidateAndCancel()
+            if process.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8)) }
+            try? input.fileHandleForWriting.close()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while process.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+            if process.isRunning { process.terminate() }
+            try? errors.close()
+        }
+        let writer = ImageSourceUncheckedBox(value: input.fileHandleForWriting)
+        let reader = ImageSourceUncheckedBox(value: output.fileHandleForReading)
+        do {
+            let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
+            let port = try #require(ready["port"] as? Int)
+            let sessionID = try #require(ready["sessionId"] as? String)
+            let bindingID = try #require(ready["bindingId"] as? String)
+            let publicKey = try #require(ready["publicKey"] as? String)
+            let machineKey = try #require(Data(base64Encoded: publicKey))
+            let ca = try OwnedRelayCA(path: #require(ready["certPath"] as? String))
+            let session = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            testSession = session
+            let client = RemiConnection(configuration: .init(url: try #require(URL(string: "wss://127.0.0.1:\(port)/ws")),
+                clientVersion: "owned", clientId: "owned", expectedServerPublicKey: publicKey), identity: identity,
+                stateHandler: { _ in }, eventHandler: { _ in })
+            connection = client
+            try await client.useOwnedTestSession(session)
+            try await client.enableOwnedImageFixture()
+            await client.start()
+            let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: "2026-10-31T00:00:00.000Z", sessionId: sessionID)
+            let binding = AttachedBinding(harness: .claude, harnessSessionId: bindingID)
+            let begin = ImageUploadBegin(header: header, binding: binding, mediaType: .png,
+                byteLength: bytes.count, digest: WireGuards.encodeBase64URL(Data(SHA256.hash(data: bytes))))
+            try await until { await client.imageBeginAuthority(for: begin, machineKey: machineKey) != nil }
+            try await withPreparedInstallation(payload: bytes, begin: begin, machineKey: machineKey, abandonAfter: true) { installation, record in
+                let transfer = try ImageTransferOwner(installation: installation, connection: client, recordID: record,
+                                                       begin: begin, machineKey: machineKey, now: 0)
+                await transfer.begin()
+                try await until {
+                    await transfer.refresh()
+                    if case .awaitingChunk = transfer.state { return true }
+                    return false
+                }
+                // Pause cancel right before socket entry, then simulate background/protected-data lock.
+                let gate = OwnedImageSendGate()
+                try await client.ownedSetImageBeforeSend { try await gate.hold() }
+                let cancelTask = Task { await transfer.cancelUpload() }
+                do { try await until { await gate.entered } }
+                catch { await gate.release(); await cancelTask.value; throw error }
+                #expect(transfer.state == .cancelling)
+
+                // Synchronous lifecycle retirement MUST retire the cancel ticket before socket entry
+                // and leave state `.uncertain` (never sending the queued cancel after lock/background).
+                transfer.retireForLifecycle()
+                #expect(transfer.state == .uncertain)
+
+                await gate.release()
+                await cancelTask.value
+                try await client.ownedSetImageBeforeSend(nil)
+                let after = try await stats(writer: writer, reader: reader)
+                #expect(after["begins"] as? Int == 1)
+                #expect(after["cancels"] as? Int == 0)
+                #expect(transfer.state == .uncertain)
+            }
+            await stop()
+        } catch {
+            await stop()
+            throw error
+        }
+    }
+
     private func stats(writer: ImageSourceUncheckedBox<FileHandle>,
                        reader: ImageSourceUncheckedBox<FileHandle>) async throws -> [String: Any] {
         try await Self.sendControl("stats\n", writer: writer, reader: reader)
@@ -598,15 +693,8 @@ private struct PreparedImageInstallation: @unchecked Sendable {
                         throw POSIXError(.EIO)
                     }
                     defer { close(parentFD); close(rootFD) }
-                    let system = NativeKeychainOperations.system
-                    func redirected(_ input: CFDictionary) -> CFDictionary {
-                        var values = input as! [String: Any]
-                        values.removeValue(forKey: kSecAttrAccessGroup as String)
-                        values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-                        return values as CFDictionary
-                    }
-                    let operations = NativeKeychainOperations(copyMatching: { system.copyMatching(redirected($0), $1) },
-                        add: { system.add(redirected($0), $1) }, update: { system.update(redirected($0), $1) })
+                    let backend = TestImageKeychainBackend()
+                    let operations = backend.operations
                     let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
                     let keys = ImageInstallationKeyStore(lease: lease, accessGroup: "owned", service: service,
                                                          account: account, operations: operations)

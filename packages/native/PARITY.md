@@ -138,12 +138,19 @@ Limitations found:
   Disabled or missing markers keep native UI unavailable while existing web callers keep their
   current direct behavior.
 - **Bounded ingress and iOS protection:** `ImageIngressPreflight` bounds native image and
-  pane inbound frames at 65,536 bytes before field allocation or `JSONDecoder` while preserving
-  large ordinary transcripts. App-managed private roots, markers, journals and snapshot copies
-  use `FileProtectionType.complete` and backup exclusion verified after atomic rename, paired
-  with the app-only default Keychain access group (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`,
-  distinct from the shared secure-push group). Original Photos/provider files, OS caches, prior
-  backups and bytes already handed to the host are outside app-managed copy exclusion.
+  pane inbound frames (scanning text frames over UTF-8 before copying to `Data`) at 65,536
+  bytes before field allocation or `JSONDecoder` while preserving large ordinary transcripts.
+  On iOS (`ImageFileProtection`), the private transfer root directory sets an advisory default
+  `URLFileProtection.complete` and verifies backup exclusion (`isExcludedFromBackup` + xattr,
+  since APFS directories keep Class C metadata), while each regular file (marker, journal and
+  snapshot copy) enforces and verifies POSIX Class A (`FileProtectionType.complete`) and backup
+  exclusion across atomic rename (on iOS Simulator, where host macOS APFS can report Class C,
+  regular-file verification accepts `.complete` or `.completeUntilFirstUserAuthentication` when
+  Class A is unavailable). The installation witness uses the app-only default Keychain access
+  group (verified against bundle/signed app identifier, distinct from the shared secure-push
+  group) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` checked on both write and read.
+  Original Photos/provider files, OS caches, prior backups and bytes already handed to the host
+  are outside app-managed copy exclusion.
 - **Explicit workflow and remaining gates:** PhotosPicker, Files importer and Pasteboard apply
   J12 normalization (HEIC to JPEG, bounded downscale to fit 10 MiB, location metadata stripped),
   stage via `ImageTransferOwner`, require explicit Add to draft (no Enter) and reuse a once-only

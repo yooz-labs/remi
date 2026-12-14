@@ -39,23 +39,7 @@ import Testing
         backend: TestImageKeychainBackend = TestImageKeychainBackend(),
         onAdd: ((CFDictionary) -> Void)? = nil
     ) -> NativeKeychainOperations {
-        let backing = backend.operations
-        func stripEntitlements(_ input: CFDictionary) -> CFDictionary {
-            var values = input as! [String: Any]
-            values.removeValue(forKey: kSecAttrAccessGroup as String)
-            #if os(macOS)
-            values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-            #endif
-            return values as CFDictionary
-        }
-        return NativeKeychainOperations(
-            copyMatching: { backing.copyMatching(stripEntitlements($0), $1) },
-            add: { query, result in
-                onAdd?(query)
-                return backing.add(stripEntitlements(query), result)
-            },
-            update: { backing.update(stripEntitlements($0), $1) }
-        )
+        backend.redirectedOperations(onAdd: onAdd)
     }
 
     @Test func rejectsEmptyOrSharedSecurePushAccessGroupWithoutTouchingKeychain() throws {
@@ -141,6 +125,138 @@ import Testing
             _ = try ImageInstallationOwner.open(lease: lease, keys: store)
             #expect(observedGroup == expectedGroup)
             #expect(observedAccessible == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String))
+        }
+    }
+
+    private func makeTempBundle(info: [String: Any]) throws -> (Bundle, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-bundle-\(UUID().uuidString).bundle")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try data.write(to: dir.appendingPathComponent("Info.plist"))
+        guard let bundle = Bundle(url: dir) else { throw POSIXError(.ENOENT) }
+        return (bundle, dir)
+    }
+
+    @Test func productionResolverRejectsOtherEntitledSharedGroupsAndMismatchedAppIdentifier() throws {
+        // Plist supplies another entitled shared group (not .secure-push, not <TeamID>.<bundleID>): MUST reject.
+        let (sharedBundle, sharedDir) = try makeTempBundle(info: [
+            "CFBundleIdentifier": "live.yooz.remi",
+            "RemiIdentityAccessGroup": "9DQ459HAZB.live.yooz.remi.shared-widgets",
+            "RemiPushAccessGroup": "9DQ459HAZB.live.yooz.remi.secure-push",
+        ])
+        defer { try? FileManager.default.removeItem(at: sharedDir) }
+        #expect(throws: ImageInstallationKeyStore.Failure.unavailable(errSecMissingEntitlement)) {
+            _ = try ImageInstallationKeyStore.resolvedConfiguration(
+                bundle: sharedBundle,
+                signedAppIdentifier: "9DQ459HAZB.live.yooz.remi",
+                entitledAccessGroups: [
+                    "9DQ459HAZB.live.yooz.remi",
+                    "9DQ459HAZB.live.yooz.remi.shared-widgets",
+                    "9DQ459HAZB.live.yooz.remi.secure-push",
+                ]
+            )
+        }
+
+        // Plist supplies a valid <OtherTeam>.<bundleID> that disagrees with signedAppIdentifier: MUST reject.
+        let (wrongTeamBundle, wrongTeamDir) = try makeTempBundle(info: [
+            "CFBundleIdentifier": "live.yooz.remi",
+            "RemiIdentityAccessGroup": "OTHERTEAM1.live.yooz.remi",
+            "RemiPushAccessGroup": "9DQ459HAZB.live.yooz.remi.secure-push",
+        ])
+        defer { try? FileManager.default.removeItem(at: wrongTeamDir) }
+        #expect(throws: ImageInstallationKeyStore.Failure.unavailable(errSecMissingEntitlement)) {
+            _ = try ImageInstallationKeyStore.resolvedConfiguration(
+                bundle: wrongTeamBundle,
+                signedAppIdentifier: "9DQ459HAZB.live.yooz.remi",
+                entitledAccessGroups: ["9DQ459HAZB.live.yooz.remi", "OTHERTEAM1.live.yooz.remi"]
+            )
+        }
+
+        // Exact app-only default group matching bundle ID, signed app identifier, and first entitled group: MUST succeed.
+        let (validBundle, validDir) = try makeTempBundle(info: [
+            "CFBundleIdentifier": "live.yooz.remi",
+            "RemiIdentityAccessGroup": "9DQ459HAZB.live.yooz.remi",
+            "RemiPushAccessGroup": "9DQ459HAZB.live.yooz.remi.secure-push",
+        ])
+        defer { try? FileManager.default.removeItem(at: validDir) }
+        let resolved = try ImageInstallationKeyStore.resolvedConfiguration(
+            bundle: validBundle,
+            signedAppIdentifier: "9DQ459HAZB.live.yooz.remi",
+            entitledAccessGroups: ["9DQ459HAZB.live.yooz.remi", "9DQ459HAZB.live.yooz.remi.secure-push"]
+        )
+        #expect(resolved.accessGroup == "9DQ459HAZB.live.yooz.remi")
+    }
+
+    @Test func loadRejectsExistingWitnessWithWrongGroupOrWeakerAccessibility() throws {
+        try withTempRoot { _, _, lease in
+            let service = "live.yooz.remi.tests.read-attrs.\(UUID().uuidString)"
+            let account = UUID().uuidString
+            let backend = TestImageKeychainBackend()
+            defer {
+                _ = backend.delete([
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecAttrAccount as String: account,
+                ])
+            }
+            let expectedGroup = "9DQ459HAZB.live.yooz.remi"
+            let store = ImageInstallationKeyStore(
+                lease: lease, accessGroup: expectedGroup,
+                service: service, account: account, operations: backend.operations)
+            _ = try store.beginPending()
+            // Extract valid encoded witness bytes via a direct read.
+            var readQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var raw: CFTypeRef?
+            #expect(backend.copyMatching(readQuery, &raw) == errSecSuccess)
+            let witnessBytes = try #require(raw as? Data)
+            _ = readQuery.removeValue(forKey: kSecReturnData as String)
+
+            // 1. Weaker accessibility (AfterFirstUnlockThisDeviceOnly) must be rejected on load().
+            let weakerOps = NativeKeychainOperations(
+                copyMatching: { _, result in
+                    result?.pointee = [
+                        kSecValueData as String: witnessBytes,
+                        kSecAttrAccessGroup as String: expectedGroup,
+                        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String,
+                    ] as CFDictionary
+                    return errSecSuccess
+                },
+                add: { _, _ in errSecDuplicateItem },
+                update: { _, _ in errSecAuthFailed }
+            )
+            let weakerStore = ImageInstallationKeyStore(
+                lease: lease, accessGroup: expectedGroup,
+                service: service, account: account, operations: weakerOps)
+            #expect(throws: ImageInstallationKeyStore.Failure.malformed) {
+                _ = try weakerStore.load()
+            }
+
+            // 2. Wrong access group returned by Keychain must be rejected on load().
+            let wrongGroupOps = NativeKeychainOperations(
+                copyMatching: { _, result in
+                    result?.pointee = [
+                        kSecValueData as String: witnessBytes,
+                        kSecAttrAccessGroup as String: "9DQ459HAZB.live.yooz.remi.shared-other",
+                        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+                    ] as CFDictionary
+                    return errSecSuccess
+                },
+                add: { _, _ in errSecDuplicateItem },
+                update: { _, _ in errSecAuthFailed }
+            )
+            let wrongGroupStore = ImageInstallationKeyStore(
+                lease: lease, accessGroup: expectedGroup,
+                service: service, account: account, operations: wrongGroupOps)
+            #expect(throws: ImageInstallationKeyStore.Failure.malformed) {
+                _ = try wrongGroupStore.load()
+            }
         }
     }
 

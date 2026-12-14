@@ -267,6 +267,8 @@ public actor RemiConnection {
     private var singleAttempt = false
     private var applicationHello = true
     #if DEBUG
+    private var ownedChatBeforeSend: (@Sendable () async throws -> Void)?
+    func ownedSetChatBeforeSend(_ callback: (@Sendable () async throws -> Void)?) { ownedChatBeforeSend = callback }
     private var ownedChatSendReturn: (@Sendable () async throws -> Void)?
     func ownedSetChatSendReturn(_ callback: (@Sendable () async throws -> Void)?) { ownedChatSendReturn = callback }
     private var ownedBeforeH2: (@Sendable () async throws -> Void)?
@@ -658,11 +660,24 @@ public actor RemiConnection {
     /// A local socket identity, never a wire field or an authorization grant (#1710).
     func chatOrigin() -> UUID? { applicationAdmitted ? chatSocketID : nil }
 
+    /// Revocable permit carried by an image-draft `user_input` Send all the way to the final
+    /// synchronous socket-write boundary (#1313).
+    struct ImageSendPermit: Sendable {
+        let ticket: ImageEffectTicket
+        let sessionID: String
+        let bindingID: String
+        let expiresAt: Date
+    }
+
     enum ChatSendResult: Sendable { case handedOff, notInvoked, uncertain }
     private final class ChatAttempt {
         let origin: UUID
+        let imageSendPermit: ImageSendPermit?
         var invoked = false
-        init(origin: UUID) { self.origin = origin }
+        init(origin: UUID, imageSendPermit: ImageSendPermit? = nil) {
+            self.origin = origin
+            self.imageSendPermit = imageSendPermit
+        }
     }
 
     /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
@@ -680,21 +695,46 @@ public actor RemiConnection {
         } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
-    /// Sends once on the captured socket. A throw after invocation cannot prove non-delivery.
-    func sendChat(_ message: UserInputMessage, origin: UUID) async -> ChatSendResult {
-        let attempt = ChatAttempt(origin: origin)
+    /// Sends once on the captured socket. When `imageSendPermit` is supplied, the final
+    /// synchronous socket-write boundary also enforces direct WSS Claude child identity, expiry,
+    /// and permit ticket entry so a retired/expired image Send can never enter the socket.
+    func sendChat(_ message: UserInputMessage, origin: UUID, imageSendPermit: ImageSendPermit? = nil) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: origin, imageSendPermit: imageSendPermit)
+        defer { _ = imageSendPermit?.ticket.retire() }
         do {
+            #if DEBUG
+            try await ownedChatBeforeSend?()
+            #endif
             try await deliver(try encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
             #if DEBUG
             try await ownedChatSendReturn?()
             #endif
             return .handedOff
-        } catch { return attempt.invoked ? .uncertain : .notInvoked }
+        } catch {
+            if let permit = imageSendPermit {
+                return (attempt.invoked || permit.ticket.retire() == .effectPossible) ? .uncertain : .notInvoked
+            }
+            return attempt.invoked ? .uncertain : .notInvoked
+        }
     }
 
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
         guard let attempt else { return }
         guard applicationAdmitted, chatSocketID == attempt.origin else { throw RelayFailure.closed }
+        if let permit = attempt.imageSendPermit {
+            guard configuration.relayPin == nil,
+                  configuration.secureTransport,
+                  configuration.url.scheme?.lowercased() == "wss",
+                  let hello = imageChildHello,
+                  hello.sessionId.map({ WireGuards.same($0, permit.sessionID) }) == true,
+                  hello.harness.map({ WireGuards.same($0, "claude") }) == true,
+                  hello.harnessSessionId.map({ WireGuards.same($0, permit.bindingID) }) == true,
+                  Date() < permit.expiresAt
+            else {
+                throw RelayFailure.closed
+            }
+            guard permit.ticket.enter() else { throw RelayFailure.closed }
+        }
     }
 
     /// Direct signed WSS Claude image ingress is qualified (#1313): requires explicit
@@ -811,6 +851,15 @@ public actor RemiConnection {
         default:
             break
         }
+    }
+
+    /// Retires an abandoned or lifecycle-paused image operation slot on this socket so late
+    /// replies cannot advance it and a future explicit upload is not wedged after resume (#1313).
+    func retireImageOperationForLifecycle(authority: ImageBeginAuthority) {
+        guard var operation = imageBeginOperation, operation.authority == authority else { return }
+        operation.flow.disconnected()
+        imageBeginOperation = nil
+        wakeImageProgressWaiters()
     }
 
     /// The actor owns correlation; a queued Store callback cannot revive an old socket.
@@ -1251,19 +1300,24 @@ public actor RemiConnection {
 
         while shouldRun && !Task.isCancelled {
             let message = try await task.receive()
-            let data: Data
             switch message {
             case .string(let text):
-                guard let value = text.data(using: .utf8) else {
-                    throw RemiConnectionError.malformedMessage
+                guard socket === task else { throw RelayFailure.closed }
+                if configuration.relayPin == nil, text.utf8.count > Self.directMaximumMessageSize {
+                    throw RemiConnectionError.imageIngressViolation
                 }
-                data = value
+                // Scan the text frame's UTF-8 view before copying into Data so oversized image
+                // and pane frames are rejected without a wholesale Data copy (#1313).
+                let inboundClass = try Self.mapPreflight {
+                    try ImageIngressPreflight.classifyInbound(text)
+                }
+                let data = Data(text.utf8)
+                try await handle(data, on: task, preclassified: inboundClass)
             case .data(let value):
-                data = value
+                try await handle(value, on: task)
             @unknown default:
                 throw RemiConnectionError.nonTextFrame
             }
-            try await handle(data, on: task)
             // An explicit pairing retry closes this socket without rejecting
             // the machine. Return to the bounded retry loop; do not classify
             // our own cancelled receive as an authentication failure.
@@ -1271,16 +1325,11 @@ public actor RemiConnection {
         }
     }
 
-    private func handle(_ data: Data, on task: URLSessionWebSocketTask) async throws {
-        guard socket === task else { throw RelayFailure.closed }
-        if configuration.relayPin == nil, data.count > Self.directMaximumMessageSize {
-            throw RemiConnectionError.imageIngressViolation
-        }
-        // Refuse oversized (> 65,536 B) image and pane frames before any field allocation or
-        // structured decoding, and route <= 65,536 B image frames straight to the strict codec.
-        let inboundClass: ImageIngressPreflight.InboundClass
+    private static func mapPreflight(
+        _ body: () throws -> ImageIngressPreflight.InboundClass
+    ) throws -> ImageIngressPreflight.InboundClass {
         do {
-            inboundClass = try ImageIngressPreflight.classifyInbound(data)
+            return try body()
         } catch let error as WireFrameError {
             switch error {
             case .oversize, .malformedJSON:
@@ -1289,6 +1338,27 @@ public actor RemiConnection {
                 throw RemiConnectionError.paneFrameOversize
             case .invalid:
                 throw error
+            }
+        }
+    }
+
+    private func handle(
+        _ data: Data,
+        on task: URLSessionWebSocketTask,
+        preclassified: ImageIngressPreflight.InboundClass? = nil
+    ) async throws {
+        guard socket === task else { throw RelayFailure.closed }
+        if configuration.relayPin == nil, data.count > Self.directMaximumMessageSize {
+            throw RemiConnectionError.imageIngressViolation
+        }
+        // Refuse oversized (> 65,536 B) image and pane frames before any field allocation or
+        // structured decoding, and route <= 65,536 B image frames straight to the strict codec.
+        let inboundClass: ImageIngressPreflight.InboundClass
+        if let preclassified {
+            inboundClass = preclassified
+        } else {
+            inboundClass = try Self.mapPreflight {
+                try ImageIngressPreflight.classifyInbound(data)
             }
         }
         if case .image(let imageType) = inboundClass {

@@ -4165,6 +4165,8 @@ const websocketConfigFor = (port: number): Partial<WebSocketAdapterConfig> => ({
   authenticator,
   allowedOrigins: remiConfig.daemon.allowed_origins,
   capabilityToken: localCapabilityToken,
+  nativeImageIngressEnabled:
+    nativeImagesEnabled && !serveMode && authEnabled && harnessId === 'claude',
   ...(localRelayControl && { relayControl: localRelayControl }),
   ...(daemonTls && { tls: daemonTls, localControl: { home: REMI_DIR } }),
 });
