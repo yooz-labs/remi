@@ -17,7 +17,7 @@
       },
       "bundler_reason": "#1206: the same Linux ARM64 139-file prefix timed out in Bun.build and passed with esbuild; full hosted acceptance remains required.",
       "threshold_input": "test-output.txt contains one validated line-only union row",
-      "partition": "isolated target, daemon and other complete cohorts on separate hosted VMs; no retries",
+      "partition": "isolated target, three balanced daemon lanes and other complete cohort on separate hosted VMs; no retries",
       "bounds_ms": {
         "target": 300000,
         "rest": 1200000,
@@ -256,7 +256,7 @@
     "strategy": {
       "fail-fast": "false",
       "matrix": {
-        "worker": ["0", "1", "2"]
+        "worker": ["0", "1", "2", "3", "4"]
       }
     },
     "steps": [
@@ -300,7 +300,8 @@
         "if": "always() && needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
         "uses": "actions/upload-artifact@v4",
         "with": {
-          "name": "test-worker-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}",
+          "name": "test-worker-${{ matrix.worker }}-${{ github.run_id }}",
+          "overwrite": "true",
           "path": "coverage/test-lanes/",
           "if-no-files-found": "error",
           "retention-days": "14"
@@ -367,7 +368,7 @@
         "uses": "actions/download-artifact@v4",
         "if": "needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
         "with": {
-          "name": "test-worker-0-${{ github.run_id }}-${{ github.run_attempt }}",
+          "name": "test-worker-0-${{ github.run_id }}",
           "path": "coverage/test-workers/worker-0"
         }
       },
@@ -375,7 +376,7 @@
         "uses": "actions/download-artifact@v4",
         "if": "needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
         "with": {
-          "name": "test-worker-1-${{ github.run_id }}-${{ github.run_attempt }}",
+          "name": "test-worker-1-${{ github.run_id }}",
           "path": "coverage/test-workers/worker-1"
         }
       },
@@ -383,8 +384,24 @@
         "uses": "actions/download-artifact@v4",
         "if": "needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
         "with": {
-          "name": "test-worker-2-${{ github.run_id }}-${{ github.run_attempt }}",
+          "name": "test-worker-2-${{ github.run_id }}",
           "path": "coverage/test-workers/worker-2"
+        }
+      },
+      {
+        "uses": "actions/download-artifact@v4",
+        "if": "needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
+        "with": {
+          "name": "test-worker-3-${{ github.run_id }}",
+          "path": "coverage/test-workers/worker-3"
+        }
+      },
+      {
+        "uses": "actions/download-artifact@v4",
+        "if": "needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
+        "with": {
+          "name": "test-worker-4-${{ github.run_id }}",
+          "path": "coverage/test-workers/worker-4"
         }
       },
       {

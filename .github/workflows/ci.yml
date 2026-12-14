@@ -137,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        worker: [0, 1, 2]
+        worker: [0, 1, 2, 3, 4]
     steps:
       - name: Fail unvalidated scope
         if: needs.scope.result != 'success'
@@ -168,7 +168,8 @@ jobs:
         if: always() && needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: test-worker-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: test-worker-${{ matrix.worker }}-${{ github.run_id }}
+          overwrite: true
           path: coverage/test-lanes/
           if-no-files-found: error
           retention-days: 14
@@ -218,18 +219,28 @@ jobs:
       - uses: actions/download-artifact@v4
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         with:
-          name: test-worker-0-${{ github.run_id }}-${{ github.run_attempt }}
+          name: test-worker-0-${{ github.run_id }}
           path: coverage/test-workers/worker-0
       - uses: actions/download-artifact@v4
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         with:
-          name: test-worker-1-${{ github.run_id }}-${{ github.run_attempt }}
+          name: test-worker-1-${{ github.run_id }}
           path: coverage/test-workers/worker-1
       - uses: actions/download-artifact@v4
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         with:
-          name: test-worker-2-${{ github.run_id }}-${{ github.run_attempt }}
+          name: test-worker-2-${{ github.run_id }}
           path: coverage/test-workers/worker-2
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-3-${{ github.run_id }}
+          path: coverage/test-workers/worker-3
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-4-${{ github.run_id }}
+          path: coverage/test-workers/worker-4
       - name: Aggregate coverage
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         run: |

@@ -1520,6 +1520,10 @@ def isolated_test_controls():
             )
             bodies = {path: actual("show", f"{source_head}:{path}") for path in inputs}
             updates = [(path, bodies[path] + b"\n// owned isolated modification\n", "100644") for path in inputs]
+            runner = "scripts/ci/run-bun-test-batches.ts"
+            previous_runner = actual("cat-file", "blob", "7660a13989f02ed3e69ccafa683cad19d84845fa")
+            previous_base = tree(source_head, [(runner, previous_runner, "100644")])
+            check(previous_base, tree(previous_base, [updates[0]]), "previous reviewed runner", True)
             comments = {path: pin for producer in inputs
                         for path, pin in module["ISOLATED_TEST_INPUTS"][producer].items()}
             for update in updates:
@@ -1819,7 +1823,7 @@ def isolated_family_controls():
                          "packages/daemon/tests/cli/unknown.test.ts", "scripts/owned-proof-clock.ts"):
                 content = body(base, path) if path not in (
                     "packages/daemon/tests/helpers/unknown.ts", "packages/daemon/tests/cli/unknown.test.ts",
-                    "scripts/owned-proof-clock.ts") else b""
+                    "scripts/owned-proof-clock.ts", "scripts/ci/run-bun-test-batches.ts") else b""
                 changed = tree(base, [(path, content + b"\n// browser-link-service-fixture literal reader\n", "100644")])
                 check(changed, tree(changed, updates), ("preexisting runner/config/source reference", path))
                 check(base, tree(base, [*updates, (path, content + b"\n", "100644")]),
@@ -2176,7 +2180,8 @@ def source_reader_controls():
                 bad = tree(corrected, removals=(path,))
                 check(bad, tree(bad, updates), ("immutable dependency missing", path))
             for path in module["ISOLATED_TEST_RUNNERS"]:
-                bad = tree(corrected, [(path, body(corrected, path) + b"\n// changed runner\n", "100644")])
+                content = b"" if path == "scripts/ci/run-bun-test-batches.ts" else body(corrected, path)
+                bad = tree(corrected, [(path, content + b"\n// changed runner\n", "100644")])
                 check(bad, tree(bad, updates), ("pre-existing runner drift", path))
             for path in ("packages/daemon/src/cli.ts", "packages/shared/src/owned.ts",
                          "packages/signaling/src/owned.ts", "packages/web/src/owned.ts",
@@ -4211,6 +4216,9 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
         routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(needs=["scope"]))
         routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(steps=[s for s in w["jobs"]["test"]["steps"] if s.get("name") != "Fail incomplete test workers"]))
         routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test"]["steps"] if s.get("uses") == "actions/download-artifact@v4")["with"].update(name="test-worker-0-old-run"))
+        routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test-workers"]["steps"] if s.get("name") == "Upload worker evidence")["with"].pop("overwrite"))
+        routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test-workers"]["steps"] if s.get("name") == "Upload worker evidence")["with"].update(name="test-worker-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}"))
+        routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(steps=[s for s in w["jobs"]["test"]["steps"] if s.get("with", {}).get("path") != "coverage/test-workers/worker-4"]))
         isolated_worker_controls = count - isolated_worker_start
         count = isolated_worker_start
         for filename, job, name in (("ci.yml", "test-workers", "Test with coverage"),

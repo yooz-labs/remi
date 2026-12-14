@@ -131,6 +131,7 @@ ISOLATED_TEST_RUNNERS = {
     "packages/daemon/tests/unset-remi-home.ts": "5183f291018ec6e71d63708c35edcaddc926eb09",
     "packages/signaling/tests/e2e/harness.ts": "df152a92fd95d8dcfd5176e79c3110aa7b500628",
     "packages/signaling/tests/e2e/test-entry.ts": "be546df77024a1e7e3a32023ac53e5175627f526",
+    "scripts/ci/run-bun-test-batches.ts": "afe69bbad121c75df738ca7d2bbfb80b7f6ea317",
     "tests/integration/relay-r7-portability.test.ts": "8a72829ad961a187d6af82d3976dd3cee8e9e2ef",
 }
 # The reviewed #1623 harness adds two execution inputs; historical harnesses do not import them.
@@ -1204,6 +1205,10 @@ def hook_test_references_reviewed(base, head):
 def isolated_test_runner_matches(path, expected_blob, entry):
     """Accept exact reviewed harness/listener, Node-setup, preload and test updates; retain historical pins."""
     return entry == ("100644", expected_blob) or (
+        path == "scripts/ci/run-bun-test-batches.ts" and
+        expected_blob == "afe69bbad121c75df738ca7d2bbfb80b7f6ea317" and
+        entry == ("100644", "7660a13989f02ed3e69ccafa683cad19d84845fa")
+    ) or (
         path == "packages/signaling/tests/e2e/harness.ts" and
         expected_blob == "df152a92fd95d8dcfd5176e79c3110aa7b500628" and
         entry in {("100644", "89cdbe0dc2eee5b924b692b3811ebe7b4c7f3cf1"),
@@ -1269,6 +1274,13 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 pins.update(ISOLATED_TEST_HELPER_PINS.get(producer, {}))
                 pins.update({path: value[0] for path, value in ISOLATED_TEST_INPUTS.get(producer, {}).items()})
                 pins.update({path: value[0] for path, value in ISOLATED_TEST_FAMILIES.get(producer, {}).items()})
+            # This reviewed historical CI workflow predates the batch runner.
+            # Its absence is valid only alongside that exact workflow, not after deletion
+            # from a newer workflow that invokes it.
+            runner = "scripts/ci/run-bun-test-batches.ts"
+            if (runner not in tree and tree.get(".github/workflows/ci.yml") ==
+                    ("100644", "0e73aeb9b57b0645311076f5a7743bd4e149364f")):
+                del pins[runner]
             if any(not isolated_test_runner_matches(path, blob, tree.get(path)) for path, blob in pins.items()):
                 return False
             inventories[ref] = tree
@@ -1287,6 +1299,12 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 for node in nodes:
                     expected = [f"{ref}:{path}:{line}:{text}" for path, line, text in occurrences
                                 if Path(node).stem in text and path != node]
+                    runner = "scripts/ci/run-bun-test-batches.ts"
+                    if isolated_test_runner_matches(runner, ISOLATED_TEST_RUNNERS[runner], tree.get(runner)):
+                        runner_text = git("show", f"{ref}:{runner}").decode("utf-8", "strict")
+                        expected.extend(f"{ref}:{runner}:{line}:{text}"
+                                        for line, text in enumerate(runner_text.splitlines(), 1)
+                                        if Path(node).stem in text)
                     scan = subprocess.run(
                         ["git", "grep", "-n", "-F", "--no-textconv", "-e", Path(node).stem, ref, "--",
                          *surfaces, *roots, f":(exclude){node}",

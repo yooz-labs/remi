@@ -37,7 +37,7 @@ TEST_MEASUREMENT_PROVENANCE = {
     "environment": COVERAGE_TEST_ENV,
     "bundler_reason": "#1206: the same Linux ARM64 139-file prefix timed out in Bun.build and passed with esbuild; full hosted acceptance remains required.",
     "threshold_input": "test-output.txt contains one validated line-only union row",
-    "partition": "isolated target, daemon and other complete cohorts on separate hosted VMs; no retries",
+    "partition": "isolated target, three balanced daemon lanes and other complete cohort on separate hosted VMs; no retries",
     "bounds_ms": {"target": 300000, "rest": 1200000, "controller": 1320000},
     "reason": "#1626: active-progress runs exceeded the rest-worker budget; separate VMs preserve TCP isolation, complete source-bound evidence and unchanged worker budgets. Earlier stalls remain undiagnosed.",
 }
@@ -249,7 +249,7 @@ def validate():
             {"uses": "./.github/actions/ci-scope", "id": "scope"},
         ]
     # Pin the complete worker and aggregate mappings, including fail-fast=false,
-    # all three distinct hosted jobs, same-run artifacts and failed-worker refusal.
+    # all five distinct hosted jobs, same-run artifacts and failed-worker refusal.
     assert ci["jobs"]["test-workers"] == CONTRACTS["test_worker_job"]
     assert ci["jobs"]["test"] == CONTRACTS["test_aggregate_job"]
     test_runs = [step.get("run", "") for step in ci["jobs"]["test"]["steps"]]
