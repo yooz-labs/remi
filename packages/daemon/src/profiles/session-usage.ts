@@ -1,11 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import type { ProfileLimitWait } from '@remi/shared';
+import { logError } from '../cli/logger.ts';
 import {
+  makeUsageDirectory,
   readUsageFile,
   removeUsageFile,
   renameUsageEntry,
   retireUsageDirectory,
+  usageChildMatches,
   withUsageChild,
   withUsageDirectory,
   withUsageLock,
@@ -13,12 +16,34 @@ import {
 } from './usage-key.ts';
 import type { ClaudeWindows, UsageStore } from './usage-store.ts';
 
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const usageSessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const profileId = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const validProfileId = (value: unknown): value is string =>
+  typeof value === 'string' && profileId.test(value) && /[a-z]/.test(value);
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const safeInteger = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
+
+export function isUsagePid(value: unknown): value is number {
+  return safeInteger(value) && value > 0 && value <= 0x7fffffff;
+}
+
+export function decodeUsageOwner(raw: unknown, sessionId: string) {
+  if (
+    !isObject(raw) ||
+    raw['version'] !== 1 ||
+    raw['harness'] !== 'claude' ||
+    raw['sessionId'] !== sessionId ||
+    typeof raw['owner'] !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(raw['owner']) ||
+    !validProfileId(raw['profile']) ||
+    !isUsagePid(raw['pid']) ||
+    !safeInteger(raw['createdAtMs'])
+  )
+    return;
+  return { owner: raw['owner'], pid: raw['pid'] };
+}
 
 function readPrivateJson(dir: number, file: string): unknown {
   try {
@@ -69,42 +94,71 @@ export class ClaudeSessionUsage {
     sessionId: string,
     private readonly store: UsageStore,
   ) {
-    if (!uuid.test(sessionId) || !profileId.test(profile) || !/[a-z]/.test(profile))
+    if (!usageSessionId.test(sessionId.toLowerCase()) || !validProfileId(profile))
       throw new Error('Usage session unavailable');
     this.sessionId = sessionId.toLowerCase();
     this.owner = randomBytes(32).toString('hex');
     this.destination = path.join(home, 'profile-usage', 'sessions', this.sessionId, 'claude.json');
-    this.withSessions((root, sessions) =>
+    this.withSessions(true, (root, sessions) =>
       withUsageLock(sessions, this.sessionId, () => {
         this.generation = store.claudeAuthority(profile, root).generation;
-        const exists = withUsageChild(sessions, this.sessionId, false, () => true);
-        if (exists) {
-          const retired = `${this.sessionId}.retired-${randomBytes(12).toString('hex')}`;
-          renameUsageEntry(sessions, this.sessionId, retired);
-          retireUsageDirectory(sessions, retired);
-        }
-        withUsageChild(sessions, this.sessionId, true, (directory) => {
-          writeUsageFile(
-            directory,
-            'owner.json',
-            Buffer.from(
-              JSON.stringify({ version: 1, owner: this.owner, profile, harness: 'claude' }),
-            ),
+        const stage = `${this.sessionId}.starting-${randomBytes(12).toString('hex')}`;
+        makeUsageDirectory(sessions, stage);
+        try {
+          const published = withUsageChild(sessions, stage, false, (directory) => {
+            writeUsageFile(
+              directory,
+              'owner.json',
+              Buffer.from(
+                JSON.stringify({
+                  version: 1,
+                  owner: this.owner,
+                  profile,
+                  harness: 'claude',
+                  sessionId: this.sessionId,
+                  pid: process.pid,
+                  createdAtMs: Date.now(),
+                }),
+              ),
+            );
+            makeUsageDirectory(directory, `owner-${this.owner}`);
+            withUsageChild(sessions, this.sessionId, false, (previous) =>
+              this.retire(sessions, previous),
+            );
+            return (
+              usageChildMatches(sessions, stage, directory) &&
+              renameUsageEntry(sessions, stage, this.sessionId)
+            );
+          });
+          if (!published) throw new Error('Usage session unavailable');
+        } catch (error) {
+          withUsageChild(sessions, stage, false, (directory) =>
+            retireUsageDirectory(sessions, stage, directory),
           );
-          withUsageChild(directory, `owner-${this.owner}`, true, () => {});
-        });
+          throw error;
+        }
       }),
     );
   }
 
-  private withSessions<T>(action: (root: number, sessions: number) => T): T {
-    return withUsageDirectory(this.home, ['profile-usage'], (root) => {
-      const result = withUsageChild(root, 'sessions', true, (sessions) => ({
-        value: action(root, sessions),
-      }));
-      if (!result) throw new Error('Usage session unavailable');
-      return result.value;
-    });
+  private retire(sessions: number, directory: number): void {
+    const retired = `${this.sessionId}.retired-${randomBytes(12).toString('hex')}`;
+    // Fence the status-line capability even if an unexpected artifact keeps
+    // the retired directory from being removed.
+    if (
+      usageChildMatches(sessions, this.sessionId, directory) &&
+      renameUsageEntry(sessions, this.sessionId, retired)
+    )
+      retireUsageDirectory(sessions, retired, directory);
+  }
+
+  private withSessions<T>(create: boolean, action: (root: number, sessions: number) => T) {
+    return withUsageDirectory(
+      this.home,
+      ['profile-usage'],
+      (root) => withUsageChild(root, 'sessions', create, (sessions) => action(root, sessions)),
+      create,
+    );
   }
 
   private current(directory: number): boolean {
@@ -120,7 +174,7 @@ export class ClaudeSessionUsage {
   }
 
   private locked<T>(action: (directory: number, root: number) => T): T | undefined {
-    return this.withSessions((root, sessions) =>
+    return this.withSessions(true, (root, sessions) =>
       withUsageLock(sessions, this.sessionId, () =>
         withUsageChild(sessions, this.sessionId, false, (directory) =>
           this.current(directory) ? action(directory, root) : undefined,
@@ -196,18 +250,19 @@ export class ClaudeSessionUsage {
   }
   close(): void {
     try {
-      this.withSessions((_root, sessions) =>
-        withUsageLock(sessions, this.sessionId, () => {
-          const ours = withUsageChild(sessions, this.sessionId, false, (directory) =>
-            this.current(directory),
-          );
-          if (ours) {
-            const retired = `${this.sessionId}.retired-${randomBytes(12).toString('hex')}`;
-            renameUsageEntry(sessions, this.sessionId, retired);
-            retireUsageDirectory(sessions, retired);
-          }
-        }),
+      this.withSessions(false, (_root, sessions) =>
+        withUsageLock(
+          sessions,
+          this.sessionId,
+          () =>
+            withUsageChild(sessions, this.sessionId, false, (directory) => {
+              if (this.current(directory)) this.retire(sessions, directory);
+            }),
+          { existing: true },
+        ),
       );
+    } catch {
+      logError('[Profiles] Usage session disposal incomplete');
     } finally {
       this.active = false;
     }
@@ -221,7 +276,8 @@ export function readProfileLimitWait(
   profile: string,
   binding: string,
 ): ProfileLimitWait | undefined {
-  if (!uuid.test(sessionId) || !uuid.test(binding)) return;
+  if (!usageSessionId.test(sessionId.toLowerCase()) || !usageSessionId.test(binding.toLowerCase()))
+    return;
   return withUsageDirectory(home, ['profile-usage'], (root) =>
     withUsageChild(root, 'sessions', false, (sessions) =>
       withUsageLock(sessions, sessionId, () =>
