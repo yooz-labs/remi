@@ -88,7 +88,7 @@ The items marked #1233 are the owner's decisions; the rest were set with the sca
 - **Swift Testing** (`import Testing`) for new tests.
 - **No mocks that replace business logic.** Test against the real fixtures, a real hub started from source, or real objects.
 - **Preview data comes from the fixtures:** hand-written sample data must not claim shapes the wire does not have.
-- **Before every PR**, all of these pass:
+- **Run the Swift suite locally on the developer Mac before every PR**:
   - `swift test --package-path packages/native/RemiKit`
   - `xcodebuild -project packages/native/Remi.xcodeproj -scheme RemiMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build test`
   - `xcodebuild -project packages/native/Remi.xcodeproj -scheme RemiPhone -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`
@@ -101,7 +101,7 @@ The items marked #1233 are the owner's decisions; the rest were set with the sca
   - A large `body` can fail with `failed to produce diagnostic for expression`: split it into `@ViewBuilder private var` parts, and avoid optional closure ternaries such as `cond ? method : nil` as an argument (use a small computed property).
   - `ScrollView { ... }` can report `ambiguous use of 'init'` (the `showsIndicators:` and plain overloads) when its content is too complex for the checker; the same split fixes it.
   - `.environment(\.accessibilityReduceTransparency, true)` does not compile in previews (the key path is read-only); `#Preview` setup helpers that touch main-actor types need `@MainActor`.
-- **CI runs on pull requests:** `Build and Test (Native)` (`.github/workflows/native-app.yml`, an Xcode 27 runner, about 9 minutes; it is the only place the Mac `xcodebuild test` is known to run, because it cannot launch in some agent sandboxes) and `Spelling` (`crate-ci/typos` over the whole repository, config in `_typos.toml`). Run `typos` locally before opening a PR (`brew install typos-cli`), and still run the commands above; the PR says what passed and what could not run.
+- **Hosted CI runs on pull requests:** `Build and Test (Native)` (`.github/workflows/native-app.yml`, an Xcode 27 runner) verifies the Xcode toolchain, builds `RemiMac` and `RemiPhone` in the configured Debug and Release targets, checks the TestFlight contract, and creates and inspects an unsigned iOS archive. It does not run `swift test`; run the Swift suite locally on the developer Mac. `Spelling` (`crate-ci/typos` over the whole repository, config in `_typos.toml`) also runs on pull requests. Run `typos` locally before opening a PR (`brew install typos-cli`), and report what passed and what could not run.
 - **Running a hub for development** from the repository root: `bun install`, then `REMI_HOME=/tmp/remi-dev bun packages/daemon/src/cli.ts serve`. The Mac app and the iPhone simulator reach it on `127.0.0.1`. The app's first connection waits for approval (#873): `REMI_HOME=/tmp/remi-dev bun packages/daemon/src/cli.ts keys` lists its key as pending, and `REMI_HOME=/tmp/remi-dev bun packages/daemon/src/cli.ts authorize <fingerprint> --label dev` approves it.
 
 ## Git
