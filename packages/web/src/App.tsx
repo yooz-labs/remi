@@ -73,6 +73,7 @@ import { mapQuestionToUIQuestion } from '@/lib/question-mapping';
 import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
+import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
 import { dedupSessions } from '@/lib/session-dedup';
 import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
@@ -1567,7 +1568,7 @@ function App() {
             break;
           }
         }
-        const errorText = message.message ?? 'unknown';
+        const errorText = formatDaemonErrorText(message);
         // Suppress auth errors (handled by the connection manager)
         if (errorText.includes('Authentication required') || errorText.includes('AUTH_REQUIRED')) {
           console.debug('[App] Auth error suppressed:', errorText);
@@ -1894,7 +1895,12 @@ function App() {
           }
         }
         // Clear loading state for any session awaiting transcript load, and allow retry.
-        // The daemon does not echo sessionId in error responses, so we clear all loading sessions.
+        // Older daemons omit sessionId from error details, so we clear all loading sessions
+        // in addition to any named sessionId on transcript errors.
+        const failedSessionId = failedTranscriptSessionId(message);
+        if (failedSessionId) {
+          loadedTranscriptsRef.current.delete(failedSessionId);
+        }
         setSessions((prev) =>
           prev.map((s) => {
             if (s.isLoadingTranscript) {
@@ -2050,6 +2056,11 @@ function App() {
       // the native apps consume it. The web client does not require the `chat_acceptance`
       // capability.
       case 'user_input_result':
+        break;
+
+      // #1751: session compaction wire messages (UI sheet ships separately in A4).
+      case 'compact_request':
+      case 'compact_result':
         break;
 
       // Keep-alive, both directions. lib/websocket-client.ts's own

@@ -432,7 +432,7 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
     expect(markerIndex).toBeGreaterThan(chunkIndex);
   });
 
-  test('observeLocalPtyOutput is NOT called when the local write fails', () => {
+  test('observeLocalPtyOutput is NOT called when the local write fails, and onLocalWriteDetach fires (#1885)', () => {
     // Close the writable fd and reopen the same path read-only so the write
     // throws EBADF -- a real, not simulated, write failure.
     fs.closeSync(outFd);
@@ -440,6 +440,7 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
     setPtyStdoutFd(outFd);
 
     let observed = false;
+    let detachCalls = 0;
     const pty = createPtySessionForSession(
       {
         sessionRegistry,
@@ -452,6 +453,9 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
         observeLocalPtyOutput: () => {
           observed = true;
         },
+        onLocalWriteDetach: () => {
+          detachCalls++;
+        },
       },
       { sessionId: SID, workingDirectory: tmpDir, extraArgs: [], passThrough: true },
     );
@@ -459,6 +463,142 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
     invokeOnRawData(pty, new TextEncoder().encode('data that cannot be written'));
 
     expect(observed).toBe(false);
+    expect(detachCalls).toBe(1);
+  });
+
+  test('write-failure detach invokes onLocalWriteDetach and restores OPOST on a real outer PTY (#1885)', async () => {
+    const resultPath = path.join(tmpDir, 'write-detach-result.json');
+    const fakeBin = path.join(tmpDir, 'bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const fakeClaude = path.join(fakeBin, 'claude');
+    fs.writeFileSync(fakeClaude, '#!/bin/sh\nprintf "CHILD_OUT\\n"\nsleep 0.05\nexit 0\n');
+    fs.chmodSync(fakeClaude, 0o755);
+
+    const ptySetupMod = path.resolve(
+      import.meta.dir,
+      '../../../src/cli/session-phases/pty-session-setup.ts',
+    );
+    const rawOutputMod = path.resolve(import.meta.dir, '../../../src/cli/tty-raw-output.ts');
+    const wrapperStateMod = path.resolve(import.meta.dir, '../../../src/cli/wrapper-state.ts');
+    const sessionRegMod = path.resolve(import.meta.dir, '../../../src/session/session-registry.ts');
+    const sessionRegFileMod = path.resolve(
+      import.meta.dir,
+      '../../../src/session/session-registry-file.ts',
+    );
+    const sessionStoreMod = path.resolve(import.meta.dir, '../../../src/session/session-store.ts');
+
+    const script = `
+      import * as fs from 'node:fs';
+      import * as path from 'node:path';
+      import { createPtySessionForSession } from ${JSON.stringify(ptySetupMod)};
+      import { createTtyRawOutput, parseOpostEnabled } from ${JSON.stringify(rawOutputMod)};
+      import { getPtyStdoutFd, isWrapperDetached, setPtyStdoutFd, setWrapperDetached } from ${JSON.stringify(wrapperStateMod)};
+      import { SessionRegistry } from ${JSON.stringify(sessionRegMod)};
+      import { SessionRegistryFile } from ${JSON.stringify(sessionRegFileMod)};
+      import { SessionStore } from ${JSON.stringify(sessionStoreMod)};
+
+      function readOpost() {
+        const res = Bun.spawnSync(['stty', '-a'], {
+          stdin: Bun.file(1),
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: { LC_ALL: 'C' },
+        });
+        return parseOpostEnabled(Buffer.from(res.stdout).toString('utf8'));
+      }
+
+      const rawOutput = createTtyRawOutput({ fd: 1 });
+      process.stdin.setRawMode(true);
+      const entered = rawOutput.enter();
+      const opostBeforeWriteFailure = readOpost();
+
+      // Point ptyStdoutFd to a read-only fd so the real PTY child's output fails with EBADF
+      // while fd 1 stays a live PTY whose OPOST state can be verified.
+      const roFd = fs.openSync('/dev/null', 'r');
+      setPtyStdoutFd(roFd);
+      setWrapperDetached(false);
+
+      const sessionRegistry = new SessionRegistry({ orphanTimeoutMs: 60000 });
+      const sessionStore = new SessionStore(path.join(${JSON.stringify(tmpDir)}, 'child-sessions.json'));
+      const liveSessionsRegistry = new SessionRegistryFile(path.join(${JSON.stringify(tmpDir)}, 'child-live'));
+      const sid = ${JSON.stringify(SID)};
+
+      let detachCount = 0;
+      let exited = false;
+      const pty = createPtySessionForSession(
+        {
+          sessionRegistry,
+          sessionStore,
+          liveSessionsRegistry,
+          outputSink: { process: () => {}, flush: () => {} },
+          wsPort: 9999,
+          sendMessage: () => {},
+          cleanup: async () => { exited = true; },
+          exitProcess: () => {},
+          onLocalWriteDetach: () => {
+            detachCount++;
+            rawOutput.restore();
+          },
+        },
+        { sessionId: sid, workingDirectory: ${JSON.stringify(tmpDir)}, extraArgs: [], passThrough: true },
+      );
+      sessionRegistry.registerSession(sid, ${JSON.stringify(tmpDir)}, pty, {
+        handleMessage: () => {},
+        handleQuestion: () => {},
+        handleStatusChange: () => {},
+        reset: () => {},
+      });
+
+      await pty.start();
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && (!exited || detachCount === 0)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const opostAfterDetach = readOpost();
+      const detached = isWrapperDetached();
+      const fdAfter = getPtyStdoutFd();
+      fs.closeSync(roFd);
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      await sessionRegistry.shutdown();
+
+      fs.writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({
+        entered,
+        opostBeforeWriteFailure,
+        detachCount,
+        detached,
+        fdAfter,
+        opostAfterDetach,
+      }));
+    `;
+
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: {
+        PATH: `${fakeBin}:/usr/bin:/bin`,
+        TERM: 'xterm-256color',
+      },
+      terminal: {
+        cols: 80,
+        rows: 24,
+        data() {},
+      },
+    });
+
+    try {
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(fs.readFileSync(resultPath, 'utf8'))).toEqual({
+        entered: true,
+        opostBeforeWriteFailure: false,
+        detachCount: 1,
+        detached: true,
+        fdAfter: null,
+        opostAfterDetach: true,
+      });
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+    }
   });
 
   test('onRawData does not write or observe when passThrough is false', () => {

@@ -20,11 +20,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { createHelloAck, createSessionListResponse } from '@remi/shared';
 import { Authenticator } from '../../../../daemon/src/auth/authenticator';
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
 import { WebSocketServer } from '../../../../daemon/src/server/websocket-server';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
+
+const lifecycle = createFixtureLifecycle();
 
 const [mode, clientKey, bindHost, rootPortArgument] = process.argv.slice(2);
 const requestedRootPort = rootPortArgument === undefined ? 0 : Number(rootPortArgument);
@@ -43,6 +45,7 @@ const host = bindHost as string;
 console.log = (...args) => console.error(...args);
 
 const directory = mkdtempSync(join(tmpdir(), 'remi-native-wss-'));
+lifecycle.addCleanup(() => rmSync(directory, { recursive: true, force: true }));
 const certs = join(directory, 'certs');
 mkdirSync(certs, { mode: 0o700 });
 const names =
@@ -268,10 +271,15 @@ process.stdout.write(
     caPath: join(certs, 'ca.pem'),
   })}\n`,
 );
-for await (const line of createInterface({ input: process.stdin })) {
-  if (line === 'stats') process.stdout.write(`${JSON.stringify(stats)}\n`);
-  if (line === 'stop') break;
+lifecycle.addCleanup(async () => {
+  for (const stop of stops) await stop();
+});
+try {
+  for await (const line of lifecycle.lines) {
+    if (line === 'stats') process.stdout.write(`${JSON.stringify(stats)}\n`);
+    if (line === 'stop') break;
+  }
+} finally {
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }
-for (const stop of stops) await stop();
-rmSync(directory, { recursive: true, force: true });
-process.exit(0);

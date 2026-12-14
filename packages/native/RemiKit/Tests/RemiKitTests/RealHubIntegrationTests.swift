@@ -63,7 +63,7 @@ struct RealHubIntegrationTests {
 
         await connection.start()
         try await waitUntil { await recorder.isWaiting(for: identity.fingerprint) }
-        try authorize(
+        try await authorize(
             fingerprint: identity.fingerprint,
             remiHome: remiHome,
             repositoryRoot: repositoryRoot
@@ -105,7 +105,7 @@ struct RealHubIntegrationTests {
             eventHandler: { event in Task { await recorder.record(event) } })
         await initial.start()
         try await waitUntil { await recorder.isWaiting(for: identity.fingerprint) }
-        try authorize(fingerprint: identity.fingerprint, remiHome: remiHome, repositoryRoot: root)
+        try await authorize(fingerprint: identity.fingerprint, remiHome: remiHome, repositoryRoot: root)
         await initial.retryAfterApproval()
         try await waitUntil { await recorder.authenticatedHello }
         let authenticatedKey = await recorder.authenticatedKey
@@ -153,20 +153,23 @@ struct RealHubIntegrationTests {
         fingerprint: String,
         remiHome: String,
         repositoryRoot: String
-    ) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [
-            "bun", "run", "packages/daemon/src/cli.ts",
-            "authorize", fingerprint, "--label", "native-e2e",
-        ]
-        process.currentDirectoryURL = URL(fileURLWithPath: repositoryRoot)
-        var environment = ProcessInfo.processInfo.environment
-        environment["REMI_HOME"] = remiHome
-        process.environment = environment
-        try process.run()
-        process.waitUntilExit()
-        #expect(process.terminationStatus == 0)
+    ) async throws {
+        let status = try await OwnedBlockingWork.runIO {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [
+                "bun", "run", "packages/daemon/src/cli.ts",
+                "authorize", fingerprint, "--label", "native-e2e",
+            ]
+            process.currentDirectoryURL = URL(fileURLWithPath: repositoryRoot)
+            var environment = ProcessInfo.processInfo.environment
+            environment["REMI_HOME"] = remiHome
+            process.environment = environment
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        #expect(status == 0)
     }
 }
 #endif

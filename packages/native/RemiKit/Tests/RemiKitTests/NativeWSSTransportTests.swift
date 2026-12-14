@@ -330,9 +330,7 @@ struct NativeWSSTransportTests {
 
     #if os(macOS)
     private struct Fixture {
-        let process: Process
-        let input: Pipe
-        let output: Pipe
+        let process: OwnedFixtureProcess
         let folder: URL
         let rootPort: Int
         let childPort: Int
@@ -343,28 +341,12 @@ struct NativeWSSTransportTests {
         let caPath: String
 
         func stats() async throws -> [String: Int] {
-            try input.fileHandleForWriting.write(contentsOf: Data("stats\n".utf8))
-            let line = try await Self.readLine(output.fileHandleForReading)
+            let line = try await process.sendAndReadLineData(Data("stats\n".utf8))
             return try #require(JSONSerialization.jsonObject(with: line) as? [String: Int])
         }
 
-        /// Reads one line off the main actor, so a slow fixture never stalls main-actor work in
-        /// other suites (NotificationResponseCompletionTests waits on the main queue).
-        static func readLine(_ handle: FileHandle) async throws -> Data {
-            try await Task.detached {
-                var line = Data()
-                for try await byte in handle.bytes { if byte == 10 { break }; line.append(byte) }
-                return line
-            }.value
-        }
-
         func stop() async {
-            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while process.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if process.isRunning { process.terminate() }
-            try? FileManager.default.removeItem(at: folder)
+            _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(3))
         }
     }
 
@@ -396,19 +378,19 @@ struct NativeWSSTransportTests {
                               rootPort: Int? = nil) async throws -> Fixture {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/native-wss-source-fixture.ts")
-        let process = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(process, script: script,
-            arguments: [mode, client.publicKeyBase64, bind] + (rootPort.map { [String($0)] } ?? []))
-        // The fixture's CA, server and machine keys live inside this owned folder only.
-        process.environment?["TMPDIR"] = folder.path
-        process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.standardError
-        try process.run()
-        let partial = Fixture(process: process, input: input, output: output, folder: folder, rootPort: 0, childPort: 0,
+        let folder = try OwnedRecoveryFixture.prepareDirectory()
+        let process = try await OwnedRecoveryFixture.launch(
+            script: script,
+            arguments: [mode, client.publicKeyBase64, bind] + (rootPort.map { [String($0)] } ?? []),
+            // The fixture's CA, server and machine keys live inside this owned folder only.
+            environment: ["TMPDIR": folder.path],
+            directory: folder
+        )
+        let partial = Fixture(process: process, folder: folder, rootPort: 0, childPort: 0,
             plainPort: 0, publicKey: "", otherKey: "", sessionID: "", caPath: "")
         owned.fixtures.append(partial)
-        let line = try await Fixture.readLine(output.fileHandleForReading)
-        let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
-        let fixture = Fixture(process: process, input: input, output: output, folder: folder,
+        let info = try await process.readJSONObject()
+        let fixture = Fixture(process: process, folder: folder,
             rootPort: try #require(info["rootPort"] as? Int), childPort: try #require(info["childPort"] as? Int),
             plainPort: try #require(info["plainPort"] as? Int), publicKey: try #require(info["publicKey"] as? String),
             otherKey: try #require(info["otherKey"] as? String), sessionID: try #require(info["sessionId"] as? String),

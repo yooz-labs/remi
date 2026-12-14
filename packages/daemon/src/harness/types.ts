@@ -16,7 +16,14 @@
  * the harness id) are added by the phase that first needs them, not before.
  */
 
-import type { ProtocolMessage, QuestionOption, TranscriptContentMessage, UUID } from '@remi/shared';
+import type {
+  CompactResultCode,
+  CompactResultOutcome,
+  ProtocolMessage,
+  QuestionOption,
+  TranscriptContentMessage,
+  UUID,
+} from '@remi/shared';
 import type { ChatSubmitOutcome, ChatSubmitRequest } from '@remi/shared';
 
 import type { MessageAPI } from '../api/message-api.ts';
@@ -45,6 +52,8 @@ export interface HarnessLaunchContext {
   readonly sendAndRecord: (message: ProtocolMessage) => void;
   /** Forward an outgoing message to the connection layer. */
   readonly sendMessage: (sessionId: UUID, message: ProtocolMessage) => void;
+  /** Wrapper teardown hook run on local terminal write failure (#1885). */
+  readonly onLocalWriteDetach?: () => void;
 }
 
 /**
@@ -141,6 +150,22 @@ export interface CodexUsageSink {
   update(generation: number, patch: CodexPatch): boolean;
 }
 
+export interface CompactionRequest {
+  readonly instructions?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export type CompactionGuardResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: CompactResultCode; readonly reason: string };
+
+export interface CompactionOutcome {
+  readonly outcome: CompactResultOutcome;
+  readonly code?: CompactResultCode | undefined;
+  readonly reason?: string | undefined;
+  readonly summary?: string | undefined;
+}
+
 /**
  * One launched session: the PTY (built, not yet started), how its pending
  * decisions are answered, and how to start and end it. `cli.ts` registers the
@@ -168,6 +193,12 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  readonly compact?:
+    | ((
+        request: CompactionRequest,
+        guard: (phase: 'text' | 'enter') => CompactionGuardResult,
+      ) => Promise<CompactionOutcome>)
+    | undefined;
   readonly usage?:
     | {
         billing?(): Readonly<{ mode: CodexUsageBilling }> | undefined;

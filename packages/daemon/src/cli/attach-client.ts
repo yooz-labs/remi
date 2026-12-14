@@ -24,6 +24,14 @@ import { resolveDaemonWsTarget } from './daemon-target.ts';
 import { DetachScanner } from './detach-scanner.ts';
 import { PtyQuiescenceGate } from './pty-quiescence-gate.ts';
 import { StatusBar, childRows } from './status-bar.ts';
+import { createTtyRawOutput } from './tty-raw-output.ts';
+
+const SIGNAL_EXIT_CODES = {
+  SIGINT: 130,
+  SIGTERM: 143,
+  SIGHUP: 129,
+} as const;
+type AttachSignal = keyof typeof SIGNAL_EXIT_CODES;
 
 export interface AttachClientOptions {
   host: string;
@@ -37,6 +45,8 @@ export interface AttachClientOptions {
    *  run without a real TTY, so this is the hook that lets them exercise the
    *  bar's actual wiring (including #932's `hasLiveQuestions`) end to end. */
   statusBarEligible?: boolean;
+  /** Test seam: invoked with the underlying WebSocket after handlers are attached. */
+  onWebSocket?: (ws: WebSocket) => void;
 }
 
 export interface AttachClientResult {
@@ -78,6 +88,18 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
   let ws: WebSocket;
   let attachedSessionId: UUID | null = null;
   let rawModeSet = false;
+  const rawOutput = createTtyRawOutput({ fd: outputFd });
+  let rawOutputRestoreFailed = false;
+  let exitListenerAttached = false;
+  const signalListeners: Array<{ signal: AttachSignal; listener: () => void }> = [];
+  const onProcessExit = (): void => {
+    rawOutput.restore();
+  };
+  function restoreRawOutput(): void {
+    if (!rawOutput.restore()) {
+      rawOutputRestoreFailed = true;
+    }
+  }
   let detachScannerInstance: DetachScanner | null = null;
   let stdinListener: ((data: Buffer) => void) | null = null;
   let resizeListener: (() => void) | null = null;
@@ -153,6 +175,20 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
     if (resizeNudgeTimer) {
       clearTimeout(resizeNudgeTimer);
       resizeNudgeTimer = null;
+    }
+    if (exitListenerAttached) {
+      exitListenerAttached = false;
+      process.removeListener('exit', onProcessExit);
+    }
+    for (const { signal, listener } of signalListeners.splice(0)) {
+      process.removeListener(signal, listener);
+    }
+    restoreRawOutput();
+    if (rawOutputRestoreFailed) {
+      rawOutputRestoreFailed = false;
+      process.stderr.write(
+        "[remi] warning: failed to restore terminal output processing (run 'reset' to fix)\n",
+      );
     }
     // Print a newline after detach so the user's shell prompt starts clean
     if (attachedSessionId) {
@@ -419,7 +455,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
         }
       },
       error: (m) => {
-        writeOutput(`\n[error: ${m.code} - ${m.message}]\n`);
+        writeOutput(`\r\n[error: ${m.code} - ${m.message}]\r\n`);
       },
       // Suppressed; raw PTY output already provides the full terminal view.
       // Already-explicit no-ops in the pre-#898 switch (same behavior here).
@@ -435,6 +471,9 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       answer_result: 'ignore',
       // #1818: a chat acceptance is for a client that shows pending sent text; attach sends raw keys.
       user_input_result: 'ignore',
+      // #1751: session compaction is requested by remote clients, not terminal attach.
+      compact_request: 'ignore',
+      compact_result: 'ignore',
       relay_devices_request: 'ignore',
       relay_devices_response: 'ignore',
       relay_device_revoke_request: 'ignore',
@@ -519,6 +558,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
     ws = new WebSocket(target.url, target.options as never);
 
     const connectionTimer = setTimeout(() => {
+      if (resolved) return;
+      restoreRawOutput();
       writeOutput(`\n[timed out connecting to daemon at ${host}:${port}]\n`);
       finish({ exitCode: 1, reason: 'timeout' });
     }, timeout);
@@ -542,6 +583,20 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           process.stdin.setRawMode(true);
           rawModeSet = true;
         }
+        if (!exitListenerAttached) {
+          exitListenerAttached = true;
+          process.on('exit', onProcessExit);
+        }
+        if (signalListeners.length === 0) {
+          for (const signal of Object.keys(SIGNAL_EXIT_CODES) as AttachSignal[]) {
+            const listener = (): void => {
+              finish({ exitCode: SIGNAL_EXIT_CODES[signal], reason: 'error' });
+            };
+            signalListeners.push({ signal, listener });
+            process.on(signal, listener);
+          }
+        }
+        rawOutput.enter();
         process.stdin.resume();
 
         // Use DetachScanner for Ctrl+B d detection (supports both standard
@@ -555,10 +610,12 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
               sendMessage(createDetachSession(attachedSessionId));
               detachPending = true;
               detachAckTimer = setTimeout(() => {
+                restoreRawOutput();
                 process.stderr.write('[detached]\n');
                 finish({ exitCode: 0, reason: 'detached' });
               }, 500);
             } else {
+              restoreRawOutput();
               process.stderr.write('[detached]\n');
               finish({ exitCode: 0, reason: 'detached' });
             }
@@ -604,7 +661,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           rawPtyTimer = null;
           if (!receivedRawPty && !resolved) {
             process.stderr.write(
-              '[remi] warning: no raw PTY output received; session may not be producing terminal data\n',
+              '\r\n[remi] warning: no raw PTY output received; session may not be producing terminal data\r\n',
             );
           }
         }, 3000);
@@ -623,18 +680,21 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           clearTimeout(detachAckTimer);
           detachAckTimer = null;
         }
+        restoreRawOutput();
         process.stderr.write('[detached]\n');
         finish({ exitCode: 0, reason: 'detached' });
         return;
       }
 
       if (msg.type === 'error' && msg.code === 'SESSION_ENDED') {
+        restoreRawOutput();
         writeOutput('\n[session ended]\n');
         finish({ exitCode: 0, reason: 'session_ended' });
         return;
       }
 
       if (msg.type === 'error' && msg.code === 'SESSION_BUSY') {
+        restoreRawOutput();
         writeOutput(`\n${msg.message}\n`);
         finish({ exitCode: 1, reason: 'error' });
         return;
@@ -666,6 +726,8 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
           })
           .catch((err) => {
             clearTimeout(connectionTimer);
+            if (resolved) return;
+            restoreRawOutput();
             writeOutput(`\n[auth failed: ${errorToString(err)}]\n`);
             finish({ exitCode: 1, reason: 'error' });
           });
@@ -683,6 +745,7 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       clearTimeout(connectionTimer);
       if (!resolved) {
         if (attachedSessionId) {
+          restoreRawOutput();
           writeOutput('\n[connection lost]\n');
         }
         finish({ exitCode: 1, reason: 'connection_closed' });
@@ -691,8 +754,12 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
 
     ws.onerror = () => {
       clearTimeout(connectionTimer);
+      if (resolved) return;
+      restoreRawOutput();
       writeOutput(`\n[cannot connect to daemon at ${host}:${port}]\n`);
       finish({ exitCode: 1, reason: 'error' });
     };
+
+    opts.onWebSocket?.(ws);
   });
 }

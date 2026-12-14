@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.2'; // REMI_COMPILED_VERSION
+      return '0.9.3-dev.15'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.2'; // REMI_COMPILED_VERSION
+    return '0.9.3-dev.15'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -127,6 +127,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
+  SESSION_COMPACTION_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   boundedEscape,
   generateId,
@@ -164,6 +165,7 @@ import { runUnstickCommand } from './cli/cmd-unstick.ts';
 import { PID_FILE, PROFILE_REFUSED_EXIT_CODE, readPidFileLive } from './cli/daemon-manager.ts';
 import { DetachScanner } from './cli/detach-scanner.ts';
 import { ChatAcceptanceTracker } from './cli/handlers/chat-acceptance.ts';
+import { createCompactEventHandlers } from './cli/handlers/compact-events.ts';
 import {
   type ConnectionHandlers,
   createConnectionHandlers,
@@ -229,7 +231,8 @@ import { probeDaemonSessionPort, probeWrapperSessionPort } from './cli/session-p
 import { startSessionPort } from './cli/session-port-start.ts';
 import { StatusBar, childRows } from './cli/status-bar.ts';
 import { installStatusLineForLaunch } from './cli/statusline-installer.ts';
-import { installSuspendHandler } from './cli/suspend-handler.ts';
+import { type SuspendHandlerController, installSuspendHandler } from './cli/suspend-handler.ts';
+import { createTtyRawOutput } from './cli/tty-raw-output.ts';
 import { isRemiBinaryPath, startUpdateWatcher } from './cli/update-watcher.ts';
 import { loadDaemonTls } from './config/daemon-tls.ts';
 import {
@@ -328,7 +331,12 @@ import {
   resolveStoredSession,
   storedHarness,
 } from './session/index.ts';
-import { findLegacyWriters, readStatusFiles } from './session/legacy-writers.ts';
+import {
+  type OlderRemiFinding,
+  findLegacyWriters,
+  readStatusFiles,
+} from './session/legacy-writers.ts';
+import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
@@ -1136,7 +1144,7 @@ if (isSessionLaunch(parsedArgs) && cliDir && !cliHost) {
 
 import type { CodexUsageSink } from './harness/types.ts';
 import { deliverProfileUsageWarning } from './notifications/profile-usage-warning.ts';
-import { ClaudeLimitWait } from './profiles/claude-limit-wait.ts';
+import { ClaudeLimitWait, hasClaudeLimitWait } from './profiles/claude-limit-wait.ts';
 import { configWarnings } from './profiles/config-warnings.ts';
 import { currentProfiles, currentProfilesStrict } from './profiles/current-profiles.ts';
 import { inProcessResumeRefusal } from './profiles/in-process-resume.ts';
@@ -1555,6 +1563,10 @@ const capabilitiesForConnection = (
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
+  // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
+  ...(!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))
+    ? [SESSION_COMPACTION_CAPABILITY]
+    : []),
   ...(notificationHostService?.isAvailable(id) ? ['notifications'] : []),
 ];
 function securePushForSession(sessionId: UUID): SecureSessionPush | undefined {
@@ -2099,6 +2111,22 @@ let hookConfigManager: HookConfigManager | null = null;
 // is up; cleaned up alongside hookServer in cleanup(). Issue #287.
 let updateWatcher: import('./cli/update-watcher.ts').UpdateWatcher | null = null;
 
+// Outer-PTY raw output controller (#1885): clears OPOST during wrapper
+// pass-through and restores it synchronously on detach, suspend, cleanup, or exit.
+const outerRawOutput = createTtyRawOutput({
+  fd: 1,
+  onError: (err) => logError(`[TTY] ${err.message}`),
+});
+let activeSuspendController: SuspendHandlerController | null = null;
+
+function handleLocalWriteDetach(): void {
+  activeSuspendController?.dispose();
+  activeSuspendController = null;
+  statusBar?.stop();
+  statusBar = null;
+  outerRawOutput.restore();
+}
+
 // Best-effort synchronous cleanup on any exit path. SIGINT/SIGTERM already
 // run the async cleanup() which calls hookConfigManager.uninstall(); this
 // handler is the last line of defense for `process.exit()` calls and
@@ -2107,6 +2135,7 @@ let updateWatcher: import('./cli/update-watcher.ts').UpdateWatcher | null = null
 // (issue #203). SIGKILL still leaves entries by definition; the next
 // startup's purgeStaleHooks recovers from that.
 process.on('exit', () => {
+  outerRawOutput.restore();
   awakeWiring.disposeAll();
   if (hookConfigManager) {
     hookConfigManager.uninstallSync();
@@ -2338,6 +2367,7 @@ async function createNewSession(
       messageApi,
       sendAndRecord,
       sendMessage,
+      ...(passThrough && { onLocalWriteDetach: handleLocalWriteDetach }),
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
@@ -3096,6 +3126,11 @@ const agyHarness =
         maxBulletLength: () => MAX_BULLET_LENGTH,
         onQuestionResolved,
         legacyWriters,
+        // #932: the wrapper's quiescence gate and status bar (see the PTY wiring in
+        // cli/session-phases/pty-session-setup.ts for what each forwarded chunk does).
+        observeLocalPtyOutput: (data) => {
+          if (wrapperPtyGate.observe(data)) statusBar?.notifyScrollRegionReset();
+        },
         log,
       })
     : undefined;
@@ -3234,8 +3269,24 @@ const harnessRegistry = new HarnessRegistry({
 // A Codex launch that will be refused is refused HERE, before a daemon boots or a wrapper takes
 // over the terminal (where console output goes to the log): a refused argument exits 2, an older
 // live remi exits 1, and nothing has been written yet. A daemon's arguments are what follows
-// `--` (`explicitArgs`: a hub puts the ones it validated there, last). What the launch cannot
-// protect against is said once.
+// `--` (`explicitArgs`: a hub puts the ones it validated there, last). When a remi binary or
+// recorded non-live writer with an older or unknown/unparsable version (such as a different
+// PR-stamped build) is found on the machine, the launch warns once with what was found.
+async function warnIfOlderRemiFound(
+  formatNotice: (findings: readonly OlderRemiFinding[]) => string,
+): Promise<void> {
+  const olderRemi = await findOlderRemi({
+    home: os.homedir(),
+    remiDir: REMI_DIR,
+    pathEnv: process.env['PATH'],
+    ownVersion: REMI_VERSION,
+    selfPid: process.pid,
+  });
+  if (olderRemi.length > 0) {
+    console.error(formatNotice(olderRemi));
+  }
+}
+
 let codexLaunchArgs: string[] = [];
 if (codexHarness) {
   // A daemon reads its arguments from what follows `--` and nothing else (a hub appends them
@@ -3262,7 +3313,7 @@ if (codexHarness) {
     process.exit(preflight.exitCode);
   }
   codexLaunchArgs = preflight.args;
-  console.error(olderRemiNotice());
+  await warnIfOlderRemiFound(olderRemiNotice);
 }
 let agyLaunchArgs: string[] = [];
 if (agyHarness) {
@@ -3282,7 +3333,7 @@ if (agyHarness) {
     process.exit(preflight.exitCode);
   }
   agyLaunchArgs = preflight.args;
-  console.error(agyOlderRemiNotice());
+  await warnIfOlderRemiFound(agyOlderRemiNotice);
 }
 
 const sessionHandlers: SessionHandlers = createSessionHandlers({
@@ -3749,6 +3800,66 @@ let sharedEvents = {
   onProfileUsageRefreshRequest: profileUsageHandlers.onProfileUsageRefreshRequest,
   ...trivialHandlers,
   ...inputHandlers,
+  ...(!serveMode && {
+    onCompactRequest: createCompactEventHandlers({
+      sessionRegistry,
+      bindingStore,
+      harnessSessionFor: (sessionId) => harnessSessions.get(sessionId),
+      ...promptUpWiring,
+      isLimitWait: (sessionId) => {
+        const readProfileId = (): string => {
+          if (profileMetadata?.profile) return profileMetadata.profile;
+          try {
+            return sessionStore.findByRemiSessionId(sessionId)?.profile ?? 'default';
+          } catch (error) {
+            logUsageFailure(error);
+            return 'default';
+          }
+        };
+        if (harnessId === 'claude') {
+          const context = terminalCaptureHost.contextFor(sessionId);
+          const frame = context?.borrow() ?? null;
+          if (frame) {
+            try {
+              if (hasClaudeLimitWait(frame.snapshot)) return true;
+            } finally {
+              frame.release();
+            }
+          }
+          const profile = readProfileId();
+          try {
+            const binding =
+              bindingStore.getIdentity(sessionId)?.harnessSessionId ??
+              bindingStore.get(sessionId)?.claudeSessionId;
+            if (binding && currentProfileLimitWait(sessionId, profile, binding) !== undefined) {
+              return true;
+            }
+          } catch (error) {
+            logUsageFailure(error);
+          }
+          return false;
+        }
+        if (harnessId === 'codex') {
+          const profile = readProfileId();
+          try {
+            const codex = getProfileUsageStore().readForProfile(profile, {
+              ...(selectedProfile?.codex?.expects && { codex: selectedProfile.codex.expects }),
+            }).codex.observation;
+            if (
+              codex?.ordinaryUsageAllowed?.value === false ||
+              codex?.rateLimitReachedType?.value != null
+            ) {
+              return true;
+            }
+          } catch (error) {
+            logUsageFailure(error);
+          }
+        }
+        return false;
+      },
+      send: sendToConnection,
+    }).onCompactRequest,
+  }),
   onNativeAnswer: (_connectionId: UUID, message: import('@remi/shared').NativeAnswerMessage) =>
     nativeAnswerLedger?.answer(message) ?? Promise.resolve('stale' as const),
   onLocalPushForward: (request: Request) =>
@@ -4237,6 +4348,8 @@ async function performCleanup(): Promise<void> {
 
   // Stop and clear the reserved-row status bar (#565) before the rest of
   // teardown so the terminal is left clean. No-op in daemon mode (null).
+  activeSuspendController?.dispose();
+  activeSuspendController = null;
   statusBar?.stop();
   statusBar = null;
 
@@ -4248,6 +4361,7 @@ async function performCleanup(): Promise<void> {
       // May already be restored
     }
   }
+  outerRawOutput.restore();
   process.stdin.pause();
 
   // Clean up hook infrastructure
@@ -4958,12 +5072,15 @@ if (cliDaemonMode) {
     });
   }
 
-  // Reserved-row status bar (#565). Only in wrapper mode with a real TTY, and
-  // off-able via config. When active, Claude is reported `rows - 1` so it never
-  // touches the bottom row, which remi draws into. A non-TTY stdout (piped) has
-  // no row to reserve, so it fails safe to off.
+  // Reserved-row status bar (#565, #1884). Only in wrapper mode with a real TTY,
+  // and off-able via config. When active (Claude or Antigravity), the child is
+  // reported `rows - 1` so it never touches the bottom row, which remi draws
+  // into. A non-TTY stdout (piped) has no row to reserve, so it fails safe to
+  // off.
   const statusBarActive =
-    harnessId === 'claude' && remiConfig.terminal.status_bar && Boolean(process.stdout.isTTY);
+    (harnessId === 'claude' || harnessId === 'agy') &&
+    remiConfig.terminal.status_bar &&
+    Boolean(process.stdout.isTTY);
   const reservedRows = statusBarActive ? 1 : 0;
 
   // Create and start the primary PTY session
@@ -4996,7 +5113,7 @@ if (cliDaemonMode) {
   // Start drawing the reserved-row bar now that the PTY is up. Reads the live
   // StatusWriter state and repaints on a 250ms timer (the cadence of the
   // `evaluating Ns` counter). Inert until started, and a no-op when detached.
-  // The bar and Claude's own output share one fd, so a paint must never land
+  // The bar and the child's own output share one fd, so a paint must never land
   // mid-render; while a question is pending that means waiting for PTY
   // quiescence on every paint (#932, #1038 -- see status-bar.ts's module doc).
   if (statusBarActive) {
@@ -5058,6 +5175,7 @@ if (cliDaemonMode) {
   // SIGCONT path re-enters raw mode; restoring the data listener is
   // unnecessary because Bun keeps it attached across the SIGSTOP boundary.
   const suspendController = installSuspendHandler({
+    rawOutput: outerRawOutput,
     onResume: () => {
       // Re-attach to stdin: setRawMode(true) is done inside the handler;
       // here we just ensure stdin is flowing again. `process.stdin.resume()`
@@ -5065,6 +5183,7 @@ if (cliDaemonMode) {
       process.stdin.resume();
     },
   });
+  activeSuspendController = suspendController;
 
   const detachScanner = new DetachScanner({
     onDetach: () => {
@@ -5092,6 +5211,7 @@ if (cliDaemonMode) {
   if (process.stdin.isTTY) {
     process.stdin.setRawMode(true);
   }
+  outerRawOutput.enter();
   process.stdin.resume();
   process.stdin.on('data', (chunk: Buffer) => {
     detachScanner.write(chunk);
@@ -5101,9 +5221,9 @@ if (cliDaemonMode) {
   process.stdout.on('resize', () => {
     const cols = process.stdout.columns || 120;
     const realRows = process.stdout.rows || 40;
-    // Keep reserving the bottom row for the bar (#565): Claude still sees one
-    // row fewer so it never reflows over the reserved row. Once detached, give
-    // Claude the full height back (the bar is gone).
+    // Keep reserving the bottom row for the bar (#565): the child still sees
+    // one row fewer so it never reflows over the reserved row. Once detached,
+    // give the child the full height back (the bar is gone).
     const rows = childRows(realRows, statusBarActive && !isWrapperDetached());
     try {
       if (ptySession.isRunning) {
@@ -5128,10 +5248,14 @@ if (cliDaemonMode) {
     // Tear down the wrapper-mode SIGTSTP/SIGCONT listeners; once the local
     // terminal is gone there is no value in suspending the process.
     suspendController.dispose();
+    if (activeSuspendController === suspendController) {
+      activeSuspendController = null;
+    }
 
     // Stop the reserved-row bar and clear it while the real fd is still valid
-    // (the sighup branch nulls it below). Restore Claude's full winsize so the
-    // lingering PTY isn't stuck a row short before a remote client re-attaches.
+    // (the sighup branch nulls it below). Restore the child's full winsize so
+    // the lingering PTY isn't stuck a row short before a remote client
+    // re-attaches.
     statusBar?.stop();
     statusBar = null;
     if (statusBarActive && ptySession.isRunning) {
@@ -5153,6 +5277,7 @@ if (cliDaemonMode) {
         log(`[Detach] setRawMode restore failed: ${errorToString(err)}`);
       }
     }
+    outerRawOutput.restore();
     process.stdin.pause();
     process.stdin.removeAllListeners('data');
 

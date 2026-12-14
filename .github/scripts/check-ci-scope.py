@@ -4149,6 +4149,9 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
                 count += 1
             else:
                 raise AssertionError("validator accepted an unrecognized routing contract")
+        routing_refusal("macos-app.yml", lambda w: w["on"].update(pull_request={}))
+        routing_refusal("macos-app.yml", lambda w: w["on"].pop("workflow_dispatch"))
+        routing_refusal("macos-app.yml", lambda w: w["jobs"]["build-test"].update(**{"runs-on": "macos-14"}))
         routing_refusal("ci.yml", lambda w: w["on"].pop("push"))
         routing_refusal("ci.yml", lambda w: w["on"]["pull_request"].update(paths=["owned/**"]))
         routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"]["outputs"].pop("relay_soak"))
@@ -4284,8 +4287,7 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
         # Execute the actual stable-job failure body. Exact validated conditions keep every
         # following runtime step inactive for tool, validator or mandatory-output failure.
         for filename, names in (("ci.yml", ("lint", "typecheck", "test")),
-                                ("relay-r7.yml", ("local-relay",)),
-                                ("macos-app.yml", ("build-test",))):
+                                ("relay-r7.yml", ("local-relay",))):
             workflow = WORKFLOW_TOOLS["load"](WORKFLOWS[filename])
             for name in names:
                 steps = workflow["jobs"][name]["steps"]

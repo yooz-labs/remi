@@ -29,7 +29,7 @@ struct LocalQuestionSourceTests {
         guard port != 18765, home.lastPathComponent == "state" else { throw SourceFailure.invalidFixture }
         let endpoint = MachineEndpoint(host: "127.0.0.1", port: port)
         let identity = ClientIdentity()
-        try authorize(identity, home: home, repository: repository)
+        try await authorize(identity, home: home, repository: repository)
         let initial = MachineStore(endpoints: [endpoint], identity: identity, clientVersion: "owned-local-actions", clientId: UUID().uuidString)
         initial.start()
         defer { initial.stop() }
@@ -111,17 +111,20 @@ struct LocalQuestionSourceTests {
     }
 
     private enum SourceFailure: Error { case invalidFixture, deadline, authorization }
-    private func authorize(_ identity: ClientIdentity, home: URL, repository: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["bun", "packages/daemon/src/cli.ts", "authorize", identity.publicIdentity.exportJSON,
-            "--label", "owned-local-notification-test"]
-        process.currentDirectoryURL = repository
-        var environment = ProcessInfo.processInfo.environment; environment["REMI_HOME"] = home.path
-        process.environment = environment
-        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-        try process.run(); process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw SourceFailure.authorization }
+    private func authorize(_ identity: ClientIdentity, home: URL, repository: URL) async throws {
+        let status = try await OwnedBlockingWork.runIO {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["bun", "packages/daemon/src/cli.ts", "authorize", identity.publicIdentity.exportJSON,
+                "--label", "owned-local-notification-test"]
+            process.currentDirectoryURL = repository
+            var environment = ProcessInfo.processInfo.environment; environment["REMI_HOME"] = home.path
+            process.environment = environment
+            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            try process.run(); process.waitUntilExit()
+            return process.terminationStatus
+        }
+        guard status == 0 else { throw SourceFailure.authorization }
     }
     private func liveEntries(_ home: URL) throws -> [[String: Any]] {
         try FileManager.default.contentsOfDirectory(at: home.appendingPathComponent("live-sessions"), includingPropertiesForKeys: nil)

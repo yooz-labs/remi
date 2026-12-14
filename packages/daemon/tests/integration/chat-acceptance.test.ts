@@ -218,8 +218,8 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
     return messageId;
   };
 
-  function queued(prompt: string, time: number, uuid: string): string {
-    return `${JSON.stringify({ type: 'attachment', uuid, sessionId: claudeId, timestamp: new Date(time).toISOString(), attachment: { type: 'queued_command', prompt, source_uuid: `source-${uuid}`, delivery_id: `delivery-${uuid}`, commandMode: 'prompt', origin: { kind: 'human' }, timestamp: new Date(time).toISOString(), humanTurn: true } })}\n`;
+  function queued(prompt: string, time: number, uuid: string, originKind = 'human'): string {
+    return `${JSON.stringify({ type: 'attachment', userType: 'external', isSidechain: false, uuid, sessionId: claudeId, timestamp: new Date(time).toISOString(), attachment: { type: 'queued_command', prompt, source_uuid: `source-${uuid}`, delivery_id: `delivery-${uuid}`, commandMode: 'prompt', origin: { kind: originKind }, timestamp: new Date(time).toISOString(), humanTurn: originKind === 'human' } })}\n`;
   }
 
   async function startTail(contents = ''): Promise<string> {
@@ -361,6 +361,65 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
       .map((item) => item.message)
       .filter((message) => message.type === 'transcript_content');
     expect(entries.map((entry) => entry.entryUuid)).toEqual(['sentinel']);
+  });
+
+  test('non-human peer queued_command with prompt commandMode confirms nothing and stays out of history (#1838)', async () => {
+    const messageId = await send(CONN_A, 'follow up');
+    const file = await startTail(
+      `${JSON.stringify({ type: 'user', uuid: 'initial-u', sessionId: claudeId, timestamp: new Date(clock - 1000).toISOString(), message: { role: 'user', content: 'start' } })}\n`,
+    );
+    appendFileSync(
+      file,
+      `${[
+        JSON.stringify({
+          type: 'queue-operation',
+          operation: 'enqueue',
+          timestamp: new Date(clock + 50).toISOString(),
+          sessionId: claudeId,
+          content: 'follow up',
+        }),
+        queued('follow up', clock + 100, 'peer-att', 'peer').trimEnd(),
+        JSON.stringify({
+          type: 'queue-operation',
+          operation: 'remove',
+          reason: 'absorbed_mid_turn',
+          timestamp: new Date(clock + 150).toISOString(),
+          commandUuid: 'source-human-att',
+          deliveryId: 'delivery-human-att',
+        }),
+        queued('follow up', clock + 200, 'human-att', 'human').trimEnd(),
+      ].join('\n')}\n`,
+    );
+    await until(() => results().length === 1, 'human queued acceptance');
+    expect(results()[0]).toMatchObject({
+      connectionId: CONN_A,
+      message: { sessionId, messageId, outcome: 'accepted' },
+    });
+    await until(
+      () =>
+        liveEntries.some(
+          (entry) => entry.type === 'transcript_content' && entry.entryUuid === 'human-att',
+        ),
+      'live human queued entry',
+    );
+    expect(
+      liveEntries.some(
+        (entry) => entry.type === 'transcript_content' && entry.entryUuid === 'peer-att',
+      ),
+    ).toBe(false);
+
+    history.onTranscriptLoadRequest(CONN_A, sessionId, generateId() as UUID);
+    await until(
+      () => sent.some((item) => item.message.type === 'transcript_load_complete'),
+      'history load',
+    );
+    const entries = sent
+      .map((item) => item.message)
+      .filter((message) => message.type === 'transcript_content');
+    expect(entries.map((entry) => [entry.entryUuid, entry.role, entry.content])).toEqual([
+      ['initial-u', 'user', 'start'],
+      ['human-att', 'user', 'follow up'],
+    ]);
   });
 
   test('Claude reporting the typed text confirms that message to its sender only', async () => {

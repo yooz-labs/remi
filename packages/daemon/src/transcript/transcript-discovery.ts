@@ -12,6 +12,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { DiscoverableSession } from '@remi/shared';
 import { log } from '../cli/logger.ts';
+import { queuedCommandEntry } from './queued-command.ts';
 import type {
   AssistantEntry,
   ContentBlock,
@@ -356,7 +357,8 @@ export class TranscriptDiscovery {
         const line = lines[i];
         if (!line) continue;
         try {
-          const entry = JSON.parse(line) as TranscriptEntry;
+          const parsed: unknown = JSON.parse(line);
+          const entry = queuedCommandEntry(parsed) ?? (parsed as TranscriptEntry);
 
           if (entry.type === 'user' || entry.type === 'assistant') {
             messageCount++;

@@ -18,33 +18,35 @@ struct NativeKeychainReadContextTests {
     /// on its way to the real SecItemCopyMatching; the shared one stays valid.
     /// The items are in the file Keychain of the unsigned test process, not the
     /// data-protection Keychain that production reads use.
-    @Test func readsThroughAnInvalidatedContextStillReturnTheirItems() throws {
-        let invalidated = LAContext()
-        invalidated.interactionNotAllowed = true
-        invalidated.invalidate()
-        let records = try KeychainRecordFixtures()
-        let service = "live.yooz.remi.tests.read-context.\(UUID().uuidString)"
-        let pushAccount = UUID().uuidString, identityAccount = UUID().uuidString
-        defer {
-            for account in [pushAccount, identityAccount] { KeychainRecordFixtures.delete(service: service, account: account) }
-        }
-        try #require(KeychainRecordFixtures.add(records.pushRecord, service: service, account: pushAccount) == errSecSuccess)
-        try #require(KeychainRecordFixtures.add(records.identityRecord, service: service, account: identityAccount)
-            == errSecSuccess)
-        let operations = NativeKeychainOperations(copyMatching: { query, output in
-            let values = (query as NSDictionary).mutableCopy() as! NSMutableDictionary
-            #expect(values[kSecUseAuthenticationContext as String] as? LAContext
-                === NativeKeychainReadContext.sharedContextForTesting)
-            values[kSecUseAuthenticationContext as String] = invalidated
-            return SecItemCopyMatching(values as CFDictionary, output)
-        }, add: { _, _ in errSecUnimplemented }, update: { _, _ in errSecUnimplemented })
-        let push = NativePushKeyStore(service: service, account: pushAccount, accessGroup: nil, operations: operations)
-        for _ in 0..<3 {
-            #expect(try push.load()?.publicKey == records.pushPublicKey)
-            #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
-                account: identityAccount, operations: operations)?.publicKeyRaw == records.identityPublicKey)
-            #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
-                account: UUID().uuidString, operations: operations) == nil)
+    @Test func readsThroughAnInvalidatedContextStillReturnTheirItems() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let invalidated = LAContext()
+            invalidated.interactionNotAllowed = true
+            invalidated.invalidate()
+            let records = try KeychainRecordFixtures()
+            let service = "live.yooz.remi.tests.read-context.\(UUID().uuidString)"
+            let pushAccount = UUID().uuidString, identityAccount = UUID().uuidString
+            defer {
+                for account in [pushAccount, identityAccount] { KeychainRecordFixtures.delete(service: service, account: account) }
+            }
+            try #require(KeychainRecordFixtures.add(records.pushRecord, service: service, account: pushAccount) == errSecSuccess)
+            try #require(KeychainRecordFixtures.add(records.identityRecord, service: service, account: identityAccount)
+                == errSecSuccess)
+            let operations = NativeKeychainOperations(copyMatching: { query, output in
+                let values = (query as NSDictionary).mutableCopy() as! NSMutableDictionary
+                #expect(values[kSecUseAuthenticationContext as String] as? LAContext
+                    === NativeKeychainReadContext.sharedContextForTesting)
+                values[kSecUseAuthenticationContext as String] = invalidated
+                return SecItemCopyMatching(values as CFDictionary, output)
+            }, add: { _, _ in errSecUnimplemented }, update: { _, _ in errSecUnimplemented })
+            let push = NativePushKeyStore(service: service, account: pushAccount, accessGroup: nil, operations: operations)
+            for _ in 0..<3 {
+                #expect(try push.load()?.publicKey == records.pushPublicKey)
+                #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
+                    account: identityAccount, operations: operations)?.publicKeyRaw == records.identityPublicKey)
+                #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
+                    account: UUID().uuidString, operations: operations) == nil)
+            }
         }
     }
 
@@ -72,20 +74,16 @@ struct NativeKeychainReadContextTests {
         let recorder = Recorder()
         let service = "live.yooz.remi.tests.read-context.\(UUID().uuidString)"
         let workers = 16, iterations = 4
-        await withTaskGroup(of: Void.self) { group in
-            for worker in 0..<workers {
-                group.addTask {
-                    let push = NativePushKeyStore(service: service, account: "push-\(worker)", accessGroup: nil,
-                                                  operations: recorder.operations)
-                    for _ in 0..<iterations {
-                        do {
-                            // Nothing is written under this service: both reads find nothing.
-                            #expect(try push.load() == nil)
-                            #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
-                                account: "identity-\(worker)", operations: recorder.operations) == nil)
-                        } catch { Issue.record(error) }
-                    }
-                }
+        await OwnedBlockingWork.runConcurrentKeychain(workers: workers) { worker in
+            let push = NativePushKeyStore(service: service, account: "push-\(worker)", accessGroup: nil,
+                                          operations: recorder.operations)
+            for _ in 0..<iterations {
+                do {
+                    // Nothing is written under this service: both reads find nothing.
+                    #expect(try push.load() == nil)
+                    #expect(try NativeIdentityRecordStore.currentRecord(accessGroup: nil, service: service,
+                        account: "identity-\(worker)", operations: recorder.operations) == nil)
+                } catch { Issue.record(error) }
             }
         }
         let observed = recorder.observed

@@ -27,35 +27,31 @@ struct DirectChildKeyIntegrationTests {
         return try JSONSerialization.data(withJSONObject: value)
     }
 
+    private func launchPeer(_ wireMode: String) async throws -> (peer: OwnedFixtureProcess, folder: URL) {
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/direct-child-key-peer.ts")
+        let peer = try await OwnedRecoveryFixture.launch(script: script, arguments: [wireMode, "stats.json"])
+        let folder = try #require(peer.ownedDirectory)
+        return (peer, folder)
+    }
+
+    private func stopPeer(_ peer: OwnedFixtureProcess) async {
+        _ = await peer.stop(graceTimeout: .seconds(3), termTimeout: .seconds(2))
+        #expect(!peer.isRunning, "Owned peer must exit")
+    }
+
     @Test(arguments: ["discovery-matching", "discovery-wrong", "discovery-copied", "create-matching", "create-wrong", "resume-matching", "resume-wrong", "discovery-legacy", "childfirst-legacy", "earlydiscovery-wrong", "earlycreate-wrong", "earlydiscovery-matching", "earlycreate-matching", "earlydiscovery-legacy", "waitingdiscovery-matching", "waitingdiscovery-wrong", "waitingcreate-matching", "waitingcreate-wrong", "waitingforget-matching", "stale-matching"])
     func childUsesAuthenticatedParentKey(_ scenario: String) async throws {
         let pieces = scenario.split(separator: "-")
         let action = String(pieces[0]), mode = String(pieces[1])
         let early = action.hasPrefix("early")
         let waiting = action.hasPrefix("waiting")
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
         let wireMode = waiting ? (mode == "wrong" ? "rootheld-wrong" : "rootheld") : mode
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script, arguments: [wireMode, "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning, "Owned peer must exit")
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer(wireMode)
         var store: MachineStore?
         let parentHelloGate = OwnedChildSignGate()
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let rootPort = try #require(info["rootPort"] as? Int)
             let childPort = try #require(info["childPort"] as? Int)
             let publicKey = try #require(info["publicKey"] as? String)
@@ -101,12 +97,12 @@ struct DirectChildKeyIntegrationTests {
                 #expect(try stats()["childOpens"] == 0)
                 _ = subject.removeMachine(activeRoot)
                 subject.addMachine(activeRoot)
-                try input.fileHandleForWriting.write(contentsOf: Data("release-root\n".utf8))
+                try await peer.writeLine("release-root")
                 try await Task.sleep(for: .milliseconds(300))
                 #expect(try stats()["childOpens"] == 0, "Forget and re-pair must retire the earlier pending child")
                 #expect(!subject.ownedParentRoutes.keys.contains(where: { $0.port == childPort }))
                 subject.stop()
-                await cleanup()
+                await stopPeer(peer)
                 return
             }
             if action == "stale" {
@@ -121,7 +117,7 @@ struct DirectChildKeyIntegrationTests {
                 #expect(subject.latestOperationError != nil)
                 #expect(try stats()["childOpens"] == 0)
                 subject.stop()
-                await cleanup()
+                await stopPeer(peer)
                 return
             }
             switch action {
@@ -141,7 +137,7 @@ struct DirectChildKeyIntegrationTests {
             if waiting {
                 try await Task.sleep(for: .milliseconds(150))
                 #expect(try stats()["childOpens"] == 0, "The child intent must wait until the parent Hello")
-                try input.fileHandleForWriting.write(contentsOf: Data("release-root\n".utf8))
+                try await peer.writeLine("release-root")
             }
             if early {
                 try await Task.sleep(for: .milliseconds(150))
@@ -189,35 +185,18 @@ struct DirectChildKeyIntegrationTests {
         } catch {
             await parentHelloGate.open()
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 
     @Test(arguments: ["discovery", "create", "resume", "pending"])
     func anotherParentCannotReuseChildSocket(_ action: String) async throws {
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script, arguments: [action == "pending" ? "rootheld" : "matching", "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning)
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer(action == "pending" ? "rootheld" : "matching")
         var store: MachineStore?
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let childPort = try #require(info["childPort"] as? Int)
             let firstKey = try #require(info["publicKey"] as? String), secondKey = try #require(info["otherPublicKey"] as? String)
             let first = MachineEndpoint(host: "127.0.0.1", port: try #require(info["rootPort"] as? Int), expectedPublicKey: firstKey)
@@ -253,7 +232,7 @@ struct DirectChildKeyIntegrationTests {
                 subject.receive(.sessions(list), from: other, generation: try #require(subject.connectionGenerations[other]))
                 #expect(subject.latestOperationError != nil, "Another parent cannot claim a deferred child address")
                 #expect(!subject.ownedParentRoutes.keys.contains(where: { $0.port == childPort }))
-                try input.fileHandleForWriting.write(contentsOf: Data("release-root\n".utf8))
+                try await peer.writeLine("release-root")
             }
             while !subject.ownedSessionRoutes.values.contains(where: { $0.port == childPort }) && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
@@ -286,38 +265,21 @@ struct DirectChildKeyIntegrationTests {
             subject.stop()
         } catch {
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 
     @Test(arguments: ["forget-peer", "repair-peer", "stop-peer", "forget-entered", "repair-entered", "stop-entered"])
     func retiredChildCannotAnswerHeldChallenge(_ scenario: String) async throws {
         let pieces = scenario.split(separator: "-")
         let retirement = String(pieces[0]), atSigner = pieces[1] == "entered"
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script, arguments: [atSigner ? "matching" : "held", "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning)
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer(atSigner ? "matching" : "held")
         var store: MachineStore?
         let gate = OwnedChildSignGate()
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let key = try #require(info["publicKey"] as? String)
             let childPort = try #require(info["childPort"] as? Int)
             let root = MachineEndpoint(host: "127.0.0.1", port: try #require(info["rootPort"] as? Int), expectedPublicKey: key)
@@ -353,7 +315,7 @@ struct DirectChildKeyIntegrationTests {
             default: Issue.record("Unknown retirement")
             }
             if atSigner { await gate.open() }
-            else { try input.fileHandleForWriting.write(contentsOf: Data("release\n".utf8)) }
+            else { try await peer.writeLine("release") }
             try await Task.sleep(for: .milliseconds(250))
             #expect(try stats()["childAuth"] == 0)
             #expect(try stats()["childHello"] == 0)
@@ -362,37 +324,19 @@ struct DirectChildKeyIntegrationTests {
         } catch {
             await gate.open()
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 
     @Test(arguments: ["legacy", "matching", "wrongkey"])
     func learnedManualRootCannotDowngradeOnReconnect(_ scenario: String) async throws {
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script,
-            arguments: [scenario == "matching" ? "matching" : "manual-reconnect", "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning)
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer(scenario == "matching" ? "matching" : "manual-reconnect")
         var store: MachineStore?
         let reconnectGate = OwnedChildSignGate()
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let rootPort = try #require(info["rootPort"] as? Int), childPort = try #require(info["childPort"] as? Int)
             let endpoint = MachineEndpoint(host: "127.0.0.1", port: rootPort)
             let subject = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
@@ -409,8 +353,8 @@ struct DirectChildKeyIntegrationTests {
             #expect(try stats()["rootAuth"] == 1, "The initially unpinned root really authenticated")
             let generation = try #require(subject.connectionGenerations[endpoint])
             let originalSocketOwner = try #require(subject.ownedConnectionID(endpoint))
-            let switchCommand = scenario == "legacy" ? "switch-legacy\n" : scenario == "wrongkey" ? "switch-wrong\n" : "switch-valid\n"
-            try input.fileHandleForWriting.write(contentsOf: Data(switchCommand.utf8))
+            let switchCommand = scenario == "legacy" ? "switch-legacy" : scenario == "wrongkey" ? "switch-wrong" : "switch-valid"
+            try await peer.writeLine(switchCommand)
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while ContinuousClock.now < deadline {
                 let entered = await reconnectGate.entered
@@ -430,11 +374,11 @@ struct DirectChildKeyIntegrationTests {
             #expect(try stats()["rootOpens", default: 0] >= 2)
             if scenario == "legacy" {
                 try #require(try stats()["rootHelloHeld"] == 1)
-                try input.fileHandleForWriting.write(contentsOf: Data("release-root\n".utf8))
+                try await peer.writeLine("release-root")
             }
             else if scenario == "wrongkey" {
                 try #require(try stats()["rootWrongHeld"] == 1)
-                try input.fileHandleForWriting.write(contentsOf: Data("release\n".utf8))
+                try await peer.writeLine("release")
                 while try stats()["rootWrongChallenges", default: 0] == 0 && ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10))
                 }
@@ -459,40 +403,23 @@ struct DirectChildKeyIntegrationTests {
         } catch {
             await reconnectGate.open()
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 
     @Test(arguments: ["pairing-stop", "pairing-reconnect", "pairing-forget", "pairing-repair", "pairing-live", "pairing-wrong", "recovery-stop", "recovery-reconnect", "recovery-forget", "recovery-repair", "recovery-live", "recovery-wrong"])
     func adoptedParentOwnsChildSigningAcrossRetirement(_ scenario: String) async throws {
         let pieces = scenario.split(separator: "-")
         let kind = String(pieces[0]), action = String(pieces[1])
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
         let mode = kind == "recovery" ? (action == "wrong" ? "recovery-wrong" : "recovery") : (action == "wrong" ? "wrong" : "matching")
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script, arguments: [mode, "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning)
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer(mode)
         var store: MachineStore?
         let gate = OwnedChildSignGate()
         let reconnectGate = OwnedChildSignGate()
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let rootPort = try #require(info["rootPort"] as? Int), childPort = try #require(info["childPort"] as? Int)
             let key = try #require(info["publicKey"] as? String), machineID = try #require(info["machineID"] as? String)
             let endpoint = MachineEndpoint(host: "127.0.0.1", port: rootPort, expectedPublicKey: key)
@@ -541,7 +468,7 @@ struct DirectChildKeyIntegrationTests {
                 switch action {
                 case "stop": await rootConnection.stop()
                 case "reconnect":
-                    try input.fileHandleForWriting.write(contentsOf: Data("switch-valid\n".utf8))
+                    try await peer.writeLine("switch-valid")
                     while ContinuousClock.now < deadline {
                         let held = await reconnectGate.entered
                         let verifiedHellos = try stats()["rootHello", default: 0]
@@ -575,35 +502,18 @@ struct DirectChildKeyIntegrationTests {
             await gate.open()
             await reconnectGate.open()
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 
     @Test func retiringOldChildAuthorityMakesOnlyItsHandedOffMessagesUncertain() async throws {
-        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = Process(), input = Pipe(), output = Pipe()
-        let folder = try OwnedRecoveryFixture.configure(peer, script: script, arguments: ["matching", "stats.json"])
-        peer.standardInput = input; peer.standardOutput = output; peer.standardError = FileHandle.standardError
-        try peer.run()
-        func cleanup() async {
-            try? input.fileHandleForWriting.close()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while peer.isRunning && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if peer.isRunning { peer.terminate() }
-            let end = ContinuousClock.now.advanced(by: .seconds(2))
-            while peer.isRunning && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
-            #expect(!peer.isRunning)
-            if !peer.isRunning { try? FileManager.default.removeItem(at: folder) }
-        }
+        let (peer, folder) = try await launchPeer("matching")
         let reconnectGate = OwnedChildSignGate()
         var store: MachineStore?
         do {
-            var line = Data()
-            for try await byte in output.fileHandleForReading.bytes { if byte == 10 { break }; line.append(byte) }
-            let info = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let info = try await peer.readJSONObject()
             let rootPort = try #require(info["rootPort"] as? Int), childPort = try #require(info["childPort"] as? Int)
             let key = try #require(info["publicKey"] as? String), machineID = try #require(info["machineID"] as? String)
             let otherPort = try #require(info["root2Port"] as? Int), otherKeyString = try #require(info["otherPublicKey"] as? String)
@@ -653,7 +563,7 @@ struct DirectChildKeyIntegrationTests {
             let otherGroup = try #require(subject.outgoingHistory.first(where: { $0.key == otherKey })?.id)
             #expect(subject.outgoingHistory.first(where: { $0.id == childGroup })?.messages.first?.delivery == .handedOff)
             #expect(subject.recordOutgoingSendResult(.handedOff, groupID: otherGroup, messageID: "other-message", origin: otherOrigin))
-            try input.fileHandleForWriting.write(contentsOf: Data("switch-valid\n".utf8))
+            try await peer.writeLine("switch-valid")
             let reconnectDeadline = ContinuousClock.now.advanced(by: .seconds(8))
             while ContinuousClock.now < reconnectDeadline {
                 let held = await reconnectGate.entered
@@ -674,10 +584,10 @@ struct DirectChildKeyIntegrationTests {
         } catch {
             await reconnectGate.open()
             store?.stop()
-            await cleanup()
+            await stopPeer(peer)
             throw error
         }
-        await cleanup()
+        await stopPeer(peer)
     }
 }
 #endif

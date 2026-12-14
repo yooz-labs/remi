@@ -1,8 +1,7 @@
 /** Real Worker/DO, HubRelay and native peer; observes metadata without replacing route logic. */
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import {
   type ProtocolMessage,
   createHelloAck,
@@ -15,17 +14,21 @@ import { RelayDeviceStore } from '../../../../daemon/src/remote/relay-device-sto
 import { SessionRegistryFile } from '../../../../daemon/src/session/session-registry-file';
 import { noProfilesRelayPolicy } from '../../../../daemon/tests/helpers/no-profiles-policy';
 import { startWorker } from '../../../../signaling/tests/e2e/harness';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
+const lifecycle = createFixtureLifecycle();
 const publicKey = process.argv[2];
 if (!publicKey) throw new Error('owned public identity required');
 console.log = (...args) => console.error(...args);
 const directory = mkdtempSync(join(tmpdir(), 'remi-delivery-relay-'));
+lifecycle.addCleanup(() => rmSync(directory, { recursive: true, force: true }));
 const trust = new IdentityStore(directory);
 await trust.generate();
 await trust.addAuthorizedKey(publicKey, 'owned-native-delivery');
 await new RelayDeviceStore(directory, trust).add(publicKey, 'owned-native-delivery');
 const identity = await trust.unlock();
 const worker = await startWorker();
+lifecycle.addCleanup(() => Promise.race([worker.stop(), Bun.sleep(10000)]));
 let admissions = 0;
 const inputs: string[] = [];
 const relay = new HubRelay(
@@ -49,6 +52,7 @@ const relay = new HubRelay(
     },
   },
 );
+lifecycle.addCleanup(() => relay.stop());
 // Observe entry to the actual production route, then delegate unchanged. This is an ingress
 // trace of real authenticated frames, not a replacement handler or an expected outcome stub.
 const observable = relay as unknown as {
@@ -59,28 +63,8 @@ observable.route = async (peer, message) => {
   if (message.type === 'user_input') inputs.push(message.id);
   await route(peer, message);
 };
-const lines = createInterface({ input: process.stdin });
-let cleanup: Promise<void> | undefined;
-function stop() {
-  cleanup ??= (async () => {
-    lines.close();
-    await relay.stop();
-    await worker.stop();
-  })();
-  return cleanup;
-}
-process.once('SIGTERM', () => {
-  void stop();
-});
-process.once('SIGINT', () => {
-  void stop();
-});
 async function admitted(after: number) {
-  const deadline = Date.now() + 10000;
-  while (admissions <= after) {
-    if (Date.now() >= deadline) throw new Error('owned relay admission deadline');
-    await Bun.sleep(10);
-  }
+  await lifecycle.until(() => admissions > after, 'owned relay admission deadline', 10000);
 }
 const out = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 try {
@@ -91,7 +75,7 @@ try {
     relayURL: worker.wsUrl,
     machinePublicKey: relayV2.b64u(new Uint8Array(Buffer.from(identity.publicKeyRaw, 'base64'))),
   });
-  for await (const line of lines) {
+  for await (const line of lifecycle.lines) {
     if (line === 'restart') {
       const previous = admissions;
       await relay.stop();
@@ -102,5 +86,6 @@ try {
     else if (line === 'stop') break;
   }
 } finally {
-  await stop();
+  await lifecycle.cleanup();
+  lifecycle.markNormalExit();
 }

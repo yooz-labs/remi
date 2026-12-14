@@ -233,7 +233,12 @@ test('a transcript load of a stripped hidden record takes the not-found path', a
       handlers.onTranscriptLoadRequest(generateId(), id, generateId());
       await Bun.sleep(50);
       expect(frames).toMatchObject([
-        { type: 'error', code: 'NOT_FOUND', message: `Transcript for session ${id} not found` },
+        {
+          type: 'error',
+          code: 'NOT_FOUND',
+          message: "This session's history is not available yet.",
+          details: { sessionId: id },
+        },
       ]);
       for (const forbidden of ['P2B-MARKER-HIDDEN', 'P2B-HIDDEN-CONTENT', 'secret', 'Hidden label'])
         expect(JSON.stringify(frames)).not.toContain(forbidden);
