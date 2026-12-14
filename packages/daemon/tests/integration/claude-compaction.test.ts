@@ -6,7 +6,7 @@
  * 1. `compact_request` types `/compact` (+ single-line instructions) only when idle,
  * 2. completes on live HTTP `PostCompact` with `summary` delivered ONLY to the requesting socket
  *    (second attached client receives nothing, replay buffer has no `compact_result`),
- * 3. expires as `not_confirmed` leaving the session alive and untouched (no Esc typed).
+ * 3. expires as `not_confirmed` with the session still alive and no Esc typed.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -265,7 +265,7 @@ describe('Claude session compaction integration (#1751)', () => {
     expect(replayLog.some((m) => m.type === 'compact_result')).toBe(false);
   }, 20000);
 
-  test('times out as not_confirmed leaving the session alive and untouched (no Esc typed)', async () => {
+  test('times out as not_confirmed with the session alive and no Esc typed', async () => {
     const { sessionId, connectClient } = await bootRig(250);
     const requester = await connectClient();
 
@@ -285,6 +285,7 @@ describe('Claude session compaction integration (#1751)', () => {
       requestId: req.id,
       sessionId,
       outcome: 'not_confirmed',
+      reason: 'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
     });
     expect(session?.pty.isRunning).toBe(true);
     const typed = fs.readFileSync(stdinLogPath, 'utf8');

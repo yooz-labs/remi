@@ -5,7 +5,7 @@
  * 1. Calls `thread/compact/start` for `mainThreadId`, ignores `contextCompaction` on foreign/subagent
  *    threads, completes on main-thread `item/completed` `contextCompaction` without summary text.
  * 2. Accepts deprecated `thread/compacted` on the main thread (ignoring foreign threads).
- * 3. Foreign `contextCompaction` without main completion times out as `not_confirmed` untouched.
+ * 3. Foreign `contextCompaction` without main completion times out as `not_confirmed`.
  * 4. Refuses while a Codex approval is held (`prompt_up`) or `UsageStore` reports
  *    `ordinaryUsageAllowed: false` (`limit_wait`) without sending `thread/compact/start`.
  * 5. App-server RPC rejection settles as `{ outcome: 'failed', code: 'rejected' }`.
@@ -370,6 +370,7 @@ describe('Codex session compaction (#1751)', () => {
     expect(sent[0]?.message).toMatchObject({
       requestId: reqId,
       outcome: 'not_confirmed',
+      reason: 'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
     });
   }, 15000);
 
