@@ -4211,6 +4211,9 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
         routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(needs=["scope"]))
         routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(steps=[s for s in w["jobs"]["test"]["steps"] if s.get("name") != "Fail incomplete test workers"]))
         routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test"]["steps"] if s.get("uses") == "actions/download-artifact@v4")["with"].update(name="test-worker-0-old-run"))
+        routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test-workers"]["steps"] if s.get("name") == "Upload worker evidence")["with"].pop("overwrite"))
+        routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["test-workers"]["steps"] if s.get("name") == "Upload worker evidence")["with"].update(name="test-worker-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}"))
+        routing_refusal("ci.yml", lambda w: w["jobs"]["test"].update(steps=[s for s in w["jobs"]["test"]["steps"] if s.get("with", {}).get("path") != "coverage/test-workers/worker-4"]))
         isolated_worker_controls = count - isolated_worker_start
         count = isolated_worker_start
         for filename, job, name in (("ci.yml", "test-workers", "Test with coverage"),

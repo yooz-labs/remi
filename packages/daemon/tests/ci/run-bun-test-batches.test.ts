@@ -122,22 +122,27 @@ test('discovery equals actual Bun headers across suffixes/extensions, hidden fil
   expect(run.parsed.assertions).toBe(expected.length);
 });
 
-test('partition includes target once and every other file exactly once', () => {
-  expect(partitionTests(['other.test.ts', TARGET])).toEqual([[TARGET], ['other.test.ts']]);
+test('partition covers every file once and places new daemon files deterministically', () => {
   const complete = [
     TARGET,
-    'packages/daemon/tests/one.test.ts',
+    ...Array.from({ length: 30 }, (_, i) => `packages/daemon/tests/new-${i}.test.ts`),
     'packages/web/two.test.ts',
     'tests/three.test.ts',
   ];
   const lanes = partitionTests(complete);
-  expect(lanes).toEqual([
+  expect(lanes).toHaveLength(5);
+  expect(lanes[0]).toEqual([TARGET]);
+  expect(lanes[4]).toEqual(['packages/web/two.test.ts', 'tests/three.test.ts']);
+  expect(lanes.slice(1, 4).map((lane) => lane.length)).toEqual([10, 10, 10]);
+  expect(lanes.flat().sort()).toEqual([...complete].sort());
+  expect(partitionTests([...complete].reverse())).toEqual(lanes);
+  for (const files of [
+    [],
     [TARGET],
-    ['packages/daemon/tests/one.test.ts'],
-    ['packages/web/two.test.ts', 'tests/three.test.ts'],
-  ]);
-  expect(lanes.flat()).toEqual(complete);
-  for (const files of [[], [TARGET], [TARGET, TARGET], ['other.test.ts']])
+    [TARGET, TARGET],
+    ['other.test.ts'],
+    [...complete, complete[1] as string],
+  ])
     expect(() => partitionTests(files)).toThrow();
 });
 
@@ -145,7 +150,7 @@ test('lane budgets retain the controller ceiling and reserved cleanup at every b
   expect(CONTROLLER_MS).toBe(22 * 60_000);
   for (const elapsed of [0, 1000, 300_000, CONTROLLER_MS - 10_001]) {
     expect(laneDeadlineMs(0, elapsed)).toBeLessThanOrEqual(300_000);
-    for (const index of [0, 1, 2]) {
+    for (const index of [0, 1, 2, 3, 4]) {
       expect(laneDeadlineMs(index, elapsed)).toBeGreaterThan(0);
       expect(laneDeadlineMs(index, elapsed)).toBe(
         Math.min(index === 0 ? 300_000 : 1_200_000, CONTROLLER_MS - elapsed - 10_000),
@@ -153,10 +158,10 @@ test('lane budgets retain the controller ceiling and reserved cleanup at every b
       expect(elapsed + laneDeadlineMs(index, elapsed) + 10_000).toBeLessThanOrEqual(CONTROLLER_MS);
     }
   }
-  for (const index of [0, 1, 2])
+  for (const index of [0, 1, 2, 3, 4])
     for (const elapsed of [-1, Number.NaN, Number.POSITIVE_INFINITY, CONTROLLER_MS - 10_000])
       expect(() => laneDeadlineMs(index, elapsed)).toThrow();
-  for (const index of [-1, 0.5, 3, Number.NaN]) expect(() => laneDeadlineMs(index, 0)).toThrow();
+  for (const index of [-1, 0.5, 5, Number.NaN]) expect(() => laneDeadlineMs(index, 0)).toThrow();
 });
 
 test('actual Bun reporter C0 titles retain reported bytes and separate hook assertion accounting', async () => {
@@ -351,6 +356,12 @@ function suiteFixture(fail: boolean): string {
     'rest.test.ts',
     `import {test,expect} from 'bun:test';test('owned rest',()=>expect(${fail ? '2' : '1'}).toBe(1));\n`,
   );
+  for (const name of ['a', 'b', 'c'])
+    source(
+      home,
+      `packages/daemon/${name}.test.ts`,
+      `import {test,expect} from 'bun:test';test('${name}',()=>expect(1).toBe(1));\n`,
+    );
   for (const file of [
     'packages/daemon/tests/integration/hub-test-utils.ts',
     'packages/daemon/tests/session/port-test-helpers.ts',
@@ -410,9 +421,9 @@ test('actual controller publishes ONLY a complete validated summary, preserving 
   await runSuite(home, directory, summary, { stdout: out.stream, stderr: err.stream });
   expect(readFileSync(summary, 'utf8')).toMatch(/^All files \| N\/A \| [0-9]+\.[0-9]{2} \|\n$/);
   const evidence = JSON.parse(readFileSync(path.join(directory, 'success.json'), 'utf8'));
-  expect(evidence.files).toBe(2);
-  expect(evidence.cases).toHaveLength(2);
-  expect(evidence.assertions).toBe(2);
+  expect(evidence.files).toBe(5);
+  expect(evidence.cases).toHaveLength(5);
+  expect(evidence.assertions).toBe(5);
   const budget = JSON.parse(readFileSync(path.join(directory, 'rest-1/budget.json'), 'utf8'));
   expect(budget.deadlineMs).toBe(20 * 60_000);
   expect(budget.elapsedMs + budget.deadlineMs + budget.cleanupReserveMs).toBeLessThanOrEqual(
@@ -439,14 +450,14 @@ test('actual failing rest assertion leaves NO threshold input and retains failur
   const failure = JSON.parse(readFileSync(path.join(directory, 'failure.json'), 'utf8'));
   expect(failure.thresholdRowWritten).toBe(false);
   if (Bun.revision === FORMER_RUNTIME) {
-    expect(failure.evidence).toHaveLength(2);
-    expect(failure.evidence[1].exit).not.toBe(0);
-    expect(failure.evidence[1].cases[0].status).toBe('fail');
+    expect(failure.evidence).toHaveLength(5);
+    expect(failure.evidence[4].exit).not.toBe(0);
+    expect(failure.evidence[4].cases[0].status).toBe('fail');
   } else {
-    expect(failure.evidence).toHaveLength(1);
+    expect(failure.evidence).toHaveLength(4);
     expect(failure.evidence[0].lane).toBe('target');
     expect(failure.evidence[0].exit).toBe(0);
-    const report = readFileSync(path.join(directory, 'rest-1/junit.xml'), 'utf8');
+    const report = readFileSync(path.join(directory, 'rest-4/junit.xml'), 'utf8');
     expect(report).toContain('failures="1"');
     expect(report).toContain('<failure type="AssertionError"');
     expect(report).toContain('>AssertionError: expect(received).toBe(expected)');
@@ -497,7 +508,7 @@ test.skipIf(process.platform === 'darwin')(
       const entry = failure.evidence.find(
         (row: { kind?: string }) => row.kind === 'owned-descendant',
       );
-      expect(entry.lane).toBe('rest-1');
+      expect(entry.lane).toBe('rest-4');
       const member = entry.members.find((row: { args: string }) =>
         row.args.includes('sleep 31339'),
       );
@@ -527,7 +538,7 @@ test('actual partial workers cannot publish coverage; aggregate requires every s
   const input = path.join(home, 'coverage/test-workers');
   mkdirSync(input, { recursive: true });
   const summary = path.join(home, 'test-output.txt');
-  for (const index of [0, 1, 2]) {
+  for (const index of [0, 1, 2, 3, 4]) {
     await runSuite(
       home,
       path.join(input, `worker-${index}`),
@@ -536,17 +547,17 @@ test('actual partial workers cannot publish coverage; aggregate requires every s
       index,
     );
     expect(existsSync(summary)).toBe(false);
-    if (index < 2)
+    if (index < 4)
       expect(() =>
         aggregateWorkers(home, input, path.join(home, 'coverage/missing'), summary),
       ).toThrow('Missing');
   }
-  const workerHomes = ['target', 'rest-1', 'rest-2'].map(
+  const workerHomes = ['target', 'rest-1', 'rest-2', 'rest-3', 'rest-4'].map(
     (name, index) =>
       JSON.parse(readFileSync(path.join(input, `worker-${index}`, name, 'worker.json'), 'utf8'))
         .home,
   );
-  for (const [index, name] of ['target', 'rest-1', 'rest-2'].entries()) {
+  for (const [index, name] of ['target', 'rest-1', 'rest-2', 'rest-3', 'rest-4'].entries()) {
     const budget = JSON.parse(
       readFileSync(path.join(input, `worker-${index}`, name, 'budget.json'), 'utf8'),
     );
@@ -557,7 +568,7 @@ test('actual partial workers cannot publish coverage; aggregate requires every s
       CONTROLLER_MS,
     );
   }
-  expect(new Set(workerHomes).size).toBe(3);
+  expect(new Set(workerHomes).size).toBe(5);
   for (const workerHome of workerHomes) expect(existsSync(workerHome)).toBe(false);
   // This owned component control runs serially on one machine. The production
   // CLI requires distinct actual Linux boot IDs from separate hosted VMs.
@@ -594,9 +605,9 @@ test('actual partial workers cannot publish coverage; aggregate requires every s
   const complete = JSON.parse(
     readFileSync(path.join(home, 'coverage/complete/success.json'), 'utf8'),
   );
-  expect(complete.files).toBe(3);
-  expect(complete.cases).toHaveLength(3);
-  expect(complete.assertions).toBe(3);
+  expect(complete.files).toBe(6);
+  expect(complete.cases).toHaveLength(6);
+  expect(complete.assertions).toBe(6);
   expect(() =>
     aggregateWorkers(home, input, path.join(home, 'coverage/complete'), summary),
   ).toThrow('existing');

@@ -33,7 +33,7 @@ export const OWNER_PREFIX = '[ci-target-module-owner] ';
 export const CONTROLLER_MS = 22 * 60_000;
 const CLEANUP_MS = 10_000;
 export function laneDeadlineMs(index: number, elapsedMs: number): number {
-  requireValue(index === 0 || index === 1 || index === 2, 'Unknown test lane');
+  requireValue(Number.isInteger(index) && index >= 0 && index <= 4, 'Unknown test lane');
   requireValue(Number.isFinite(elapsedMs) && elapsedMs >= 0, 'Invalid elapsed time');
   const remaining = CONTROLLER_MS - elapsedMs - CLEANUP_MS;
   // Each isolated worker keeps its existing cap. Local sequential runs also
@@ -130,20 +130,115 @@ export function discoverTests(root: string): string[] {
   return files.sort(compare);
 }
 
+// Testcase seconds from CI run 49214080040, worker 1; smaller and new files
+// use one second. Greedy assignment is recalculated deterministically from the
+// discovered population, so additions need no manual registration.
+const DAEMON_SECONDS: Record<string, number> = {
+  'packages/daemon/tests/authority-nonblocking.test.ts': 2.78,
+  'packages/daemon/tests/ci/run-bun-test-with-diagnostics.test.ts': 12.22,
+  'packages/daemon/tests/cli/attach-client.test.ts': 8.4,
+  'packages/daemon/tests/cli/authorize-inputs-process.test.ts': 3.11,
+  'packages/daemon/tests/cli/daemon-manager.test.ts': 3.0,
+  'packages/daemon/tests/cli/handlers/profile-status-events.test.ts': 3.09,
+  'packages/daemon/tests/cli/live-sessions-watcher-recovery.test.ts': 5.68,
+  'packages/daemon/tests/cli/log-guard-stdio.test.ts': 3.05,
+  'packages/daemon/tests/cli/log-rotation.test.ts': 3.81,
+  'packages/daemon/tests/cli/pair-flow.test.ts': 3.28,
+  'packages/daemon/tests/cli/pair-terminal.test.ts': 8.39,
+  'packages/daemon/tests/cli/session-phases/hook-bridge-setup.test.ts': 2.67,
+  'packages/daemon/tests/cli/session-phases/pty-session-setup.test.ts': 2.22,
+  'packages/daemon/tests/cli/session-phases/pty-spawn-params.test.ts': 6.06,
+  'packages/daemon/tests/cli/statusline-usage.test.ts': 3.25,
+  'packages/daemon/tests/cli/wrapper-suspend.test.ts': 4.28,
+  'packages/daemon/tests/connection-auth.test.ts': 6.07,
+  'packages/daemon/tests/first-connect-process.test.ts': 12.23,
+  'packages/daemon/tests/harness/agy/agy-hooks-decisions.test.ts': 5.17,
+  'packages/daemon/tests/harness/agy/agy-launch.test.ts': 4.61,
+  'packages/daemon/tests/harness/claude-session.test.ts': 11.71,
+  'packages/daemon/tests/harness/codex/app-server-client-hardening.test.ts': 3.37,
+  'packages/daemon/tests/harness/codex/codex-first-answer-wins.test.ts': 6.3,
+  'packages/daemon/tests/harness/codex/codex-session-turns-chat.test.ts': 3.12,
+  'packages/daemon/tests/harness/codex/codex-session.test.ts': 41.85,
+  'packages/daemon/tests/harness/codex/thread-tracker.test.ts': 53.77,
+  'packages/daemon/tests/helpers/fake-agent-clis.test.ts': 5.61,
+  'packages/daemon/tests/integration/browser-link-composition.test.ts': 6.47,
+  'packages/daemon/tests/integration/claude-stop-push.test.ts': 6.67,
+  'packages/daemon/tests/integration/codex-launch-characterization.test.ts': 20.74,
+  'packages/daemon/tests/integration/codex-wire-identity.test.ts': 2.51,
+  'packages/daemon/tests/integration/direct-tls-local-routing.test.ts': 14.71,
+  'packages/daemon/tests/integration/file-download-cli.test.ts': 57.38,
+  'packages/daemon/tests/integration/hub-autostart.test.ts': 18.05,
+  'packages/daemon/tests/integration/hub-create-session.test.ts': 37.52,
+  'packages/daemon/tests/integration/hub-lifecycle.test.ts': 3.19,
+  'packages/daemon/tests/integration/hub-profile-usage.test.ts': 43.01,
+  'packages/daemon/tests/integration/hub-resume.test.ts': 2.64,
+  'packages/daemon/tests/integration/hub-session-profiles.test.ts': 2.08,
+  'packages/daemon/tests/integration/hub-spawn-helper.test.ts': 2.23,
+  'packages/daemon/tests/integration/hub-start-readiness.test.ts': 5.47,
+  'packages/daemon/tests/integration/hub-status.test.ts': 2.92,
+  'packages/daemon/tests/integration/key-provisioning.test.ts': 8.14,
+  'packages/daemon/tests/integration/launch-characterization.test.ts': 3.5,
+  'packages/daemon/tests/integration/profile-launch.test.ts': 39.28,
+  'packages/daemon/tests/integration/profile-statusline.test.ts': 2.09,
+  'packages/daemon/tests/integration/profile-usage-claude.test.ts': 11.63,
+  'packages/daemon/tests/integration/push-registration.test.ts': 13.84,
+  'packages/daemon/tests/integration/relay-file-discovery.test.ts': 4.1,
+  'packages/daemon/tests/integration/same-cwd-no-cross-binding.test.ts': 2.32,
+  'packages/daemon/tests/integration/terminal-capture-cli.test.ts': 7.26,
+  'packages/daemon/tests/mdns/mdns-browser.test.ts': 12.64,
+  'packages/daemon/tests/notifications/legacy-push-errors.test.ts': 2.08,
+  'packages/daemon/tests/notifications/notification-dispatcher.test.ts': 2.06,
+  'packages/daemon/tests/notifications/push-event-boundaries.test.ts': 3.96,
+  'packages/daemon/tests/pairing-auth.test.ts': 4.38,
+  'packages/daemon/tests/pairing-store.test.ts': 3.36,
+  'packages/daemon/tests/power/awake-wiring.test.ts': 2.2,
+  'packages/daemon/tests/profiles/check-settings.test.ts': 12.85,
+  'packages/daemon/tests/profiles/commands.test.ts': 7.16,
+  'packages/daemon/tests/profiles/config-edit.test.ts': 3.73,
+  'packages/daemon/tests/profiles/usage-refresh.test.ts': 10.22,
+  'packages/daemon/tests/remote/hub-relay-notification-scope.test.ts': 11.64,
+  'packages/daemon/tests/remote/hub-relay-secure-push.test.ts': 2.63,
+  'packages/daemon/tests/remote/native-answer-ledger.test.ts': 28.7,
+  'packages/daemon/tests/server/browser-link-ingress.test.ts': 2.0,
+  'packages/daemon/tests/server/file-download-ingress.test.ts': 18.24,
+  'packages/daemon/tests/session-store.test.ts': 2.06,
+  'packages/daemon/tests/terminal/reservations.test.ts': 30.67,
+  'packages/daemon/tests/terminal/tls-receipt.test.ts': 5.58,
+  'packages/daemon/tests/terminal/view-ownership.test.ts': 21.96,
+  'packages/daemon/tests/terminal/view-service.test.ts': 11.18,
+  'packages/daemon/tests/tunnel/browser-link-producer.test.ts': 5.23,
+  'packages/daemon/tests/tunnel/browser-link-service.test.ts': 64.29,
+  'packages/daemon/tests/tunnel/file-download-service.test.ts': 16.33,
+  'packages/daemon/tests/tunnel/image-staging-service.test.ts': 57.04,
+  'packages/daemon/tests/tunnel/image-worker-adoption.test.ts': 3.34,
+  'packages/daemon/tests/tunnel/journal-staging.test.ts': 3.29,
+  'packages/daemon/tests/workspace/recent-store.test.ts': 2.59,
+  'packages/daemon/tests/workspace/recent.test.ts': 3.24,
+  'packages/daemon/tests/workspace/worktree.test.ts': 6.69,
+};
+
 export function partitionTests(files: string[]): string[][] {
   requireValue(
     files.filter((file) => file === TARGET).length === 1,
     'Exact target must occur once',
   );
+  requireValue(files.length > 1 && new Set(files).size === files.length, 'Invalid test partition');
   const rest = files.filter((file) => file !== TARGET);
-  requireValue(rest.length > 0 && new Set(files).size === files.length, 'Invalid test partition');
-  // Keep the pinned target isolated. Each other file belongs to exactly one
-  // sorted shared-cache cohort; no test-selection flags can shrink the suite.
+  const daemon = rest.filter((file) => file.startsWith('packages/daemon/'));
+  const lanes: string[][] = [[], [], []];
+  const totals = [0, 0, 0];
+  daemon.sort((a, b) => (DAEMON_SECONDS[b] ?? 1) - (DAEMON_SECONDS[a] ?? 1) || compare(a, b));
+  for (const file of daemon) {
+    const index = totals.indexOf(Math.min(...totals));
+    lanes[index]?.push(file);
+    totals[index] = (totals[index] ?? 0) + (DAEMON_SECONDS[file] ?? 1);
+  }
+  for (const lane of lanes) lane.sort(compare);
   return [
     [TARGET],
-    rest.filter((file) => file.startsWith('packages/daemon/')),
-    rest.filter((file) => !file.startsWith('packages/daemon/')),
-  ].filter((lane) => lane.length > 0);
+    ...lanes,
+    rest.filter((file) => !file.startsWith('packages/daemon/')).sort(compare),
+  ];
 }
 
 /** Git is source identity evidence only. Discovery above includes untracked tests too. */
@@ -752,7 +847,7 @@ if (import.meta.main) {
     const args = process.argv.slice(2);
     requireValue(
       args.length <= 1 &&
-        (args.length === 0 || /^--worker=[0-2]$/.test(args[0] ?? '') || args[0] === '--aggregate'),
+        (args.length === 0 || /^--worker=[0-4]$/.test(args[0] ?? '') || args[0] === '--aggregate'),
       'Unsupported test controller command',
     );
     if (args[0] === '--aggregate')
