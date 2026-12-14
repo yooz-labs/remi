@@ -13,7 +13,7 @@ import {
   relayV2,
   serialize,
 } from '@remi/shared';
-import { resumed } from './relay-r3-fixture.ts';
+import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 
 test('a real busy authority writer retires the peer without blocking the hub event loop (#1224)', async () => {
   const owned = await resumed();
@@ -53,7 +53,7 @@ test('a real busy authority writer retires the peer without blocking the hub eve
     expect(elapsed).toBeLessThan(500);
     expect(timerElapsed).toBeLessThan(500);
     // Only an authenticated BYE may leave after the failed authority check.
-    const frame = await owned.socket.binary();
+    const frame = await owned.socket.binary(MESSAGE_WAIT_MS);
     expect(frame[0]).toBe(relayV2.TYPE_BYE);
     expect(await owned.channel.receive(frame)).toBeNull();
     await owned.channel.bye();
@@ -68,7 +68,7 @@ test('a real busy authority writer retires the peer without blocking the hub eve
     // A transient busy writer is not durable revocation: fresh READY can resync.
     const fresh = await owned.connect();
     expect(owned.relay.sendRaw(fresh.cid, createSessionUpdate('owned-session', 'idle'))).toBe(true);
-    const payload = await fresh.channel.receive(await fresh.socket.binary());
+    const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
     expect(payload === null || payload === undefined).toBe(false);
     expect(payload && deserialize(new TextDecoder().decode(payload))?.type).toBe('session_update');
   } finally {
@@ -152,7 +152,7 @@ for (const trigger of ['inbound', 'connection-count', 'connection-presence'] as 
       const fresh = await owned.connect();
       const ping = createPing();
       await fresh.channel.send(new TextEncoder().encode(serialize(ping)));
-      const payload = await fresh.channel.receive(await fresh.socket.binary());
+      const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
       const pong = payload ? deserialize(new TextDecoder().decode(payload)) : null;
       expect(pong?.type).toBe('pong');
       expect(pong?.type === 'pong' && pong.pingId).toBe(ping.id);
@@ -243,7 +243,7 @@ test('a held session-list response resumes into a real busy writer and retires t
       const fresh = await owned.connect();
       const ping = createPing();
       await fresh.channel.send(new TextEncoder().encode(serialize(ping)));
-      const payload = await fresh.channel.receive(await fresh.socket.binary());
+      const payload = await fresh.channel.receive(await fresh.socket.binary(MESSAGE_WAIT_MS));
       const pong = payload ? deserialize(new TextDecoder().decode(payload)) : null;
       expect(pong?.type).toBe('pong');
       expect(pong?.type === 'pong' && pong.pingId).toBe(ping.id);

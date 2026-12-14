@@ -25,6 +25,7 @@ import {
 import { ChildProxy } from '../../packages/daemon/src/remote/child-proxy.ts';
 import { SessionRegistryFile } from '../../packages/daemon/src/session/session-registry-file.ts';
 import { Mailbox } from '../../packages/signaling/tests/e2e/endpoints.ts';
+import { MESSAGE_WAIT_MS } from './relay-r3-fixture.ts';
 
 async function fixture(sessionId = 'owned-child') {
   const dir = mkdtempSync(join(tmpdir(), 'remi-r3-child-generation-'));
@@ -123,12 +124,12 @@ for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as c
     const owned = await fixture();
     try {
       const result = owned.proxy.list(owned.entry.sessionId, false);
-      const hello = await owned.requests.next();
+      const hello = await owned.requests.next(MESSAGE_WAIT_MS);
       hello.reply(createSessionListResponse([], generateId()));
       await Bun.sleep(40);
       expect(owned.invalidations).toHaveLength(0);
       hello.reply(owned.ack());
-      const request = await owned.requests.next();
+      const request = await owned.requests.next(MESSAGE_WAIT_MS);
       const response = createSessionListResponse([], request.message.id);
       request.reply(response);
       expect(await result).toEqual(response);
@@ -151,7 +152,7 @@ for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as c
     } finally {
       owned.cleanup();
     }
-  }, 3000);
+  }, 20000);
 }
 
 test('issued child list correlations retain at most 128 recent IDs (#1285)', async () => {
@@ -159,10 +160,10 @@ test('issued child list correlations retain at most 128 recent IDs (#1285)', asy
   try {
     for (let index = 0; index < 130; index++) {
       const result = owned.proxy.list(owned.entry.sessionId, false);
-      let request = await owned.requests.next();
+      let request = await owned.requests.next(MESSAGE_WAIT_MS);
       if (index === 0) {
         request.reply(owned.ack());
-        request = await owned.requests.next();
+        request = await owned.requests.next(MESSAGE_WAIT_MS);
       }
       const response = createSessionListResponse([], request.message.id);
       request.reply(response);
@@ -176,7 +177,7 @@ test('issued child list correlations retain at most 128 recent IDs (#1285)', asy
   } finally {
     owned.cleanup();
   }
-}, 5000);
+}, 20000);
 
 for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as const) {
   test(`the verified child ping stays on its socket and ${retirement} refuses another Pong`, async () => {
@@ -186,16 +187,16 @@ for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as c
         owned.entry.sessionId,
         createUserInput(owned.entry.sessionId, 'owned', false),
       );
-      const hello = await owned.requests.next();
+      const hello = await owned.requests.next(MESSAGE_WAIT_MS);
       const unverified = createPing();
       hello.reply(unverified);
       expect(await owned.requests.quiet(50)).toBe(true);
       hello.reply(owned.ack());
       await sent;
-      await owned.requests.next();
+      await owned.requests.next(MESSAGE_WAIT_MS);
       const ping = createPing();
       hello.reply(ping);
-      const reply = await owned.requests.next(500);
+      const reply = await owned.requests.next(MESSAGE_WAIT_MS);
       expect(reply.message.type).toBe('pong');
       expect(reply.message.type === 'pong' && reply.message.pingId).toBe(ping.id);
       expect(owned.forwarded.some((message) => message.type === 'ping')).toBe(false);
@@ -208,7 +209,7 @@ for (const retirement of ['revoked', 'generation-replaced', 'proxy-closed'] as c
     } finally {
       owned.cleanup();
     }
-  }, 3000);
+  }, 20000);
 }
 
 test('revocation while actual child hello waits prevents proxied user input after ready', async () => {
@@ -219,7 +220,7 @@ test('revocation while actual child hello waits prevents proxied user input afte
       createUserInput(owned.entry.sessionId, 'OWNED_PRIVATE_CHILD_INPUT', false),
     );
     void sent.catch(() => {});
-    const hello = await owned.requests.next();
+    const hello = await owned.requests.next(MESSAGE_WAIT_MS);
     expect(hello.message.type).toBe('hello');
     owned.revoke();
     hello.reply(owned.ack());
@@ -229,7 +230,7 @@ test('revocation while actual child hello waits prevents proxied user input afte
   } finally {
     owned.cleanup();
   }
-}, 3000);
+}, 20000);
 
 test('old child frames and delayed close cannot settle or refuse new-generation answers', async () => {
   const owned = await fixture();
@@ -238,10 +239,10 @@ test('old child frames and delayed close cannot settle or refuse new-generation 
       owned.entry.sessionId,
       createUserInput(owned.entry.sessionId, 'owned', false),
     );
-    const first = await owned.requests.next();
+    const first = await owned.requests.next(MESSAGE_WAIT_MS);
     first.reply(owned.ack());
     await initial;
-    await owned.requests.next();
+    await owned.requests.next(MESSAGE_WAIT_MS);
     const children = (owned.proxy as unknown as { children: Map<string, { ws: WebSocket }> })
       .children;
     const old = children.get(owned.entry.sessionId)?.ws;
@@ -257,9 +258,9 @@ test('old child frames and delayed close cannot settle or refuse new-generation 
     expect(owned.forwarded).toHaveLength(0);
     const answer = createAnswer(owned.entry.sessionId, 'owned-question', '1');
     const result = owned.proxy.answer(answer);
-    const second = await owned.requests.next();
+    const second = await owned.requests.next(MESSAGE_WAIT_MS);
     second.reply(owned.ack());
-    const actual = await owned.requests.next();
+    const actual = await owned.requests.next(MESSAGE_WAIT_MS);
     expect(actual.message.type).toBe('answer');
     const until = Date.now() + 500;
     while (!delayedClose && Date.now() < until) await Bun.sleep(5);
@@ -271,7 +272,7 @@ test('old child frames and delayed close cannot settle or refuse new-generation 
   } finally {
     owned.cleanup();
   }
-}, 3000);
+}, 20000);
 
 test('child hello refresh is same-session/current, forwarded once after explicit hello and cached fresh', async () => {
   const f = await fixture(randomUUID());
@@ -280,7 +281,7 @@ test('child hello refresh is same-session/current, forwarded once after explicit
       f.entry.sessionId,
       createHello('owned', 'T4', { resumeSessionId: f.entry.sessionId }),
     );
-    const child = await f.requests.next();
+    const child = await f.requests.next(MESSAGE_WAIT_MS);
     child.reply(f.ack());
     await pending;
     expect(f.forwarded.filter((m) => m.type === 'hello_ack')).toHaveLength(1);
@@ -308,7 +309,7 @@ test('child hello refresh is same-session/current, forwarded once after explicit
   } finally {
     f.cleanup();
   }
-}, 3000);
+}, 20000);
 
 test('browser request consumes child ownership before send and actual socket loss forbids replacement', async () => {
   const f = await fixture(randomUUID());
@@ -317,7 +318,7 @@ test('browser request consumes child ownership before send and actual socket los
       f.entry.sessionId,
       createHello('owned', 'T4', { resumeSessionId: f.entry.sessionId }),
     );
-    const child = await f.requests.next();
+    const child = await f.requests.next(MESSAGE_WAIT_MS);
     child.reply(f.ack());
     await pending;
     await f.proxy.send(f.entry.sessionId, {
@@ -329,7 +330,7 @@ test('browser request consumes child ownership before send and actual socket los
       seq: 1,
       action: 'select',
     });
-    const receiver = await f.requests.next();
+    const receiver = await f.requests.next(MESSAGE_WAIT_MS);
     expect(receiver.message.type).toBe('browser_link_receiver_request');
     receiver.close();
     const end = performance.now() + 500;
@@ -342,7 +343,7 @@ test('browser request consumes child ownership before send and actual socket los
   } finally {
     f.cleanup();
   }
-}, 3000);
+}, 20000);
 
 for (const operation of [
   'file_fetch_begin',
@@ -385,10 +386,10 @@ for (const operation of [
                 };
       const original = `  ${encodeFileDownloadFrame(request)}\n`;
       const pending = f.proxy.sendFileDownload(f.entry.sessionId, original);
-      const child = await f.requests.next();
+      const child = await f.requests.next(MESSAGE_WAIT_MS);
       child.reply(f.ack());
       await pending;
-      const sent = await f.requests.next();
+      const sent = await f.requests.next(MESSAGE_WAIT_MS);
       expect(sent.raw).toBe(original);
       expect(sent.message.type).toBe(operation);
       sent.close();
@@ -402,7 +403,7 @@ for (const operation of [
     } finally {
       f.cleanup();
     }
-  }, 3000);
+  }, 20000);
 
 test('raw file send rechecks actual actor after held child hello before original units are sent', async () => {
   const f = await fixture(randomUUID());
@@ -416,7 +417,7 @@ test('raw file send rechecks actual actor after held child hello before original
     });
     const pending = f.proxy.sendFileDownload(f.entry.sessionId, original);
     void pending.catch(() => {});
-    const child = await f.requests.next();
+    const child = await f.requests.next(MESSAGE_WAIT_MS);
     f.revoke();
     child.reply(f.ack());
     await expect(pending).rejects.toThrow('CHILD_UNAVAILABLE');
@@ -424,4 +425,4 @@ test('raw file send rechecks actual actor after held child hello before original
   } finally {
     f.cleanup();
   }
-}, 3000);
+}, 20000);

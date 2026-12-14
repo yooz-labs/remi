@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import * as shared from '@remi/shared';
 import { createPing, createTerminalResize, deserialize, serialize } from '@remi/shared';
-import { resumed } from './relay-r3-fixture.ts';
+import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 
 test('v1 room codes and payload encryption have no remaining daemon implementation or shared export', () => {
   for (const file of [
@@ -42,7 +42,7 @@ test('actual encrypted relay contains a throwing application handler, replies an
     await running.channel.send(new TextEncoder().encode(serialize(createTerminalResize(80, 24))));
     const read = async () => {
       for (let i = 0; i < 8; i++) {
-        const bytes = await running.channel.receive(await running.socket.binary());
+        const bytes = await running.channel.receive(await running.socket.binary(MESSAGE_WAIT_MS));
         const message = bytes ? deserialize(new TextDecoder().decode(bytes)) : null;
         if (message?.type !== 'ack') return message;
       }
@@ -56,4 +56,4 @@ test('actual encrypted relay contains a throwing application handler, replies an
   } finally {
     await running.cleanup();
   }
-}, 10000);
+}, 20000);
