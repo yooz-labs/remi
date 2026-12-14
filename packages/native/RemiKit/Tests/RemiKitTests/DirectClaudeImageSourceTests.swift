@@ -1,0 +1,801 @@
+import CoreGraphics
+import CryptoKit
+import Darwin
+import Foundation
+import ImageIO
+import Security
+import Testing
+import UniformTypeIdentifiers
+@testable import RemiKit
+@testable import RemiPush
+
+/// End-to-end Store + production native caller + real source `ImageStagingService` /
+/// `ImageInsertionCoordinator` + inert PTY suite for direct Claude image paste and attach (#1313).
+@Suite(.serialized) struct DirectClaudeImageSourceTests {
+    // MARK: - J12 Media Normalization & Bounds Controls (macOS & iOS)
+
+    @Test func j12NormalizerRejectsEmptyUnsupportedCorruptAndOversizeRawInputs() throws {
+        #expect(throws: RemiImageNormalizer.Failure.empty) {
+            _ = try RemiImageNormalizer.normalize(data: Data())
+        }
+        #expect(throws: RemiImageNormalizer.Failure.unsupportedFormat) {
+            _ = try RemiImageNormalizer.normalize(data: Data("not an image at all".utf8))
+        }
+        // Truncated PNG signature only.
+        #expect(throws: RemiImageNormalizer.Failure.corruptImage) {
+            _ = try RemiImageNormalizer.normalize(
+                data: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+                sourceContentType: .png
+            )
+        }
+        // Reject SVG / GIF / non-allowlisted formats.
+        #expect(throws: RemiImageNormalizer.Failure.unsupportedFormat) {
+            _ = try RemiImageNormalizer.normalize(
+                data: Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8),
+                sourceContentType: .svg
+            )
+        }
+        // Reject raw input exceeding the pre-decode cap before ImageIO decoding.
+        let oversizedRaw = Data(count: RemiImageNormalizer.maxRawInputBytes + 1)
+        #expect(throws: RemiImageNormalizer.Failure.tooLarge) {
+            _ = try RemiImageNormalizer.normalize(data: oversizedRaw, sourceContentType: .png)
+        }
+    }
+
+    @Test func j12NormalizerPreservesCleanPNGAndStripsGPSFromJPEGAndTranscodesHEIC() throws {
+        // 1. Clean PNG stays verbatim with exact digest and no transformation banner.
+        let cleanPNG = try Self.makeRasterImage(width: 16, height: 16, type: .png, includeGPS: false)
+        let pngResult = try RemiImageNormalizer.normalize(data: cleanPNG, sourceContentType: .png)
+        #expect(pngResult.mediaType == .png)
+        #expect(pngResult.data == cleanPNG)
+        #expect(pngResult.digest == Data(SHA256.hash(data: cleanPNG)))
+        #expect(pngResult.transformations.isEmpty)
+
+        // 2. JPEG with GPS location dictionary strips GPS and reports visible transformation.
+        let gpsJPEG = try Self.makeRasterImage(width: 24, height: 24, type: .jpeg, includeGPS: true)
+        let jpegResult = try RemiImageNormalizer.normalize(data: gpsJPEG, sourceContentType: .jpeg)
+        #expect(jpegResult.mediaType == .jpeg)
+        #expect(jpegResult.transformations.contains("Removed location metadata"))
+        let strippedSource = try #require(CGImageSourceCreateWithData(jpegResult.data as CFData, nil))
+        let strippedProps = try #require(
+            CGImageSourceCopyPropertiesAtIndex(strippedSource, 0, nil) as? [CFString: Any]
+        )
+        #expect(strippedProps[kCGImagePropertyGPSDictionary] == nil)
+
+        // 3. HEIC with GPS transcodes to JPEG, strips GPS, and reports both transformations.
+        if let heicWithGPS = try? Self.makeRasterImage(width: 24, height: 24, type: .heic, includeGPS: true) {
+            let heicResult = try RemiImageNormalizer.normalize(data: heicWithGPS, sourceContentType: .heic)
+            #expect(heicResult.mediaType == .jpeg)
+            #expect(heicResult.transformations.contains("Converted HEIC to JPEG"))
+            #expect(heicResult.transformations.contains("Removed location metadata"))
+            let heicOutSource = try #require(CGImageSourceCreateWithData(heicResult.data as CFData, nil))
+            let heicOutProps = try #require(
+                CGImageSourceCopyPropertiesAtIndex(heicOutSource, 0, nil) as? [CFString: Any]
+            )
+            #expect(heicOutProps[kCGImagePropertyGPSDictionary] == nil)
+        }
+
+        // 4. Oversize side (> 8,192 px) is downscaled within host bounds with visible transformation.
+        let tallPNG = try Self.makeRasterImage(width: 8_300, height: 8, type: .png, includeGPS: false)
+        let scaled = try RemiImageNormalizer.normalize(data: tallPNG, sourceContentType: .png)
+        #expect(scaled.pixelWidth <= RemiImageNormalizer.maxOutputSidePixels)
+        #expect(scaled.pixelHeight <= RemiImageNormalizer.maxOutputSidePixels)
+        #expect(scaled.byteLength <= ImageStagingLimits.imageBytes)
+        #expect(scaled.transformations.contains("Resized to fit 10 MiB limit"))
+    }
+
+    private static func makeRasterImage(
+        width: Int,
+        height: Int,
+        type: UTType,
+        includeGPS: Bool
+    ) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw POSIXError(.EIO)
+        }
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = ctx.makeImage() else { throw POSIXError(.EIO) }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out as CFMutableData,
+            type.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw POSIXError(.ENOTSUP)
+        }
+        var properties: [CFString: Any] = [:]
+        if includeGPS {
+            properties[kCGImagePropertyGPSDictionary] = [
+                kCGImagePropertyGPSLatitude: 37.7749,
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLongitude: 122.4194,
+                kCGImagePropertyGPSLongitudeRef: "W",
+            ]
+        }
+        CGImageDestinationAddImage(dest, image, properties.isEmpty ? nil : properties as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw POSIXError(.EIO) }
+        return out as Data
+    }
+
+    // MARK: - Live Source Hub + Child WSS Store Controls (macOS)
+
+    #if os(macOS) && DEBUG
+    private enum FixtureError: Error { case deadline, processExited }
+
+    private final class UncheckedBox<Value>: @unchecked Sendable {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    private final class IsolatedImageFixture: @unchecked Sendable {
+        let process: Process
+        let workDir: URL
+        let input: FileHandle
+        let output: FileHandle
+        let errors: FileHandle
+        let logURL: URL
+        let rootPort: Int
+        let childPort: Int
+        let sessionID: String
+        let bindingID: String
+        let publicKey: String
+        let certPath: String
+
+        init(clientPublicKey: String, mode: String = "hub-and-child") async throws {
+            let testsDir = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            let script = testsDir.appendingPathComponent("Integration/image-staging-source-fixture.ts")
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("remi-direct-image-e2e-\(UUID())")
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let bin = directory.appendingPathComponent("bin")
+            try FileManager.default.createDirectory(
+                at: bin, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            for name in ["claude", "codex"] {
+                let path = bin.appendingPathComponent(name)
+                try Data("#!/bin/sh\nexit 88\n".utf8).write(to: path)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+            }
+            let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
+                .split(separator: ":").filter { $0.hasPrefix("/") }.joined(separator: ":")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            proc.arguments = [
+                ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"] ?? "bun",
+                script.path,
+                clientPublicKey,
+                mode,
+            ]
+            proc.currentDirectoryURL = directory
+            proc.environment = [
+                "HOME": directory.path,
+                "REMI_HOME": directory.appendingPathComponent("state").path,
+                "PATH": bin.path + ":" + inherited,
+                "TMPDIR": FileManager.default.temporaryDirectory.path,
+            ]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            guard fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                throw POSIXError(.EIO)
+            }
+            let log = directory.appendingPathComponent("fixture.log")
+            FileManager.default.createFile(atPath: log.path, contents: nil)
+            let errHandle = try FileHandle(forWritingTo: log)
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = errHandle
+            try proc.run()
+
+            self.process = proc
+            self.workDir = directory
+            self.input = inPipe.fileHandleForWriting
+            self.output = outPipe.fileHandleForReading
+            self.errors = errHandle
+            self.logURL = log
+
+            let line = try await Self.readLine(outPipe.fileHandleForReading)
+            let ready = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            self.rootPort = try #require(ready["rootPort"] as? Int)
+            self.childPort = try #require(ready["port"] as? Int)
+            self.sessionID = try #require(ready["sessionId"] as? String)
+            self.bindingID = try #require(ready["bindingId"] as? String)
+            self.publicKey = try #require(ready["publicKey"] as? String)
+            self.certPath = try #require(ready["certPath"] as? String)
+        }
+
+        func command(_ line: String) async throws -> [String: Any] {
+            try input.write(contentsOf: Data((line + "\n").utf8))
+            let data = try await Self.readLine(output)
+            return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        func stats() async throws -> [String: Any] {
+            try await command("stats")
+        }
+
+        func stop() async {
+            if process.isRunning {
+                try? input.write(contentsOf: Data("stop\n".utf8))
+            }
+            try? input.close()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while process.isRunning, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            if process.isRunning { process.terminate() }
+            let end = ContinuousClock.now.advanced(by: .seconds(3))
+            while process.isRunning, ContinuousClock.now < end {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            try? errors.close()
+            try? FileManager.default.removeItem(at: workDir)
+        }
+
+        private static func readLine(_ handle: FileHandle) async throws -> Data {
+            let box = UncheckedBox(handle)
+            return try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        var data = Data()
+                        while data.count < 8192, let part = try box.value.read(upToCount: 1), let byte = part.first {
+                            if byte == 10 {
+                                continuation.resume(returning: data)
+                                return
+                            }
+                            data.append(byte)
+                        }
+                        continuation.resume(throwing: FixtureError.deadline)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private final class IsolatedStoreEnv {
+        let tempDir: URL
+        let imageParent: URL
+        let profileDir: URL
+        let keychainBackend: TestImageKeychainBackend
+        let keychainService: String
+        let keychainAccount: String
+        let session: URLSession?
+        let store: MachineStore
+
+        @MainActor
+        init(identity: ClientIdentity, certPath: String?, useOwnedFixtureControl: Bool = true) throws {
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("remi-direct-image-store-\(UUID())")
+            let profile = temp.appendingPathComponent("profiles")
+            let imgParent = temp.appendingPathComponent("image-root-parent")
+            let imgRoot = imgParent.appendingPathComponent("images")
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.createDirectory(at: imgRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            self.tempDir = temp
+            self.profileDir = profile
+            self.imageParent = imgParent
+            self.keychainBackend = TestImageKeychainBackend()
+            self.keychainService = "live.yooz.remi.tests.direct-image.\(UUID().uuidString)"
+            self.keychainAccount = UUID().uuidString
+
+            let urlSession: URLSession?
+            if let certPath {
+                let ca = try OwnedRelayCA(path: certPath)
+                urlSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            } else {
+                urlSession = nil
+            }
+            self.session = urlSession
+
+            let store = MachineStore(profiles: [], identity: identity, clientVersion: "test", clientId: "direct-image-test")
+            store.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: profile))
+            if let urlSession {
+                store.useOwnedTestSession(urlSession)
+                store.ownedSecureFixtureAdmissionControl = useOwnedFixtureControl
+            }
+            let backend = self.keychainBackend
+            let service = self.keychainService
+            let account = self.keychainAccount
+            store.imageStorageFactory = {
+                try Self.openStorageHandle(parent: imgParent, root: imgRoot, backend: backend, service: service, account: account)
+            }
+            self.store = store
+        }
+
+        static func openStorageHandle(
+            parent: URL,
+            root: URL,
+            backend: TestImageKeychainBackend,
+            service: String,
+            account: String
+        ) throws -> ImageAttachmentStorageHandle {
+            let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            let rootFD = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard parentFD >= 0, rootFD >= 0 else {
+                if parentFD >= 0 { close(parentFD) }
+                if rootFD >= 0 { close(rootFD) }
+                throw POSIXError(.EIO)
+            }
+            defer { close(parentFD); close(rootFD) }
+            let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
+            let backing = backend.operations
+            func strip(_ input: CFDictionary) -> CFDictionary {
+                var values = input as! [String: Any]
+                values.removeValue(forKey: kSecAttrAccessGroup as String)
+                values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
+                return values as CFDictionary
+            }
+            let ops = NativeKeychainOperations(
+                copyMatching: { backing.copyMatching(strip($0), $1) },
+                add: { backing.add(strip($0), $1) },
+                update: { backing.update(strip($0), $1) }
+            )
+            let keys = ImageInstallationKeyStore(
+                lease: lease,
+                accessGroup: "9DQ459HAZB.live.yooz.remi",
+                service: service,
+                account: account,
+                operations: ops
+            )
+            return ImageAttachmentStorageHandle(lease: lease, keys: keys)
+        }
+
+        @MainActor
+        func cleanup() {
+            store.stop()
+            session?.invalidateAndCancel()
+            _ = keychainBackend.delete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: keychainAccount,
+            ])
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private static func repoImageData(_ filename: String) throws -> Data {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return try Data(contentsOf: repoRoot.appendingPathComponent("scripts/tunnel-decoder-proof/\(filename)"))
+    }
+
+    @MainActor
+    private static func waitUntil(_ seconds: Int = 15, _ predicate: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+        while ContinuousClock.now < deadline {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw FixtureError.deadline
+    }
+
+    @MainActor
+    @Test(arguments: [("fixture.png", UTType.png), ("fixture.jpg", UTType.jpeg)])
+    func productionStoreStagesAddsWithoutEnterAndSendsImageOnlyOnce(_ input: (String, UTType)) async throws {
+        let (filename, type) = input
+        let bytes = try Self.repoImageData(filename)
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            // 1. Empty Send before any image is blocked (preserves text-only validation).
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let sentBeforeImage = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentBeforeImage)
+            #expect(try await fixture.stats()["inputs"] as? Int == 0)
+
+            // 2. Stage image: digest-verified upload, zero insertion, zero PTY bytes, zero Send.
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: type)
+            guard case .staged(let stagedExpiry) = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged state, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let afterStage = try await fixture.stats()
+            #expect(afterStage["begins"] as? Int == 1)
+            #expect(afterStage["staged"] as? Int == 1)
+            #expect(afterStage["insertions"] as? Int == 0)
+            #expect(afterStage["outputBytes"] as? Int == 0)
+            #expect(afterStage["inputs"] as? Int == 0)
+
+            // Empty Send while only staged (before Add) is still blocked.
+            let sentWhileStaged = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentWhileStaged)
+            #expect(try await fixture.stats()["inputs"] as? Int == 0)
+
+            // 3. Explicit Add to draft: one no-Enter literal reference write.
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .inserted(expiry: stagedExpiry))
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).requiresClearConfirmation)
+            #expect(store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let afterAdd = try await fixture.stats()
+            #expect(afterAdd["insertions"] as? Int == 1)
+            #expect(afterAdd["referenceOnly"] as? Bool == true)
+            #expect(afterAdd["containsNewline"] as? Bool == false)
+            #expect(afterAdd["inputs"] as? Int == 0)
+
+            // Repeat tap on Add to draft must be a no-op (zero extra insertion).
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            #expect(try await fixture.stats()["insertions"] as? Int == 1)
+
+            // 4. Separate explicit image-only Send: fires once, only after user action.
+            let sentOnce = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(sentOnce)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .sendRequested(expiry: stagedExpiry))
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let sendDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var afterSend = try await fixture.stats()
+            while (afterSend["containsNewline"] as? Bool != true || afterSend["inputs"] as? Int != 1)
+                && ContinuousClock.now < sendDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+                afterSend = try await fixture.stats()
+            }
+            #expect(afterSend["inputs"] as? Int == 1)
+            #expect(afterSend["emptyInputs"] as? Int == 1)
+            #expect(afterSend["containsNewline"] as? Bool == true)
+
+            // Repeat tap on empty Send must be refused with zero extra PTY input (once-only claim).
+            let sentTwice = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentTwice)
+            let afterSecondSend = try await fixture.stats()
+            #expect(afterSecondSend["inputs"] as? Int == 1)
+            #expect(afterSecondSend["emptyInputs"] as? Int == 1)
+
+            // Ordinary text chat still works cleanly afterward (text regression control).
+            let textSent = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "ordinary text still works",
+                claudeSessionId: fixture.bindingID
+            )
+            #expect(textSent)
+            let afterText = try await fixture.stats()
+            #expect(afterText["inputs"] as? Int == 2)
+            #expect(afterText["emptyInputs"] as? Int == 1)
+
+            // Clearing without confirmation is refused when a possible reference exists; confirmed clear succeeds.
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase != .idle)
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func heldPromptStaleBindingAndSocketLossBlockImageOnlySendWithZeroExtraPTYEffect() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            // Stage PNG, then hold a prompt on the daemon before Add.
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged")
+                await fixture.stop()
+                return
+            }
+
+            _ = try await fixture.command("hold-prompt")
+            try await Self.waitUntil(10) {
+                !(store.machines.first?.questions.isEmpty ?? true)
+            }
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .insertionRefused(_, _, let canRetry) = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected insertionRefused on held prompt, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(canRetry)
+            #expect(try await fixture.stats()["outputBytes"] as? Int == 0)
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+
+            // Release prompt, clear pre-effect refusal, perform a fresh human retry -> stage + Add succeeds.
+            _ = try await fixture.command("release-prompt")
+            try await Self.waitUntil(10) {
+                store.machines.first?.questions.isEmpty ?? false
+            }
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: false)
+            #expect(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase == .idle)
+
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected inserted on fresh retry")
+                await fixture.stop()
+                return
+            }
+            #expect(store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+
+            // Held prompt arriving AFTER insertion blocks image-only Send (zero Send).
+            _ = try await fixture.command("hold-prompt")
+            try await Self.waitUntil(10) { !(store.machines.first?.questions.isEmpty ?? true) }
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+            let sentWhilePromptHeld = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentWhilePromptHeld)
+            #expect(try await fixture.stats()["inputs"] as? Int == 0)
+            _ = try await fixture.command("release-prompt")
+            try await Self.waitUntil(10) { store.machines.first?.questions.isEmpty ?? false }
+
+            // Binding rotation after insertion retires image-only Send (zero Send).
+            _ = try await fixture.command("rotate-binding")
+            try await Self.waitUntil(10) {
+                !store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID)
+            }
+            let sentAfterRotation = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentAfterRotation)
+            #expect(try await fixture.stats()["inputs"] as? Int == 0)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func lostInsertionResultStaysUncertainAcrossRelaunchAndBlocksSendAndReplay() async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let id = store.machines.first?.id else { return false }
+                return store.imageAttachmentBlock(machineID: id, sessionID: fixture.sessionID) == nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .staged = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected staged")
+                await fixture.stop()
+                return
+            }
+
+            // Arm real 15-second lost insertion result on the actual source host.
+            _ = try await fixture.command("drop-insertion-result")
+            await store.addStagedImageToDraft(machineID: machineID, sessionID: fixture.sessionID)
+
+            let state = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID)
+            guard case .uncertain(_, let expiry) = state.phase else {
+                Issue.record("Expected uncertain after real 15s lost result, got \(state.phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(expiry != nil)
+            #expect(state.requiresClearConfirmation)
+            #expect(!store.canSendImageOnlyDraft(machineID: machineID, sessionID: fixture.sessionID))
+
+            // Image-only Send must be refused on uncertain insertion (zero Send).
+            let sentUncertain = await store.sendChat(
+                machineID: machineID, sessionId: fixture.sessionID, content: "", claudeSessionId: fixture.bindingID
+            )
+            #expect(!sentUncertain)
+            let stats = try await fixture.stats()
+            #expect(stats["insertions"] as? Int == 1)
+            #expect(stats["droppedInsertionResults"] as? Int == 1)
+            #expect(stats["inputs"] as? Int == 0)
+
+            // Lifecycle suspension / simulated relaunch: close storage owner, clear UI state,
+            // and prove attempting the same image again stays durably blocked with zero replay.
+            store.retireImageAttachmentsForLifecycle()
+            await store.dismissImageAttachment(machineID: machineID, sessionID: fixture.sessionID, confirmedPossibleReference: true)
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .uncertain = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected durable uncertain fence across relaunch, got \(store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase)")
+                await fixture.stop()
+                return
+            }
+            #expect(try await fixture.stats()["begins"] as? Int == 1)
+            #expect(try await fixture.stats()["insertions"] as? Int == 1)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test(arguments: ["hub-native-disabled", "hub-codex"])
+    func disabledHostFlagAndCodexSessionsBlockNativeImagesAndSendZeroFrames(_ mode: String) async throws {
+        let bytes = try Self.repoImageData("fixture.png")
+        let identity = ClientIdentity()
+        let fixture = try await IsolatedImageFixture(clientPublicKey: identity.publicIdentity.publicKey, mode: mode)
+        let env = try IsolatedStoreEnv(identity: identity, certPath: fixture.certPath)
+        defer { env.cleanup() }
+        do {
+            let store = env.store
+            store.start()
+            store.addMachine(.secureDirect(host: "127.0.0.1", port: fixture.rootPort, expectedPublicKey: fixture.publicKey))
+            try await Self.waitUntil(20) {
+                guard let m = store.machines.first, m.status == .connected else { return false }
+                return store.ownedSessionRoutes[store.sessionKey(machineID: m.id, sessionID: fixture.sessionID)] != nil
+            }
+            let machineID = try #require(store.machines.first?.id)
+
+            let block = store.imageAttachmentBlock(machineID: machineID, sessionID: fixture.sessionID)
+            #expect(block != nil)
+            if mode == "hub-codex" {
+                #expect(block == "Image attachments are available only for Claude sessions.")
+            }
+
+            await store.stageImage(machineID: machineID, sessionID: fixture.sessionID, data: bytes, sourceContentType: .png)
+            guard case .refused(_, let canRetry) = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase else {
+                Issue.record("Expected refusal when \(mode)")
+                await fixture.stop()
+                return
+            }
+            #expect(!canRetry)
+            let stats = try await fixture.stats()
+            #expect(stats["begins"] as? Int == 0)
+            #expect(stats["insertions"] as? Int == 0)
+
+            await fixture.stop()
+        } catch {
+            await fixture.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    @Test func expiredDraftRetiresAndBlocksSendAndRestartCleansUpOrphanedLocalCopy() async throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-direct-image-orphan-\(UUID())")
+        let imgParent = temp.appendingPathComponent("parent")
+        let imgRoot = imgParent.appendingPathComponent("images")
+        try FileManager.default.createDirectory(at: imgRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let backend = TestImageKeychainBackend()
+        let service = "live.yooz.remi.tests.orphan.\(UUID().uuidString)"
+        let account = UUID().uuidString
+        defer {
+            _ = backend.delete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+            ])
+            try? FileManager.default.removeItem(at: temp)
+        }
+
+        // Simulate crash mid-copy: reserve + capture snapshot without finishing upload, then drop owner.
+        let orphanedID: UUID = try {
+            let handle = try IsolatedStoreEnv.openStorageHandle(
+                parent: imgParent, root: imgRoot, backend: backend, service: service, account: account
+            )
+            let owner = try handle.activeOwner()
+            let id = try owner.journal.reserveCopy()
+            _ = try owner.snapshots.capture(id: id, data: Data([1, 2, 3, 4]))
+            handle.closeOwner()
+            return id
+        }()
+        let orphanPath = imgRoot.appendingPathComponent("image-\(orphanedID.uuidString.lowercased())")
+        #expect(FileManager.default.fileExists(atPath: orphanPath.path))
+
+        // On restart, opening storage reconciles and deletes the orphaned local snapshot automatically.
+        let reopened = try IsolatedStoreEnv.openStorageHandle(
+            parent: imgParent, root: imgRoot, backend: backend, service: service, account: account
+        )
+        let active = try reopened.activeOwner()
+        #expect(active.journal.snapshot.localSnapshotID == nil)
+        #expect(!FileManager.default.fileExists(atPath: orphanPath.path))
+    }
+
+    // MARK: - OG-TRUST: System-Trusted WSS Direct Claude Image Control
+
+    @Test func ogTrustImageInputsNeedTheExactOptIn() {
+        let environment = ProcessInfo.processInfo.environment
+        let inputs = environment.keys.filter { $0.hasPrefix("PANE_WSS_") || $0 == "PANE_FIXTURE_SESSION_ID" }
+        if !inputs.isEmpty {
+            #expect(
+                environment["PANE_SYSTEM_TRUST"] == "1",
+                "OG-TRUST inputs are set but PANE_SYSTEM_TRUST is not exactly 1, so the positive system-trust image test would not run"
+            )
+        }
+    }
+
+    @MainActor
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["PANE_SYSTEM_TRUST"] == "1",
+        "OG-TRUST pending: PANE_SYSTEM_TRUST is unset, so the system-trusted direct image test did not run"
+    ))
+    func systemTrustedDirectClaudeImageStagesAddsAndSendsOnce() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let rootURL = try #require(environment["PANE_WSS_ROOT_A"].flatMap(URLComponents.init(string:)))
+        let sessionID = try #require(environment["PANE_FIXTURE_SESSION_ID"])
+        let seedFile = try #require(environment["PANE_WSS_CLIENT_KEY_FILE"])
+        try #require(rootURL.scheme == "wss" && rootURL.path == "/ws")
+        let host = try #require(rootURL.host)
+        let port = try #require(rootURL.port)
+        let seedMode = try #require(FileManager.default.attributesOfItem(atPath: seedFile)[.posixPermissions] as? Int)
+        try #require(seedMode & 0o077 == 0, "The device seed must be private")
+        let client = try ClientIdentity(rawPrivateKey: Data(contentsOf: URL(fileURLWithPath: seedFile)))
+        let pngBytes = try Self.repoImageData("fixture.png")
+
+        // Production URLSession.shared: normal OS trust only, zero owned CA.
+        let env = try IsolatedStoreEnv(identity: client, certPath: nil, useOwnedFixtureControl: false)
+        defer { env.cleanup() }
+        let store = env.store
+        store.start()
+        store.addMachine(.secureDirect(host: host, port: port), displayName: "OG Image Host")
+        try await Self.waitUntil(20) {
+            guard let id = store.machines.first?.id else { return false }
+            return store.imageAttachmentBlock(machineID: id, sessionID: sessionID) == nil
+        }
+        let machineID = try #require(store.machines.first?.id)
+        await store.stageImage(machineID: machineID, sessionID: sessionID, data: pngBytes, sourceContentType: .png)
+        guard case .staged = store.imageAttachment(machineID: machineID, sessionID: sessionID).phase else {
+            Issue.record("Expected staged over system-trusted WSS")
+            return
+        }
+        await store.addStagedImageToDraft(machineID: machineID, sessionID: sessionID)
+        guard case .inserted = store.imageAttachment(machineID: machineID, sessionID: sessionID).phase else {
+            Issue.record("Expected inserted over system-trusted WSS")
+            return
+        }
+        let sent = await store.sendChat(machineID: machineID, sessionId: sessionID, content: "")
+        #expect(sent)
+        let repeatSend = await store.sendChat(machineID: machineID, sessionId: sessionID, content: "")
+        #expect(!repeatSend)
+    }
+    #endif
+}

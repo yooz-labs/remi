@@ -76,6 +76,9 @@ public struct RemiBoardTileExtras {
     public var growsToContent: Bool
     /// Optional corner handles for stepping a phone card's density; nil leaves other screens alone.
     public var cornerResize: RemiBoardCornerResize?
+    /// Optional image-attachment availability on this Board tile (#1313). A Board tile never owns
+    /// a parallel transfer; it explains unavailability or opens the owning session.
+    public var imageAvailability: RemiBoardTileImageAvailability?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -83,7 +86,8 @@ public struct RemiBoardTileExtras {
         preview: (() -> AnyView)? = nil,
         placement: RemiBoardTilePlacement? = nil,
         growsToContent: Bool = false,
-        cornerResize: RemiBoardCornerResize? = nil
+        cornerResize: RemiBoardCornerResize? = nil,
+        imageAvailability: RemiBoardTileImageAvailability? = nil
     ) {
         self.sizeChoices = sizeChoices
         self.height = height
@@ -91,6 +95,7 @@ public struct RemiBoardTileExtras {
         self.placement = placement
         self.growsToContent = growsToContent
         self.cornerResize = cornerResize
+        self.imageAvailability = imageAvailability
     }
 }
 
@@ -458,7 +463,11 @@ public struct RemiBoardTile<Question: View>: View {
     private var quickComposer: some View {
         HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
             if RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
-                RemiImageAttachmentButton(compact: true)
+                RemiImageAttachmentButton(
+                    compact: true,
+                    availability: extras.imageAvailability,
+                    onOpenSession: onOpen
+                )
             }
             TextField(session.isLive ? "Message" : "Finished", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)

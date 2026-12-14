@@ -66,6 +66,39 @@ private struct GenericImageFrame: Encodable, Sendable {
         try await exercise(Data(frame.utf8), expectTranscript: false)
     }
 
+    @Test(arguments: ["session_terminal_snapshot", "file_fetch_chunk"])
+    func oversizedPaneFamilyFrameIsRejectedAtReceiveBoundary(_ paneType: String) async throws {
+        let frame = #"{"padding":""# + String(repeating: "x", count: WireJSON.maxFrameBytes) +
+            #"","type":""# + paneType + #""}"#
+        #expect(frame.utf8.count > ImageStagingLimits.frameBytes)
+        try await exercise(Data(frame.utf8), expectTranscript: false)
+    }
+
+    @Test func inboundPreflightBoundsImageAndPaneFramesWithoutBlockingTranscripts() throws {
+        let prefix = #"{"type":"image_upload_result","pad":""#
+        let suffix = #""}"#
+        let exactPad = ImageStagingLimits.frameBytes - prefix.utf8.count - suffix.utf8.count
+        let exactLimitImage = Data((prefix + String(repeating: "a", count: exactPad) + suffix).utf8)
+        #expect(exactLimitImage.count == ImageStagingLimits.frameBytes)
+        #expect(try ImageIngressPreflight.classifyInbound(exactLimitImage) == .image(type: "image_upload_result"))
+
+        let overLimitImage = Data((prefix + String(repeating: "a", count: exactPad + 1) + suffix).utf8)
+        #expect(overLimitImage.count == ImageStagingLimits.frameBytes + 1)
+        #expect(throws: WireFrameError.oversize) {
+            _ = try ImageIngressPreflight.classifyInbound(overLimitImage)
+        }
+
+        let overLimitPane = Data((#"{"type":"session_terminal_snapshot","pad":""#
+            + String(repeating: "a", count: ImageStagingLimits.frameBytes) + #""}"#).utf8)
+        #expect(throws: WireFrameError.invalid("pane_oversize")) {
+            _ = try ImageIngressPreflight.classifyInbound(overLimitPane)
+        }
+
+        let largeTranscript = Data((#"{"type":"transcript_content","content":""#
+            + String(repeating: "t", count: ImageStagingLimits.frameBytes + 4_096) + #""}"#).utf8)
+        #expect(try ImageIngressPreflight.classifyInbound(largeTranscript) == .other)
+    }
+
     @Test func smallImageResultStaysUnsupportedAndConnectionContinues() async throws {
         let peer = try OwnedAnswerPeer(mode: "image-ingress")
         peer.start()

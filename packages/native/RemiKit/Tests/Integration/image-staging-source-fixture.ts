@@ -5,12 +5,13 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { createHelloAck, generateId } from '@remi/shared';
+import { createHelloAck, createSessionListResponse, generateId } from '@remi/shared';
 import { WebSocketAdapter } from '../../../../daemon/src/adapters/websocket-adapter';
 import { MessageAPI } from '../../../../daemon/src/api/message-api';
 import { Authenticator } from '../../../../daemon/src/auth/authenticator';
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
 import { createImageInsertionHandlers } from '../../../../daemon/src/cli/handlers/image-insertion-events';
+import { machineIdForKey } from '../../../../daemon/src/cli/machine';
 import { PTYSession } from '../../../../daemon/src/pty/pty-session';
 import { SessionBindingStore } from '../../../../daemon/src/session/session-binding-store';
 import { SessionRegistry } from '../../../../daemon/src/session/session-registry';
@@ -20,6 +21,10 @@ import { ImageStagingService } from '../../../../daemon/src/tunnel/image-staging
 
 const clientKey = process.argv[2];
 if (!clientKey) throw new Error('owned client public key required');
+const modeArg = process.argv[3] ?? '';
+const hubMode =
+  modeArg === 'hub-and-child' || modeArg === 'hub-native-disabled' || modeArg === 'hub-codex';
+const harness: 'claude' | 'codex' = modeArg === 'hub-codex' ? 'codex' : 'claude';
 console.log = (...args) => console.error(...args);
 const home = mkdtempSync(join(realpathSync(tmpdir()), 'remi-image-source-'));
 const auth = new IdentityStore(join(home, 'auth'));
@@ -56,15 +61,19 @@ execFileSync(
   { stdio: 'ignore' },
 );
 chmodSync(keyPath, 0o600);
-const port = await new Promise<number>((resolve, reject) => {
-  const probe = createServer();
-  probe.on('error', reject);
-  probe.listen(0, '127.0.0.1', () => {
-    const address = probe.address();
-    if (!address || typeof address === 'string') return reject(new Error('owned port unavailable'));
-    probe.close((error) => (error ? reject(error) : resolve(address.port)));
+const reservePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      if (!address || typeof address === 'string')
+        return reject(new Error('owned port unavailable'));
+      probe.close((error) => (error ? reject(error) : resolve(address.port)));
+    });
   });
-});
+const port = await reservePort();
+const rootPort = hubMode ? await reservePort() : null;
 const registry = new SessionRegistry();
 const bindings = new SessionBindingStore(new SessionStore(join(home, 'sessions.json')));
 let output = '';
@@ -91,43 +100,160 @@ bindings.preAssign({
 let begins = 0;
 let chunks = 0;
 let completes = 0;
+let cancels = 0;
 let staged = 0;
 let insertions = 0;
+let inputs = 0;
+let emptyInputs = 0;
+let promptHeld = false;
+let refuseBegin = false;
+const nativeImagesEnabled = modeArg !== 'native-disabled' && modeArg !== 'hub-native-disabled';
 let dropInsertionResult = false;
 let droppedInsertionResults = 0;
+let activeChildConnectionId: string | null = null;
+const machineId = await machineIdForKey(Buffer.from(identity.publicKeyRaw, 'base64'));
+const machineDescriptor = {
+  id: machineId,
+  name: 'Owned Image Fixture',
+  platform: 'darwin' as const,
+  remiVersion: '0.9.4',
+  harnesses: ['claude', 'codex'],
+  capabilities: ['workspaces'],
+};
+const tlsConfig = { key: readFileSync(keyPath, 'utf8'), cert: readFileSync(certPath, 'utf8') };
+const currentSessionEntry = () => {
+  const currentBinding = bindings.getIdentity(sessionId)?.harnessSessionId ?? bindingId;
+  return {
+    sessionId,
+    projectPath: home,
+    status: 'active' as const,
+    source: 'daemon' as const,
+    canAttach: true,
+    harness,
+    harnessSessionId: currentBinding,
+    ...(harness === 'claude' ? { claudeSessionId: currentBinding } : {}),
+    lastActivity: new Date().toISOString(),
+  };
+};
 const adapter = new WebSocketAdapter(
   {
     host: '127.0.0.1',
     port,
     authenticator: new Authenticator({ identity, identityStore: auth }),
-    tls: { key: readFileSync(keyPath, 'utf8'), cert: readFileSync(certPath, 'utf8') },
+    tls: tlsConfig,
   },
   {
     onConnect(id) {
+      activeChildConnectionId = id;
       if (!registry.attachConnection(sessionId, id).success)
         throw new Error('owned attachment failed');
+      const conn = adapter.getDirectConnection(id);
+      const asksNative = conn?.requestsNativeImageIngress === true;
+      const canServeImages = harness === 'claude';
+      const capabilities = !canServeImages
+        ? []
+        : asksNative
+          ? nativeImagesEnabled
+            ? ['image_staging', 'image_insertion', 'native_image_ingress']
+            : []
+          : ['image_staging', 'image_insertion'];
+      const currentBinding = bindings.getIdentity(sessionId)?.harnessSessionId ?? bindingId;
       adapter.sendRaw(
         id,
         createHelloAck('owned-image-test', sessionId, {
-          capabilities: ['image_staging', 'image_insertion'],
+          capabilities,
+          harness,
+          machine: { ...machineDescriptor, capabilities },
           binding: {
-            identity: { harness: 'claude', harnessSessionId: bindingId },
+            identity: { harness, harnessSessionId: currentBinding },
             transcriptPath: null,
           },
         }),
       );
     },
     onDisconnect(id) {
+      if (activeChildConnectionId === id) activeChildConnectionId = null;
       registry.detachConnection(id);
       void service?.invalidateConnection(id);
       coordinator?.invalidateConnection(id);
     },
+    onSessionListRequest(id, request) {
+      adapter.sendRaw(
+        id,
+        createSessionListResponse([currentSessionEntry()], request, undefined, machineDescriptor),
+      );
+    },
+    async onUserInput(id, targetSession, content, _raw, claudeSessionId, messageId) {
+      if (targetSession !== sessionId) return;
+      if (promptHeld) {
+        adapter.sendRaw(id, {
+          type: 'error',
+          id: generateId(),
+          timestamp: new Date().toISOString(),
+          code: 'PROMPT_WAITING',
+          message: 'A prompt is waiting on screen.',
+          details: { sessionId, ...(messageId ? { messageId } : {}) },
+        });
+        return;
+      }
+      if (
+        claudeSessionId &&
+        claudeSessionId !== bindings.getIdentity(sessionId)?.harnessSessionId
+      ) {
+        adapter.sendRaw(id, {
+          type: 'error',
+          id: generateId(),
+          timestamp: new Date().toISOString(),
+          code: 'STALE_BINDING',
+          message: 'Binding changed.',
+          details: { sessionId, ...(messageId ? { messageId } : {}) },
+        });
+        return;
+      }
+      inputs++;
+      if (content === '') emptyInputs++;
+      await pty.submitInput(content);
+    },
     async onImageUpload(id, ingress) {
       if (!service) throw new Error('owned staging unavailable');
+      const conn = adapter.getDirectConnection(id);
+      if (conn?.requestsNativeImageIngress && !nativeImagesEnabled) {
+        const correlation =
+          ingress.kind === 'request'
+            ? {
+                requestId: ingress.request.id,
+                sessionId: ingress.request.sessionId,
+                operation: ingress.request.type,
+              }
+            : ingress.correlation;
+        adapter.sendRaw(id, {
+          type: 'image_upload_refused',
+          id: generateId(),
+          timestamp: new Date().toISOString(),
+          requestId: correlation.requestId,
+          sessionId: correlation.sessionId,
+          operation: correlation.operation,
+          code: 'unavailable',
+        });
+        return;
+      }
       if (ingress.kind === 'request') {
         if (ingress.request.type === 'image_upload_begin') begins++;
         if (ingress.request.type === 'image_upload_chunk') chunks++;
         if (ingress.request.type === 'image_upload_complete') completes++;
+        if (ingress.request.type === 'image_upload_cancel') cancels++;
+        if (refuseBegin && ingress.request.type === 'image_upload_begin') {
+          adapter.sendRaw(id, {
+            type: 'image_upload_refused',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+            requestId: ingress.request.id,
+            sessionId: ingress.request.sessionId,
+            operation: 'image_upload_begin',
+            code: 'unavailable',
+          });
+          return;
+        }
         await service.handle(id, ingress.request, (message) => {
           if (message.type === 'image_upload_result' && message.outcome === 'staged') staged++;
           adapter.sendRaw(id, message);
@@ -137,6 +263,23 @@ const adapter = new WebSocketAdapter(
       }
     },
     async onImageInsert(id, ingress) {
+      const conn = adapter.getDirectConnection(id);
+      if (conn?.requestsNativeImageIngress && !nativeImagesEnabled) {
+        const correlation =
+          ingress.kind === 'request'
+            ? { requestId: ingress.request.id, sessionId: ingress.request.sessionId }
+            : ingress.correlation;
+        adapter.sendRaw(id, {
+          type: 'image_insert_result',
+          id: generateId(),
+          timestamp: new Date().toISOString(),
+          requestId: correlation.requestId,
+          sessionId: correlation.sessionId,
+          outcome: 'refused',
+          code: 'unavailable',
+        });
+        return;
+      }
       insertions++;
       await insertionHandlers.onImageInsert(id, ingress);
     },
@@ -149,7 +292,7 @@ const service = await ImageStagingService.open({
   bindingStore: bindings,
   directAdapter: () => adapter,
 });
-const coordinator = new ImageInsertionCoordinator(service, () => false);
+const coordinator = new ImageInsertionCoordinator(service, () => promptHeld);
 const insertionHandlers = createImageInsertionHandlers({
   service: () => service,
   coordinator: () => coordinator,
@@ -160,14 +303,104 @@ const insertionHandlers = createImageInsertionHandlers({
     } else adapter.sendRaw(id, response);
   },
 });
+const rootAdapter =
+  rootPort !== null
+    ? new WebSocketAdapter(
+        {
+          host: '127.0.0.1',
+          port: rootPort,
+          authenticator: new Authenticator({ identity, identityStore: auth }),
+          tls: tlsConfig,
+        },
+        {
+          onConnect(id) {
+            rootAdapter?.sendRaw(
+              id,
+              createHelloAck('owned-image-hub', undefined, {
+                capabilities: ['workspaces'],
+                machine: machineDescriptor,
+              }),
+            );
+          },
+          onSessionListRequest(id, request) {
+            rootAdapter?.sendRaw(
+              id,
+              createSessionListResponse([], request, [port], machineDescriptor),
+            );
+          },
+        },
+      )
+    : null;
 await adapter.start();
+if (rootAdapter) await rootAdapter.start();
 process.stdout.write(
-  `${JSON.stringify({ port, sessionId, bindingId, publicKey: identity.publicKeyRaw, certPath })}\n`,
+  `${JSON.stringify({ port, rootPort, sessionId, bindingId, publicKey: identity.publicKeyRaw, certPath })}\n`,
 );
 for await (const line of createInterface({ input: process.stdin })) {
   if (line === 'rotate-binding') {
-    bindings.update(sessionId, generateId());
-    process.stdout.write(`${JSON.stringify({ rotated: true })}\n`);
+    const nextBinding = generateId();
+    bindings.update(sessionId, nextBinding);
+    if (hubMode && activeChildConnectionId) {
+      adapter.sendRaw(
+        activeChildConnectionId,
+        createSessionListResponse(
+          [currentSessionEntry()],
+          {
+            type: 'session_list_request',
+            id: generateId(),
+            timestamp: new Date().toISOString(),
+          },
+          undefined,
+          machineDescriptor,
+        ),
+      );
+    }
+    process.stdout.write(`${JSON.stringify({ rotated: true, bindingId: nextBinding })}\n`);
+  }
+  if (line === 'refuse-begin') {
+    refuseBegin = true;
+    process.stdout.write(`${JSON.stringify({ refuseBegin: true })}\n`);
+  }
+  if (line === 'hold-prompt') {
+    promptHeld = true;
+    if (activeChildConnectionId) {
+      const currentBinding = bindings.getIdentity(sessionId)?.harnessSessionId ?? bindingId;
+      adapter.sendRaw(activeChildConnectionId, {
+        type: 'question',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        harness,
+        harnessSessionId: currentBinding,
+        claudeSessionId: currentBinding,
+        question: {
+          id: 'held-prompt-q1',
+          kind: 'binary',
+          text: 'Allow command?',
+          options: [
+            { label: 'Yes', value: 'y', isRecommended: true, isYes: true, isNo: false },
+            { label: 'No', value: 'n', isRecommended: false, isYes: false, isNo: true },
+          ],
+          allowsFreeText: false,
+          isAnswered: false,
+        },
+      });
+    }
+    process.stdout.write(`${JSON.stringify({ promptHeld: true })}\n`);
+  }
+  if (line === 'release-prompt') {
+    promptHeld = false;
+    if (activeChildConnectionId) {
+      adapter.sendRaw(activeChildConnectionId, {
+        type: 'question_resolved',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        questionId: 'held-prompt-q1',
+        reason: 'answered',
+      });
+    }
+    process.stdout.write(`${JSON.stringify({ promptHeld: false })}\n`);
   }
   if (line === 'drop-insertion-result') {
     dropInsertionResult = true;
@@ -179,8 +412,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         begins,
         chunks,
         completes,
+        cancels,
         staged,
         insertions,
+        inputs,
+        emptyInputs,
         droppedInsertionResults,
         outputBytes: Buffer.byteLength(output),
         containsNewline: /[\r\n]/u.test(output),
@@ -191,6 +427,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 coordinator.close();
 const clean = await service.close();
+if (rootAdapter) await rootAdapter.stop();
 await adapter.stop();
 await pty.close();
 if (!clean) throw new Error('owned staging cleanup incomplete');

@@ -171,8 +171,12 @@ struct PhoneLiveRootView: View {
             if phase == .active {
                 store.reconcileSecureProfiles(from: .shared)
             } else if phase == .background {
+                store.retireImageAttachmentsForLifecycle()
                 PhoneBackgroundSuspensionCoordinator.flushPendingProfiles(in: store, notifications: relayNotifications)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            store.retireImageAttachmentsForLifecycle()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             store.reconcileSecureProfiles(from: .shared)
@@ -1096,7 +1100,8 @@ struct PhoneLiveRootView: View {
             restoredState: sessionViewStates.state(for: session.key),
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),
-            initialPane: route.pane
+            initialPane: route.pane,
+            imageAttachment: imageAttachment(for: session)
         )
         .id(route)
         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: route.conversationID ?? session.id)) {
@@ -1129,6 +1134,33 @@ struct PhoneLiveRootView: View {
               conversationID != (route.conversationID ?? session.id)
         else { return nil }
         return store.transcriptRouteGeneration(machineID: session.machineID, sessionID: conversationID)
+    }
+
+    /// Direct Claude image attachment state and callbacks for a live session (#1313).
+    private func imageAttachment(for session: RemiSessionSummary) -> SessionImageAttachment {
+        let machineID = session.machineID
+        let sessionID = session.id
+        return SessionImageAttachment(
+            state: store.imageAttachment(machineID: machineID, sessionID: sessionID),
+            unavailableReason: store.imageAttachmentBlock(machineID: machineID, sessionID: sessionID),
+            canSendImageOnly: store.canSendImageOnlyDraft(machineID: machineID, sessionID: sessionID),
+            onStageData: { data, type in
+                await store.stageImage(machineID: machineID, sessionID: sessionID, data: data, sourceContentType: type)
+            },
+            onCancel: {
+                await store.cancelImageAttachment(machineID: machineID, sessionID: sessionID)
+            },
+            onAddToDraft: {
+                await store.addStagedImageToDraft(machineID: machineID, sessionID: sessionID)
+            },
+            onClearStatus: { confirmed in
+                await store.dismissImageAttachment(
+                    machineID: machineID,
+                    sessionID: sessionID,
+                    confirmedPossibleReference: confirmed
+                )
+            }
+        )
     }
 
     /// The terminal and files panes this session's route can serve (#1639, #1641).

@@ -23,6 +23,13 @@ enum RemiComposerSubmission {
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         return content.isEmpty ? nil : content
     }
+
+    /// Preserves text-only validation while permitting an empty-content Send ONLY when a
+    /// confirmed, unexpired image reference is in the draft (#1313).
+    static func submissionContent(from draft: String, hasConfirmedImageDraft: Bool) -> String? {
+        if let text = content(from: draft) { return text }
+        return hasConfirmedImageDraft ? "" : nil
+    }
 }
 
 /// The image action currently explains its unavailable state; it grants no picker or send
@@ -43,13 +50,24 @@ struct RemiImageAttachmentNotice {
     mutating func dismiss() { isPresented = false }
 }
 
-/// Shared by chat and Board. This action explains availability and never opens a picker.
+/// Shared by chat and Board when no session-owned image attachment control is wired.
+/// A Board tile may explain availability or open the owning session without owning a transfer (#1313).
 struct RemiImageAttachmentButton: View {
     var compact = false
+    var availability: RemiBoardTileImageAvailability? = nil
+    var onOpenSession: (() -> Void)? = nil
     @ScaledMetric(relativeTo: .body) private var controlSize: CGFloat = RemiTheme.Size.minimumTapTarget
     @State private var notice = RemiImageAttachmentNotice()
 
-    init(compact: Bool = false) { self.compact = compact }
+    init(
+        compact: Bool = false,
+        availability: RemiBoardTileImageAvailability? = nil,
+        onOpenSession: (() -> Void)? = nil
+    ) {
+        self.compact = compact
+        self.availability = availability
+        self.onOpenSession = onOpenSession
+    }
 
     private var diameter: CGFloat {
         #if os(macOS)
@@ -57,6 +75,24 @@ struct RemiImageAttachmentButton: View {
         #else
         controlSize
         #endif
+    }
+
+    private var alertTitle: String {
+        if case .openSession = availability {
+            return "Attach an image in the session"
+        }
+        return "Image attachments unavailable"
+    }
+
+    private var alertMessage: String {
+        switch availability {
+        case .openSession:
+            "Open this conversation to paste or attach an image for Claude."
+        case .unavailable(let reason):
+            reason
+        case nil:
+            RemiImageAttachmentNotice.message
+        }
     }
 
     var body: some View {
@@ -67,17 +103,29 @@ struct RemiImageAttachmentButton: View {
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .accessibilityLabel("Image attachments unavailable")
-        .accessibilityHint("Shows why image attachments are unavailable")
-        .help(RemiImageAttachmentNotice.message)
-        .alert("Image attachments unavailable", isPresented: Binding(
+        .foregroundStyle(availability == .openSession ? Color.primary : Color.secondary)
+        .accessibilityLabel(availability == .openSession ? "Open session to attach image" : "Image attachments unavailable")
+        .accessibilityHint(availability == .openSession
+            ? "Opens this conversation to attach or paste an image"
+            : "Shows why image attachments are unavailable")
+        .help(availability == nil ? RemiImageAttachmentNotice.message : alertMessage)
+        .alert(alertTitle, isPresented: Binding(
             get: { notice.isPresented },
             set: { if !$0 { notice.dismiss() } }
         )) {
+            if case .openSession = availability, let onOpenSession {
+                Button("Open conversation") {
+                    notice.dismiss()
+                    onOpenSession()
+                }
+            }
             Button("OK", role: .cancel) { notice.dismiss() }
         } message: {
-            Text(RemiImageAttachmentNotice.message)
+            if availability == nil {
+                Text(RemiImageAttachmentNotice.message)
+            } else {
+                Text(alertMessage)
+            }
         }
     }
 }
@@ -100,6 +148,7 @@ public struct RemiSessionInteractionBar: View {
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
+    private let imageAttachment: RemiImageAttachmentActions?
     @State private var isSending = false
     @State private var sendFailed = false
     /// Counts failures, so a second one restarts the notice's timer.
@@ -114,6 +163,7 @@ public struct RemiSessionInteractionBar: View {
         state: RemiSessionInteractionState,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
+        imageAttachment: RemiImageAttachmentActions? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) {
@@ -121,6 +171,7 @@ public struct RemiSessionInteractionBar: View {
         self.state = state
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
+        self.imageAttachment = imageAttachment
         self.onSend = onSend
         self.onInterrupt = onInterrupt
     }
@@ -132,17 +183,25 @@ public struct RemiSessionInteractionBar: View {
                 // One stack, so the banner sits under the composer and the bar's padding, column and
                 // material apply to the pair once.
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                    if let imageAttachment, imageAttachment.state.phase != .idle {
+                        RemiImageAttachmentStatusStrip(actions: imageAttachment, promptWaiting: promptWaiting)
+                    }
                     RemiComposer(
                         text: $draft,
                         promptWaiting: promptWaiting,
                         isSending: isSending,
+                        hasConfirmedImageDraft: hasConfirmedImageDraft(promptWaiting: promptWaiting),
                         atLatest: atLatest,
                         onJumpToLatest: onJumpToLatest,
                         onSend: sendDraft,
                         onInterrupt: onInterrupt
                     ) {
                         if RemiImageAttachmentNotice.isOffered(for: state) {
-                            RemiImageAttachmentButton()
+                            if let imageAttachment {
+                                RemiImageAttachmentControl(actions: imageAttachment)
+                            } else {
+                                RemiImageAttachmentButton()
+                            }
                         }
                     }
                     if sendFailed {
@@ -201,7 +260,8 @@ public struct RemiSessionInteractionBar: View {
     }
 
     private var floatsOverTranscript: Bool {
-        guard !reduceTransparency, !sendFailed else { return false }
+        let hasImageStrip = imageAttachment.map { $0.state.phase != .idle } ?? false
+        guard !reduceTransparency, !sendFailed, !hasImageStrip else { return false }
         if case .liveMain = state { return true }
         return false
     }
@@ -217,15 +277,27 @@ public struct RemiSessionInteractionBar: View {
             .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
     }
 
+    private func hasConfirmedImageDraft(promptWaiting: Bool) -> Bool {
+        guard !promptWaiting, let imageAttachment else { return false }
+        return imageAttachment.canSendImageOnly && imageAttachment.state.canSendImageOnly
+    }
+
     private func sendDraft() {
-        guard let content = RemiComposerSubmission.content(from: draft) else { return }
+        let promptWaiting: Bool
+        if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return }
+        guard !promptWaiting else { return }
+        let allowEmpty = hasConfirmedImageDraft(promptWaiting: promptWaiting)
+        guard let content = RemiComposerSubmission.submissionContent(
+            from: draft,
+            hasConfirmedImageDraft: allowEmpty
+        ) else { return }
         guard !isSending else { return }
         isSending = true
         sendFailed = false
         Task {
             let sent = await onSend(content)
             if sent {
-                draft = ""
+                if !content.isEmpty { draft = "" }
             } else {
                 sendFailed = true
                 sendFailureCount += 1
@@ -241,6 +313,7 @@ public extension View {
         state: RemiSessionInteractionState,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
+        imageAttachment: RemiImageAttachmentActions? = nil,
         onSend: @escaping (String) async -> Bool,
         onInterrupt: (() -> Void)?
     ) -> some View {
@@ -251,6 +324,7 @@ public extension View {
                     state: state,
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
+                    imageAttachment: imageAttachment,
                     onSend: onSend,
                     onInterrupt: onInterrupt
                 )

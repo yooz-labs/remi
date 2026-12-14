@@ -456,6 +456,11 @@ public final class MachineStore {
     @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
+    /// Per-session direct Claude image attachment status (#1313).
+    public internal(set) var imageAttachments: [MachineSessionKey: ImageAttachmentState] = [:]
+    @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
+    @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?
+    @ObservationIgnored var imageStorageFactory: (() throws -> ImageAttachmentStorageHandle)?
     /// Which routes may carry pane frames. Tests inject another; the app always uses `current`.
     @ObservationIgnored var paneTransportPolicy = PaneTransportPolicy.current
     /// Receives each pane frame instead of the connection, so tests can read what would be sent.
@@ -1662,10 +1667,12 @@ public final class MachineStore {
         for (endpoint, generation) in connectionGenerations {
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
+            imageAttachmentsConnectionLost(endpoint)
             for groupID in outgoingByGroup.keys {
                 outgoingByGroup[groupID]?.connectionLost(endpoint: endpoint, connection: generation)
             }
         }
+        retireImageAttachmentsForLifecycle()
         for task in resumeTimeoutTasks.values { task.cancel() }
         resumeTimeoutTasks.removeAll()
         resumeAttemptsByRequest.removeAll()
@@ -2095,6 +2102,8 @@ public final class MachineStore {
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
         retireTerminalViews { keyMachineIDs.contains($0.machineID) }
+        retireImageAttachments(where: { keyMachineIDs.contains($0.machineID) }, sessionEnded: true)
+        imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
@@ -2552,15 +2561,29 @@ public final class MachineStore {
             content: content,
             claudeSessionId: claudeSessionId
         )
-        guard trackOutgoing(key: key, id: message.id, content: content, origin: origin, scope: scope) else {
+        let isEmptyImageOnly = content.isEmpty
+        if !claimInsertedImageDraftForSend(
+            machineID: machine.id,
+            sessionID: sessionId,
+            messageID: message.id,
+            origin: origin,
+            requireConfirmedDraft: isEmptyImageOnly
+        ) {
+            latestOperationError = "Cannot send image draft: confirm an active image in the draft first."
+            return false
+        }
+        let displayContent = isEmptyImageOnly ? "[Image draft]" : content
+        guard trackOutgoing(key: key, id: message.id, content: displayContent, origin: origin, scope: scope) else {
+            finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: .notInvoked)
             latestOperationError = Self.outgoingCapacityMessage
             return false
         }
         // The transport fences the actual invocation to this concrete socket, including a
         // queued relay send. Returning true transfers draft ownership to this retained row;
         // it is not an acceptance claim and never triggers a retry.
-        return recordOutgoingSendResult(await connection.sendChat(message, origin: socket),
-            groupID: groupID, messageID: message.id, origin: origin)
+        let sendResult = await connection.sendChat(message, origin: socket)
+        finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: sendResult)
+        return recordOutgoingSendResult(sendResult, groupID: groupID, messageID: message.id, origin: origin)
     }
 
     /// The result reduces into the namespace captured before invocation, even if routing or the
@@ -3118,7 +3141,9 @@ public final class MachineStore {
         let session = ownedTestSession
         let beforeChildSignature = ownedBeforeChildSignature
         #endif
+        let imagePolicy = paneTransportPolicy
         Task {
+            await connection.setImageTransportPolicy(imagePolicy)
             if let childFence {
                 do { try await connection.configureChildSigningFence(childFence,
                     parent: childParentFence, parentEpoch: parentEpoch) }
@@ -3449,6 +3474,7 @@ public final class MachineStore {
         machines[machineIndex].helloAck = nil
         machines[machineIndex].capabilities = []
         retireTerminalViews { $0.machineID == machineID }
+        retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)
         for root in roots {
@@ -3487,8 +3513,10 @@ public final class MachineStore {
             case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
                 let machineID = machines[index].id
                 retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             default:
                 panesConnectionLost(endpoint)
+                imageAttachmentsConnectionLost(endpoint)
             }
             for key in outgoingByGroup.keys {
                 outgoingByGroup[key]?.connectionLost(endpoint: endpoint, connection: generation)
@@ -3689,6 +3717,11 @@ public final class MachineStore {
             guard machines[index].connectionPreference.permits(parent) else { return }
             let supportAck = HubSupportAck(acknowledgment)
             let supportsTerminal = HubSupport.check(supportAck, needs: [.terminalView]).isSupported
+            let supportsNativeImages = HubSupport.check(supportAck, needs: [
+                HubCapability.imageStaging.rawValue,
+                HubCapability.imageInsertion.rawValue,
+                PaneTransportPolicy.nativeImageIngressCapability,
+            ]).isSupported
             let previousHello = helloAcksByEndpoint[endpoint]
             let identityChanged = previousHello.map { prev in
                 prev.authorityKey != authority
@@ -3699,6 +3732,10 @@ public final class MachineStore {
             if !supportsTerminal || identityChanged {
                 let machineID = machines[index].id
                 retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+            }
+            if !supportsNativeImages || identityChanged {
+                let machineID = machines[index].id
+                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             }
             helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
                 generation: generation,
@@ -3753,7 +3790,9 @@ public final class MachineStore {
             let activeOrigin = machines[index].endpoint.id == parent.id
             let machineID = machines[index].id
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
-            for key in Set(terminalViews.keys).union(abandonedTerminalOpenRequestIDs.keys) where key.machineID == machineID {
+            for key in Set(terminalViews.keys)
+                .union(abandonedTerminalOpenRequestIDs.keys)
+                .union(imageAttachmentRuntimes.keys) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -3777,6 +3816,7 @@ public final class MachineStore {
                 let currentBinding = attachedBinding(of: machines[index], sessionID: key.sessionID)
                 if currentBinding == nil || currentBinding != previousBinding {
                     retireTerminalViews { $0 == key }
+                    retireImageAttachments(where: { $0 == key }, sessionEnded: currentBinding == nil)
                 }
             }
             if endpoint != parent {
@@ -3784,6 +3824,9 @@ public final class MachineStore {
                 retireTerminalViews { key in
                     key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
                 }
+                retireImageAttachments(where: { key in
+                    key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
+                }, sessionEnded: true)
             }
             // Every route's own list is census for what it lists: in hub mode the hub lists no
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
@@ -3807,6 +3850,7 @@ public final class MachineStore {
                 })
                 if !retiredChildren.isEmpty {
                     retireTerminalViews { retiredChildren.contains($0) }
+                    retireImageAttachments(where: { retiredChildren.contains($0) }, sessionEnded: true)
                     for key in retiredChildren {
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
@@ -3953,6 +3997,7 @@ public final class MachineStore {
                     machines[index].questionConnectionGenerations.removeValue(forKey: questionEndpointID)
                 }
                 retireTerminalViews { $0 == killedKey }
+                retireImageAttachments(where: { $0 == killedKey }, sessionEnded: true)
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {
@@ -3976,6 +4021,7 @@ public final class MachineStore {
                 for groupID in outgoingByGroup.keys where groupID.sessionID == sessionID {
                     outgoingByGroup[groupID]?.receive(error, sessionID: sessionID, origin: origin)
                 }
+                receiveImageSendError(error, sessionID: sessionID, origin: origin)
             }
             // A hub announcing that it is closing is expected, not an error: the machine's own
             // offline row says what the person needs to know (#1603).

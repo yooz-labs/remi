@@ -295,11 +295,11 @@ private struct PreparedImageInstallation: @unchecked Sendable {
 
     @Test func ownedWSSBeginHonorsCancellationAndSocketReplacement() async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/delivery-source-fixture.ts")
+            .appendingPathComponent("Integration/image-staging-source-fixture.ts")
         let identity = ClientIdentity()
         let process = Process()
         let own = try Self.configureProcess(process, script: script,
-            arguments: ["image-tls", identity.publicIdentity.publicKey],
+            arguments: [identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"])
         let input = Pipe(), output = Pipe()
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
@@ -334,19 +334,21 @@ private struct PreparedImageInstallation: @unchecked Sendable {
             let ready = try #require(JSONSerialization.jsonObject(with: await Self.readLine(output.fileHandleForReading)) as? [String: Any])
             let port = try #require(ready["port"] as? Int)
             let sessionID = try #require(ready["sessionId"] as? String)
-            let bindingID = try #require(ready["imageBinding"] as? String)
+            let bindingID = try #require(ready["bindingId"] as? String)
             let publicKey = try #require(ready["publicKey"] as? String)
             let machineKey = try #require(Data(base64Encoded: publicKey))
             let ca = try OwnedRelayCA(path: #require(ready["certPath"] as? String))
             let session = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
             testSession = session
             let client = RemiConnection(configuration: .init(url: try #require(URL(string: "wss://127.0.0.1:\(port)/ws")),
-                clientVersion: "owned", clientId: "owned", expectedServerPublicKey: publicKey), identity: identity,
-                stateHandler: { _ in }, eventHandler: { _ in })
+                clientVersion: "owned", clientId: "owned", expectedServerPublicKey: publicKey, secureTransport: true),
+                identity: identity, stateHandler: { _ in }, eventHandler: { _ in })
             connection = client
             try await client.useOwnedTestSession(session)
             try await client.enableOwnedImageFixture()
             await client.start()
+            let armed = try await Self.sendControl("refuse-begin\n", writer: writer, reader: reader)
+            #expect(armed["refuseBegin"] as? Bool == true)
             let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: "2026-10-31T00:00:00.000Z", sessionId: sessionID)
             let binding = AttachedBinding(harness: .claude, harnessSessionId: bindingID)
             let payload = Data([1, 2, 3])
@@ -370,7 +372,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
             #expect(cancelledTicket.retire() == .noEffect)
             await cancelGate.release()
             #expect(await cancelled.value == .notInvoked)
-            #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
+            #expect(try await stats(writer: writer, reader: reader)["begins"] as? Int == 0)
 
             let replaceGate = OwnedImageSendGate()
             try await client.ownedSetImageBeforeSend { try await replaceGate.hold() }
@@ -385,7 +387,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
             }
             await replaceGate.release()
             #expect(await stale.value == .notInvoked)
-            #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
+            #expect(try await stats(writer: writer, reader: reader)["begins"] as? Int == 0)
             try await client.ownedSetImageBeforeSend(nil)
 
             // Cancellation after the durable partial boundary and before socket entry: nothing
@@ -405,7 +407,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
                 await sending.value
                 #expect(transfer.state == .notInvokedCleanupPending)
                 try await client.ownedSetImageBeforeSend(nil)
-                #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 0)
+                #expect(try await stats(writer: writer, reader: reader)["begins"] as? Int == 0)
             }
 
             // Real source server, real WSS and the composed storage owner; only a begin frame
@@ -426,8 +428,8 @@ private struct PreparedImageInstallation: @unchecked Sendable {
                 await sending.value
                 #expect(transfer.state == .refused(.unavailable, remoteCleanupUnconfirmed: true))
                 await transfer.begin() // Refusal is never automatically replayed.
-                try await until { try await stats(writer: writer, reader: reader)["images"] as? Int == 1 }
-                #expect(try await stats(writer: writer, reader: reader)["images"] as? Int == 1)
+                try await until { try await stats(writer: writer, reader: reader)["begins"] as? Int == 1 }
+                #expect(try await stats(writer: writer, reader: reader)["begins"] as? Int == 1)
                 #expect(installation.journal.snapshot.records.first?.exposure == .partialPossible)
             }
             await stop()
@@ -437,9 +439,9 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         }
     }
 
-    /// The production boundary: a signed wss:// daemon that advertises both image capabilities
-    /// on a secure profile, with no owned fixture enabled, still yields no image authority, so a
-    /// transfer is unavailable and no image frame reaches the daemon.
+    /// The production boundary: a signed wss:// daemon that advertises only `image_staging` and
+    /// `image_insertion` without echoing `native_image_ingress` yields no image authority, so a
+    /// native transfer is unavailable and no image frame reaches the daemon (#1313).
     @Test func signedSecureDaemonWithImageCapabilitiesGetsNoAuthorityWithoutTheFixture() async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")

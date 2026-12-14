@@ -26,8 +26,13 @@ struct SessionScreen: View {
     let onViewStateChange: (RemiSessionViewState) -> Void
     /// The terminal and files panes a machine offers (#1639); chat only by default.
     let panes: SessionPanes
+    /// Direct Claude image attachment state and actions for this session (#1313).
+    let imageAttachment: SessionImageAttachment?
 
     @State private var pane: PhoneSessionPane
+    @State private var presentingPhotoPicker = false
+    @State private var presentingFilePicker = false
+    @State private var localImagePickerError: String?
     @State private var draft: String
     @State private var selectedViewID: String
     @State private var composerDismissRequest = 0
@@ -69,9 +74,11 @@ struct SessionScreen: View {
         restoredState: RemiSessionViewState = RemiSessionViewState(),
         onViewStateChange: @escaping (RemiSessionViewState) -> Void = { _ in },
         panes: SessionPanes = .chatOnly,
-        initialPane: PhoneSessionPane = .chat
+        initialPane: PhoneSessionPane = .chat,
+        imageAttachment: SessionImageAttachment? = nil
     ) {
         self.panes = panes
+        self.imageAttachment = imageAttachment
         _pane = State(initialValue: panes.availability.state(for: initialPane).isAvailable ? initialPane : .chat)
         self.session = session
         self.transcript = transcript
@@ -320,8 +327,15 @@ struct SessionScreen: View {
             state: interactionState,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
+            imageAttachment: imageAttachmentActions,
             onSend: onSend,
             onInterrupt: nil
+        )
+        .phoneImageAttachmentPickers(
+            attachment: imageAttachment,
+            presentingPhotoPicker: $presentingPhotoPicker,
+            presentingFilePicker: $presentingFilePicker,
+            localErrorMessage: $localImagePickerError
         )
         .environment(\.remiComposerDismissRequest, composerDismissRequest)
         .navigationTitle(session.displayTitle)
@@ -508,6 +522,34 @@ struct SessionScreen: View {
             selectedViewID: selectedViewID,
             hasWaitingQuestions: !questions.isEmpty
         )
+    }
+
+    private var imageAttachmentActions: RemiImageAttachmentActions? {
+        guard let attachment = imageAttachment else { return nil }
+        return RemiImageAttachmentActions(
+            state: attachment.state,
+            unavailableReason: attachment.unavailableReason,
+            canSendImageOnly: attachment.canSendImageOnly,
+            onChoosePhoto: { presentingPhotoPicker = true },
+            onChooseFile: { presentingFilePicker = true },
+            onPasteImage: { handlePasteImage(attachment) },
+            onCancel: { Task { await attachment.onCancel() } },
+            onAddToDraft: { Task { await attachment.onAddToDraft() } },
+            onClearStatus: { confirmed in Task { await attachment.onClearStatus(confirmed) } }
+        )
+    }
+
+    private func handlePasteImage(_ attachment: SessionImageAttachment) {
+        guard attachment.unavailableReason == nil else {
+            localImagePickerError = attachment.unavailableReason
+            return
+        }
+        switch PhoneImageAttachmentPickerModifier.readPasteboardImage() {
+        case .image(let data, let type):
+            Task { await attachment.onStageData(data, type) }
+        case .unavailable(let message):
+            localImagePickerError = message
+        }
     }
 
     private var searchQueryBinding: Binding<String> {
