@@ -12,12 +12,11 @@
  * Swift's `Decodable` structs require produces no failure anywhere the
  * macOS app can see, it just stops seeing that frame.
  *
- * The macOS CI workflow (.github/workflows/macos-app.yml) is path-filtered
- * to `packages/macos/**` — a change to `packages/shared/src/protocol.ts`
- * alone does not trigger it, so the Swift decode tests
- * (packages/macos/RemiTests/HubFixtureConformanceTests.swift) never even
- * run against that change. THIS test is what actually catches the break,
- * on the CI path that runs for every `protocol.ts`/fixture change.
+ * The macOS CI workflow (.github/workflows/macos-app.yml) runs only on
+ * manual dispatch, so its Swift decode tests
+ * (packages/macos/RemiTests/HubFixtureConformanceTests.swift) do not run on
+ * PRs. This test catches contract breaks on the CI path for protocol and
+ * fixture changes.
  *
  * The required-field lists below were read directly off
  * packages/macos/Remi/HubProtocol.swift (line numbers cited per field) when

@@ -29,7 +29,7 @@ CI_BUN_DIAGNOSTIC_INPUTS = (
 )
 CI_BUN_DIAGNOSTIC_CALLERS = {
     ".github/workflows/ci.yml": ("100644", "0e73aeb9b57b0645311076f5a7743bd4e149364f"),
-    ".github/scripts/workflow-scope.py": ("100644", "8b6b63d472069400bbae9c2688d50be4eb9e5c60"),
+    ".github/scripts/workflow-scope.py": ("100644", "203beca89e13e3f84875141d014986fa85bdb42e"),
     ".github/scripts/workflow-contracts.json": ("100644", "a5e4607e38aa3d6dc0d89723771426b91a62d262"),
     "packages/daemon/tests/ci-coverage-threshold.test.ts": (
         "100644", "0187211bf0bbcd35937b7fe9d57cfebbba551a78",

@@ -3,7 +3,7 @@
 #
 # Wraps `xcodegen generate` with one portability fix: xcodegen run under a
 # new Xcode emits objectVersion 77 (Xcode 16.3+-only format), which older
-# xcodebuilds (e.g. the macos-14 CI runner) refuse to open. The project uses
+# xcodebuilds refuse to open. The project uses
 # no 77-only constructs, so pinning the version down keeps it readable
 # everywhere. Always regenerate through this script, not bare xcodegen.
 set -euo pipefail

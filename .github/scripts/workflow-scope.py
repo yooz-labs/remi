@@ -106,8 +106,7 @@ def load(text):
 def execution(value, path):
     result = copy.deepcopy(value)
     scoped = {"ci.yml": {"lint": "lint", "typecheck": "typecheck", "test": "test"},
-              "relay-r7.yml": {"local-relay": "relay"},
-              "macos-app.yml": {"build-test": "macos"}}.get(Path(path).name, {})
+              "relay-r7.yml": {"local-relay": "relay"}}.get(Path(path).name, {})
     if scoped:
         for key in ("name", "on", "concurrency"):
             result.pop(key, None)
@@ -140,7 +139,7 @@ def changed_gates(path, before, after):
     left, right = execution(load(before), path), execution(load(after), path)
     if left == right:
         return set()
-    if Path(path).name not in {"ci.yml", "relay-r7.yml", "macos-app.yml"}:
+    if Path(path).name not in {"ci.yml", "relay-r7.yml"}:
         return {"lint", "root", "notices", "test"}
     if {key: value for key, value in left.items() if key != "jobs"} != {
             key: value for key, value in right.items() if key != "jobs"}:
@@ -166,8 +165,6 @@ def changed_gates(path, before, after):
             else:
                 selected.update(("lint", "root", "notices", "test"))
         return selected
-    if path.endswith("macos-app.yml"):
-        return {"macos"}
     return {"lint", "root", "notices", "test"}
 
 
@@ -182,10 +179,11 @@ def validate():
     assert ci["on"] == {"push": {"branches": ["main"]}, "pull_request": {"branches": ["main", "develop"]}}
     assert relay["on"] == {"workflow_dispatch": "", "pull_request": {"branches": ["main", "develop"]}}
     mac = workflows["macos-app.yml"]
-    assert mac["on"] == {"pull_request": {"paths": ["packages/macos/**",
-        "packages/web/src/lib/native-*.ts", "packages/web/tests/browser/*native-provider-harness.ts",
-        "scripts/stage-macos-web.sh", ".github/workflows/macos-app.yml"]}}
-    for workflow in (ci, relay, mac):
+    assert mac["on"] == {"workflow_dispatch": ""}
+    assert mac["jobs"]["build-test"]["runs-on"] == "macos-latest"
+    assert set(mac["jobs"]) == {"build-test"}
+    assert "needs" not in mac["jobs"]["build-test"]
+    for workflow in (ci, relay):
         assert workflow["concurrency"] == {
             "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
@@ -200,8 +198,7 @@ def validate():
     assert ci["jobs"]["sync-develop"]["needs"] == ["auto-release"]
     assert ci["jobs"]["sync-develop"]["if"] == "needs.auto-release.outputs.released == 'true'"
     for workflow, job_name, flag in ((ci, "lint", "lint"), (ci, "typecheck", "typecheck"),
-                                    (relay, "local-relay", "relay"),
-                                    (workflows["macos-app.yml"], "build-test", "macos")):
+                                    (relay, "local-relay", "relay")):
         job = workflow["jobs"][job_name]
         assert job["needs"] == ["scope"] and job["if"] == "${{ !cancelled() }}"
         assert job["steps"][0] == FAIL_SCOPE
