@@ -225,6 +225,8 @@ export function partitionTests(files: string[]): string[][] {
   requireValue(files.length > 1 && new Set(files).size === files.length, 'Invalid test partition');
   const rest = files.filter((file) => file !== TARGET);
   const daemon = rest.filter((file) => file.startsWith('packages/daemon/'));
+  const other = rest.filter((file) => !file.startsWith('packages/daemon/'));
+  requireValue(daemon.length >= 3 && other.length > 0, 'Invalid test partition');
   const lanes: string[][] = [[], [], []];
   const totals = [0, 0, 0];
   daemon.sort((a, b) => (DAEMON_SECONDS[b] ?? 1) - (DAEMON_SECONDS[a] ?? 1) || compare(a, b));
@@ -234,11 +236,7 @@ export function partitionTests(files: string[]): string[][] {
     totals[index] = (totals[index] ?? 0) + (DAEMON_SECONDS[file] ?? 1);
   }
   for (const lane of lanes) lane.sort(compare);
-  return [
-    [TARGET],
-    ...lanes,
-    rest.filter((file) => !file.startsWith('packages/daemon/')).sort(compare),
-  ];
+  return [[TARGET], ...lanes, other.sort(compare)];
 }
 
 /** Git is source identity evidence only. Discovery above includes untracked tests too. */
@@ -638,8 +636,7 @@ export async function runSuite(
       const result = await runChild(argv, {
         ...streams,
         timeoutMs: deadline,
-        captureLoggingStages:
-          index === 1 && lane.includes('packages/daemon/tests/cli/log-file.test.ts'),
+        captureLoggingStages: lane.includes('packages/daemon/tests/cli/log-file.test.ts'),
         env: { ...process.env, HOME: home, CI_TEST_OWNER_TOKEN: token },
         cwd: root,
       });
@@ -842,15 +839,20 @@ export function aggregateWorkers(
   unlinkSync(temporary);
 }
 
+export function parseWorkerArgs(args: string[]): number | 'aggregate' | undefined {
+  requireValue(
+    args.length <= 1 &&
+      (args.length === 0 || /^--worker=[0-4]$/.test(args[0] ?? '') || args[0] === '--aggregate'),
+    'Unsupported test controller command',
+  );
+  if (args[0] === '--aggregate') return 'aggregate';
+  return args[0] === undefined ? undefined : Number(args[0].slice('--worker='.length));
+}
+
 if (import.meta.main) {
   try {
-    const args = process.argv.slice(2);
-    requireValue(
-      args.length <= 1 &&
-        (args.length === 0 || /^--worker=[0-4]$/.test(args[0] ?? '') || args[0] === '--aggregate'),
-      'Unsupported test controller command',
-    );
-    if (args[0] === '--aggregate')
+    const worker = parseWorkerArgs(process.argv.slice(2));
+    if (worker === 'aggregate')
       aggregateWorkers(
         realpathSync(process.cwd()),
         path.resolve('coverage/test-workers'),
@@ -864,7 +866,7 @@ if (import.meta.main) {
         path.resolve('coverage/test-lanes'),
         path.resolve('test-output.txt'),
         {},
-        args[0] === undefined ? undefined : Number(args[0].slice('--worker='.length)),
+        worker,
       );
   } catch (error) {
     console.error(error);

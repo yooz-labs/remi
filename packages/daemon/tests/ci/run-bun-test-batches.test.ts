@@ -21,6 +21,7 @@ import {
   discoverTests,
   laneDeadlineMs,
   parseCases,
+  parseWorkerArgs,
   partitionTests,
   prepareSuite,
   runSuite,
@@ -141,9 +142,30 @@ test('partition covers every file once and places new daemon files deterministic
     [TARGET],
     [TARGET, TARGET],
     ['other.test.ts'],
+    [TARGET, 'packages/daemon/a.test.ts', 'packages/daemon/b.test.ts', 'other.test.ts'],
+    [TARGET, ...complete.slice(1, 4)],
     [...complete, complete[1] as string],
   ])
     expect(() => partitionTests(files)).toThrow();
+});
+
+test('partition uses measured durations before assigning new daemon files', () => {
+  const slow = 'packages/daemon/tests/tunnel/browser-link-service.test.ts';
+  const medium = 'packages/daemon/tests/integration/file-download-cli.test.ts';
+  const fast = 'packages/daemon/tests/authority-nonblocking.test.ts';
+  const added = 'packages/daemon/tests/new.test.ts';
+  const files = [TARGET, fast, added, medium, slow, 'other.test.ts'];
+  const lanes = partitionTests(files);
+  expect(lanes).toEqual([[TARGET], [slow], [medium], [fast, added], ['other.test.ts']]);
+  expect(partitionTests([...files].reverse())).toEqual(lanes);
+});
+
+test('worker arguments accept all five lanes and reject unsupported commands', () => {
+  expect(parseWorkerArgs([])).toBeUndefined();
+  expect(parseWorkerArgs(['--aggregate'])).toBe('aggregate');
+  for (const index of [0, 1, 2, 3, 4]) expect(parseWorkerArgs([`--worker=${index}`])).toBe(index);
+  for (const args of [['--worker=5'], ['--worker=-1'], ['--worker=3', '--aggregate']])
+    expect(() => parseWorkerArgs(args)).toThrow('Unsupported test controller command');
 });
 
 test('lane budgets retain the controller ceiling and reserved cleanup at every boundary', () => {
@@ -647,7 +669,8 @@ test('actual checkout public-template inputs and partition retain the production
   expect(prepared.files).toContain(TARGET);
   expect(prepared.before['.env.example']?.sha256).toMatch(/^[0-9a-f]{64}$/);
   expect(prepared.lanes[0]).toEqual([TARGET]);
-  expect(prepared.lanes.slice(1).flat().length + 1).toBe(prepared.files.length);
+  expect(prepared.lanes).toHaveLength(5);
+  expect(prepared.lanes.flat().sort()).toEqual([...prepared.files].sort());
 });
 
 test('only a tracked canonical root public example is readable; real/nested/untracked env paths refuse', () => {

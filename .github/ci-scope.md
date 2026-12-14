@@ -3,7 +3,7 @@
 CI starts on PRs to develop/main. Relay R7 runs nightly against develop, on manual dispatch, and when the `relay-soak` label is applied to a PR (#1900).
 The schedule takes effect when this workflow reaches default branch `main` and checks out `develop`.
 The label forces the full relay controls and soak; remove and reapply it for a later PR head.
-Fast relay tests remain in CI Test worker 2 when tests are selected. A shared Python classifier
+Fast relay tests remain in CI Test worker 4 when tests are selected. A shared Python classifier
 reads the complete merge-base-to-head git diff, with deleted paths and both sides
 of renames. The existing check names remain present: unrelated steps report a
 successful scoped skip. A successful classifier selects full gates for missing history/event data or
