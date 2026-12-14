@@ -11,6 +11,8 @@ const darwin = process.platform === 'darwin';
 // descriptors out of any agent or status-line child spawned during a transaction.
 const closeOnExec = darwin ? 0x01000000 : 0x00080000;
 function openNative() {
+  const directoryOpen = { args: [FFIType.i32], returns: FFIType.ptr } as const;
+  const directoryRead = { args: [FFIType.ptr], returns: FFIType.ptr } as const;
   const symbols = {
     openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     mkdirat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
@@ -21,8 +23,10 @@ function openNative() {
     },
     unlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
     flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-    fdopendir: { args: [FFIType.i32], returns: FFIType.ptr },
-    readdir: { args: [FFIType.ptr], returns: FFIType.ptr },
+    // Intel macOS needs the explicit inode64 symbols for the modern dirent layout.
+    ...(darwin && process.arch === 'x64'
+      ? { fdopendir$INODE64: directoryOpen, readdir$INODE64: directoryRead }
+      : { fdopendir: directoryOpen, readdir: directoryRead }),
     closedir: { args: [FFIType.ptr], returns: FFIType.i32 },
     memset: { args: [FFIType.ptr, FFIType.i32, FFIType.u64], returns: FFIType.ptr },
     readlinkat: {
@@ -119,11 +123,11 @@ function openUsageHome(home: string): number | undefined {
   }
 }
 
-export function openPrivateUsageHome(home: string): number | undefined {
+export function openUsageSweepHome(home: string): number | undefined {
   const fd = openUsageHome(home);
   if (fd === undefined) return;
   try {
-    verifyDirectory(fd, true);
+    verifyDirectory(fd, false);
     return fd;
   } catch (error) {
     fs.closeSync(fd);
@@ -229,9 +233,12 @@ export function renameUsageEntry(parent: number, source: string, destination: st
 export function* usageDirectoryEntries(fd: number): Generator<string, void> {
   const dot = name('.');
   const symbols = native().symbols;
+  const openDirectory =
+    'fdopendir$INODE64' in symbols ? symbols.fdopendir$INODE64 : symbols.fdopendir;
+  const readDirectory = 'readdir$INODE64' in symbols ? symbols.readdir$INODE64 : symbols.readdir;
   const duplicate = symbols.openat(fd, ptr(dot), dirFlags | closeOnExec, 0);
   if (duplicate < 0) throw new Error('Usage storage unavailable');
-  const directory = symbols.fdopendir(duplicate);
+  const directory = openDirectory(duplicate);
   if (!directory) {
     fs.closeSync(duplicate);
     throw new Error('Usage storage unavailable');
@@ -240,12 +247,12 @@ export function* usageDirectoryEntries(fd: number): Generator<string, void> {
   try {
     for (;;) {
       symbols.memset(errnoAddress, 0, 4);
-      const entry = symbols.readdir(directory);
+      const entry = readDirectory(directory);
       if (!entry) {
         if (read.i32(errnoAddress) !== 0) throw new Error('Usage directory scan failed');
         return;
       }
-      // Darwin dirent.d_name follows d_type at offset 21. Linux uses offset 19.
+      // Darwin's inode64 dirent uses offset 21 for d_name. Linux uses offset 19.
       const start = darwin ? 21 : 19;
       let value = '';
       for (let i = 0; i < 256; i++) {

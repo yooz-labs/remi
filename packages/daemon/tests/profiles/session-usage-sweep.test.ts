@@ -175,8 +175,9 @@ test('publishes a complete marker, fences replacement, disposes, and rolls back 
   expect(fs.existsSync(path.dirname(sessions))).toBe(false);
 });
 
-test('real hub boot retains a freshly SIGKILLed owner, then reaps it after every grace clock ages', async () => {
+test('hub boot on a 0755 Remi home retains a fresh crash, then reaps it after every grace clock ages', async () => {
   const { home, sessions, old } = fixture();
+  fs.chmodSync(home, 0o755);
   const id = randomUUID();
   const directory = path.join(sessions, id);
   const pid = await killOwner(home, id);
@@ -373,10 +374,17 @@ test('preserves malformed records, links, unexpected trees, and profile-level da
   fs.mkdirSync(path.dirname(snapshot), { recursive: true, mode: 0o700 });
   fs.writeFileSync(snapshot, 'keep', { mode: 0o600 });
 
-  fs.chmodSync(home, 0o755);
-  expect(sweep(home)).toHaveLength(1);
-  expect(fs.existsSync(good)).toBe(true);
-  fs.chmodSync(home, 0o700);
+  for (const [directory, mode] of [
+    [home, 0o777],
+    [home, 0o775],
+    [usageRoot, 0o755],
+    [sessions, 0o755],
+  ] as const) {
+    fs.chmodSync(directory, mode);
+    expect(sweep(home)).toHaveLength(1);
+    expect(fs.existsSync(good)).toBe(true);
+    fs.chmodSync(directory, 0o700);
+  }
   expect(sweep(home)).toHaveLength(1);
   expect(fs.existsSync(good)).toBe(false);
   for (const entry of [
@@ -396,6 +404,7 @@ test('preserves malformed records, links, unexpected trees, and profile-level da
   for (const owner of refreshOwners) {
     expect(mailboxes.candidate(owner.sessionId, owner.harness)).toEqual({ owner, activity });
     expect(mailboxes.consume(owner)?.owner).toEqual(owner);
+    expect(fs.existsSync(path.join(sessions, `.lock-${owner.sessionId}`))).toBe(false);
   }
   for (const file of [sentinel, key, snapshot]) expect(fs.readFileSync(file, 'utf8')).toBe('keep');
   const outsideSessions = path.join(outside, 'sessions');

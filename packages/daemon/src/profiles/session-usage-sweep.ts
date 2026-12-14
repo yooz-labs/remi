@@ -3,8 +3,8 @@ import * as fs from 'node:fs';
 import { isAuthorityEpoch } from '../storage/authority-epoch.ts';
 import { decodeUsageOwner, isUsagePid, usageSessionId } from './session-usage.ts';
 import {
-  openPrivateUsageHome,
   openUsageChild,
+  openUsageSweepHome,
   readUsageFileDetails,
   retireUsageDirectory,
   usageChildMatches,
@@ -129,7 +129,7 @@ function* sweep(homePath: string, report: (message: string) => void): Generator<
   const descriptors: number[] = [];
   let failures = 0;
   try {
-    const home = openPrivateUsageHome(homePath);
+    const home = openUsageSweepHome(homePath);
     if (home === undefined) return;
     descriptors.push(home);
     const root = openUsageChild(home, 'profile-usage', false);
@@ -164,7 +164,8 @@ function* sweep(homePath: string, report: (message: string) => void): Generator<
                   : entry;
                 retireUsageDirectory(sessions, entry, directory, destination);
               },
-              { nonblocking: true },
+              // Claude creates its lock before publishing a bare UUID directory.
+              { nonblocking: true, existing: canonical },
             ),
           );
         } catch {
