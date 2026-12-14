@@ -830,6 +830,20 @@ const variants: Record<
         REQUEST_ID,
       ),
   },
+  session_list_response_chat_acceptance: {
+    type: 'session_list_response',
+    build: () => {
+      const { wsPort: _port, daemonHost: _host, ...relaySession } = FIXED_DISCOVERABLE_SESSION;
+      return createSessionListResponse(
+        [
+          { ...relaySession, chatAcceptance: true },
+          { ...relaySession, sessionId: 'hookless-claude' },
+          { ...relaySession, sessionId: 'explicitly-unsupported', chatAcceptance: false },
+        ],
+        REQUEST_ID,
+      );
+    },
+  },
   ...Object.fromEntries(
     [
       'refreshed',
