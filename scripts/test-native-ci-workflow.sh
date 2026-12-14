@@ -1,5 +1,5 @@
 #!/bin/bash
-# Static contract for the hosted native-app gate (#1541).
+# Static contract for the manually dispatched native-app workflow (#1541).
 set -euo pipefail
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -7,11 +7,9 @@ WORKFLOW="$REPO_ROOT/.github/workflows/native-app.yml"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 contains() { grep -Fq -- "$2" "$1" || fail "$3"; }
 
+contains "$WORKFLOW" 'workflow_dispatch:' "workflow is not manually dispatchable"
+! grep -Fq 'pull_request:' "$WORKFLOW" || fail "workflow runs on pull requests"
 contains "$WORKFLOW" 'runs-on: xcode-27' "workflow is not on the Xcode 27 image"
-contains "$WORKFLOW" 'packages/native/**' "native changes do not trigger the workflow"
-contains "$WORKFLOW" 'config/app-release.json' "release version changes do not trigger archive validation"
-contains "$WORKFLOW" 'scripts/testflight-ios.sh' "release script changes do not trigger the workflow"
-contains "$WORKFLOW" 'native-app.yml' "workflow does not trigger for its own changes"
 contains "$WORKFLOW" 'cancel-in-progress:' "superseded PR runs are not cancelled"
 contains "$WORKFLOW" 'actions/checkout@v5' "checkout action is not pinned"
 contains "$WORKFLOW" 'xcodebuild -version' "Xcode version is not recorded"

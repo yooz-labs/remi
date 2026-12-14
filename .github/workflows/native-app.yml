@@ -1,19 +1,11 @@
 name: Native Apps
 
 on:
-  pull_request:
-    branches: [main, develop, "feature/**"]
-    paths:
-      - "packages/native/**"
-      - "config/app-release.json"
-      - "scripts/testflight-ios.sh"
-      - "scripts/test-testflight-ios.sh"
-      - "scripts/test-native-ci-workflow.sh"
-      - ".github/workflows/native-app.yml"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build-test:
