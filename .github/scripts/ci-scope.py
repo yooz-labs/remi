@@ -131,6 +131,7 @@ ISOLATED_TEST_RUNNERS = {
     "packages/daemon/tests/unset-remi-home.ts": "5183f291018ec6e71d63708c35edcaddc926eb09",
     "packages/signaling/tests/e2e/harness.ts": "df152a92fd95d8dcfd5176e79c3110aa7b500628",
     "packages/signaling/tests/e2e/test-entry.ts": "be546df77024a1e7e3a32023ac53e5175627f526",
+    "scripts/ci/run-bun-test-batches.ts": "afe69bbad121c75df738ca7d2bbfb80b7f6ea317",
     "tests/integration/relay-r7-portability.test.ts": "8a72829ad961a187d6af82d3976dd3cee8e9e2ef",
 }
 # The reviewed #1623 harness adds two execution inputs; historical harnesses do not import them.
@@ -1287,6 +1288,12 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 for node in nodes:
                     expected = [f"{ref}:{path}:{line}:{text}" for path, line, text in occurrences
                                 if Path(node).stem in text and path != node]
+                    runner = "scripts/ci/run-bun-test-batches.ts"
+                    if tree.get(runner) == ("100644", ISOLATED_TEST_RUNNERS[runner]):
+                        runner_text = git("show", f"{ref}:{runner}").decode("utf-8", "strict")
+                        expected.extend(f"{ref}:{runner}:{line}:{text}"
+                                        for line, text in enumerate(runner_text.splitlines(), 1)
+                                        if Path(node).stem in text)
                     scan = subprocess.run(
                         ["git", "grep", "-n", "-F", "--no-textconv", "-e", Path(node).stem, ref, "--",
                          *surfaces, *roots, f":(exclude){node}",
