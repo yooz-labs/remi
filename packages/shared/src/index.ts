@@ -356,6 +356,7 @@ export {
 export type { HubSupport, HubSupportAck } from './protocol-version.ts';
 export {
   CHAT_ACCEPTANCE_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
   hubSupport,
   PROTOCOL_CAPABILITIES,
@@ -380,6 +381,10 @@ export {
   isImageStagingCandidate,
   isImageInsertionCandidate,
   isStructuredChatCandidate,
+  extractImageStagingRefusalCorrelation,
+  extractImageInsertionRefusalCorrelation,
+  type BoundedImageStagingRefusalCorrelation,
+  type BoundedImageInsertionRefusalCorrelation,
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.

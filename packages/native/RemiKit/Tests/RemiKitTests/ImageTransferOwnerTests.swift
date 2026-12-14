@@ -56,15 +56,8 @@ private struct PreparedTransferFixture: @unchecked Sendable {
                         throw POSIXError(.EIO)
                     }
                     defer { close(parentFD); close(rootFD) }
-                    let system = NativeKeychainOperations.system
-                    func redirected(_ input: CFDictionary) -> CFDictionary {
-                        var values = input as! [String: Any]
-                        values.removeValue(forKey: kSecAttrAccessGroup as String)
-                        values.removeValue(forKey: kSecUseDataProtectionKeychain as String)
-                        return values as CFDictionary
-                    }
-                    let operations = NativeKeychainOperations(copyMatching: { system.copyMatching(redirected($0), $1) },
-                        add: { system.add(redirected($0), $1) }, update: { system.update(redirected($0), $1) })
+                    let backend = TestImageKeychainBackend()
+                    let operations = backend.operations
                     let lease = try ImageDirectoryLease(parent: parentFD, rootName: "images", directory: rootFD)
                     let keys = ImageInstallationKeyStore(lease: lease, accessGroup: "owned", service: service,
                                                          account: account, operations: operations)

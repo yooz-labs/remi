@@ -4,8 +4,8 @@ import Foundation
 /// A narrow snapshot-creation step. The caller must hold the one installation lease, open
 /// the selected file without following links while provider access is valid, and later verify
 /// media and perform descriptor-confined cleanup. This does not authorize a network effect.
-/// iOS is deliberately unavailable until complete file protection and a backup-exclusion
-/// request are verified before any snapshot bytes are written. Exclusion is not a guarantee.
+/// On iOS, complete file protection and backup exclusion are applied and verified before any
+/// snapshot bytes are written; exclusion is advisory for app-managed copies only.
 final class ImageSnapshotOwner {
     enum Failure: Error, Equatable { case unavailable, unsupportedProtection, invalidReservation, sourceChanged }
 
@@ -25,9 +25,6 @@ final class ImageSnapshotOwner {
     /// immutability against a same-authority writer that restores metadata. Invoke it off the UI
     /// executor after route admission.
     func captureSelectedFile(id: UUID, url: URL, cancelled: () -> Bool = { false }) throws -> ImageSnapshotCopy.Result {
-        #if os(iOS)
-        throw Failure.unsupportedProtection
-        #else
         let host = url.host ?? ""
         let path = url.path
         guard url.isFileURL, (host.isEmpty || WireGuards.same(host, "localhost")),
@@ -40,25 +37,31 @@ final class ImageSnapshotOwner {
         var info = stat()
         guard fstat(source, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size > 0, info.st_size <= ImageStagingLimits.imageBytes else { throw Failure.unavailable }
-        return try captureVerified(id: id, source: source, cancelled: cancelled) {
+        return try captureVerified(id: id, write: { destination in
+            try ImageSnapshotCopy.capture(source: source, destination: destination, cancelled: cancelled)
+        }) {
             var after = stat()
             guard fstat(source, &after) == 0, (after.st_mode & S_IFMT) == S_IFREG,
                   after.st_dev == info.st_dev, after.st_ino == info.st_ino, after.st_size == info.st_size,
                   after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
                   after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else { throw Failure.sourceChanged }
         }
-        #endif
     }
 
     func capture(id: UUID, source: Int32, cancelled: () -> Bool = { false }) throws -> ImageSnapshotCopy.Result {
-        try captureVerified(id: id, source: source, cancelled: cancelled, verifyAfterCopy: {})
+        try captureVerified(id: id, write: { destination in
+            try ImageSnapshotCopy.capture(source: source, destination: destination, cancelled: cancelled)
+        }, verifyAfterCopy: {})
     }
 
-    private func captureVerified(id: UUID, source: Int32, cancelled: () -> Bool,
+    func capture(id: UUID, data: Data, cancelled: () -> Bool = { false }) throws -> ImageSnapshotCopy.Result {
+        try captureVerified(id: id, write: { destination in
+            try ImageSnapshotCopy.capture(data: data, destination: destination, cancelled: cancelled)
+        }, verifyAfterCopy: {})
+    }
+
+    private func captureVerified(id: UUID, write: (Int32) throws -> ImageSnapshotCopy.Result,
                                  verifyAfterCopy: () throws -> Void) throws -> ImageSnapshotCopy.Result {
-        #if os(iOS)
-        throw Failure.unsupportedProtection
-        #else
         let name = "image-\(id.uuidString.lowercased())"
         return try lease.withVerifiedDirectory { directory in
             guard journal.holds(lease), !journal.retired, journal.snapshot.localSnapshotID == id,
@@ -77,6 +80,10 @@ final class ImageSnapshotOwner {
                           Self.sameEntry(directory: directory, name: name, descriptor: info), fsync(directory) == 0 else {
                         throw Failure.unavailable
                     }
+                    #if os(iOS)
+                    do { try ImageFileProtection.apply(lease: lease, directory: directory, name: name, descriptor: fd) }
+                    catch { throw Failure.unsupportedProtection }
+                    #endif
                     let device = UInt64(UInt32(bitPattern: info.st_dev))
                     let inode = UInt64(info.st_ino)
                     guard device > 0, inode > 0 else { throw Failure.unavailable }
@@ -93,24 +100,24 @@ final class ImageSnapshotOwner {
                     throw error
                 }
                 guard Self.sameEntry(directory: directory, name: name, descriptor: info) else { throw Failure.unavailable }
-                let result = try ImageSnapshotCopy.capture(source: source, destination: fd, cancelled: cancelled)
+                let result = try write(fd)
                 var after = stat()
                 guard fstat(fd, &after) == 0, Self.validFile(after), after.st_size == result.byteCount,
                       after.st_dev == info.st_dev, after.st_ino == info.st_ino,
                       Self.sameEntry(directory: directory, name: name, descriptor: after) else { throw Failure.unavailable }
+                #if os(iOS)
+                do { try ImageFileProtection.verify(lease: lease, directory: directory, name: name, descriptor: fd) }
+                catch { throw Failure.unsupportedProtection }
+                #endif
                 try verifyAfterCopy()
                 return result
             }
         }
-        #endif
     }
 
     /// Open only the registered private copy. Cleanup stays blocked until the reader closes;
     /// the SHA-256 of returned chunks must match before a complete effect can be sent.
     func openUploadReader(id: UUID, byteCount: Int, digest: Data) throws -> ImageSnapshotReader {
-        #if os(iOS)
-        throw Failure.unsupportedProtection
-        #else
         guard (1...ImageStagingLimits.imageBytes).contains(byteCount), digest.count == 32,
               journal.holds(lease) else { throw Failure.invalidReservation }
         let readClaim = try journal.claimSnapshotRead(id)
@@ -132,6 +139,10 @@ final class ImageSnapshotOwner {
                               Self.sameEntry(directory: current, name: name, descriptor: info) else {
                             throw Failure.unavailable
                         }
+                        #if os(iOS)
+                        do { try ImageFileProtection.verify(lease: lease, directory: current, name: name, descriptor: fd) }
+                        catch { throw Failure.unsupportedProtection }
+                        #endif
                     }
                 }
                 try verify()
@@ -145,35 +156,26 @@ final class ImageSnapshotOwner {
             readClaim.release()
             throw error
         }
-        #endif
     }
 
     /// Explicit local abandonment only. This never asserts remote deletion, and leaves an
     /// unknown or substituted entry untouched. The caller must serialize all use of this owner.
     func abandon(id: UUID, confirmed: Bool) throws {
-        #if os(iOS)
-        throw Failure.unsupportedProtection
-        #else
         try lease.withVerifiedDirectory { directory in
             guard journal.holds(lease) else { throw Failure.invalidReservation }
             try journal.requestLocalAbandonment(id, confirmed: confirmed)
             try removeOwnedSnapshot(id: id, directory: directory)
         }
-        #endif
     }
 
     /// The caller must first validate the staging result on its original authorized socket.
     /// This removes only the local copy; it makes no claim about host retention or deletion.
     func clearAfterStaging(id: UUID) throws {
-        #if os(iOS)
-        throw Failure.unsupportedProtection
-        #else
         try lease.withVerifiedDirectory { directory in
             guard journal.holds(lease) else { throw Failure.invalidReservation }
             try journal.requestStagedLocalCleanup(id)
             try removeOwnedSnapshot(id: id, directory: directory)
         }
-        #endif
     }
 
     private func removeOwnedSnapshot(id: UUID, directory: Int32) throws {

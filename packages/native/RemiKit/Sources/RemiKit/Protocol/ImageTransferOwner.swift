@@ -9,18 +9,20 @@ final class ImageTransferOwner {
     enum State: Equatable {
         case ready, beginning, unavailable, awaitingAcceptance, awaitingChunk(offset: Int, count: Int)
         case sendingChunk, awaitingChunkAck, readyForComplete, completing, awaitingResult
+        case cancelling
         case staged(expiry: String), stagedCleanupPending(expiry: String)
         case inserting(expiry: String), awaitingInsertion(expiry: String)
         /// The host reported a reference write; this does not prove Claude consumed the image.
         case inserted(expiry: String), insertedExpired(expiry: String)
         case insertionRefused(ImageInsertionRefusalCode, expiry: String), insertionUncertain(expiry: String)
         case refused(ImageUploadRefusalCode, remoteCleanupUnconfirmed: Bool)
-        case cancelled, notInvokedCleanupPending, uncertain
+        case expired, cancelled, notInvokedCleanupPending, uncertain
     }
 
+    let recordID: UUID
+    let totalByteLength: Int
     private let installation: ImageInstallationOwner
     private let connection: RemiConnection
-    private let recordID: UUID
     private let beginMessage: ImageUploadBegin
     private let machineKey: Data
     private var authority: ImageBeginAuthority?
@@ -39,6 +41,7 @@ final class ImageTransferOwner {
         self.installation = installation
         self.connection = connection
         self.recordID = recordID
+        self.totalByteLength = begin.byteLength
         self.beginMessage = begin
         self.machineKey = machineKey
     }
@@ -97,7 +100,14 @@ final class ImageTransferOwner {
     /// it sends nothing and cannot restore a lost connection or stale authority.
     func refresh() async {
         if case .awaitingInsertion = state { await refreshInsertion(); return }
-        guard state == .awaitingAcceptance || state == .awaitingChunkAck || state == .awaitingResult,
+        if case .inserted = state { await refreshInsertion(); return }
+        if case .staged = state {
+            if let authority, await connection.imageBeginProgress(authority: authority) == .expired {
+                state = .expired
+            }
+            return
+        }
+        guard state == .awaitingAcceptance || state == .awaitingChunkAck || state == .awaitingResult || state == .cancelling,
               let authority else { return }
         let previous = state
         let progress = await connection.imageBeginProgress(authority: authority)
@@ -114,6 +124,13 @@ final class ImageTransferOwner {
         case .waitingChunkAck: state = .awaitingChunkAck
         case .readyForComplete: state = .readyForComplete
         case .waitingResult: state = .awaitingResult
+        case .cancelling: state = .cancelling
+        case .cancelled:
+            reader?.close(); reader = nil
+            state = .cancelled
+        case .expired:
+            reader?.close(); reader = nil
+            state = .expired
         case .staged(let expiry):
             do {
                 try installation.journal.markStaged(recordID, expiry: expiry)
@@ -129,6 +146,87 @@ final class ImageTransferOwner {
             reader?.close(); reader = nil
             state = .uncertain
         }
+    }
+
+    /// Drives the full staging sequence (begin, one-in-flight chunks, complete) on the exact
+    /// original socket without busy-polling. Never inserts into draft or sends a turn.
+    func stage(onProgress: ((Int, Int) -> Void)? = nil) async {
+        await begin()
+        while true {
+            await refresh()
+            switch state {
+            case .awaitingChunk(let offset, _):
+                onProgress?(offset, totalByteLength)
+                await sendNextChunk()
+            case .readyForComplete:
+                onProgress?(totalByteLength, totalByteLength)
+                await complete()
+            case .awaitingAcceptance, .awaitingChunkAck, .awaitingResult:
+                guard let authority else { return }
+                await connection.waitForImageProgressChange(authority: authority, timeout: .milliseconds(250))
+            default:
+                return
+            }
+        }
+    }
+
+    /// Runs explicit Add to draft and waits for the correlated `image_insert_result` or
+    /// the flow's 15-second operation timeout (marking `.insertionUncertain` with zero replay).
+    func insertIntoDraft() async {
+        await addToDraft()
+        while case .awaitingInsertion = state {
+            guard let authority else { return }
+            await connection.waitForImageProgressChange(authority: authority, timeout: .milliseconds(250))
+            await refresh()
+        }
+    }
+
+    /// Cancels an active upload on the wire (`image_upload_cancel`) when already accepted,
+    /// waiting for confirmed `image_upload_cancel_result` or marking `.uncertain`.
+    func cancelUpload() async {
+        if state == .beginning {
+            cancel()
+            return
+        }
+        guard let authority else { cancel(); return }
+        if state == .awaitingAcceptance || state == .awaitingChunkAck || state == .readyForComplete ||
+            state == .awaitingResult || isAwaitingChunk {
+            reader?.close(); reader = nil
+            state = .cancelling
+            let operation = ImageEffectTicket()
+            ticket = operation
+            let sent = await connection.sendImageCancel(authority: authority, ticket: operation)
+            _ = operation.retire(); ticket = nil
+            guard state == .cancelling else { return }
+            if sent != .handedOff {
+                state = .uncertain
+                return
+            }
+            while state == .cancelling {
+                await connection.waitForImageProgressChange(authority: authority, timeout: .milliseconds(250))
+                await refresh()
+            }
+            return
+        }
+        cancel()
+    }
+
+    /// Closes open file readers and retires any in-flight effect on background/lock without replay.
+    func retireForLifecycle() {
+        reader?.close(); reader = nil
+        cancel()
+    }
+
+    /// Lightweight connection slot identifier (never retains `ImageInstallationOwner`) so the Store
+    /// can drop `ImageTransferOwner` synchronously while releasing the actor's operation slot.
+    var connectionSlot: (connection: RemiConnection, authority: ImageBeginAuthority)? {
+        guard let authority else { return nil }
+        return (connection, authority)
+    }
+
+    func releaseSettledConnectionSlot() async {
+        guard let authority else { return }
+        await connection.clearSettledImageOperation(authority: authority)
     }
 
     /// Separate explicit action; the journal records possible insertion before socket entry.
@@ -152,6 +250,13 @@ final class ImageTransferOwner {
     }
 
     private func refreshInsertion() async {
+        if case .inserted(let expiry) = state, let authority {
+            let progress = await connection.imageInsertionProgress(authority: authority)
+            if case .inserted(_, true) = progress {
+                state = .insertedExpired(expiry: expiry)
+            }
+            return
+        }
         guard case .awaitingInsertion(let expiry) = state, let authority else { return }
         let progress = await connection.imageInsertionProgress(authority: authority)
         guard state == .awaitingInsertion(expiry: expiry) else { return }
@@ -223,7 +328,7 @@ final class ImageTransferOwner {
         }
     }
 
-    /// Synchronous retirement prevents a queued begin from entering after cancellation.
+    /// Synchronous retirement prevents a queued begin or cancel from entering after cancellation/lifecycle.
     func cancel() {
         if state == .beginning, let ticket {
             // Before socket entry nothing was sent. Once the partial boundary is durable the
@@ -233,14 +338,24 @@ final class ImageTransferOwner {
             } else {
                 state = .uncertain
             }
+            self.ticket = nil
             reader?.close(); reader = nil
         } else if case .inserting(let expiry) = state, let ticket {
             _ = ticket.retire()
+            self.ticket = nil
             recordInsertionUncertainty(expiry: expiry)
         } else if case .awaitingInsertion(let expiry) = state {
             recordInsertionUncertainty(expiry: expiry)
         } else if (state == .sendingChunk || state == .completing), let ticket {
             _ = ticket.retire()
+            self.ticket = nil
+            reader?.close(); reader = nil
+            state = .uncertain
+        } else if state == .cancelling {
+            // Retire any queued cancel synchronously so it cannot enter the socket after
+            // background/lock; if it was already invoked, preserve uncertainty.
+            _ = ticket?.retire()
+            self.ticket = nil
             reader?.close(); reader = nil
             state = .uncertain
         } else if state == .awaitingAcceptance || state == .awaitingChunkAck || state == .readyForComplete ||

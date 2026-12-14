@@ -127,6 +127,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   boundedEscape,
@@ -1409,8 +1410,9 @@ try {
 const configAuth = remiConfig.auth.enabled;
 const authEnabled = cliAuth ?? configAuth !== false;
 const publicWsScheme = daemonTls ? 'wss' : 'ws';
-// Startup-only pane gate (#1641): SIGUSR1 config reload never toggles it mid-run.
+// Startup-only pane gates (#1641, #1313): SIGUSR1 config reload never toggles them mid-run.
 const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
+const nativeImagesEnabled = remiConfig.daemon.panes?.native_images === true;
 
 // ---------------------------------------------------------------------------
 // Config (merge: CLI flags > env vars > config file > built-in defaults)
@@ -1545,6 +1547,19 @@ const terminalViewService: { current?: TerminalViewService } = {};
 let browserSessionHost: BrowserLinkSessionHost | undefined;
 let fileDownloadSessionHost: FileDownloadSessionHost | undefined;
 const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
+const directConnectionFor = (id: UUID) => {
+  const adapter = registry.getAdapter('websocket');
+  return adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
+};
+const isNativeImageCaller = (id: UUID): boolean =>
+  directConnectionFor(id)?.requestsNativeImageIngress === true;
+const canServeNativeImageIngress = (id: UUID): boolean => {
+  if (!nativeImagesEnabled || serveMode || !authEnabled || harnessId !== 'claude') return false;
+  const connection = directConnectionFor(id);
+  if (!connection?.requestsNativeImageIngress || !connection.allowsNativeImageIngressTransport)
+    return false;
+  return Boolean(imageStagingService?.isAvailable(id) && imageInsertionCoordinator);
+};
 const capabilitiesForConnection = (
   id: UUID,
   options?: { terminalView?: boolean },
@@ -1556,9 +1571,16 @@ const capabilitiesForConnection = (
   ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
     ? ['terminal_view']
     : []),
-  ...(imageStagingService?.isAvailable(id)
-    ? [IMAGE_STAGING_CAPABILITY, ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : [])]
-    : []),
+  ...(isNativeImageCaller(id)
+    ? canServeNativeImageIngress(id)
+      ? [IMAGE_STAGING_CAPABILITY, IMAGE_INSERTION_CAPABILITY, NATIVE_IMAGE_INGRESS_CAPABILITY]
+      : []
+    : imageStagingService?.isAvailable(id)
+      ? [
+          IMAGE_STAGING_CAPABILITY,
+          ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
+        ]
+      : []),
   ...(structuredChatService?.isAvailable(id) ? [STRUCTURED_CHAT_CAPABILITY] : []),
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
@@ -3758,11 +3780,40 @@ let sharedEvents = {
       code: 'unavailable',
     });
   },
-  ...createImageInsertionHandlers({
-    service: () => imageStagingService,
-    coordinator: () => imageInsertionCoordinator,
-    send: sendToConnection,
-  }),
+  ...(() => {
+    const base = createImageInsertionHandlers({
+      service: () => imageStagingService,
+      coordinator: () => imageInsertionCoordinator,
+      send: sendToConnection,
+    });
+    return {
+      onImageInsert: async (
+        connectionId: UUID,
+        ingress: Exclude<
+          import('@remi/shared').ImageInsertionIngressResult,
+          { kind: 'uncorrelatable' }
+        >,
+      ) => {
+        if (isNativeImageCaller(connectionId) && !canServeNativeImageIngress(connectionId)) {
+          const correlation =
+            ingress.kind === 'request'
+              ? { requestId: ingress.request.id, sessionId: ingress.request.sessionId }
+              : ingress.correlation;
+          sendToConnection(connectionId, {
+            type: 'image_insert_result',
+            id: generateId(),
+            timestamp: now(),
+            requestId: correlation.requestId,
+            sessionId: correlation.sessionId,
+            outcome: 'refused',
+            code: 'unavailable',
+          });
+          return;
+        }
+        await base.onImageInsert(connectionId, ingress);
+      },
+    };
+  })(),
   onImageUpload: async (
     connectionId: UUID,
     ingress: Exclude<import('@remi/shared').ImageStagingIngressResult, { kind: 'uncorrelatable' }>,
@@ -3770,7 +3821,10 @@ let sharedEvents = {
     const deliver = (message: import('@remi/shared').ImageStagingMessage) => {
       sendToConnection(connectionId, message);
     };
-    if (imageStagingService) {
+    if (
+      imageStagingService &&
+      (!isNativeImageCaller(connectionId) || canServeNativeImageIngress(connectionId))
+    ) {
       if (ingress.kind === 'request')
         await imageStagingService.handle(connectionId, ingress.request, deliver);
       else imageStagingService.refuseMalformed(connectionId, ingress.correlation, deliver);
@@ -4111,6 +4165,8 @@ const websocketConfigFor = (port: number): Partial<WebSocketAdapterConfig> => ({
   authenticator,
   allowedOrigins: remiConfig.daemon.allowed_origins,
   capabilityToken: localCapabilityToken,
+  nativeImageIngressEnabled:
+    nativeImagesEnabled && !serveMode && authEnabled && harnessId === 'claude',
   ...(localRelayControl && { relayControl: localRelayControl }),
   ...(daemonTls && { tls: daemonTls, localControl: { home: REMI_DIR } }),
 });

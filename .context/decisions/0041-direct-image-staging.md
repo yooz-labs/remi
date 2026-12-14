@@ -1,6 +1,6 @@
 # ADR 0041: Direct image staging contract
 
-**Status:** accepted contract (#1170); direct implementation and review fixes validated, landing pending
+**Status:** accepted contract (#1170); direct host, web caller and gated signed-direct-WSS iOS/iPadOS native caller implemented (#1313); Mac UI (M1), relay (R2), OG-VIS and physical-device OG-DIRECT-IMAGE pending
 **Date:** 2026-10-11
 **Owner:** Yahya
 

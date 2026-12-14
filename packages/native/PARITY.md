@@ -32,6 +32,7 @@ native targets now, not planned behavior.
 | Window state restoration | No | Partial | Partial | Mac restores column layout and per-session unsent drafts per window with scene storage; machine and session selection already persisted. The Inbox view itself is not restored. |
 | Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | No | The iPhone/iPad screen has the pane, strict controller and monochrome grid (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`, UIKit background concealment) when startup `[daemon.panes].terminal_view = true` (default `false`); relay terminal, file downloads, PTY input and remote resize remain disabled, Mac wiring is not done, and `OG-VIS` / `OG-TRUST` remain pending. |
 | File download by path | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. Signed direct WSS transport shipped (#1862), while `file_download` remains off (`PaneTransportPolicy.current.directFileDownload == false` and daemon non-advertisement). There is no directory browsing in the protocol. Mac wiring is not done. |
+| Direct Claude image paste and attach (#1313) | Web direct staging and insertion | Built, gated direct WSS (OG-VIS and OG-DIRECT-IMAGE pending) | No | iPhone and iPad sessions support explicit PhotosPicker, Files picker and Pasteboard image input for signed direct WSS Claude children when startup `[daemon.panes].native_images = true` (default `false`) and the child echoes `native_image_ingress`, `image_staging` and `image_insertion`. Applies J12 normalization (HEIC to JPEG, bounded downscale to fit 10 MiB / 8,192 px / 32M pixels, location metadata removal), iOS `FileProtectionType.complete` and backup exclusion on app-managed copies, app-only Keychain witness (`WhenUnlockedThisDeviceOnly`), explicit Add to draft without Enter, visible original expiry and a once-only image-only Send claim. Board tiles explain availability or open the owning session. Mac UI (M1), Codex, relay (R2), `OG-VIS` and physical-device `OG-DIRECT-IMAGE` remain separate gates. |
 | Diffs | Web has terminal-era surfaces | No | No | Out of scope X5 (#1245). |
 
 The Capacitor app should not be retired yet. Native relay and background-answer source
@@ -127,3 +128,32 @@ Limitations found:
 - **What remains separate:** UI previews and device visuals (`OG-VIS`), two-machine
   system-trusted WSS execution (`OG-TRUST`), encrypted relay terminal routing
   and Mac app wiring remain outside this direct iPhone/iPad change.
+
+## Direct Claude image paste and attach (#1313)
+
+- **Host gate and admission:** Startup-only `[daemon.panes].native_images` defaults to
+  `false` (fail-closed on invalid config). Opted-in native callers declare
+  `native_image_ingress` in `hello.clientCapabilities` and require positive echo alongside
+  `image_staging` and `image_insertion` on the exact signed direct WSS attached Claude child.
+  Disabled or missing markers keep native UI unavailable while existing web callers keep their
+  current direct behavior.
+- **Bounded ingress and iOS protection:** `ImageIngressPreflight` bounds native image and
+  pane inbound frames (scanning text frames over UTF-8 before copying to `Data`) at 65,536
+  bytes before field allocation or `JSONDecoder` while preserving large ordinary transcripts.
+  On iOS (`ImageFileProtection`), the private transfer root directory sets an advisory default
+  `URLFileProtection.complete` and verifies backup exclusion (`isExcludedFromBackup` + xattr,
+  since APFS directories keep Class C metadata), while each regular file (marker, journal and
+  snapshot copy) enforces and verifies POSIX Class A (`FileProtectionType.complete`) and backup
+  exclusion across atomic rename (on iOS Simulator, where host macOS APFS can report Class C,
+  regular-file verification accepts `.complete` or `.completeUntilFirstUserAuthentication` when
+  Class A is unavailable). The installation witness uses the app-only default Keychain access
+  group (verified against bundle/signed app identifier, distinct from the shared secure-push
+  group) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` checked on both write and read.
+  Original Photos/provider files, OS caches, prior backups and bytes already handed to the host
+  are outside app-managed copy exclusion.
+- **Explicit workflow and remaining gates:** PhotosPicker, Files importer and Pasteboard apply
+  J12 normalization (HEIC to JPEG, bounded downscale to fit 10 MiB, location metadata stripped),
+  stage via `ImageTransferOwner`, require explicit Add to draft (no Enter) and reuse a once-only
+  claim for separate image-only Send with held-prompt and binding checks. `OG-VIS`, Mac UI (M1),
+  relay (R2) and physical-device `OG-DIRECT-IMAGE` (real Claude consumption and hardware
+  protected-data lock behavior) remain pending.

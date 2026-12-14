@@ -10,10 +10,14 @@ struct RemiComposerAction {
     let isEnabled: Bool
 
     static func resolve(draft: String, keyboardUp: Bool, atLatest: Bool,
-        promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true) -> Self {
+        promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true,
+        hasConfirmedImageDraft: Bool = false) -> Self {
         if promptWaiting { return Self(role: .interrupt, label: "Interrupt agent", isEnabled: true) }
         if RemiComposerSubmission.content(from: draft) != nil {
             return Self(role: .send, label: "Send message", isEnabled: !isSending)
+        }
+        if hasConfirmedImageDraft {
+            return Self(role: .send, label: "Send image draft", isEnabled: !isSending)
         }
         if keyboardUp { return Self(role: .hideKeyboard, label: "Hide keyboard", isEnabled: !isSending) }
         return Self(role: .jumpToLatest, label: "Jump to latest", isEnabled: !atLatest && hasJumpHandler && !isSending)
@@ -49,6 +53,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     @Binding private var text: String
     private let promptWaiting: Bool
     private let isSending: Bool
+    private let hasConfirmedImageDraft: Bool
     private let onSend: () -> Void
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
@@ -59,6 +64,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         text: Binding<String>,
         promptWaiting: Bool,
         isSending: Bool = false,
+        hasConfirmedImageDraft: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
@@ -68,6 +74,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         _text = text
         self.promptWaiting = promptWaiting
         self.isSending = isSending
+        self.hasConfirmedImageDraft = hasConfirmedImageDraft
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.onSend = onSend
@@ -164,7 +171,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     #endif
 
     private var canSend: Bool {
-        !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isSending && !promptWaiting
+            && RemiComposerSubmission.submissionContent(from: text, hasConfirmedImageDraft: hasConfirmedImageDraft) != nil
     }
 
     private var composerAction: RemiComposerAction {
@@ -174,7 +182,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         let keyboardUp = false
         #endif
         return .resolve(draft: text, keyboardUp: keyboardUp, atLatest: atLatest,
-            promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil)
+            promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil,
+            hasConfirmedImageDraft: hasConfirmedImageDraft)
     }
 
     private var actionButton: some View {

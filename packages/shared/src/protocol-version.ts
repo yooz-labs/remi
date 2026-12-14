@@ -37,6 +37,13 @@ export const CHAT_ACCEPTANCE_CAPABILITY = 'chat_acceptance';
 export const SESSION_COMPACTION_CAPABILITY = 'session_compaction';
 
 /**
+ * Opt-in capability for native direct Claude image staging and insertion (#1313).
+ * Native callers declare it in `hello.clientCapabilities`; the daemon echoes it only on
+ * a signed public WSS attached Claude child when startup `[daemon.panes].native_images = true`.
+ */
+export const NATIVE_IMAGE_INGRESS_CAPABILITY = 'native_image_ingress';
+
+/**
  * Every capability a daemon may list in `hello_ack.capabilities`, with what a
  * daemon that lists it does, phrased to follow "cannot" in a message to the
  * person. A capability names an additive feature a client cannot see in the
@@ -69,6 +76,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   profile_status: 'show or check the sign-in of its profiles',
   terminal_view: 'show the terminal of the attached session',
   session_compaction: 'compact the attached session on its current account',
+  native_image_ingress: 'attach an image from the native app to the attached Claude session',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

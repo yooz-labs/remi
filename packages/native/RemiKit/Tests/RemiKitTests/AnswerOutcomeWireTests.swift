@@ -286,14 +286,14 @@ final class OwnedAnswerPeer: @unchecked Sendable {
     }
 
     /// One bounded adversarial image-boundary frame on an already authenticated test peer.
-    func sendImageIngressProbe(_ data: Data) -> Bool {
+    func sendImageIngressProbe(_ data: Data, binary: Bool = false) -> Bool {
         lock.lock()
         let current = mode == "image-ingress" && connectionReady && !stopped && data.count <= 131_072 ? connection : nil
         lock.unlock()
         guard let current else { return false }
         queue.async {
             let context = NWConnection.ContentContext(identifier: "test-image-ingress",
-                metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+                metadata: [NWProtocolWebSocket.Metadata(opcode: binary ? .binary : .text)])
             current.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
         }
         return true

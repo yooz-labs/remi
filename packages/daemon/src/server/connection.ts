@@ -15,6 +15,7 @@
 
 import {
   MessageIdTracker,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   createAck,
   createAnswerResult,
   createAuthResult,
@@ -31,6 +32,8 @@ import {
   decodeImageStagingIngress,
   decodeStructuredChatFrame,
   deserialize,
+  extractImageInsertionRefusalCorrelation,
+  extractImageStagingRefusalCorrelation,
   generateId,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
@@ -154,6 +157,13 @@ export interface ConnectionConfig {
 
   /** Authenticator instance (if set, authentication is required) */
   readonly authenticator?: Authenticator | undefined;
+
+  /**
+   * Startup `[daemon.panes].native_images` gate (#1313). Must be explicitly `true` to admit
+   * callers that opted into `native_image_ingress`; `false` or `undefined` fail closed at the
+   * connection boundary before full decoding, while unmarked web callers keep their existing path.
+   */
+  readonly nativeImageIngressEnabled?: boolean | undefined;
 }
 
 const DEFAULT_PING_INTERVAL = 30000;
@@ -207,11 +217,12 @@ export class Connection {
   // is off there. `Omit` sidesteps the collapse regardless of the flag.
   private readonly config: Omit<
     Required<ConnectionConfig>,
-    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent'
+    'skipHelloAck' | 'authenticator' | 'profileUsageRelayCurrent' | 'nativeImageIngressEnabled'
   > & {
     skipHelloAck: boolean;
     authenticator: Authenticator | undefined;
     profileUsageRelayCurrent?: () => boolean;
+    nativeImageIngressEnabled?: boolean | undefined;
   };
   private readonly events: Partial<ConnectionEvents>;
   private readonly messageTracker: MessageIdTracker;
@@ -250,6 +261,9 @@ export class Connection {
       authenticator: config.authenticator,
       ...(config.profileUsageRelayCurrent && {
         profileUsageRelayCurrent: config.profileUsageRelayCurrent,
+      }),
+      ...(config.nativeImageIngressEnabled !== undefined && {
+        nativeImageIngressEnabled: config.nativeImageIngressEnabled,
       }),
     };
 
@@ -332,6 +346,32 @@ export class Connection {
 
   get connectionListenerTransport(): ConnectionListenerTransport {
     return this.listenerTransport;
+  }
+
+  /** Whether this peer opted into native image ingress gating via `hello.clientCapabilities` (#1313). */
+  get requestsNativeImageIngress(): boolean {
+    return this.clientCapabilities.includes(NATIVE_IMAGE_INGRESS_CAPABILITY);
+  }
+
+  /**
+   * Native direct image ingress requires an admitted signed direct public-TLS socket (#1313).
+   * Plain WS, private control and relay-proxy connections never qualify here.
+   */
+  get allowsNativeImageIngressTransport(): boolean {
+    return (
+      this.isConnected &&
+      this.listenerTransport === 'public-tls' &&
+      this.relayChatAuthority === null &&
+      this.authenticatedPublicKey !== null &&
+      this.authenticatedFingerprint !== null
+    );
+  }
+
+  /** True when an opted-in native caller is blocked at the connection boundary (#1313). */
+  private isNativeImageIngressRefused(): boolean {
+    if (!this.requestsNativeImageIngress) return false;
+    if (this.config.nativeImageIngressEnabled !== true) return true;
+    return !this.allowsNativeImageIngressTransport;
   }
 
   /** Check if connection is active */
@@ -774,8 +814,37 @@ export class Connection {
   /** Exact original insertion frames bypass ordinary deduplication; retries belong to the coordinator. */
   handleImageInsertionFrame(data: string | Uint8Array): void {
     if (!this.checkAuthorization()) return;
+    if (!this.isConnected) {
+      this.close('Invalid image insertion frame');
+      return;
+    }
+    const sendUnavailable = (correlation: { requestId: string; sessionId: string }) => {
+      try {
+        this.send({
+          type: 'image_insert_result',
+          id: generateId(),
+          timestamp: now(),
+          requestId: correlation.requestId,
+          sessionId: correlation.sessionId,
+          outcome: 'refused',
+          code: 'unavailable',
+        });
+      } catch {
+        this.close('Image insertion unavailable');
+      }
+    };
+    if (this.isNativeImageIngressRefused() || !this.events.onImageInsert) {
+      const correlation = extractImageInsertionRefusalCorrelation(data);
+      if (!correlation) {
+        this.close('Invalid image insertion frame');
+        return;
+      }
+      this.missedPongs = 0;
+      sendUnavailable(correlation);
+      return;
+    }
     const ingress = decodeImageInsertionIngress(data);
-    if (ingress.kind === 'uncorrelatable' || !this.isConnected) {
+    if (ingress.kind === 'uncorrelatable') {
       this.close('Invalid image insertion frame');
       return;
     }
@@ -784,28 +853,8 @@ export class Connection {
       ingress.kind === 'request'
         ? { requestId: ingress.request.id, sessionId: ingress.request.sessionId }
         : ingress.correlation;
-    const unavailable = () =>
-      this.send({
-        type: 'image_insert_result',
-        id: generateId(),
-        timestamp: now(),
-        requestId: correlation.requestId,
-        sessionId: correlation.sessionId,
-        outcome: 'refused',
-        code: 'unavailable',
-      });
-    const failed = () => {
-      try {
-        unavailable();
-      } catch {
-        this.close('Image insertion unavailable');
-      }
-    };
+    const failed = () => sendUnavailable(correlation);
     try {
-      if (!this.events.onImageInsert) {
-        failed();
-        return;
-      }
       const pending = this.events.onImageInsert(ingress);
       if (pending) void pending.catch(failed);
     } catch {
@@ -816,8 +865,45 @@ export class Connection {
   /** Staging bounds and duplicate-member checks run before JSON conversion or ID tracking. */
   handleImageStagingFrame(data: string | Uint8Array): void {
     if (!this.checkAuthorization()) return;
+    if (!this.isConnected) {
+      this.close('Invalid image staging frame');
+      return;
+    }
+    const sendUnavailable = (correlation: {
+      requestId: string;
+      sessionId: string;
+      operation:
+        | 'image_upload_begin'
+        | 'image_upload_chunk'
+        | 'image_upload_complete'
+        | 'image_upload_cancel';
+    }) => {
+      try {
+        this.send({
+          type: 'image_upload_refused',
+          id: generateId(),
+          timestamp: now(),
+          requestId: correlation.requestId,
+          sessionId: correlation.sessionId,
+          operation: correlation.operation,
+          code: 'unavailable',
+        });
+      } catch {
+        this.close('Image staging unavailable');
+      }
+    };
+    if (this.isNativeImageIngressRefused() || !this.events.onImageUpload) {
+      const correlation = extractImageStagingRefusalCorrelation(data);
+      if (!correlation) {
+        this.close('Invalid image staging frame');
+        return;
+      }
+      this.missedPongs = 0;
+      sendUnavailable(correlation);
+      return;
+    }
     const ingress = decodeImageStagingIngress(data);
-    if (ingress.kind === 'uncorrelatable' || !this.isConnected) {
+    if (ingress.kind === 'uncorrelatable') {
       this.close('Invalid image staging frame');
       return;
     }
@@ -830,37 +916,15 @@ export class Connection {
             operation: ingress.request.type,
           }
         : ingress.correlation;
-    const unavailable = () =>
-      this.send({
-        type: 'image_upload_refused',
-        id: generateId(),
-        timestamp: now(),
-        requestId: correlation.requestId,
-        sessionId: correlation.sessionId,
-        operation: correlation.operation,
-        code: 'unavailable',
-      });
     try {
-      if (!this.events.onImageUpload) {
-        unavailable();
-        return;
-      }
       const pending = this.events.onImageUpload(ingress);
       if (pending)
         void pending.catch(() => {
           // Fixed text: neither diagnostics nor client bytes enter a protocol reply.
-          try {
-            unavailable();
-          } catch {
-            this.close('Image staging unavailable');
-          }
+          sendUnavailable(correlation);
         });
     } catch {
-      try {
-        unavailable();
-      } catch {
-        this.close('Image staging unavailable');
-      }
+      sendUnavailable(correlation);
     }
   }
 
