@@ -1168,6 +1168,7 @@ import {
   sessionProfileOwner,
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
+import { sweepSessionUsage } from './profiles/session-usage-sweep.ts';
 import { ClaudeSessionUsage, readProfileLimitWait } from './profiles/session-usage.ts';
 import { UsageHomeSymlinkError, usageFingerprint, usageKey } from './profiles/usage-key.ts';
 import {
@@ -4560,6 +4561,7 @@ resolveShellPath(
   { log, error: logError },
   harnessId === 'codex' ? 'codex' : harnessId === 'agy' ? 'agy' : 'claude',
 );
+sweepSessionUsage(REMI_DIR, serveMode, logError);
 
 if (cliDaemonMode) {
   console.log(serveMode ? 'Starting Remi hub...' : 'Starting Remi daemon...');
