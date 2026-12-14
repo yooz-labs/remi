@@ -1166,15 +1166,16 @@ def validation_controls():
             saved_contract = WORKFLOW_TOOLS["CONTRACTS"]["scope_action"]
             action = yaml.load(ACTION, Loader=WORKFLOW_TOOLS["UniqueLoader"])
             mutations = []
-            for condition in ("steps.validation.outputs.validation_required == 'true'", "false", "", "success()"):
+            for condition in ("inputs.mode != 'classify' && steps.validation.outputs.validation_required == 'true'",
+                              "false", "", "success()"):
                 altered = copy.deepcopy(action)
-                altered["runs"]["steps"][3]["if"] = condition
+                altered["runs"]["steps"][4]["if"] = condition
                 mutations.append(altered)
-            for index in (0, 1, 2, 5, 6):
+            for index in (0, 1, 2, 6, 7):
                 altered = copy.deepcopy(action)
                 altered["runs"]["steps"][index]["if"] = "steps.validation.outputs.validation_required != 'false'"
                 mutations.append(altered)
-            for index in (2, 3, 4, 5, 6):
+            for index in (0, 4, 5, 6, 7):
                 altered = copy.deepcopy(action)
                 altered["runs"]["steps"][index]["continue-on-error"] = "true"
                 mutations.append(altered)
@@ -2297,6 +2298,129 @@ if __name__ == "__main__" and sys.argv[1:] == ["--codecs-only"]:
     raise SystemExit(0)
 
 
+def fast_ci_controls():
+    """Exercise the classifier, the real version script and workflow refusals."""
+    previous = Path.cwd()
+    native_workflow = ".github/workflows/native-app.yml"
+    fixture = "packages/native/RemiKit/Tests/Integration/relay-fixture.ts"
+    control_count = 0
+    with tempfile.TemporaryDirectory(prefix="remi-fast-ci-") as temporary:
+        try:
+            os.chdir(temporary)
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "github-actions[bot]")
+            git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
+            git("config", "core.hooksPath", "/dev/null")
+            git("config", "commit.gpgsign", "false")
+            for name, workflow in WORKFLOWS.items():
+                write(f".github/workflows/{name}", workflow)
+            for path in ("scripts/bump-version.sh", "scripts/ci/run-bun-test-with-diagnostics.ts",
+                         "package.json", "packages/daemon/src/cli.ts", fixture):
+                write(path, (previous / path).read_text())
+            peer = "packages/native/RemiKit/Tests/Integration/direct-admission-peer.ts"
+            write(peer, "import './relay-fixture';\n")
+            write(".github/actions/ci-scope/action.yml", ACTION)
+            base = commit()
+            if "-dev." not in json.loads(Path("package.json").read_text())["version"]:
+                subprocess.run(["bash", "scripts/bump-version.sh", "dev"],
+                               check=True, capture_output=True, text=True)
+                base = git("rev-parse", "HEAD")
+
+            def classify_edit(updates, expected):
+                nonlocal control_count
+                git("reset", "--hard", base)
+                git("clean", "-fdq")
+                for path, body in updates:
+                    write(path, body)
+                result = classify(base, commit())
+                assert selected(result) == expected, (updates[0][0], result)
+                control_count += 1
+
+            fixture_edit = (fixture, Path(fixture).read_text() + "\n// Changed native fixture\n")
+            workflow_edit = (native_workflow, WORKFLOWS["native-app.yml"].replace("name: Native Apps", "name: Native Build"))
+            classify_edit([workflow_edit], set())
+            classify_edit([fixture_edit, workflow_edit], {"lint"})
+            classify_edit([fixture_edit, ("docs/coverage.md", "Covers hub-relay-fixture.ts.\n")], {"lint"})
+            for suffix in ("test.ts", "SPEC.TSX", "spec.mts"):
+                classify_edit([(fixture.removesuffix(".ts") + "." + suffix, "export {};\n")], gates)
+            for package, expected in (("daemon", gates), ("shared", gates), ("signaling", gates),
+                                      ("web", WEB | {"lint"})):
+                classify_edit([fixture_edit, (f"packages/{package}/changed.ts", "export {};\n")], expected)
+            classify_edit([fixture_edit, ("packages/native/RemiKit/Tests/integration.test.ts",
+                                          "import './Integration/relay-fixture';\n")], gates)
+            classify_edit([fixture_edit, ("scripts/consumer.ts", f"import '../{fixture}';\n")], gates)
+            classify_edit([fixture_edit, ("scripts/consumer.ts", f"import '../{peer}';\n")], gates)
+
+            git("reset", "--hard", base)
+            git("clean", "-fdq")
+            subprocess.run(["bash", "scripts/bump-version.sh", "--force", "stable"],
+                           check=True, capture_output=True, text=True)
+            head = git("rev-parse", "HEAD")
+            message = git("show", "-s", "--format=%B", head)
+            event = {"ref": "refs/heads/main", "before": base, "after": head, "forced": False,
+                     "head_commit": {"id": head, "message": message}}
+            event_file = Path(temporary) / "push.json"
+
+            def check_bump(payload, expected, event_name="push"):
+                nonlocal control_count
+                write(event_file, json.dumps(payload))
+                env = {key: value for key, value in os.environ.items()
+                       if key not in {"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"}}
+                env.update(GITHUB_EVENT_NAME=event_name, GITHUB_REF=payload["ref"],
+                           GITHUB_SHA=payload["after"], GITHUB_EVENT_PATH=str(event_file))
+                result = subprocess.check_output([sys.executable, SCRIPT, "--stable-bump"], env=env)
+                assert json.loads(result) == {"stable_bump": expected}, (payload, result)
+                control_count += 1
+
+            check_bump(event, True)
+            check_bump(event, False, "pull_request")
+            check_bump({**event, "ref": f"refs/tags/{git('tag', '--points-at', head)}"}, False)
+            check_bump({**event, "forced": True}, False)
+            check_bump({**event, "before": head}, False)
+            check_bump({**event, "head_commit": {"id": head, "message": message + "-dev.1"}}, False)
+            git("commit", "--amend", "--no-edit", "--author=Human <human@example.com>")
+            human_head = git("rev-parse", "HEAD")
+            check_bump({**event, "after": human_head, "head_commit": {"id": human_head, "message": message}}, False)
+            git("reset", "--hard", head)
+            write("packages/daemon/src/cli.ts", Path("packages/daemon/src/cli.ts").read_text() + "\n// Extra edit\n")
+            git("add", "packages/daemon/src/cli.ts")
+            git("commit", "--amend", "--no-edit")
+            mixed_head = git("rev-parse", "HEAD")
+            check_bump({**event, "after": mixed_head, "head_commit": {"id": mixed_head, "message": message}}, False)
+
+            ci_path = ".github/workflows/ci.yml"
+            for job, field, replacement in (
+                ("test-workers", "needs", ["scope", "scope-validate"]),
+                ("test", "needs", ["scope", "test-workers"]),
+                ("test", "steps", [step for step in WORKFLOW_TOOLS["load"](WORKFLOWS["ci.yml"])["jobs"]["test"]["steps"]
+                                  if step.get("name") != "Fail incomplete scope validation"]),
+                ("auto-release", "needs", ["scope", "spelling", "lint", "typecheck", "test"]),
+                ("scope-validate", "if", "false"),
+                ("scope", "outputs", {}),
+                ("spelling", "timeout-minutes", None),
+            ):
+                workflow = WORKFLOW_TOOLS["load"](WORKFLOWS["ci.yml"])
+                if replacement is None:
+                    del workflow["jobs"][job][field]
+                else:
+                    workflow["jobs"][job][field] = replacement
+                write(ci_path, yaml.safe_dump(workflow, sort_keys=False))
+                try:
+                    WORKFLOW_TOOLS["validate"]()
+                except AssertionError:
+                    control_count += 1
+                else:
+                    raise AssertionError(("unsafe fast CI workflow accepted", job, field))
+        finally:
+            os.chdir(previous)
+    return control_count
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--fast-ci-only"]:
+    print(json.dumps({"fast_ci_controls": fast_ci_controls(), "failed": 0}))
+    raise SystemExit(0)
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["--validation-only"]:
     original, count = Path.cwd(), 0
     validation_controls()
@@ -2345,9 +2469,9 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
             ("docs/PROVISIONING.md", "changed executable bootstrap fixture", {"test"}),
             ("packages/native/Mac/Main.swift", "import SwiftUI\n", set()),
             ("packages/native/Mac/Assets.xcassets/Contents.json", "{}", {"lint"}),
-            ("packages/native/RemiKit/Tests/Integration/relay-fixture.ts", "export {};", gates),
+            ("packages/native/RemiKit/Tests/Integration/relay-fixture.ts", "export {};", {"lint"}),
             (NATIVE_FIXTURE, "export const changed = true;", {"lint"}),
-            ("packages/native/RemiKit/Tests/Integration/secure-push-neighbor.ts", "export {};", gates),
+            ("packages/native/RemiKit/Tests/Integration/secure-push-neighbor.ts", "export {};", {"lint"}),
             (WRAPPER_INPUTS[0], "const fixture = 'fixtures/wrapper-suspend-pty.py'; export {};", WRAPPER_GATES),
             (WRAPPER_INPUTS[1], "print('changed fixture')", WRAPPER_GATES),
             ("packages/daemon/tests/cli/wrapper-suspend-neighbor.test.ts", "export {};", gates),
@@ -4003,7 +4127,7 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
             count += 1
         finally:
             git("config", "--unset", "grep.threads")
-        # Real references in every nonnative scan domain remove the exact-path exemption.
+        # Real references in every nonnative scan domain remove the fixture exemption.
         for directory in ("packages/daemon", "packages/shared", "packages/signaling",
                           "packages/web", "packages/macos", "tests", "scripts",
                           ".github/workflows", ".github/actions"):
@@ -4034,7 +4158,7 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
             assert selected(result) == gates and result["reason"].startswith("Native fixture reference")
             count += 1
         for destination, expected in ((None, {"lint"}), ("docs/moved-fixture.md", {"lint"}),
-                                      ("packages/native/RemiKit/Tests/Integration/renamed-fixture.ts", gates)):
+                                      ("packages/native/RemiKit/Tests/Integration/renamed-fixture.ts", {"lint"})):
             git("reset", "--hard", base); git("clean", "-fdq")
             if destination:
                 Path(NATIVE_FIXTURE).rename(destination)
@@ -4318,7 +4442,15 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
                     assert steps[0] == WORKFLOW_TOOLS["FAIL_SCOPE"]
                     actual = subprocess.run(["bash", "-ec", steps[0]["run"]], capture_output=True, text=True)
                     assert actual.returncode == 1
-                    assert all("needs.scope.result == 'success'" in step["if"] for step in steps[1:])
+                    expected_guards = [WORKFLOW_TOOLS["FAIL_SCOPE"]]
+                    if name == "test":
+                        expected_guards.append(WORKFLOW_TOOLS["FAIL_VALIDATION"])
+                    guards = [step for step in steps if step.get("name") in {
+                        guard["name"] for guard in expected_guards
+                    }]
+                    assert guards == expected_guards
+                    assert all("needs.scope.result == 'success'" in step["if"]
+                               for step in steps if step not in guards)
                     count += 1
         for destination in (None, "docs/moved.md"):
             git("reset", "--hard", base)
@@ -4919,7 +5051,10 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
         family_controls = isolated_family_controls()
         codec_controls = dormant_codec_controls()
         reader_controls = source_reader_controls()
+        os.chdir(original)
+        fast_ci_control_count = fast_ci_controls()
         print(json.dumps({"controls": count, "passed": count, "failed": 0,
+                          "fast_ci_controls": fast_ci_control_count,
                           "focused_status_controls": focused_status_controls,
                           "focused_bun_runtime_controls": focused_bun_runtime_controls,
                           "isolated_test_controls": isolated_controls,

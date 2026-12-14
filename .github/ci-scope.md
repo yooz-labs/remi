@@ -7,15 +7,18 @@ Fast relay tests remain in CI Test worker 4 when tests are selected. A shared Py
 reads the complete merge-base-to-head git diff, with deleted paths and both sides
 of renames. The existing check names remain present: unrelated steps report a
 successful scoped skip. A successful classifier selects full gates for missing history/event data or
-unknown inputs. Tool/setup/validator failure fast-fails the stable checks and
-blocks merge without starting runtime work. Missing or invalid mandatory outputs
-fail the action before a scope job can succeed. Main pushes and manual R7 runs
-always select their existing full gates.
+unknown inputs. Classifier failure blocks runtime work.
+Missing or invalid mandatory outputs fail the classifier job.
+CI Scope Validation runs alongside Lint, Type Check and the Bun workers after CI Scope succeeds.
+Validation failure fails the required Test check and blocks Auto Release.
+Main pushes select full gates unless they match the duplicate stable-bump rule.
+Manual R7 runs select the full relay gate.
 
 | Inputs | Ordinary gates | R7 |
 | --- | --- | --- |
 | Docs, native Swift/Xcode files, web CSS/assets | Spelling; native JSON also Biome | Skip |
-| Exact Swift-owned `secure-push-fixture.ts` helper | Spelling + Biome | Skip unless a nonnative reference exists |
+| Standalone fixtures under native RemiKit integration tests | Spelling; TypeScript also Biome | Skip when the consumer scan is clear |
+| Native Apps workflow | Spelling + CI Scope Validation | Skip |
 | `docs/PROVISIONING.md` executable bootstrap fixture | Spelling + full coverage | Skip |
 | Owned tunnel proof scripts | Spelling; TS/JS/JSON also Biome | Skip |
 | Web TS source/tests | Web source/tests and relay integration type checks, full coverage | Run |
@@ -44,13 +47,15 @@ Biome already excludes packages/web; web-only changes do not install it to check
 an ignored directory. Web TS retains conservative R7 coverage until a verified
 dependency trace supports a narrower classification.
 
-Only `packages/native/RemiKit/Tests/Integration/secure-push-fixture.ts` has a native
-TypeScript exemption: `NativeSecureSourceIntegrationTests.swift` launches it for
-the Swift suite. It still selects Biome. A fixed-string basename scan at both base
-and head covers daemon/shared/signaling/web/macos packages, root tests/scripts
-and GitHub workflow/action directories (excluding the classifier and these docs);
-any reference or scan failure selects full gates. Unknown native TS neighbors
-remain full-gate inputs. Native acceptance stays separate.
+TypeScript fixtures under `packages/native/RemiKit/Tests/Integration/`
+select Biome. The classifier checks the base, head and merge-base for regular
+fixture files and scans for TypeScript and Python fixture basenames outside the
+native tree. It checks the whole fixture family because one fixture can load another.
+Discoverable Bun tests, external consumers, unknown native inputs and failed
+scans select full gates. A discoverable native Bun test also restores full gates
+on a fixture change, since it can consume the fixture through another helper.
+`native-app.yml` changes select workflow validation.
+Mixed diffs also select the gates for their other inputs.
 
 The exact `packages/daemon/tests/cli/wrapper-suspend.test.ts` and
 `packages/daemon/tests/cli/fixtures/wrapper-suspend-pty.py` producers retain every
@@ -201,7 +206,7 @@ CI classifier/action/workflow configuration changes run the actual git-diff
 corpus and workflow validator, rather than unrelated Bun runtime tests or R7.
 Parsed YAML execution comparisons include job commands/actions, runner, timeout,
 environment and global inputs. Only validated routing fields in CI/R7/macOS and
-their exact scoped gate jobs, the self-validation scope job and exact inert
+their exact scoped gate jobs, the scope and validation jobs and exact inert
 scoped-report steps are excluded. Publication/admin jobs retain their `if`/`needs`
 and step conditions as execution inputs; release/admin workflows also retain
 their triggers and concurrency. Auto-release/release-guard/sync prerequisites
@@ -209,8 +214,10 @@ are explicitly validated. Unknown jobs/fields, malformed YAML or missing compari
 select full gates. Normal CI execution changes select the affected gate; R7
 execution changes select R7. Scheduled/manual R7 and label-triggered PR runs retain full relay controls and soak.
 
-CI and Relay R7 scope execute pinned PyYAML 6.0.3, checksum-verified
-actionlint 1.7.12, YAML contract checks and the real diff corpus in actual CI.
+CI Scope installs pinned PyYAML 6.0.3 to classify workflow diffs.
+CI Scope Validation and Relay R7 scope run the real diff corpus and YAML
+contract checks with pinned PyYAML and checksum-verified actionlint 1.7.12
+when validation is required.
 Validation checks stable names, gate conditions and selected command preservation.
 The complete coverage/threshold/wire/soak bodies match SHA-256 contracts captured
 from the original d2e90a89 workflow source, so comment-only marker no-ops are refused.
@@ -226,7 +233,7 @@ policy revision.
 
 Run `uv run --with pyyaml==6.0.3 python .github/scripts/check-ci-scope.py` for real temporary-git controls,
 or `python3 .github/scripts/ci-scope.py --base <sha> --head <sha>` for a complete
-existing PR diff. The controls run before classification in both workflows.
+existing PR diff.
 
 ## Actual setup failure and corrected failure routing
 
@@ -585,13 +592,12 @@ soak. Its 26 appended real-Git controls raise the ordered corpus from 2,265 to
 
 ## Validation runs when its inputs change (#1476)
 
-The composite action always installs the pinned tools, classifies the actual PR
-diff and validates every mandatory gate output. A separate
-`ci-scope.py --validation-needed` decision conditions only the full classifier
-corpus and workflow YAML/execution-contract commands. Both conditions compare
-`validation_required != 'false'`; absent or invalid outputs cannot disable them.
-The action's existing failure routing and all regular feature tests, commands,
-coverage thresholds and relay deadlines remain unchanged.
+The composite action supports classification and validation modes.
+Classification reads the actual PR diff and validates every mandatory gate
+output. In CI the validation job separately runs `ci-scope.py --validation-needed`
+and executes the full classifier corpus and workflow contracts unless the
+decision returns explicit `false`. The job succeeds when validation is scoped
+out. Relay R7 uses both modes in the same job.
 
 One conservative input union covers the classifier, corpus, output validator,
 workflow validator/contracts, this policy document, every CI script and scope
@@ -625,6 +631,16 @@ CI and 324.713 seconds in R7. These are historical command-to-result costs,
 separate from whole-job elapsed time. This change does not claim that an ordinary
 hosted feature PR has skipped validation until such a run is measured; actual
 classification and mandatory output checking remain required on that run.
+
+## Duplicate stable bump on main (#1793)
+
+CI Scope checks the push before classification.
+The skip requires a single-parent, non-forced push to `main` with the exact
+`chore: bump version to X.Y.Z` message and the release job's bot identity.
+Git must show only the version field in `package.json` and the two marked
+fallbacks in `cli.ts` changing from the matching dev version.
+The original release-merge run still checks runtime, validation and tag creation.
+The stable tag push triggers Release on the same commit.
 
 ## First valid-auth fixture readiness (#1480)
 
@@ -785,11 +801,12 @@ Those complete blobs differ solely in the cache comment: "once per test file"
 became "once per loaded harness module". The original pin tables remain intact;
 other comment, executable, path or mode changes still restore all gates.
 
-The relay workflow runner pin `9fa98da6` likewise also accepts three reviewed
+The relay workflow runner pin `9fa98da6` also accepts four reviewed
 `relay-r7.yml` blobs at that path and regular `100644` mode: `7d7cc4af` (the
 #1623 Worker listener setup) and `915d257e`, which differs from it only in the
 relay job's `BUN_VERSION` moving from 1.3.11 to 1.4.2 (#1273), and `12549b6d`
-(the #1900 cadence, shared checkout and label-specific concurrency change). Any other runner
+(the #1900 cadence, shared checkout and label-specific concurrency change), and
+`bef698d9` (the #1793 scope job timeout). Any other runner
 content, executable, path or mode change still restores all gates.
 
 ## Complete Test execution experiment (#1206)

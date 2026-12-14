@@ -1,5 +1,9 @@
 name: Classify CI scope
-description: Complete PR diff classification with full-gate fallback
+description: Classify CI scope and validate its contracts
+inputs:
+  mode:
+    description: Run classify, validate, or both (all)
+    default: all
 outputs:
   lint:
     value: ${{ steps.scope.outputs.lint }}
@@ -37,32 +41,40 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Determine validator scope
+      id: validation
+      if: inputs.mode != 'classify'
+      shell: bash
+      run: python3 .github/scripts/ci-scope.py --validation-needed
     - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      if: inputs.mode != 'validate' || steps.validation.outputs.validation_required != 'false'
       with:
         version: 0.12.23
         enable-cache: false
-    - name: Install pinned workflow validation tools
+    - name: Install pinned PyYAML
+      if: inputs.mode != 'validate' || steps.validation.outputs.validation_required != 'false'
       shell: bash
       run: |
         set -euo pipefail
         uv pip install --python python3 --only-binary=:all: --target "$RUNNER_TEMP/remi-ci-python" PyYAML==6.0.3
+    - name: Install pinned actionlint
+      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
         mkdir -p "$RUNNER_TEMP/remi-ci-tools"
         curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/remi-ci-tools/actionlint.tar.gz"
         echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | (cd "$RUNNER_TEMP/remi-ci-tools" && sha256sum -c -)
         tar -xzf "$RUNNER_TEMP/remi-ci-tools/actionlint.tar.gz" -C "$RUNNER_TEMP/remi-ci-tools" actionlint
-    - name: Determine validator scope
-      id: validation
-      shell: bash
-      run: python3 .github/scripts/ci-scope.py --validation-needed
     - name: Verify classifier controls
-      if: steps.validation.outputs.validation_required != 'false'
+      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
       shell: bash
       env:
         PYTHONPATH: ${{ runner.temp }}/remi-ci-python
         ACTIONLINT: ${{ runner.temp }}/remi-ci-tools/actionlint
       run: python3 .github/scripts/check-ci-scope.py
     - name: Validate workflow YAML and execution contracts
-      if: steps.validation.outputs.validation_required != 'false'
+      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
       shell: bash
       env:
         PYTHONPATH: ${{ runner.temp }}/remi-ci-python
@@ -70,11 +82,13 @@ runs:
       run: python3 .github/scripts/workflow-scope.py
     - name: Classify complete diff
       id: scope
+      if: inputs.mode != 'validate'
       shell: bash
       env:
         PYTHONPATH: ${{ runner.temp }}/remi-ci-python
       run: python3 .github/scripts/ci-scope.py
     - name: Validate mandatory scope outputs
+      if: inputs.mode != 'validate'
       shell: bash
       env:
         CI_SCOPE_LINT: ${{ steps.scope.outputs.lint }}
