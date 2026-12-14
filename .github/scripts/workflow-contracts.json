@@ -148,7 +148,7 @@
   },
   "relay_reuse_job": {
     "needs": ["scope"],
-    "if": "${{ !cancelled() }}",
+    "if": "${{ !cancelled() && needs.scope.result != 'skipped' }}",
     "runs-on": "ubuntu-latest",
     "timeout-minutes": "80",
     "permissions": {
@@ -169,7 +169,8 @@
         "uses": "actions/checkout@v5",
         "if": "needs.scope.result == 'success' && needs.scope.outputs.relay != 'false'",
         "with": {
-          "fetch-depth": "0"
+          "fetch-depth": "0",
+          "ref": "${{ needs.scope.outputs.head }}"
         }
       },
       {
@@ -200,7 +201,7 @@
       {
         "name": "Check completed soak evidence",
         "id": "reuse",
-        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false'",
+        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && github.event_name != 'pull_request'",
         "env": {
           "GH_TOKEN": "${{ github.token }}"
         },
@@ -209,7 +210,7 @@
       {
         "name": "Same attached session for 61 actual minutes",
         "id": "soak",
-        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && steps.reuse.outputs.verified != 'true'",
+        "if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false' && (github.event_name == 'pull_request' || steps.reuse.outputs.verified != 'true')",
         "shell": "bash",
         "env": {
           "REMI_RELAY_R7_SOAK": "1"

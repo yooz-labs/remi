@@ -4164,6 +4164,21 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
         routing_refusal("relay-r7.yml", lambda w: w["jobs"]["local-relay"].update(
                         steps=[s for s in w["jobs"]["local-relay"]["steps"] if s.get("name") != "Report scoped soak skip"]))
         routing_refusal("relay-r7.yml", lambda w: w["on"].pop("workflow_dispatch"))
+        relay_cadence_start = count
+        routing_refusal("relay-r7.yml", lambda w: w["concurrency"].update(group="${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"))
+        routing_refusal("relay-r7.yml", lambda w: w["concurrency"].update(**{"cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}))
+        routing_refusal("relay-r7.yml", lambda w: next(s for s in w["jobs"]["local-relay"]["steps"]
+                        if s.get("name") == "Check completed soak evidence").update(
+                        **{"if": "needs.scope.result == 'success' && needs.scope.outputs.relay_soak != 'false'"}))
+        routing_refusal("relay-r7.yml", lambda w: w["on"].pop("schedule"))
+        routing_refusal("relay-r7.yml", lambda w: w["on"]["pull_request"].pop("types"))
+        routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"].pop("if"))
+        routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"]["outputs"].update(relay_soak="${{ steps.scope.outputs.relay_soak }}"))
+        routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"]["steps"][0]["with"].pop("ref"))
+        routing_refusal("relay-r7.yml", lambda w: w["jobs"]["local-relay"].update(**{"if": "${{ !cancelled() }}"}))
+        routing_refusal("relay-r7.yml", lambda w: w["jobs"]["scope"]["outputs"].pop("head"))
+        relay_cadence_controls = count - relay_cadence_start
+        count = relay_cadence_start
         routing_refusal("ci.yml", lambda w: w["concurrency"].update(**{"cancel-in-progress": "true"}))
         routing_refusal("ci.yml", lambda w: next(s for s in w["jobs"]["typecheck"]["steps"] if s.get("run") == "bun run typecheck").update(**{"if": "needs.scope.result == 'success' && needs.scope.outputs.web != 'false'"}))
         routing_refusal("ci.yml", lambda w: w["jobs"]["scope"]["permissions"].update(contents="write"))
@@ -4903,6 +4918,7 @@ with tempfile.TemporaryDirectory(prefix="remi-ci-scope-") as owned:
                           "dormant_codec_controls": codec_controls,
                           "isolated_family_controls": family_controls,
                           "sequential_runner_controls": sequential_runner_controls,
+                          "relay_cadence_controls": relay_cadence_controls,
                           "isolated_worker_controls": isolated_worker_controls,
                           "current_diagnostic_controls": current_diagnostic_controls,
                           "source_reader_controls": reader_controls,

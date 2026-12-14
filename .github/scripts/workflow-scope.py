@@ -177,17 +177,21 @@ def validate():
     assert relay["jobs"]["local-relay"].get("name", "local-relay") == "local-relay"
     assert workflows["macos-app.yml"]["jobs"]["build-test"]["name"] == "Build and Test (macOS)"
     assert ci["on"] == {"push": {"branches": ["main"]}, "pull_request": {"branches": ["main", "develop"]}}
-    assert relay["on"] == {"workflow_dispatch": "", "pull_request": {"branches": ["main", "develop"]}}
+    assert relay["on"] == {"workflow_dispatch": "", "schedule": [{"cron": "17 8 * * *"}],
+                           "pull_request": {"branches": ["main", "develop"], "types": ["labeled"]}}
     mac = workflows["macos-app.yml"]
     assert mac["on"] == {"workflow_dispatch": ""}
     assert mac["jobs"]["build-test"]["runs-on"] == "macos-latest"
     assert set(mac["jobs"]) == {"build-test"}
     assert "needs" not in mac["jobs"]["build-test"]
-    for workflow in (ci, relay):
-        assert workflow["concurrency"] == {
-            "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
-            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-        }
+    assert ci["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    assert relay["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' && github.event.pull_request.number) || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' }}",
+    }
     names = {"spelling": "Spelling", "lint": "Lint", "typecheck": "Type Check", "test": "Test"}
     for key, name in names.items():
         assert ci["jobs"][key]["name"] == name, key
@@ -200,7 +204,7 @@ def validate():
     for workflow, job_name, flag in ((ci, "lint", "lint"), (ci, "typecheck", "typecheck"),
                                     (relay, "local-relay", "relay")):
         job = workflow["jobs"][job_name]
-        assert job["needs"] == ["scope"] and job["if"] == "${{ !cancelled() }}"
+        assert job["needs"] == ["scope"] and job["if"] == ("${{ !cancelled() && needs.scope.result != 'skipped' }}" if workflow is relay else "${{ !cancelled() }}")
         assert job["steps"][0] == FAIL_SCOPE
         if job_name == "local-relay":
             assert job["steps"].count(SOAK_SKIP) == 1
@@ -230,16 +234,18 @@ def validate():
                 if step.get("uses") == "actions/upload-artifact@v4":
                     expected = f"always() && ({expected})"
                 if job_name == "local-relay" and step.get("id") == "soak":
-                    expected += " && steps.reuse.outputs.verified != 'true'"
+                    expected += " && (github.event_name == 'pull_request' || steps.reuse.outputs.verified != 'true')"
                 assert condition == expected, (job_name, step)
         scope = workflow["jobs"]["scope"]
-        assert set(scope) == {"name", "runs-on", "permissions", "outputs", "steps"}
+        assert set(scope) == {"name", "runs-on", "permissions", "outputs", "steps"} | ({"if"} if workflow is relay else set())
+        if workflow is relay:
+            assert scope["if"] == "${{ github.event_name != 'pull_request' || github.event.label.name == 'relay-soak' }}"
         assert scope["permissions"] == {"contents": "read"}
         assert scope["runs-on"] == "ubuntu-latest"
         output_keys = {"lint", "typecheck", "root", "web", "signaling", "integration", "notices", "test"} if workflow is ci else ({"relay", "relay_soak"} if workflow is relay else {flag})
-        assert scope["outputs"] == {key: f"${{{{ steps.scope.outputs.{key} }}}}" for key in output_keys}
+        assert scope["outputs"] == {**{key: (f"${{{{ github.event_name == 'pull_request' && 'true' || steps.scope.outputs.{key} }}}}" if workflow is relay else f"${{{{ steps.scope.outputs.{key} }}}}") for key in output_keys}, **({"head": "${{ steps.checkout.outputs.commit }}"} if workflow is relay else {})}
         assert scope["steps"] == [
-            {"uses": "actions/checkout@v5", "with": {"fetch-depth": "0"}},
+            {"uses": "actions/checkout@v5", **({"id": "checkout"} if workflow is relay else {}), "with": {"fetch-depth": "0", **({"ref": "${{ github.event_name == 'schedule' && 'develop' || github.sha }}"} if workflow is relay else {})}},
             {"uses": "./.github/actions/ci-scope", "id": "scope"},
         ]
     # Pin the complete worker and aggregate mappings, including fail-fast=false,

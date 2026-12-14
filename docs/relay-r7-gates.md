@@ -3,7 +3,10 @@
 This is a runnable local gate, not a receipt that it passed.
 Record the immutable source head, runtime versions, complete logs and exit status for each run.
 The separate [Relay R7 workflow](../.github/workflows/relay-r7.yml) runs existing controls and the opt-in soak on Bun 1.4.2 (#1273) with an esbuild Worker bundle.
-It has an 80-minute job budget; the ordinary 25-minute test job still skips the soak.
+It runs nightly at 08:17 UTC against `develop`, manually via `workflow_dispatch`, and when the `relay-soak` label is applied to a PR targeting `main` or `develop` (#1900).
+GitHub schedules use the default branch workflow, so the nightly cadence starts once this workflow reaches `main`; it checks out `develop`.
+An opt-in PR runs the full soak even when its diff would otherwise be scoped out; remove and reapply the label to test a later head.
+The job has an 80-minute budget; fast relay unit and integration tests remain in CI Test worker 2 on PRs selected for tests.
 No Cloudflare account, deployed Worker, Apple credential, Apple APNs endpoint or model turn is used.
 
 ## Reuse and run
