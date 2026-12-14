@@ -5,6 +5,7 @@ import Synchronization
 #if os(macOS)
 enum OwnedFixtureProcessError: Error {
     case spawnFailed(Int32)
+    case spawnAdmissionClosed
     case readTimeout
     case writeTimeout
     case lineTooLarge
@@ -24,20 +25,23 @@ private final class CancellationFlag: @unchecked Sendable {
 /// Every signal (`SIGTERM`, `SIGKILL`, `kill(-pgid, 0)`) and non-reaping liveness check
 /// (`waitid(..., WNOHANG | WNOWAIT)`) executes under `lock` while `phase != .retired`.
 /// Before `waitpid(pid, ...)` releases the leader PID back to the kernel, the single
-/// reaper unregisters this owner from `ActiveFixtureGroups` and transitions `phase = .retired`
-/// under `lock`, making it impossible for any signal path to target a recycled PGID.
-private final class ProcessGroupOwner: @unchecked Sendable {
+/// reaper unregisters this owner from its `FixtureGroupRegistry` and transitions
+/// `phase = .retired` under `lock`, making it impossible for any signal path to target
+/// a recycled PGID.
+final class ProcessGroupOwner: @unchecked Sendable {
     private enum Phase {
         case active
         case retired
     }
 
     let pid: pid_t
+    private let registry: FixtureGroupRegistry
     private let lock = NSLock()
     private var phase: Phase = .active
 
-    init(pid: pid_t) {
+    init(pid: pid_t, registry: FixtureGroupRegistry) {
         self.pid = pid
+        self.registry = registry
     }
 
     func signalGroup(_ signalNumber: Int32) {
@@ -81,7 +85,7 @@ private final class ProcessGroupOwner: @unchecked Sendable {
     /// Unregisters from process-wide signal/atexit cleanup and permanently disables all
     /// signaling on `-pid`. Returns `true` to the single caller authorized to invoke `waitpid`.
     func retireForReap() -> Bool {
-        ActiveFixtureGroups.unregister(self)
+        registry.unregister(self)
         return lock.withLock {
             guard phase != .retired else { return false }
             phase = .retired
@@ -90,92 +94,102 @@ private final class ProcessGroupOwner: @unchecked Sendable {
     }
 }
 
-/// Process-wide registry of active fixture process groups.
-/// Uses `DispatchSource.makeSignalSource` (off-signal-stack, safe for Swift storage and
-/// bounded SIGTERM -> SIGKILL cleanup) and `atexit` so runner interruption or exit cannot
-/// leave fixture trees alive.
-private enum ActiveFixtureGroups {
-    private static let lock = NSLock()
-    private static let signalQueue = DispatchQueue(
-        label: "live.yooz.remi.tests.fixture-signals",
-        qos: .userInitiated
-    )
-    nonisolated(unsafe) private static var activeOwners: [ObjectIdentifier: ProcessGroupOwner] = [:]
-    nonisolated(unsafe) private static var installed = false
-    nonisolated(unsafe) private static var handlingSignal = false
-    nonisolated(unsafe) private static var signalSources: [DispatchSourceSignal] = []
-    nonisolated(unsafe) private static var priorHandlers: [Int32: sig_t?] = [:]
+/// Synchronized registry of active fixture process groups.
+///
+/// Holds `lock` across arming signal/`atexit` handlers, checking spawn admission,
+/// executing `posix_spawn`, and inserting the new `ProcessGroupOwner`, while signal
+/// and `atexit` cleanup close spawn admission and drain the active snapshot under
+/// the same `lock`. This eliminates any race between spawning and process-wide teardown.
+final class FixtureGroupRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeOwners: [ObjectIdentifier: ProcessGroupOwner] = [:]
+    private var armed = false
+    private var admissionClosed = false
+    private let armHandlersLockedImpl: () -> Void
+    private var onBeforeSpawnLocked: (() -> Void)?
 
-    private static func isIgnoredSignalHandler(_ handler: sig_t?) -> Bool {
-        unsafeBitCast(handler, to: UnsafeRawPointer?.self) == unsafeBitCast(SIG_IGN, to: UnsafeRawPointer?.self)
+    init(armHandlers: @escaping () -> Void = {}) {
+        self.armHandlersLockedImpl = armHandlers
     }
 
-    private static func installLocked() {
-        guard !installed else { return }
-        installed = true
-
-        atexit {
-            ActiveFixtureGroups.terminateAllOnProcessExit()
-        }
-
-        for sig in [SIGINT, SIGTERM] {
-            let prior = Darwin.signal(sig, SIG_IGN)
-            if isIgnoredSignalHandler(prior) { continue }
-            priorHandlers[sig] = prior
-
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
-            source.setEventHandler {
-                ActiveFixtureGroups.handleSignal(sig)
-            }
-            signalSources.append(source)
-            source.resume()
-        }
+    var isArmed: Bool {
+        lock.withLock { armed }
     }
 
-    static func register(_ owner: ProcessGroupOwner) {
-        guard owner.pid > 1 else { return }
+    var isAdmissionClosed: Bool {
+        lock.withLock { admissionClosed }
+    }
+
+    var activeCount: Int {
+        lock.withLock { activeOwners.count }
+    }
+
+    func setBeforeSpawnHookForTesting(_ hook: (() -> Void)?) {
         lock.withLock {
-            installLocked()
-            activeOwners[ObjectIdentifier(owner)] = owner
+            onBeforeSpawnLocked = hook
         }
     }
 
-    static func unregister(_ owner: ProcessGroupOwner) {
+    /// Arms handlers if needed, verifies spawn admission is still open, invokes `spawn`,
+    /// and registers the resulting `ProcessGroupOwner` atomically under `lock`.
+    func spawnAndRegister(_ spawn: () throws -> pid_t) throws -> ProcessGroupOwner {
+        try lock.withLock {
+            guard !admissionClosed else {
+                throw OwnedFixtureProcessError.spawnAdmissionClosed
+            }
+            if !armed {
+                armed = true
+                armHandlersLockedImpl()
+            }
+            onBeforeSpawnLocked?()
+            let pid = try spawn()
+            let owner = ProcessGroupOwner(pid: pid, registry: self)
+            if pid > 1 {
+                activeOwners[ObjectIdentifier(owner)] = owner
+            }
+            return owner
+        }
+    }
+
+    func unregister(_ owner: ProcessGroupOwner) {
         lock.withLock {
             _ = activeOwners.removeValue(forKey: ObjectIdentifier(owner))
         }
     }
 
-    private static func handleSignal(_ sig: Int32) {
-        let (shouldHandle, sources, prior): (Bool, [DispatchSourceSignal], sig_t?) = lock.withLock {
-            guard !handlingSignal else { return (false, [], nil) }
-            handlingSignal = true
-            let currentSources = signalSources
-            signalSources.removeAll()
-            return (true, currentSources, priorHandlers[sig] ?? nil)
-        }
-        guard shouldHandle else { return }
-
-        for source in sources {
-            source.cancel()
-        }
-
-        terminateAllOnProcessExit()
-
-        if let prior {
-            _ = Darwin.signal(sig, prior)
-        } else {
-            _ = Darwin.signal(sig, SIG_DFL)
-        }
-        _ = Darwin.raise(sig)
-    }
-
-    private static func terminateAllOnProcessExit() {
-        let owners: [ProcessGroupOwner] = lock.withLock {
+    /// Closes spawn admission and drains the active owners snapshot under `lock`.
+    func closeAdmissionAndTakeSnapshot() -> [ProcessGroupOwner] {
+        lock.withLock {
+            admissionClosed = true
             let list = Array(activeOwners.values)
             activeOwners.removeAll()
             return list
         }
+    }
+
+    /// Runs `prepare` under `lock`; if `prepare` elects to handle the signal, closes
+    /// spawn admission and drains active owners atomically before releasing `lock`.
+    func beginSignalCleanup<State>(
+        _ prepare: () -> (shouldHandle: Bool, state: State)
+    ) -> (shouldHandle: Bool, state: State, owners: [ProcessGroupOwner]) {
+        lock.withLock {
+            let result = prepare()
+            guard result.shouldHandle else {
+                return (false, result.state, [])
+            }
+            admissionClosed = true
+            let list = Array(activeOwners.values)
+            activeOwners.removeAll()
+            return (true, result.state, list)
+        }
+    }
+
+    func terminateAllOnProcessExit() {
+        let owners = closeAdmissionAndTakeSnapshot()
+        Self.terminateSnapshot(owners)
+    }
+
+    static func terminateSnapshot(_ owners: [ProcessGroupOwner]) {
         guard !owners.isEmpty else { return }
 
         for owner in owners {
@@ -197,6 +211,73 @@ private enum ActiveFixtureGroups {
                 usleep(10_000)
             }
         }
+    }
+}
+
+/// Process-wide registry of active fixture process groups.
+/// Uses `DispatchSource.makeSignalSource` (off-signal-stack, safe for Swift storage and
+/// bounded SIGTERM -> SIGKILL cleanup) and `atexit` so runner interruption or exit cannot
+/// leave fixture trees alive.
+private enum ActiveFixtureGroups {
+    private static let signalQueue = DispatchQueue(
+        label: "live.yooz.remi.tests.fixture-signals",
+        qos: .userInitiated
+    )
+    nonisolated(unsafe) private static var handlingSignal = false
+    nonisolated(unsafe) private static var signalSources: [DispatchSourceSignal] = []
+    nonisolated(unsafe) private static var priorHandlers: [Int32: sig_t?] = [:]
+
+    static let shared = FixtureGroupRegistry(armHandlers: {
+        ActiveFixtureGroups.installHandlersLocked()
+    })
+
+    private static func isIgnoredSignalHandler(_ handler: sig_t?) -> Bool {
+        unsafeBitCast(handler, to: UnsafeRawPointer?.self) == unsafeBitCast(SIG_IGN, to: UnsafeRawPointer?.self)
+    }
+
+    private static func installHandlersLocked() {
+        atexit {
+            ActiveFixtureGroups.shared.terminateAllOnProcessExit()
+        }
+
+        for sig in [SIGINT, SIGTERM] {
+            let prior = Darwin.signal(sig, SIG_IGN)
+            if isIgnoredSignalHandler(prior) { continue }
+            priorHandlers[sig] = prior
+
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+            source.setEventHandler {
+                ActiveFixtureGroups.handleSignal(sig)
+            }
+            signalSources.append(source)
+            source.resume()
+        }
+    }
+
+    private static func handleSignal(_ sig: Int32) {
+        let (shouldHandle, signalState, owners): (Bool, ([DispatchSourceSignal], sig_t?), [ProcessGroupOwner]) =
+            shared.beginSignalCleanup {
+                guard !handlingSignal else { return (false, ([], nil)) }
+                handlingSignal = true
+                let currentSources = signalSources
+                signalSources.removeAll()
+                return (true, (currentSources, priorHandlers[sig] ?? nil))
+            }
+        guard shouldHandle else { return }
+
+        let (sources, prior) = signalState
+        for source in sources {
+            source.cancel()
+        }
+
+        FixtureGroupRegistry.terminateSnapshot(owners)
+
+        if let prior {
+            _ = Darwin.signal(sig, prior)
+        } else {
+            _ = Darwin.signal(sig, SIG_DFL)
+        }
+        _ = Darwin.raise(sig)
     }
 }
 
@@ -676,6 +757,7 @@ final class OwnedFixtureProcess: @unchecked Sendable {
 
     private struct SpawnedHandles: @unchecked Sendable {
         let pid: pid_t
+        let groupOwner: ProcessGroupOwner
         let ioState: PipeIOState
     }
 
@@ -686,7 +768,8 @@ final class OwnedFixtureProcess: @unchecked Sendable {
         environment: [String: String],
         stderrFD: Int32,
         ownedDirectory: URL?,
-        removeDirectoryOnStop: Bool
+        removeDirectoryOnStop: Bool,
+        registry: FixtureGroupRegistry
     ) throws -> SpawnedHandles {
         let inputPipe = try makePipe(nonBlockRead: false, nonBlockWrite: true)
         let outputPipe: (read: Int32, write: Int32)
@@ -769,27 +852,32 @@ final class OwnedFixtureProcess: @unchecked Sendable {
         let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
         defer { for ptr in cEnvp { if let ptr { free(ptr) } } }
 
-        var spawnedPid: pid_t = 0
-        let spawnResult = executablePath.withCString { path in
-            posix_spawn(&spawnedPid, path, &actions, &attr, cArgv, cEnvp)
+        let groupOwner: ProcessGroupOwner
+        do {
+            groupOwner = try registry.spawnAndRegister {
+                var spawnedPid: pid_t = 0
+                let spawnResult = executablePath.withCString { path in
+                    posix_spawn(&spawnedPid, path, &actions, &attr, cArgv, cEnvp)
+                }
+                guard spawnResult == 0, spawnedPid > 0 else {
+                    throw OwnedFixtureProcessError.spawnFailed(spawnResult)
+                }
+                return spawnedPid
+            }
+        } catch {
+            closeAllPipes()
+            if removeDirectoryOnStop, let ownedDirectory {
+                try? FileManager.default.removeItem(at: ownedDirectory)
+            }
+            throw error
         }
 
         _ = Darwin.close(inputPipe.read)
         _ = Darwin.close(outputPipe.write)
 
-        guard spawnResult == 0, spawnedPid > 0 else {
-            _ = Darwin.close(inputPipe.write)
-            _ = Darwin.close(outputPipe.read)
-            _ = Darwin.close(wakePipe.read)
-            _ = Darwin.close(wakePipe.write)
-            if removeDirectoryOnStop, let ownedDirectory {
-                try? FileManager.default.removeItem(at: ownedDirectory)
-            }
-            throw OwnedFixtureProcessError.spawnFailed(spawnResult)
-        }
-
         return SpawnedHandles(
-            pid: spawnedPid,
+            pid: groupOwner.pid,
+            groupOwner: groupOwner,
             ioState: PipeIOState(
                 inputFD: inputPipe.write,
                 outputFD: outputPipe.read,
@@ -806,7 +894,8 @@ final class OwnedFixtureProcess: @unchecked Sendable {
         environment: [String: String],
         standardError: FileHandle? = nil,
         ownedDirectory: URL? = nil,
-        removeDirectoryOnStop: Bool = true
+        removeDirectoryOnStop: Bool = true,
+        registry: FixtureGroupRegistry = ActiveFixtureGroups.shared
     ) async throws {
         guard !executablePath.isEmpty else {
             throw OwnedFixtureProcessError.invalidArguments
@@ -825,15 +914,15 @@ final class OwnedFixtureProcess: @unchecked Sendable {
                 environment: environment,
                 stderrFD: stderrFD,
                 ownedDirectory: ownedDirectory,
-                removeDirectoryOnStop: removeDirectoryOnStop
+                removeDirectoryOnStop: removeDirectoryOnStop,
+                registry: registry
             )
         }
 
         self.pid = handles.pid
-        self.groupOwner = ProcessGroupOwner(pid: handles.pid)
+        self.groupOwner = handles.groupOwner
         self.ioState = handles.ioState
         self.channel = PipeCommandChannel(ioState: handles.ioState)
-        ActiveFixtureGroups.register(groupOwner)
     }
 
     deinit {

@@ -167,10 +167,11 @@ const sessionLifecycle = createSessionHandlers({
     server.sendTo(id, message);
   },
 });
+const preReadyBarrierReceipt = process.env['REMI_DELIVERY_PRE_READY_BARRIER_RECEIPT'];
 lifecycle.addCleanup(async () => {
   await server.stop();
-  await registry.shutdown();
   await pty.close(2000);
+  await registry.shutdown();
 });
 try {
   if (!(await lifecycle.checkParentAlive())) {
@@ -182,7 +183,33 @@ try {
   }
   registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
   await server.start();
+  const livePtyPid = pty.childPid;
+  if (preReadyBarrierReceipt) {
+    process.stdout.write(`${JSON.stringify({ barrier: 'pre-ready', ptyChildPid: livePtyPid })}\n`);
+    await new Promise<void>((resolve) => {
+      if (lifecycle.isStdinClosed() || lifecycle.isStopping()) {
+        resolve();
+        return;
+      }
+      const release = () => {
+        lifecycle.signal.removeEventListener('abort', release);
+        process.stdin.off('end', release);
+        process.stdin.off('close', release);
+        resolve();
+      };
+      lifecycle.signal.addEventListener('abort', release, { once: true });
+      process.stdin.once('end', release);
+      process.stdin.once('close', release);
+    });
+  }
   if (!(await lifecycle.checkParentAlive())) {
+    if (preReadyBarrierReceipt) {
+      writeFileSync(
+        preReadyBarrierReceipt,
+        JSON.stringify({ guard: 'pre-ready', rejected: true, ptyChildPid: livePtyPid }),
+        { mode: 0o600 },
+      );
+    }
     throw new FixtureStoppedError('stdin closed before ready');
   }
   process.stdout.write(

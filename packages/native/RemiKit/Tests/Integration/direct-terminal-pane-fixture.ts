@@ -385,14 +385,15 @@ Bun.serve({
           '--no-telegram',
           ...(useAuth ? [] : ['--no-auth']),
         ];
-        hubProc = Bun.spawn(hubArgs, {
-          cwd: work,
-          env: daemonEnv,
-          stdin: 'ignore',
-          stdout: 'pipe',
-          stderr: 'pipe',
-        });
-        lifecycle.trackSubprocess(hubProc);
+        hubProc = lifecycle.spawnTracked(() =>
+          Bun.spawn(hubArgs, {
+            cwd: work,
+            env: daemonEnv,
+            stdin: 'ignore',
+            stdout: 'pipe',
+            stderr: 'pipe',
+          }),
+        );
         void capture(hubProc.stdout, hubLogs);
         void capture(hubProc.stderr, hubLogs);
         const statusFile = join(home, 'daemon-status.json');
@@ -464,14 +465,15 @@ Bun.serve({
           '--no-telegram',
           ...(useAuth ? [] : ['--no-auth']),
         ];
-        childProc = Bun.spawn(childArgs, {
-          cwd: work,
-          env: daemonEnv,
-          stdin: 'ignore',
-          stdout: 'pipe',
-          stderr: 'pipe',
-        });
-        lifecycle.trackSubprocess(childProc);
+        childProc = lifecycle.spawnTracked(() =>
+          Bun.spawn(childArgs, {
+            cwd: work,
+            env: daemonEnv,
+            stdin: 'ignore',
+            stdout: 'pipe',
+            stderr: 'pipe',
+          }),
+        );
         void capture(childProc.stdout, childLogs);
         void capture(childProc.stderr, childLogs);
         const childStatusFile = join(home, `status-${childPort}.json`);

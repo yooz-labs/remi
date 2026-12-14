@@ -64,21 +64,22 @@ const out = (message: object) => process.stdout.write(`${JSON.stringify(message)
 const until = (check: () => boolean, name: string, milliseconds = 20000) =>
   lifecycle.until(check, name, milliseconds);
 function launch(args: string[]) {
-  const child = Bun.spawn([process.execPath, `${reference}/packages/daemon/src/cli.ts`, ...args], {
-    cwd: join(own, 'work'),
-    env: {
-      HOME: own,
-      REMI_HOME: join(own, 'state'),
-      PATH: `${join(own, 'bin')}:/usr/bin:/bin`,
-      NODE_ENV: 'test',
-      TERM: 'xterm-256color',
-      FAKE_CLAUDE_DIR: join(own, 'driver'),
-    },
-    stdout: 'pipe',
-    stderr: 'pipe',
-    stdin: 'ignore',
-  });
-  lifecycle.trackSubprocess(child);
+  const child = lifecycle.spawnTracked(() =>
+    Bun.spawn([process.execPath, `${reference}/packages/daemon/src/cli.ts`, ...args], {
+      cwd: join(own, 'work'),
+      env: {
+        HOME: own,
+        REMI_HOME: join(own, 'state'),
+        PATH: `${join(own, 'bin')}:/usr/bin:/bin`,
+        NODE_ENV: 'test',
+        TERM: 'xterm-256color',
+        FAKE_CLAUDE_DIR: join(own, 'driver'),
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      stdin: 'ignore',
+    }),
+  );
   void (async () => {
     for await (const chunk of child.stderr) {
       const text = new TextDecoder().decode(chunk);

@@ -39,28 +39,6 @@ if (mode === 'v2') {
   v2Hosts.push(local, tail);
 }
 const port = await reserveRange(1, 50, bind);
-const hub = Bun.spawn(
-  [
-    process.execPath,
-    resolve(import.meta.dir, '../../../../daemon/src/cli.ts'),
-    'serve',
-    '--port',
-    String(port),
-    '--bind',
-    bind,
-    '--no-mdns',
-    '--no-relay',
-    '--no-telegram',
-    ...(mode === 'noauth' ? ['--no-auth'] : []),
-  ],
-  {
-    env,
-    cwd: own,
-    stdout: 'ignore',
-    stderr: 'ignore',
-  },
-);
-lifecycle.trackSubprocess(hub);
 const emit = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let approval = false;
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -69,6 +47,29 @@ lifecycle.addCleanup(async () => {
   await lifecycle.stopTrackedSubprocesses();
 });
 try {
+  const hub = lifecycle.spawnTracked(() =>
+    Bun.spawn(
+      [
+        process.execPath,
+        resolve(import.meta.dir, '../../../../daemon/src/cli.ts'),
+        'serve',
+        '--port',
+        String(port),
+        '--bind',
+        bind,
+        '--no-mdns',
+        '--no-relay',
+        '--no-telegram',
+        ...(mode === 'noauth' ? ['--no-auth'] : []),
+      ],
+      {
+        env,
+        cwd: own,
+        stdout: 'ignore',
+        stderr: 'ignore',
+      },
+    ),
+  );
   await lifecycle.until(() => {
     if (hub.exitCode !== null) throw new Error('source hub did not start');
     return fs.existsSync(join(state, 'daemon-status.json'));

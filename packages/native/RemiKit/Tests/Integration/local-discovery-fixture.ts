@@ -56,34 +56,35 @@ try {
   let collisions = 0;
   const launch = (args: string[]) => {
     let advertised = false;
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        join(repository, 'packages/daemon/src/cli.ts'),
-        ...args,
-        '--bind',
-        bind,
-        '--auth',
-        '--no-relay',
-        '--no-telegram',
-      ],
-      {
-        cwd: join(owned, 'work'),
-        env: {
-          HOME: join(owned, 'home'),
-          REMI_HOME: join(owned, 'state'),
-          PATH: [
-            ...new Set([join(owned, 'bin'), dirname(process.execPath), ...inheritedPath]),
-          ].join(delimiter),
-          NODE_ENV: 'test',
-          TERM: 'xterm',
+    const child = lifecycle.spawnTracked(() =>
+      Bun.spawn(
+        [
+          process.execPath,
+          join(repository, 'packages/daemon/src/cli.ts'),
+          ...args,
+          '--bind',
+          bind,
+          '--auth',
+          '--no-relay',
+          '--no-telegram',
+        ],
+        {
+          cwd: join(owned, 'work'),
+          env: {
+            HOME: join(owned, 'home'),
+            REMI_HOME: join(owned, 'state'),
+            PATH: [
+              ...new Set([join(owned, 'bin'), dirname(process.execPath), ...inheritedPath]),
+            ].join(delimiter),
+            NODE_ENV: 'test',
+            TERM: 'xterm',
+          },
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
         },
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
+      ),
     );
-    lifecycle.trackSubprocess(child);
     void (async () => {
       for await (const chunk of child.stdout) {
         const text = new TextDecoder().decode(chunk);

@@ -44,7 +44,7 @@ export interface FixtureLifecycle {
   isStdinClosed(): boolean;
   checkParentAlive(): Promise<boolean>;
   addCleanup(fn: () => Promise<void> | void): void;
-  trackSubprocess(proc: Bun.Subprocess | undefined): void;
+  spawnTracked<T extends Bun.Subprocess>(spawn: () => T): T;
   stopSubprocess(
     proc: Bun.Subprocess | undefined,
     graceMs?: number,
@@ -239,16 +239,16 @@ export function createFixtureLifecycle(options: LifecycleOptions = {}): FixtureL
     addCleanup(fn) {
       cleanups.push(fn);
     },
-    trackSubprocess(proc) {
-      if (!proc) return;
-      if (stopping) {
-        void stopSubprocess(proc);
-        return;
+    spawnTracked<T extends Bun.Subprocess>(spawn: () => T): T {
+      if (stopping || stdinClosed || controller.signal.aborted) {
+        throw new FixtureStoppedError('spawn refused after shutdown began');
       }
+      const proc = spawn();
       trackedSubprocesses.add(proc);
       void proc.exited.finally(() => {
         trackedSubprocesses.delete(proc);
       });
+      return proc;
     },
     stopSubprocess,
     stopTrackedSubprocesses,

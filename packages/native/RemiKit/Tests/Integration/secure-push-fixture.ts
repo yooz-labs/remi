@@ -567,25 +567,26 @@ try {
     `[daemon]\nbase_port = ${port}\nport_range = 20\n[network]\nrelay = true\nsignaling_url = "${relayOrigin}"\nmdns = false\ntelegram = false\n[auth]\nenabled = true\n`,
     { mode: 0o600 },
   );
-  hub = Bun.spawn(
-    [
-      cliRuntime,
-      '--preload',
-      preloadPath,
-      `${reference}/packages/daemon/src/cli.ts`,
-      'serve',
-      '--relay',
-      '--auth',
-      '--signaling-url',
-      relayOrigin,
-      '--port',
-      String(port),
-      '--no-mdns',
-      '--no-telegram',
-    ],
-    { cwd: directory, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+  hub = lifecycle.spawnTracked(() =>
+    Bun.spawn(
+      [
+        cliRuntime,
+        '--preload',
+        preloadPath,
+        `${reference}/packages/daemon/src/cli.ts`,
+        'serve',
+        '--relay',
+        '--auth',
+        '--signaling-url',
+        relayOrigin,
+        '--port',
+        String(port),
+        '--no-mdns',
+        '--no-telegram',
+      ],
+      { cwd: directory, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    ),
   );
-  lifecycle.trackSubprocess(hub);
   capture(hub.pid, `${reference}/packages/daemon/src/cli.ts`, process.pid);
   const consume = async (stream: ReadableStream<Uint8Array>, path: string) => {
     for await (const chunk of stream) {

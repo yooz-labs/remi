@@ -139,7 +139,7 @@ struct DeliverySourceTests {
             try? errors.close()
         }
         do {
-            let ready = try await peer.readJSONObject()
+            let ready = try OwnedFixtureProcess.decodeJSONObject(await peer.readLineData())
             let port = try #require(ready["port"] as? Int)
             let session = try #require(ready["sessionId"] as? String)
             #expect(port != 18765)

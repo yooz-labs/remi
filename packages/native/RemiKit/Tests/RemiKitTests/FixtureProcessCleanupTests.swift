@@ -327,18 +327,33 @@ struct FixtureProcessCleanupTests {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let dir = try OwnedRecoveryFixture.prepareDirectory()
+        let receiptFile = dir.appendingPathComponent("pre-ready-guard-receipt.json")
         let client = ClientIdentity()
         let fixture = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: ["allow", client.publicIdentity.publicKey],
-            environment: ["TMPDIR": dir.path],
+            environment: [
+                "TMPDIR": dir.path,
+                "REMI_DELIVERY_PRE_READY_BARRIER_RECEIPT": receiptFile.path,
+            ],
             directory: dir
         )
 
         do {
-            // Close stdin immediately before `ready` is emitted. Without `createFixtureLifecycle()`,
-            // delivery-source-fixture.ts ignores stdin EOF during startup, starts `/bin/cat` and
-            // the WebSocket server, and emits a `ready` line on stdout.
+            // Wait until delivery-source-fixture has started `/bin/cat` and the WebSocket server
+            // and paused at the opt-in barrier immediately before the final readiness guard.
+            let barrier = try OwnedFixtureProcess.decodeJSONObject(
+                await fixture.readLineData(timeout: .seconds(15))
+            )
+            #expect(barrier["barrier"] as? String == "pre-ready")
+            let ptyChildPid = pid_t(try #require(barrier["ptyChildPid"] as? Int))
+            #expect(ptyChildPid > 1)
+            #expect(
+                Self.isAlive(ptyChildPid),
+                "Expected /bin/cat child PID \(ptyChildPid) alive at pre-ready barrier"
+            )
+
+            // Close stdin to release the barrier right into the final readiness guard.
             fixture.closeInput()
 
             do {
@@ -346,32 +361,268 @@ struct FixtureProcessCleanupTests {
                 let decoded = String(decoding: unexpectedLine, as: UTF8.self)
                 Issue.record("delivery-source-fixture emitted output despite pre-ready stdin close: \(decoded)")
             } catch OwnedFixtureProcessError.unexpectedEOF {
-                // Expected: fixture aborted startup on pre-ready stdin EOF.
-            }
-
-            let catPids: [pid_t] = await OwnedBlockingWork.runIONoThrow {
-                let ps = Process()
-                let pipe = Pipe()
-                ps.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                ps.arguments = ["-P", String(fixture.pid), "cat"]
-                ps.standardOutput = pipe
-                try? ps.run()
-                ps.waitUntilExit()
-                let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                return out.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+                // Expected: fixture aborted at final readiness guard without emitting ready.
             }
 
             let (directRunning, survivors, _) = await Self.waitUntilTreeDead(
                 directChild: fixture,
-                descendantPids: catPids,
+                descendantPids: [ptyChildPid],
                 timeout: .seconds(6)
             )
             #expect(!directRunning, "Delivery fixture survived pre-ready stdin close")
-            #expect(survivors.isEmpty, "/bin/cat survived pre-ready stdin close: \(survivors)")
+            #expect(survivors.isEmpty, "/bin/cat PID \(ptyChildPid) survived pre-ready stdin close: \(survivors)")
+            #expect(!Self.isAlive(ptyChildPid), "/bin/cat PID \(ptyChildPid) still alive before stop()")
+
+            #expect(
+                FileManager.default.fileExists(atPath: receiptFile.path),
+                "Expected final readiness guard rejection receipt at \(receiptFile.path)"
+            )
+            let receiptData = try Data(contentsOf: receiptFile)
+            let receipt = try #require(JSONSerialization.jsonObject(with: receiptData) as? [String: Any])
+            #expect(receipt["guard"] as? String == "pre-ready")
+            #expect(receipt["rejected"] as? Bool == true)
+            #expect(receipt["ptyChildPid"] as? Int == Int(ptyChildPid))
+
             _ = await fixture.stop()
             #expect(!FileManager.default.fileExists(atPath: dir.path))
         } catch {
             _ = await fixture.stop()
+            throw error
+        }
+    }
+
+    @Test func spawnAdmissionClosureAndRegistrationAreAtomicAcrossRegistryLock() async throws {
+        final class EventRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [String] = []
+            func append(_ event: String) {
+                lock.withLock { events.append(event) }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { events }
+            }
+        }
+
+        let events = EventRecorder()
+        let registry = FixtureGroupRegistry(armHandlers: {
+            events.append("armed")
+        })
+        let enteredSpawnLock = DispatchSemaphore(value: 0)
+        let cleanupQueued = DispatchSemaphore(value: 0)
+        registry.setBeforeSpawnHookForTesting {
+            events.append("beforeSpawn")
+            enteredSpawnLock.signal()
+            // Hold registry.lock briefly while concurrent cleanup contends on the same lock,
+            // proving cleanup cannot take its snapshot until posix_spawn + registration complete.
+            _ = cleanupQueued.wait(timeout: .now() + .seconds(2))
+            usleep(40_000)
+        }
+
+        let dir = try OwnedRecoveryFixture.prepareDirectory()
+        let spawnTask = Task {
+            try await OwnedFixtureProcess(
+                executablePath: "/bin/sleep",
+                arguments: ["30"],
+                currentDirectoryURL: dir,
+                environment: ["PATH": "/usr/bin:/bin"],
+                ownedDirectory: dir,
+                removeDirectoryOnStop: true,
+                registry: registry
+            )
+        }
+
+        let entered = await OwnedBlockingWork.runIONoThrow {
+            enteredSpawnLock.wait(timeout: .now() + .seconds(5)) == .success
+        }
+        #expect(entered, "Expected spawnAndRegister to enter registry lock")
+
+        let cleanupTask = Task {
+            await OwnedBlockingWork.runIONoThrow {
+                cleanupQueued.signal()
+                registry.terminateAllOnProcessExit()
+            }
+        }
+
+        let fixture = try await spawnTask.value
+        await cleanupTask.value
+
+        #expect(events.snapshot() == ["armed", "beforeSpawn"])
+        #expect(registry.isArmed)
+        #expect(registry.isAdmissionClosed)
+        #expect(registry.activeCount == 0)
+
+        // Because registry.lock serialized spawn+registration before terminateAllOnProcessExit()
+        // snapshotted activeOwners, the newly spawned process group must already be terminated
+        // before stop() is called.
+        let (directRunning, _, _) = await Self.waitUntilTreeDead(
+            directChild: fixture,
+            descendantPids: [],
+            timeout: .seconds(4)
+        )
+        #expect(!directRunning, "Process spawned concurrently with exit cleanup escaped snapshot")
+        _ = await fixture.stop()
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+
+        // After admission closure, any subsequent spawn must fail with spawnAdmissionClosed
+        // without invoking posix_spawn and must clean up its owned directory.
+        let closedDir = try OwnedRecoveryFixture.prepareDirectory()
+        let markerFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-closed-admission-marker-\(UUID()).txt")
+        defer { try? FileManager.default.removeItem(at: markerFile) }
+        registry.setBeforeSpawnHookForTesting(nil)
+
+        do {
+            let unexpected = try await OwnedFixtureProcess(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "touch \(markerFile.path)"],
+                currentDirectoryURL: closedDir,
+                environment: ["PATH": "/usr/bin:/bin"],
+                ownedDirectory: closedDir,
+                removeDirectoryOnStop: true,
+                registry: registry
+            )
+            _ = await unexpected.stop()
+            Issue.record("Expected spawn to fail with spawnAdmissionClosed after exit cleanup")
+        } catch OwnedFixtureProcessError.spawnAdmissionClosed {
+            // Expected.
+        }
+        #expect(!FileManager.default.fileExists(atPath: markerFile.path), "Closed admission still executed posix_spawn")
+        #expect(!FileManager.default.fileExists(atPath: closedDir.path), "Owned directory leaked after closed-admission refusal")
+    }
+
+    @Test func spawnTrackedRefusesLateSpawnAfterShutdownAndStdinEOF() async throws {
+        let lifecycleModule = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/owned-fixture-lifecycle.ts")
+
+        // Case 1: Late spawn refused synchronously while cleanup() is in flight, while a
+        // subprocess spawned before shutdown is reaped via TERM -> KILL escalation.
+        let dir1 = try OwnedRecoveryFixture.prepareDirectory()
+        let marker1 = dir1.appendingPathComponent("late-cleanup-marker.txt")
+        let receipt1 = dir1.appendingPathComponent("cleanup-receipt.json")
+        let script1 = dir1.appendingPathComponent("late-spawn-cleanup.ts")
+        let source1 = """
+        import * as fs from 'node:fs';
+        import { FixtureStoppedError, createFixtureLifecycle } from \(try Self.jsonLiteral(lifecycleModule.path));
+
+        const lifecycle = createFixtureLifecycle();
+        const stubborn = lifecycle.spawnTracked(() =>
+          Bun.spawn([
+            process.execPath,
+            '-e',
+            'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);',
+          ], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }),
+        );
+        const stubbornPid = stubborn.pid;
+        lifecycle.addCleanup(async () => {
+          await Bun.sleep(50);
+          await lifecycle.stopTrackedSubprocesses(150, 500);
+        });
+
+        const cleanupPromise = lifecycle.cleanup();
+        let refusedWithFixtureStoppedError = false;
+        let spawnFactoryInvoked = false;
+        try {
+          lifecycle.spawnTracked(() => {
+            spawnFactoryInvoked = true;
+            return Bun.spawn(['/bin/sh', '-c', 'touch ' + \(try Self.jsonLiteral(marker1.path))], {
+              stdin: 'ignore',
+              stdout: 'ignore',
+              stderr: 'ignore',
+            });
+          });
+        } catch (err) {
+          refusedWithFixtureStoppedError = err instanceof FixtureStoppedError;
+        }
+
+        await cleanupPromise;
+        lifecycle.markNormalExit();
+        fs.writeFileSync(\(try Self.jsonLiteral(receipt1.path)), JSON.stringify({
+          stubbornPid,
+          refusedWithFixtureStoppedError,
+          spawnFactoryInvoked,
+        }));
+        process.stdout.write('done\\n');
+        """
+        try Data(source1.utf8).write(to: script1)
+
+        let fixture1 = try await OwnedRecoveryFixture.launch(script: script1, directory: dir1)
+        do {
+            let line = try await fixture1.readLineData(timeout: .seconds(10))
+            #expect(String(decoding: line, as: UTF8.self) == "done")
+            let data = try Data(contentsOf: receipt1)
+            let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let stubbornPid = pid_t(try #require(obj["stubbornPid"] as? Int))
+            #expect(obj["refusedWithFixtureStoppedError"] as? Bool == true)
+            #expect(obj["spawnFactoryInvoked"] as? Bool == false)
+            #expect(!FileManager.default.fileExists(atPath: marker1.path))
+            #expect(!Self.isAlive(stubbornPid), "Tracked SIGTERM-ignoring child \(stubbornPid) survived cleanup")
+            _ = await fixture1.stop()
+            #expect(!FileManager.default.fileExists(atPath: dir1.path))
+        } catch {
+            _ = await fixture1.stop()
+            throw error
+        }
+
+        // Case 2: Late spawn refused synchronously after stdin EOF is observed.
+        let dir2 = try OwnedRecoveryFixture.prepareDirectory()
+        let marker2 = dir2.appendingPathComponent("late-eof-marker.txt")
+        let receipt2 = dir2.appendingPathComponent("eof-receipt.json")
+        let script2 = dir2.appendingPathComponent("late-spawn-eof.ts")
+        let source2 = """
+        import * as fs from 'node:fs';
+        import { FixtureStoppedError, createFixtureLifecycle } from \(try Self.jsonLiteral(lifecycleModule.path));
+
+        const lifecycle = createFixtureLifecycle({ allowPostLoopFinally: true });
+        lifecycle.markInCommandLoop();
+        process.stdout.write('ready\\n');
+        while (!lifecycle.isStdinClosed()) {
+          await Bun.sleep(10);
+        }
+        let refusedWithFixtureStoppedError = false;
+        let spawnFactoryInvoked = false;
+        try {
+          lifecycle.spawnTracked(() => {
+            spawnFactoryInvoked = true;
+            return Bun.spawn(['/bin/sh', '-c', 'touch ' + \(try Self.jsonLiteral(marker2.path))], {
+              stdin: 'ignore',
+              stdout: 'ignore',
+              stderr: 'ignore',
+            });
+          });
+        } catch (err) {
+          refusedWithFixtureStoppedError = err instanceof FixtureStoppedError;
+        }
+        fs.writeFileSync(\(try Self.jsonLiteral(receipt2.path)), JSON.stringify({
+          refusedWithFixtureStoppedError,
+          spawnFactoryInvoked,
+        }));
+        await lifecycle.cleanup();
+        lifecycle.markNormalExit();
+        process.exit(0);
+        """
+        try Data(source2.utf8).write(to: script2)
+
+        let fixture2 = try await OwnedRecoveryFixture.launch(script: script2, directory: dir2)
+        do {
+            let ready = try await fixture2.readLineData(timeout: .seconds(10))
+            #expect(String(decoding: ready, as: UTF8.self) == "ready")
+            fixture2.closeInput()
+            let (directRunning, _, _) = await Self.waitUntilTreeDead(
+                directChild: fixture2,
+                descendantPids: [],
+                timeout: .seconds(6)
+            )
+            #expect(!directRunning, "EOF late-spawn test fixture did not exit after stdin close")
+            let data = try Data(contentsOf: receipt2)
+            let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(obj["refusedWithFixtureStoppedError"] as? Bool == true)
+            #expect(obj["spawnFactoryInvoked"] as? Bool == false)
+            #expect(!FileManager.default.fileExists(atPath: marker2.path))
+            _ = await fixture2.stop()
+            #expect(!FileManager.default.fileExists(atPath: dir2.path))
+        } catch {
+            _ = await fixture2.stop()
             throw error
         }
     }
