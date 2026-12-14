@@ -94,7 +94,7 @@ struct RelayChatAcceptanceSourceTests {
         try await Task.sleep(until: lateHandoff.advanced(by: .milliseconds(2200)))
         #expect(row(late)?.delivery == .handedOff)
         try await until("uncertain after the long wait") { row(late)?.delivery == .uncertain }
-        #expect(Date().timeIntervalSince(lateRow.createdAt) >= 6)
+        #expect(lateHandoff.duration(to: .now) >= .seconds(6))
         try await command("accept", text: late)
         try await until("late accepted result on the original socket") { row(late)?.delivery == .accepted }
         #expect(row(late)?.origin.socket == originalSocket)

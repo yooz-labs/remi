@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -481,6 +482,17 @@ export async function relayChatAcceptanceFixture(publicKeys: readonly string[], 
           throw new Error(`Owned UserPromptSubmit hook refused: ${response.status} ${body}`);
       },
       async restartLegacy() {
+        try {
+          execFileSync('/usr/bin/git', ['cat-file', '-e', `${LEGACY_HUB}^{commit}`], {
+            cwd: ROOT,
+            stdio: 'ignore',
+          });
+        } catch (error) {
+          throw new Error(
+            `Legacy relay fixture requires commit ${LEGACY_HUB}. In a shallow clone, run git fetch --unshallow.`,
+            { cause: error },
+          );
+        }
         const checkout = join(directory, 'legacy');
         mkdirSync(checkout);
         const archive = execFileSync(
@@ -491,14 +503,23 @@ export async function relayChatAcceptanceFixture(publicKeys: readonly string[], 
             'package.json',
             'packages/daemon/src',
             'packages/daemon/package.json',
+            'packages/shared/src',
+            'packages/shared/package.json',
           ],
           { cwd: ROOT, maxBuffer: 32 * 1024 * 1024 },
         );
         execFileSync('/usr/bin/tar', ['-xf', '-', '-C', checkout], { input: archive });
         symlinkSync(join(ROOT, 'node_modules'), join(checkout, 'node_modules'));
-        const daemonModules = join(ROOT, 'packages/daemon/node_modules');
-        if (existsSync(daemonModules))
-          symlinkSync(daemonModules, join(checkout, 'packages/daemon/node_modules'));
+        const liveDaemonModules = join(ROOT, 'packages/daemon/node_modules');
+        const legacyDaemonModules = join(checkout, 'packages/daemon/node_modules');
+        mkdirSync(join(legacyDaemonModules, '@remi'), { recursive: true });
+        symlinkSync('../../../shared', join(legacyDaemonModules, '@remi/shared'));
+        if (existsSync(liveDaemonModules)) {
+          for (const name of readdirSync(liveDaemonModules)) {
+            if (name !== '@remi')
+              symlinkSync(join(liveDaemonModules, name), join(legacyDaemonModules, name));
+          }
+        }
         await hub.stop();
         hub = await startHub(join(checkout, 'packages/daemon/src/cli.ts'));
       },
