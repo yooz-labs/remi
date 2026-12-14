@@ -58,6 +58,18 @@ jobs:
 - **Secrets:** Never commit credentials
 - **Conditional:** Deploy only from protected branches
 
+## Native Apps: Internal Local Mac Gate
+
+Native Swift tests and Xcode builds are an internal local Mac gate, not a GitHub CI pull-request gate. Do not add a self-hosted runner. The `Native Apps` workflow is manual-only (`workflow_dispatch`) and exists for explicit hosted build and archive checks.
+
+Before merging any native pull request, merging a native epic to `develop`, or beginning release preparation, run the local gate on the developer Mac and record the passing checkpoint in the pull request body:
+
+- `swift test --package-path packages/native/RemiKit`
+- `xcodebuild build` for `RemiMac` Debug and Release with destination `platform=macOS`.
+- `xcodebuild build` for `RemiPhone` Debug with destination `generic/platform=iOS Simulator` and Release with destination `generic/platform=iOS`.
+
+Pass a distinct `-derivedDataPath /Volumes/S1/derived/...` and `CODE_SIGNING_ALLOWED=NO` to each of the four Xcode builds.
+
 ## Pipeline Philosophy
 **Fast feedback:** Developers should know in <5 min
 **Clear failures:** Error messages should guide fixes

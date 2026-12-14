@@ -38,8 +38,14 @@ export interface ToolResultBlock {
   readonly tool_name?: string;
 }
 
+/** An image content block */
+export interface ImageBlock {
+  readonly type: 'image';
+  readonly source?: unknown;
+}
+
 /** Union of all content block types */
-export type ContentBlock = TextBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock;
+export type ContentBlock = TextBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock | ImageBlock;
 
 /** Base fields shared by all transcript entries */
 interface TranscriptEntryBase {

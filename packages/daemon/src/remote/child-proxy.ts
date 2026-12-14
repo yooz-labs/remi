@@ -83,6 +83,12 @@ export class ChildProxy {
   get forwardedClientCapabilities(): readonly string[] {
     return this.clientCapabilities;
   }
+  /** Remember the end client's bounded requested capabilities from its hello (#1818, #1838). */
+  setClientCapabilities(capabilities: readonly string[] | undefined): void {
+    if (capabilities !== undefined) {
+      this.clientCapabilities = sanitizeClientCapabilities(capabilities);
+    }
+  }
   /** `child:type` pairs already logged as dropped, so one noisy child cannot flood the log. */
   private readonly loggedUnknownTypes = new Set<string>();
   /** A consumed child sequence must never move to a replacement socket on this channel. */
@@ -221,8 +227,7 @@ export class ChildProxy {
   ) {}
   async send(sessionId: string, message: ProtocolMessage): Promise<void> {
     // The peer's own list is untrusted input: bound it before it is stored, as the child will.
-    if (message.type === 'hello')
-      this.clientCapabilities = sanitizeClientCapabilities(message.clientCapabilities);
+    if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
     return this.sendToChild(sessionId, { kind: 'message', message });
   }
   /** Original units only; the strict child service owns syntax and all transfer effects. */

@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.3-dev.8'; // REMI_COMPILED_VERSION
+      return '0.9.3-dev.13'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.3-dev.8'; // REMI_COMPILED_VERSION
+    return '0.9.3-dev.13'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -1564,7 +1564,7 @@ const capabilitiesForConnection = (
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
   // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
-  ...(!serveMode && (harnessId !== 'claude' || hookServer !== null)
+  ...(!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))
     ? [SESSION_COMPACTION_CAPABILITY]
     : []),
   ...(notificationHostService?.isAvailable(id) ? ['notifications'] : []),

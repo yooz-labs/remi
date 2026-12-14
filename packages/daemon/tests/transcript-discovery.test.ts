@@ -248,4 +248,103 @@ describe('TranscriptDiscovery', () => {
 
     expect(result).toBe(targetPath);
   });
+
+  test('extracts lastMessage and messageCount from human queued_command attachments while ignoring non-human and meta ones', () => {
+    const projectDir = makeProjectDir('/Users/test/queued-preview');
+    writeTranscript(projectDir, 'session-queued', [
+      makeAssistantEntry('working on step 1'),
+      {
+        type: 'attachment',
+        isSidechain: false,
+        uuid: 'att-human',
+        timestamp: new Date().toISOString(),
+        attachment: {
+          type: 'queued_command',
+          prompt: 'mid-turn human follow-up',
+          commandMode: 'prompt',
+          origin: { kind: 'human' },
+          timestamp: new Date().toISOString(),
+        },
+      },
+      {
+        type: 'attachment',
+        isSidechain: false,
+        uuid: 'att-peer',
+        timestamp: new Date().toISOString(),
+        attachment: {
+          type: 'queued_command',
+          prompt: 'peer message must not become preview',
+          commandMode: 'prompt',
+          origin: { kind: 'peer' },
+          timestamp: new Date().toISOString(),
+        },
+      },
+      {
+        type: 'attachment',
+        isSidechain: false,
+        isMeta: true,
+        uuid: 'att-meta',
+        timestamp: new Date().toISOString(),
+        attachment: {
+          type: 'queued_command',
+          prompt: 'meta message must not be counted or shown',
+          commandMode: 'prompt',
+          origin: { kind: 'human' },
+          timestamp: new Date().toISOString(),
+        },
+      },
+    ]);
+
+    const discovery = new TranscriptDiscovery({ projectsDir: TEMP_DIR });
+    const sessions = discovery.discoverSessions();
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.messageCount).toBe(2);
+    expect(sessions[0]?.lastMessage).toBe('mid-turn human follow-up');
+  });
+
+  test('handles array-block queued_command prompts in readFileTail: text+image, image-only, and malformed blocks', () => {
+    const projectDir = makeProjectDir('/Users/test/queued-blocks');
+    const makeQueued = (uuid: string, prompt: unknown) => ({
+      type: 'attachment',
+      isSidechain: false,
+      uuid,
+      timestamp: new Date().toISOString(),
+      attachment: {
+        type: 'queued_command',
+        prompt,
+        commandMode: 'prompt',
+        origin: { kind: 'human' },
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    writeTranscript(projectDir, 'session-blocks', [
+      makeAssistantEntry('initial reply'),
+      makeQueued('att-text-image', [
+        { type: 'text', text: 'check this screenshot' },
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: 'SECRET_BASE64_IMAGE_DATA' },
+        },
+      ]),
+      makeQueued('att-image-only', [
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: 'ONLY_IMAGE_BASE64_DATA' },
+        },
+      ]),
+      makeQueued('att-malformed-text', [{ type: 'text', text: 123 }]),
+    ]);
+
+    const discovery = new TranscriptDiscovery({ projectsDir: TEMP_DIR });
+    const sessions = discovery.discoverSessions();
+
+    expect(sessions).toHaveLength(1);
+    // initial assistant + text-and-image + image-only (user entry with no text); malformed entry is dropped
+    expect(sessions[0]?.messageCount).toBe(3);
+    expect(sessions[0]?.lastMessage).toBe('check this screenshot');
+    expect(sessions[0]?.lastMessage).not.toContain('SECRET_BASE64_IMAGE_DATA');
+    expect(sessions[0]?.lastMessage).not.toContain('ONLY_IMAGE_BASE64_DATA');
+  });
 });
