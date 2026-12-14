@@ -1,9 +1,10 @@
 /**
  * Shared process-tree lifecycle, stdin-EOF (parent death) watchdog, signal handling,
- * and scratch-home daemon reaper for native Swift integration test fixtures (#1880).
+ * and owned subprocess tracking for native Swift integration test fixtures (#1880).
+ *
+ * Cleanup signals ONLY Bun.Subprocess handles directly spawned and tracked by this
+ * fixture (never scanning PID files or matching external command substrings).
  */
-import * as fs from 'node:fs';
-import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 export class FixtureStoppedError extends Error {
@@ -35,180 +36,13 @@ export async function stopSubprocess(
   }
 }
 
-interface ProcessInspection {
-  pid: number;
-  pgid: number;
-  command: string;
-}
-
-function inspectProcess(pid: number): ProcessInspection | null {
-  if (!Number.isInteger(pid) || pid <= 1) return null;
-  const result = Bun.spawnSync(['/bin/ps', '-p', String(pid), '-o', 'pid=,pgid=,command='], {
-    stdout: 'pipe',
-    stderr: 'ignore',
-  });
-  if (result.exitCode !== 0) return null;
-  const line = new TextDecoder().decode(result.stdout).trim();
-  if (!line) return null;
-  const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-  if (!match?.[1] || !match[2] || !match[3]) return null;
-  return {
-    pid: Number(match[1]),
-    pgid: Number(match[2]),
-    command: match[3],
-  };
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    return true;
-  }
-}
-
-function ownPgid(): number {
-  return inspectProcess(process.pid)?.pgid ?? -1;
-}
-
-function signalVerifiedTarget(target: ProcessInspection, signal: NodeJS.Signals, myPgid: number) {
-  const signalOne = (id: number) => {
-    try {
-      process.kill(id, signal);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
-        // Ignore EPERM on already-exiting zombies.
-      }
-    }
-  };
-  if (target.pgid === target.pid && target.pgid !== myPgid && target.pgid > 1) {
-    signalOne(-target.pgid);
-  }
-  signalOne(target.pid);
-}
-
-function readPidFile(filePath: string): number | null {
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
-    const pid = Number(raw);
-    return Number.isInteger(pid) && pid > 1 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-function readJsonPid(filePath: string, keys: readonly string[]): number[] {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    const pids: number[] = [];
-    for (const key of keys) {
-      const value = parsed[key];
-      if (typeof value === 'number' && Number.isInteger(value) && value > 1) {
-        pids.push(value);
-      }
-    }
-    return pids;
-  } catch {
-    return [];
-  }
-}
-
-export interface ReapOptions {
-  /** Extra PID files (e.g. consumerPidFile, driver/pid) belonging to this fixture. */
-  extraPidFiles?: readonly string[];
-  /** Explicit PIDs owned directly by this fixture (e.g. PTYSession.childPid). */
-  extraPids?: readonly number[];
-  /** Substrings that must appear in `ps -o command=` before signaling a discovered PID. */
-  allowedCommandSubstrings: readonly string[];
-  /** Grace period after SIGTERM before escalating to SIGKILL. */
-  graceMs?: number;
-}
-
-/**
- * Terminates any surviving hub, daemon, or fake-agent processes registered under a fixture's
- * private `REMI_HOME` (never touching ambient processes outside `allowedCommandSubstrings`).
- */
-export async function reapRemiHomeProcesses(
-  remiHome: string | undefined,
-  options: ReapOptions,
-): Promise<void> {
-  const candidates = new Set<number>();
-  for (const pid of options.extraPids ?? []) {
-    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) candidates.add(pid);
-  }
-  for (const pidFile of options.extraPidFiles ?? []) {
-    const pid = readPidFile(pidFile);
-    if (pid !== null && pid !== process.pid) candidates.add(pid);
-  }
-  if (remiHome && fs.existsSync(remiHome)) {
-    const daemonPid = readPidFile(join(remiHome, 'daemon.pid'));
-    if (daemonPid !== null && daemonPid !== process.pid) candidates.add(daemonPid);
-
-    try {
-      for (const name of fs.readdirSync(remiHome)) {
-        if (name.startsWith('status-') && name.endsWith('.json')) {
-          for (const pid of readJsonPid(join(remiHome, name), ['pid'])) {
-            if (pid !== process.pid) candidates.add(pid);
-          }
-        }
-      }
-    } catch {
-      // Directory may already be removing.
-    }
-
-    for (const subdir of ['live-sessions', 'local-endpoints']) {
-      const folder = join(remiHome, subdir);
-      if (!fs.existsSync(folder)) continue;
-      try {
-        for (const name of fs.readdirSync(folder)) {
-          if (!name.endsWith('.json')) continue;
-          for (const pid of readJsonPid(join(folder, name), ['pid', 'claudeChildPid'])) {
-            if (pid !== process.pid) candidates.add(pid);
-          }
-        }
-      } catch {
-        // Ignore transient directory errors during teardown.
-      }
-    }
-  }
-
-  const targets: ProcessInspection[] = [];
-  for (const pid of candidates) {
-    const info = inspectProcess(pid);
-    if (!info) continue;
-    if (options.allowedCommandSubstrings.some((marker) => info.command.includes(marker))) {
-      targets.push(info);
-    }
-  }
-  if (targets.length === 0) return;
-
-  const myPgid = ownPgid();
-  for (const target of targets) signalVerifiedTarget(target, 'SIGTERM', myPgid);
-
-  const graceMs = options.graceMs ?? 2000;
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && targets.some((target) => isAlive(target.pid))) {
-    await Bun.sleep(20);
-  }
-
-  const survivors = targets.filter((target) => isAlive(target.pid));
-  if (survivors.length > 0) {
-    for (const target of survivors) signalVerifiedTarget(target, 'SIGKILL', myPgid);
-    const killDeadline = Date.now() + 1000;
-    while (Date.now() < killDeadline && survivors.some((target) => isAlive(target.pid))) {
-      await Bun.sleep(10);
-    }
-  }
-}
-
 export interface FixtureLifecycle {
   readonly signal: AbortSignal;
   readonly lines: AsyncIterable<string>;
   nextLine(): Promise<string | null>;
   isStopping(): boolean;
   isStdinClosed(): boolean;
+  checkParentAlive(): Promise<boolean>;
   addCleanup(fn: () => Promise<void> | void): void;
   trackSubprocess(proc: Bun.Subprocess | undefined): void;
   stopSubprocess(
@@ -216,6 +50,7 @@ export interface FixtureLifecycle {
     graceMs?: number,
     killGraceMs?: number,
   ): Promise<void>;
+  stopTrackedSubprocesses(graceMs?: number, killGraceMs?: number): Promise<void>;
   until(check: () => boolean, label: string, timeoutMs?: number): Promise<void>;
   markInCommandLoop(): void;
   markNormalExit(): void;
@@ -229,7 +64,7 @@ export interface LifecycleOptions {
 
 /**
  * Installs parent-death (`stdin` EOF / `stdout` `EPIPE`) detection, `SIGTERM`/`SIGINT` handlers,
- * an abortable `until` helper, subprocess tracking, and idempotent singleton `cleanup()`.
+ * an abortable `until` helper, owned subprocess tracking, and idempotent singleton `cleanup()`.
  */
 export function createFixtureLifecycle(options: LifecycleOptions = {}): FixtureLifecycle {
   const controller = new AbortController();
@@ -256,6 +91,12 @@ export function createFixtureLifecycle(options: LifecycleOptions = {}): FixtureL
     wake();
   });
 
+  const stopTrackedSubprocesses = async (graceMs = 2500, killGraceMs = 1500): Promise<void> => {
+    const active = [...trackedSubprocesses];
+    trackedSubprocesses.clear();
+    await Promise.all(active.map((proc) => stopSubprocess(proc, graceMs, killGraceMs)));
+  };
+
   const runCleanup = (): Promise<void> => {
     cleanupPromise ??= (async () => {
       stopping = true;
@@ -279,8 +120,7 @@ export function createFixtureLifecycle(options: LifecycleOptions = {}): FixtureL
           console.error('Owned cleanup warning:', err);
         }
       }
-      await Promise.all([...trackedSubprocesses].map((proc) => stopSubprocess(proc)));
-      trackedSubprocesses.clear();
+      await stopTrackedSubprocesses();
     })();
     return cleanupPromise;
   };
@@ -390,13 +230,28 @@ export function createFixtureLifecycle(options: LifecycleOptions = {}): FixtureL
     nextLine,
     isStopping: () => stopping,
     isStdinClosed: () => stdinClosed,
+    async checkParentAlive() {
+      if (stopping || stdinClosed) return false;
+      // Yield one macrotask so the runtime polls stdin and delivers any already-pending EOF.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      return !stopping && !stdinClosed;
+    },
     addCleanup(fn) {
       cleanups.push(fn);
     },
     trackSubprocess(proc) {
-      if (proc) trackedSubprocesses.add(proc);
+      if (!proc) return;
+      if (stopping) {
+        void stopSubprocess(proc);
+        return;
+      }
+      trackedSubprocesses.add(proc);
+      void proc.exited.finally(() => {
+        trackedSubprocesses.delete(proc);
+      });
     },
     stopSubprocess,
+    stopTrackedSubprocesses,
     async until(check, label, timeoutMs = 15000) {
       const deadline = performance.now() + timeoutMs;
       while (!check()) {

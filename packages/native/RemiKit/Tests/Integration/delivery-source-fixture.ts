@@ -15,7 +15,7 @@ import { SessionRegistry } from '../../../../daemon/src/session/session-registry
 import { SessionRegistryFile } from '../../../../daemon/src/session/session-registry-file';
 import { SessionStore } from '../../../../daemon/src/session/session-store';
 import { TranscriptDiscovery } from '../../../../daemon/src/transcript/transcript-discovery';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { FixtureStoppedError, createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const lifecycle = createFixtureLifecycle();
 
@@ -115,26 +115,33 @@ const sessionLifecycle = createSessionHandlers({
 });
 lifecycle.addCleanup(async () => {
   await server.stop();
-  const pid = pty.childPid;
   await registry.shutdown();
-  if (pid) {
-    await reapRemiHomeProcesses(undefined, {
-      extraPids: [pid],
-      allowedCommandSubstrings: ['/bin/cat'],
-    });
-  }
+  await pty.close(2000);
 });
 try {
+  if (!(await lifecycle.checkParentAlive())) {
+    throw new FixtureStoppedError('stdin closed before pty start');
+  }
   await pty.start();
+  if (!(await lifecycle.checkParentAlive())) {
+    throw new FixtureStoppedError('stdin closed after pty start');
+  }
   registry.registerSession(sessionId, directory, pty, new MessageAPI({ sessionId }), true);
   await server.start();
+  if (!(await lifecycle.checkParentAlive())) {
+    throw new FixtureStoppedError('stdin closed before ready');
+  }
   process.stdout.write(`${JSON.stringify({ port: server.port, sessionId })}\n`);
   for await (const line of lifecycle.lines) {
     if (line === 'stats') process.stdout.write(`${JSON.stringify({ inputs, outputBytes })}\n`);
     if (line === 'stop') break;
   }
+} catch (err) {
+  if (!(err instanceof FixtureStoppedError)) throw err;
+  process.exitCode = 1;
 } finally {
   await lifecycle.cleanup();
   lifecycle.markNormalExit();
 }
+process.exit(process.exitCode ?? 0);
 // The owned profile and logs are deliberately retained for review; no user state is read.

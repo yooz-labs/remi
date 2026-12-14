@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Bonjour } from '../../../../daemon/node_modules/bonjour-service';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
 
@@ -31,17 +31,13 @@ while [ ! -e '${release}' ]; do sleep 0.1; done
 `,
   { mode: 0o700 },
 );
-const processes: ReturnType<typeof Bun.spawn>[] = [];
 lifecycle.addCleanup(async () => {
   try {
     writeFileSync(release, '');
   } catch {
     // Scratch directory may not exist.
   }
-  await Promise.all(processes.map((child) => lifecycle.stopSubprocess(child)));
-  await reapRemiHomeProcesses(join(owned, 'state'), {
-    allowedCommandSubstrings: [owned, repository],
-  });
+  await lifecycle.stopTrackedSubprocesses();
 });
 const until = (condition: () => boolean, milliseconds = 20000) =>
   lifecycle.until(condition, 'Owned discovery fixture deadline', milliseconds);
@@ -87,7 +83,6 @@ try {
         stderr: 'pipe',
       },
     );
-    processes.push(child);
     lifecycle.trackSubprocess(child);
     void (async () => {
       for await (const chunk of child.stdout) {

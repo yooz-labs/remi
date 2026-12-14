@@ -174,7 +174,7 @@ struct DirectTerminalPaneSourceTests {
             let jsonText = String(decoding: jsonData, as: UTF8.self)
             let args = [mode, client.publicKeyBase64] + (options.isEmpty ? [] : [jsonText])
             let dir = try OwnedRecoveryFixture.prepareDirectory()
-            let proc = try OwnedRecoveryFixture.launch(
+            let proc = try await OwnedRecoveryFixture.launch(
                 script: script,
                 arguments: args,
                 environment: ["TMPDIR": dir.path],

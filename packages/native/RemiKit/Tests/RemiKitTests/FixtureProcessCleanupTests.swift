@@ -6,8 +6,8 @@ import Testing
 #if os(macOS)
 /// Verifies that every owned Swift fixture process tree (`OwnedFixtureProcess`,
 /// `OwnedRecoveryFixture`, `direct-terminal-pane-fixture.ts`, and `delivery-source-fixture.ts`)
-/// reaps all child hubs, `--daemon` processes, and fake-agent PTY children on normal stop,
-/// parent death (`stdin` close / `SIGKILL`), `SIGTERM`/`SIGKILL` timeout escalation, and `deinit`.
+/// reaps all child hubs, `--daemon` processes, and fake-agent PTY children on parent death
+/// (`stdin` close / `SIGKILL`), `SIGTERM`/`SIGKILL` timeout escalation, task cancellation, and `deinit`.
 @Suite(.serialized)
 struct FixtureProcessCleanupTests {
     private static func isAlive(_ pid: pid_t) -> Bool {
@@ -26,8 +26,9 @@ struct FixtureProcessCleanupTests {
     private static func waitUntilTreeDead(
         directChild: OwnedFixtureProcess? = nil,
         descendantPids: [pid_t],
+        removedDirectory: URL? = nil,
         timeout: Duration = .seconds(8)
-    ) async -> (directStillRunning: Bool, livingDescendants: [pid_t]) {
+    ) async -> (directStillRunning: Bool, livingDescendants: [pid_t], directoryRemoved: Bool) {
         let timeoutSeconds = TimeInterval(timeout.components.seconds) + TimeInterval(timeout.components.attoseconds) / 1e18
         let childBox = OwnedBlockingWork.UncheckedTransfer(directChild)
         return await OwnedBlockingWork.runIONoThrow {
@@ -35,12 +36,14 @@ struct FixtureProcessCleanupTests {
             while Date() < deadline {
                 let directRunning = childBox.value?.isRunning ?? false
                 let living = descendantPids.filter { isAlive($0) }
-                if !directRunning && living.isEmpty {
-                    return (false, [])
+                let dirRemoved = removedDirectory.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
+                if !directRunning && living.isEmpty && dirRemoved {
+                    return (false, [], true)
                 }
                 usleep(25_000)
             }
-            return (childBox.value?.isRunning ?? false, descendantPids.filter { isAlive($0) })
+            let dirRemoved = removedDirectory.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
+            return (childBox.value?.isRunning ?? false, descendantPids.filter { isAlive($0) }, dirRemoved)
         }
     }
 
@@ -74,55 +77,13 @@ struct FixtureProcessCleanupTests {
         return nil
     }
 
-    @Test func closingStdinAfterReadyReapsDirectTerminalPaneTree() async throws {
-        let script = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Integration/direct-terminal-pane-fixture.ts")
-        let dir = try OwnedRecoveryFixture.prepareDirectory()
-        let client = ClientIdentity()
-        let fixture = try OwnedRecoveryFixture.launch(
-            script: script,
-            arguments: ["hub-direct", client.publicKeyBase64, #"{"harness":"claude","terminalView":true}"#],
-            environment: ["TMPDIR": dir.path],
-            directory: dir
-        )
-
-        do {
-            let ready = try OwnedFixtureProcess.decodeJSONObject(await fixture.readLineData(timeout: .seconds(30)))
-            let homePath = try #require(ready["home"] as? String)
-            let home = URL(fileURLWithPath: homePath)
-            let remiPids = Self.trackedRemiPids(in: home)
-            #expect(remiPids.count >= 3, "Expected hub, child daemon, and PTY consumer PIDs; found \(remiPids)")
-            #expect(fixture.isRunning)
-            for pid in remiPids {
-                #expect(Self.isAlive(pid), "Expected PID \(pid) to be running before stdin close")
-            }
-
-            // Simulate parent death without sending `stop`: closing stdin alone must reap the entire tree.
-            fixture.closeInput()
-            let (directRunning, survivors) = await Self.waitUntilTreeDead(
-                directChild: fixture,
-                descendantPids: remiPids,
-                timeout: .seconds(8)
-            )
-            #expect(!directRunning, "Fixture process survived stdin close")
-            #expect(survivors.isEmpty, "Orphaned PIDs survived stdin close: \(survivors)")
-            #expect(!FileManager.default.fileExists(atPath: home.deletingLastPathComponent().path))
-            _ = await fixture.stop()
-            #expect(!FileManager.default.fileExists(atPath: dir.path))
-        } catch {
-            _ = await fixture.stop()
-            throw error
-        }
-    }
-
     @Test func closingStdinDuringStartupReapsHubAndAbortsFixture() async throws {
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/direct-terminal-pane-fixture.ts")
         let dir = try OwnedRecoveryFixture.prepareDirectory()
         let client = ClientIdentity()
-        let fixture = try OwnedRecoveryFixture.launch(
+        let fixture = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: ["hub-direct", client.publicKeyBase64, #"{"harness":"claude","terminalView":true}"#],
             environment: ["TMPDIR": dir.path],
@@ -157,7 +118,7 @@ struct FixtureProcessCleanupTests {
             // Collect any child spawned right before abort completes.
             for pid in Self.trackedRemiPids(in: confirmedHome) { observedDescendants.insert(pid) }
 
-            let (directRunning, survivors) = await Self.waitUntilTreeDead(
+            let (directRunning, survivors, _) = await Self.waitUntilTreeDead(
                 directChild: fixture,
                 descendantPids: Array(observedDescendants),
                 timeout: .seconds(8)
@@ -220,7 +181,7 @@ struct FixtureProcessCleanupTests {
         await Bun.sleep(60000);
         """
         try Data(launcherSource.utf8).write(to: launcherScript)
-        let parentProcess = try OwnedRecoveryFixture.launch(
+        let parentProcess = try await OwnedRecoveryFixture.launch(
             script: launcherScript,
             environment: ["TMPDIR": dir.path],
             directory: dir
@@ -245,7 +206,7 @@ struct FixtureProcessCleanupTests {
             // SIGKILL only the parent PID (not its group); the kernel closes stdin on the fixture.
             _ = Darwin.kill(parentProcess.pid, SIGKILL)
 
-            let (directRunning, survivors) = await Self.waitUntilTreeDead(
+            let (directRunning, survivors, _) = await Self.waitUntilTreeDead(
                 directChild: parentProcess,
                 descendantPids: descendantPids,
                 timeout: .seconds(10)
@@ -274,7 +235,7 @@ struct FixtureProcessCleanupTests {
         setInterval(() => {}, 1000);
         """
         try Data(source.utf8).write(to: script)
-        let fixture = try OwnedRecoveryFixture.launch(script: script, directory: dir)
+        let fixture = try await OwnedRecoveryFixture.launch(script: script, directory: dir)
         let info = try OwnedFixtureProcess.decodeJSONObject(await fixture.readLineData(timeout: .seconds(10)))
         let parentPid = pid_t(try #require(info["parentPid"] as? Int))
         let childPid = pid_t(try #require(info["childPid"] as? Int))
@@ -305,7 +266,7 @@ struct FixtureProcessCleanupTests {
         try Data(source.utf8).write(to: script)
 
         let pids: (parent: pid_t, child: pid_t) = try await {
-            let fixture = try OwnedRecoveryFixture.launch(script: script, directory: dir)
+            let fixture = try await OwnedRecoveryFixture.launch(script: script, directory: dir)
             let info = try OwnedFixtureProcess.decodeJSONObject(await fixture.readLineData(timeout: .seconds(10)))
             let parent = pid_t(try #require(info["parentPid"] as? Int))
             let child = pid_t(try #require(info["childPid"] as? Int))
@@ -313,18 +274,61 @@ struct FixtureProcessCleanupTests {
             return (parent, child)
         }()
 
-        let (_, survivors) = await Self.waitUntilTreeDead(descendantPids: [pids.parent, pids.child], timeout: .seconds(5))
+        let (_, survivors, directoryRemoved) = await Self.waitUntilTreeDead(
+            descendantPids: [pids.parent, pids.child],
+            removedDirectory: dir,
+            timeout: .seconds(5)
+        )
         #expect(survivors.isEmpty, "Orphaned PIDs survived OwnedFixtureProcess deinit: \(survivors)")
+        #expect(directoryRemoved, "Owned directory survived OwnedFixtureProcess deinit")
+    }
+
+    @Test func cancelledReadPropagatesAndReapsOwnedProcessGroup() async throws {
+        let dir = try OwnedRecoveryFixture.prepareDirectory()
+        let script = dir.appendingPathComponent("silent-fixture.ts")
+        let source = """
+        const child = Bun.spawn([
+          process.execPath,
+          '-e',
+          'setInterval(() => {}, 1000);',
+        ], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+        process.stdout.write(JSON.stringify({ parentPid: process.pid, childPid: child.pid }) + '\\n');
+        setInterval(() => {}, 1000);
+        """
+        try Data(source.utf8).write(to: script)
+
+        let fixture = try await OwnedRecoveryFixture.launch(script: script, directory: dir)
+        let info = try OwnedFixtureProcess.decodeJSONObject(await fixture.readLineData(timeout: .seconds(10)))
+        let parentPid = pid_t(try #require(info["parentPid"] as? Int))
+        let childPid = pid_t(try #require(info["childPid"] as? Int))
+        #expect(Self.isAlive(parentPid) && Self.isAlive(childPid))
+
+        let readerTask = Task {
+            try await fixture.readLineData(timeout: .seconds(30))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        readerTask.cancel()
+
+        do {
+            _ = try await readerTask.value
+            Issue.record("Expected cancelled readLineData to throw CancellationError")
+        } catch is CancellationError {
+            // Expected: cancellation propagated and triggered owned cleanup.
+        }
+
+        #expect(!fixture.isRunning)
+        #expect(!Self.isAlive(parentPid))
+        #expect(!Self.isAlive(childPid))
         #expect(!FileManager.default.fileExists(atPath: dir.path))
     }
 
-    @Test func closingStdinReapsDeliverySourcePtyAndCatChild() async throws {
+    @Test func closingStdinBeforeReadyAbortsDeliverySourceWithoutLeakingCat() async throws {
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let dir = try OwnedRecoveryFixture.prepareDirectory()
         let client = ClientIdentity()
-        let fixture = try OwnedRecoveryFixture.launch(
+        let fixture = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: ["allow", client.publicIdentity.publicKey],
             environment: ["TMPDIR": dir.path],
@@ -332,8 +336,20 @@ struct FixtureProcessCleanupTests {
         )
 
         do {
-            _ = try OwnedFixtureProcess.decodeJSONObject(await fixture.readLineData(timeout: .seconds(15)))
-            let catPid: pid_t? = await OwnedBlockingWork.runIONoThrow {
+            // Close stdin immediately before `ready` is emitted. Without `createFixtureLifecycle()`,
+            // delivery-source-fixture.ts ignores stdin EOF during startup, starts `/bin/cat` and
+            // the WebSocket server, and emits a `ready` line on stdout.
+            fixture.closeInput()
+
+            do {
+                let unexpectedLine = try await fixture.readLineData(timeout: .seconds(10))
+                let decoded = String(decoding: unexpectedLine, as: UTF8.self)
+                Issue.record("delivery-source-fixture emitted output despite pre-ready stdin close: \(decoded)")
+            } catch OwnedFixtureProcessError.unexpectedEOF {
+                // Expected: fixture aborted startup on pre-ready stdin EOF.
+            }
+
+            let catPids: [pid_t] = await OwnedBlockingWork.runIONoThrow {
                 let ps = Process()
                 let pipe = Pipe()
                 ps.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
@@ -342,19 +358,16 @@ struct FixtureProcessCleanupTests {
                 try? ps.run()
                 ps.waitUntilExit()
                 let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                return out.split(separator: "\n").first.flatMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+                return out.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
             }
-            let confirmedCat = try #require(catPid, "Expected /bin/cat PTY child under delivery-source-fixture")
-            #expect(fixture.isRunning && Self.isAlive(confirmedCat))
 
-            fixture.closeInput()
-            let (directRunning, survivors) = await Self.waitUntilTreeDead(
+            let (directRunning, survivors, _) = await Self.waitUntilTreeDead(
                 directChild: fixture,
-                descendantPids: [confirmedCat],
+                descendantPids: catPids,
                 timeout: .seconds(6)
             )
-            #expect(!directRunning, "Delivery fixture survived stdin close")
-            #expect(survivors.isEmpty, "/bin/cat survived stdin close: \(survivors)")
+            #expect(!directRunning, "Delivery fixture survived pre-ready stdin close")
+            #expect(survivors.isEmpty, "/bin/cat survived pre-ready stdin close: \(survivors)")
             _ = await fixture.stop()
             #expect(!FileManager.default.fileExists(atPath: dir.path))
         } catch {

@@ -40,7 +40,7 @@ struct DirectAdmissionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-admission-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
-        let peer = try OwnedFixtureProcess(
+        let peer = try await OwnedFixtureProcess(
             executablePath: "/usr/bin/env",
             arguments: ["bun", script.path, mode],
             currentDirectoryURL: directory,

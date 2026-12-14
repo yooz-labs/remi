@@ -1,7 +1,7 @@
 /** Owned source hub; IPC controls only terminal approval and transport retirement (#1574). */
 import * as fs from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const own = fs.realpathSync(process.cwd());
 if (!basename(own).startsWith('remi-swift-pairing-') || fs.readdirSync(own).length !== 0)
@@ -66,10 +66,7 @@ let approval = false;
 let timer: ReturnType<typeof setInterval> | undefined;
 lifecycle.addCleanup(async () => {
   if (timer) clearInterval(timer);
-  await lifecycle.stopSubprocess(hub);
-  await reapRemiHomeProcesses(state, {
-    allowedCommandSubstrings: [own, resolve(import.meta.dir, '../../../../daemon')],
-  });
+  await lifecycle.stopTrackedSubprocesses();
 });
 try {
   await lifecycle.until(() => {

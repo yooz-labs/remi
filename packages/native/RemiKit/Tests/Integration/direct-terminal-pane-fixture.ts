@@ -46,7 +46,7 @@ import {
 } from '../../../../daemon/tests/helpers/codex-threads';
 import { installFakeAgents } from '../../../../daemon/tests/helpers/fake-agent-clis';
 import { FakeAppServer, socketDir } from '../../../../daemon/tests/helpers/fake-app-server';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const [mode, clientKey, rawOptions] = process.argv.slice(2);
 if (!mode || !clientKey) {
@@ -526,13 +526,8 @@ Bun.serve({
         );
       };
 
-      const daemonSourceRoot = resolve(import.meta.dir, '../../../../daemon');
       lifecycle.addCleanup(async () => {
-        await Promise.all([lifecycle.stopSubprocess(childProc), lifecycle.stopSubprocess(hubProc)]);
-        await reapRemiHomeProcesses(home, {
-          extraPidFiles: [consumerPidFile],
-          allowedCommandSubstrings: [directory, daemonSourceRoot, 'pane-consumer.ts'],
-        });
+        await lifecycle.stopTrackedSubprocesses();
       });
 
       await startHub();
@@ -938,14 +933,7 @@ Bun.serve({
         {},
       );
       lifecycle.addCleanup(async () => {
-        const pid = pty.childPid;
         await pty.close(2000);
-        if (pid) {
-          await reapRemiHomeProcesses(undefined, {
-            extraPids: [pid],
-            allowedCommandSubstrings: ['SHORT_TTL_SCREEN', process.execPath],
-          });
-        }
       });
       await capture.prepare(sessionId, pty);
       await pty.start();

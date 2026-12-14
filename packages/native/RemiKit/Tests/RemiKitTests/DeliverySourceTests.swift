@@ -27,7 +27,7 @@ struct DeliverySourceTests {
         let log = own.appendingPathComponent("source.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        let peer = try OwnedRecoveryFixture.launch(script: script,
+        let peer = try await OwnedRecoveryFixture.launch(script: script,
             arguments: [mode, identity.publicIdentity.publicKey],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
             directory: own, standardError: errors, removeDirectoryOnStop: false)
@@ -99,7 +99,7 @@ struct DeliverySourceTests {
                 #expect(active.latestOperationError == MachineStore.outgoingCapacityMessage)
                 #expect(active.outgoingBySession[key]?.items.count == 50)
             }
-            try peer.writeLine("stats")
+            try await peer.writeLine("stats")
             let stats = try await line()
             #expect(stats["inputs"] as? Int == 1) // Reconnect and stale origin never replay input.
             let outputBytes = try #require(stats["outputBytes"] as? Int)

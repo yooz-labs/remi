@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const lifecycle = createFixtureLifecycle();
 const reference = resolve(process.argv[2] ?? '');
@@ -52,7 +52,6 @@ while [ ! -e "$d/release" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 `,
   { mode: 0o700 },
 );
-const processes: ReturnType<typeof Bun.spawn>[] = [];
 let control: WebSocket | undefined;
 let censusPeer: WebSocket | undefined;
 let hookAbort: AbortController | undefined;
@@ -79,7 +78,6 @@ function launch(args: string[]) {
     stderr: 'pipe',
     stdin: 'ignore',
   });
-  processes.push(child);
   lifecycle.trackSubprocess(child);
   void (async () => {
     for await (const chunk of child.stderr) {
@@ -100,11 +98,22 @@ lifecycle.addCleanup(async () => {
   } catch {
     // Scratch directory may already be removed.
   }
-  await reapRemiHomeProcesses(join(own, 'state'), {
-    extraPidFiles: [join(own, 'driver/pid')],
-    allowedCommandSubstrings: [own, `${reference}/packages/daemon/src/cli.ts`],
-  });
-  await Promise.all(processes.map((child) => lifecycle.stopSubprocess(child)));
+  await lifecycle.stopTrackedSubprocesses();
+  // Wait briefly for any hub-spawned child daemon to exit naturally after `driver/release`
+  // terminates its PTY driver (`bin/claude`), before `rmSync(own)` removes `driver/release`.
+  const liveDir = join(own, 'state/live-sessions');
+  const waitDeadline = Date.now() + 3000;
+  while (Date.now() < waitDeadline) {
+    try {
+      const remaining = existsSync(liveDir)
+        ? readdirSync(liveDir).filter((name) => name.endsWith('.json'))
+        : [];
+      if (remaining.length === 0) break;
+    } catch {
+      break;
+    }
+    await Bun.sleep(25);
+  }
   if (worker) {
     await Promise.race([worker.stop(), Bun.sleep(10000)]);
   }

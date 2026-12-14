@@ -27,10 +27,10 @@ struct DirectChildKeyIntegrationTests {
         return try JSONSerialization.data(withJSONObject: value)
     }
 
-    private func launchPeer(_ wireMode: String) throws -> (peer: OwnedFixtureProcess, folder: URL) {
+    private func launchPeer(_ wireMode: String) async throws -> (peer: OwnedFixtureProcess, folder: URL) {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = try OwnedRecoveryFixture.launch(script: script, arguments: [wireMode, "stats.json"])
+        let peer = try await OwnedRecoveryFixture.launch(script: script, arguments: [wireMode, "stats.json"])
         let folder = try #require(peer.ownedDirectory)
         return (peer, folder)
     }
@@ -47,7 +47,7 @@ struct DirectChildKeyIntegrationTests {
         let early = action.hasPrefix("early")
         let waiting = action.hasPrefix("waiting")
         let wireMode = waiting ? (mode == "wrong" ? "rootheld-wrong" : "rootheld") : mode
-        let (peer, folder) = try launchPeer(wireMode)
+        let (peer, folder) = try await launchPeer(wireMode)
         var store: MachineStore?
         let parentHelloGate = OwnedChildSignGate()
         do {
@@ -97,7 +97,7 @@ struct DirectChildKeyIntegrationTests {
                 #expect(try stats()["childOpens"] == 0)
                 _ = subject.removeMachine(activeRoot)
                 subject.addMachine(activeRoot)
-                try peer.writeLine("release-root")
+                try await peer.writeLine("release-root")
                 try await Task.sleep(for: .milliseconds(300))
                 #expect(try stats()["childOpens"] == 0, "Forget and re-pair must retire the earlier pending child")
                 #expect(!subject.ownedParentRoutes.keys.contains(where: { $0.port == childPort }))
@@ -137,7 +137,7 @@ struct DirectChildKeyIntegrationTests {
             if waiting {
                 try await Task.sleep(for: .milliseconds(150))
                 #expect(try stats()["childOpens"] == 0, "The child intent must wait until the parent Hello")
-                try peer.writeLine("release-root")
+                try await peer.writeLine("release-root")
             }
             if early {
                 try await Task.sleep(for: .milliseconds(150))
@@ -193,7 +193,7 @@ struct DirectChildKeyIntegrationTests {
 
     @Test(arguments: ["discovery", "create", "resume", "pending"])
     func anotherParentCannotReuseChildSocket(_ action: String) async throws {
-        let (peer, folder) = try launchPeer(action == "pending" ? "rootheld" : "matching")
+        let (peer, folder) = try await launchPeer(action == "pending" ? "rootheld" : "matching")
         var store: MachineStore?
         do {
             let info = try await peer.readJSONObject()
@@ -232,7 +232,7 @@ struct DirectChildKeyIntegrationTests {
                 subject.receive(.sessions(list), from: other, generation: try #require(subject.connectionGenerations[other]))
                 #expect(subject.latestOperationError != nil, "Another parent cannot claim a deferred child address")
                 #expect(!subject.ownedParentRoutes.keys.contains(where: { $0.port == childPort }))
-                try peer.writeLine("release-root")
+                try await peer.writeLine("release-root")
             }
             while !subject.ownedSessionRoutes.values.contains(where: { $0.port == childPort }) && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
@@ -275,7 +275,7 @@ struct DirectChildKeyIntegrationTests {
     func retiredChildCannotAnswerHeldChallenge(_ scenario: String) async throws {
         let pieces = scenario.split(separator: "-")
         let retirement = String(pieces[0]), atSigner = pieces[1] == "entered"
-        let (peer, folder) = try launchPeer(atSigner ? "matching" : "held")
+        let (peer, folder) = try await launchPeer(atSigner ? "matching" : "held")
         var store: MachineStore?
         let gate = OwnedChildSignGate()
         do {
@@ -315,7 +315,7 @@ struct DirectChildKeyIntegrationTests {
             default: Issue.record("Unknown retirement")
             }
             if atSigner { await gate.open() }
-            else { try peer.writeLine("release") }
+            else { try await peer.writeLine("release") }
             try await Task.sleep(for: .milliseconds(250))
             #expect(try stats()["childAuth"] == 0)
             #expect(try stats()["childHello"] == 0)
@@ -332,7 +332,7 @@ struct DirectChildKeyIntegrationTests {
 
     @Test(arguments: ["legacy", "matching", "wrongkey"])
     func learnedManualRootCannotDowngradeOnReconnect(_ scenario: String) async throws {
-        let (peer, folder) = try launchPeer(scenario == "matching" ? "matching" : "manual-reconnect")
+        let (peer, folder) = try await launchPeer(scenario == "matching" ? "matching" : "manual-reconnect")
         var store: MachineStore?
         let reconnectGate = OwnedChildSignGate()
         do {
@@ -354,7 +354,7 @@ struct DirectChildKeyIntegrationTests {
             let generation = try #require(subject.connectionGenerations[endpoint])
             let originalSocketOwner = try #require(subject.ownedConnectionID(endpoint))
             let switchCommand = scenario == "legacy" ? "switch-legacy" : scenario == "wrongkey" ? "switch-wrong" : "switch-valid"
-            try peer.writeLine(switchCommand)
+            try await peer.writeLine(switchCommand)
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while ContinuousClock.now < deadline {
                 let entered = await reconnectGate.entered
@@ -374,11 +374,11 @@ struct DirectChildKeyIntegrationTests {
             #expect(try stats()["rootOpens", default: 0] >= 2)
             if scenario == "legacy" {
                 try #require(try stats()["rootHelloHeld"] == 1)
-                try peer.writeLine("release-root")
+                try await peer.writeLine("release-root")
             }
             else if scenario == "wrongkey" {
                 try #require(try stats()["rootWrongHeld"] == 1)
-                try peer.writeLine("release")
+                try await peer.writeLine("release")
                 while try stats()["rootWrongChallenges", default: 0] == 0 && ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10))
                 }
@@ -414,7 +414,7 @@ struct DirectChildKeyIntegrationTests {
         let pieces = scenario.split(separator: "-")
         let kind = String(pieces[0]), action = String(pieces[1])
         let mode = kind == "recovery" ? (action == "wrong" ? "recovery-wrong" : "recovery") : (action == "wrong" ? "wrong" : "matching")
-        let (peer, folder) = try launchPeer(mode)
+        let (peer, folder) = try await launchPeer(mode)
         var store: MachineStore?
         let gate = OwnedChildSignGate()
         let reconnectGate = OwnedChildSignGate()
@@ -468,7 +468,7 @@ struct DirectChildKeyIntegrationTests {
                 switch action {
                 case "stop": await rootConnection.stop()
                 case "reconnect":
-                    try peer.writeLine("switch-valid")
+                    try await peer.writeLine("switch-valid")
                     while ContinuousClock.now < deadline {
                         let held = await reconnectGate.entered
                         let verifiedHellos = try stats()["rootHello", default: 0]
@@ -509,7 +509,7 @@ struct DirectChildKeyIntegrationTests {
     }
 
     @Test func retiringOldChildAuthorityMakesOnlyItsHandedOffMessagesUncertain() async throws {
-        let (peer, folder) = try launchPeer("matching")
+        let (peer, folder) = try await launchPeer("matching")
         let reconnectGate = OwnedChildSignGate()
         var store: MachineStore?
         do {
@@ -563,7 +563,7 @@ struct DirectChildKeyIntegrationTests {
             let otherGroup = try #require(subject.outgoingHistory.first(where: { $0.key == otherKey })?.id)
             #expect(subject.outgoingHistory.first(where: { $0.id == childGroup })?.messages.first?.delivery == .handedOff)
             #expect(subject.recordOutgoingSendResult(.handedOff, groupID: otherGroup, messageID: "other-message", origin: otherOrigin))
-            try peer.writeLine("switch-valid")
+            try await peer.writeLine("switch-valid")
             let reconnectDeadline = ContinuousClock.now.advanced(by: .seconds(8))
             while ContinuousClock.now < reconnectDeadline {
                 let held = await reconnectGate.entered

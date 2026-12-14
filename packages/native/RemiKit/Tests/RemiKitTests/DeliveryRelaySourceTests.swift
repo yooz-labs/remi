@@ -33,7 +33,7 @@ struct DeliveryRelaySourceTests {
         let log = own.appendingPathComponent("source-relay.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        let process = try OwnedRecoveryFixture.launch(script: script, arguments: [identity.publicKeyBase64],
+        let process = try await OwnedRecoveryFixture.launch(script: script, arguments: [identity.publicKeyBase64],
             bunExecutable: ProcessInfo.processInfo.environment["REMI_DELIVERY_BUN"],
             directory: own, standardError: errors, removeDirectoryOnStop: false)
         let watchdog = Task {
@@ -65,7 +65,7 @@ struct DeliveryRelaySourceTests {
             await active.start()
             try await until("original relay hello") { probe.helloCount == 1 }
             let oldOrigin = try #require(await active.chatOrigin())
-            try process.writeLine("restart")
+            try await process.writeLine("restart")
             #expect(try await line()["kind"] as? String == "restarted")
             try await until("replacement relay hello") { probe.helloCount == 2 }
             let replacement = try #require(await active.chatOrigin())
@@ -87,7 +87,7 @@ struct DeliveryRelaySourceTests {
             #expect(await active.chatOrigin() == replacement)
             #expect(probe.helloCount == 2)
             #expect(!probe.errorSessions.contains(stale.sessionId))
-            try process.writeLine("stats")
+            try await process.writeLine("stats")
             let stats = try await line()
             #expect(stats["inputs"] as? [String] == [current.id])
             print("Owned relay stale-origin control: one current ingress, no stale ingress, unchanged replacement socket; log \(log.path)")

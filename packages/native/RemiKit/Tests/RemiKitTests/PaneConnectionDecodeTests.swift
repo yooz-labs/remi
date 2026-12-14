@@ -110,7 +110,7 @@ struct PaneConnectionDecodeTests {
                 .appendingPathComponent("Integration/direct-terminal-pane-fixture.ts")
             let args = [mode, client.publicKeyBase64] + (optionsJSON.map { [$0] } ?? [])
             let dir = try OwnedRecoveryFixture.prepareDirectory()
-            let proc = try OwnedRecoveryFixture.launch(
+            let proc = try await OwnedRecoveryFixture.launch(
                 script: script,
                 arguments: args,
                 environment: ["TMPDIR": dir.path],

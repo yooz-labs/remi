@@ -22,14 +22,14 @@ struct LocalDiscoverySourceTests {
         let identity = ClientIdentity()
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Integration/local-discovery-fixture.ts")
-        let fixture = try OwnedRecoveryFixture.launch(script: script)
+        let fixture = try await OwnedRecoveryFixture.launch(script: script)
         func stopFixture() async {
             _ = await fixture.stop()
         }
         var discovery: LocalMachineDiscovery?
         var store: MachineStore?
         do {
-            try fixture.writeJSONLine(["publicKey": identity.publicKeyBase64])
+            try await fixture.writeJSONLine(["publicKey": identity.publicKeyBase64])
             let metadata = try await fixture.readJSONObject()
             let encodedKey = try #require(metadata["publicKey"] as? String)
             let key = try #require(Data(base64Encoded: encodedKey))

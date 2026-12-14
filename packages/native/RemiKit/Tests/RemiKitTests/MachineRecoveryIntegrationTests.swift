@@ -260,7 +260,7 @@ struct MachineRecoveryIntegrationTests {
         defer { Darwin.close(session.0) }
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/direct-child-key-peer.ts")
-        let peer = try OwnedRecoveryFixture.launch(script: script, arguments: ["matching", "stats.json"])
+        let peer = try await OwnedRecoveryFixture.launch(script: script, arguments: ["matching", "stats.json"])
         var store: MachineStore?
         var activeConnection: RemiConnection?
         do {
@@ -418,7 +418,7 @@ struct MachineRecoveryIntegrationTests {
     func configuredStopWhileRealCandidateAwaitsAdmission(_ stop: Int) async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/recovery-probe-peer.ts")
-        let peer = try OwnedRecoveryFixture.launch(script: script, arguments: ["admission"],
+        let peer = try await OwnedRecoveryFixture.launch(script: script, arguments: ["admission"],
             environment: ["REMI_RECOVERY_PEER_BIND": "127.0.0.1"])
         let gate = RecoveryAdmissionGate()
         var store: MachineStore?
@@ -487,7 +487,7 @@ struct MachineRecoveryIntegrationTests {
     func untrustedBonjourRefusalCannotTearDownHealthyRouteOrReplayOperations(_ mode: String) async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/recovery-probe-peer.ts")
-        let process = try OwnedRecoveryFixture.launch(script: script, arguments: [mode])
+        let process = try await OwnedRecoveryFixture.launch(script: script, arguments: [mode])
         var oldSocket: Int32?
         var store: MachineStore?
         do {
@@ -559,11 +559,11 @@ struct MachineRecoveryIntegrationTests {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/local-discovery-fixture.ts")
         let identity = ClientIdentity()
-        let hub = try OwnedRecoveryFixture.launch(script: script, arguments: ["tail"],
+        let hub = try await OwnedRecoveryFixture.launch(script: script, arguments: ["tail"],
             environment: ["REMI_RECOVERY_SOURCE_BIND": tail])
         var store: MachineStore?
         do {
-            try hub.writeJSONLine(["publicKey": identity.publicKeyBase64])
+            try await hub.writeJSONLine(["publicKey": identity.publicKeyBase64])
             let metadata = try await hub.readJSONObject()
             let encodedKey = try #require(metadata["publicKey"] as? String)
             let key = try #require(Data(base64Encoded: encodedKey))
@@ -615,12 +615,12 @@ struct MachineRecoveryIntegrationTests {
         #expect(MachineEndpoint(host: local, port: 1).connectionLayer == .local)
         let integration = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Integration")
         let identity = ClientIdentity()
-        let hub = try OwnedRecoveryFixture.launch(script: integration.appendingPathComponent("local-discovery-fixture.ts"),
+        let hub = try await OwnedRecoveryFixture.launch(script: integration.appendingPathComponent("local-discovery-fixture.ts"),
             arguments: ["tail"], environment: ["REMI_RECOVERY_SOURCE_BIND": tail])
         var store: MachineStore?
         var peerProcess: OwnedFixtureProcess?
         do {
-            try hub.writeJSONLine(["publicKey": identity.publicKeyBase64])
+            try await hub.writeJSONLine(["publicKey": identity.publicKeyBase64])
             let metadata = try await hub.readJSONObject()
             let encoded = try #require(metadata["publicKey"] as? String)
             let key = try #require(Data(base64Encoded: encoded))
@@ -640,7 +640,7 @@ struct MachineRecoveryIntegrationTests {
             let generation = try #require(activeStore.connectionGenerations[active])
             let socket = try #require(activeStore.ownedConnectionID(active))
             let before = activeStore.persistableProfiles
-            let peer = try OwnedRecoveryFixture.launch(script: integration.appendingPathComponent("recovery-probe-peer.ts"),
+            let peer = try await OwnedRecoveryFixture.launch(script: integration.appendingPathComponent("recovery-probe-peer.ts"),
                 arguments: ["wrong-key", encoded], environment: ["REMI_RECOVERY_PEER_BIND": local])
             peerProcess = peer
             _ = try await peer.readLineData()

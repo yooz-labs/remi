@@ -325,7 +325,7 @@ struct RelayIdleRecoverySourceTests {
         let log = own.appendingPathComponent("source-relay.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let errors = try FileHandle(forWritingTo: log)
-        let process = try OwnedRecoveryFixture.launch(script: script, arguments: arguments,
+        let process = try await OwnedRecoveryFixture.launch(script: script, arguments: arguments,
             bunExecutable: ProcessInfo.processInfo.environment["REMI_IDLE_BUN"],
             directory: own, standardError: errors, removeDirectoryOnStop: false)
         let watchdog = Task {
@@ -345,7 +345,7 @@ struct RelayIdleRecoverySourceTests {
             try await process.readJSONObject()
         }
         func command(_ name: String) async throws -> [String: Any] {
-            try process.writeLine(name)
+            try await process.writeLine(name)
             return try await line()
         }
         do {

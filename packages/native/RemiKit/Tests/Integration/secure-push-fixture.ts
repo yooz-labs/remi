@@ -12,7 +12,7 @@ import { connect as connectTcp } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
-import { createFixtureLifecycle, reapRemiHomeProcesses } from './owned-fixture-lifecycle.ts';
+import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
 const lifecycle = createFixtureLifecycle({ allowPostLoopFinally: true });
 
@@ -267,13 +267,7 @@ async function runOwnedCleanup() {
   }
   for (const proof of [...proofs.values()].reverse())
     await attempt('process-stop', () => stopProcess(proof));
-  await attempt('reap-home', () =>
-    reapRemiHomeProcesses(state, {
-      extraPidFiles: [join(driver, 'pid')],
-      allowedCommandSubstrings: [own, `${reference}/packages/daemon/src/cli.ts`],
-    }),
-  );
-  await attempt('hub-stop', () => lifecycle.stopSubprocess(hub));
+  await attempt('hub-stop', () => lifecycle.stopTrackedSubprocesses());
   for (const tunnel of tunnels)
     await attempt('tunnel-close', () => {
       tunnel.destroy();

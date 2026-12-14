@@ -379,7 +379,7 @@ struct NativeWSSTransportTests {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/native-wss-source-fixture.ts")
         let folder = try OwnedRecoveryFixture.prepareDirectory()
-        let process = try OwnedRecoveryFixture.launch(
+        let process = try await OwnedRecoveryFixture.launch(
             script: script,
             arguments: [mode, client.publicKeyBase64, bind] + (rootPort.map { [String($0)] } ?? []),
             // The fixture's CA, server and machine keys live inside this owned folder only.

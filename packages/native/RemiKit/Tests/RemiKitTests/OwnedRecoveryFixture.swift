@@ -25,8 +25,15 @@ enum OwnedRecoveryFixture {
         directory existingDirectory: URL? = nil,
         standardError: FileHandle? = nil,
         removeDirectoryOnStop: Bool = true
-    ) throws -> OwnedFixtureProcess {
-        let directory = try existingDirectory ?? prepareDirectory()
+    ) async throws -> OwnedFixtureProcess {
+        let directory: URL
+        if let existingDirectory {
+            directory = existingDirectory
+        } else {
+            directory = try await OwnedBlockingWork.runIO {
+                try prepareDirectory()
+            }
+        }
         let bin = directory.appendingPathComponent("bin")
         let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
             .split(separator: ":").filter { $0.hasPrefix("/") }.joined(separator: ":")
@@ -36,7 +43,7 @@ enum OwnedRecoveryFixture {
             "PATH": bin.path + ":" + inherited,
             "TMPDIR": FileManager.default.temporaryDirectory.path,
         ].merging(environment) { _, explicit in explicit }
-        return try OwnedFixtureProcess(
+        return try await OwnedFixtureProcess(
             executablePath: "/usr/bin/env",
             arguments: [bunExecutable ?? "bun", script.path] + arguments,
             currentDirectoryURL: directory,

@@ -35,7 +35,7 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
     let process: OwnedFixtureProcess
     let launchDirectory: URL
     let errorLog: FileHandle
-    init(reference: String) throws {
+    init(reference: String) async throws {
         // Opt-in callers select installed runtimes. The helper requires proxy Bun
         // 1.4.2 and validates its source CLI runtime plus exact owned TLS health.
         let options = ProcessInfo.processInfo.environment
@@ -51,7 +51,7 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
         errorLog = try FileHandle(forWritingTo: log)
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/secure-push-fixture.ts")
-        process = try OwnedFixtureProcess(
+        process = try await OwnedFixtureProcess(
             executablePath: proxyRuntime,
             arguments: [script.path, reference],
             currentDirectoryURL: launchDirectory,
@@ -61,19 +61,19 @@ final class OwnedRelayCA: NSObject, URLSessionDelegate, @unchecked Sendable {
             ownedDirectory: launchDirectory
         )
     }
-    func send(_ message: [String: String]) throws {
-        try process.writeJSONLine(message)
+    func send(_ message: [String: String]) async throws {
+        try await process.writeJSONLine(message)
     }
     func message() async throws -> [String: Any] {
         try await process.readJSONObject(timeout: .seconds(35), maxBytes: 16_384)
     }
     func armLoss(id: String) async throws {
-        try send(["kind": "lose_result", "requestId": id])
+        try await send(["kind": "lose_result", "requestId": id])
         let response = try await message()
         #expect(response["kind"] as? String == "lost-result-armed")
     }
     func armClientResultStall() async throws {
-        try send(["kind": "stall_client_result"])
+        try await send(["kind": "stall_client_result"])
         let response = try await message()
         try #require(response["kind"] as? String == "client-result-stall-armed", "Owned client stall control must acknowledge before sending")
     }
@@ -116,7 +116,7 @@ private final class OwnedBackgroundTransition {
 struct NativeSecureSourceIntegrationTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"] != nil))
     func phoneBackgroundRetiresHotConnectionsWithoutLosingSignedActions() async throws {
-        let fixture = try SecureFixtureIPC(reference: #require(ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"]))
+        let fixture = try await SecureFixtureIPC(reference: #require(ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"]))
         let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -136,7 +136,7 @@ struct NativeSecureSourceIntegrationTests {
             let comparison = try await fixture.message()
             let fingerprint = try #require(comparison["fingerprint"] as? String)
             try await until("lifecycle pairing comparison") { client.machines.first?.status == .waitingForRelayConfirmation(fingerprint: fingerprint) }
-            try fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
+            try await fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
             try await until("lifecycle real trust commit") { client.machines.first?.status == .connected }
             let saved = try #require(client.persistableEndpoints.first)
             client.updateRelayPushToken(Data(repeating: 0x18, count: 32), environment: "sandbox")
@@ -160,23 +160,23 @@ struct NativeSecureSourceIntegrationTests {
             #expect(hot.connectionGenerations.isEmpty, "Phone background entry must retire all foreground connections")
             // Capture the original failure without waiting for a nonexistent retirement.
             guard hot.connectionGenerations.isEmpty else {
-                try fixture.send(["kind": "receipts"])
+                try await fixture.send(["kind": "receipts"])
                 let before = try await receipts(fixture, push: context.push)
                 #expect(before["activeClients"] as? Int == 0, "The real source still sees a client after phone background entry")
                 hot.stop(); try await fixture.stop(); return
             }
             try await Task.sleep(for: .seconds(2))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let stopped = try await receipts(fixture, push: context.push)
             #expect(stopped["activeClients"] as? Int == 0, "Background store has no live relay transport")
             let count = try #require(stopped["clientConnections"] as? Int)
             try await Task.sleep(for: .seconds(4))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let idle = try await receipts(fixture, push: context.push)
             #expect(idle["activeClients"] as? Int == 0 && idle["clientConnections"] as? Int == count,
                 "An idle background store never reconnects")
 
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let carrier = try await question(fixture, push: context.push)
             let opened = try context.push.open(carrier: carrier)
             let set = try #require(try context.push.actionSet(for: opened))
@@ -185,7 +185,7 @@ struct NativeSecureSourceIntegrationTests {
             #expect(await notifications.receiveAction(content: content, identifier: no.identifier) == .delivered)
             try await denyEffect(fixture, push: context.push)
             try await Task.sleep(for: .seconds(2))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let answered = try await receipts(fixture, push: context.push)
             #expect(answered["activeClients"] as? Int == 0 && answered["clientConnections"] as? Int == count + 1,
                 "A bounded signed background action closes without restoring foreground transport")
@@ -194,7 +194,7 @@ struct NativeSecureSourceIntegrationTests {
             notifications.activate()
             try await until("lifecycle resume connected") { hot.machines.first?.status == .connected && !hot.connectionGenerations.isEmpty }
             try await Task.sleep(for: .seconds(2))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let reconnected = try await receipts(fixture, push: context.push)
             #expect(reconnected["activeClients"] as? Int == 1 && reconnected["clientConnections"] as? Int == count + 2,
                 "Foreground resume creates exactly one actual source connection")
@@ -202,7 +202,7 @@ struct NativeSecureSourceIntegrationTests {
             notifications.activate()
             #expect(hot.connectionGenerations == resumed, "Resuming starts once")
             // Exercise an actual phase transition after signing starts, before send.
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let crossingCarrier = try await question(fixture, push: context.push)
             let crossing = try context.push.open(carrier: crossingCarrier)
             let crossingSet = try #require(try context.push.actionSet(for: crossing))
@@ -224,7 +224,7 @@ struct NativeSecureSourceIntegrationTests {
             try await denyEffect(fixture, push: context.push)
             notifications.ownedBeforeActionSend = nil
             try await Task.sleep(for: .seconds(2))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let crossed = try await receipts(fixture, push: context.push)
             #expect(hot.connectionGenerations.isEmpty && crossed["activeClients"] as? Int == 0 &&
                 crossed["clientConnections"] as? Int == count + 3,
@@ -235,7 +235,7 @@ struct NativeSecureSourceIntegrationTests {
             let desktopGenerations = hot.connectionGenerations
             notifications.background(suspendForegroundConnections: false)
             try await Task.sleep(for: .seconds(2))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let desktop = try await receipts(fixture, push: context.push)
             #expect(hot.connectionGenerations == desktopGenerations && desktop["activeClients"] as? Int == 1 &&
                 desktop["clientConnections"] as? Int == count + 4,
@@ -249,7 +249,7 @@ struct NativeSecureSourceIntegrationTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"] != nil))
     func actualColdNotificationActionUsesOriginalCapsuleAndSignedNo() async throws {
         let reference = try #require(ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"])
-        let fixture = try SecureFixtureIPC(reference: reference)
+        let fixture = try await SecureFixtureIPC(reference: reference)
         let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
         let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -269,7 +269,7 @@ struct NativeSecureSourceIntegrationTests {
             let comparison = try await fixture.message()
             let fingerprint = try #require(comparison["fingerprint"] as? String)
             try await until("actual pairing comparison") { client.machines.first?.status == .waitingForRelayConfirmation(fingerprint: fingerprint) }
-            try fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
+            try await fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
             try await until("actual native trust commit") { client.machines.first?.status == .connected && (try? context.push.completedMachines().count) == 1 }
             let saved = try #require(client.persistableEndpoints.first)
             client.updateRelayPushToken(Data(repeating: 0x18, count: 32), environment: "sandbox")
@@ -282,7 +282,7 @@ struct NativeSecureSourceIntegrationTests {
                 ownedIdentityStore: context.store, defaultsSuite: suite, ownedSession: session)
             coordinator.activate() // This owned caller remains cold, without OS bootstrap.
             #expect(coordinator.store == nil)
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let carrier = try await question(fixture, push: context.push)
             let opened = try context.push.open(carrier: carrier)
             let actions = try #require(try context.push.actionSet(for: opened))
@@ -302,7 +302,7 @@ struct NativeSecureSourceIntegrationTests {
             #expect(client.connectionGenerations.isEmpty, "A cold action never restarts a stopped foreground store")
             #expect(try context.bytes() == originalBytes && context.push.generation() == generation)
 
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let lostCarrier = try await question(fixture, push: context.push)
             let lost = try context.push.open(carrier: lostCarrier)
             let lostSet = try #require(try context.push.actionSet(for: lost))
@@ -316,17 +316,17 @@ struct NativeSecureSourceIntegrationTests {
             }
             #expect(await coordinator.receiveAction(lostDelivery) == .uncertain)
             try await denyEffect(fixture, push: context.push)
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let first = try await receipts(fixture, push: context.push)
             #expect(first["nativeForwards"] as? Int == 1 && first["lostResults"] as? Int == 1 && first["gatewayFailures"] as? Int == 0)
             try await Task.sleep(for: .seconds(1))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let settled = try await receipts(fixture, push: context.push)
             #expect(settled["nativeForwards"] as? Int == 1 && settled["lostResults"] as? Int == 1,
                 "The actual cold coordinator never automatically resends an uncertain answer")
             coordinator.ownedBeforeActionSend = nil
 
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let lateCarrier = try await question(fixture, push: context.push)
             let late = try context.push.open(carrier: lateCarrier)
             let lateSet = try #require(try context.push.actionSet(for: late))
@@ -338,12 +338,12 @@ struct NativeSecureSourceIntegrationTests {
                 "An OS replay cannot revive the actual signed terminal capsule")
             #expect(throws: (any Error).self) { try context.push.open(carrier: lateCarrier) }
 
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let revokedCarrier = try await question(fixture, push: context.push)
             let revoked = try context.push.open(carrier: revokedCarrier)
             let revokedSet = try #require(try context.push.actionSet(for: revoked))
             let revokedContent = try NativePushActionTests.content(revoked, set: revokedSet)
-            try fixture.send(["kind": "revoke", "fingerprint": fingerprint])
+            try await fixture.send(["kind": "revoke", "fingerprint": fingerprint])
             let control = try await fixture.message()
             try #require(Self.revocationSucceeded(control), "Actual grant revocation and edge acknowledgment precede interpretation")
             let revokedID = try #require(revokedSet.actions.first).identifier
@@ -359,7 +359,7 @@ struct NativeSecureSourceIntegrationTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"] != nil))
     func shippingNativePairRegisterOpenAndSignedNoReachActualHeldHook() async throws {
         let reference = try #require(ProcessInfo.processInfo.environment["REMI_NATIVE_SECURE_SOURCE_ROOT"])
-        let fixture = try SecureFixtureIPC(reference: reference)
+        let fixture = try await SecureFixtureIPC(reference: reference)
         let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
         var store: MachineStore?
         do {
@@ -379,7 +379,7 @@ struct NativeSecureSourceIntegrationTests {
             let fingerprint = try #require(compared["fingerprint"] as? String)
             try await until("actual Swift comparison") { client.machines.first?.status == .waitingForRelayConfirmation(fingerprint: fingerprint) }
             #expect(try context.push.completedMachines().isEmpty)
-            try fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
+            try await fixture.send(["kind": "confirm", "fingerprint": fingerprint, "devicePublicKey": identity.publicKeyBase64])
             try await until("authenticated pairing and native durable trust") {
                 client.machines.first?.status == .connected && (try? context.push.completedMachines().count) == 1
             }
@@ -390,7 +390,7 @@ struct NativeSecureSourceIntegrationTests {
             try await until("real secure registration response") { client.relayNotificationNotice == "Relay notifications enabled." }
             client.createSession(on: saved, directory: try #require(offer["directory"] as? String), harness: "claude")
             try await until("actual child") { client.machines.first?.activeSessions.count == 1 }
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let carrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: carrier)
             let opened = try #require(client.verifiedRelayNotification)
@@ -408,7 +408,7 @@ struct NativeSecureSourceIntegrationTests {
 
             client.start()
             try await until("foreground after lifecycle stop") { client.machines.first?.status == .connected }
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let lostCarrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: lostCarrier)
             let lostNo = try #require(client.relayNotificationChoices.first { $0.isNo })
@@ -417,13 +417,13 @@ struct NativeSecureSourceIntegrationTests {
             #expect(client.lastRelayAnswerOutcome == "uncertain")
             #expect(client.relayNotificationNotice == "Delivery is uncertain. Check the current session before answering again.")
             try await denyEffect(fixture, push: context.push)
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let firstReceipt = try await receipts(fixture, push: context.push)
             #expect(firstReceipt["nativeForwards"] as? Int == 1)
             #expect(firstReceipt["lostResults"] as? Int == 1)
             #expect(firstReceipt["gatewayFailures"] as? Int == 0)
             try await Task.sleep(for: .seconds(1))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let settledReceipt = try await receipts(fixture, push: context.push)
             #expect(settledReceipt["nativeForwards"] as? Int == 1, "No automatic second ID, nonce, proof, or resend")
             #expect(settledReceipt["lostResults"] as? Int == 1)
@@ -433,7 +433,7 @@ struct NativeSecureSourceIntegrationTests {
             // proxy discards all hub-to-Swift bytes after actual READY. This
             // measures the client's own monotonic waiter and total cleanup.
             client.stop()
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let timeoutCarrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: timeoutCarrier)
             let timeoutNo = try #require(client.relayNotificationChoices.first { $0.isNo })
@@ -446,19 +446,19 @@ struct NativeSecureSourceIntegrationTests {
             #expect(client.lastRelayAnswerOutcome == "uncertain")
             #expect(!client.relayNotificationBusy && client.connectionGenerations.isEmpty)
             try await denyEffect(fixture, push: context.push)
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let timeoutReceipt = try await receipts(fixture, push: context.push)
             #expect((timeoutReceipt["discardedClientBytes"] as? Int ?? 0) > 0)
             #expect(timeoutReceipt["activeClients"] as? Int == 0, "The actual one-shot socket has retired")
             #expect(timeoutReceipt["clientConnections"] as? Int == timeoutReceipt["clientConnectionsAtStall"] as? Int)
             try await Task.sleep(for: .seconds(1))
-            try fixture.send(["kind": "receipts"])
+            try await fixture.send(["kind": "receipts"])
             let timeoutSettled = try await receipts(fixture, push: context.push)
             #expect(timeoutSettled["clientConnections"] as? Int == timeoutReceipt["clientConnections"] as? Int, "No one-shot reconnect or late automatic resend")
             client.ownedBeforeNativeSend = nil
             client.start()
             try await until("foreground restored after uncertainty") { client.machines.first?.status == .connected }
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let finalCarrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: finalCarrier)
             let finalOriginal = try #require(client.verifiedRelayNotification)
@@ -475,7 +475,7 @@ struct NativeSecureSourceIntegrationTests {
             client.ownedBeforeNativeH2 = nil; client.ownedBeforeNativeSignature = nil
 
             try await until("foreground after final signing refusal") { client.machines.first?.status == .connected }
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let staleCarrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: staleCarrier)
             let stale = try #require(client.verifiedRelayNotification)
@@ -503,11 +503,11 @@ struct NativeSecureSourceIntegrationTests {
             }
 
             try await until("foreground before revoke") { client.machines.first?.status == .connected }
-            try fixture.send(["kind": "question"])
+            try await fixture.send(["kind": "question"])
             let revokedCarrier = try await question(fixture, push: context.push)
             client.openRelayNotification(carrier: revokedCarrier)
             let revokedNo = try #require(client.relayNotificationChoices.first { $0.isNo })
-            try fixture.send(["kind": "revoke", "fingerprint": fingerprint])
+            try await fixture.send(["kind": "revoke", "fingerprint": fingerprint])
             let revoked = try await fixture.message()
             try #require(Self.revocationSucceeded(revoked), "Revocation control must succeed before interpreting sender refusal")
             await client.answerRelayNotification(choice: revokedNo.value)
@@ -524,7 +524,7 @@ struct NativeSecureSourceIntegrationTests {
     }
     private static func cancelAtH2(_ fixture: SecureFixtureIPC, push: RemiPushStore,
                                    original: VerifiedPushNotification) async throws {
-        try fixture.send(["kind": "question_cancel"])
+        try await fixture.send(["kind": "question_cancel"])
         var aborted = false, dismissed = false
         while !aborted || !dismissed {
             let event = try await fixture.message()
@@ -540,7 +540,7 @@ struct NativeSecureSourceIntegrationTests {
     }
     private static func retainDismissAtH2(_ fixture: SecureFixtureIPC,
                                           original: VerifiedPushNotification) async throws -> Data {
-        try fixture.send(["kind": "question_cancel"])
+        try await fixture.send(["kind": "question_cancel"])
         var aborted = false, carrier: Data?
         while !aborted || carrier == nil {
             let event = try await fixture.message()

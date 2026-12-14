@@ -11,7 +11,7 @@ struct RelaySourceIntegrationTests {
         let reference = try #require(ProcessInfo.processInfo.environment["REMI_RELAY_REFERENCE_ROOT"])
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Integration/relay-fixture.ts")
-        let process = try OwnedFixtureProcess(
+        let process = try await OwnedFixtureProcess(
             executablePath: "/usr/bin/env",
             arguments: ["bun", script.path, reference],
             currentDirectoryURL: FileManager.default.temporaryDirectory,
@@ -33,7 +33,7 @@ struct RelaySourceIntegrationTests {
                 store.machines.first?.status == .waitingForRelayConfirmation(fingerprint: expected)
             }
             #expect(store.persistableEndpoints.isEmpty)
-            try send(["kind": "confirm", "fingerprint": expected], to: process)
+            try await send(["kind": "confirm", "fingerprint": expected], to: process)
             try await until("paired source hello and session list") {
                 store.machines.first?.status == .connected && store.machines.first?.hasLoadedSessions == true
             }
@@ -69,7 +69,7 @@ struct RelaySourceIntegrationTests {
                     #expect(!probe.censusBeforeHello)
                     // Retire the ordering-control peer before the independent
                     // existing orderly-restart control below.
-                    try send(["kind": "end-broadcast-control"], to: process)
+                    try await send(["kind": "end-broadcast-control"], to: process)
                     let retired = try await next(from: process)
                     #expect(retired["kind"] as? String == "end-broadcast-control")
                     do {
@@ -79,7 +79,7 @@ struct RelaySourceIntegrationTests {
                     } catch { #expect(error as? RelayFailure == .oversize) }
                     try await connection.send(SessionListRequestMessage(id: "owned-after-refusal", timestamp: "owned", includeExternal: true))
                     try await until("valid request after local refusal") { probe.sessionCount == 1 }
-                    try send(["kind": "restart"], to: process)
+                    try await send(["kind": "restart"], to: process)
                     let restart = try await next(from: process)
                     #expect(restart["kind"] as? String == "restarted")
                     try await until("authenticated peer BYE and fresh worker resume") {
@@ -98,7 +98,7 @@ struct RelaySourceIntegrationTests {
                 }
                 resumed.createSession(on: saved, directory: directory, harness: "claude")
                 try await until("actual source child session") { resumed.machines.first?.activeSessions.count == 1 }
-                try send(["kind": "question"], to: process)
+                try await send(["kind": "question"], to: process)
                 let session = try #require(resumed.machines.first?.activeSessions.first)
                 // Joining is semantic through the hub, never a dial of the advertised child port.
                 let machineID = try #require(resumed.machines.first?.id)
@@ -135,7 +135,7 @@ struct RelaySourceIntegrationTests {
         let reference = try #require(ProcessInfo.processInfo.environment["REMI_RELAY_REFERENCE_ROOT"])
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Integration/relay-fixture.ts")
-        let process = try OwnedFixtureProcess(
+        let process = try await OwnedFixtureProcess(
             executablePath: "/usr/bin/env",
             arguments: ["bun", script.path, reference],
             currentDirectoryURL: FileManager.default.temporaryDirectory,
@@ -158,7 +158,7 @@ struct RelaySourceIntegrationTests {
             try await until("Swift heartbeat confirmation fingerprint") {
                 store.machines.first?.status == .waitingForRelayConfirmation(fingerprint: fingerprint)
             }
-            try send(["kind": "confirm", "fingerprint": fingerprint], to: process)
+            try await send(["kind": "confirm", "fingerprint": fingerprint], to: process)
             try await until("paired heartbeat source connection") {
                 store.machines.first?.status == .connected && store.machines.first?.hasLoadedSessions == true
             }
@@ -211,8 +211,8 @@ struct RelaySourceIntegrationTests {
         throw CocoaError(.fileReadUnknown)
     }
 
-    private func send(_ message: [String: String], to process: OwnedFixtureProcess) throws {
-        try process.writeJSONLine(message)
+    private func send(_ message: [String: String], to process: OwnedFixtureProcess) async throws {
+        try await process.writeJSONLine(message)
     }
 
     private func broadcastBeforeHello(process: OwnedFixtureProcess, probe: RelayConnectionProbe) async throws {
@@ -220,7 +220,7 @@ struct RelaySourceIntegrationTests {
         // owns the output pipe during reconnect and must not race another reader.
         guard !probe.broadcastInjected else { return }
         probe.broadcastInjected = true
-        try send(["kind": "broadcast-before-hello"], to: process)
+        try await send(["kind": "broadcast-before-hello"], to: process)
         let receipt = try await next(from: process)
         try #require(receipt["kind"] as? String == "broadcast-before-hello")
     }
