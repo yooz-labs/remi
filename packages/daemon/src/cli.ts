@@ -251,6 +251,7 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { acpQualification, parseAcpMcpHostArgs } from './harness/agy/acp-launch.ts';
 import { AGY_ACP_RECEIPT_RELATIVE } from './harness/agy/acp-qualification.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import {
@@ -286,6 +287,7 @@ import type { PermissionDeniedHookInput } from './hooks/index.ts';
 import type { LaunchFrame } from './mcp/child-channel.ts';
 import { makeChildWorktree, readChildCheckout } from './mcp/child-checkout.ts';
 import {
+  AcpInboxWriter,
   ClaudeInboxWriter,
   ClaudeInputView,
   CodexInboxWriter,
@@ -295,7 +297,7 @@ import {
   refuseLaunch,
   workerLaunchRefusal,
 } from './mcp/delegated-session.ts';
-import { SubagentHub } from './mcp/subagent-hub.ts';
+import { AGY_ACP_MCP_FLAG, SubagentHub } from './mcp/subagent-hub.ts';
 // Static, unlike the publisher below it: this is a pure decision with no
 // side effects and nothing to load, so there is nothing for a dynamic import
 // to defer -- and it is needed on the path where mDNS never starts at all.
@@ -2468,6 +2470,12 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
         inputView: delegatedInputView ?? undefined,
       });
       writer = delegatedClaudeWriter;
+    } else if (harnessId === 'agy' && agyAcpHarness !== undefined) {
+      // A3b: the session's one ACP prompt writer; a PTY agy has none and takes no delegation.
+      writer = new AcpInboxWriter({
+        writer: () => current()?.promptWriter,
+        running: () => current()?.runtime.isRunning === true,
+      });
     } else if (harnessId === 'codex') {
       writer = new CodexInboxWriter({
         sessionId,
@@ -3401,6 +3409,16 @@ const agyHarness =
         log,
       })
     : undefined;
+/** A3b: where this host keeps its ACP qualification and the sessions remi created over ACP. */
+const agyAcpOptions = {
+  acpHome: remiConfig.agy.acp_home,
+  receiptPath: path.join(REMI_DIR, AGY_ACP_RECEIPT_RELATIVE),
+  ledgerPath: path.join(REMI_DIR, 'agy-acp', 'sessions.json'),
+  tmpRoot: path.join(REMI_DIR, 'agy-acp', 'tmp'),
+  everydayHome: os.homedir(),
+  env: () => launchEnvironment ?? process.env,
+  remiVersion: REMI_VERSION,
+};
 const agyAcpHarness =
   harnessId === 'agy' && agyBackend === 'acp'
     ? new AgyAcpHarness({
@@ -3416,15 +3434,9 @@ const agyAcpHarness =
         onQuestionResolved,
         legacyWriters,
         log,
-        acp: {
-          acpHome: remiConfig.agy.acp_home,
-          receiptPath: path.join(REMI_DIR, AGY_ACP_RECEIPT_RELATIVE),
-          ledgerPath: path.join(REMI_DIR, 'agy-acp', 'sessions.json'),
-          tmpRoot: path.join(REMI_DIR, 'agy-acp', 'tmp'),
-          everydayHome: os.homedir(),
-          env: () => launchEnvironment ?? process.env,
-          remiVersion: REMI_VERSION,
-        },
+        acp: agyAcpOptions,
+        // M1: a delegated parent's one MCP server (the shim), from the hub's private channel only.
+        mcpServers: (ctx) => parseAcpMcpHostArgs(ctx.hostArgs, AGY_ACP_MCP_FLAG),
       })
     : undefined;
 const harness: Harness = codexHarness ?? agyAcpHarness ?? agyHarness ?? claudeHarness;
@@ -3795,6 +3807,10 @@ const subagentHub: SubagentHub | null = serveMode
       // Codex parents stay disabled in this build: native fork, resume and thread rotation have
       // not qualified on a dedicated home yet (M1 evidence), so no verified home is passed.
       codexParentHome: undefined,
+      // A3b: agy parents and workers only when the host chose the ACP backend for hub sessions.
+      ...(remiConfig.agy.hub_backend === 'acp' && {
+        agyAcp: () => acpQualification(agyAcpOptions),
+      }),
       resolveRepository: async (directory) => {
         const git = findGit();
         if (git === null) return { ok: false, error: 'git is not available on this machine' };
@@ -5271,6 +5287,7 @@ if (cliDaemonMode) {
             ? { url: hookServer.url, events: REMI_REGISTERED_HOOK_EVENTS }
             : undefined,
         remiStatusLine: path.join(REMI_DIR, 'statusline.sh'),
+        ...(agyAcpHarness !== undefined && { agy: () => acpQualification(agyAcpOptions) }),
       });
       if (refusal !== null) {
         console.error(`Delegated worker refused before its harness started: ${refusal}`);

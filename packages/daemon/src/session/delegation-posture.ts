@@ -60,7 +60,7 @@ import * as path from 'node:path';
 export type PostureLevel = 'denied' | 'approval' | 'unattended';
 export type ActionClass = 'command' | 'write';
 export type Posture = Readonly<Record<ActionClass, PostureLevel>>;
-export type DelegatedHarness = 'claude' | 'codex';
+export type DelegatedHarness = 'claude' | 'codex' | 'agy';
 
 const RANK: Record<PostureLevel, number> = { denied: 0, approval: 1, unattended: 2 };
 const CLASSES: readonly ActionClass[] = ['command', 'write'];
@@ -70,10 +70,26 @@ export const HOST_CHILD_POSTURE: Posture = { command: 'approval', write: 'approv
 
 /** The host-selected launch arguments that put a child at `HOST_CHILD_POSTURE`. */
 export function hostChildArgs(harness: DelegatedHarness): readonly string[] {
+  if (harness === 'agy') return []; // A3b: the ACP launch is fixed; its policy is the receipt's.
   return harness === 'claude'
     ? ['--permission-mode', 'default']
     : ['--ask-for-approval', 'on-request', '--sandbox', 'read-only'];
 }
+
+/**
+ * A3b: an Antigravity ACP launch's qualified setup, as the host read it (the receipt checked
+ * against the binary, the strict settings and the user configuration). The caller runs the
+ * check; this module only compares its result.
+ */
+export type AgySources =
+  | { readonly ok: true; readonly binarySha256: string; readonly settingsSha256: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * The posture of a qualified agy ACP launch: `toolPermission: "strict"` asks a person before every
+ * command and every file write (and read), which the A3b qualification verified live.
+ */
+export const AGY_ACP_POSTURE: Posture = { command: 'approval', write: 'approval' };
 
 /** `child` is at or below `bound` in every class. */
 export function postureWithin(child: Posture, bound: Posture): boolean {
@@ -334,6 +350,8 @@ export const PARENT_ARG_ALLOWLIST: Readonly<Record<DelegatedHarness, ReadonlySet
     '--dangerously-bypass-approvals-and-sandbox',
     '--yolo',
   ]),
+  // A3b: an agy ACP launch is fixed; a delegating agy parent takes no launch arguments.
+  agy: new Set(),
 };
 const VALUED = new Set([
   '--model',
@@ -413,7 +431,28 @@ export interface CodexPolicy {
   readonly posture: Posture;
 }
 
-export type EffectivePolicy = ClaudePolicy | CodexPolicy;
+export interface AgyPolicy {
+  readonly harness: 'agy';
+  readonly posture: Posture;
+  readonly binarySha256: string;
+  readonly settingsSha256: string;
+}
+
+export type EffectivePolicy = ClaudePolicy | CodexPolicy | AgyPolicy;
+
+function resolveAgyPolicy(args: readonly string[], sources: AgySources): PolicyResolution {
+  if (args.length > 0) return { ok: false, reason: 'an agy ACP launch takes no arguments' };
+  if (!sources.ok) return { ok: false, reason: `agy ACP is not qualified: ${sources.reason}` };
+  return {
+    ok: true,
+    policy: {
+      harness: 'agy',
+      posture: AGY_ACP_POSTURE,
+      binarySha256: sources.binarySha256,
+      settingsSha256: sources.settingsSha256,
+    },
+  };
+}
 
 export type PolicyResolution =
   | { readonly ok: true; readonly policy: EffectivePolicy }
@@ -660,8 +699,17 @@ export function resolveCodexPolicy(
 export function resolveParentPolicy(
   harness: DelegatedHarness,
   args: readonly string[],
-  sources: { readonly claude?: ClaudeSources; readonly codex?: CodexSources },
+  sources: {
+    readonly claude?: ClaudeSources;
+    readonly codex?: CodexSources;
+    readonly agy?: AgySources;
+  },
 ): PolicyResolution {
+  if (harness === 'agy') {
+    return sources.agy
+      ? resolveAgyPolicy(args, sources.agy)
+      : { ok: false, reason: 'no agy ACP qualification' };
+  }
   if (harness === 'claude') {
     return sources.claude
       ? resolveClaudePolicy(args, sources.claude)
@@ -680,9 +728,18 @@ export function resolveParentPolicy(
  */
 export function resolveChildLaunch(
   harness: DelegatedHarness,
-  sources: { readonly claude?: ClaudeWorkerSources; readonly codex?: CodexWorkerSources },
+  sources: {
+    readonly claude?: ClaudeWorkerSources;
+    readonly codex?: CodexWorkerSources;
+    readonly agy?: AgySources;
+  },
 ): ChildLaunchResolution {
   const base = hostChildArgs(harness);
+  if (harness === 'agy') {
+    if (!sources.agy) return { ok: false, reason: 'no agy ACP qualification' };
+    const policy = resolveAgyPolicy(base, sources.agy);
+    return policy.ok ? { ok: true, policy: policy.policy, args: base } : policy;
+  }
   if (harness === 'claude') {
     if (!sources.claude) return { ok: false, reason: 'no Claude settings sources' };
     const unverified = claudeWorkerSourcesRefusal(sources.claude);
@@ -985,6 +1042,20 @@ export function policyRefusal(
     if (p.sandbox !== '') return "the parent's sandbox settings have no verified Codex mapping";
     return null;
   }
+  // A3b: an agy ACP worker asks a person for every command and write; a Claude parent's deny rules
+  // and sandbox have no verified mapping onto it, and an agy parent's worker runs its own setup.
+  if (p.harness === 'claude' && c.harness === 'agy') {
+    if (p.deny.size > 0) return "the parent's deny rules have no verified Antigravity mapping";
+    if (p.sandbox !== '')
+      return "the parent's sandbox settings have no verified Antigravity mapping";
+    return null;
+  }
+  if (p.harness === 'agy' && c.harness === 'agy') {
+    if (p.binarySha256 !== c.binarySha256 || p.settingsSha256 !== c.settingsSha256) {
+      return "the worker's qualified agy setup differs from its parent's";
+    }
+    return null;
+  }
   // A Claude worker of a Codex parent was checked above: it has no allow rule, directory or
   // sandbox, which is all a mapping would have to cover.
   return null;
@@ -992,6 +1063,14 @@ export function policyRefusal(
 
 /** A policy as one comparable string: the hub sends it, the worker daemon checks its own. */
 export function policyDigest(policy: EffectivePolicy): string {
+  if (policy.harness === 'agy') {
+    return canonicalJson({
+      harness: 'agy',
+      posture: policy.posture,
+      binarySha256: policy.binarySha256,
+      settingsSha256: policy.settingsSha256,
+    });
+  }
   if (policy.harness === 'codex')
     return canonicalJson({ harness: 'codex', posture: policy.posture });
   const sorted = (set: ReadonlySet<string>) => [...set].sort();

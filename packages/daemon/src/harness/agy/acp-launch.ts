@@ -510,3 +510,55 @@ export function createAgyAcpSession(
     },
   };
 }
+
+/**
+ * The host's ACP qualification alone (no workspace, no arguments), for M1's posture comparison:
+ * the hub and a delegated worker read it the same way. The settings and binary hashes are the
+ * receipt's, once the receipt still matches what is on disk.
+ */
+export function acpQualification(
+  opts: AgyAcpOptions,
+):
+  | { readonly ok: true; readonly binarySha256: string; readonly settingsSha256: string }
+  | { readonly ok: false; readonly reason: string } {
+  if (opts.acpHome === undefined) return { ok: false, reason: '[agy] acp_home is not set' };
+  const home = validateOwnerAgyHome(opts.acpHome, { everydayHome: opts.everydayHome });
+  if (!home.ok) return { ok: false, reason: home.reason };
+  const receipt = readAcpReceipt(opts.receiptPath);
+  if ('refused' in receipt) return { ok: false, reason: receipt.refused };
+  if (receipt.home !== home.home) return { ok: false, reason: 'the receipt is for another home' };
+  const verified = verifyAcpReceipt(receipt, { binaryPath: receipt.binary.path, home: home.home });
+  if (!verified.ok) return { ok: false, reason: verified.reason };
+  return { ok: true, binarySha256: receipt.binary.sha256, settingsSha256: receipt.settings.sha256 };
+}
+
+/** A3b: the MCP server a delegated ACP parent enrolls, from the hub's host arguments, or none. */
+export function parseAcpMcpHostArgs(
+  hostArgs: readonly string[] | undefined,
+  flag: string,
+): AcpMcpServer[] {
+  if (hostArgs === undefined || hostArgs.length === 0) return [];
+  if (hostArgs.length !== 2 || hostArgs[0] !== flag) {
+    throw new AgyLaunchRefusal('the hub sent host arguments an ACP launch does not take', 2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(hostArgs[1] as string);
+  } catch {
+    throw new AgyLaunchRefusal('the hub sent an unreadable MCP descriptor', 2);
+  }
+  const value = parsed as { name?: unknown; command?: unknown; args?: unknown };
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    Object.keys(parsed).sort().join(',') !== 'args,command,name' ||
+    value.name !== 'remi' ||
+    typeof value.command !== 'string' ||
+    !value.command.startsWith('/') ||
+    !Array.isArray(value.args) ||
+    !value.args.every((a) => typeof a === 'string')
+  ) {
+    throw new AgyLaunchRefusal('the hub sent a malformed MCP descriptor', 2);
+  }
+  return [{ name: 'remi', command: value.command, args: value.args as string[], env: [] }];
+}
