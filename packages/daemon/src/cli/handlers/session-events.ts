@@ -41,6 +41,8 @@ export interface SessionHandlerDeps {
   sidecar: SessionListDeps['sidecar'];
   profileOfSession: SessionListDeps['profileOfSession'];
   limitWait?: SessionListDeps['limitWait'];
+  /** Whether a listed session has a chat writer (#1881 P2), set on its entry. */
+  acceptsTypedChat?: SessionListDeps['acceptsTypedChat'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
   visibleLivePorts: () => readonly number[];
   machine?: () => MachineDescriptor | undefined;
@@ -157,6 +159,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           sidecar: deps.sidecar,
           profileOfSession: deps.profileOfSession,
           limitWait: deps.limitWait,
+          acceptsTypedChat: deps.acceptsTypedChat,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },
         includeExternal,

@@ -9,7 +9,8 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
 import { hapticImpact } from '@/lib/haptics';
 import type { ReplyContext } from '@/lib/reply-format';
-import type { UIMessage, UIQuestion, UISession } from '@/types';
+import { harnessLabel } from '@/lib/session-display';
+import type { ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
 import { useCallback, useState } from 'react';
@@ -24,6 +25,49 @@ import type { ImageUploadState } from './ImageUpload';
 
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
+
+/**
+ * Why the composer is off for a session, or null when it is on (#1881 P2).
+ *
+ * The daemon's `acceptsTypedChat` decides first: `false` means the session has no chat writer
+ * (an `agy` PTY session), so the composer says to reply in the terminal. A Codex session then
+ * still waits for its structured-chat connection, as before. An older daemon omits the field:
+ * Claude and Codex behave as they did, and any other harness is read-only, because no harness
+ * but those two had a chat writer before the field existed.
+ */
+export function chatUnavailableReason(
+  session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
+  connection:
+    | Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'>
+    | null
+    | undefined,
+): string | null {
+  const legacyWriter =
+    session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
+  if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
+    return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
+  }
+  if (
+    session.harness === 'codex' &&
+    !connection?.structuredChatEnabled &&
+    !connection?.structuredChatSessions?.includes(session.id)
+  ) {
+    return 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.';
+  }
+  return null;
+}
+
+/**
+ * Whether the composer offers Reconnect (#1881 P2): a Codex session with a chat writer whose
+ * structured-chat connection needs a fresh socket. A read-only session never offers it.
+ */
+export function chatReconnectAvailable(
+  session: Pick<UISession, 'harness' | 'acceptsTypedChat'>,
+  connection: Pick<ConnectionState, 'structuredChatNeedsReconnect'> | null | undefined,
+): boolean {
+  return session.harness === 'codex' && session.acceptsTypedChat !== false &&
+    connection?.structuredChatNeedsReconnect === true;
+}
 
 interface ChatViewProps {
   readonly session: UISession;

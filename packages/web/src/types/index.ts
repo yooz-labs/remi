@@ -217,6 +217,12 @@ export interface UISession {
   /** Current harness thread, kept separate from the Claude-specific identity. */
   readonly harnessSessionId?: string | null;
   /**
+   * Whether the session has a chat writer (#1881 P2), from `hello_ack` and the session list.
+   * `false` disables the composer with a read-only notice; absent is an older daemon, read as
+   * before for Claude and Codex (`chatUnavailableReason`).
+   */
+  readonly acceptsTypedChat?: boolean;
+  /**
    * This entry is a subagent view spawned by a parent session, not a
    * top-level session (epic #499 phase 3). Its `id` is the subagent's
    * `agentId`; tapping it loads `agent-<id>.jsonl` via the normal flow.

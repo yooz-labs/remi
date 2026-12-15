@@ -106,6 +106,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let harness: String?
     public let harnessSessionId: String?
     public let harnesses: [String]?
+    /// Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry;
+    /// absent on a session-less ack and from an older daemon.
+    public let acceptsTypedChat: Bool?
     public let transcriptPath: String?
     public let isResume: Bool?
     public let replayCount: Int?

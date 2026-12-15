@@ -583,6 +583,13 @@ export interface HelloAckMessage {
    */
   readonly harnesses?: readonly HarnessId[] | undefined;
   /**
+   * Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry
+   * (`DiscoverableSession.acceptsTypedChat`). Sent on an ack that names a session, so a direct
+   * client knows before the first `session_list_response`, reconnects included. Absent on a
+   * session-less ack and from an older daemon.
+   */
+  readonly acceptsTypedChat?: boolean | undefined;
+  /**
    * Absolute path to the .jsonl transcript file Claude writes to.
    * Pre-assigned alongside claudeSessionId; the file may not yet exist on
    * disk when this ack is sent. Null when claudeSessionId is null.
@@ -2466,6 +2473,8 @@ export interface CreateHelloAckOptions {
    * protocol version needs no option: every ack is stamped with `PROTOCOL_VERSION`.
    */
   capabilities?: readonly string[] | undefined;
+  /** Whether the ack's session has a chat writer (#1881 P2); omitted when unknown. */
+  acceptsTypedChat?: boolean | undefined;
   /**
    * The harness this daemon hosts, for an ack with no `binding` (the brief window before its session
    * exists). Ignored when a binding is given, which names the harness itself. A hub hosts none and
@@ -2512,6 +2521,8 @@ export function createHelloAck(
     ...(attachState !== undefined && { attachState }),
     ...(daemonVersion !== undefined && { daemonVersion }),
     ...(harnesses !== undefined && { harnesses }),
+    ...(sessionId !== null &&
+      options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
     capabilities: capabilities ?? [],
     ...(machine !== undefined && { machine }),
     ...(options.profile !== undefined && { profile: options.profile }),

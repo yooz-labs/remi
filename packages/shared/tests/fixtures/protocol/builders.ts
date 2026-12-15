@@ -830,6 +830,38 @@ const variants: Record<
         REQUEST_ID,
       ),
   },
+  // #1881 P2: the static chat-writer flag, on an ack and on list entries (false, true, absent).
+  hello_ack_accepts_typed_chat: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'agy', harnessSessionId: null },
+          transcriptPath: null,
+        },
+        acceptsTypedChat: false,
+      }),
+  },
+  session_list_response_accepts_typed_chat: {
+    type: 'session_list_response',
+    build: () =>
+      createSessionListResponse(
+        [
+          {
+            ...FIXED_DISCOVERABLE_SESSION,
+            sessionId: 'agy-pty',
+            harness: 'agy',
+            harnessSessionId: 'fixture-agy-conversation-id',
+            claudeSessionId: undefined,
+            transcriptPath: undefined,
+            acceptsTypedChat: false,
+          },
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'claude-chat', acceptsTypedChat: true },
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'older-daemon' },
+        ],
+        REQUEST_ID,
+      ),
+  },
   session_list_response_chat_acceptance: {
     type: 'session_list_response',
     build: () => {

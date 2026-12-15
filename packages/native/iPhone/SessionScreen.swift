@@ -520,7 +520,9 @@ struct SessionScreen: View {
         .resolve(
             sessionIsLive: session.isLive,
             selectedViewID: selectedViewID,
-            hasWaitingQuestions: !questions.isEmpty
+            hasWaitingQuestions: !questions.isEmpty,
+            acceptsTypedChat: session.acceptsTypedChat,
+            harness: session.harness
         )
     }
 

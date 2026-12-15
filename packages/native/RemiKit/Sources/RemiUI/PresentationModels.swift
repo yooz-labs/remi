@@ -192,9 +192,16 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let resumeError: String?
     /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
     public let profileBadge: RemiSessionProfileBadge?
+    /// Whether the session takes chat from the app (#1881 P2; `DiscoverableSession.acceptsChat`).
+    /// False keeps a live session read-only: no composer, and a notice to reply in the terminal.
+    public let acceptsTypedChat: Bool
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil) {
+    /// A live session whose composer is on: the Board's composer keys and focus order.
+    public var hasComposer: Bool { isLive && acceptsTypedChat }
+
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true) {
         self.profileBadge = profileBadge
+        self.acceptsTypedChat = acceptsTypedChat
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID

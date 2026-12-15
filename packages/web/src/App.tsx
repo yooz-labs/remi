@@ -5,6 +5,7 @@
  */
 
 import { ChatView } from '@/components/chat';
+import { chatReconnectAvailable, chatUnavailableReason } from '@/components/chat/ChatView';
 import { AppLayout } from '@/components/layout';
 import { ConnectModal, NewSessionModal, SessionList } from '@/components/session';
 import { SettingsPanel } from '@/components/settings';
@@ -35,7 +36,7 @@ import {
   trackSend,
 } from '@/lib/message-ack-tracker';
 import { deduplicateMessage, replaceTranscriptMessage } from '@/lib/message-dedup';
-import { cleanPreviewText, stripProtocolTags } from '@/lib/message-filter';
+import { stripProtocolTags } from '@/lib/message-filter';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { clearNativeRoute, setNativeRoute, syncNativeIdentity } from '@/lib/native-bridge';
 import { syncNativeStatusBarTheme } from '@/lib/native-theme';
@@ -74,7 +75,7 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
-import { dedupSessions } from '@/lib/session-dedup';
+import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '@/lib/session-list-state';
 import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
@@ -256,11 +257,6 @@ function toBullets(bullets: readonly Bullet[]): UIBullet[] {
   }));
 }
 
-/** Map DiscoverableSession status to UISession agent status */
-function mapSessionStatus(status: string): 'executing' | 'idle' {
-  return status === 'active' ? 'executing' : 'idle';
-}
-
 /** Update a session's last-active time and bump unread if not active.
  *  Does NOT clear questionPending - that's only cleared when the question is answered. */
 function updateSessionActivity(
@@ -279,19 +275,6 @@ function updateSessionActivity(
         }
       : s,
   );
-}
-
-/** Append " (2)", " (3)", etc. to sessions that share the same display name.
- *  The input array should already be sorted in priority order; the first session
- *  with a given name keeps the bare name, subsequent ones are numbered. */
-function disambiguateSessions(sessions: UISession[]): UISession[] {
-  const counts = new Map<string, number>();
-  return sessions.map((s) => {
-    const base = s.name;
-    const n = (counts.get(base) ?? 0) + 1;
-    counts.set(base, n);
-    return n === 1 ? s : { ...s, name: `${base} (${n})` };
-  });
 }
 
 function App() {
@@ -677,60 +660,17 @@ function App() {
         if (bindingRotated(prevClaudeSessionId, ackClaudeSessionId)) {
           clearSessionForRebind(sessionId);
         }
-        setSessions((prev) => {
-          // On reconnect, remove stale sessions from this connection that have a different
-          // session ID (the daemon may have assigned a new session). Keep sessions from
-          // other connections and sessions matching the new ID untouched.
-          const cleaned = prev.filter(
-            (s) => relayConnection || s.connectionId !== connectionId || s.id === sessionId,
-          );
-
-          const exists = cleaned.some((s) => s.id === sessionId);
-          if (exists) {
-            return cleaned.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    connectionStatus: 'connected',
-                    connectionId,
-                    ...(ackClaudeSessionId !== undefined && { claudeSessionId: ackClaudeSessionId }),
-                    ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
-                    ...(message.harness !== undefined && { harness: message.harness }),
-                    ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
-                    profile: message.profile,
-                    profileDisplay,
-                    // #662/#663: refresh on EVERY hello_ack, not just the
-                    // first -- this also fires when a queued connection is
-                    // promoted (fresh hello_ack with attachState: 'attached'),
-                    // which is how the read-only banner clears.
-                    ...(message.attachState !== undefined && { attachState: message.attachState }),
-                  }
-                : s,
-            );
-          }
-          if (message.isResume) return cleaned;
-          return [
-            ...cleaned,
-            {
-              id: sessionId,
-              name: 'Claude Code Session',
-              createdAt: new Date().toISOString(),
-              lastActiveAt: new Date().toISOString(),
-              status: 'idle',
-              connectionStatus: 'connected',
-              connectionId,
-              unreadCount: 0,
-              preview: 'Connected',
-              ...(ackClaudeSessionId !== undefined && { claudeSessionId: ackClaudeSessionId }),
-              ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
-              ...(message.harness !== undefined && { harness: message.harness }),
-                    ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
-              profile: message.profile,
-              profileDisplay,
-              ...(message.attachState !== undefined && { attachState: message.attachState }),
-            } satisfies UISession,
-          ];
-        });
+        setSessions((prev) =>
+          applyHelloAckSession(prev, {
+            connectionId,
+            sessionId,
+            relayConnection,
+            claudeSessionId: ackClaudeSessionId,
+            transcriptPath: ackTranscriptPath,
+            profileDisplay,
+            message,
+          }),
+        );
         localStorage.setItem(LOCALSTORAGE_SESSION_KEY, sessionId);
 
         // Pin sessionId -> daemon URL so cold-start push answers route to the
@@ -1134,72 +1074,12 @@ function App() {
         const sessionProfilesEnabled = profileCapabilitiesRef.current.get(connectionId) ?? false;
         const profileDisplay = deriveProfileDisplay(sessionProfilesEnabled, profileSources);
         // Map, filter, and sort DiscoverableSession[] to UISession[]
-        const discovered: UISession[] = message.sessions
-          .filter((ds: DiscoverableSession) => {
-            // Always keep daemon-sourced sessions (our connection's sessions)
-            if (ds.source === 'daemon') return true;
-            // Filter out empty transcript sessions with no content
-            if (!ds.canAttach && (!ds.messageCount || ds.messageCount === 0) && !ds.lastMessage) {
-              return false;
-            }
-            return true;
-          })
-          .map((ds: DiscoverableSession) => {
-            // Clean preview text (strip XML/protocol tags)
-            const rawPreview = ds.lastMessage || '';
-            const cleanedPreview = cleanPreviewText(rawPreview);
-            // Only show resume for dead sessions (completed/orphaned), never for idle/active
-            const isDead = ds.status !== 'active' && ds.status !== 'idle';
-            const showResume = isDead && !ds.canAttach && ds.canResume;
-            // Sessions from the directly connected daemon (source 'daemon') are
-            // interactable. mDNS-discovered sessions (source 'transcript') are
-            // read-only until we separately connect to their daemon.
-            const isActiveSession = ds.sessionId === activeSessionIdRef.current;
-            const isAttachedViaHelloAck = ds.sessionId === helloAckSessionId;
-            const isDaemonSession = ds.source === 'daemon';
-            const isInteractable = isActiveSession || isAttachedViaHelloAck || isDaemonSession;
-            return {
-              id: ds.sessionId as UUID,
-              name: ds.name || ds.projectPath.split('/').pop() || 'Session',
-              connectionId,
-              createdAt: ds.lastActivity,
-              lastActiveAt: ds.lastActivity,
-              status: mapSessionStatus(ds.status),
-              connectionStatus: isInteractable ? ('connected' as const) : ('disconnected' as const),
-              unreadCount: 0,
-              cwd: ds.projectPath,
-              preview: cleanedPreview.slice(0, 100),
-              source: ds.source,
-              canResume: showResume,
-              profile: ds.profile,
-              profileDisplay,
-              ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),
-              ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),
-              ...(ds.harness !== undefined && { harness: ds.harness }),
-              ...(ds.harnessSessionId !== undefined && { harnessSessionId: ds.harnessSessionId }),
-            };
-          })
-          // Dedup: same session ID from daemon + transcript → keep daemon version.
-          // Different session IDs in the same cwd are kept (parallel/sequential sessions).
-          .reduce<UISession[]>((acc, s) => {
-            const existingIdx = acc.findIndex((other) => other.id === s.id);
-            if (existingIdx === -1) {
-              acc.push(s);
-              return acc;
-            }
-            const existing = acc[existingIdx];
-            if (s.source === 'daemon' && existing.source !== 'daemon') {
-              acc[existingIdx] = s;
-            }
-            return acc;
-          }, [])
-          // Sort: connected first, then by last activity (most recent first)
-          .sort((a, b) => {
-            const aLive = a.connectionStatus === 'connected' ? 0 : 1;
-            const bLive = b.connectionStatus === 'connected' ? 0 : 1;
-            if (aLive !== bLive) return aLive - bLive;
-            return new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime();
-          });
+        const discovered = discoveredSessions(message.sessions, {
+          connectionId,
+          activeSessionId: activeSessionIdRef.current,
+          helloAckSessionId,
+          profileDisplay,
+        });
 
         // Phantom eviction (#577 Fix A): drop long-dead sessions this daemon no
         // longer knows, which is what stops the recurring NOT_FOUND retry loop
@@ -1247,48 +1127,10 @@ function App() {
           console.warn('[App] Evicted stale phantom sessions (#577):', evictedIds);
         }
 
-        // Multi-daemon merge: keep sessions from other connections, preserve attached session
-        // for this connection if not in discovered list, add all newly discovered sessions,
-        // sort live-first then by recency.
-        setSessions((prev) => {
-          const live = prev.filter((s) => !evictedSet.has(s.id));
-          const otherConnSessions = live.filter((s) => s.connectionId !== connectionId);
-          // Keep the attached session for this connection (from hello_ack)
-          const attachedSession = live.find(
-            (s) => s.connectionId === connectionId && s.connectionStatus === 'connected',
-          );
-          const discoveredIds = new Set(discovered.map((s) => s.id));
-          // Start with sessions from other connections
-          const result = [...otherConnSessions];
-          // Add attached session if not already in discovered list
-          if (attachedSession && !discoveredIds.has(attachedSession.id)) {
-            result.push(attachedSession);
-          }
-          result.push(...discovered.map(session => {
-            const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
-            return previous?.attachState ? { ...session, attachState: previous.attachState } : session;
-          }));
-          // Ensure the hello_ack session is always marked connected
-          if (helloAckSessionId) {
-            for (let i = 0; i < result.length; i++) {
-              if (
-                result[i].id === helloAckSessionId &&
-                result[i].connectionStatus !== 'connected'
-              ) {
-                result[i] = { ...result[i], connectionStatus: 'connected', source: 'daemon' };
-              }
-            }
-          }
-          const deduped = dedupSessions(result);
-          // Sort: live first, then by last activity
-          const sorted = deduped.sort((a, b) => {
-            const aLive = a.connectionStatus === 'connected' ? 0 : 1;
-            const bLive = b.connectionStatus === 'connected' ? 0 : 1;
-            if (aLive !== bLive) return aLive - bLive;
-            return new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime();
-          });
-          return disambiguateSessions(sorted);
-        });
+        // Multi-daemon merge (lib/session-list-state).
+        setSessions((prev) =>
+          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId }),
+        );
 
         // Auto-connect to other daemon ports on the same machine.
         // Use setTimeout to run after this handler completes (avoids stale refs).
@@ -3867,10 +3709,8 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
-      chatUnavailable={activeSession.harness === 'codex' && !activeConnection?.structuredChatEnabled &&
-        !activeConnection?.structuredChatSessions?.includes(activeSession.id)
-        ? 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.' : null}
-      onReconnectChat={activeSession.harness === 'codex' && activeConnection?.structuredChatNeedsReconnect
+      chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
+      onReconnectChat={activeConnection && chatReconnectAvailable(activeSession, activeConnection)
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}
       onAnswer={handleAnswer}
       onAuqAnswer={handleAuqAnswer}

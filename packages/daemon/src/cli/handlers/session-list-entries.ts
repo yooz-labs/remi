@@ -9,7 +9,7 @@
 
 import { createSessionListResponse, errorToString, generateId } from '@remi/shared';
 import type { DiscoverableSession, MachineDescriptor, ProtocolMessage, UUID } from '@remi/shared';
-import type { Harness } from '../../harness/types.ts';
+import type { Harness, HarnessSession } from '../../harness/types.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
 import {
   type ProfileSidecar,
@@ -51,6 +51,25 @@ export interface SessionListDeps {
   };
   /** How a listed Claude session's transcript path is derived. */
   readonly harness: Pick<Harness, 'transcriptPath'>;
+  /**
+   * Whether a hosted session has a chat writer (#1881 P2; `sessionHasChatWriter`), set on its entry
+   * as `acceptsTypedChat`. Undefined (no getter, or no session behind the id) omits the field.
+   */
+  readonly acceptsTypedChat?: ((id: UUID) => boolean | undefined) | undefined;
+}
+
+/**
+ * Does a hosted session take remote chat at all (#1881 P2)? Yes when it takes typed chat
+ * (`acceptsTypedChat` is not false) or registers a structured writer (Codex). This is the static
+ * writer, not whether a given connection can submit right now, so a Codex session that is still
+ * connecting keeps its reconnect banner instead of reading as terminal-only. An `agy` PTY session
+ * has neither and is false. Undefined when no session is known.
+ */
+export function sessionHasChatWriter(
+  session: Pick<HarnessSession, 'acceptsTypedChat' | 'structuredChat'> | undefined,
+): boolean | undefined {
+  if (session === undefined) return undefined;
+  return session.acceptsTypedChat !== false || session.structuredChat !== undefined;
 }
 
 export interface SessionList {
@@ -121,7 +140,12 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
     );
     if (owner.owner === 'hidden') return [];
     const ref = sessionProfileRef(owner, record?.profileSnapshot, profiles);
-    const decorated = ref ? { ...s, profile: ref } : s;
+    const chat = deps.acceptsTypedChat?.(s.sessionId as UUID);
+    const decorated: DiscoverableSession = {
+      ...s,
+      ...(ref && { profile: ref }),
+      ...(chat !== undefined && { acceptsTypedChat: chat }),
+    };
     try {
       // Null: no record, or a harness this build does not know. Neither is guessed at.
       const identity = bindingStore.getIdentity(s.sessionId as UUID);
