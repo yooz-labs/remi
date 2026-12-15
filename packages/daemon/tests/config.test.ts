@@ -807,3 +807,57 @@ describe('network.relay is off by default (#1193)', () => {
     expect(loadConfig(TEST_CONFIG).network.relay).toBe(false);
   });
 });
+
+describe('agy permission_cards config (#1881)', () => {
+  test('missing and empty [agy] tables default to auto', () => {
+    expect(DEFAULT_CONFIG.agy).toEqual({ permission_cards: 'auto' });
+    expect(loadConfig(path.join(TEST_DIR, 'missing.toml')).agy.permission_cards).toBe('auto');
+    fs.writeFileSync(TEST_CONFIG, '[agy]\n');
+    expect(loadConfig(TEST_CONFIG).agy.permission_cards).toBe('auto');
+  });
+
+  test('exact choices load from TOML, survive env overrides, and format cleanly', () => {
+    for (const setting of ['auto', 'always', 'never'] as const) {
+      fs.writeFileSync(TEST_CONFIG, `[agy]\npermission_cards = "${setting}"\n`);
+      const config = loadConfig(TEST_CONFIG);
+      expect(config.agy.permission_cards).toBe(setting);
+      expect(applyEnvOverrides(config).agy.permission_cards).toBe(setting);
+      const formatted = formatConfig(config, TEST_CONFIG);
+      expect(formatted).toContain('[agy]');
+      expect(formatted).toContain(`permission_cards = "${setting}"`);
+    }
+  });
+
+  test('rejects malformed tables, unknown keys, and unsupported or wrong-type values', () => {
+    for (const toml of [
+      'agy = "auto"',
+      'agy = []',
+      'agy = 1979-05-27',
+      '[[agy]]\npermission_cards = "auto"',
+      '[agy]\nunknown = true',
+      '[agy]\npermission_cards = "Auto"',
+      '[agy]\npermission_cards = "sometimes"',
+      '[agy]\npermission_cards = true',
+      '[agy]\npermission_cards = 1',
+      '[agy]\npermission_cards = ["auto"]',
+      '[agy]\npermission_cards = { value = "auto" }',
+    ]) {
+      fs.writeFileSync(TEST_CONFIG, toml);
+      expect(() => loadConfig(TEST_CONFIG), toml).toThrow(/Invalid agy/);
+    }
+    expect(() =>
+      applyEnvOverrides({
+        ...DEFAULT_CONFIG,
+        agy: { permission_cards: 'bogus' as 'auto' },
+      }),
+    ).toThrow(/Invalid agy\.permission_cards/);
+  });
+
+  test('generated default config carries [agy] and round-trips cleanly', () => {
+    const generated = generateDefaultConfig();
+    expect(generated).toContain('[agy]');
+    expect(generated).toContain('permission_cards = "auto"');
+    fs.writeFileSync(TEST_CONFIG, generated);
+    expect(loadConfig(TEST_CONFIG).agy).toEqual(DEFAULT_CONFIG.agy);
+  });
+});

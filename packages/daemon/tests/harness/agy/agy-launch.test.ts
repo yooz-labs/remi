@@ -14,6 +14,8 @@ import {
   setPtyStdoutFd,
   setWrapperDetached,
 } from '../../../src/cli/wrapper-state.ts';
+import { AGY_INSTANCE_ID_ENV } from '../../../src/harness/agy/agy-hook-bridge.ts';
+import type { AgyPermissionCardsSetting } from '../../../src/harness/agy/agy-hooks.ts';
 import {
   AgyLaunchRefusal,
   agyLaunchRefusal,
@@ -92,6 +94,7 @@ if (d) {
       REMI_PASSPHRASE: process.env.REMI_PASSPHRASE ?? null,
       REMI_PUSH_SECRET: process.env.REMI_PUSH_SECRET ?? null,
       TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN ?? null,
+      REMI_AGY_INSTANCE_ID: process.env.REMI_AGY_INSTANCE_ID ?? null,
       KEYS: Object.keys(process.env),
     }),
   );
@@ -553,6 +556,8 @@ describe('AgyHarness descriptors and preflight gates', () => {
       ok: true,
       args: ['-r', CONV_ID],
       resumeConversationId: CONV_ID,
+      mode: null,
+      dangerouslySkipPermissions: false,
       directory: workDir,
     });
   });
@@ -1351,6 +1356,454 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       }
     }
   }, 15000);
+
+  test('#1881: permission_cards policy resolves held matcher at launch and emits local-terminal startup notice', async () => {
+    process.env['FAKE_AGY_MODE'] = 'hold-until-release';
+
+    const cases: Array<{
+      readonly label: string;
+      readonly permissionCards: AgyPermissionCardsSetting;
+      readonly extraArgs: string[];
+      readonly passThrough: boolean;
+      readonly expectedMatchers: string[];
+      readonly expectLocalNotice: boolean;
+    }> = [
+      {
+        label: 'auto + local + no mode omits held matcher with startup notice',
+        permissionCards: 'auto',
+        extraArgs: [],
+        passThrough: true,
+        expectedMatchers: ['ask_question'],
+        expectLocalNotice: true,
+      },
+      {
+        label: 'auto + headless + no mode holds full matcher',
+        permissionCards: 'auto',
+        extraArgs: [],
+        passThrough: false,
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'auto + headless + --mode auto omits held matcher without local notice',
+        permissionCards: 'auto',
+        extraArgs: ['--mode', 'auto'],
+        passThrough: false,
+        expectedMatchers: ['ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'auto + headless + --mode=auto omits held matcher',
+        permissionCards: 'auto',
+        extraArgs: ['--mode=auto'],
+        passThrough: false,
+        expectedMatchers: ['ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'auto + headless + --dangerously-skip-permissions omits held matcher',
+        permissionCards: 'auto',
+        extraArgs: ['--dangerously-skip-permissions'],
+        passThrough: false,
+        expectedMatchers: ['ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'auto + local + --mode accept-edits holds run_command only',
+        permissionCards: 'auto',
+        extraArgs: ['--mode', 'accept-edits'],
+        passThrough: true,
+        expectedMatchers: ['run_command', 'ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'auto + local + duplicate --mode auto --mode plan uses last-wins plan',
+        permissionCards: 'auto',
+        extraArgs: ['--mode', 'auto', '--mode', 'plan'],
+        passThrough: true,
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'always + local + --mode auto still installs full held matcher',
+        permissionCards: 'always',
+        extraArgs: ['--mode', 'auto'],
+        passThrough: true,
+        expectedMatchers: ['run_command|write_file|edit_file', 'ask_question'],
+        expectLocalNotice: false,
+      },
+      {
+        label: 'never + headless + --mode plan omits held matcher',
+        permissionCards: 'never',
+        extraArgs: ['--mode', 'plan'],
+        passThrough: false,
+        expectedMatchers: ['ask_question'],
+        expectLocalNotice: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const subWork = path.join(tmpDir, `case-${generateId().slice(0, 8)}`);
+      const subFake = path.join(tmpDir, `fake-${generateId().slice(0, 8)}`);
+      fs.mkdirSync(subWork, { recursive: true });
+      fs.mkdirSync(subFake, { recursive: true });
+      process.env['FAKE_AGY_DIR'] = subFake;
+
+      const sessionStore = new SessionStore(path.join(subFake, 'sessions.json'));
+      const bindingStore = new SessionBindingStore(sessionStore);
+      const liveRegistry = new SessionRegistryFile(path.join(subFake, 'live.json'));
+      const logs: string[] = [];
+      const systemMessages: string[] = [];
+      const sessionId = generateId();
+      const messageApi = new MessageAPI(
+        { sessionId },
+        {
+          onStructuredMessage: (m) => {
+            if (m.sender === 'system') systemMessages.push(m.content);
+          },
+        },
+      );
+
+      const harness = new AgyHarness({
+        hooksDir,
+        sessionRegistry: registry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry: liveRegistry,
+        currentPort: () => 19310,
+        wsPort: () => 19310,
+        cleanup: () => new Promise<void>(() => {}),
+        env: () => process.env,
+        legacyWriters: () => [],
+        permissionCards: () => c.permissionCards,
+        permissionTimeoutSec: () => 90,
+        holdMsForTool: () => 5000,
+        maxBulletLength: () => 200,
+        onQuestionResolved: () => {},
+        log: (msg) => logs.push(msg),
+        trustNoticeDelayMs: 60_000,
+      });
+
+      const session = harness.createSession({
+        sessionId,
+        workingDirectory: subWork,
+        extraArgs: c.extraArgs,
+        passThrough: c.passThrough,
+        reservedRows: 0,
+        messageApi,
+        sendMessage: () => {},
+        sendAndRecord: () => {},
+      });
+      launched.push(session);
+      await session.start();
+      await until(() => fs.existsSync(path.join(subFake, 'env.json')), `${c.label} start`);
+
+      const hooksDoc = JSON.parse(
+        fs.readFileSync(path.join(subWork, '.agents', 'hooks.json'), 'utf8'),
+      ) as Record<
+        string,
+        {
+          PreToolUse: Array<{ matcher: string }>;
+          PostToolUse: Array<{ matcher: string }>;
+          SessionStart: unknown[];
+          PreInvocation: unknown[];
+          PostInvocation: unknown[];
+          Stop: unknown[];
+        }
+      >;
+      const spec = mustItem(hooksDoc[`remi-bridge-${sessionId.slice(0, 8)}`], c.label);
+      expect(
+        spec.PreToolUse.map((g) => g.matcher),
+        c.label,
+      ).toEqual(c.expectedMatchers);
+      expect(spec.PostToolUse.map((g) => g.matcher)).toEqual([
+        'run_command|write_file|edit_file|ask_question',
+      ]);
+      expect(spec.SessionStart).toHaveLength(1);
+      expect(spec.PreInvocation).toHaveLength(1);
+      expect(spec.PostInvocation).toHaveLength(1);
+      expect(spec.Stop).toHaveLength(1);
+
+      const hasNotice = logs.some((l) => l.includes('permission_cards = "always"'));
+      const hasSystemNotice = systemMessages.some((m) => m.includes('permission_cards = "always"'));
+      expect(hasNotice, c.label).toBe(c.expectLocalNotice);
+      expect(hasSystemNotice, c.label).toBe(c.expectLocalNotice);
+
+      fs.writeFileSync(path.join(subFake, 'release'), '1');
+      await until(() => !session.pty.isRunning, `${c.label} exit`);
+      session.dispose();
+    }
+  }, 20000);
+
+  test('#1881: sibling sessions in the same workspace isolate hooks via REMI_AGY_INSTANCE_ID (even with inherited env) and refuse foreign conversation rotation', async () => {
+    process.env['FAKE_AGY_MODE'] = 'hold-until-release';
+    const prevInstanceEnv = process.env[AGY_INSTANCE_ID_ENV];
+    // Simulate launching a nested `remi agy` from inside an outer `agy` shell.
+    process.env[AGY_INSTANCE_ID_ENV] = 'outer-shell-inherited-id';
+
+    const extraRegistries: SessionRegistry[] = [];
+    try {
+      const fakeA = path.join(tmpDir, 'fake-a');
+      const fakeB = path.join(tmpDir, 'fake-b');
+      fs.mkdirSync(fakeA, { recursive: true });
+      fs.mkdirSync(fakeB, { recursive: true });
+
+      const makeSession = (label: string, port: number, dir: string) => {
+        const sid = generateId();
+        const sessionReg = new SessionRegistry();
+        extraRegistries.push(sessionReg);
+        const store = new SessionStore(path.join(dir, 'sessions.json'));
+        const bindingStore = new SessionBindingStore(store);
+        const liveRegistry = new SessionRegistryFile(path.join(dir, 'live.json'));
+        const presented: Question[] = [];
+        const logs: string[] = [];
+        const recorded: TranscriptContentMessage[] = [];
+        const api = new MessageAPI(
+          { sessionId: sid },
+          {
+            onQuestion: (q, opts) => {
+              presented.push(q);
+              sessionReg.addQuestion(sid, {
+                ...q,
+                ...(opts?.held === true ? { held: true } : {}),
+              });
+            },
+          },
+        );
+        const h = new AgyHarness({
+          hooksDir,
+          sessionRegistry: sessionReg,
+          sessionStore: store,
+          bindingStore,
+          liveSessionsRegistry: liveRegistry,
+          currentPort: () => port,
+          wsPort: () => port,
+          cleanup: () => new Promise<void>(() => {}),
+          env: () => process.env,
+          // completeEnv intentionally omitted (false) so childEnv must still override inherited REMI_AGY_INSTANCE_ID
+          legacyWriters: () => [],
+          permissionCards: () => 'always',
+          permissionTimeoutSec: () => 90,
+          holdMsForTool: () => 5000,
+          maxBulletLength: () => 200,
+          onQuestionResolved: () => {},
+          log: (m) => logs.push(`[${label}] ${m}`),
+          trustNoticeDelayMs: 60_000,
+        });
+        process.env['FAKE_AGY_DIR'] = dir;
+        const sess = h.createSession({
+          sessionId: sid,
+          workingDirectory: workDir,
+          extraArgs: [],
+          passThrough: false,
+          reservedRows: 0,
+          messageApi: api,
+          sendMessage: () => {},
+          sendAndRecord: (msg) => {
+            if (msg.type === 'transcript_content') {
+              recorded.push(msg as TranscriptContentMessage);
+            }
+          },
+        });
+        launched.push(sess);
+        sessionReg.registerSession(sid, workDir, sess.pty, api, true, false);
+        return { sid, store, sess, presented, logs, recorded };
+      };
+
+      const a = makeSession('A', 19320, fakeA);
+      await a.sess.start();
+      await until(() => fs.existsSync(path.join(fakeA, 'env.json')), 'session A env');
+
+      const b = makeSession('B', 19321, fakeB);
+      await b.sess.start();
+      await until(() => fs.existsSync(path.join(fakeB, 'env.json')), 'session B env');
+
+      const envA = JSON.parse(fs.readFileSync(path.join(fakeA, 'env.json'), 'utf8')) as {
+        REMI_AGY_INSTANCE_ID: string | null;
+      };
+      const envB = JSON.parse(fs.readFileSync(path.join(fakeB, 'env.json'), 'utf8')) as {
+        REMI_AGY_INSTANCE_ID: string | null;
+      };
+      expect(typeof envA.REMI_AGY_INSTANCE_ID).toBe('string');
+      expect(typeof envB.REMI_AGY_INSTANCE_ID).toBe('string');
+      expect(envA.REMI_AGY_INSTANCE_ID).not.toBe('outer-shell-inherited-id');
+      expect(envB.REMI_AGY_INSTANCE_ID).not.toBe('outer-shell-inherited-id');
+      expect(envA.REMI_AGY_INSTANCE_ID).not.toBe(envB.REMI_AGY_INSTANCE_ID);
+
+      const bridgeFileA = path.join(hooksDir, `agy-bridge-${a.sid}.json`);
+      const bridgeFileB = path.join(hooksDir, `agy-bridge-${b.sid}.json`);
+      const cfgA = JSON.parse(fs.readFileSync(bridgeFileA, 'utf8')) as {
+        url: string;
+        nonce: string;
+        instanceId: string;
+      };
+      const cfgB = JSON.parse(fs.readFileSync(bridgeFileB, 'utf8')) as {
+        url: string;
+        nonce: string;
+        instanceId: string;
+      };
+      expect(cfgA.instanceId).toBe(envA.REMI_AGY_INSTANCE_ID as string);
+      expect(cfgB.instanceId).toBe(envB.REMI_AGY_INSTANCE_ID as string);
+
+      // Fire BOTH hook entries from .agents/hooks.json under Session A's environment (simulating real agy).
+      const hooksDoc = JSON.parse(
+        fs.readFileSync(path.join(workDir, '.agents', 'hooks.json'), 'utf8'),
+      ) as Record<
+        string,
+        {
+          SessionStart: Array<{ command: string }>;
+          PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }>;
+        }
+      >;
+      const specA = mustItem(hooksDoc[`remi-bridge-${a.sid.slice(0, 8)}`], 'spec A');
+      const specB = mustItem(hooksDoc[`remi-bridge-${b.sid.slice(0, 8)}`], 'spec B');
+
+      const runHookAs = async (
+        cmd: string,
+        payload: unknown,
+        instanceId: string | undefined,
+      ): Promise<{ code: number; stdout: string }> => {
+        const proc = Bun.spawn(['/bin/sh', '-c', cmd], {
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: {
+            PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+            HOME: tmpDir,
+            ...(instanceId !== undefined ? { [AGY_INSTANCE_ID_ENV]: instanceId } : {}),
+          },
+        });
+        proc.stdin.write(JSON.stringify(payload));
+        proc.stdin.end();
+        const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+        return { code, stdout: stdout.trim() };
+      };
+
+      const transcriptA = path.join(fakeA, 'transcript_full.jsonl');
+      const foreignTranscript = path.join(fakeB, 'foreign_transcript_full.jsonl');
+      fs.writeFileSync(transcriptA, '');
+      fs.writeFileSync(foreignTranscript, '');
+
+      // SessionStart fired from A hits A and skips B cleanly
+      const startAOnA = await runHookAs(
+        mustItem(specA.SessionStart[0], 'A start').command,
+        {
+          hookEventName: 'SessionStart',
+          conversationId: CONV_ID,
+          rootConversationId: CONV_ID,
+          transcriptPath: transcriptA,
+        },
+        cfgA.instanceId,
+      );
+      const startAOnB = await runHookAs(
+        mustItem(specB.SessionStart[0], 'B start').command,
+        {
+          hookEventName: 'SessionStart',
+          conversationId: CONV_ID,
+          rootConversationId: CONV_ID,
+          transcriptPath: transcriptA,
+        },
+        cfgA.instanceId,
+      );
+      expect(startAOnA.code).toBe(0);
+      expect(startAOnB.code).toBe(0);
+      expect(JSON.parse(startAOnB.stdout)).toEqual({});
+      expect(a.store.findByRemiSessionId(a.sid)?.harnessSessionId).toBe(CONV_ID);
+      expect(b.store.findByRemiSessionId(b.sid)?.harnessSessionId).toBeNull();
+
+      // PreToolUse fired from A hits A (creates held card) and fails open (exit 1, no card) on B
+      const preCmdA = mustItem(specA.PreToolUse[0]?.hooks[0], 'A PreToolUse').command;
+      const preCmdB = mustItem(specB.PreToolUse[0]?.hooks[0], 'B PreToolUse').command;
+      const holdPromiseA = runHookAs(
+        preCmdA,
+        {
+          hookEventName: 'PreToolUse',
+          conversationId: CONV_ID,
+          rootConversationId: CONV_ID,
+          toolCall: { id: 'tc-iso-a', name: 'run_command', args: { CommandLine: 'echo A' } },
+        },
+        cfgA.instanceId,
+      );
+      const leakedToB = await runHookAs(
+        preCmdB,
+        {
+          hookEventName: 'PreToolUse',
+          conversationId: CONV_ID,
+          rootConversationId: CONV_ID,
+          toolCall: { id: 'tc-iso-a', name: 'run_command', args: { CommandLine: 'echo A' } },
+        },
+        cfgA.instanceId,
+      );
+      expect(leakedToB.code).toBe(1);
+      expect(leakedToB.stdout).toBe('');
+      await until(() => a.presented.length === 1, 'Session A held card');
+      expect(b.presented).toHaveLength(0);
+
+      const cardA = mustItem(a.presented[0], 'Session A card');
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      // Defense-in-depth: even a direct HTTP hook to Session A with a foreign conversationId
+      // must NOT rotate boundConversationId, overwrite SessionStore, rebind transcript, or
+      // force-release Session A's open hold.
+      const foreignResp = await fetch(cfgA.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-remi-bridge-nonce': cfgA.nonce,
+        },
+        body: JSON.stringify({
+          event: 'SessionStart',
+          payload: {
+            hookEventName: 'SessionStart',
+            conversationId: CHILD_CONV_ID,
+            rootConversationId: CHILD_CONV_ID,
+            transcriptPath: foreignTranscript,
+          },
+        }),
+      });
+      expect(foreignResp.status).toBe(200);
+      expect(a.store.findByRemiSessionId(a.sid)?.harnessSessionId).toBe(CONV_ID);
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+      expect(
+        a.logs.some((l) => l.includes('ignoring hook metadata for foreign conversation')),
+      ).toBe(true);
+
+      // Foreign transcript writes must NOT stream into Session A
+      fs.appendFileSync(
+        foreignTranscript,
+        `${JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-14T00:00:00Z',
+          content: 'FOREIGN SECRET REPLY',
+        })}\n`,
+      );
+      // Answer Session A's open hold and verify it still resolves cleanly
+      const yesA = mustItem(
+        cardA.options.find((o) => o.isYes),
+        'Yes option',
+      );
+      expect(a.sess.decisions.answerHeld(cardA.id, { kind: 'option', option: yesA })).toBe(
+        'resolved',
+      );
+      const resA = await holdPromiseA;
+      expect(resA.code).toBe(0);
+      expect(JSON.parse(resA.stdout)).toEqual({ decision: 'allow' });
+      expect(a.recorded.some((m) => m.content.includes('FOREIGN SECRET REPLY'))).toBe(false);
+
+      fs.writeFileSync(path.join(fakeA, 'release'), '1');
+      fs.writeFileSync(path.join(fakeB, 'release'), '1');
+      await until(() => !a.sess.pty.isRunning && !b.sess.pty.isRunning, 'sibling exits');
+      a.sess.dispose();
+      b.sess.dispose();
+    } finally {
+      for (const r of extraRegistries) await r.shutdown();
+      if (prevInstanceEnv === undefined) Reflect.deleteProperty(process.env, AGY_INSTANCE_ID_ENV);
+      else process.env[AGY_INSTANCE_ID_ENV] = prevInstanceEnv;
+    }
+  }, 20000);
 });
 
 describe('cli.ts agy integration paths', () => {
@@ -1769,4 +2222,64 @@ describe('cli.ts agy integration paths', () => {
       if (w2.proc.exitCode === null) w2.proc.kill('SIGKILL');
     }
   }, 25000);
+
+  test('#1881: cli.ts wires [agy] permission_cards from config.toml into AgyHarness', async () => {
+    const baseEnv: Record<string, string | undefined> = {
+      ...process.env,
+      HOME: userHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      REMI_HOME: remiHome,
+      REMI_HUB_AUTOSTART: '0',
+      FAKE_AGY_DIR: fakeDir,
+      FAKE_AGY_MODE: 'hold-until-release',
+    };
+    for (const key of AMBIENT_CLAUDE_ENV_VARS) {
+      Reflect.deleteProperty(baseEnv, key);
+    }
+    fs.writeFileSync(path.join(remiHome, 'config.toml'), '[agy]\npermission_cards = "never"\n', {
+      mode: 0o600,
+    });
+    const port = String(await freeLoopbackPort());
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        '--no-env-file',
+        CLI_PATH,
+        '--daemon',
+        '--agy',
+        '--port',
+        port,
+        '--local',
+        '--no-auth',
+        '--no-relay',
+        '--no-telegram',
+        '--no-mdns',
+      ],
+      { cwd: workDir, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: baseEnv },
+    );
+    try {
+      const hooksPath = path.join(workDir, '.agents', 'hooks.json');
+      await until(() => fs.existsSync(hooksPath), 'cli.ts to install .agents/hooks.json');
+      const doc = JSON.parse(fs.readFileSync(hooksPath, 'utf8')) as Record<
+        string,
+        { PreToolUse: Array<{ matcher: string }> }
+      >;
+      const remiKey = mustItem(
+        Object.keys(doc).find((k) => k.startsWith('remi-bridge-')),
+        'remi hook key',
+      );
+      expect(doc[remiKey]?.PreToolUse.map((g) => g.matcher)).toEqual(['ask_question']);
+      fs.writeFileSync(path.join(fakeDir, 'release'), '1');
+      const code = await Promise.race([
+        proc.exited,
+        Bun.sleep(5000).then(() => {
+          proc.kill('SIGKILL');
+          return -1;
+        }),
+      ]);
+      expect(code).toBe(0);
+    } finally {
+      if (proc.exitCode === null) proc.kill('SIGKILL');
+    }
+  }, 15000);
 });

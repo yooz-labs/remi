@@ -11,6 +11,10 @@ export type AgyArgsResult =
       readonly ok: true;
       readonly args: string[];
       readonly resumeConversationId: string | null;
+      /** Last-wins normalized `--mode` value when explicitly supplied, else `null`. */
+      readonly mode: string | null;
+      /** True when `--dangerously-skip-permissions` was passed. */
+      readonly dangerouslySkipPermissions: boolean;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -103,11 +107,15 @@ function validateResumeUuid(
 
 /**
  * Validate local interactive arguments passed to `agy`.
- * Returns sanitized args to forward to `agy` and any extracted resume UUID.
+ * Returns sanitized args to forward to `agy`, any extracted resume UUID, and
+ * normalized launch-mode hints (`mode` using last-wins semantics across
+ * repeated `--mode` / `--mode=` flags, and `dangerouslySkipPermissions`).
  */
 export function validateAgyArgs(args: readonly string[]): AgyArgsResult {
   const out: string[] = [];
   let resumeConversationId: string | null = null;
+  let mode: string | null = null;
+  let dangerouslySkipPermissions = false;
   let sawContinue = false;
 
   const setResumeId = (flag: string, raw: string): string | null => {
@@ -156,6 +164,13 @@ export function validateAgyArgs(args: readonly string[]): AgyArgsResult {
             i++;
           }
         } else {
+          if (name === '--mode') {
+            const normalizedMode = value.trim().toLowerCase();
+            if (normalizedMode === '') {
+              return refuse(`remi agy: ${name} requires a value`);
+            }
+            mode = normalizedMode;
+          }
           out.push(token);
           if (!joined) {
             out.push(value);
@@ -172,6 +187,9 @@ export function validateAgyArgs(args: readonly string[]): AgyArgsResult {
             return refuse('remi agy: cannot combine --continue/-c with --conversation/-r/--resume');
           }
           sawContinue = true;
+        }
+        if (name === '--dangerously-skip-permissions') {
+          dangerouslySkipPermissions = true;
         }
         out.push(token);
         continue;
@@ -244,7 +262,7 @@ export function validateAgyArgs(args: readonly string[]): AgyArgsResult {
     );
   }
 
-  return { ok: true, args: out, resumeConversationId };
+  return { ok: true, args: out, resumeConversationId, mode, dangerouslySkipPermissions };
 }
 
 const REMOTE_MAX_ARGS = 16;

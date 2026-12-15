@@ -9,6 +9,7 @@ import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
 import { AgyDecisions } from '../../../src/harness/agy/agy-decisions.ts';
 import {
+  AGY_INSTANCE_ID_ENV,
   buildAgyHookCommand,
   ensureAgyHookBridgeScript,
   resolveAgyBridgeRuntime,
@@ -16,7 +17,9 @@ import {
 import {
   type AgyHookPayload,
   AgyHooksBridge,
+  HELD_PRE_TOOL_MATCHER,
   isSubagentCall,
+  resolveAgyHeldMatcher,
 } from '../../../src/harness/agy/agy-hooks.ts';
 import { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
@@ -27,6 +30,7 @@ function runBridgeProcess(params: {
   bridgeFile?: string;
   event: string;
   stdinJson: unknown;
+  env?: Record<string, string | undefined>;
 }): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number }> {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -38,7 +42,11 @@ function runBridgeProcess(params: {
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', HOME: os.tmpdir() },
+      env: {
+        PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+        HOME: os.tmpdir(),
+        ...params.env,
+      },
     });
     proc.stdin.write(JSON.stringify(params.stdinJson));
     proc.stdin.end();
@@ -277,6 +285,182 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       dropServer.closeAllConnections?.();
     }
   });
+
+  test('#1881: REMI_AGY_INSTANCE_ID guard exits fast without calling HTTP on missing or mismatched id and forwards when matching', async () => {
+    let httpRequests = 0;
+    const liveServer = http.createServer((_req, res) => {
+      httpRequests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ decision: 'allow' }));
+    });
+    await new Promise<void>((resolve) => liveServer.listen(0, '127.0.0.1', resolve));
+    const port = (liveServer.address() as { port: number }).port;
+
+    const bridgeFile = path.join(hooksDir, 'instance-guarded.json');
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/hook`,
+        nonce: 'test-nonce',
+        pid: process.pid,
+        instanceId: 'inst-session-a',
+      }),
+      { mode: 0o600 },
+    );
+
+    const runtimes = [process.execPath];
+    const nodePath = Bun.which('node');
+    if (nodePath) runtimes.push(nodePath);
+
+    try {
+      for (const exe of runtimes) {
+        httpRequests = 0;
+
+        // Missing REMI_AGY_INSTANCE_ID -> PreToolUse exits 1 without HTTP, lifecycle prints {} exit 0 without HTTP
+        const missingPre = await runBridgeProcess({
+          executable: exe,
+          scriptPath,
+          bridgeFile,
+          event: 'PreToolUse',
+          stdinJson: {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: 'tc-missing', name: 'run_command' },
+          },
+        });
+        expect(missingPre.code).toBe(1);
+        expect(missingPre.stdout.trim()).toBe('');
+        expect(httpRequests).toBe(0);
+
+        for (const lifecycle of ['SessionStart', 'PreInvocation', 'PostToolUse', 'Stop']) {
+          const missingLife = await runBridgeProcess({
+            executable: exe,
+            scriptPath,
+            bridgeFile,
+            event: lifecycle,
+            stdinJson: { hookEventName: lifecycle },
+          });
+          expect(missingLife.code).toBe(0);
+          expect(JSON.parse(missingLife.stdout)).toEqual({});
+          expect(httpRequests).toBe(0);
+        }
+
+        // Mismatched REMI_AGY_INSTANCE_ID (sibling session) -> same fast exit without HTTP
+        const wrongPre = await runBridgeProcess({
+          executable: exe,
+          scriptPath,
+          bridgeFile,
+          event: 'PreToolUse',
+          stdinJson: {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: 'tc-wrong', name: 'run_command' },
+          },
+          env: { [AGY_INSTANCE_ID_ENV]: 'inst-session-b' },
+        });
+        expect(wrongPre.code).toBe(1);
+        expect(wrongPre.stdout.trim()).toBe('');
+        expect(httpRequests).toBe(0);
+
+        const wrongStop = await runBridgeProcess({
+          executable: exe,
+          scriptPath,
+          bridgeFile,
+          event: 'Stop',
+          stdinJson: { hookEventName: 'Stop' },
+          env: { [AGY_INSTANCE_ID_ENV]: 'inst-session-b' },
+        });
+        expect(wrongStop.code).toBe(0);
+        expect(JSON.parse(wrongStop.stdout)).toEqual({});
+        expect(httpRequests).toBe(0);
+
+        // Matching REMI_AGY_INSTANCE_ID -> forwards to HTTP and returns decision
+        const matchPre = await runBridgeProcess({
+          executable: exe,
+          scriptPath,
+          bridgeFile,
+          event: 'PreToolUse',
+          stdinJson: {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: 'tc-match', name: 'run_command' },
+          },
+          env: { [AGY_INSTANCE_ID_ENV]: 'inst-session-a' },
+        });
+        expect(matchPre.code).toBe(0);
+        expect(JSON.parse(matchPre.stdout)).toEqual({ decision: 'allow' });
+        expect(httpRequests).toBe(1);
+      }
+
+      // Malformed non-string instanceId fails closed to failSafe without touching HTTP
+      const badInstanceFile = path.join(hooksDir, 'instance-malformed.json');
+      fs.writeFileSync(
+        badInstanceFile,
+        JSON.stringify({
+          url: `http://127.0.0.1:${port}/hook`,
+          nonce: 'test-nonce',
+          pid: process.pid,
+          instanceId: 42,
+        }),
+        { mode: 0o600 },
+      );
+      httpRequests = 0;
+      const malformedPre = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: badInstanceFile,
+        event: 'PreToolUse',
+        stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc-bad', name: 'run_command' } },
+      });
+      expect(malformedPre.code).toBe(1);
+      expect(httpRequests).toBe(0);
+    } finally {
+      liveServer.close();
+      liveServer.closeAllConnections?.();
+    }
+  });
+});
+
+describe('#1881 resolveAgyHeldMatcher policy matrix', () => {
+  test.each([
+    // permission_cards = "never" always omits held matcher regardless of mode or terminal
+    ['never', null, false, true, null, false],
+    ['never', null, false, false, null, false],
+    ['never', 'plan', false, false, null, false],
+    ['never', 'accept-edits', false, true, null, false],
+    // permission_cards = "always" always installs full matcher regardless of mode or terminal
+    ['always', null, false, true, HELD_PRE_TOOL_MATCHER, false],
+    ['always', null, false, false, HELD_PRE_TOOL_MATCHER, false],
+    ['always', 'auto', false, true, HELD_PRE_TOOL_MATCHER, false],
+    ['always', 'auto', true, false, HELD_PRE_TOOL_MATCHER, false],
+    ['always', 'accept-edits', false, true, HELD_PRE_TOOL_MATCHER, false],
+    // permission_cards = "auto" matrix
+    ['auto', 'auto', false, true, null, false],
+    ['auto', 'auto', false, false, null, false],
+    ['auto', null, true, true, null, false],
+    ['auto', null, true, false, null, false],
+    ['auto', 'plan', true, false, null, false],
+    ['auto', 'accept-edits', false, true, 'run_command', false],
+    ['auto', 'accept-edits', false, false, 'run_command', false],
+    ['auto', 'plan', false, true, HELD_PRE_TOOL_MATCHER, false],
+    ['auto', 'plan', false, false, HELD_PRE_TOOL_MATCHER, false],
+    ['auto', 'default', false, true, HELD_PRE_TOOL_MATCHER, false],
+    ['auto', 'default', false, false, HELD_PRE_TOOL_MATCHER, false],
+    ['auto', null, false, true, null, true],
+    ['auto', null, false, false, HELD_PRE_TOOL_MATCHER, false],
+  ] as const)(
+    'permissionCards=%s mode=%s skip=%s passThrough=%s -> matcher=%s localNotice=%s',
+    (permissionCards, mode, dangerouslySkipPermissions, passThrough, heldMatcher, localNotice) => {
+      expect(
+        resolveAgyHeldMatcher({
+          permissionCards,
+          mode,
+          dangerouslySkipPermissions,
+          passThrough,
+        }),
+      ).toEqual({
+        heldMatcher,
+        omittedForLocalAutoDefault: localNotice,
+      });
+    },
+  );
 });
 
 describe('AgyHooksBridge and AgyDecisions integration', () => {
@@ -310,6 +494,8 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       permissionTimeoutSec?: number;
       terminalPromptTtlMs?: number;
       resumeConversationId?: string | null;
+      instanceId?: string;
+      heldPreToolMatcher?: string | null;
     } = {},
   ) {
     const sessionId = generateId();
@@ -359,6 +545,10 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       workingDirectory: workDir,
       hooksDir,
       permissionTimeoutSec: opts.permissionTimeoutSec ?? 45,
+      ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
+      ...(opts.heldPreToolMatcher !== undefined
+        ? { heldPreToolMatcher: opts.heldPreToolMatcher }
+        : {}),
       ...(opts.resumeConversationId !== undefined
         ? { resumeConversationId: opts.resumeConversationId }
         : {}),
@@ -1501,6 +1691,86 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(mergedDoc[`remi-bridge-${deadSessionId.slice(0, 8)}`]).toBeUndefined();
     expect(mergedDoc[failBridge.hookKey]).toBeDefined();
     failBridge.uninstallSync();
+  });
+
+  test('#1881: installHooksJson omits held matcher when null and scopes to run_command for accept-edits while keeping ask_question and lifecycle hooks', async () => {
+    const omitted = setupHarness({ heldPreToolMatcher: null, instanceId: 'inst-omitted' });
+    await omitted.bridge.start();
+
+    const agentsDir = path.join(workDir, '.agents');
+    const doc1 = JSON.parse(fs.readFileSync(path.join(agentsDir, 'hooks.json'), 'utf8')) as Record<
+      string,
+      {
+        SessionStart: unknown[];
+        PreInvocation: unknown[];
+        PostInvocation: unknown[];
+        PreToolUse: Array<{ matcher: string }>;
+        PostToolUse: Array<{ matcher: string }>;
+        Stop: unknown[];
+      }
+    >;
+    const spec1 = mustItem(doc1[omitted.bridge.hookKey], 'omitted hook spec');
+    expect(spec1.PreToolUse.map((g) => g.matcher)).toEqual(['ask_question']);
+    expect(spec1.PostToolUse.map((g) => g.matcher)).toEqual([
+      'run_command|write_file|edit_file|ask_question',
+    ]);
+    expect(spec1.SessionStart).toHaveLength(1);
+    expect(spec1.PreInvocation).toHaveLength(1);
+    expect(spec1.PostInvocation).toHaveLength(1);
+    expect(spec1.Stop).toHaveLength(1);
+
+    const bridgeCfg = JSON.parse(fs.readFileSync(omitted.bridge.bridgeFilePath, 'utf8')) as {
+      instanceId?: string;
+    };
+    expect(bridgeCfg.instanceId).toBe('inst-omitted');
+
+    // Defense-in-depth: even if run_command reaches HTTP directly while heldPreToolMatcher is null,
+    // it returns ask immediately with zero held cards.
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+    const directRun = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: omitted.bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: { id: 'tc-omitted', name: 'run_command', args: { CommandLine: 'echo hi' } },
+      },
+      env: { [AGY_INSTANCE_ID_ENV]: 'inst-omitted' },
+    });
+    expect(directRun.code).toBe(0);
+    expect(JSON.parse(directRun.stdout)).toEqual({ decision: 'ask' });
+    expect(omitted.presented).toHaveLength(0);
+    omitted.bridge.uninstallSync();
+
+    // accept-edits installs run_command only plus ask_question, and write_file does not hold
+    const acceptEdits = setupHarness({
+      heldPreToolMatcher: 'run_command',
+      instanceId: 'inst-accept-edits',
+    });
+    await acceptEdits.bridge.start();
+    const doc2 = JSON.parse(fs.readFileSync(path.join(agentsDir, 'hooks.json'), 'utf8')) as Record<
+      string,
+      { PreToolUse: Array<{ matcher: string }> }
+    >;
+    const spec2 = mustItem(doc2[acceptEdits.bridge.hookKey], 'accept-edits hook spec');
+    expect(spec2.PreToolUse.map((g) => g.matcher)).toEqual(['run_command', 'ask_question']);
+
+    const writePass = await runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile: acceptEdits.bridge.bridgeFilePath,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: { id: 'tc-write', name: 'write_file', args: { Path: 'a.txt', Content: 'x' } },
+      },
+      env: { [AGY_INSTANCE_ID_ENV]: 'inst-accept-edits' },
+    });
+    expect(writePass.code).toBe(0);
+    expect(JSON.parse(writePass.stdout)).toEqual({ decision: 'ask' });
+    expect(acceptEdits.presented).toHaveLength(0);
+    acceptEdits.bridge.uninstallSync();
   });
 });
 

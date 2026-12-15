@@ -17,6 +17,8 @@ import * as path from 'node:path';
 import { shellQuote } from '../../session/shell-quote.ts';
 
 export const AGY_HOOK_BRIDGE_FILENAME = 'agy-hook-bridge.mjs';
+/** Non-secret per-session environment variable that isolates shared-workspace hooks (#1881). */
+export const AGY_INSTANCE_ID_ENV = 'REMI_AGY_INSTANCE_ID';
 
 /**
  * Single source of truth for the on-disk `.agents/hooks.json` command helper.
@@ -124,6 +126,16 @@ async function main() {
   }
 
   if (!config || typeof config.url !== 'string' || typeof config.nonce !== 'string') {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  if (config.instanceId !== undefined && typeof config.instanceId !== 'string') {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  if (config.instanceId && process.env.REMI_AGY_INSTANCE_ID !== config.instanceId) {
     failSafe(isPreToolUse);
     return;
   }

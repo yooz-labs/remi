@@ -8,6 +8,7 @@
  * `AgyTranscriptWatcher`. Typed remote chat is refused (`acceptsTypedChat: false`).
  */
 
+import { randomBytes } from 'node:crypto';
 import { boundedEscape, generateId, now, pushProse } from '@remi/shared';
 import type { AgentStatus, Message, ResolvedBy, UUID } from '@remi/shared';
 
@@ -34,11 +35,14 @@ import { shellQuote } from '../../session/shell-quote.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
+import { AGY_INSTANCE_ID_ENV } from './agy-hook-bridge.ts';
 import {
   type AgyHookPayload,
   AgyHooksBridge,
+  type AgyPermissionCardsSetting,
   isSubagentCall,
   normalizeConversationId,
+  resolveAgyHeldMatcher,
 } from './agy-hooks.ts';
 import { AgyTranscriptWatcher } from './agy-transcript.ts';
 
@@ -61,6 +65,7 @@ export interface AgyLaunchDeps {
   readonly cleanup: () => Promise<void>;
   readonly env: () => Readonly<Record<string, string | undefined>>;
   readonly legacyWriters: () => LegacyWriter[];
+  readonly permissionCards?: () => AgyPermissionCardsSetting;
   readonly permissionTimeoutSec: (hasLocalTerminal: boolean) => number;
   readonly holdMsForTool: (hasLocalTerminal: boolean, toolName: string) => number;
   readonly terminalPromptTtlMs?: () => number;
@@ -94,6 +99,8 @@ export type AgyPreflight =
       readonly ok: true;
       readonly args: string[];
       readonly resumeConversationId: string | null;
+      readonly mode: string | null;
+      readonly dangerouslySkipPermissions: boolean;
       readonly directory: string;
     }
   | { readonly ok: false; readonly exitCode: 1 | 2; readonly message: string };
@@ -180,6 +187,8 @@ export function checkAgyLaunch(
     ok: true,
     args: parsed.args,
     resumeConversationId: parsed.resumeConversationId,
+    mode: parsed.mode,
+    dangerouslySkipPermissions: parsed.dangerouslySkipPermissions,
     directory: cwd.directory,
   };
 }
@@ -285,8 +294,13 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   const bindPayloadMetadata = (payload: AgyHookPayload): void => {
     const convId = normalizeConversationId(payload.conversationId);
-    if (convId !== null && convId !== boundConversationId) {
-      const rotating = boundConversationId !== null;
+    if (convId !== null && boundConversationId !== null && convId !== boundConversationId) {
+      log(
+        `ignoring hook metadata for foreign conversation ${convId.slice(-8)} (bound to ${boundConversationId.slice(-8)})`,
+      );
+      return;
+    }
+    if (convId !== null && boundConversationId === null) {
       boundConversationId = convId;
       try {
         deps.bindingStore.updateHarnessIdentity(sessionId, 'agy', convId);
@@ -294,9 +308,6 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
         log(
           `failed to record conversation identity (${error instanceof Error ? error.name : typeof error})`,
         );
-      }
-      if (rotating) {
-        decisions.forceRelease('session switched conversation');
       }
     }
     if (typeof payload.transcriptPath === 'string' && payload.transcriptPath.length > 0) {
@@ -327,11 +338,21 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     }
   };
 
+  const instanceId = randomBytes(16).toString('hex');
+  const matcherPolicy = resolveAgyHeldMatcher({
+    permissionCards: deps.permissionCards?.() ?? 'auto',
+    mode: checked.mode,
+    dangerouslySkipPermissions: checked.dangerouslySkipPermissions,
+    passThrough: ctx.passThrough,
+  });
+
   const hooksBridge = new AgyHooksBridge({
     sessionId,
     workingDirectory: checked.directory,
     hooksDir: deps.hooksDir,
     permissionTimeoutSec: deps.permissionTimeoutSec(ctx.passThrough),
+    instanceId,
+    heldPreToolMatcher: matcherPolicy.heldMatcher,
     resumeConversationId: checked.resumeConversationId,
     decisions,
     onAnyHook: noteHookObserved,
@@ -468,7 +489,10 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       reservedRows: ctx.reservedRows,
       launch: {
         command: deps.command ?? 'agy',
-        childEnv: deps.completeEnv ? deps.env() : {},
+        childEnv: {
+          ...(deps.completeEnv ? deps.env() : {}),
+          [AGY_INSTANCE_ID_ENV]: instanceId,
+        },
         completeEnv: deps.completeEnv ?? false,
       },
     },
@@ -495,6 +519,12 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       } catch (error) {
         dispose();
         throw error;
+      }
+      if (matcherPolicy.omittedForLocalAutoDefault) {
+        const notice =
+          'Antigravity permission cards are omitted in local terminal mode (permission_cards = "auto"); set [agy] permission_cards = "always" in config.toml to hold tool approvals on your phone.';
+        log(notice);
+        sendSystemMessage(notice);
       }
       const noticeDelayMs = deps.trustNoticeDelayMs ?? DEFAULT_TRUST_NOTICE_MS;
       trustNoticeTimer = setTimeout(() => {

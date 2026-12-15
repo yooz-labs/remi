@@ -228,10 +228,19 @@ export interface HarnessConfig {
   readonly default: 'claude' | 'codex' | 'agy';
 }
 
+/** Antigravity (`agy`) permission card installation policy (#1881). */
+export type AgyPermissionCardsMode = 'auto' | 'always' | 'never';
+
+/** Antigravity (`agy`) harness settings (#1881). */
+export interface AgyConfig {
+  readonly permission_cards: AgyPermissionCardsMode;
+}
+
 /** Complete Remi configuration */
 export interface RemiConfig {
   readonly profiles: Profiles;
   readonly harness: HarnessConfig;
+  readonly agy: AgyConfig;
   readonly daemon: DaemonConfig;
   readonly awake: AwakeConfig;
   readonly network: NetworkConfig;
@@ -248,6 +257,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
+  agy: { permission_cards: 'auto' },
   awake: {
     level1: true,
     question_hold_minutes: 30,
@@ -373,6 +383,7 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
+    agy: mergeSection(base.agy, partial['agy'] as Record<string, unknown> | undefined),
     daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
     network: mergeSection(base.network, partial['network'] as Record<string, unknown> | undefined),
@@ -458,6 +469,7 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
       throw new Error('TOML_PARSE_FAILED: unable to parse configuration');
     }
     validateHarnessTable(parsed['harness'], configPath);
+    validateAgyTable(parsed['agy'], configPath);
     validateAwakeTable(parsed['awake'], configPath);
     const daemon = parsed['daemon'];
     if (daemon !== undefined) {
@@ -476,6 +488,7 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
         }
       : merged;
     validateAuth(config.auth, configPath);
+    validateAgy(config.agy, configPath);
     validateAwake(config.awake, configPath);
     validateTerminal(config.terminal, configPath);
     validateDaemon(config.daemon, configPath);
@@ -556,6 +569,38 @@ function validateHarnessTable(table: unknown, configPath: string): void {
   if (value !== undefined && value !== 'claude' && value !== 'codex' && value !== 'agy') {
     throw new Error(
       `Invalid harness.default in ${configPath}: expected "claude", "codex" or "agy"`,
+    );
+  }
+}
+
+/** Validate `[agy]` before merging so non-table values and unknown keys fail closed (#1881). */
+function validateAgyTable(table: unknown, configPath: string): void {
+  if (table === undefined) return;
+  if (typeof table !== 'object' || table === null || Array.isArray(table)) {
+    throw new Error(`Invalid agy in ${configPath}: expected a table with permission_cards`);
+  }
+  const prototype = Object.getPrototypeOf(table);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error(`Invalid agy in ${configPath}: expected a table with permission_cards`);
+  }
+  const unknown = Object.keys(table).filter((key) => key !== 'permission_cards');
+  if (unknown.length > 0) {
+    throw new Error(`Invalid agy in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
+  }
+  const value = (table as Record<string, unknown>)['permission_cards'];
+  if (value !== undefined && value !== 'auto' && value !== 'always' && value !== 'never') {
+    throw new Error(
+      `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
+    );
+  }
+}
+
+/** #1881: only exact enum values may reach Antigravity permission card installation. */
+function validateAgy(cfg: AgyConfig, configPath: string): void {
+  const mode: unknown = cfg?.permission_cards;
+  if (mode !== 'auto' && mode !== 'always' && mode !== 'never') {
+    throw new Error(
+      `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
     );
   }
 }
@@ -818,6 +863,7 @@ export function applyEnvOverrides(config: RemiConfig): RemiConfig {
   assertDaemonTlsConfig(config.daemon.tls);
   assertDaemonPanesConfig(config.daemon.panes, CONFIG_PATH);
   validateAuth(config.auth, CONFIG_PATH);
+  validateAgy(config.agy, CONFIG_PATH);
   validateAwake(config.awake, CONFIG_PATH);
   const env = process.env;
 
@@ -922,6 +968,13 @@ export function generateDefaultConfig(): string {
 [harness]
 # CLI session launches only; remi claude/remi codex/remi agy and --harness override this.
 default = "${DEFAULT_CONFIG.harness.default}"
+
+[agy]
+# Antigravity PreToolUse permission cards (#1881): "auto" | "always" | "never".
+# "auto" omits holds for --mode auto, --dangerously-skip-permissions, and local
+# terminals without an explicit --mode; holds only run_command for --mode accept-edits;
+# and holds write/command tools in headless sessions or explicit --mode plan / default.
+permission_cards = "${DEFAULT_CONFIG.agy.permission_cards}"
 
 [awake]
 # Hold only against idle system sleep while a session has real work; macOS only.
@@ -1073,6 +1126,9 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[harness]');
   lines.push(`  default = "${config.harness.default}"`);
+  lines.push('');
+  lines.push('[agy]');
+  lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
   lines.push('');
   lines.push('[awake]');
   lines.push(`  level1 = ${config.awake.level1}`);

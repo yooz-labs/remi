@@ -3138,6 +3138,7 @@ const agyHarness =
         env: () => launchEnvironment ?? process.env,
         ...(launchEnvironment && { completeEnv: true }),
         ...(profileMetadata && { profileMetadata }),
+        permissionCards: () => remiConfig.agy.permission_cards,
         permissionTimeoutSec: (hasLocalTerminal) =>
           Math.max(
             permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,

@@ -29,10 +29,54 @@ import {
   ensurePrivateHooksDir,
 } from './agy-hook-bridge.ts';
 
-const HELD_PRE_TOOL_MATCHER = 'run_command|write_file|edit_file';
+export const HELD_PRE_TOOL_MATCHER = 'run_command|write_file|edit_file';
 const ASK_QUESTION_MATCHER = 'ask_question';
 const POST_TOOL_MATCHER = 'run_command|write_file|edit_file|ask_question';
 const HELD_PRE_TOOL_NAMES: ReadonlySet<string> = new Set(HELD_PRE_TOOL_MATCHER.split('|'));
+
+export type AgyPermissionCardsSetting = 'auto' | 'always' | 'never';
+
+export interface ResolveAgyHeldMatcherInput {
+  readonly permissionCards: AgyPermissionCardsSetting;
+  readonly mode: string | null;
+  readonly dangerouslySkipPermissions: boolean;
+  readonly passThrough: boolean;
+}
+
+export interface ResolvedAgyHeldMatcher {
+  readonly heldMatcher: string | null;
+  /** True when `permission_cards = "auto"` omits holds on a local terminal without an explicit `--mode`. */
+  readonly omittedForLocalAutoDefault: boolean;
+}
+
+/**
+ * Resolve which `PreToolUse` side-effect tools Remi installs a held matcher for (#1881).
+ *
+ * Omitting the held matcher lets `agy` run its native permission policy untouched instead of
+ * spamming phone cards in auto / skip-permissions mode, while `ask_question` and lifecycle
+ * hooks remain installed.
+ */
+export function resolveAgyHeldMatcher(input: ResolveAgyHeldMatcherInput): ResolvedAgyHeldMatcher {
+  if (input.permissionCards === 'never') {
+    return { heldMatcher: null, omittedForLocalAutoDefault: false };
+  }
+  if (input.permissionCards === 'always') {
+    return { heldMatcher: HELD_PRE_TOOL_MATCHER, omittedForLocalAutoDefault: false };
+  }
+  if (input.dangerouslySkipPermissions || input.mode === 'auto') {
+    return { heldMatcher: null, omittedForLocalAutoDefault: false };
+  }
+  if (input.mode === 'accept-edits') {
+    return { heldMatcher: 'run_command', omittedForLocalAutoDefault: false };
+  }
+  if (input.mode === 'plan' || input.mode === 'default') {
+    return { heldMatcher: HELD_PRE_TOOL_MATCHER, omittedForLocalAutoDefault: false };
+  }
+  if (input.mode === null && input.passThrough) {
+    return { heldMatcher: null, omittedForLocalAutoDefault: true };
+  }
+  return { heldMatcher: HELD_PRE_TOOL_MATCHER, omittedForLocalAutoDefault: false };
+}
 
 /**
  * Normalize an Antigravity conversation id (trimmed, lowercase) or return `null` when absent.
@@ -110,6 +154,13 @@ export interface AgyHooksBridgeDeps {
   readonly workingDirectory: string;
   readonly hooksDir: string;
   readonly permissionTimeoutSec: number;
+  /** Per-session `REMI_AGY_INSTANCE_ID` written to the bridge file for shared-workspace isolation (#1881). */
+  readonly instanceId?: string;
+  /**
+   * Side-effect `PreToolUse` matcher installed in `.agents/hooks.json` (#1881).
+   * `undefined` defaults to `HELD_PRE_TOOL_MATCHER`; `null` omits the held matcher.
+   */
+  readonly heldPreToolMatcher?: string | null;
   readonly resumeConversationId?: string | null;
   readonly decisions: AgyDecisions;
   readonly onAnyHook: (payload: AgyHookPayload) => void;
@@ -127,6 +178,7 @@ interface BridgeConfigFile {
   readonly url: string;
   readonly nonce: string;
   readonly pid: number;
+  readonly instanceId?: string;
 }
 
 interface AgyHookEntry {
@@ -152,6 +204,9 @@ interface AgyNamedHookSpec {
 export class AgyHooksBridge {
   readonly hookKey: string;
   readonly bridgeFilePath: string;
+  readonly instanceId: string | undefined;
+  private readonly heldPreToolMatcher: string | null;
+  private readonly heldPreToolNames: ReadonlySet<string>;
   private readonly agentsDir: string;
   private readonly hooksJsonPath: string;
   private readonly lockPath: string;
@@ -179,6 +234,16 @@ export class AgyHooksBridge {
   constructor(private readonly deps: AgyHooksBridgeDeps) {
     this.hookKey = `${REMI_HOOK_KEY_PREFIX}${deps.sessionId.slice(0, 8)}`;
     this.bridgeFilePath = path.join(deps.hooksDir, `${BRIDGE_FILE_PREFIX}${deps.sessionId}.json`);
+    this.instanceId =
+      typeof deps.instanceId === 'string' && deps.instanceId.length > 0
+        ? deps.instanceId
+        : undefined;
+    const rawMatcher =
+      deps.heldPreToolMatcher === undefined ? HELD_PRE_TOOL_MATCHER : deps.heldPreToolMatcher;
+    this.heldPreToolMatcher = rawMatcher !== null && rawMatcher.length > 0 ? rawMatcher : null;
+    this.heldPreToolNames = new Set(
+      this.heldPreToolMatcher === null ? [] : this.heldPreToolMatcher.split('|').filter(Boolean),
+    );
     this.agentsDir = path.join(deps.workingDirectory, '.agents');
     this.hooksJsonPath = path.join(this.agentsDir, 'hooks.json');
     this.lockPath = path.join(this.agentsDir, HOOKS_LOCK_NAME);
@@ -262,7 +327,12 @@ export class AgyHooksBridge {
   }
 
   private writeBridgeFile(url: string): void {
-    const payload: BridgeConfigFile = { url, nonce: this.nonce, pid: process.pid };
+    const payload: BridgeConfigFile = {
+      url,
+      nonce: this.nonce,
+      pid: process.pid,
+      ...(this.instanceId !== undefined ? { instanceId: this.instanceId } : {}),
+    };
     const tmpPath = path.join(
       this.deps.hooksDir,
       `.${BRIDGE_FILE_PREFIX}${this.deps.sessionId}.tmp-${process.pid}`,
@@ -315,20 +385,22 @@ export class AgyHooksBridge {
           });
 
         const heldTimeout = Math.max(this.deps.permissionTimeoutSec, 60);
+        const preToolUseGroups: AgyMatcherGroup[] = [];
+        if (this.heldPreToolMatcher !== null) {
+          preToolUseGroups.push({
+            matcher: this.heldPreToolMatcher,
+            hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: heldTimeout }],
+          });
+        }
+        preToolUseGroups.push({
+          matcher: ASK_QUESTION_MATCHER,
+          hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 5 }],
+        });
         const spec: AgyNamedHookSpec = {
           SessionStart: [{ type: 'command', command: cmd('SessionStart'), timeout: 5 }],
           PreInvocation: [{ type: 'command', command: cmd('PreInvocation'), timeout: 1 }],
           PostInvocation: [{ type: 'command', command: cmd('PostInvocation'), timeout: 1 }],
-          PreToolUse: [
-            {
-              matcher: HELD_PRE_TOOL_MATCHER,
-              hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: heldTimeout }],
-            },
-            {
-              matcher: ASK_QUESTION_MATCHER,
-              hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 5 }],
-            },
-          ],
+          PreToolUse: preToolUseGroups,
           PostToolUse: [
             {
               matcher: POST_TOOL_MATCHER,
@@ -724,7 +796,7 @@ export class AgyHooksBridge {
       return decision;
     }
 
-    if (!HELD_PRE_TOOL_NAMES.has(toolName)) {
+    if (!this.heldPreToolNames.has(toolName)) {
       return { decision: 'ask' };
     }
 
