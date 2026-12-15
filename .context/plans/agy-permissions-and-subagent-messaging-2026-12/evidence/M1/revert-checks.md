@@ -2,6 +2,7 @@
 
 Each guard was disabled in the source, its test file was run, and the source was restored.
 Run on 2026-12-15 with Bun 1.4.5 on macOS (darwin 27.2.0).
+The first table is from `ab8d5b64`; round 1 replaced the Claude writer's epoch counters, so its "turn claimed" row now reads: the claim clears the idle observation.
 "Fails" is the number of failing tests with the guard removed; every file passes with it in place.
 
 | Guard | Disabled by | Test file | Fails | Failing test |
@@ -34,3 +35,34 @@ Live regressions found and fixed (each reproduced by the live script before the 
   Fixed by `ClaudeInputView`, the first turn's screen readiness.
 - Both real Claude and real Codex stop at a folder-trust prompt in a fresh worktree; the first task was dropped when the human's trust keystrokes set the latch (`live3`) or while the Codex thread did not exist yet (`live4`).
   Fixed by keeping the first task pending through `busy`, `prompt_up`, `human_active` and `unavailable` for its five-minute window.
+
+## Round 1 review fixes
+
+Each fix's guard was disabled alone (one source edit), the named test was run with `-t`, and the source was restored; every row failed exactly that test.
+
+| Finding | Disabled by | Failing test |
+| --- | --- | --- |
+| Critical: worker rule sets within the parent's | dropping the `allow` subset check in `policyRefusal` | `delegation-posture.test.ts`: a worker needs its allow rules and directories within the parent |
+| Critical: delegated launches on the built-in default profile only | dropping the profile refusal in `startSession` | `create-session-delegated.test.ts`: a configured profile is refused before a port |
+| Codex short and long flag aliases | no canonical flag name | `delegation-posture.test.ts`: a short and a long spelling of one flag |
+| Close answered only once fenced | `SessionInbox.close` resolving at once | `session-inbox.test.ts`: close refuses queued agent sends and owner controls, and resolves after the running write |
+| Hub deadline checked at the effect | dropping the deadline in the inbox guard | `session-inbox.test.ts`: a send past the hub's deadline writes nothing |
+| Parent confirmed right before spawn effects | hub `confirmParent` and `beforeEffect` both replaced by the pid check (either alone is backed by the other) | `subagent-hub.test.ts`: the parent daemon itself confirms its runtime |
+| Recheck before the worktree | dropping the start path's `worktree` recheck | `create-session-delegated.test.ts`: the authority recheck runs before the worktree and before the spawn |
+| A busy status makes an idle stale | `noteStatus` not clearing the idle | `session-inbox.test.ts`: a busy status after an idle one |
+| Human input makes an idle stale | `noteHuman` not clearing the idle | `session-inbox.test.ts`: human input makes an idle stale |
+| Readiness rechecked at the text | dropping the text-phase readiness check | `session-inbox.test.ts`: the startup screen read is rechecked at the text |
+| A cleared screen drops an old footer | not resetting the tail on a clear | `session-inbox.test.ts`: a cleared screen or a running turn is not the input view |
+| Agent runtime captured at admission | capturing at the turn | `session-inbox.test.ts`: a rotation while it waits refuses it |
+| Human runtime captured before the queue | reading the binding inside the queued callback | `input-events.test.ts`: the binding is captured before the message waits |
+| Codex parent home bound to the verified one | dropping the verified-home comparison | `subagent-hub.test.ts`: a Codex parent needs the verified home |
+| Agent sends never steer Codex | the start-only client passing `thread/turns/list` through | `session-inbox.test.ts`: an active one is busy and never steered |
+| Replay fence | evicting the oldest id instead of refusing new ones | `session-inbox.test.ts`: accepted ids are never forgotten |
+| Stable request id | accepting a send without `request_id` | `subagent-hub.test.ts`: send_message needs a stable request id |
+| Page by encoded bytes | dropping the page byte bound | `session-mailbox.test.ts`: a page is bounded by its size encoded twice |
+| Oversized result keeps the connection | destroying the socket on an oversized result | `hub-socket.test.ts`: a result too large for one frame fails that request alone |
+| Initial task outcome | never marking it `expired` | `subagent-hub.test.ts`: an initial task ... ends as expired |
+| Wait cancellation | the session daemon ignoring `cancel` | `delegated-session.test.ts`: a cancelled wait ends now |
+| Closed records dropped | never dropping a closed worker's record | `subagent-hub.test.ts`: closed records are dropped |
+
+The fixture's atomic `hostArgs` write (round 1, tests review) fixes a read of a half-written file; that race was not reproduced on demand, so it has no revert check.

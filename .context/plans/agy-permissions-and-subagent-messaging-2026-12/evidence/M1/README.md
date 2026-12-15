@@ -22,8 +22,19 @@ Paths under the scratch root read `<scratch>`, the home directory reads `~`, and
 
 - The Codex-parent checks (a sibling session on the ordinary shared app-server, native Codex fork and resume in the dedicated home, revocation on thread rotation) need an owner-provisioned dedicated `CODEX_HOME` signed in to Codex.
   None was available, and copying the owner's sign-in was out of bounds.
-  Codex parents therefore stay disabled on the hub unless its environment sets `REMI_SUBAGENTS_CODEX_PARENT=verified`; the live run checks that enrollment is refused.
+  Codex parents therefore stay disabled: the hub enables them only for one verified dedicated home it is given, and this build gives it none (round 1 removed the `REMI_SUBAGENTS_CODEX_PARENT` switch, which admitted any home).
+  The live run checks that enrollment is refused.
   Codex workers are supported and were run live.
+
+## Round 1 review fixes (not yet rerun live)
+
+The live run above is from `ab8d5b64`, before the round-1 fixes.
+The fixes are covered by the unit and integration tests and by the revert checks in `revert-checks.md`; the live script was updated for them (stable request ids) but not rerun.
+Behavior a live rerun would see differently:
+
+- A worker's whole launch policy is resolved from what it reads (host arguments, Claude settings files at the worktree's commit and in the user directory, the Codex home's execution-policy rules and MCP servers) and must be within the parent's; delegated launches run only on the built-in default profile.
+- A Codex worker is refused when its home has an execution-policy rule that can allow a command; every MCP server in that home is switched off for its launch (`-c mcp_servers.<name>.enabled=false`, checked with `codex mcp list` on codex-cli 0.177.4).
+- `send_message` needs a stable `request_id`; `close_agent` and the owner's `revoke` answer once each worker confirmed its fence; an agent send to an active Codex turn is refused `busy` instead of steering it.
 
 ## Findings for the lead
 
