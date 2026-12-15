@@ -83,7 +83,10 @@ describe('transcript load through a harness chat (chatFor)', () => {
     return true;
   };
 
-  function make(chatFor?: (id: UUID) => HarnessChat | undefined) {
+  function make(
+    chatFor?: (id: UUID) => HarnessChat | undefined,
+    extraRows?: (connectionId: UUID, sessionId: string) => readonly TranscriptContentMessage[],
+  ) {
     const sessionStore = new SessionStore(path.join(tmpDir, 'sessions.json'));
     const transcriptIndex = new TranscriptIndex(path.join(tmpDir, 'transcript-index.json'));
     return createTranscriptHandlers({
@@ -96,6 +99,7 @@ describe('transcript load through a harness chat (chatFor)', () => {
       currentOwnedSession: () => null,
       subagentViews: new SubagentViewRegistry(),
       send,
+      ...(extraRows !== undefined && { extraRows }),
       ...(chatFor === undefined
         ? {}
         : {
@@ -151,6 +155,40 @@ describe('transcript load through a harness chat (chatFor)', () => {
       messageCount: 2,
       requestId: REQ,
     });
+  });
+
+  test('M2: kept agent rows follow the history, counted, only for the requester they are for', async () => {
+    const agentRow = createTranscriptContent(
+      CODEX_SESSION,
+      'remi-agent-1',
+      'user',
+      'from the parent',
+      { ...structuredFor(CODEX_SESSION, 'from the parent'), sender: 'user' },
+      false,
+      { sender: 'agent' },
+    );
+    const extra = (connectionId: UUID) => (connectionId === CID ? [agentRow] : []);
+    const chat: HarnessChat = {
+      readHistory: async (emit) => {
+        emit(entry(CODEX_SESSION, 'e1', 'first'));
+        return 1;
+      },
+    };
+    make(() => chat, extra).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
+    await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
+    expect(types()).toEqual([
+      'transcript_content',
+      'transcript_content',
+      'transcript_load_complete',
+    ]);
+    expect((sendCalls[1]?.message as TranscriptContentMessage).sender).toBe('agent');
+    expect(sendCalls[2]?.message).toMatchObject({ messageCount: 2 });
+
+    sendCalls = [];
+    make(() => chat, extra).onTranscriptLoadRequest(OTHER_CID, CODEX_SESSION, REQ);
+    await waitFor(() => types().includes('transcript_load_complete'), 'the second load');
+    expect(types()).toEqual(['transcript_content', 'transcript_load_complete']);
+    expect(sendCalls[1]?.message).toMatchObject({ messageCount: 1 });
   });
 
   test('an empty history completes the load with a count of zero', async () => {

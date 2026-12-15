@@ -6,7 +6,6 @@
  * and wraps Claude Code in the default mode. See --help for full usage.
  */
 
-import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -124,15 +123,7 @@ import type {
   UnlockedIdentity,
 } from '@remi/shared';
 import { isEncrypted, relayV2, unlockIdentity } from '@remi/shared';
-import {
-  SUBAGENT_BOARD_CAPABILITY,
-  type SubagentControlAction,
-  type TranscriptContentMessage,
-  createSubagentAttention,
-  createSubagentControlResult,
-  createSubagentSessionState,
-  createTranscriptContent,
-} from '@remi/shared';
+import { type SubagentControlAction, createSubagentControlResult } from '@remi/shared';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
@@ -212,10 +203,10 @@ import {
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
 import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
+import { createSubagentBoard } from './cli/handlers/subagent-board-events.ts';
 import {
   type SubagentControlReply,
   SubagentControlService,
-  type SubagentControlTarget,
 } from './cli/handlers/subagent-control-events.ts';
 import {
   type TranscriptHandlers,
@@ -309,7 +300,6 @@ import {
   CodexInboxWriter,
   DelegatedSession,
   type IpcPort,
-  type SubagentAttentionEvent,
   awaitLaunchFrame,
   refuseLaunch,
   workerLaunchRefusal,
@@ -2442,140 +2432,22 @@ function isHiddenSessionOwner(id: string): boolean {
   }))(id);
 }
 
-/**
- * The Board fields of this daemon's session while it is a bound delegated worker (the list entry
- * and the session-bearing ack). The parent is named only when its owner is visible to devices;
- * a worker whose delegation ended has none, and is an ordinary session.
- */
+const subagentBoard = createSubagentBoard({
+  delegation: () => delegatedSession,
+  connections: () => {
+    const adapter = registry.getAdapter('websocket');
+    return adapter instanceof WebSocketAdapter ? adapter.directConnections() : [];
+  },
+  sessionOfConnection: (id) => sessionRegistry.getSessionForConnection(id)?.sessionId,
+  isHidden: isHiddenSessionOwner,
+  send: (id, message) => {
+    sendToConnection(id, message);
+  },
+});
+
+/** The list entry's and ack's Board fields of this daemon's delegated worker (M2). */
 function subagentBoardFor(sessionId: UUID): SubagentBoardFields | undefined {
-  const session = delegatedSession;
-  if (session === null || session.sessionId !== sessionId) return undefined;
-  const state = session.boardState();
-  if (state === null) return undefined;
-  const parent = state.parentSessionId;
-  return {
-    humanActive: state.humanActive,
-    ...(parent !== null && !isHiddenSessionOwner(parent) && { parentSessionId: parent as UUID }),
-  };
-}
-
-/** Direct connections that asked for the Board's pushed messages (`subagent_board`). */
-function boardConnections(): readonly { readonly id: UUID }[] {
-  const adapter = registry.getAdapter('websocket');
-  if (!(adapter instanceof WebSocketAdapter)) return [];
-  return adapter
-    .directConnections()
-    .filter(
-      (connection) =>
-        connection.isConnected &&
-        connection.connectionClientCapabilities.includes(SUBAGENT_BOARD_CAPABILITY),
-    );
-}
-
-function sendToBoard(message: ProtocolMessage, connections = boardConnections()): void {
-  const adapter = registry.getAdapter('websocket');
-  if (!(adapter instanceof WebSocketAdapter)) return;
-  for (const connection of connections) adapter.sendRaw(connection.id, message);
-}
-
-/** Push the worker's Board state (or its clearing) to opted-in connections; a stale one is ignored. */
-function publishSubagentState(session: DelegatedSession): void {
-  if (session !== delegatedSession || session.role !== 'child') return;
-  const sessionId = session.sessionId as UUID;
-  if (isHiddenSessionOwner(sessionId)) return;
-  sendToBoard(createSubagentSessionState(sessionId, subagentBoardFor(sessionId) ?? {}));
-}
-
-/** Agent submission rows this session keeps for replay and history loads (M2). */
-const AGENT_ROW_LIMIT = 64;
-const agentRows: TranscriptContentMessage[] = [];
-
-function attachedBoardConnections(sessionId: UUID): readonly { readonly id: UUID }[] {
-  return boardConnections().filter(
-    (connection) => sessionRegistry.getSessionForConnection(connection.id)?.sessionId === sessionId,
-  );
-}
-
-/**
- * The parent's text a worker accepted, as one small transcript row with a stable Remi entry id:
- * no harness writer names the transcript entry its input became, so the harness's own echo stays
- * unlabelled and this row carries the attribution. A Claude PTY write is only submitted (typed
- * with its Enter; Claude does not confirm it), so its row's message state is `sent`; a write the
- * harness accepted (Codex, agy ACP) is `delivered`. Refused, uncertain and partial writes never
- * reach here.
- */
-function recordAgentInput(session: DelegatedSession, text: string, method: string | undefined) {
-  if (session !== delegatedSession || session.role !== 'child') return;
-  const sessionId = session.sessionId as UUID;
-  const at = now();
-  const row = createTranscriptContent(
-    sessionId,
-    `remi-agent-${randomUUID()}`,
-    'user',
-    text,
-    {
-      id: generateId(),
-      sessionId,
-      sender: 'user',
-      content: text,
-      createdAt: at,
-      state: method === 'pty' ? 'sent' : 'delivered',
-      stateChangedAt: at,
-      isEditing: false,
-      bullets: [],
-    },
-    false,
-    { sender: 'agent' },
-  );
-  agentRows.push(row);
-  if (agentRows.length > AGENT_ROW_LIMIT) agentRows.shift();
-  if (!isHiddenSessionOwner(sessionId)) sendToBoard(row, attachedBoardConnections(sessionId));
-}
-
-/** The kept agent rows of `sessionId`, for an opted-in connection only. */
-function agentRowsFor(connectionId: UUID, sessionId: string): readonly TranscriptContentMessage[] {
-  if (!boardConnections().some((connection) => connection.id === connectionId)) return [];
-  return agentRows.filter((row) => row.sessionId === sessionId);
-}
-
-function replayAgentRows(connectionId: UUID, sessionId: UUID): void {
-  if (isHiddenSessionOwner(sessionId)) return;
-  for (const row of agentRowsFor(connectionId, sessionId)) sendToConnection(connectionId, row);
-}
-
-/** Attention event ids a parent already showed (M2), oldest first. */
-const ATTENTION_SEEN_LIMIT = 256;
-const attentionSeen: string[] = [];
-
-/**
- * A worker of this parent needs a look: tell the parent's opted-in connections once per event,
- * while this is still the current bound delegation and both sessions are visible to devices.
- */
-function showSubagentAttention(session: DelegatedSession, event: SubagentAttentionEvent): void {
-  if (session !== delegatedSession || session.role !== 'parent' || !session.active) return;
-  if (attentionSeen.includes(event.eventId)) return;
-  attentionSeen.push(event.eventId);
-  if (attentionSeen.length > ATTENTION_SEEN_LIMIT) attentionSeen.shift();
-  const parentId = session.sessionId as UUID;
-  if (isHiddenSessionOwner(parentId) || isHiddenSessionOwner(event.sessionId)) return;
-  sendToBoard(
-    createSubagentAttention(parentId, event.sessionId as UUID, event.eventId, event.reason),
-  );
-}
-
-/** The live worker behind `sessionId` for a remote takeover (M2); null for anything else. */
-function subagentControlTarget(sessionId: UUID): SubagentControlTarget | null {
-  const session = delegatedSession;
-  const inbox = session?.inbox;
-  if (!session || !inbox || session.sessionId !== sessionId || session.boardState() === null)
-    return null;
-  return {
-    delegation: session,
-    incarnation: () => session.currentIncarnation(),
-    takeOver: (commit) => inbox.takeOver(commit),
-    handBack: (commit) => inbox.handBack(commit),
-    humanActive: () => inbox.isHumanActive,
-  };
+  return subagentBoard.boardFor(sessionId);
 }
 
 let subagentControlService: SubagentControlService | undefined;
@@ -2673,13 +2545,13 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     writer,
     log,
     onStateChange: () => {
-      if (self !== null) publishSubagentState(self);
+      if (self !== null) subagentBoard.publishState(self);
     },
     onAgentInput: (text, method) => {
-      if (self !== null) recordAgentInput(self, text, method);
+      if (self !== null) subagentBoard.recordAgentInput(self, text, method);
     },
     onAttention: (event) => {
-      if (self !== null) showSubagentAttention(self, event);
+      if (self !== null) subagentBoard.showAttention(self, event);
     },
   });
   self = session;
@@ -3911,7 +3783,7 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
   // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
-  extraRows: agentRowsFor,
+  extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
   send: sendToConnection,
 });
 
@@ -4250,7 +4122,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
   acceptsTypedChat: sessionAcceptsChat,
   subagentBoard: subagentBoardFor,
   // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
-  afterAttach: replayAgentRows,
+  afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),
   trackConnection: (id, adapterType) => registry.trackConnection(id, adapterType),
   untrackConnection: (id) => registry.untrackConnection(id),
   onConnectionAdded: () => updateRemiStatus({ connections: remiStatus.connections + 1 }),
@@ -5005,7 +4877,7 @@ if (!serveMode && authEnabled) {
       const adapter = registry.getAdapter('websocket');
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
     },
-    target: subagentControlTarget,
+    target: (sessionId) => subagentBoard.controlTarget(sessionId),
   });
 }
 
