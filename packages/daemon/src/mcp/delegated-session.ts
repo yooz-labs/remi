@@ -333,6 +333,45 @@ export class DelegatedSession {
 // Inbox writers
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Claude's main input view, read from its terminal output: the positive readiness observation
+ * for a worker's FIRST turn, before any hook has reported a status (Claude fires no idle hook at
+ * startup). Ready only when the output has been quiet for 1.5 s and the latest frame shows the
+ * input view's footer after any dialog it showed ("Enter to confirm", "Esc to cancel" and the
+ * like): a folder-trust or import dialog is never mistaken for the prompt.
+ */
+export class ClaudeInputView {
+  private tail = '';
+  private lastOutputAt = 0;
+  private static readonly READY = ['forshortcuts', 'modeon', 'editson', 'permissionson'];
+  private static readonly DIALOG = [
+    'toconfirm',
+    'esctocancel',
+    'esctodisable',
+    'entertoselect',
+    'doyouwant',
+  ];
+
+  note(text: string, now = Date.now()): void {
+    const flat = text
+      .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+      .replace(/\u001b\[[0-9;?<>=]*[ -/]*[@-~]/g, ' ')
+      .replace(/\u001b[@-_]/g, ' ')
+      .toLowerCase()
+      .replace(/[\s\u0000-\u001f\u007f]+/g, '');
+    this.tail = (this.tail + flat).slice(-4000);
+    this.lastOutputAt = now;
+  }
+
+  ready(now = Date.now(), quietMs = 1_500): boolean {
+    if (this.lastOutputAt === 0 || now - this.lastOutputAt < quietMs) return false;
+    const last = (markers: readonly string[]) =>
+      Math.max(...markers.map((m) => this.tail.lastIndexOf(m)));
+    const ready = last(ClaudeInputView.READY);
+    return ready >= 0 && ready > last(ClaudeInputView.DIALOG);
+  }
+}
+
 export interface ClaudeWriterDeps {
   readonly sessionId: string;
   readonly pty: () => PTYSession | undefined;
@@ -341,17 +380,21 @@ export interface ClaudeWriterDeps {
   readonly promptUp: () => unknown | null;
   /** The bound Claude session id, read fresh; throws when it cannot be read. */
   readonly binding: () => string | undefined;
+  /** The first turn's readiness read (absent: only a hook-reported idle counts). */
+  readonly inputView?: ClaudeInputView | undefined;
 }
 
 /**
- * Claude: the existing guarded `submitInput` path. Ready only after a positive idle observation
- * (a hook-reported `idle` status) that came after this writer's last claimed turn, with no hook
- * prompt open and the shared `promptUp` clear. The guard checks the same, and the PTY and the
- * binding, before the text and again before the Enter. Text without its Enter is `partial`.
+ * Claude: the existing guarded `submitInput` path. Ready only after a positive observation that
+ * came after this writer's last claimed turn: a hook-reported `idle` status, or, for the first
+ * turn only, Claude's input view on screen (`ClaudeInputView`). A hook prompt open or the shared
+ * `promptUp` set refuses. The guard checks the same, and the PTY and the binding, before the
+ * text and again before the Enter. Text without its Enter is `partial`.
  */
 export class ClaudeInboxWriter implements InboxWriter {
   private idleEpoch = 0;
   private claimedEpoch = 0;
+  private claims = 0;
 
   constructor(private readonly deps: ClaudeWriterDeps) {}
 
@@ -383,8 +426,11 @@ export class ClaudeInboxWriter implements InboxWriter {
   readiness(): InboxReadiness {
     if (this.incarnation() === null) return 'unavailable';
     if (this.promptOpen()) return 'prompt_up';
-    if (this.idleEpoch === 0 || this.idleEpoch <= this.claimedEpoch) return 'busy';
-    return 'ready';
+    if (this.idleEpoch > this.claimedEpoch) return 'ready';
+    if (this.claims === 0 && this.idleEpoch === 0 && this.deps.inputView?.ready() === true) {
+      return 'ready';
+    }
+    return 'busy';
   }
 
   async write(
@@ -414,6 +460,7 @@ export class ClaudeInboxWriter implements InboxWriter {
         if (phase === 'text') {
           // Claim the turn at the write boundary, before any other send can see the old idle.
           this.claimedEpoch = this.idleEpoch;
+          this.claims++;
           claim();
           textWritten = true;
         } else {

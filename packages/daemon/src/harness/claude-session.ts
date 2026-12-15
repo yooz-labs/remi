@@ -512,6 +512,7 @@ export async function createClaudeSession(
             // parser has no status or question update to emit for this chunk.
             messageApi.noteWorkEvent({ type: 'activity' });
             outputProcessor.process(text);
+            ctx.observeOutput?.(text);
           },
           flush: () => outputProcessor.flush(),
         },

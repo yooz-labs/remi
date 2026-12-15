@@ -402,8 +402,15 @@ export class SubagentHub {
     const requestId = `initial-${child.handle}`;
     while (Date.now() < deadline && child.closed === null) {
       const result = await this.send(child, requestId, task);
-      // Only a refusal wrote nothing; anything else (accepted, uncertain) is final.
-      if (result['outcome'] !== 'refused' || result['code'] !== 'busy') return;
+      // Only a refusal wrote nothing; anything else (accepted, uncertain) is final. A worker that
+      // is starting (no thread or input view yet), shows a dialog (folder trust), or is in a
+      // person's hands keeps the task pending until the window ends.
+      if (
+        result['outcome'] !== 'refused' ||
+        !['busy', 'prompt_up', 'human_active', 'unavailable'].includes(String(result['code']))
+      ) {
+        return;
+      }
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
   }

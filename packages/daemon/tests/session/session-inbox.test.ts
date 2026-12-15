@@ -20,7 +20,11 @@ import * as path from 'node:path';
 import { AppServerClient } from '../../src/harness/codex/app-server-client.ts';
 import { CodexTextWriter } from '../../src/harness/codex/codex-text-writer.ts';
 import type { DecisionChannel, HarnessStructuredChat } from '../../src/harness/types.ts';
-import { ClaudeInboxWriter, CodexInboxWriter } from '../../src/mcp/delegated-session.ts';
+import {
+  ClaudeInboxWriter,
+  ClaudeInputView,
+  CodexInboxWriter,
+} from '../../src/mcp/delegated-session.ts';
 import { PTYSession } from '../../src/pty/index.ts';
 import {
   INBOX_LIMITS,
@@ -57,6 +61,7 @@ interface ClaudeRig {
 
 async function claudeRig(
   onBoundary?: (rig: ClaudeRig) => void | Promise<void>,
+  inputView?: ClaudeInputView,
 ): Promise<ClaudeRig> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-inbox-'));
   const out = path.join(dir, 'stdin.log');
@@ -90,6 +95,7 @@ async function claudeRig(
     decisions: () => decisions,
     promptUp: () => state.promptUp,
     binding: () => state.binding,
+    inputView,
   });
   const accepted: Array<{ sender: string; text: string }> = [];
   const inbox = new SessionInbox(writer, {
@@ -155,6 +161,35 @@ describe('Claude worker through the guarded PTY path', () => {
     await until(() => rig.lines().length === 1, 'the submitted line');
     expect(rig.lines()).toEqual(['first task']);
     expect(rig.accepted).toEqual([{ sender: 'agent', text: 'first task' }]);
+  });
+
+  test("first turn: Claude's input view on screen is the readiness, a dialog never is", async () => {
+    const view = new ClaudeInputView();
+    const rig = await claudeRig(undefined, view);
+    const quiet = Date.now() - 5_000;
+    // The shapes of Claude 2.1.347's startup: the folder-trust dialog, then the input view.
+    view.note(
+      '\u001b[2mQuick safety check: Is this a project you created or one you trust?\u001b[0m\r\n\u276f No, exit\r\n  Yes, I trust this folder\r\nEnter to confirm \u00b7 Esc to cancel',
+      quiet,
+    );
+    expect(view.ready()).toBe(false);
+    expect(await rig.inbox.sendAgent('v1', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    view.note('\u276f \r\n\u001b[2m\u23f8 manual mode on \u00b7 \u2190 for agents\u001b[0m');
+    expect(view.ready()).toBe(false); // not quiet yet
+    view.note('', quiet);
+    expect(view.ready()).toBe(true);
+    expect(await rig.inbox.sendAgent('v2', 'parent', 'first')).toEqual(accepted());
+    // Only the first turn: after it, a hook-reported idle is required.
+    expect(await rig.inbox.sendAgent('v3', 'parent', 'second')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('v4', 'parent', 'second')).toEqual(accepted());
+    await until(() => rig.lines().length === 2, 'both lines');
   });
 
   test('the turn is claimed at the write: the next send is busy until a new idle', async () => {

@@ -60,6 +60,8 @@ export interface HarnessLaunchContext {
    * the hub's private launch channel, never from a client request.
    */
   readonly hostArgs?: readonly string[] | undefined;
+  /** The harness's decoded terminal output, for a delegated worker's readiness read (M1). */
+  readonly observeOutput?: ((text: string) => void) | undefined;
 }
 
 /**

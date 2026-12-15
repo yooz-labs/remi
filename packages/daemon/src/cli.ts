@@ -277,6 +277,7 @@ import type { PermissionDeniedHookInput } from './hooks/index.ts';
 import type { LaunchFrame } from './mcp/child-channel.ts';
 import {
   ClaudeInboxWriter,
+  ClaudeInputView,
   CodexInboxWriter,
   DelegatedSession,
   type IpcPort,
@@ -2117,6 +2118,8 @@ const turnTimer = new TurnTimer();
 // parent or a delegated worker (`--internal-delegation`). Null for every other session and the hub.
 let delegatedSession: DelegatedSession | null = null;
 let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
+/** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
+let delegatedInputView: ClaudeInputView | null = null;
 
 const turnEventSink = createTurnEventSink({
   // A delegated worker's parent reads how its turns end; only that push is suppressed (M1).
@@ -2404,6 +2407,7 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
         decisions: () => harnessSessions.get(sessionId)?.decisions,
         promptUp: () => promptUpWiring.promptUp?.(sessionId) ?? null,
         binding: () => bindingStore.get(sessionId)?.claudeSessionId ?? undefined,
+        inputView: delegatedInputView ?? undefined,
       });
       writer = delegatedClaudeWriter;
     } else if (harnessId === 'codex') {
@@ -2451,6 +2455,7 @@ async function createNewSession(
   passThrough = false,
   reservedRows = 0,
   hostArgs?: readonly string[],
+  observeOutput?: (text: string) => void,
 ): Promise<PTYSession> {
   const runtime = securePushContexts.begin(sessionId);
   securePushRuntimes.set(sessionId, runtime);
@@ -2518,6 +2523,7 @@ async function createNewSession(
       sendMessage,
       ...(passThrough && { onLocalWriteDetach: handleLocalWriteDetach }),
       ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
+      ...(observeOutput !== undefined && { observeOutput }),
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
@@ -5039,6 +5045,9 @@ if (cliDaemonMode) {
         console.error('The hub did not send a usable delegated launch; not starting.');
         process.exit(2);
       }
+      if (delegatedLaunch.role === 'child' && harnessId === 'claude') {
+        delegatedInputView = new ClaudeInputView();
+      }
       if (delegatedLaunch.codexHome !== undefined) {
         // A delegated Codex parent's TUI and remi's app-server client share its dedicated home.
         process.env['CODEX_HOME'] = delegatedLaunch.codexHome;
@@ -5119,6 +5128,7 @@ if (cliDaemonMode) {
         false,
         0,
         delegatedLaunch?.hostArgs,
+        delegatedInputView === null ? undefined : (text) => delegatedInputView?.note(text),
       );
     } catch (err) {
       const msg = errorToString(err);
