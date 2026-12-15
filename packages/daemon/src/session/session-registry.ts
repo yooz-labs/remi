@@ -232,6 +232,8 @@ export interface ManagedSession {
  */
 export class SessionRegistry {
   private session: ManagedSession | null = null;
+  /** The session `closeSession` is closing the runtime of, while that close() call runs. */
+  private closing: ManagedSession | null = null;
   /** Process-local attachment incarnations; detach/re-attach must not revive a captured effect. */
   private readonly attachmentTokens = new Map<UUID, object>();
   /** Per-session "never evict this question" reads (#1126), see
@@ -632,24 +634,43 @@ export class SessionRegistry {
    * Close the session, cleaning up all resources.
    */
   closeSession(sessionId: UUID, reason: 'timeout' | 'pty_exit' | 'forced'): void {
-    if (this.session === null || this.session.sessionId !== sessionId) {
+    // Captured once (A3a review): everything below acts on this session, never on whatever
+    // `this.session` holds after the runtime's close() has run.
+    const session = this.session;
+    if (session === null || session.sessionId !== sessionId) {
+      return;
+    }
+    // A runtime may report its exit synchronously from inside close(), which re-enters here
+    // through the exit handler. The outer call is already closing this session and finishes it
+    // under its own reason, so the nested one does nothing.
+    if (this.closing === session) {
       return;
     }
 
     // Clear timeout if any
-    if (this.session.orphanTimeoutId !== null) {
-      clearTimeout(this.session.orphanTimeoutId);
+    if (session.orphanTimeoutId !== null) {
+      clearTimeout(session.orphanTimeoutId);
     }
 
     // Close the runtime unless the closure was triggered by its own exit
     if (reason !== 'pty_exit') {
-      this.session.runtime.close().catch((err) => {
+      this.closing = session;
+      try {
+        session.runtime.close().catch((err) => {
+          console.error(`Failed to close PTY for session ${sessionId}:`, err);
+        });
+      } catch (err) {
         console.error(`Failed to close PTY for session ${sessionId}:`, err);
-      });
+      } finally {
+        this.closing = null;
+      }
+    }
+    if (this.session !== session) {
+      return;
     }
 
     // The cards it still holds, before they go with it (#1223).
-    const pendingQuestionIds = [...this.session.questionStore.questions.keys()];
+    const pendingQuestionIds = [...session.questionStore.questions.keys()];
 
     // Clear the session
     this.session = null;
@@ -795,15 +816,21 @@ export class SessionRegistry {
    * Call this on daemon shutdown.
    */
   async shutdown(): Promise<void> {
-    if (this.session !== null) {
-      if (this.session.orphanTimeoutId !== null) {
-        clearTimeout(this.session.orphanTimeoutId);
-      }
-      try {
-        await this.session.runtime.close();
-      } catch (err) {
-        console.error('Failed to close PTY during shutdown:', err);
-      }
+    // Captured before the await (A3a review): the session can exit and a new one register while
+    // its runtime closes, and that new session and its attachments are not this shutdown's.
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    if (session.orphanTimeoutId !== null) {
+      clearTimeout(session.orphanTimeoutId);
+    }
+    try {
+      await session.runtime.close();
+    } catch (err) {
+      console.error('Failed to close PTY during shutdown:', err);
+    }
+    if (this.session === session) {
       this.session = null;
       this.attachmentTokens.clear();
     }
@@ -813,12 +840,18 @@ export class SessionRegistry {
 /**
  * The launch of a PTY-backed session (A3a): a runtime whose reads and `close()` are the PTY's,
  * and the PTY itself as the terminal. `cli.ts` calls it once per launch, so the registry and the
- * per-session map share the one runtime. `PTYSession.close()` returns at once after the child
- * has exited, which is what makes a repeated `close()` safe.
+ * per-session map share the one runtime. Overlapping `close()` calls share one teardown, and
+ * `PTYSession.close()` returns at once after the child has exited, which makes a repeated
+ * `close()` safe.
  */
 export function ptySessionLaunch(pty: PTYSession): SessionLaunch & {
   readonly terminal: TerminalHandle;
 } {
+  // One teardown at a time (A3a review): overlapping closes (Stop's force-close, the orphan
+  // timeout, shutdown) share the close in flight rather than each signalling the child and
+  // closing its terminal. Once it settles, a later close() reaches `PTYSession.close()` again,
+  // which returns at once for an exited child.
+  let inFlight: Promise<void> | null = null;
   const runtime: SessionRuntime = {
     get isRunning() {
       return pty.isRunning;
@@ -826,7 +859,12 @@ export function ptySessionLaunch(pty: PTYSession): SessionLaunch & {
     get childPid() {
       return pty.childPid;
     },
-    close: () => pty.close(),
+    close: () => {
+      inFlight ??= pty.close().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    },
   };
   return { runtime, terminal: pty };
 }

@@ -11,12 +11,25 @@
 
 import type { SessionLaunch, SessionRuntime } from '../../src/harness/types.ts';
 
+/**
+ * What a test can make a headless runtime's `close()` do: `onClose` runs synchronously inside the
+ * call (a runtime that reports its exit from within close), and `settle` is awaited before close
+ * resolves (a close still in flight).
+ */
+export interface HeadlessRuntimeHooks {
+  readonly onClose?: () => void;
+  readonly settle?: Promise<void>;
+}
+
 export class HeadlessRuntime implements SessionRuntime {
   /** Every `close()` call, including repeated ones. */
   closeCalls = 0;
   private running = true;
 
-  constructor(readonly childPid: number | null = null) {}
+  constructor(
+    readonly childPid: number | null = null,
+    private readonly hooks: HeadlessRuntimeHooks = {},
+  ) {}
 
   get isRunning(): boolean {
     return this.running;
@@ -25,12 +38,15 @@ export class HeadlessRuntime implements SessionRuntime {
   async close(): Promise<void> {
     this.closeCalls += 1;
     this.running = false;
+    this.hooks.onClose?.();
+    await this.hooks.settle;
   }
 }
 
 /** A runtime and no terminal. */
 export function headlessLaunch(
   childPid: number | null = null,
+  hooks: HeadlessRuntimeHooks = {},
 ): SessionLaunch & { readonly runtime: HeadlessRuntime } {
-  return { runtime: new HeadlessRuntime(childPid) };
+  return { runtime: new HeadlessRuntime(childPid, hooks) };
 }

@@ -1279,15 +1279,63 @@ describe('SessionRegistry runtime and terminal (A3a)', () => {
     expect(closed).toEqual([{ sessionId, reason: 'forced' }]);
   });
 
-  test('a repeated or overlapping close of a PTY runtime is safe and ends the child once', async () => {
+  test('overlapping closes of a PTY runtime share one teardown; a later close is a no-op', async () => {
     const pty = catPTY();
+    // Counts the real PTY's teardowns (SIGTERM, wait, terminal close) and runs each unchanged.
+    const ptyClose = pty.close.bind(pty);
+    let teardowns = 0;
+    pty.close = (timeoutMs?: number) => {
+      teardowns += 1;
+      return ptyClose(timeoutMs);
+    };
     const { runtime } = ptySessionLaunch(pty);
     await pty.start();
     expect(runtime.isRunning).toBe(true);
-    await Promise.all([runtime.close(), runtime.close()]);
+    const first = runtime.close();
+    const second = runtime.close();
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    expect(teardowns).toBe(1);
     expect(runtime.isRunning).toBe(false);
-    await runtime.close();
     expect(pty.sessionState).toBe('exited');
+    // Settled: a later close reaches the PTY again, which returns at once for an exited child.
+    await runtime.close();
+    expect(teardowns).toBe(2);
+    expect(pty.sessionState).toBe('exited');
+  });
+
+  test('a runtime that reports its exit from inside close() closes the session once, as forced', () => {
+    const sessionId = registry.createSessionId();
+    const launch = headlessLaunch(null, { onClose: () => registry.handlePTYExit(sessionId) });
+    registry.registerSession(sessionId, '/test/dir', launch, createMockMessageAPI());
+    expect(() => registry.closeSession(sessionId, 'forced')).not.toThrow();
+    expect(launch.runtime.closeCalls).toBe(1);
+    expect(registry.getSession(sessionId)).toBeUndefined();
+    expect(closed).toEqual([{ sessionId, reason: 'forced' }]);
+  });
+
+  test('a shutdown still closing an old runtime leaves a session registered meanwhile alone', async () => {
+    const settle = Promise.withResolvers<void>();
+    const old = headlessLaunch(null, { settle: settle.promise });
+    const oldId = registry.createSessionId();
+    registry.registerSession(oldId, '/test/dir', old, createMockMessageAPI());
+    const shutdown = registry.shutdown();
+    // The old launch exits while its close is in flight, and a new launch registers.
+    registry.handlePTYExit(oldId);
+    const fresh = headlessLaunch();
+    const freshId = registry.createSessionId();
+    registry.registerSession(freshId, '/test/dir', fresh, createMockMessageAPI());
+    const connection = generateId();
+    registry.attachConnection(freshId, connection);
+    const token = registry.getAttachmentToken(connection);
+    expect(token).toBeDefined();
+
+    settle.resolve();
+    await shutdown;
+    expect(registry.getSession(freshId)?.runtime).toBe(fresh.runtime);
+    expect(registry.getAttachmentToken(connection)).toBe(token);
+    expect(fresh.runtime.closeCalls).toBe(0);
+    expect(closed).toEqual([{ sessionId: oldId, reason: 'pty_exit' }]);
   });
 
   test('the exit path closes the session without closing its runtime', () => {
