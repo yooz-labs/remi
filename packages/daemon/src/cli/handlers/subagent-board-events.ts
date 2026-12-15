@@ -11,8 +11,9 @@
  *   an attaching opted-in connection and for history loads, under the same entry id;
  * - `subagent_attention` to the parent's opted-in connections, once per event id;
  * - the worker as a takeover target for `SubagentControlService`.
- * A legacy connection (no `subagent_board`) gets none of the pushed messages or rows. Every
- * callback from a delegation that is no longer the host's current one is ignored.
+ * A legacy connection (no `subagent_board`) gets none of the pushed messages or rows, and every
+ * recipient's device grant is checked again before each push (a revoked idle socket is closed,
+ * not sent to). Every callback from a delegation that is no longer the host's current one is ignored.
  */
 
 import {
@@ -50,6 +51,11 @@ export interface BoardConnection {
   readonly id: UUID;
   readonly isConnected: boolean;
   readonly connectionClientCapabilities: readonly string[];
+  /**
+   * The connection's current route authority (its device grant), checked again before every push;
+   * false closes a revoked connection and sends it nothing.
+   */
+  routeStillAuthorized(): boolean;
 }
 
 export interface SubagentBoardDeps {
@@ -81,7 +87,8 @@ export function createSubagentBoard(deps: SubagentBoardDeps) {
       .filter(
         (connection) =>
           connection.isConnected &&
-          connection.connectionClientCapabilities.includes(SUBAGENT_BOARD_CAPABILITY),
+          connection.connectionClientCapabilities.includes(SUBAGENT_BOARD_CAPABILITY) &&
+          connection.routeStillAuthorized(),
       );
 
   const attachedTo = (sessionId: string): readonly BoardConnection[] =>

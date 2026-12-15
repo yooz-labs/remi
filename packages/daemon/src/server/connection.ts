@@ -1316,6 +1316,15 @@ export class Connection {
     return true;
   }
 
+  /**
+   * M2: whether this connection may still receive a daemon-initiated push. The same grant check as
+   * every inbound frame (#1305), so a device whose grant was removed while its socket sat idle is
+   * closed here, before the push, instead of at its next frame or heartbeat.
+   */
+  routeStillAuthorized(): boolean {
+    return this.checkAuthorization();
+  }
+
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */
   private checkAuthorization(): boolean {
     if (this.state === 'disconnected') return false;

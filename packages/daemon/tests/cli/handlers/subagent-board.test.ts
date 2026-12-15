@@ -96,6 +96,10 @@ async function rig(options: { parent?: string | null } = {}) {
   const device = await createIdentity();
   const unlocked = await unlockIdentity(device);
   await trust.addAuthorizedKey(device.publicKey, 'board device');
+  // A second owner-approved device, for a client whose grant stays while the first one's goes.
+  const other = await createIdentity();
+  const otherUnlocked = await unlockIdentity(other);
+  await trust.addAuthorizedKey(other.publicKey, 'other device');
 
   // The harness writer: ready, records each write, and can hold one write open.
   const writes: string[] = [];
@@ -199,8 +203,10 @@ async function rig(options: { parent?: string | null } = {}) {
   expect(await binding).toBe(true);
 
   async function connect(
-    opts: { board?: boolean; mode?: 'query'; signed?: boolean } = {},
+    opts: { board?: boolean; mode?: 'query'; signed?: boolean; other?: boolean } = {},
   ): Promise<Client> {
+    const key = opts.other ? other : device;
+    const privateKey = opts.other ? otherUnlocked.privateKey : unlocked.privateKey;
     const before = connected.length;
     const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`);
     sockets.push(ws);
@@ -213,9 +219,9 @@ async function rig(options: { parent?: string | null } = {}) {
         ws.send(
           serialize(
             createAuthResponse(
-              device.publicKey,
-              await sign(unlocked.privateKey, fromBase64(message.challenge)),
-              device.fingerprint,
+              key.publicKey,
+              await sign(privateKey, fromBase64(message.challenge)),
+              key.fingerprint,
             ),
           ),
         );
@@ -380,6 +386,40 @@ describe('remote takeover and hand-back', () => {
     expect(listOf(r)[0]?.humanActive).toBe(true);
   });
 
+  test('an idle device whose grant is removed gets no Board push when another client changes the latch', async () => {
+    const r = await rig();
+    const idle = await r.connect();
+    const active = await r.connect({ other: true });
+    // Both are attached and opted in. The idle one sends nothing more; its grant goes.
+    r.trust.removeAuthorizedKey(r.device.fingerprint);
+    const idleBefore = idle.seen.length;
+    // The other device takes over, then hands back; the parent's message adds an agent row.
+    expect(await active.result(active.control('take_over'))).toMatchObject({
+      outcome: 'applied',
+      humanActive: true,
+    });
+    expect(await active.result(active.control('hand_back'))).toMatchObject({
+      outcome: 'applied',
+      humanActive: false,
+    });
+    expect(await r.send('x1', 'an agent row')).toEqual({ outcome: 'accepted', method: 'pty' });
+    await pollUntil(
+      () => active.seen.some((m) => m.type === 'transcript_content'),
+      5000,
+      'the agent row at the active device',
+    );
+    expect(
+      active.seen.filter((m) => m.type === 'subagent_session_state').map((m) => m.humanActive),
+    ).toEqual([true, false]);
+    // The revoked idle device got neither the latch changes nor the attributed row,
+    const pushed = idle.seen
+      .slice(idleBefore)
+      .filter((m) => m.type === 'subagent_session_state' || m.type === 'transcript_content');
+    expect(pushed).toEqual([]);
+    // and its socket was closed at the first push, not left open until its next frame.
+    await pollUntil(() => idle.ws.readyState === WebSocket.CLOSED, 5000, 'revoked socket closed');
+  });
+
   test('query, sibling and no-delegation requests are refused and change nothing', async () => {
     const r = await rig();
     const query = await r.connect({ mode: 'query' });
@@ -471,6 +511,18 @@ describe('remote takeover and hand-back', () => {
       if (replaced === 'runtime') r.incarnation.now = 'p|r2';
       hold.resolve();
       expect(await write).toEqual({ outcome: 'accepted', method: 'pty' });
+      if (replaced === 'grant') {
+        // The accepted write's agent row rechecks the grant before it is pushed and closes the
+        // revoked socket, so no result reaches it; the control changed nothing.
+        await pollUntil(() => client.ws.readyState === WebSocket.CLOSED, 5000, 'socket closed');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(
+          client.seen.some((m) => m.type === 'subagent_control_result' && m.requestId === take),
+        ).toBe(false);
+        expect(r.states.some((state) => state?.humanActive === true)).toBe(false);
+        expect(r.session.inbox?.isHumanActive).toBe(false);
+        return;
+      }
       const result = await client.result(take);
       expect(result.outcome).toBe('refused');
       expect(result.humanActive).toBeUndefined();
