@@ -63,8 +63,6 @@ import { buildAgyPermissionCardContent, formatAgyAskQuestionCard } from './agy-t
 /** The ACP protocol version remi speaks and agy 1.5.31 answered (S1). */
 export const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_SETUP_TIMEOUT_MS = 60_000;
-/** A turn longer than this is treated as lost: uncertain, and the writer is fenced. */
-const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
 const ANSWER_TEXT_MAX_BYTES = 4096;
 const HISTORY_MAX = 2000;
 const CLOSED_MEMORY_MAX = 512;
@@ -240,6 +238,8 @@ export class AcpAgySession {
   private lastAssistant: string | undefined;
   private incarnationKey: string;
   private exitReported = false;
+  /** Setup finished once; only then is the process's exit the session's end (Stop included). */
+  private setupCompleted = false;
   private reportedStatus: AgentStatus | null = null;
 
   constructor(private readonly deps: AcpSessionDeps) {
@@ -277,6 +277,7 @@ export class AcpAgySession {
       readiness: () => this.readiness(),
       send: (text, source, guard) => this.reserve(text, source, guard),
       cancel: () => this.cancel(),
+      retired: () => this.retired,
     };
     this.decisions = this.buildDecisions();
     this.chat = { readHistory: async (emit) => this.readHistory(emit) };
@@ -363,6 +364,7 @@ export class AcpAgySession {
       }
       if (!this.transport.isUsable) throw new AcpSetupError('the Antigravity process ended');
       this.phase = 'ready';
+      this.setupCompleted = true;
       this.incarnationKey = `${this.transport.pid ?? 'x'}:${this.acpSessionId}:${generateId()}`;
       this.deps.onBound(this.acpSessionId);
       this.publishStatus('idle');
@@ -413,9 +415,12 @@ export class AcpAgySession {
   }
 
   private onProcessExit(code: number | null): void {
+    const wasReady = this.setupCompleted;
     this.phase = 'ended';
     this.releaseDecisions('exit');
-    if (this.exitReported) return;
+    // Before setup finished, `start()` rejects with the reason and the launch exits with its own
+    // code; reporting a process exit too would race it.
+    if (!wasReady || this.exitReported) return;
     this.exitReported = true;
     try {
       this.deps.onExit(code);
@@ -439,6 +444,11 @@ export class AcpAgySession {
 
   // -------------------------------------------------------------------------
   // The writer
+
+  /** True once the writer is fenced or the session ended: it never writes again. */
+  get retired(): boolean {
+    return this.fenceReason !== null || this.phase === 'ended';
+  }
 
   private incarnation(): string | null {
     if (this.phase !== 'ready' || this.fenceReason !== null || !this.transport.isUsable) {
@@ -503,12 +513,14 @@ export class AcpAgySession {
     const { id, response } = this.transport.request(
       'session/prompt',
       { sessionId: this.acpSessionId, prompt: [{ type: 'text', text }] },
-      this.deps.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+      // No deadline by default: a turn waits on a human permission card for as long as it takes,
+      // as a Codex approval does. Process loss, a broken link and Stop still settle it.
+      this.deps.promptTimeoutMs,
     );
     const settled = response.then((r) => this.settlePrompt(id, r));
     const reservation: Reservation = { id, source, settled };
     this.reservation = reservation;
-    this.recordUserText(text, source);
+    this.recordUserText(text);
     this.assistantBuffer = '';
     this.publishStatus('thinking');
     return { kind: 'sent', settled };
@@ -656,6 +668,7 @@ export class AcpAgySession {
     if (
       this.loading ||
       this.phase !== 'ready' ||
+      this.fenceReason !== null ||
       !isRecord(params) ||
       params['sessionId'] !== this.acpSessionId
     ) {
@@ -794,7 +807,15 @@ export class AcpAgySession {
     this.closedToolCalls.add(toolCallId);
     this.trimClosed();
     this.rememberClosedQuestion(pending.questionId);
-    this.dismissCard(pending.questionId, 'answered', 'harness');
+    if (pending.state === 'answering') {
+      this.deps.sessionRegistry.removeQuestion(
+        this.deps.sessionId,
+        pending.questionId,
+        'acp_answered',
+      );
+    } else {
+      this.dismissCard(pending.questionId, 'answered', 'harness');
+    }
   }
 
   /** The answer prompt settled. Only a completed tool call closes the question. */
@@ -853,18 +874,23 @@ export class AcpAgySession {
         this.questions.get(pending.toolCallId) !== pending ||
         pending.state !== 'open' ||
         this.incarnation() === null ||
-        this.reservation !== null ||
-        this.holds.size > 0
+        this.incarnation() === null
       ) {
         return 'closed';
       }
+      // Busy or a held permission: nothing written, the card stays for a later answer.
+      if (this.reservation !== null || this.holds.size > 0) return 'refused';
       const committed = applyAnswerCommit(() => {
         const start = this.writePrompt(answerText, 'answer', () => true);
         if (start.kind === 'sent') pending.state = 'answering';
         return start;
       }, commit);
       if (committed.kind === 'refused') return 'authority-refused';
-      return committed.value.kind === 'sent' ? 'resolved' : 'closed';
+      if (committed.value.kind === 'sent') return 'resolved';
+      // A writer refusal (a workspace hook, the policy drifted) wrote nothing; agy still waits,
+      // so the card stays (a fenced writer is retired with the session at Stop).
+      this.deps.log(`[AgyAcp] an answer was refused before any frame (${committed.value.code})`);
+      return 'refused';
     };
     const previous = this.reservation;
     if (previous === null) return write();
@@ -926,6 +952,15 @@ export class AcpAgySession {
     else if (answer.kind === 'option' && answer.option.isNo && !answer.option.isYes) {
       choice = 'reject';
     } else return 'refused';
+    if (choice === 'allow') {
+      const drift = this.fenceReason === null ? this.deps.checkPolicy() : null;
+      if (drift !== null) this.fence(`the qualified policy changed: ${drift}`);
+      if (this.fenceReason !== null) {
+        // Never approve on a setup that is no longer the qualified one: reject instead.
+        this.settleHold(hold, 'reject', 'cancelled', 'harness');
+        return 'closed';
+      }
+    }
     const committed = applyAnswerCommit(() => {
       if (hold.settled || !this.transport.isUsable) return false;
       return this.settleHold(hold, choice, null);
@@ -938,7 +973,8 @@ export class AcpAgySession {
   private releaseDecisions(reason: string): number {
     let count = 0;
     for (const hold of [...this.holds.values()]) {
-      if (this.settleHold(hold, 'reject', 'cancelled', 'harness') || hold.settled) count += 1;
+      this.settleHold(hold, 'reject', 'cancelled', 'harness');
+      count += 1;
       this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, hold.questionId, reason);
     }
     for (const pending of [...this.questions.values()]) {
@@ -1003,10 +1039,10 @@ export class AcpAgySession {
     }
   }
 
-  private recordUserText(text: string, source: PromptWriterSource | 'answer'): void {
-    // The sender's own bubble shows a human's text; a parent's message and an answer are
-    // otherwise invisible to a person watching, so they are sent live.
-    this.pushHistory('user', text, source !== 'human');
+  private recordUserText(text: string): void {
+    // Sent live whatever its source, as Claude's transcript does: another attached client (an
+    // iPad watching an iPhone's turn) sees the prompt, not only agy's reply.
+    this.pushHistory('user', text, true);
   }
 
   /** Flush the buffered assistant text as one message. Returns it (for the turn summary). */

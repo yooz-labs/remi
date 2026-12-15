@@ -12,6 +12,7 @@
  *
  * Prompts:
  *   ASK                 a pending ask_question (options Alpha, Beta), then end_turn
+ *   ASKSLOW             the same, with end_turn 300 ms later
  *   PERM <path>         request permission; on allow, write <path>
  *   SLOW                run until session/cancel (stopReason cancelled)
  *   SILENT              never answer
@@ -131,7 +132,7 @@ async function prompt(id: Id, params: Record<string, unknown>): Promise<void> {
     return;
   }
 
-  if (text === 'ASK') {
+  if (text === 'ASK' || text === 'ASKSLOW') {
     const toolCallId = `call_${Date.now()}`;
     update(state.id, { ...askTool('in_progress', toolCallId), sessionUpdate: 'tool_call' });
     update(state.id, askTool('pending', toolCallId));
@@ -139,7 +140,9 @@ async function prompt(id: Id, params: Record<string, unknown>): Promise<void> {
     state.pendingQuestion = toolCallId;
     state.history.push({ role: 'ask', text: 'pending', toolCallId, status: 'pending' });
     persist(state);
-    finish(id, 'end_turn');
+    // ASKSLOW keeps the asking turn open briefly, so an answer can arrive before it settles.
+    if (text === 'ASKSLOW') setTimeout(() => finish(id, 'end_turn'), 300);
+    else finish(id, 'end_turn');
     return;
   }
   if (text.startsWith('PERM ')) {

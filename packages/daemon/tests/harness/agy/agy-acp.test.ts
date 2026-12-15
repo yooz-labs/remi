@@ -175,8 +175,9 @@ describe('agy ACP session: idle-gated writer (A3b)', () => {
     expect(rec.turns).toEqual(['end_turn', 'end_turn']);
     const assistant = rec.transcript.filter((m) => m.role === 'assistant').map((m) => m.content);
     expect(assistant).toEqual(['ECHO: hello', 'ECHO: second']);
-    // The agent's message is shown live; the human's own bubble is the client's.
+    // Every prompt is sent live, whatever its source, so every attached client sees it.
     expect(rec.transcript.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      'hello',
       'second',
     ]);
     const neu = frames().find((f) => f['method'] === 'session/new');
@@ -273,10 +274,14 @@ describe('agy ACP session: the workspace guard (Q1)', () => {
   test('a hook present at setup refuses before session/new', async () => {
     mkdirSync(join(workspace, '.agents'));
     writeFileSync(join(workspace, '.agents', 'hooks.json'), '{}');
-    const { session } = makeSession();
+    const { session, rec } = makeSession();
     await expect(session.start()).rejects.toThrow(/customization/);
     expect(frames().some((f) => f['method'] === 'session/new')).toBe(false);
     expect(hookFired()).toBe(false);
+    // The launch keeps its own exit code: no process exit is reported for a setup refusal.
+    await Bun.sleep(100);
+    expect(rec.exits).toEqual([]);
+    expect(session.writer.retired()).toBe(true);
   });
 
   test('a hook that appears before the next send is refused with zero prompt frames and zero effects', async () => {
@@ -358,7 +363,8 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     expect(outcome).toBe('resolved');
     await waitFor(() => session.writer.readiness() === 'ready');
     expect(promptTexts()).toEqual(['ASK', 'Alpha']);
-    expect(rec.resolved).toEqual([{ id: card.id, reason: 'answered' }]);
+    // The answer path broadcast its resolution; agy's completion only removes the card.
+    expect(rec.resolved).toEqual([]);
     // A duplicate answer cannot revive the question.
     expect(
       await session.decisions.answerHeld(
@@ -369,6 +375,66 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     ).toBe('closed');
     expect(promptTexts()).toEqual(['ASK', 'Alpha']);
     expect(session.isFenced).toBe(false);
+  });
+
+  test('an answer that arrives before the asking turn settles is written after it', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    const asking = session.writer.send('ASKSLOW', 'human', () => true);
+    await waitFor(() => rec.cards.length === 1);
+    const card = rec.cards[0] as Question;
+    expect(session.writer.readiness()).toBe('busy');
+    const pending = session.decisions.answerHeld(
+      card.id,
+      { kind: 'option', option: option('Alpha', '1') },
+      allow,
+    );
+    expect(pending).toBeInstanceOf(Promise);
+    expect(promptTexts()).toEqual(['ASKSLOW']);
+    await settle(asking);
+    expect(await pending).toBe('resolved');
+    await waitFor(() => session.writer.readiness() === 'ready');
+    expect(promptTexts()).toEqual(['ASKSLOW', 'Alpha']);
+  });
+
+  test('an answer the writer refuses (a workspace hook) keeps the card; agy still waits', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    await settle(session.writer.send('ASK', 'human', () => true));
+    const card = rec.cards[0] as Question;
+    mkdirSync(join(workspace, '.agents'));
+    writeFileSync(join(workspace, '.agents', 'hooks.json'), '{}');
+    const alpha = { kind: 'option' as const, option: option('Alpha', '1') };
+    expect(await session.decisions.answerHeld(card.id, alpha, allow)).toBe('refused');
+    expect(promptTexts()).toEqual(['ASK']);
+    expect(hookFired()).toBe(false);
+    expect(session.writer.readiness()).toBe('prompt_up');
+    expect(session.decisions.answerValidity(card.id)).toEqual({ kind: 'current-prompt' });
+    rmSync(join(workspace, '.agents'), { recursive: true, force: true });
+    expect(await session.decisions.answerHeld(card.id, alpha, allow)).toBe('resolved');
+    await waitFor(() => session.writer.readiness() === 'ready');
+    expect(promptTexts()).toEqual(['ASK', 'Alpha']);
+  });
+
+  test('an approval after the policy drifted becomes a rejection and fences the writer', async () => {
+    let drift: string | null = null;
+    const { session, rec } = makeSession({ checkPolicy: () => drift });
+    await session.start();
+    const marker = join(root, 'drift-marker');
+    const turn = session.writer.send(`PERM ${marker}`, 'human', () => true);
+    await waitFor(() => rec.cards.length === 1);
+    drift = 'settings differ';
+    expect(
+      session.decisions.answerHeld(
+        (rec.cards[0] as Question).id,
+        { kind: 'option', option: YES },
+        allow,
+      ),
+    ).toBe('closed');
+    await settle(turn);
+    expect(existsSync(marker)).toBe(false);
+    expect(session.isFenced).toBe(true);
+    expect(session.writer.retired()).toBe(true);
   });
 
   test('cancel, an unknown option or a missing commit do not answer a question', async () => {
@@ -482,6 +548,10 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     const received = frames().filter((f) => f['method'] === undefined);
     expect(received.some((r) => JSON.stringify(r['result']).includes('allow'))).toBe(false);
     expect(session.runtime.isRunning).toBe(false);
+    // Stop after setup is the session's end: its exit is reported exactly once.
+    await waitFor(() => rec.exits.length === 1);
+    await Bun.sleep(50);
+    expect(rec.exits).toHaveLength(1);
     // The process group is gone: no leaked worker.
     expect(() => process.kill(pid, 0)).toThrow();
   });

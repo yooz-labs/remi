@@ -770,7 +770,8 @@ export interface AcpWriterDeps {
  * them. Busy (a prompt outstanding), a held permission or a pending question refuse before any
  * frame; the inbox's guard runs inside the writer's synchronous check-and-write. The outcome is
  * agy's own settlement of that exact prompt: `accepted` with its stop reason, or `uncertain`
- * (lost, or agy answered with an error, whose effect cannot be known), never retried.
+ * (lost, or agy answered with an error after which part of the turn may have run; the writer is
+ * idle again in that case), never retried.
  */
 export class AcpInboxWriter implements InboxWriter {
   constructor(private readonly deps: AcpWriterDeps) {}
