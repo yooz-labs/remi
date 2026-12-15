@@ -21,6 +21,7 @@ import {
 } from '@remi/shared';
 import { WebSocketAdapter } from '../adapters/websocket-adapter';
 import type { IdentityStore } from '../auth/identity-store';
+import type { SessionRuntime, TerminalHandle } from '../harness/types';
 import type { Connection } from '../server/connection';
 import type { SessionBindingStore } from '../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry';
@@ -62,7 +63,10 @@ class StagingFault extends Error {
 type Authority = {
   connection: Connection;
   session: ManagedSession;
-  pty: ManagedSession['pty'];
+  /** The launch the upload was admitted against (A3a), compared by reference. */
+  sessionRuntime: SessionRuntime;
+  /** The terminal an insertion types into; the lease carries this exact PTY. */
+  terminal: TerminalHandle;
   publicKey: string;
   fingerprint: string;
   storageOwner: string;
@@ -182,7 +186,8 @@ export class ImageStagingService {
           !session ||
           !attachment ||
           session.sessionId !== sessionId ||
-          !session.pty.isRunning ||
+          session.terminal === undefined ||
+          !session.runtime.isRunning ||
           binding?.harness !== 'claude' ||
           !binding.harnessSessionId
         )
@@ -190,7 +195,8 @@ export class ImageStagingService {
         return {
           connection,
           session,
-          pty: session.pty,
+          sessionRuntime: session.runtime,
+          terminal: session.terminal,
           publicKey,
           fingerprint,
           storageOwner: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex'),
@@ -297,9 +303,10 @@ export class ImageStagingService {
           current.connectionClientPublicKey !== captured.publicKey ||
           current.connectionClientFingerprint !== captured.fingerprint ||
           session !== captured.session ||
-          session.pty !== captured.pty ||
+          session.runtime !== captured.sessionRuntime ||
+          session.terminal !== captured.terminal ||
           this.host.sessionRegistry.getAttachmentToken(current.id) !== captured.attachment ||
-          !captured.pty.isRunning
+          !captured.sessionRuntime.isRunning
         )
           return fault('unavailable');
         if (binding) {
@@ -410,7 +417,7 @@ export class ImageStagingService {
       const captured = record;
       if (!captured?.artifact) return refuse('unavailable');
       return {
-        pty: captured.authority.pty,
+        pty: captured.authority.terminal,
         expiresAt: captured.artifact.expiresAt,
         get possibleWrite() {
           return possibleWrite;
@@ -834,8 +841,9 @@ export class ImageStagingService {
         if (
           this.expired(record) ||
           session !== record.authority.session ||
-          session.pty !== record.authority.pty ||
-          !record.authority.pty.isRunning
+          session.runtime !== record.authority.sessionRuntime ||
+          session.terminal !== record.authority.terminal ||
+          !record.authority.sessionRuntime.isRunning
         ) {
           try {
             await this.retire(record, 'expired');

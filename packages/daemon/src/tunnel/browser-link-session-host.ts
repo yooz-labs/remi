@@ -7,7 +7,7 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority.ts';
-import type { HarnessSession } from '../harness/types.ts';
+import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
@@ -36,7 +36,7 @@ interface RecordState {
   consumerEnded: boolean;
   externalClosing: boolean;
   pty: PTYSession | null;
-  session: HarnessSession | null;
+  session: RegisteredHarnessSession | null;
   cleanup: Promise<void> | null;
 }
 export interface BrowserLinkLaunch {
@@ -248,7 +248,8 @@ export class BrowserLinkSessionHost {
         this.check(record);
         if (record.invalidated) throw new Error(FAILURE);
         const session = this.host.sessions.getSession(id);
-        if (!record.pty?.isRunning || session?.pty !== record.pty) throw new Error(FAILURE);
+        // The registered session's terminal must be the very PTY leased to the producer (A3a).
+        if (!record.pty?.isRunning || session?.terminal !== record.pty) throw new Error(FAILURE);
         const current = this.host.bindings.getIdentity(id);
         if (
           current?.harness !== 'claude' ||
@@ -282,11 +283,11 @@ export class BrowserLinkSessionHost {
       },
     };
   }
-  bindSession(id: UUID, session: HarnessSession): void {
+  bindSession(id: UUID, session: RegisteredHarnessSession): void {
     const record = this.records.get(id);
     if (!record) return;
     this.check(record);
-    if (record.pty !== session.pty) throw new Error(FAILURE);
+    if (record.pty !== session.terminal) throw new Error(FAILURE);
     record.session = session;
   }
   beforeBindingWrite(id: UUID): void {
@@ -308,7 +309,7 @@ export class BrowserLinkSessionHost {
       this.check(record);
       const session = this.host.sessions.getSession(id);
       const binding = this.host.bindings.getIdentity(id);
-      const running = !!record.pty?.isRunning && session?.pty === record.pty;
+      const running = !!record.pty?.isRunning && session?.terminal === record.pty;
       const prestartAdoption =
         !record.startEntered && expected === record.context.binding.harnessSessionId;
       if (

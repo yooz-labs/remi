@@ -25,6 +25,13 @@ import type {
 } from '@remi/shared';
 import { generateId, now } from '@remi/shared';
 import type { MessageAPI } from '../api/message-api.ts';
+import type {
+  HarnessSession,
+  RegisteredHarnessSession,
+  SessionLaunch,
+  SessionRuntime,
+  TerminalHandle,
+} from '../harness/types.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
 import { QuestionStore } from './question-store.ts';
 import { generateSessionName } from './session-name.ts';
@@ -146,8 +153,17 @@ export interface ManagedSession {
   /** Working directory for Claude Code */
   readonly workingDirectory: string;
 
-  /** PTY session running Claude Code */
-  pty: PTYSession;
+  /**
+   * The launch's lifecycle and identity (A3a): liveness, the child pid and closing. The same
+   * instance for the session's whole life, so an authority check compares it by reference.
+   */
+  readonly runtime: SessionRuntime;
+  /**
+   * The launch's terminal, for terminal operations only (raw input, resize, attach, capture,
+   * leases). Absent for a launch without one; every terminal operation then refuses or does
+   * nothing.
+   */
+  readonly terminal?: TerminalHandle | undefined;
   /** Message API for structured messages */
   messageApi: MessageAPI;
 
@@ -244,13 +260,18 @@ export class SessionRegistry {
   }
 
   /**
-   * Register a new session with its PTY and message API.
+   * Register a new session with its launch (runtime and optional terminal) and message API.
    * Only one session is allowed per daemon; throws if a session already exists.
+   *
+   * `cli.ts` passes the normalized harness session, so the registry holds the very runtime the
+   * per-session map holds. A bare PTY (a proof script or a test that has only a PTY) gets a
+   * runtime of its own through `ptySessionLaunch`; a caller that also keeps the launch elsewhere
+   * must pass the launch, or the two would hold different runtimes.
    */
   registerSession(
     sessionId: UUID,
     workingDirectory: string,
-    pty: PTYSession,
+    launch: SessionLaunch | PTYSession,
     messageApi: MessageAPI,
     locallyOwned = false,
     persistent = false,
@@ -259,6 +280,7 @@ export class SessionRegistry {
       throw new Error('Session already registered. Only one session per daemon is allowed.');
     }
 
+    const { runtime, terminal } = 'runtime' in launch ? launch : ptySessionLaunch(launch);
     const name = generateSessionName(workingDirectory);
     // Start the workspace read now (#1236 phase B), so the first list usually has it.
     this.workspaceOf(workingDirectory);
@@ -285,7 +307,8 @@ export class SessionRegistry {
       name,
       createdAt,
       workingDirectory,
-      pty,
+      runtime,
+      terminal,
       messageApi,
       lastActivityAt: createdAt,
       attachedConnections: new Set<UUID>(),
@@ -618,9 +641,9 @@ export class SessionRegistry {
       clearTimeout(this.session.orphanTimeoutId);
     }
 
-    // Close PTY unless the closure was triggered by PTY exit
+    // Close the runtime unless the closure was triggered by its own exit
     if (reason !== 'pty_exit') {
-      this.session.pty.close().catch((err) => {
+      this.session.runtime.close().catch((err) => {
         console.error(`Failed to close PTY for session ${sessionId}:`, err);
       });
     }
@@ -777,7 +800,7 @@ export class SessionRegistry {
         clearTimeout(this.session.orphanTimeoutId);
       }
       try {
-        await this.session.pty.close();
+        await this.session.runtime.close();
       } catch (err) {
         console.error('Failed to close PTY during shutdown:', err);
       }
@@ -785,4 +808,37 @@ export class SessionRegistry {
       this.attachmentTokens.clear();
     }
   }
+}
+
+/**
+ * The launch of a PTY-backed session (A3a): a runtime whose reads and `close()` are the PTY's,
+ * and the PTY itself as the terminal. `cli.ts` calls it once per launch, so the registry and the
+ * per-session map share the one runtime. `PTYSession.close()` returns at once after the child
+ * has exited, which is what makes a repeated `close()` safe.
+ */
+export function ptySessionLaunch(pty: PTYSession): SessionLaunch & {
+  readonly terminal: TerminalHandle;
+} {
+  const runtime: SessionRuntime = {
+    get isRunning() {
+      return pty.isRunning;
+    },
+    get childPid() {
+      return pty.childPid;
+    },
+    close: () => pty.close(),
+  };
+  return { runtime, terminal: pty };
+}
+
+/**
+ * Normalize a harness's session once, at launch (A3a): its PTY becomes the launch's runtime and
+ * terminal, and every other member is carried over as the harness built it. The result is what
+ * `cli.ts` keeps per session and registers, so both hold one runtime and one terminal.
+ */
+export function normalizeHarnessSession(
+  produced: HarnessSession,
+): RegisteredHarnessSession & { readonly terminal: TerminalHandle } {
+  const { pty, ...rest } = produced;
+  return { ...rest, ...ptySessionLaunch(pty) };
 }

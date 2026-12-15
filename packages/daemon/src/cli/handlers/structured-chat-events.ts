@@ -10,7 +10,11 @@ import {
 } from '../../auth/relay-chat-authority';
 import type { AnswerCommit, AnswerCommitResult } from '../../harness/decision';
 import { SubmissionSequence } from '../../harness/submission-sequence';
-import type { HarnessSession, HarnessStructuredChat } from '../../harness/types';
+import type {
+  HarnessStructuredChat,
+  RegisteredHarnessSession,
+  SessionRuntime,
+} from '../../harness/types';
 import type { SecurePushAuthority, SecurePushStore } from '../../notifications/secure-push-store';
 import type { Connection } from '../../server/connection';
 import type { SessionBindingStore } from '../../session/session-binding-store';
@@ -20,7 +24,7 @@ interface Host {
   readonly identityStore: IdentityStore;
   readonly sessions: SessionRegistry;
   readonly bindings: SessionBindingStore;
-  readonly harnessFor: (sessionId: UUID) => HarnessSession | undefined;
+  readonly harnessFor: (sessionId: UUID) => RegisteredHarnessSession | undefined;
   readonly directAdapter: () => WebSocketAdapter | undefined;
   readonly relayAuthority?: SecurePushStore;
   /**
@@ -35,7 +39,11 @@ interface Authority {
   readonly fingerprint: string;
   readonly grant: string;
   readonly session: ManagedSession;
-  readonly pty: ManagedSession['pty'];
+  /**
+   * The launch the send was admitted against (A3a). Structured input needs no terminal, but a
+   * replaced runtime is a different incarnation, so the send is refused.
+   */
+  readonly sessionRuntime: SessionRuntime;
   readonly attachment: object;
   readonly writer: HarnessStructuredChat;
   readonly runtime: object;
@@ -59,7 +67,7 @@ function same(a: Authority | null, b: Authority | null): boolean {
       a.grant === b.grant &&
       a.proxy === b.proxy &&
       a.session === b.session &&
-      a.pty === b.pty &&
+      a.sessionRuntime === b.sessionRuntime &&
       a.attachment === b.attachment &&
       a.writer === b.writer &&
       a.runtime === b.runtime &&
@@ -111,7 +119,8 @@ export class StructuredChatService {
     const session = this.host.sessions.getSessionForConnection(id);
     const attachment = this.host.sessions.getAttachmentToken(id);
     const identity = this.host.bindings.getIdentity(sessionId);
-    const writer = this.host.harnessFor(sessionId)?.structuredChat;
+    const harnessSession = this.host.harnessFor(sessionId);
+    const writer = harnessSession?.structuredChat;
     const runtime = writer?.context();
     const actor = connection ? this.identity(connection, grant) : null;
     if (
@@ -119,7 +128,8 @@ export class StructuredChatService {
       !actor ||
       !session ||
       session.sessionId !== sessionId ||
-      !session.pty.isRunning ||
+      harnessSession?.runtime !== session.runtime ||
+      !session.runtime.isRunning ||
       !attachment ||
       identity?.harness !== 'codex' ||
       !identity.harnessSessionId ||
@@ -132,7 +142,7 @@ export class StructuredChatService {
       ...actor,
       grant,
       session,
-      pty: session.pty,
+      sessionRuntime: session.runtime,
       attachment,
       writer,
       runtime,
@@ -214,7 +224,7 @@ export class StructuredChatService {
             grant &&
             this.identity(connection, grant) &&
             connection === this.direct(id) &&
-            session?.pty.isRunning &&
+            session?.runtime.isRunning &&
             this.host.harnessFor(session.sessionId)?.structuredChat &&
             this.host.sessions.getAttachmentToken(id)
           );

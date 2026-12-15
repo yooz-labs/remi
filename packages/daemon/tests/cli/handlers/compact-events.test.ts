@@ -34,13 +34,15 @@ import type {
   CompactionOutcome,
   DecisionChannel,
   HarnessSession,
+  RegisteredHarnessSession,
+  SessionRuntime,
 } from '../../../src/harness/types.ts';
 import { hasClaudeLimitWait } from '../../../src/profiles/claude-limit-wait.ts';
 import { readProfileLimitWait } from '../../../src/profiles/session-usage.ts';
 import { UsageStore } from '../../../src/profiles/usage-store.ts';
 import { PTYSession } from '../../../src/pty/index.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
-import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { SessionRegistry, ptySessionLaunch } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 import { reserveRange } from '../../session/port-test-helpers.ts';
 
@@ -72,6 +74,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
   let tmpDir: string;
   let stdinLogPath: string;
   let pty: PTYSession;
+  let launch: ReturnType<typeof ptySessionLaunch>;
   let registry: SessionRegistry;
   let bindingStore: SessionBindingStore;
   let sessionId: UUID;
@@ -102,7 +105,9 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
 
     registry = new SessionRegistry();
     const messageApi = new MessageAPI({ sessionId }, {});
-    registry.registerSession(sessionId, tmpDir, pty, messageApi);
+    // The launch normalized once, as cli.ts does (A3a): registry and harness share its runtime.
+    launch = ptySessionLaunch(pty);
+    registry.registerSession(sessionId, tmpDir, launch, messageApi);
     registry.updateStatus(sessionId, 'idle');
     registry.attachConnection(sessionId, connId);
 
@@ -132,7 +137,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       decisions?: DecisionChannel;
       compact?: HarnessSession['compact'];
     } = {},
-  ): HarnessSession {
+  ): RegisteredHarnessSession {
     const defaultCompact: NonNullable<HarnessSession['compact']> = async (request, guard) => {
       let guardRefusal: Extract<CompactionGuardResult, { ok: false }> | null = null;
       const command = request.instructions ? `/compact ${request.instructions}` : '/compact';
@@ -151,7 +156,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
       return { outcome: 'completed' };
     };
     return {
-      pty,
+      ...launch,
       decisions: opts.decisions ?? idleDecisions(),
       compact: opts.compact ?? defaultCompact,
       start: async () => {},
@@ -567,6 +572,64 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
         code: 'rejected',
       });
     }
+    await sleep(50);
+    expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+  });
+
+  test('refuses unavailable for a stale runtime and invokes no compaction (A3a)', async () => {
+    const sent: ProtocolMessage[] = [];
+    let invoked = false;
+    // A different runtime over the same PTY: another launch, so not this session's.
+    const stale: SessionRuntime = {
+      get isRunning() {
+        return pty.isRunning;
+      },
+      get childPid() {
+        return pty.childPid;
+      },
+      close: () => pty.close(),
+    };
+    const handlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () => ({
+        ...makeHarnessSession({
+          compact: async () => {
+            invoked = true;
+            return { outcome: 'completed' };
+          },
+        }),
+        runtime: stale,
+      }),
+      send: (_connectionId, message) => sent.push(message),
+    });
+
+    await handlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sent[0]).toMatchObject({ outcome: 'refused', code: 'unavailable' });
+    expect(invoked).toBe(false);
+    await sleep(50);
+    expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+  });
+
+  test('refuses unavailable for a session without a terminal and invokes no compaction (A3a)', async () => {
+    const sent: ProtocolMessage[] = [];
+    let invoked = false;
+    const { terminal: _terminal, ...headless } = makeHarnessSession({
+      compact: async () => {
+        invoked = true;
+        return { outcome: 'completed' };
+      },
+    });
+    const handlers = createCompactEventHandlers({
+      sessionRegistry: registry,
+      bindingStore,
+      harnessSessionFor: () => headless,
+      send: (_connectionId, message) => sent.push(message),
+    });
+
+    await handlers.onCompactRequest(connId, sessionId, generateId());
+    expect(sent[0]).toMatchObject({ outcome: 'refused', code: 'unavailable' });
+    expect(invoked).toBe(false);
     await sleep(50);
     expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
   });

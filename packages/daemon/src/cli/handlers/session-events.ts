@@ -228,7 +228,11 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       } catch {
         bindingReadable = false;
       }
-      const forceClose = up !== null || exitInput === null || !bindingReadable;
+      // The exit input is typed into the terminal; a session without one (A3a) is force-closed
+      // through its runtime, the same path a harness with no exit input takes.
+      const terminal = session.terminal;
+      const forceClose =
+        up !== null || exitInput === null || !bindingReadable || terminal === undefined;
       if (up !== null) {
         log(
           `[Stop] a prompt is up for ${sessionName} (${up}); not typing ${exitInput ?? 'an exit command'} into it, forcing close`,
@@ -237,11 +241,16 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
         log(`[Stop] ${sessionName} has no graceful exit input; forcing close`);
       } else if (!bindingReadable) {
         log(`[Stop] ${sessionName}'s binding cannot be checked; forcing close`);
+      } else if (terminal === undefined) {
+        log(`[Stop] ${sessionName} has no terminal; forcing close`);
       } else {
-        const pty = session.pty;
-        session.pty
+        const runtime = session.runtime;
+        terminal
           .submitInput(exitInput, () => {
-            let valid = sessionRegistry.getSession(sessionId) === session && session.pty === pty;
+            let valid =
+              sessionRegistry.getSession(sessionId) === session &&
+              session.runtime === runtime &&
+              session.terminal === terminal;
             try {
               valid =
                 valid &&

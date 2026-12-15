@@ -14,6 +14,7 @@ import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { headlessLaunch } from '../../helpers/headless-launch.ts';
 
 /**
  * Minimal PTY/MessageAPI fakes, loosely inspired by the cast-through-unknown
@@ -108,6 +109,111 @@ describe('createInputHandlers', () => {
     __resetLoggerForTests();
     await sessionRegistry.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('a session without a terminal (A3a)', () => {
+    /** The real registry, holding a launch with a runtime and no terminal. */
+    function headless() {
+      const launch = headlessLaunch();
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(sessionId, '/test/dir', launch, fakeMessageAPI(new Map()));
+      sessionRegistry.attachConnection(sessionId, CID);
+      return { sessionId, launch };
+    }
+    const codes = () => sendCalls.map((c) => (c.message as { code?: string }).code);
+
+    test('raw input is refused as INPUT_NOT_DELIVERED before the latch or any write', async () => {
+      const { sessionId, launch } = headless();
+      const latched: UUID[] = [];
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        humanInput: {
+          serialize: async (_sid, effect) => {
+            await effect();
+            return 'ran';
+          },
+          noteRaw: (sid) => latched.push(sid),
+        },
+      });
+      await handlers.onUserInput(CID, sessionId, '\x1b', true);
+      expect(codes()).toEqual(['INPUT_NOT_DELIVERED']);
+      expect(latched).toEqual([]);
+      expect(launch.runtime.closeCalls).toBe(0);
+      expect(sessionRegistry.getSession(sessionId)?.runtime).toBe(launch.runtime);
+    });
+
+    test('typed chat is refused as INPUT_NOT_DELIVERED before its turn is serialized', async () => {
+      const { sessionId } = headless();
+      let serialized = 0;
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        humanInput: {
+          serialize: async (_sid, effect) => {
+            serialized += 1;
+            await effect();
+            return 'ran';
+          },
+          noteRaw: () => {},
+        },
+      });
+      await handlers.onUserInput(CID, sessionId, 'hello', false);
+      expect(codes()).toEqual(['INPUT_NOT_DELIVERED']);
+      expect(serialized).toBe(0);
+    });
+
+    test('a typed answer is refused and its card kept', async () => {
+      const { sessionId } = headless();
+      sessionRegistry.addQuestion(sessionId, {
+        id: QID,
+        text: 'yes?',
+        options: [
+          { value: 'yes', label: 'Yes', isRecommended: true, isYes: true, isNo: false },
+          { value: 'no', label: 'No', isRecommended: false, isYes: false, isNo: true },
+        ],
+        allowsFreeText: false,
+        isAnswered: false,
+      });
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+      });
+      const outcome = await handlers.guardedAnswer(sessionId, QID, 'yes', (effect) => ({
+        kind: 'committed',
+        value: effect(),
+      }));
+      expect(outcome).toBe('stale');
+      expect(sessionRegistry.getQuestion(sessionId, QID)).not.toBeNull();
+    });
+
+    test('a cancel clears the card and types no Esc', async () => {
+      const { sessionId } = headless();
+      sessionRegistry.addQuestion(sessionId, {
+        id: QID,
+        text: 'pick',
+        options: [{ value: '1', label: 'One', isRecommended: true, isYes: false, isNo: false }],
+        allowsFreeText: false,
+        isAnswered: false,
+      });
+      const resolved: UUID[] = [];
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        onQuestionResolved: (_sid, questionId) => resolved.push(questionId),
+      });
+      await handlers.onAnswer(CID, sessionId, QID, '', undefined, { cancel: true });
+      expect(sessionRegistry.getSession(sessionId)?.currentQuestions.size).toBe(0);
+      expect(resolved).toEqual([QID]);
+    });
   });
 
   describe('onUserInput', () => {

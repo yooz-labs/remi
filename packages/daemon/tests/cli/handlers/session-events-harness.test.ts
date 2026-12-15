@@ -26,12 +26,14 @@ import {
 } from '../../../src/cli/handlers/session-events.ts';
 import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.ts';
 import { ClaudeHarness } from '../../../src/harness/index.ts';
+import type { SessionLaunch } from '../../../src/harness/types.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../../src/transcript/transcript-discovery.ts';
+import { headlessLaunch } from '../../helpers/headless-launch.ts';
 import { emptySidecar, noProfiles, noRecord } from '../../helpers/no-profiles-policy.ts';
 
 const CID = 'conn0000-0000-0000-0000-000000000000' as UUID;
@@ -82,7 +84,7 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
     };
   }
 
-  function stopSessionWith(harness: SessionHandlerDeps['harness']) {
+  function stopSessionWith(harness: SessionHandlerDeps['harness'], launch?: SessionLaunch) {
     const submitted: string[] = [];
     const pty = {
       id: generateId(),
@@ -93,7 +95,7 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
       close: async () => {},
     } as unknown as PTYSession;
     const sessionId = sessionRegistry.createSessionId();
-    sessionRegistry.registerSession(sessionId, '/test/dir', pty, {
+    sessionRegistry.registerSession(sessionId, '/test/dir', launch ?? pty, {
       getFullBulletContent: () => null,
     } as unknown as MessageAPI);
     sessionRegistry.attachConnection(sessionId, CID);
@@ -146,6 +148,20 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
     expect(ack.success).toBe(true);
     expect(ack.requestId).toBe(REQ);
     expect(sendCalls[0]?.connectionId).toBe(CID);
+  });
+
+  test('a session without a terminal force-closes through its runtime at once and types nothing (A3a)', () => {
+    const launch = headlessLaunch();
+    const { submitted, sessionId } = stopSessionWith(claude, launch);
+
+    expect(submitted).toEqual([]);
+    expect(launch.runtime.closeCalls).toBe(1);
+    expect(sessionRegistry.getSession(sessionId)).toBeUndefined();
+    expect(sendCalls).toHaveLength(1);
+    const ack = sendCalls[0]?.message as { type: string; success: boolean; requestId: UUID };
+    expect(ack.type).toBe('kill_session_response');
+    expect(ack.success).toBe(true);
+    expect(ack.requestId).toBe(REQ);
   });
 
   test("ClaudeHarness's exit input still types /exit through the same handler", () => {

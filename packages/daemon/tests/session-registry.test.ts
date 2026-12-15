@@ -10,8 +10,14 @@ import type { ProtocolMessage } from '@remi/shared';
 import type { UUID } from '@remi/shared';
 import { generateId, now } from '@remi/shared';
 import type { MessageAPI } from '../src/api/message-api.ts';
-import type { PTYSession } from '../src/pty/pty-session.ts';
-import { SessionRegistry } from '../src/session/session-registry.ts';
+import type { DecisionChannel, HarnessSession } from '../src/harness/types.ts';
+import { PTYSession } from '../src/pty/pty-session.ts';
+import {
+  SessionRegistry,
+  normalizeHarnessSession,
+  ptySessionLaunch,
+} from '../src/session/session-registry.ts';
+import { headlessLaunch } from './helpers/headless-launch.ts';
 
 function createMockPTY(): PTYSession {
   return {
@@ -1165,5 +1171,170 @@ describe('SessionRegistry', () => {
       registry.detachConnection(generateId()); // unknown connection: no-op
       expect(events.onAttachStateChanged).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+/**
+ * The runtime split (A3a): one runtime per launch, shared by the registry and the per-session
+ * map, with the terminal apart from it. Real PTYs (`/bin/cat`) where liveness and the pid matter.
+ */
+describe('SessionRegistry runtime and terminal (A3a)', () => {
+  let registry: SessionRegistry;
+  let closed: Array<{ sessionId: UUID; reason: string }>;
+  const ptys: PTYSession[] = [];
+
+  function catPTY(command = '/bin/cat'): PTYSession {
+    const pty = new PTYSession({ command, args: [], env: { PATH: '/usr/bin:/bin' } }, {});
+    ptys.push(pty);
+    return pty;
+  }
+
+  function produced(pty: PTYSession): HarnessSession {
+    return {
+      pty,
+      decisions: {} as DecisionChannel,
+      acceptsTypedChat: false,
+      start: () => pty.start(),
+      dispose: () => {},
+    };
+  }
+
+  async function exited(pty: PTYSession): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (pty.isRunning) {
+      if (Date.now() > deadline) throw new Error('PTY did not exit');
+      await Bun.sleep(10);
+    }
+  }
+
+  beforeEach(() => {
+    closed = [];
+    registry = new SessionRegistry(
+      {},
+      { onSessionClosed: (sessionId, reason) => closed.push({ sessionId, reason }) },
+    );
+  });
+
+  afterEach(async () => {
+    await registry.shutdown();
+    for (const pty of ptys.splice(0)) if (pty.isRunning) await pty.close(1000);
+  });
+
+  test('normalizing a launch makes one runtime, shared with the registry, over the same PTY', () => {
+    const pty = catPTY();
+    const source = produced(pty);
+    const registered = normalizeHarnessSession(source);
+    expect('pty' in registered).toBe(false);
+    expect(registered.terminal).toBe(pty);
+    expect(registered.decisions).toBe(source.decisions);
+    expect(registered.acceptsTypedChat).toBe(false);
+    expect(registered.start).toBe(source.start);
+
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', registered, createMockMessageAPI());
+    const managed = registry.getSession(sessionId);
+    expect(managed?.runtime).toBe(registered.runtime);
+    expect(managed?.terminal).toBe(pty);
+    // The identity is the instance: a second read is the same object.
+    expect(registry.getSession(sessionId)?.runtime === managed?.runtime).toBe(true);
+  });
+
+  test('pre-start registration, then the pid is published by the runtime once the PTY starts', async () => {
+    const pty = catPTY();
+    const registered = normalizeHarnessSession(produced(pty));
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', registered, createMockMessageAPI());
+    expect(registered.runtime.isRunning).toBe(false);
+    expect(registered.runtime.childPid).toBeNull();
+
+    await registered.start();
+    expect(registered.runtime.isRunning).toBe(true);
+    expect(registered.runtime.childPid).toBe(pty.childPid);
+    expect(registered.runtime.childPid).not.toBeNull();
+    expect(registry.getSession(sessionId)?.runtime).toBe(registered.runtime);
+
+    registry.closeSession(sessionId, 'forced');
+    await exited(pty);
+    expect(registered.runtime.isRunning).toBe(false);
+    expect(closed).toEqual([{ sessionId, reason: 'forced' }]);
+  });
+
+  test('a start failure leaves the runtime not running and a later close safe', async () => {
+    const pty = catPTY('/nonexistent/remi-a3a-no-such-binary');
+    const registered = normalizeHarnessSession(produced(pty));
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', registered, createMockMessageAPI());
+
+    let failed = false;
+    try {
+      await registered.start();
+    } catch {
+      failed = true;
+    }
+    expect(failed).toBe(true);
+    expect(registered.runtime.isRunning).toBe(false);
+    registry.closeSession(sessionId, 'forced');
+    await registered.runtime.close();
+    expect(registry.getSession(sessionId)).toBeUndefined();
+    expect(closed).toEqual([{ sessionId, reason: 'forced' }]);
+  });
+
+  test('a repeated or overlapping close of a PTY runtime is safe and ends the child once', async () => {
+    const pty = catPTY();
+    const { runtime } = ptySessionLaunch(pty);
+    await pty.start();
+    expect(runtime.isRunning).toBe(true);
+    await Promise.all([runtime.close(), runtime.close()]);
+    expect(runtime.isRunning).toBe(false);
+    await runtime.close();
+    expect(pty.sessionState).toBe('exited');
+  });
+
+  test('the exit path closes the session without closing its runtime', () => {
+    const launch = headlessLaunch();
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', launch, createMockMessageAPI());
+    registry.handlePTYExit(sessionId);
+    expect(launch.runtime.closeCalls).toBe(0);
+    expect(registry.getSession(sessionId)).toBeUndefined();
+    expect(closed).toEqual([{ sessionId, reason: 'pty_exit' }]);
+  });
+
+  test('a launch without a terminal registers, and closes through the real registry once', () => {
+    const launch = headlessLaunch(4242);
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', launch, createMockMessageAPI());
+    const managed = registry.getSession(sessionId);
+    expect(managed?.runtime).toBe(launch.runtime);
+    expect(managed?.terminal).toBeUndefined();
+    expect(managed?.runtime.childPid).toBe(4242);
+
+    registry.closeSession(sessionId, 'forced');
+    registry.closeSession(sessionId, 'forced');
+    registry.closeSession(sessionId, 'timeout');
+    expect(launch.runtime.closeCalls).toBe(1);
+    expect(launch.runtime.isRunning).toBe(false);
+    expect(closed).toEqual([{ sessionId, reason: 'forced' }]);
+  });
+
+  test('shutdown closes a launch without a terminal through its runtime', async () => {
+    const launch = headlessLaunch();
+    registry.registerSession(registry.createSessionId(), '/d', launch, createMockMessageAPI());
+    await registry.shutdown();
+    await registry.shutdown();
+    expect(launch.runtime.closeCalls).toBe(1);
+    expect(registry.activeSession).toBeNull();
+  });
+
+  test('a bare PTY registers with a runtime of its own that reads that PTY', async () => {
+    const pty = catPTY();
+    const sessionId = registry.createSessionId();
+    registry.registerSession(sessionId, '/test/dir', pty, createMockMessageAPI());
+    const managed = registry.getSession(sessionId);
+    expect(managed?.terminal).toBe(pty);
+    expect(managed?.runtime.isRunning).toBe(false);
+    await pty.start();
+    expect(managed?.runtime.isRunning).toBe(true);
+    expect(managed?.runtime.childPid).toBe(pty.childPid);
   });
 });

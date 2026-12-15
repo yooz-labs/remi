@@ -12,6 +12,7 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority.ts';
+import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
 import type { Connection } from '../server/connection.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
@@ -40,7 +41,9 @@ interface Authority {
   readonly fingerprint: string;
   readonly epoch: string;
   readonly session: ManagedSession;
-  readonly pty: ManagedSession['pty'];
+  /** The launch the view was opened against (A3a), compared by reference. */
+  readonly sessionRuntime: SessionRuntime;
+  readonly terminal: TerminalHandle;
   readonly attachment: object;
   readonly runtime: object;
   readonly context: TerminalCaptureContext;
@@ -71,7 +74,8 @@ const sameActor = (a: Authority, b: Authority) =>
   a.fingerprint === b.fingerprint &&
   a.epoch === b.epoch &&
   a.session === b.session &&
-  a.pty === b.pty &&
+  a.sessionRuntime === b.sessionRuntime &&
+  a.terminal === b.terminal &&
   a.attachment === b.attachment &&
   a.runtime === b.runtime &&
   a.context === b.context;
@@ -147,7 +151,8 @@ export class TerminalViewService {
       this.direct(connection.id) !== connection ||
       !session ||
       session.sessionId !== sessionId ||
-      !session.pty.isRunning ||
+      session.terminal === undefined ||
+      !session.runtime.isRunning ||
       !attachment ||
       !runtime ||
       !context ||
@@ -160,7 +165,8 @@ export class TerminalViewService {
       ...identity,
       epoch,
       session,
-      pty: session.pty,
+      sessionRuntime: session.runtime,
+      terminal: session.terminal,
       attachment,
       runtime,
       context,

@@ -21,6 +21,7 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority';
+import type { SessionRuntime, TerminalHandle } from '../harness/types';
 import type { SecurePushStore } from '../notifications/secure-push-store';
 import type { Connection } from '../server/connection';
 import type { SessionBindingStore } from '../session/session-binding-store';
@@ -60,7 +61,9 @@ interface Actor extends ConnectionDeviceIdentity {
   readonly fingerprint: string;
   readonly epoch: string;
   readonly session: ManagedSession;
-  readonly pty: ManagedSession['pty'];
+  /** The launch the actor was admitted against (A3a), compared by reference. */
+  readonly sessionRuntime: SessionRuntime;
+  readonly terminal: TerminalHandle;
   readonly attachment: object;
 }
 interface Authority extends Actor {
@@ -119,7 +122,8 @@ const sameActor = (a: Actor, b: Actor) =>
   a.epoch === b.epoch &&
   a.proxy === b.proxy &&
   a.session === b.session &&
-  a.pty === b.pty &&
+  a.sessionRuntime === b.sessionRuntime &&
+  a.terminal === b.terminal &&
   a.attachment === b.attachment;
 
 export class FileDownloadService {
@@ -208,11 +212,20 @@ export class FileDownloadService {
       this.direct(connection.id) !== connection ||
       !session ||
       session.sessionId !== sessionId ||
-      !session.pty.isRunning ||
+      session.terminal === undefined ||
+      !session.runtime.isRunning ||
       !attachment
     )
       return fail('unavailable');
-    return { connection, ...identity, epoch, session, pty: session.pty, attachment };
+    return {
+      connection,
+      ...identity,
+      epoch,
+      session,
+      sessionRuntime: session.runtime,
+      terminal: session.terminal,
+      attachment,
+    };
   }
   private authority(actor: Actor): Authority {
     const binding = this.host.bindings.getIdentity(actor.session.sessionId);

@@ -24,8 +24,9 @@ import { createInputHandlers } from '../../../src/cli/handlers/input-events';
 import { StructuredChatService } from '../../../src/cli/handlers/structured-chat-events';
 import { CodexHarness } from '../../../src/harness/codex/codex';
 import { AnswerDeliveryUncertainError } from '../../../src/harness/decision';
+import type { RegisteredHarnessSession } from '../../../src/harness/types';
 import { SessionBindingStore } from '../../../src/session/session-binding-store';
-import { SessionRegistry } from '../../../src/session/session-registry';
+import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file';
 import { SessionStore } from '../../../src/session/session-store';
 import { withInterprocessFileLockNonblocking } from '../../../src/storage/interprocess-file-lock';
@@ -73,7 +74,11 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
     sendAndRecord: () => {},
     sendMessage: () => {},
   });
-  registry.registerSession(sessionId, root, session.pty, api, true);
+  // Normalized once, as cli.ts does (A3a): the registry and the service share one runtime.
+  const registered = normalizeHarnessSession(session);
+  registry.registerSession(sessionId, root, registered, api, true);
+  // What the service reads as the session's harness; swapped below to a stale runtime.
+  let current: RegisteredHarnessSession = registered;
   const originalPath = process.env['PATH'];
   let adapter: WebSocketAdapter | undefined;
   let service: StructuredChatService | undefined;
@@ -109,7 +114,7 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
       identityStore: trust,
       sessions: registry,
       bindings,
-      harnessFor: (id) => (id === sessionId ? session : undefined),
+      harnessFor: (id) => (id === sessionId ? current : undefined),
       directAdapter: () => adapter,
     });
     await adapter.start();
@@ -169,6 +174,17 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
     bindings.updateHarnessIdentity(sessionId, 'codex', generateId());
     expect(rotated?.(effect)).toEqual({ kind: 'refused' });
     bindings.updateHarnessIdentity(sessionId, 'codex', threadId);
+
+    // A3a: the same writer, but another launch's runtime, is a stale incarnation.
+    const replaced = service.decisionCommit(id, sessionId);
+    current = {
+      ...registered,
+      runtime: { isRunning: true, childPid: registered.runtime.childPid, close: async () => {} },
+    };
+    expect(replaced?.(effect)).toEqual({ kind: 'refused' });
+    expect(service.decisionCommit(id, sessionId)).toBeNull();
+    current = registered;
+    expect(service.decisionCommit(id, sessionId)).not.toBeNull();
 
     const revoked = service.decisionCommit(id, sessionId);
     trust.removeAuthorizedKey(device.fingerprint);

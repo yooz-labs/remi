@@ -17,6 +17,7 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority.ts';
+import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
 import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { Connection } from '../server/connection.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
@@ -39,7 +40,9 @@ interface Actor extends ConnectionDeviceIdentity {
 }
 interface Authority extends Actor {
   readonly session: ManagedSession;
-  readonly pty: ManagedSession['pty'];
+  /** The launch the authority was granted against (A3a), compared by reference. */
+  readonly sessionRuntime: SessionRuntime;
+  readonly terminal: TerminalHandle;
   readonly attachment: object;
   readonly binding: string;
   readonly runtime: object;
@@ -81,7 +84,8 @@ const same = (a: Authority | null, b: Authority | null): boolean =>
     b &&
     sameActor(a, b) &&
     a.session === b.session &&
-    a.pty === b.pty &&
+    a.sessionRuntime === b.sessionRuntime &&
+    a.terminal === b.terminal &&
     a.attachment === b.attachment &&
     a.binding === b.binding &&
     a.runtime === b.runtime
@@ -163,7 +167,8 @@ export class BrowserLinkService {
     if (
       !session ||
       session.sessionId !== sessionId ||
-      !session.pty.isRunning ||
+      session.terminal === undefined ||
+      !session.runtime.isRunning ||
       !attachment ||
       binding?.harness !== 'claude' ||
       !binding.harnessSessionId ||
@@ -178,7 +183,8 @@ export class BrowserLinkService {
     return {
       ...actor,
       session,
-      pty: session.pty,
+      sessionRuntime: session.runtime,
+      terminal: session.terminal,
       attachment,
       binding: binding.harnessSessionId,
       runtime: producer.runtime,
@@ -418,7 +424,8 @@ export class BrowserLinkService {
       if (
         this.closed ||
         !url ||
-        !session?.pty.isRunning ||
+        session?.terminal === undefined ||
+        !session.runtime.isRunning ||
         !producer ||
         context.binding.harness !== 'claude' ||
         producer.binding.harness !== 'claude' ||
