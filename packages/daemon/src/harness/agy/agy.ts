@@ -5,7 +5,18 @@
  * `cli.ts` is the sole importer of this directory (`harness-boundary.test.ts`).
  */
 
-import type { Harness, HarnessLaunchContext, HarnessSession } from '../types.ts';
+import type {
+  Harness,
+  HarnessLaunchContext,
+  HarnessSession,
+  HeadlessHarnessSession,
+} from '../types.ts';
+import {
+  type AcpLaunchCheck,
+  type AgyAcpLaunchDeps,
+  checkAcpLaunch,
+  createAgyAcpSession,
+} from './acp-launch.ts';
 import {
   type AgyLaunchDeps,
   type AgyPreflight,
@@ -41,5 +52,33 @@ export class AgyHarness implements Harness {
       );
     }
     return createAgySession(this.launchDeps, ctx);
+  }
+}
+
+/**
+ * The opt-in ACP backend (Card A3b): `agy acp --stdio`, headless, with an idle-gated prompt
+ * writer. The launch chooses it, once, before the session is built; the PTY `AgyHarness` above
+ * stays the default and is unchanged.
+ */
+export class AgyAcpHarness implements Harness {
+  readonly gracefulExitInput = null;
+
+  constructor(private readonly deps: AgyAcpLaunchDeps) {}
+
+  resumeArgs(acpSessionId: string): string[] {
+    return ['-r', acpSessionId];
+  }
+
+  transcriptPath(): null {
+    return null;
+  }
+
+  /** Every check that must hold before the process starts. */
+  preflight(userArgs: readonly string[], workingDirectory: string): AcpLaunchCheck {
+    return checkAcpLaunch(this.deps.acp, userArgs, workingDirectory);
+  }
+
+  createSession(ctx: HarnessLaunchContext): HeadlessHarnessSession {
+    return createAgyAcpSession(this.deps, ctx);
   }
 }

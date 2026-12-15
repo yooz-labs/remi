@@ -877,23 +877,20 @@ export function ptySessionLaunch(pty: PTYSession): SessionLaunch & {
  */
 export function normalizeHarnessSession(
   produced: HarnessSession,
-): RegisteredHarnessSession & { readonly terminal: TerminalHandle };
-/** A3b: a headless session (agy ACP) keeps its own runtime and gets no terminal. */
-export function normalizeHarnessSession(
-  produced: HeadlessHarnessSession,
-): RegisteredHarnessSession & { readonly terminal?: undefined };
-export function normalizeHarnessSession(
-  produced: HarnessSession | HeadlessHarnessSession,
-): RegisteredHarnessSession;
-export function normalizeHarnessSession(
-  produced: HarnessSession | HeadlessHarnessSession,
-): RegisteredHarnessSession {
-  if (produced.pty === undefined) {
-    const { pty: _none, ...rest } = produced as HeadlessHarnessSession;
-    return { ...rest, terminal: undefined };
-  }
-  const { pty, ...rest } = produced as HarnessSession;
+): RegisteredHarnessSession & { readonly terminal: TerminalHandle } {
+  const { pty, ...rest } = produced;
   return { ...rest, ...ptySessionLaunch(pty) };
+}
+
+/**
+ * A3b: a headless session (agy ACP) keeps the runtime it was produced with and has no terminal,
+ * so every terminal operation refuses before it would touch one (A3a).
+ */
+export function normalizeHeadlessHarnessSession(
+  produced: HeadlessHarnessSession,
+): RegisteredHarnessSession & { readonly terminal?: undefined } {
+  const { pty: _none, ...rest } = produced;
+  return { ...rest, terminal: undefined };
 }
 
 /**
