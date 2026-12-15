@@ -35,8 +35,6 @@ import {
   sweepTimeouts,
   trackSend,
 } from '@/lib/message-ack-tracker';
-import { deduplicateMessage, replaceTranscriptMessage } from '@/lib/message-dedup';
-import { stripProtocolTags } from '@/lib/message-filter';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { clearNativeRoute, setNativeRoute, syncNativeIdentity } from '@/lib/native-bridge';
 import { syncNativeStatusBarTheme } from '@/lib/native-theme';
@@ -76,6 +74,22 @@ import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
 import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '@/lib/session-list-state';
+import {
+  SUBAGENT_CONTROL_TIMEOUT_MS,
+  SubagentBoard,
+  type SubagentControlSettlement,
+  applySubagentSessionState,
+  delegationBadge,
+  sessionListBoard,
+  setWorkerHumanActive,
+  subagentControlView,
+} from '@/lib/subagent-board';
+import {
+  applyTranscriptContent,
+  transcriptAttribution,
+  transcriptHasContent,
+  updateSessionActivity,
+} from '@/lib/transcript-messages';
 import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
@@ -97,7 +111,6 @@ import type {
   AppSettings,
   ConnectionId,
   ConnectionState,
-  UIBullet,
   UIMessage,
   UIQuestion,
   UISession,
@@ -109,7 +122,9 @@ import { NativeIdentityPanel } from '@/components/settings/NativeIdentityPanel';
 import { currentNativeIdentity, inspectNativeIdentity, unlockNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
 import {
   type HarnessId,
+  type SubagentControlAction,
   assertNever,
+  createSubagentControlRequest,
   hubSupport,
   isHarnessId,
   isValidMessage,
@@ -127,7 +142,7 @@ import {
   createUnregisterDeviceToken,
   generateId,
 } from '@remi/shared/protocol.ts';
-import type { Bullet, DiscoverableSession, UUID } from '@remi/shared/types.ts';
+import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 
 const LOCALSTORAGE_CONNECTIONS_KEY = 'remi-connections';
@@ -153,6 +168,8 @@ const RESYNC_FLUSH_DEBOUNCE_MS = 1500;
 // transcript_load_complete) re-arms RESYNC_FLUSH_DEBOUNCE_MS forever and the
 // failed bubble + Retry stay invisible for the whole turn (#687 review).
 const RESYNC_MAX_STASH_AGE_MS = 10000;
+// How long a delegated worker's notice (refused, unknown, lost) stays on its tile (M2).
+const SUBAGENT_NOTICE_MS = 8000;
 
 /**
  * Narrow an unknown JSON value to a non-empty string. Used at the
@@ -240,41 +257,6 @@ function loadSettings(): AppSettings {
 function applyTheme(theme: AppSettings['theme']) {
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme, prefersDark));
-}
-
-/** Convert shared Bullet[] to UIBullet[] */
-function toBullets(bullets: readonly Bullet[]): UIBullet[] {
-  return bullets.map((b) => ({
-    bulletId: b.bulletId,
-    type: b.type,
-    content: b.content,
-    originalNumber: b.originalNumber,
-    startLine: b.startLine,
-    endLine: b.endLine,
-    hasCodeBlock: b.hasCodeBlock,
-    isTruncated: b.isTruncated,
-    fullLength: b.fullLength,
-  }));
-}
-
-/** Update a session's last-active time and bump unread if not active.
- *  Does NOT clear questionPending - that's only cleared when the question is answered. */
-function updateSessionActivity(
-  sessions: UISession[],
-  sessionId: UUID,
-  activeId: UUID | null,
-  preview?: string,
-): UISession[] {
-  return sessions.map((s) =>
-    s.id === sessionId
-      ? {
-          ...s,
-          lastActiveAt: new Date().toISOString(),
-          unreadCount: s.id === activeId ? s.unreadCount : s.unreadCount + 1,
-          preview: preview?.slice(0, 80) || s.preview,
-        }
-      : s,
-  );
 }
 
 function App() {
@@ -440,6 +422,65 @@ function App() {
     return () => mq.removeEventListener('change', handleChange);
   }, [settings.theme]);
 
+  // Board delegated workers (M2, lib/subagent-board): take-over requests in flight, their
+  // client deadlines, the short notice a worker shows after a failure, and parents' attention.
+  const subagentBoardRef = useRef(new SubagentBoard());
+  const [, setSubagentBoardRevision] = useState(0);
+  const subagentTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const subagentNoticeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const subagentBoardChanged = useCallback(() => {
+    setSubagentBoardRevision(subagentBoardRef.current.revision);
+  }, []);
+  useEffect(() => {
+    const timers = subagentTimersRef.current;
+    const noticeTimers = subagentNoticeTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      for (const timer of noticeTimers.values()) clearTimeout(timer);
+      noticeTimers.clear();
+    };
+  }, []);
+  /** Act on a settled take-over: apply the latch, or read the worker again (never retry). */
+  const settleSubagentControl = useCallback(
+    (settlement: SubagentControlSettlement) => {
+      const board = subagentBoardRef.current;
+      if (settlement.kind === 'ignore') return;
+      if (settlement.kind === 'applied' && settlement.humanActive !== null) {
+        const humanActive = settlement.humanActive;
+        setSessions((prev) => setWorkerHumanActive(prev, settlement.sessionId, humanActive));
+      }
+      if (settlement.kind === 'reread') {
+        requestSessionListRef.current?.(settlement.connectionId, true);
+      }
+      const sessionId = settlement.sessionId;
+      if (board.notice(sessionId) !== null) {
+        const timers = subagentNoticeTimersRef.current;
+        const previous = timers.get(sessionId);
+        if (previous) clearTimeout(previous);
+        timers.set(
+          sessionId,
+          setTimeout(() => {
+            timers.delete(sessionId);
+            board.dismissNotice(sessionId);
+            subagentBoardChanged();
+          }, SUBAGENT_NOTICE_MS),
+        );
+      }
+      subagentBoardChanged();
+    },
+    [subagentBoardChanged],
+  );
+  const settleSubagentControlRef = useRef(settleSubagentControl);
+  settleSubagentControlRef.current = settleSubagentControl;
+  /** Every request on this connection's previous socket is lost; its late result is ignored. */
+  const subagentConnectionLost = useCallback((connectionId: ConnectionId) => {
+    // A lost request's deadline timer, when it fires, finds nothing in flight and does nothing.
+    for (const settlement of subagentBoardRef.current.connectionLost(connectionId)) {
+      settleSubagentControlRef.current(settlement);
+    }
+  }, []);
+
   // Multi-daemon message handler. Empty deps intentional: state via functional updaters and refs.
   // `inReplay` (#798, mirrors the terminal client's #753 fix) is true only for
   // messages recursively dispatched from the `replay_batch` case below; every
@@ -581,6 +622,9 @@ function App() {
 
     switch (message.type) {
       case 'hello_ack': {
+        // A new ack means a new socket: a take-over sent on the previous one is settled as lost,
+        // so its late result is ignored and the worker is read again (M2).
+        subagentConnectionLost(connectionId);
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
           connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
@@ -725,97 +769,18 @@ function App() {
       }
 
       case 'transcript_content': {
-        const { sessionId, entryUuid, role, content, isUpdate } = message;
-        const structuredMsg = message.message;
-
-        // Skip empty messages and strip protocol tags from user messages
-        const rawContent = structuredMsg.content || content;
-        if (!rawContent || !rawContent.trim()) break;
-        if (!isUpdate && role === 'user') {
-          const stripped = stripProtocolTags(rawContent);
-          if (!stripped) break;
-        }
-
-        const uiBullets = toBullets(structuredMsg.bullets);
-
-        setMessages((prev) => {
-          // Dedup by entryUuid
-          if (isUpdate) {
-            const idx = prev.findIndex((m) => m.entryUuid === entryUuid);
-            if (idx >= 0) {
-              return prev.map((m, i) =>
-                i === idx
-                  ? {
-                      ...m,
-                      content:
-                        role === 'user'
-                          ? stripProtocolTags(structuredMsg.content)
-                          : structuredMsg.content,
-                      isEditing: structuredMsg.isEditing,
-                      tool: structuredMsg.tool,
-                      bullets: uiBullets,
-                      firstBulletId: structuredMsg.firstBulletId,
-                      lastBulletId: structuredMsg.lastBulletId,
-                    }
-                  : m,
-              );
-            }
-          }
-
-          // Check if already exists (dedup on reconnect/replay)
-          if (prev.some((m) => m.entryUuid === entryUuid)) {
-            return prev;
-          }
-
-          const newSender = role === 'user' ? 'user' : 'agent';
-          const rawContent = structuredMsg.content || content;
-          // Strip protocol/XML tags from user messages (e.g. <local-command-stdout>)
-          const resolvedContent = newSender === 'user' ? stripProtocolTags(rawContent) : rawContent;
-
-          // Cross-type dedup via extracted pure function
-          const dedup = deduplicateMessage(prev, {
-            sessionId,
-            sender: newSender,
-            content: resolvedContent,
-            entryUuid,
-            source: 'transcript',
-          });
-
-          if (dedup.action === 'skip') {
-            return prev;
-          }
-
-          // Add new message
-          const uiMessage: UIMessage = {
-            id: structuredMsg.id,
-            sessionId,
-            connectionId,
-            sender: newSender,
-            content: resolvedContent,
-            timestamp: structuredMsg.createdAt || message.timestamp,
-            state: newSender === 'user' ? 'read' : 'delivered',
-            isEditing: structuredMsg.isEditing,
-            tool: structuredMsg.tool,
-            entryUuid,
-            source: 'transcript',
-            bullets: uiBullets.length > 0 ? uiBullets : undefined,
-            firstBulletId: structuredMsg.firstBulletId,
-            lastBulletId: structuredMsg.lastBulletId,
-            contentBlocks: message.contentBlocks,
-          };
-
-          if (dedup.action === 'replace') {
-            // Replace the optimistic/PTY duplicate with the transcript version,
-            // preserving the original id as React key to prevent remount flicker
-            const replaced = replaceTranscriptMessage(prev[dedup.replaceIndex], uiMessage);
-            return prev.map((m, i) => (i === dedup.replaceIndex ? replaced : m));
-          }
-
-          return [...prev, uiMessage];
-        });
-
+        const { sessionId } = message;
+        // The message list and the tile preview share one attribution (M2, lib/transcript-messages).
+        if (!transcriptHasContent(message)) break;
+        setMessages((prev) => applyTranscriptContent(prev, message, connectionId));
         setSessions((prev) =>
-          updateSessionActivity(prev, sessionId, activeSessionIdRef.current, structuredMsg.content),
+          updateSessionActivity(
+            prev,
+            sessionId,
+            activeSessionIdRef.current,
+            message.message.content,
+            transcriptAttribution(message),
+          ),
         );
         // A resync wipe is stashing survivors for this session (#687): each
         // arrival re-arms the debounce so the flush waits for the reload
@@ -1905,12 +1870,39 @@ function App() {
       case 'compact_result':
         break;
 
-      // M2: Board delegated-worker wire (handled by the Board state below once wired).
-      case 'subagent_session_state':
-      case 'subagent_control_request':
-      case 'subagent_control_result':
-      case 'subagent_attention':
+      // M2: a delegated worker's parent and latch changed, or its delegation ended (both fields
+      // absent). A take-over result that was in flight is now older than this state.
+      case 'subagent_session_state': {
+        subagentBoardRef.current.noteState(message.sessionId);
+        setSessions((prev) => applySubagentSessionState(prev, message));
         break;
+      }
+
+      // Client to daemon only.
+      case 'subagent_control_request':
+        break;
+
+      // M2: the outcome of this client's take-over or hand-back, on the socket that asked.
+      case 'subagent_control_result': {
+        const timer = subagentTimersRef.current.get(message.requestId);
+        const settlement = subagentBoardRef.current.result(message, connectionId);
+        if (settlement.kind !== 'ignore' && timer) {
+          clearTimeout(timer);
+          subagentTimersRef.current.delete(message.requestId);
+        }
+        settleSubagentControlRef.current(settlement);
+        break;
+      }
+
+      // M2: a worker of a parent this client shows finished a turn or asks a permission. In-app
+      // only; a repeated eventId shows once.
+      case 'subagent_attention': {
+        const parentShown = sessionsRef.current.some(
+          (s) => s.id === message.parentSessionId && !s.isSubagent,
+        );
+        if (subagentBoardRef.current.attend(message, parentShown)) subagentBoardChanged();
+        break;
+      }
 
       // Keep-alive, both directions. lib/websocket-client.ts's own
       // `handleMessage` already auto-replies pong to an inbound ping before
@@ -2154,6 +2146,48 @@ function App() {
   requestSessionListRef.current = requestSessionList;
   requestTranscriptLoadRef.current = requestTranscriptLoad;
   connectionsRef.current = connections;
+
+  // M2: a take-over whose connection closed or went away is settled as lost (fresh read when it
+  // is back, no retry), so a result from that socket can never apply later.
+  useEffect(() => {
+    for (const connectionId of subagentBoardRef.current.pendingConnectionIds()) {
+      const connection = connections.find((c) => c.connectionId === connectionId);
+      if (connection?.status !== 'connected') subagentConnectionLost(connectionId);
+    }
+  }, [connections, subagentConnectionLost]);
+
+  // M2: opening a parent or one of its workers clears the parent's attention indication.
+  useEffect(() => {
+    if (activeSessionId === null) return;
+    subagentBoardRef.current.opened(activeSessionId);
+    subagentBoardChanged();
+  }, [activeSessionId, subagentBoardChanged]);
+
+  /** Send Take over / Hand back on the connection attached to the worker; one at a time. */
+  const handleSubagentControl = useCallback(
+    (session: UISession, action: SubagentControlAction) => {
+      const board = subagentBoardRef.current;
+      const view = subagentControlView(session, connectionsRef.current, board.isPending(session.id));
+      if (view.kind !== 'ready' || view.pending || view.action !== action) return;
+      const request = createSubagentControlRequest(session.id, action);
+      if (!cmSendMessage(view.connectionId, request)) {
+        board.unsent(session.id);
+        subagentBoardChanged();
+        return;
+      }
+      if (!board.begin(request.id, session.id, view.connectionId, action)) return;
+      subagentTimersRef.current.set(
+        request.id,
+        setTimeout(() => {
+          subagentTimersRef.current.delete(request.id);
+          settleSubagentControlRef.current(subagentBoardRef.current.timeout(request.id));
+        }, SUBAGENT_CONTROL_TIMEOUT_MS),
+      );
+      subagentBoardChanged();
+    },
+    [cmSendMessage, subagentBoardChanged],
+  );
+  const boardView = sessionListBoard(subagentBoardRef.current, connections, handleSubagentControl);
 
   // Derived connection status
   const hasAnyConnected = connections.some((c) => c.status === 'connected');
@@ -3679,6 +3713,18 @@ function App() {
 
   const effectiveStatus = modalConnection?.status ?? 'disconnected';
 
+  // M2: the open worker's badge and Take over / Hand back in the chat header.
+  const activeDelegationLabel = activeSession ? delegationBadge(activeSession, sessions) : null;
+  const activeDelegation =
+    activeSession && activeDelegationLabel !== null
+      ? {
+          label: activeDelegationLabel,
+          control: boardView.control(activeSession),
+          notice: boardView.notice(activeSession.id),
+          onControl: (action: SubagentControlAction) => handleSubagentControl(activeSession, action),
+        }
+      : undefined;
+
   // Sidebar content
   const sidebar = (
     <SessionList
@@ -3697,6 +3743,7 @@ function App() {
       onOpenNewSession={handleOpenNewSession}
       onKillSession={handleKillSession}
       onSettings={() => setShowSettings(true)}
+      board={boardView}
     />
   );
 
@@ -3735,6 +3782,7 @@ function App() {
       onBulletExpand={handleBulletExpand}
       onDetach={handleDetach}
       onEndSession={activeSession?.source === 'daemon' ? handleEndSession : undefined}
+      delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
       browserLinks={{
         state: activeConnection?.mode === 'relay'

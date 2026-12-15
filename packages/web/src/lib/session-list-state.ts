@@ -6,6 +6,7 @@
 
 import { cleanPreviewText } from '@/lib/message-filter';
 import { dedupSessions } from '@/lib/session-dedup';
+import { delegationFrom, withDelegation } from '@/lib/subagent-board';
 import type { ConnectionId, UISession } from '@/types';
 import type { HelloAckMessage } from '@remi/shared';
 import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
@@ -38,7 +39,14 @@ export interface HelloAckSessionUpdate {
   readonly profileDisplay: UISession['profileDisplay'];
   readonly message: Pick<
     HelloAckMessage,
-    'harness' | 'harnessSessionId' | 'acceptsTypedChat' | 'profile' | 'attachState' | 'isResume'
+    | 'harness'
+    | 'harnessSessionId'
+    | 'acceptsTypedChat'
+    | 'profile'
+    | 'attachState'
+    | 'isResume'
+    | 'parentSessionId'
+    | 'humanActive'
   >;
 }
 
@@ -47,6 +55,9 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
   const { connectionId, sessionId, relayConnection, message, profileDisplay } = update;
   const ackClaudeSessionId = update.claudeSessionId;
   const ackTranscriptPath = update.transcriptPath;
+  // A session-bearing ack is a current snapshot of its session's delegation (M2): absent fields
+  // mean an ordinary session, which clears what a previous socket showed.
+  const delegation = delegationFrom(message);
   // On reconnect, remove stale sessions from this connection that have a different
   // session ID (the daemon may have assigned a new session). Keep sessions from
   // other connections and sessions matching the new ID untouched.
@@ -58,7 +69,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
   if (exists) {
     return cleaned.map((s) =>
       s.id === sessionId
-        ? {
+        ? withDelegation({
             ...s,
             connectionStatus: 'connected',
             connectionId,
@@ -74,7 +85,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             // promoted (fresh hello_ack with attachState: 'attached'),
             // which is how the read-only banner clears.
             ...(message.attachState !== undefined && { attachState: message.attachState }),
-          }
+          }, delegation)
         : s,
     );
   }
@@ -99,8 +110,15 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       profile: message.profile,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
+      ...(delegation !== undefined && { delegation }),
     } satisfies UISession,
   ];
+}
+
+/** The `delegation` of a list row, as a spreadable object (empty when the row is no worker). */
+function withDelegationFields(ds: DiscoverableSession): { delegation?: UISession['delegation'] } {
+  const delegation = delegationFrom(ds);
+  return delegation === undefined ? {} : { delegation };
 }
 
 /** What a `session_list_response` is mapped against. */
@@ -161,6 +179,8 @@ export function discoveredSessions(
         ...(ds.harness !== undefined && { harness: ds.harness }),
         ...(ds.harnessSessionId !== undefined && { harnessSessionId: ds.harnessSessionId }),
         ...(ds.acceptsTypedChat !== undefined && { acceptsTypedChat: ds.acceptsTypedChat }),
+        // A hub-delegated worker's parent and latch (M2); a row without them is no worker.
+        ...withDelegationFields(ds),
       };
     })
     // Dedup: same session ID from daemon + transcript → keep daemon version.

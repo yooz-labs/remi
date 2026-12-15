@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { ChatMessage, InlineMarkdown } from './ChatMessage';
+import { SenderAttributionLabel } from './SenderAttributionLabel';
 import type { ViewMode } from './ChatView';
 
 interface MessageBubbleProps {
@@ -372,6 +373,11 @@ export function MessageBubble({
             isUser ? 'justify-end' : 'justify-start',
           )}
         >
+          {/* Sent by the delegating agent (M2); a person's input has no label. */}
+          {isUser && message.attribution !== undefined && (
+            <SenderAttributionLabel attribution={message.attribution} />
+          )}
+
           {/* Edited indicator */}
           {message.editedAt && (
             <span className="flex items-center gap-0.5 text-[10px] text-[var(--color-text-muted)]">

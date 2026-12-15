@@ -16,7 +16,7 @@ import { Lock } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { BrowserLinks, type BrowserLinksProps } from './BrowserLinks';
 import { FileDownload, type FileDownloadProps } from './FileDownload';
-import { ChatHeader } from './ChatHeader';
+import { ChatHeader, type ChatHeaderDelegation } from './ChatHeader';
 import { ImageUpload } from './ImageUpload';
 import { InputArea } from './InputArea';
 import { MessageList } from './MessageList';
@@ -114,6 +114,8 @@ interface ChatViewProps {
   readonly onDetach?: () => void;
   /** Stop (kill) the active session (#637). */
   readonly onEndSession?: () => void;
+  /** A delegated worker's badge and Take over / Hand back (M2). */
+  readonly delegation?: ChatHeaderDelegation | undefined;
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
@@ -156,6 +158,7 @@ export function ChatView({
   onBulletExpand,
   onDetach,
   onEndSession,
+  delegation,
   showTimestamps = true,
   imageUpload,
   browserLinks,
@@ -223,6 +226,7 @@ export function ChatView({
         onExportText={onExportText}
         onDetach={onDetach}
         onEndSession={onEndSession}
+        delegation={delegation}
       />
 
       {/* Read-only banner (#662/#663): another client holds the write lock.

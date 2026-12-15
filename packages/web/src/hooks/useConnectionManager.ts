@@ -54,6 +54,7 @@ import {
 import { childDaemonUrl, parseConnectionId } from '@/lib/connection-id';
 import { resolveDaemonPort } from '@/lib/port-discovery';
 import { sendNewSessionRequest, sendSessionProfilesRequest } from '@/lib/profile-requests';
+import { WEB_CLIENT_CAPABILITIES } from '@/lib/subagent-board';
 export { parseConnectionId } from '@/lib/connection-id';
 import { createAuthResponse, fingerprint, fromBase64, importPublicKey, isEncrypted, isSmallOrderPublicKey, toBase64, verify } from '@remi/shared';
 import type { AnswerSelection, HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
@@ -429,6 +430,8 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     sessionId: mc.sessionId,
     attachState: mc.attachState ?? null,
     capabilities: mc.capabilities,
+    protocolVersion: mc.protocolVersion,
+    signedDirect: mc.mode === 'direct' && mc.imageUploadAuthenticated,
     harness: mc.harness,
     harnessSessionId: mc.harnessSessionId,
     browserLinks: mc.browserLinkController?.state,
@@ -581,6 +584,7 @@ export function useConnectionManager(
           // connection, instead of queuing it behind a socket that will
           // never come back.
           deviceId: getOrCreateDeviceId(window.localStorage),
+          clientCapabilities: WEB_CLIENT_CAPABILITIES,
         }),
       );
     },
@@ -1404,6 +1408,7 @@ export function useConnectionManager(
           mc.error = null; mc.relayConfirmation = undefined; mc.helloSent = false; sendHello(mc);
           if (mc.relayResumeSessionId) mc.client.send(createHello(clientId, clientVersion, {
             resumeSessionId: mc.relayResumeSessionId, deviceId: getOrCreateDeviceId(window.localStorage),
+            clientCapabilities: WEB_CLIENT_CAPABILITIES,
           }));
         }
         if (status !== 'connected') {
@@ -1482,7 +1487,7 @@ export function useConnectionManager(
     if (!mc || mc.mode !== 'relay') return false;
     mc.relayResumeSessionId = sessionId;
     return mc.client.send(createHello(clientId, clientVersion, { resumeSessionId: sessionId,
-      deviceId: getOrCreateDeviceId(window.localStorage) }));
+      deviceId: getOrCreateDeviceId(window.localStorage), clientCapabilities: WEB_CLIENT_CAPABILITIES }));
   }, [clientId, clientVersion]);
   const listRelayDevices = useCallback((connectionId: ConnectionId) => {
     const requests = connectionsMapRef.current.get(connectionId)?.relayRequests;
