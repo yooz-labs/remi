@@ -18,8 +18,9 @@
  *   live turns. A replayed update never creates a card, a status change or an effect.
  *
  * Uncertainty is never retried. A prompt whose response is lost (timeout, process loss, a broken
- * link) fences the writer for the rest of this runtime; only a new launch, verified again,
- * writes again.
+ * link) or that agy answered with an error (part of its turn may have run) fences the writer for
+ * the rest of this runtime; only a new launch, verified again, writes again. So does a forced
+ * release (`remi unstick`) of a pending question: agy still takes the next prompt as its answer.
  *
  * Nothing here imports the daemon's handlers; `cli.ts` passes in what it needs. This file must
  * not import `hooks/`, `auto-approve/` or `transcript/` (harness-boundary.test.ts).
@@ -40,6 +41,7 @@ import { MessageAPI } from '../../api/message-api.ts';
 import type { SessionRegistry } from '../../session/session-registry.ts';
 import {
   type AnswerCommit,
+  AnswerDeliveryUncertainError,
   type AnswerValidity,
   type HeldAnswer,
   type HeldAnswerOutcome,
@@ -65,6 +67,8 @@ export const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_SETUP_TIMEOUT_MS = 60_000;
 const ANSWER_TEXT_MAX_BYTES = 4096;
 
+const FORCE_RELEASED_NOTICE =
+  "Antigravity chat is paused for this session: its question card was cleared, but Antigravity still takes the next message as that question's answer. Start a new session to chat again.";
 const UNCERTAIN_NOTICE =
   'Antigravity chat is paused for this session: remi could not confirm what happened to the last input. Check the conversation; start a new session to chat again.';
 const POLICY_CHANGED_NOTICE =
@@ -174,6 +178,8 @@ interface PendingQuestion {
   readonly options: readonly QuestionOption[];
   /** `answering` once its answer prompt was written; `uncertain` once that outcome was lost. */
   state: 'open' | 'answering' | 'uncertain';
+  /** How agy ended the tool call, once it did (`completed` is the only delivered answer). */
+  closedAs?: 'completed' | 'failed';
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -294,6 +300,7 @@ export class AcpAgySession {
       send: (text, source, guard) => this.reserve(text, source, guard),
       cancel: () => this.cancel(),
       retired: () => this.retired,
+      boundSessionId: () => this.acpSessionId,
     };
     this.decisions = this.buildDecisions();
     this.chat = { readHistory: async (emit) => this.readHistory(emit) };
@@ -559,7 +566,11 @@ export class AcpAgySession {
         outcome = { kind: 'uncertain' };
       }
     } else if (response.kind === 'error') {
+      // agy answered, but an error can follow partial effects (a tool already ran), and no error
+      // agy sends establishes that nothing ran: the runtime's state is unknown, so it is fenced
+      // like a lost outcome. The sender still hears agy's own error (never "delivered").
       outcome = { kind: 'rejected', reason: boundedEscape(response.error.message, 200) };
+      this.fence('agy answered a prompt with an error; part of its turn may have run');
     } else {
       this.fence(`a prompt's response was lost (${response.reason})`);
       outcome = { kind: 'uncertain' };
@@ -666,7 +677,8 @@ export class AcpAgySession {
     const status = update['status'];
     if (isAskQuestion(update)) {
       if (status === 'pending') this.openQuestion(toolCallId, update);
-      else if (status === 'completed' || status === 'failed') this.closeQuestion(toolCallId);
+      else if (status === 'completed' || status === 'failed')
+        this.closeQuestion(toolCallId, status);
       this.syncStatus();
       return;
     }
@@ -813,9 +825,10 @@ export class AcpAgySession {
     this.openQuestion(previous.toolCallId, { rawInput: args, name: 'ask_question' });
   }
 
-  private closeQuestion(toolCallId: string): void {
+  private closeQuestion(toolCallId: string, status: 'completed' | 'failed'): void {
     const pending = this.questions.get(toolCallId);
     if (pending === undefined) return;
+    pending.closedAs = status;
     this.questions.delete(toolCallId);
     this.questionIds.delete(pending.questionId);
     this.questionArgs.delete(toolCallId);
@@ -889,7 +902,7 @@ export class AcpAgySession {
     // The answer is a prompt: it is written only under the caller's authority commit.
     if (commit === undefined) return 'refused';
     const answerText = text;
-    const write = (): HeldAnswerOutcome => {
+    const write = (): HeldAnswerOutcome | Promise<HeldAnswerOutcome> => {
       // Revalidated under the commit: the same question, still open, on the same runtime.
       if (
         this.questions.get(pending.toolCallId) !== pending ||
@@ -909,7 +922,19 @@ export class AcpAgySession {
         return start;
       }, commit);
       if (committed.kind === 'refused') return 'authority-refused';
-      if (committed.value.kind === 'sent') return 'resolved';
+      if (committed.value.kind === 'sent') {
+        // Delivered only when agy settled this exact prompt with a stop reason AND completed the
+        // question's tool call during it. Anything else (an error, a lost outcome, a turn that
+        // left the question open or failed it, a release meanwhile) is uncertain: the answer
+        // path clears the card and never reports it delivered.
+        return committed.value.settled.then((outcome): HeldAnswerOutcome => {
+          if (outcome.kind === 'accepted' && pending.closedAs === 'completed') return 'resolved';
+          this.deps.log(
+            `[AgyAcp] an answer's delivery is uncertain (${outcome.kind}, ${pending.closedAs ?? 'open'})`,
+          );
+          throw new AnswerDeliveryUncertainError();
+        });
+      }
       // A writer refusal (a workspace hook, the policy drifted) wrote nothing; agy still waits,
       // so the card stays (a fenced writer is retired with the session at Stop).
       this.deps.log(`[AgyAcp] an answer was refused before any frame (${committed.value.code})`);
@@ -967,7 +992,16 @@ export class AcpAgySession {
       hasMainHold: () => this.hasPendingDecision(),
       hasOpenHookPrompt: () => this.hasPendingDecision(),
       noteTerminalEscape: () => {},
-      forceRelease: (reason) => ({ resolved: this.releaseDecisions(reason) }),
+      forceRelease: (reason) => {
+        // A pending `ask_question` stays pending in agy after its card is cleared here, and agy
+        // takes the next `session/prompt` as its answer. Clearing it locally would let the next
+        // ordinary message become that answer, so the writer is retired first, for the rest of
+        // this runtime (Stop ends the process; a new session chats again).
+        if (this.questions.size > 0) {
+          this.fence(`a pending question was force-released (${reason})`, FORCE_RELEASED_NOTICE);
+        }
+        return { resolved: this.releaseDecisions(reason) };
+      },
     };
   }
 

@@ -27,6 +27,7 @@ import {
   AcpAgySession,
   type AcpSessionDeps,
 } from '../../../src/harness/agy/acp-session.ts';
+import { AnswerDeliveryUncertainError } from '../../../src/harness/decision.ts';
 import type { PromptSendStart } from '../../../src/harness/types.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'fake-agy-acp.ts');
@@ -226,12 +227,36 @@ describe('agy ACP session: idle-gated writer (A3b)', () => {
     expect(promptTexts()).toEqual([]);
   });
 
-  test('a JSON-RPC error is rejected and the writer is idle again', async () => {
-    const { session } = makeSession();
+  test('a JSON-RPC error is rejected and fences the writer: part of the turn may have run', async () => {
+    const { session, rec } = makeSession();
     await session.start();
     const outcome = await settle(session.writer.send('ERROR', 'human', () => true));
     expect(outcome.kind).toBe('rejected');
-    expect(session.writer.readiness()).toBe('ready');
+    expect(session.isFenced).toBe(true);
+    expect(session.writer.retired()).toBe(true);
+    expect(session.writer.readiness()).toBe('unavailable');
+    for (const source of ['human', 'agent'] as const) {
+      expect(session.writer.send('after the error', source, () => true)).toEqual({
+        kind: 'refused',
+        code: 'unavailable',
+      });
+    }
+    expect(promptTexts()).toEqual(['ERROR']);
+    expect(rec.notices).toHaveLength(1);
+  });
+
+  test('the writer reports the ACP session it is bound to', async () => {
+    const bound: string[] = [];
+    const { session } = makeSession({ onBound: (id) => bound.push(id) });
+    expect(session.writer.boundSessionId()).toBeNull();
+    await session.start();
+    expect(session.writer.boundSessionId()).toBe(bound[0] as string);
+    const created = frames().find((f) => f['method'] === 'session/new');
+    expect(created).toBeDefined();
+    const prompt = settle(session.writer.send('hi', 'human', () => true));
+    await prompt;
+    const sent = frames().find((f) => f['method'] === 'session/prompt');
+    expect((sent?.['params'] as { sessionId: string }).sessionId).toBe(bound[0] as string);
   });
 
   test('a lost response is uncertain and fences the writer; nothing is retried', async () => {
@@ -332,6 +357,103 @@ describe('agy ACP session: the workspace guard (Q1)', () => {
 });
 
 describe('agy ACP session: ask_question and permissions (human only)', () => {
+  test('a force release (remi unstick) of a pending question retires the writer: zero later prompt frames', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    await settle(session.writer.send('ASK', 'human', () => true));
+    const card = rec.cards[0] as Question;
+    expect(session.writer.readiness()).toBe('prompt_up');
+    expect(session.decisions.forceRelease('unstick')).toEqual({ resolved: 1 });
+    expect(rec.resolved.map((r) => r.reason)).toEqual(['cancelled']);
+    // agy still waits on its question: the next ordinary prompt would become its answer.
+    expect(session.isFenced).toBe(true);
+    expect(session.writer.retired()).toBe(true);
+    for (const source of ['human', 'agent'] as const) {
+      expect(session.writer.send('ordinary message', source, () => true)).toEqual({
+        kind: 'refused',
+        code: 'unavailable',
+      });
+    }
+    expect(
+      await session.decisions.answerHeld(
+        card.id,
+        { kind: 'option', option: option('Alpha', '1') },
+        allow,
+      ),
+    ).toBe('closed');
+    await Bun.sleep(50);
+    expect(promptTexts()).toEqual(['ASK']);
+    expect(rec.notices).toHaveLength(1);
+    expect(rec.notices[0]).toContain('question card was cleared');
+  });
+
+  test('a force release with no pending question leaves the writer usable', async () => {
+    const { session } = makeSession();
+    await session.start();
+    expect(session.decisions.forceRelease('unstick')).toEqual({ resolved: 0 });
+    expect(session.isFenced).toBe(false);
+    expect(await settle(session.writer.send('still here', 'human', () => true))).toMatchObject({
+      kind: 'accepted',
+    });
+  });
+
+  test('an answer resolves only after its prompt settled with the tool call completed', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    await settle(session.writer.send('ASK', 'human', () => true));
+    const card = rec.cards[0] as Question;
+    let settledAt = 0;
+    const answer = Promise.resolve(
+      session.decisions.answerHeld(card.id, { kind: 'text', text: 'ANSWER_SLOW' }, allow),
+    ).then((outcome) => {
+      settledAt = Date.now();
+      return outcome;
+    });
+    // The tool call completes at once; the answer's own prompt settles 300 ms later.
+    await waitFor(() => frames().some((f) => f['method'] === 'session/prompt'));
+    const written = Date.now();
+    await Bun.sleep(150);
+    expect(settledAt).toBe(0);
+    expect(session.writer.readiness()).toBe('busy');
+    expect(await answer).toBe('resolved');
+    expect(settledAt - written).toBeGreaterThanOrEqual(100);
+    expect(session.isFenced).toBe(false);
+  });
+
+  test('an answer agy answers with an error is uncertain, never resolved, and fences the writer', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    await settle(session.writer.send('ASK', 'human', () => true));
+    const card = rec.cards[0] as Question;
+    const answer = session.decisions.answerHeld(
+      card.id,
+      { kind: 'text', text: 'ANSWER_ERROR' },
+      allow,
+    );
+    await expect(Promise.resolve(answer)).rejects.toBeInstanceOf(AnswerDeliveryUncertainError);
+    expect(session.isFenced).toBe(true);
+    expect(session.writer.send('next', 'human', () => true)).toEqual({
+      kind: 'refused',
+      code: 'unavailable',
+    });
+    expect(promptTexts()).toEqual(['ASK', 'ANSWER_ERROR']);
+  });
+
+  test('an answer whose turn ends with the question still open is uncertain and fences the writer', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    await settle(session.writer.send('ASK', 'human', () => true));
+    const card = rec.cards[0] as Question;
+    const answer = session.decisions.answerHeld(
+      card.id,
+      { kind: 'text', text: 'ANSWER_OPEN' },
+      allow,
+    );
+    await expect(Promise.resolve(answer)).rejects.toBeInstanceOf(AnswerDeliveryUncertainError);
+    expect(session.isFenced).toBe(true);
+    expect(promptTexts()).toEqual(['ASK', 'ANSWER_OPEN']);
+  });
+
   test('a pending question refuses normal input from both sources; only the matched human answer is written', async () => {
     const { session, rec } = makeSession();
     await session.start();

@@ -122,13 +122,25 @@ async function prompt(id: Id, params: Record<string, unknown>): Promise<void> {
 
   if (state.pendingQuestion !== null) {
     const toolCallId = state.pendingQuestion;
+    // Scripted answer endings: an error before the tool call completes, a turn that ends with the
+    // question still pending, and a completed question whose turn settles a little later.
+    if (text === 'ANSWER_ERROR') {
+      outstanding = null;
+      send({ id, error: { code: -32603, message: 'model error' } });
+      return;
+    }
+    if (text === 'ANSWER_OPEN') {
+      finish(id, 'end_turn');
+      return;
+    }
     state.pendingQuestion = null;
     update(state.id, askTool('in_progress', toolCallId));
     update(state.id, askTool('completed', toolCallId));
     state.history.push({ role: 'ask', text: 'completed', toolCallId, status: 'completed' });
     say(state, `ANSWERED: ${text}`);
     persist(state);
-    finish(id, 'end_turn');
+    if (text === 'ANSWER_SLOW') setTimeout(() => finish(id, 'end_turn'), 300);
+    else finish(id, 'end_turn');
     return;
   }
 

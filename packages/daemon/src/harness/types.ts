@@ -274,10 +274,10 @@ export interface HarnessSession {
  * A3b: the outcome of one prompt a strictly idle-gated writer sent (agy ACP `session/prompt`).
  * `accepted` needs the harness's own correlated settlement of that exact prompt (an ACP
  * `stopReason` for its request id), never a transport write. `rejected` is the harness's own
- * correlated error for it: the harness answered, so the writer is idle again, but whether part of
- * the turn ran first is unknown, so it is never reported delivered (a parent hears `uncertain`, a
- * client an explicit not-delivered error). `uncertain` (a deadline, process loss, a broken link)
- * fences the writer for the rest of the runtime; neither is ever retried.
+ * correlated error for it: whether part of the turn ran first is unknown, so it is never reported
+ * delivered (a parent hears `uncertain`, a client an explicit not-delivered error). `uncertain` (a
+ * deadline, process loss, a broken link) is the same without the harness's answer. Both fence the
+ * writer for the rest of the runtime; neither is ever retried.
  */
 export type PromptSendOutcome =
   | { readonly kind: 'accepted'; readonly stopReason: string }
@@ -315,6 +315,11 @@ export interface HarnessPromptWriter {
   cancel(): boolean;
   /** True once the writer is fenced or its session ended: it never writes again. */
   retired(): boolean;
+  /**
+   * The harness session id every prompt is written to (the ACP session id), or null before it is
+   * bound. Callers compare it with the durable binding at their effect boundary.
+   */
+  boundSessionId(): string | null;
 }
 
 /**
