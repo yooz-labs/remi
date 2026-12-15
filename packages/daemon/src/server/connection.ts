@@ -27,6 +27,7 @@ import {
   createPong,
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
+  createSubagentControlResult,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
   decodeImageStagingIngress,
@@ -63,6 +64,7 @@ import type {
   ResumeSessionRequestMessage,
   SessionHistoryRequestMessage,
   SessionListRequestMessage,
+  SubagentControlRequestMessage,
   TerminalResizeMessage,
   TranscriptLoadRequestMessage,
   UUID,
@@ -506,6 +508,7 @@ export class Connection {
           ),
         user_input: (m) => this.handleUserInput(m),
         compact_request: (m) => this.handleCompactRequest(m),
+        subagent_control_request: (m) => this.handleSubagentControlRequest(m),
         answer: (m) => this.handleAnswer(m),
         native_answer: (m) => this.handleNativeAnswer(m),
         bullet_expand_request: (m) => this.handleBulletExpandRequest(m),
@@ -1070,6 +1073,31 @@ export class Connection {
       message.claudeSessionId,
       message.id,
     );
+  }
+
+  /**
+   * M2: take over or hand back a delegated worker. The connection refuses only what it can tell
+   * alone (not connected, query mode, no host); every authority check is the host's. The receipt
+   * ACK settles nothing: the result is the `subagent_control_result` the host sends.
+   */
+  private handleSubagentControlRequest(message: SubagentControlRequestMessage): void {
+    if (this.state !== 'connected') {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onSubagentControl || this._mode === 'query') {
+      this.send(createSubagentControlResult(message.id, message.sessionId, 'refused'));
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    void Promise.resolve(
+      this.events.onSubagentControl(message.sessionId, message.id, message.action),
+    ).catch((err) => {
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (this.state === 'connected') {
+        this.send(createSubagentControlResult(message.id, message.sessionId, 'uncertain'));
+      }
+    });
   }
 
   private handleCompactRequest(message: CompactRequestMessage): void {

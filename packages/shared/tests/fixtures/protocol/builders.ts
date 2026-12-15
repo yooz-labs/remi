@@ -79,6 +79,10 @@ import {
   createSessionUpdate,
   createSessionViews,
   createStructuredAgentOutput,
+  createSubagentAttention,
+  createSubagentControlRequest,
+  createSubagentControlResult,
+  createSubagentSessionState,
   createTerminalResize,
   createTranscriptContent,
   createTranscriptLoadComplete,
@@ -134,6 +138,8 @@ const CLAUDE_SESSION_ID = 'fixture-claude-session-id';
 const QUESTION_ID = 'fixture-question-id';
 const MESSAGE_ID = 'fixture-message-id';
 const REQUEST_ID = 'fixture-request-id';
+/** A delegating parent's session id (M2). */
+const PARENT_SESSION_ID = 'fixture-parent-session-id';
 const FIXED_TIME = '2026-01-01T00:00:00.000Z';
 const USAGE_REQUEST_ID = '11111111-aaaa-4aaa-aaaa-111111111111';
 const USAGE_RESPONSE_ID = '22222222-aaaa-4aaa-aaaa-222222222222';
@@ -478,6 +484,29 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
     ...createCompactResult(REQUEST_ID, SESSION_ID, 'completed', {
       summary: 'Compacted earlier build output and kept current tasks.',
     }),
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+  }),
+  subagent_session_state: () => ({
+    ...createSubagentSessionState(SESSION_ID, {
+      parentSessionId: PARENT_SESSION_ID,
+      humanActive: false,
+    }),
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+  }),
+  subagent_control_request: () => ({
+    ...createSubagentControlRequest(SESSION_ID, 'take_over'),
+    id: REQUEST_ID,
+    timestamp: FIXED_TIME,
+  }),
+  subagent_control_result: () => ({
+    ...createSubagentControlResult(REQUEST_ID, SESSION_ID, 'applied', true),
+    id: MESSAGE_ID,
+    timestamp: FIXED_TIME,
+  }),
+  subagent_attention: () => ({
+    ...createSubagentAttention(PARENT_SESSION_ID, SESSION_ID, 'fixture-event-id', 'permission'),
     id: MESSAGE_ID,
     timestamp: FIXED_TIME,
   }),
@@ -829,6 +858,71 @@ const variants: Record<
         ],
         REQUEST_ID,
       ),
+  },
+  // M2: a delegated worker's parent and latch on an ack and on list entries, the cleared state,
+  // a refused control, and an agent-attributed transcript row.
+  hello_ack_subagent: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'claude', harnessSessionId: CLAUDE_SESSION_ID },
+          transcriptPath: '/Users/fixture/transcript.jsonl',
+        },
+        acceptsTypedChat: true,
+        parentSessionId: PARENT_SESSION_ID,
+        humanActive: true,
+      }),
+  },
+  session_list_response_subagent: {
+    type: 'session_list_response',
+    build: () =>
+      createSessionListResponse(
+        [
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: PARENT_SESSION_ID },
+          {
+            ...FIXED_DISCOVERABLE_SESSION,
+            sessionId: 'worker-visible-parent',
+            parentSessionId: PARENT_SESSION_ID,
+            humanActive: false,
+          },
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'worker-hidden-parent', humanActive: true },
+          { ...FIXED_DISCOVERABLE_SESSION, sessionId: 'ordinary-session' },
+        ],
+        REQUEST_ID,
+      ),
+  },
+  subagent_session_state_cleared: {
+    type: 'subagent_session_state',
+    build: () => ({
+      ...createSubagentSessionState(SESSION_ID, {}),
+      id: MESSAGE_ID,
+      timestamp: FIXED_TIME,
+    }),
+  },
+  subagent_control_result_refused: {
+    type: 'subagent_control_result',
+    build: () => ({
+      ...createSubagentControlResult(REQUEST_ID, SESSION_ID, 'refused'),
+      id: MESSAGE_ID,
+      timestamp: FIXED_TIME,
+    }),
+  },
+  transcript_content_agent: {
+    type: 'transcript_content',
+    build: () => ({
+      ...createTranscriptContent(
+        SESSION_ID,
+        'remi-agent-fixture-entry',
+        'user',
+        'Run the failing test again',
+        FIXED_STRUCTURED_MESSAGE,
+        false,
+        { sender: 'agent' },
+      ),
+      id: MESSAGE_ID,
+      timestamp: FIXED_TIME,
+    }),
   },
   // #1881 P2: the static chat-writer flag, on an ack and on list entries (false, true, absent).
   hello_ack_accepts_typed_chat: {

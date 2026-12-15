@@ -44,6 +44,7 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'terminal_view',
       'session_compaction',
       'native_image_ingress',
+      'subagent_board',
     ]);
     expect(NATIVE_IMAGE_INGRESS_CAPABILITY).toBe('native_image_ingress');
     expect(PROTOCOL_CAPABILITIES['native_image_ingress']).toBe(

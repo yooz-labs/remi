@@ -1905,6 +1905,13 @@ function App() {
       case 'compact_result':
         break;
 
+      // M2: Board delegated-worker wire (handled by the Board state below once wired).
+      case 'subagent_session_state':
+      case 'subagent_control_request':
+      case 'subagent_control_result':
+      case 'subagent_attention':
+        break;
+
       // Keep-alive, both directions. lib/websocket-client.ts's own
       // `handleMessage` already auto-replies pong to an inbound ping before
       // forwarding it up, and both ping and pong double as proof-of-life for

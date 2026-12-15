@@ -1,0 +1,16 @@
+{
+  "type": "hello_ack",
+  "id": "39d854f5-b086-46b7-927a-62ebd0643840",
+  "timestamp": "2026-12-15T22:29:45.260Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "claudeSessionId": "fixture-claude-session-id",
+  "harness": "claude",
+  "harnessSessionId": "fixture-claude-session-id",
+  "transcriptPath": "/Users/fixture/transcript.jsonl",
+  "acceptsTypedChat": true,
+  "parentSessionId": "fixture-parent-session-id",
+  "humanActive": true,
+  "capabilities": []
+}
