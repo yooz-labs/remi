@@ -436,6 +436,9 @@ public final class MachineStore {
         let harnessSessionId: String?
         let sessionId: String?
         let authorityKey: Data?
+        /// The session this socket is attached to (M2): the ack's session when its `attachState` is
+        /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
+        var attachedSessionID: String?
     }
 
     public private(set) var machines: [MachineState]
@@ -3559,6 +3562,11 @@ public final class MachineStore {
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
+            // The socket a takeover went out on is gone: its result cannot arrive (M2).
+            for (requestID, pending) in pendingSubagentControls
+            where pending.endpoint == endpoint && pending.generation == generation {
+                finishSubagentControl(requestID, outcome: .uncertain, humanActive: nil)
+            }
             if profileAdmissions[endpoint]?.generation == generation { profileAdmissions[endpoint] = nil }
             failAccountProfileRequests { $0.endpoint == endpoint && $0.generation == generation }
             switch state {
@@ -3692,6 +3700,8 @@ public final class MachineStore {
         switch event {
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
+            // An ended session is no longer this socket's attachment (M2).
+            if message.session.endedAt != nil { endBoardAttachment(message.session.id, on: endpoint) }
         case .remiStatus(let message):
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
         case .terminalView(let message):
@@ -3794,14 +3804,14 @@ public final class MachineStore {
                 harness: acknowledgment.harness,
                 harnessSessionId: acknowledgment.harnessSessionId,
                 sessionId: acknowledgment.sessionId,
-                authorityKey: authority
+                authorityKey: authority,
+                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
-            // A new admission on this route is a new socket: a request sent on the old one lost
-            // its route and its result can no longer arrive (M2).
-            for (requestID, pending) in pendingSubagentControls where pending.endpoint == endpoint {
-                finishSubagentControl(requestID, outcome: .uncertain, humanActive: nil)
-            }
+            // A Hello does not settle a takeover in flight (M2): the daemon sends another
+            // `hello_ack` on the same socket when its readiness changes, while the request may
+            // still be queued there. A request is lost only with its socket (the non-connected
+            // states, a new generation), and only its own socket's result settles it.
             applyAckSubagentState(acknowledgment, machineIndex: index)
             if endpoint == parent {
                 routeDidConnect(endpoint, machineIndex: index)
@@ -4074,6 +4084,7 @@ public final class MachineStore {
                 sessionViewsBySession[killedKey] = nil
                 subagentAttention[killedKey] = nil
                 subagentControlNotices[killedKey] = nil
+                if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
                    !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
@@ -4100,6 +4111,10 @@ public final class MachineStore {
                 }
             }
         case .error(let error, let socket):
+            // The attached session ended under this socket (M2).
+            if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
+                endBoardAttachment(attached, on: endpoint)
+            }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
                 for groupID in outgoingByGroup.keys where groupID.sessionID == sessionID {
@@ -5126,7 +5141,8 @@ extension MachineStore {
 extension MachineStore {
     /// Whether the person can take over or hand back this delegated worker now, and if not, why.
     /// The request must go on the connection attached to the worker: a signed direct route whose
-    /// current admission names the worker and lists `subagent_board`. The daemon refuses every
+    /// current admission attached the worker (`attachState: attached`, not ended since) and lists
+    /// `subagent_board`. The daemon refuses every
     /// other route, so the app never offers one.
     public func subagentControlAvailability(machineID: String, sessionID: String) -> SubagentControlAvailability {
         guard let machine = machine(withIdentifier: machineID),
@@ -5145,8 +5161,14 @@ extension MachineStore {
         guard HubSupport.check(hello.ack, needs: [.subagentBoard]).isSupported
         else { return .readOnly(action, reason: SubagentControlCopy.olderDaemon) }
         guard hello.authorityKey != nil else { return .readOnly(action, reason: SubagentControlCopy.unsigned) }
-        guard hello.sessionId == sessionID else { return .readOnly(action, reason: SubagentControlCopy.notAttached) }
+        guard hello.attachedSessionID == sessionID else { return .readOnly(action, reason: SubagentControlCopy.notAttached) }
         return .available(action)
+    }
+
+    /// The session ended on `endpoint`: its socket no longer holds an attachment to it (M2).
+    func endBoardAttachment(_ sessionID: String, on endpoint: MachineEndpoint) {
+        guard helloAcksByEndpoint[endpoint]?.attachedSessionID == sessionID else { return }
+        helloAcksByEndpoint[endpoint]?.attachedSessionID = nil
     }
 
     /// Asks the worker's daemon to take it over or hand it back. `action` is the one the person
@@ -5160,7 +5182,7 @@ extension MachineStore {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
               let connection = connections[endpoint] else { return false }
-        var socket = await connection.signedChatOrigin()
+        var socket = await connection.signedBoardOrigin()
         #if DEBUG
         if let owned = ownedSubagentSocket { socket = owned }
         #endif

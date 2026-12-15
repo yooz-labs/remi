@@ -100,6 +100,7 @@ struct SubagentBoardTests {
         let ack = try decode(HelloAckMessage.self, "hello_ack_subagent") {
             $0["sessionId"] = attachedSession
             $0["capabilities"] = capabilities
+            $0["attachState"] = "attached"
             $0.removeValue(forKey: "parentSessionId")
             $0.removeValue(forKey: "humanActive")
         }
@@ -282,27 +283,95 @@ struct SubagentBoardTests {
         #expect(store.ownedSubagentRequests.count == 1)
     }
 
-    @Test func aLostRouteReadsAgain() async throws {
+    /// The worker's ack again on the same route, as a daemon readiness refresh or a new socket sends it.
+    private func workerAck(attachState: String? = "attached", session: String = "worker-visible-parent") throws -> HelloAckMessage {
+        try decode(HelloAckMessage.self, "hello_ack_subagent") {
+            $0["sessionId"] = session
+            $0["capabilities"] = ["subagent_board"]
+            $0["humanActive"] = false
+            if let attachState { $0["attachState"] = attachState } else { $0.removeValue(forKey: "attachState") }
+        }
+    }
+
+    @Test func aReadinessRefreshKeepsTheRequestInFlight() async throws {
         let (store, generation) = try admittedStore()
         defer { store.stop() }
         let socket = try #require(store.ownedSubagentSocket)
         let machineID = try machine(store).id
         #expect(await store.requestSubagentControl(machineID: machineID, sessionID: "worker-visible-parent", action: .takeOver))
         let request = try #require(store.ownedSubagentRequests.last)
-        // The socket was replaced: a new admission on the same route.
-        let ack = try decode(HelloAckMessage.self, "hello_ack_subagent") {
-            $0["sessionId"] = "worker-visible-parent"
-            $0["capabilities"] = ["subagent_board"]
-            $0["humanActive"] = false
-        }
+        // Another hello_ack on the same socket while the request is queued at the daemon.
         store.ownedObserveParentHello(Self.endpoint, key: Self.authority)
-        store.receive(.hello(ack, authorityPublicKey: Self.authority), from: Self.endpoint, generation: generation)
+        store.receive(.hello(try workerAck(), authorityPublicKey: Self.authority), from: Self.endpoint, generation: generation)
+        #expect(try availability(store) == .pending(.takeOver))
+        #expect(store.ownedSubagentRefreshes.isEmpty)
+        // The control stays disabled, and the valid result still applies.
+        #expect(!(await store.requestSubagentControl(machineID: machineID, sessionID: "worker-visible-parent", action: .takeOver)))
+        store.receive(.subagentControlResult(try result(request.id, outcome: "applied", humanActive: true), chatOrigin: socket),
+                      from: Self.endpoint, generation: generation)
+        #expect(try row(store, "worker-visible-parent").humanActive == true)
+        #expect(try availability(store) == .available(.handBack))
+    }
+
+    @Test func aGenuineReconnectLosesTheRequest() async throws {
+        let (store, generation) = try admittedStore()
+        defer { store.stop() }
+        let socket = try #require(store.ownedSubagentSocket)
+        let machineID = try machine(store).id
+        #expect(await store.requestSubagentControl(machineID: machineID, sessionID: "worker-visible-parent", action: .takeOver))
+        let request = try #require(store.ownedSubagentRequests.last)
+        // The socket closed and the connection dials again.
+        store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.endpoint, generation: generation)
         #expect(store.ownedSubagentRefreshes.count == 1)
-        #expect(try availability(store) == .available(.takeOver))
-        // The old socket's late result settles nothing.
+        #expect(try availability(store) != .pending(.takeOver))
+        // A new socket is admitted; the old socket's late result settles nothing.
+        store.receive(.connected(sessionId: "worker-visible-parent"), from: Self.endpoint, generation: generation)
+        store.ownedObserveParentHello(Self.endpoint, key: Self.authority)
+        store.receive(.hello(try workerAck(), authorityPublicKey: Self.authority), from: Self.endpoint, generation: generation)
         store.receive(.subagentControlResult(try result(request.id, outcome: "applied", humanActive: true), chatOrigin: socket),
                       from: Self.endpoint, generation: generation)
         #expect(try row(store, "worker-visible-parent").humanActive == false)
+        #expect(try availability(store) == .available(.takeOver))
+    }
+
+    @Test func onlyACurrentAttachmentOffersTheControl() throws {
+        let (store, generation) = try admittedStore()
+        defer { store.stop() }
+        #expect(try availability(store) == .available(.takeOver))
+        let hello = { (ack: HelloAckMessage) in
+            store.ownedObserveParentHello(Self.endpoint, key: Self.authority)
+            store.receive(.hello(ack, authorityPublicKey: Self.authority), from: Self.endpoint, generation: generation)
+        }
+        // A query ack and a queued attach name the worker without attaching it.
+        hello(try workerAck(attachState: nil))
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
+        hello(try workerAck(attachState: "queued"))
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
+        hello(try workerAck())
+        #expect(try availability(store) == .available(.takeOver))
+        // The route now attaches another session.
+        hello(try workerAck(session: "ordinary-session"))
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
+        hello(try workerAck())
+        #expect(try availability(store) == .available(.takeOver))
+        // The session ends under the socket.
+        let ended = try decode(ErrorMessage.self, "error") {
+            $0["code"] = "SESSION_ENDED"
+            $0["message"] = "Session ended"
+        }
+        store.receive(.error(ended), from: Self.endpoint, generation: generation)
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
+        // A session_update that reports the session ended does the same.
+        hello(try workerAck())
+        #expect(try availability(store) == .available(.takeOver))
+        let update = try decode(SessionUpdateMessage.self, "session_update") {
+            var session = $0["session"] as? [String: Any] ?? [:]
+            session["id"] = "worker-visible-parent"
+            session["endedAt"] = "2026-12-15T23:00:00.000Z"
+            $0["session"] = session
+        }
+        store.receive(.sessionUpdate(update), from: Self.endpoint, generation: generation)
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
     }
 
     @Test func resultsFromAnotherSocketOrGenerationAreIgnored() async throws {

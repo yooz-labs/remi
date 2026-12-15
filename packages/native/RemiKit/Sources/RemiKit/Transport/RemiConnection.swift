@@ -196,8 +196,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case fileFetch(FileFetchMessage)
     /// A delegated worker's Board state (M2), from a connection that opted into `subagent_board`.
     case subagentSessionState(SubagentSessionStateMessage)
-    /// The outcome of a take-over or hand-back request (M2). `chatOrigin` is the authenticated
-    /// socket that received it, so only the socket that sent the request can settle it.
+    /// The outcome of a take-over or hand-back request (M2). `chatOrigin` is the signed socket's
+    /// Board id (`signedBoardOrigin`), so only the socket that sent the request can settle it.
     case subagentControlResult(SubagentControlResultMessage, chatOrigin: UUID? = nil)
     /// One of a parent's delegated workers needs a look (M2).
     case subagentAttention(SubagentAttentionMessage)
@@ -302,6 +302,10 @@ public actor RemiConnection {
     private var applicationAdmitted = false
     private var relayAdmittedAt: ContinuousClock.Instant?
     private var chatSocketID: UUID?
+    /// One id per admitted socket (M2): set by the socket's first admitted Hello and kept across a
+    /// readiness refresh (another `hello_ack` on the same socket), unlike `chatSocketID`; cleared
+    /// only when the socket is replaced or closed. A takeover result settles only its own socket.
+    private var boardSocketID: UUID?
     private var chatSocketAuthenticated = false
     private var relayChatAcceptanceSessions: Set<Data> = []
     private var relayKillRequests: [String: Data] = [:]
@@ -678,14 +682,17 @@ public actor RemiConnection {
     /// signed direct route: the daemon refuses relay and unauthenticated requests, so the app never
     /// sends one there. Throws without writing when the socket was replaced since `origin` was read.
     func sendSubagentControl(_ request: SubagentControlRequestMessage, origin: UUID) async throws {
-        guard configuration.relayPin == nil, chatSocketAuthenticated, chatOrigin() == origin else {
+        guard configuration.relayPin == nil, signedBoardOrigin() == origin else {
             throw RelayFailure.closed
         }
         try await send(request)
     }
 
-    /// The authenticated socket currently admitted, nil when none is or the socket is unsigned.
-    func signedChatOrigin() -> UUID? { chatSocketAuthenticated ? chatOrigin() : nil }
+    /// The signed, admitted socket's Board id (M2), stable across a readiness refresh; nil when no
+    /// socket is admitted or it is unsigned.
+    func signedBoardOrigin() -> UUID? {
+        applicationAdmitted && chatSocketAuthenticated ? boardSocketID : nil
+    }
 
     func sendKillSession(_ request: KillSessionRequestMessage) async throws {
         guard configuration.relayPin != nil else {
@@ -1547,6 +1554,7 @@ public actor RemiConnection {
             relayKillRequests.removeAll()
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
+            if boardSocketID == nil { boardSocketID = UUID() }
             imageChildHello = message
             transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
@@ -1651,7 +1659,7 @@ public actor RemiConnection {
         case "subagent_control_result":
             let message = try decoder.decode(SubagentControlResultMessage.self, from: data)
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
-            eventHandler(.subagentControlResult(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+            eventHandler(.subagentControlResult(message, chatOrigin: signedBoardOrigin()))
         case "subagent_attention":
             let message = try decoder.decode(SubagentAttentionMessage.self, from: data)
             guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
@@ -1772,6 +1780,7 @@ public actor RemiConnection {
 
     private func retireChatOrigin() {
         chatSocketID = nil
+        boardSocketID = nil
         chatSocketAuthenticated = false
         relayChatAcceptanceSessions.removeAll()
         relayKillRequests.removeAll()

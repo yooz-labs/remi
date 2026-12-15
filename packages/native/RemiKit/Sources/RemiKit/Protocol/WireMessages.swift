@@ -617,6 +617,8 @@ public struct SessionWireState: Decodable, Sendable, Equatable {
     public let startedAt: String
     public let status: String
     public let isActive: Bool
+    /// When the session ended (`Session.endedAt`, optional on the wire); M2 ends its attachment.
+    public let endedAt: String?
 }
 
 public struct SessionUpdateMessage: Decodable, Sendable, Equatable {
