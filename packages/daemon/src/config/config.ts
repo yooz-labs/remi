@@ -234,7 +234,22 @@ export type AgyPermissionCardsMode = 'auto' | 'always' | 'never';
 /** Antigravity (`agy`) harness settings (#1881). */
 export interface AgyConfig {
   readonly permission_cards: AgyPermissionCardsMode;
+  /**
+   * The backend for agy sessions the hub starts (hub create requests and delegated launches).
+   * Only host configuration chooses it; `"pty"` is the default.
+   */
+  readonly hub_backend: AgyHubBackend;
+  /**
+   * The absolute home directory for ACP launches. Absent means ACP is unavailable. Config
+   * validation checks only the path's shape; existence and ownership are checked at launch.
+   */
+  readonly acp_home?: string;
 }
+
+/** The backend for hub-started Antigravity sessions. */
+export type AgyHubBackend = 'pty' | 'acp';
+
+const AGY_KEYS: ReadonlySet<string> = new Set(['permission_cards', 'hub_backend', 'acp_home']);
 
 /** Complete Remi configuration */
 export interface RemiConfig {
@@ -257,7 +272,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
-  agy: { permission_cards: 'auto' },
+  agy: { permission_cards: 'auto', hub_backend: 'pty' },
   awake: {
     level1: true,
     question_hold_minutes: 30,
@@ -369,6 +384,16 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
     return result;
   }
 
+  // acp_home has no default, so the generic merge (default keys only) would drop it.
+  function mergeAgy(
+    defaults: AgyConfig,
+    overrides: Record<string, unknown> | undefined,
+  ): AgyConfig {
+    const merged = mergeSection(defaults, overrides);
+    if (overrides && 'acp_home' in overrides) merged.acp_home = overrides['acp_home'];
+    return merged;
+  }
+
   const rawDaemon = partial['daemon'] as Record<string, unknown> | undefined;
   const mergedDaemon = mergeSection(base.daemon, rawDaemon);
   if (rawDaemon && 'panes' in rawDaemon) {
@@ -383,7 +408,7 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
-    agy: mergeSection(base.agy, partial['agy'] as Record<string, unknown> | undefined),
+    agy: mergeAgy(base.agy, partial['agy'] as Record<string, unknown> | undefined),
     daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
     network: mergeSection(base.network, partial['network'] as Record<string, unknown> | undefined),
@@ -583,15 +608,38 @@ function validateAgyTable(table: unknown, configPath: string): void {
   if (prototype !== Object.prototype && prototype !== null) {
     throw new Error(`Invalid agy in ${configPath}: expected a table with permission_cards`);
   }
-  const unknown = Object.keys(table).filter((key) => key !== 'permission_cards');
+  const unknown = Object.keys(table).filter((key) => !AGY_KEYS.has(key));
   if (unknown.length > 0) {
     throw new Error(`Invalid agy in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
   }
-  const value = (table as Record<string, unknown>)['permission_cards'];
+  const record = table as Record<string, unknown>;
+  const value = record['permission_cards'];
   if (value !== undefined && value !== 'auto' && value !== 'always' && value !== 'never') {
     throw new Error(
       `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
     );
+  }
+  if (record['hub_backend'] !== undefined) assertAgyHubBackend(record['hub_backend'], configPath);
+  if ('acp_home' in record) assertAgyAcpHome(record['acp_home'], configPath);
+}
+
+function assertAgyHubBackend(value: unknown, configPath: string): void {
+  if (value !== 'pty' && value !== 'acp') {
+    throw new Error(`Invalid agy.hub_backend in ${configPath}: expected "pty" or "acp"`);
+  }
+}
+
+/** Shape only: no filesystem access here; the launch checks existence and ownership. */
+function assertAgyAcpHome(value: unknown, configPath: string): void {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.includes('\0') ||
+    value.startsWith('~') ||
+    !path.isAbsolute(value) ||
+    path.resolve(value) !== value
+  ) {
+    throw new Error(`Invalid agy.acp_home in ${configPath}: expected an absolute path`);
   }
 }
 
@@ -603,6 +651,8 @@ function validateAgy(cfg: AgyConfig, configPath: string): void {
       `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
     );
   }
+  assertAgyHubBackend(cfg.hub_backend, configPath);
+  if (cfg.acp_home !== undefined) assertAgyAcpHome(cfg.acp_home, configPath);
 }
 
 /** #873: only exact enum values may reach the authentication decision. */
@@ -975,6 +1025,11 @@ default = "${DEFAULT_CONFIG.harness.default}"
 # terminals without an explicit --mode; holds only run_command for --mode accept-edits;
 # and holds write/command tools in headless sessions or explicit --mode plan / default.
 permission_cards = "${DEFAULT_CONFIG.agy.permission_cards}"
+# Backend for agy sessions the hub starts (hub create requests and delegated launches):
+# "pty" | "acp". Only this host setting chooses it; "acp" also needs acp_home.
+hub_backend = "${DEFAULT_CONFIG.agy.hub_backend}"
+# Absolute home directory for ACP launches. No default: unset means ACP is unavailable.
+# acp_home = "/absolute/path"
 
 [awake]
 # Hold only against idle system sleep while a session has real work; macOS only.
@@ -1129,6 +1184,10 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[agy]');
   lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
+  lines.push(`  hub_backend = "${config.agy.hub_backend}"`);
+  lines.push(
+    `  acp_home = ${config.agy.acp_home === undefined ? '(not set)' : `"${config.agy.acp_home}"`}`,
+  );
   lines.push('');
   lines.push('[awake]');
   lines.push(`  level1 = ${config.awake.level1}`);
