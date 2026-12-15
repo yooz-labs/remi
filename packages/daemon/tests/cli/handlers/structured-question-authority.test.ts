@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type ChatSubmitResult,
   type UUID,
   createAuthResponse,
   createHello,
@@ -24,7 +25,7 @@ import { createInputHandlers } from '../../../src/cli/handlers/input-events';
 import { StructuredChatService } from '../../../src/cli/handlers/structured-chat-events';
 import { CodexHarness } from '../../../src/harness/codex/codex';
 import { AnswerDeliveryUncertainError } from '../../../src/harness/decision';
-import type { RegisteredHarnessSession } from '../../../src/harness/types';
+import type { HarnessStructuredChat, RegisteredHarnessSession } from '../../../src/harness/types';
 import { SessionBindingStore } from '../../../src/session/session-binding-store';
 import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file';
@@ -185,6 +186,51 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
     expect(service.decisionCommit(id, sessionId)).toBeNull();
     current = registered;
     expect(service.decisionCommit(id, sessionId)).not.toBeNull();
+
+    // A3a review, the send path: a chat submit through handle() and the real writer. The launch
+    // is replaced at the writer's final send, after admission and every guard passed, so only
+    // the service's commit callback stands between the writer and turn/start.
+    const realChat = registered.structuredChat;
+    if (!realChat) throw new Error('Missing owned structured writer');
+    let sendsOffered = 0;
+    const atSend: HarnessStructuredChat = {
+      context: () => realChat.context(),
+      submit: (request, guard, commit) =>
+        realChat.submit(request, guard, (send) => {
+          sendsOffered++;
+          current = {
+            ...current,
+            runtime: {
+              isRunning: true,
+              childPid: registered.runtime.childPid,
+              close: async () => {},
+            },
+          };
+          return commit(send);
+        }),
+    };
+    current = { ...registered, structuredChat: atSend };
+    server.onRequest('thread/read', () => ({
+      thread: { id: threadId, ephemeral: false, parentThreadId: null, status: { type: 'idle' } },
+    }));
+    const delivered: ChatSubmitResult[] = [];
+    await service.handle(
+      id,
+      {
+        type: 'chat_submit_request',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        seq: 1,
+        binding: { harness: 'codex', harnessSessionId: threadId },
+        content: 'sent after the launch was replaced',
+      },
+      (result) => delivered.push(result),
+    );
+    expect(sendsOffered).toBe(1);
+    expect(server.received.some((row) => row.frame['method'] === 'turn/start')).toBe(false);
+    expect(delivered.map((result) => result.outcome)).toEqual(['refused']);
+    current = registered;
 
     const revoked = service.decisionCommit(id, sessionId);
     trust.removeAuthorizedKey(device.fingerprint);
