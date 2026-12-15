@@ -13,7 +13,8 @@
  * (`user_input_result`, `accepted`) only after agy settled that exact prompt with a stop reason,
  * and only to the connection that sent it. A refusal says why and writes nothing. An uncertain
  * outcome reports nothing (unconfirmed, never delivered) and the writer is fenced. A repeated
- * message id on the same runtime is never written twice.
+ * message id on the same runtime is never written twice: written ids are remembered for the
+ * runtime's whole life (never evicted), and forgotten only when a new runtime replaces it.
  */
 
 import {
@@ -45,7 +46,6 @@ import type { SendToConnection } from './trivial-events';
 
 /** The longest chat text sent as one prompt. */
 export const ACP_CHAT_MAX_BYTES = 64 * 1024;
-const REMEMBERED_MESSAGES = 512;
 
 export const ACP_REFUSAL_MESSAGES: Readonly<Record<PromptWriterRefusal | 'route', string>> = {
   busy: 'Antigravity is still working on the last message; wait for it to finish (or cancel it), then send again.',
@@ -113,7 +113,9 @@ function same(a: Authority, b: Authority | null): boolean {
 }
 
 export class AcpChatIngress {
+  /** Message ids written on `rememberedIncarnation`, never evicted while it lives. */
   private readonly remembered = new Map<string, Remembered>();
+  private rememberedIncarnation: string | null = null;
 
   constructor(private readonly deps: AcpIngressDeps) {}
 
@@ -158,7 +160,9 @@ export class AcpChatIngress {
       !attachment ||
       !writer ||
       incarnation === null ||
-      !binding
+      !binding ||
+      // The durable binding must be the very ACP session the writer sends to.
+      writer.boundSessionId() !== binding
     ) {
       return null;
     }
@@ -260,6 +264,11 @@ export class AcpChatIngress {
       this.refuse(connectionId, sessionId, messageId, 'unavailable');
       return;
     }
+    // A new runtime (a fresh incarnation) can never see the old one's ids again; drop them.
+    if (this.rememberedIncarnation !== original.incarnation) {
+      this.remembered.clear();
+      this.rememberedIncarnation = original.incarnation;
+    }
     const key = messageId === undefined ? undefined : `${original.incarnation}\u0000${messageId}`;
     if (key !== undefined) {
       const seen = this.remembered.get(key);
@@ -359,12 +368,8 @@ export class AcpChatIngress {
     }
   }
 
+  /** The replay fence: kept for the runtime's lifetime, so an old id is never written again. */
   private remember(key: string, value: Remembered): void {
     this.remembered.set(key, value);
-    while (this.remembered.size > REMEMBERED_MESSAGES) {
-      const oldest = this.remembered.keys().next().value;
-      if (oldest === undefined) break;
-      this.remembered.delete(oldest);
-    }
   }
 }

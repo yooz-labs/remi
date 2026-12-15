@@ -316,7 +316,7 @@ describe('agy ACP daemon ingress (A3b)', () => {
     expect(sentFor(id).filter((m) => m.type === 'user_input_result')).toHaveLength(2);
   });
 
-  test('an ineligible route is refused with zero frames; agy errors are reported, never delivered', async () => {
+  test('an ineligible route is refused with zero frames', async () => {
     const before = prompts().length;
     const stranger = generateId();
     const routed = generateId();
@@ -333,20 +333,42 @@ describe('agy ACP daemon ingress (A3b)', () => {
       ACP_REFUSAL_MESSAGES.unavailable,
     ]);
     expect(prompts().length).toBe(before);
-
-    const rejected = await chat('ERROR');
-    expect(
-      sentFor(rejected).map((m) => [
-        (m as { code?: string }).code,
-        (m as { message?: string }).message,
-      ]),
-    ).toEqual([['INPUT_NOT_DELIVERED', ACP_REJECTED_MESSAGE]]);
-    // A repeat of the rejected id is never written again, and gets no second reply.
-    await chat('ERROR', rejected);
-    expect(prompts().filter((p) => p === 'ERROR')).toHaveLength(1);
-    expect(sentFor(rejected)).toHaveLength(1);
-    expect(registered.promptWriter?.readiness()).toBe('ready');
   });
+
+  test('a durable binding that is not the writer’s ACP session refuses chat and answers with zero frames', async () => {
+    const bound = registered.promptWriter?.boundSessionId() as string;
+    expect(bindings.getIdentity(sessionId)?.harnessSessionId).toBe(bound);
+    const before = prompts().length;
+    bindings.updateHarnessIdentity(sessionId, 'agy', 'another-acp-session');
+    try {
+      const id = await chat('to the wrong session');
+      expect(sentFor(id).map((m) => (m as { message?: string }).message)).toEqual([
+        ACP_REFUSAL_MESSAGES.unavailable,
+      ]);
+      expect(ingress.decisionCommit(connectionId, sessionId)).toBeNull();
+      expect(prompts().length).toBe(before);
+    } finally {
+      bindings.updateHarnessIdentity(sessionId, 'agy', bound);
+    }
+    // A commit captured while the binding matched is refused once it no longer does.
+    const commit = ingress.decisionCommit(connectionId, sessionId);
+    expect(commit).not.toBeNull();
+    bindings.updateHarnessIdentity(sessionId, 'agy', 'another-acp-session');
+    try {
+      expect(commit?.(() => 'effect')).toEqual({ kind: 'refused' });
+    } finally {
+      bindings.updateHarnessIdentity(sessionId, 'agy', bound);
+    }
+    const ok = await chat('back to the bound session');
+    expect(sentFor(ok).map((m) => m.type)).toEqual(['user_input_result']);
+  });
+
+  test('an old message id is never written again, even after more than 512 newer messages', async () => {
+    const first = await chat('the first of many');
+    for (let i = 0; i < 520; i++) await chat(`filler ${i}`);
+    await chat('the first of many', first);
+    expect(prompts().filter((p) => p === 'the first of many')).toHaveLength(1);
+  }, 60_000);
 
   test('busy refuses with zero second frames; a bare Escape cancels, then a follow-up is delivered', async () => {
     const before = prompts().length;
@@ -441,6 +463,27 @@ describe('agy ACP daemon ingress (A3b)', () => {
     expect(prompts().slice(before)).toEqual(['Beta']);
   });
 
+  test('a card answer is delivered only after its own prompt settled, not when it was written', async () => {
+    const asked = cards.length;
+    await chat('ASK');
+    await pollUntil(() => cards.length === asked + 1, 5000, 'question card');
+    const card = cards[asked] as { id: UUID };
+    const before = prompts().length;
+    let delivered: string | null = null;
+    const answer = handlers.onAnswer(connectionId, sessionId, card.id, 'ANSWER_SLOW').then((o) => {
+      delivered = o;
+      return o;
+    });
+    await pollUntil(() => prompts().length === before + 1, 5000, 'the answer frame');
+    // agy completed the question at once; its prompt settles 300 ms later.
+    await Bun.sleep(150);
+    expect(delivered).toBeNull();
+    expect(registered.promptWriter?.readiness()).toBe('busy');
+    expect(await answer).toBe('delivered');
+    expect(registered.promptWriter?.readiness()).toBe('ready');
+    expect(prompts().slice(before)).toEqual(['ANSWER_SLOW']);
+  });
+
   test('a workspace hook before the next send is refused with zero frames', async () => {
     const before = prompts().length;
     mkdirSync(join(workspace, '.agents'));
@@ -457,12 +500,31 @@ describe('agy ACP daemon ingress (A3b)', () => {
     }
   });
 
+  test('an agy error is reported, never delivered, and fences the writer', async () => {
+    const rejected = await chat('ERROR');
+    expect(
+      sentFor(rejected).map((m) => [
+        (m as { code?: string }).code,
+        (m as { message?: string }).message,
+      ]),
+    ).toEqual([['INPUT_NOT_DELIVERED', ACP_REJECTED_MESSAGE]]);
+    // Part of the turn may have run: nothing more is written on this runtime.
+    expect(registered.promptWriter?.retired()).toBe(true);
+    expect(registered.promptWriter?.readiness()).toBe('unavailable');
+    const after = await chat('after the error');
+    expect(sentFor(after).map((m) => (m as { code?: string }).code)).toEqual([
+      'INPUT_NOT_DELIVERED',
+    ]);
+    expect(prompts().filter((p) => p === 'ERROR')).toHaveLength(1);
+    expect(prompts()).not.toContain('after the error');
+  });
+
   test('history is the session’s own, and Stop ends the process with no leaked worker', async () => {
     const lines: string[] = [];
     await registered.chat?.readHistory((m) => lines.push(`${m.role}:${m.content}`));
     expect(lines.slice(0, 2)).toEqual(['user:hello', 'assistant:ECHO: hello']);
     const pid = registered.runtime.childPid as number;
-    expect(registered.promptWriter?.retired()).toBe(false);
+    expect(registered.runtime.isRunning).toBe(true);
     await registered.runtime.close();
     // A retired writer no longer advertises chat (cli.ts reads this for acceptsTypedChat).
     expect(registered.promptWriter?.retired()).toBe(true);
