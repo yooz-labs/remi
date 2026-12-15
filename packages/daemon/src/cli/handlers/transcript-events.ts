@@ -64,9 +64,9 @@ export interface TranscriptHandlerDeps {
    */
   chatFor?: (remiSessionId: UUID) => HarnessChat | undefined;
   /**
-   * M2: rows remi itself keeps for a session (a delegated worker's agent submission rows), sent
-   * after the history and counted with it, for a requester that asked for them. Same entry ids as
-   * when they were first sent, so a client shows each once.
+   * M2: rows remi itself keeps for a session (a delegated worker's agent submission rows), merged
+   * into the history by creation time and counted with it, for a requester that asked for them.
+   * Same entry ids as when they were first sent, so a client shows each once.
    */
   extraRows?: (connectionId: UUID, sessionId: string) => readonly TranscriptContentMessage[];
   send: SendToConnection;
@@ -97,13 +97,43 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
     send,
   } = deps;
 
-  /** Send the kept extra rows for this load; returns how many went. */
-  function sendExtraRows(connectionId: UUID, sessionId: string): number {
+  /**
+   * The kept extra rows of one load, merged into its history by creation time (M2): each row goes
+   * out just before the first history entry created at or after it, the rest after the history.
+   * A client keeps the replay's order, so appending them all would move an old parent instruction
+   * after the reply it triggered. An entry without a readable time releases nothing, and a row
+   * without one goes after the history. Rows keep the entry ids they were first sent with, and
+   * `sent` counts only the rows whose send went through.
+   */
+  function extraRowMerger(connectionId: UUID, sessionId: string) {
+    const createdAt = (row: TranscriptContentMessage): number => Date.parse(row.message.createdAt);
+    const order = (row: TranscriptContentMessage): number => {
+      const at = createdAt(row);
+      return Number.isFinite(at) ? at : Number.POSITIVE_INFINITY;
+    };
+    const rows = [...(deps.extraRows?.(connectionId, sessionId) ?? [])].sort(
+      (a, b) => order(a) - order(b),
+    );
     let sent = 0;
-    for (const row of deps.extraRows?.(connectionId, sessionId) ?? []) {
-      if (send(connectionId, row)) sent++;
-    }
-    return sent;
+    const release = (until: number): void => {
+      while (rows.length > 0) {
+        const at = createdAt(rows[0] as TranscriptContentMessage);
+        if (until !== Number.POSITIVE_INFINITY && !(at <= until)) return;
+        if (send(connectionId, rows.shift() as TranscriptContentMessage)) sent++;
+      }
+    };
+    return {
+      /** Release the rows created no later than `entry`, before it is sent. */
+      before(entry: TranscriptContentMessage): void {
+        const at = createdAt(entry);
+        if (Number.isFinite(at)) release(at);
+      },
+      /** Release the rest; returns how many rows went in all. */
+      finish(): number {
+        release(Number.POSITIVE_INFINITY);
+        return sent;
+      },
+    };
   }
 
   function notFound(connectionId: UUID, sessionId: string): void {
@@ -132,13 +162,15 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
     sessionId: string,
     requestId: UUID,
   ): void {
+    const extras = extraRowMerger(connectionId, sessionId);
     void (async () => {
       const count = await chat.readHistory((message) => {
+        extras.before(message);
         // A send that is refused means the requester's connection is gone: the read stops here,
         // so no page more is asked for on its behalf.
         if (!send(connectionId, message)) throw new RequesterGone();
       });
-      const extra = sendExtraRows(connectionId, sessionId);
+      const extra = extras.finish();
       log(`Chat history load complete for ${sessionId}: ${count} messages`);
       send(connectionId, createTranscriptLoadComplete(sessionId, count + extra, requestId));
     })().catch((error: unknown) => {
@@ -288,9 +320,11 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
       // Build a temporary MessageAPI + bridge to parse each entry and stream it.
       const messageApi = new MessageAPI({ sessionId: sessionId as UUID });
       let messageCount = 0;
+      const extras = extraRowMerger(connectionId, sessionId);
 
       const bridge = new TranscriptMessageBridge({ sessionId: sessionId as UUID }, messageApi, {
         onTranscriptContent: (message) => {
+          extras.before(message);
           messageCount++;
           send(connectionId, message);
         },
@@ -320,7 +354,7 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
         .then(() => {
           // Stop immediately since we only wanted existing entries.
           watcher.stop();
-          messageCount += sendExtraRows(connectionId, sessionId);
+          messageCount += extras.finish();
           log(`Transcript load complete for ${sessionId}: ${messageCount} messages`);
           send(connectionId, createTranscriptLoadComplete(sessionId, messageCount, requestId));
         })

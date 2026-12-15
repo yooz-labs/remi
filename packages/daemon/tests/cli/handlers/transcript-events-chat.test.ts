@@ -157,38 +157,110 @@ describe('transcript load through a harness chat (chatFor)', () => {
     });
   });
 
-  test('M2: kept agent rows follow the history, counted, only for the requester they are for', async () => {
-    const agentRow = createTranscriptContent(
+  const at = (seconds: number): string =>
+    new Date(Date.UTC(2026, 11, 15, 12, 0, seconds)).toISOString();
+  const entryAt = (
+    entryUuid: string,
+    text: string,
+    createdAt: string,
+    role: 'user' | 'assistant' = 'assistant',
+  ): TranscriptContentMessage =>
+    createTranscriptContent(
       CODEX_SESSION,
-      'remi-agent-1',
+      entryUuid,
+      role,
+      text,
+      { ...structuredFor(CODEX_SESSION, text), createdAt },
+      false,
+    );
+  const agentRowAt = (entryUuid: string, text: string, createdAt: string) =>
+    createTranscriptContent(
+      CODEX_SESSION,
+      entryUuid,
       'user',
-      'from the parent',
-      { ...structuredFor(CODEX_SESSION, 'from the parent'), sender: 'user' },
+      text,
+      { ...structuredFor(CODEX_SESSION, text), sender: 'user', createdAt },
       false,
       { sender: 'agent' },
     );
-    const extra = (connectionId: UUID) => (connectionId === CID ? [agentRow] : []);
+  const loaded = (): string[] =>
+    sendCalls
+      .filter((c) => c.message.type === 'transcript_content')
+      .map((c) => (c.message as TranscriptContentMessage).entryUuid);
+
+  test('M2: kept agent rows are merged into the history by time, counted, only for their requester', async () => {
+    const instruction = agentRowAt('remi-agent-1', 'from the parent', at(2));
+    const late = agentRowAt('remi-agent-2', 'after the history', at(9));
+    // Kept in arrival order; the merge must not depend on it.
+    const extra = (connectionId: UUID) => (connectionId === CID ? [late, instruction] : []);
     const chat: HarnessChat = {
       readHistory: async (emit) => {
-        emit(entry(CODEX_SESSION, 'e1', 'first'));
-        return 1;
+        emit(entryAt('e1', 'before', at(1)));
+        emit(entryAt('e2', 'the reply it triggered', at(3)));
+        emit(entryAt('e3', 'newer still', at(4)));
+        return 3;
       },
     };
     make(() => chat, extra).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
     await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
-    expect(types()).toEqual([
-      'transcript_content',
-      'transcript_content',
-      'transcript_load_complete',
-    ]);
-    expect((sendCalls[1]?.message as TranscriptContentMessage).sender).toBe('agent');
-    expect(sendCalls[2]?.message).toMatchObject({ messageCount: 2 });
+    // The parent's instruction stays before the reply it triggered; the newest row stays last.
+    expect(loaded()).toEqual(['e1', 'remi-agent-1', 'e2', 'e3', 'remi-agent-2']);
+    expect(types().at(-1)).toBe('transcript_load_complete');
+    expect(sendCalls.at(-1)?.message).toMatchObject({ messageCount: 5 });
 
     sendCalls = [];
     make(() => chat, extra).onTranscriptLoadRequest(OTHER_CID, CODEX_SESSION, REQ);
     await waitFor(() => types().includes('transcript_load_complete'), 'the second load');
-    expect(types()).toEqual(['transcript_content', 'transcript_load_complete']);
-    expect(sendCalls[1]?.message).toMatchObject({ messageCount: 1 });
+    expect(loaded()).toEqual(['e1', 'e2', 'e3']);
+    expect(sendCalls.at(-1)?.message).toMatchObject({ messageCount: 3 });
+  });
+
+  test('M2: a history entry without a readable time releases no kept row early', async () => {
+    const instruction = agentRowAt('remi-agent-1', 'from the parent', at(5));
+    const chat: HarnessChat = {
+      readHistory: async (emit) => {
+        emit(entryAt('e1', 'no time', 'not a time'));
+        emit(entryAt('e2', 'later', at(6)));
+        return 2;
+      },
+    };
+    make(
+      () => chat,
+      () => [instruction],
+    ).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
+    await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
+    expect(loaded()).toEqual(['e1', 'remi-agent-1', 'e2']);
+  });
+
+  test('M2: a Claude transcript file load merges kept agent rows by time too', async () => {
+    const projectDir = path.join(projectsDir, '-Users-test-project');
+    fs.mkdirSync(projectDir, { recursive: true });
+    const line = (uuid: string, type: 'user' | 'assistant', text: string, timestamp: string) =>
+      JSON.stringify({
+        type,
+        uuid,
+        sessionId: CODEX_SESSION,
+        cwd: '/Users/test/project',
+        timestamp,
+        message:
+          type === 'user'
+            ? { role: 'user', content: text }
+            : { role: 'assistant', content: [{ type: 'text', text }] },
+      });
+    fs.writeFileSync(
+      path.join(projectDir, `${CODEX_SESSION}.jsonl`),
+      `${[
+        line('u1', 'user', 'first question', at(1)),
+        line('a1', 'assistant', 'the reply it triggered', at(3)),
+      ].join('\n')}\n`,
+    );
+    const instruction = agentRowAt('remi-agent-1', 'from the parent', at(2));
+    make(undefined, () => [instruction]).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
+    await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
+    const order = loaded();
+    expect(order.indexOf('remi-agent-1')).toBeGreaterThan(-1);
+    expect(order.indexOf('remi-agent-1')).toBeLessThan(order.lastIndexOf('a1'));
+    expect(order.indexOf('remi-agent-1')).toBeGreaterThan(order.indexOf('u1'));
   });
 
   test('an empty history completes the load with a count of zero', async () => {
