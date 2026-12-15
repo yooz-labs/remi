@@ -39,7 +39,9 @@ if (mode === 'silent') {
       log: () => {},
     });
     if (!(await session.bind())) process.exit(4);
-    fs.writeFileSync(`${incarnationFile}.hostArgs`, JSON.stringify(launch.hostArgs));
+    // Written whole, then renamed, so a reader never sees a partial file.
+    fs.writeFileSync(`${incarnationFile}.hostArgs.tmp`, JSON.stringify(launch.hostArgs));
+    fs.renameSync(`${incarnationFile}.hostArgs.tmp`, `${incarnationFile}.hostArgs`);
     setInterval(() => session.noteIncarnation(), 50);
   }
 }
