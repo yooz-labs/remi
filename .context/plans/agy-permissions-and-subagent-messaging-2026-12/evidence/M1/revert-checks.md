@@ -66,3 +66,29 @@ Each fix's guard was disabled alone (one source edit), the named test was run wi
 | Closed records dropped | never dropping a closed worker's record | `subagent-hub.test.ts`: closed records are dropped |
 
 The fixture's atomic `hostArgs` write (round 1, tests review) fixes a read of a half-written file; that race was not reproduced on demand, so it has no revert check.
+
+## Round 2 (ADV-M1) fixes
+
+Run on 2026-12-15 at `9a3b5881` with Bun 1.4.5, `TMPDIR=/Volumes/S1/tmp/remi-m1/t`.
+Each guard was disabled alone (one source edit), the named test was run with `-t` (the integration row ran its whole file), and the source was restored; every row failed exactly the named test.
+
+| ADV-M1 item | Guard | Disabled by | Failing test |
+| --- | --- | --- | --- |
+| 1 | Every Claude worker `allow` rule refuses, even one the parent shares | dropping `c.allow.size > 0` in `policyRefusal` | `delegation-posture.test.ts`: a Claude worker has no grant |
+| 1 | Extra directories refuse a worker | dropping `c.directories.size > 0` | same |
+| 1 | A parent sandbox block refuses | dropping `p.sandbox !== ''` | same |
+| 1 | Directory-dependent `ask`/`deny` rules refuse | `scopedRule` never matching | `delegation-posture.test.ts`: none depends on its directory |
+| 1 | Unverified Claude sources refuse a worker | ignoring `claudeWorkerSourcesRefusal` | `delegation-posture.test.ts`: hooks, environment overrides, MCP ... refuse a worker |
+| 1 | Unverified Codex sources refuse a worker | ignoring `codexWorkerSourcesRefusal` | `delegation-posture.test.ts`: a Codex worker refuses hooks ... |
+| 1 | The made worktree is rechecked before a port | ignoring the hub's drift check | `interactive-subagents.test.ts`: a made worktree that differs from its commit is refused before a port |
+| 1 | The worker daemon checks its actual sources against the hub's digest | ignoring the digest comparison in `verifyWorkerLaunch` | `delegated-session.test.ts`: remi's own hooks pass; anything added since the hub's check refuses the harness |
+| 1 | A worker daemon's refusal reaches the parent as `posture` | `ChildChannel` ignoring the `refused` frame | `subagent-hub.test.ts`: a worker daemon's refusal of its own launch reaches the parent as posture |
+| 2 | Revocation joins every tracked worker's fence and counts `unconfirmed` | joining only workers not yet closed (the round-1 code) | `subagent-hub.test.ts`: a revocation joins a concurrent close_agent's fence and counts the unconfirmed |
+| 3 | Authority rechecked right before the worktree claim | `makeChildWorktree` skipping `recheck` | `child-checkout.test.ts`: the recheck runs after the read-only steps, right before the claim |
+| 3 | Authority rechecked inside the spawn, before `spawn()` | `spawnRemiDaemon` skipping `beforeSpawn` | `delegated-spawn-boundary.test.ts`: a refused last check spawns nothing |
+| 4 | Claimed status generation checked at the Enter | checking it at the text only (the round-1 code) | `session-inbox.test.ts`: a status between the text and its Enter refuses the Enter and fences agent input |
+| 5 | Same attachment token at both chat writes | dropping the token comparison | `input-events.test.ts`: the attachment is captured before the message waits; an attachment that changes after the text (2 tests) |
+| 7 | An in-flight initial task settles on its own | closure marking it `closed` and the loop returning on it (the round-1 code, both halves) | `subagent-hub.test.ts`: an initial task on its way when the worker closes keeps its accepted outcome |
+
+Item 7 has two halves: the fence no longer marks an in-flight task `closed`, and the delivery loop records the send's own outcome. Either alone is backed by the other in this test (reverting only the fence half passed), so both were reverted together.
+Item 6 is documentation of a known limit (the Codex idle race), with no guard to revert.
