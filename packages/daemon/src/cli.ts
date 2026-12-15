@@ -275,6 +275,7 @@ import { HarnessRegistry } from './harness/registry.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
 import type { LaunchFrame } from './mcp/child-channel.ts';
+import { readChildCheckout } from './mcp/child-checkout.ts';
 import {
   ClaudeInboxWriter,
   ClaudeInputView,
@@ -362,8 +363,8 @@ import { FileDownloadSessionHost, launchDownloadRoots } from './tunnel/file-down
 import { ImageInsertionCoordinator } from './tunnel/image-insertion-coordinator.ts';
 import { ImageStagingService } from './tunnel/image-staging-service.ts';
 import { WorkspaceCache } from './workspace/describe.ts';
+import { findGit, resolveRepository as resolveGitRepository } from './workspace/git.ts';
 import { RecentRepositoryStore } from './workspace/recent-store.ts';
-import { prepareWorkspace } from './workspace/worktree.ts';
 
 // ---------------------------------------------------------------------------
 // Logging: In wrapper mode, all daemon logs go to ~/.remi/remi.log
@@ -1706,22 +1707,36 @@ const subagentViews = new SubagentViewRegistry();
 // for an older session still resolves after the liveness store has dropped it.
 // The binding store mirrors every preAssign/update write into it.
 const transcriptIndex = new TranscriptIndex();
+// Interactive subagents (M1): this daemon's delegation, when the hub launched it as a delegating
+// parent or a delegated worker (`--internal-delegation`). Null for every other session and the hub.
+let delegatedSession: DelegatedSession | null = null;
+let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
+/** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
+let delegatedInputView: ClaudeInputView | null = null;
+const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
 const bindingStore = new SessionBindingStore(
   sessionStore,
   transcriptIndex,
-  (daemonTls || relayWanted) && authEnabled && !serveMode
+  // M1: a delegated daemon learns of a rotation at the commit itself, not on its next poll, so a
+  // parent's authority ends before anything can act on the new runtime.
+  bindingObserversWanted || parsedArgs.internalDelegation
     ? {
         beforeWrite: (id) => {
+          if (!bindingObserversWanted) return;
           browserSessionHost?.beforeBindingWrite(id);
           fileDownloadSessionHost?.beforeBindingWrite(id);
           terminalViewService.current?.forgetSession(id);
         },
         afterCommit: (id, expected, mirrorVerified) => {
+          delegatedSession?.noteIncarnation();
+          if (!bindingObserversWanted) return;
           browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
           fileDownloadSessionHost?.afterClaudeCommit(id, expected, mirrorVerified);
           if (terminalViewEnabled && expected && mirrorVerified) scheduleTerminalReadiness(id);
         },
         afterHarnessIdentityCommit: (id, harness, expected, committed) => {
+          delegatedSession?.noteIncarnation();
+          if (!bindingObserversWanted) return;
           fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed);
           if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
         },
@@ -2114,12 +2129,6 @@ const turnTimer = new TurnTimer();
  * change while the daemon runs is seen. `onTurnStop` below is Claude's way in; the Codex harness
  * is handed the same sink and calls it from its `turn/completed` frames.
  */
-// Interactive subagents (M1): this daemon's delegation, when the hub launched it as a delegating
-// parent or a delegated worker (`--internal-delegation`). Null for every other session and the hub.
-let delegatedSession: DelegatedSession | null = null;
-let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
-/** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
-let delegatedInputView: ClaudeInputView | null = null;
 
 const turnEventSink = createTurnEventSink({
   // A delegated worker's parent reads how its turns end; only that push is suppressed (M1).
@@ -2413,7 +2422,7 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     } else if (harnessId === 'codex') {
       writer = new CodexInboxWriter({
         sessionId,
-        writer: () => harnessSessions.get(sessionId)?.structuredChat,
+        writer: () => harnessSessions.get(sessionId)?.agentChat,
         threadId: () => bindingStore.getIdentity(sessionId)?.harnessSessionId ?? undefined,
         running: () => harnessSessions.get(sessionId)?.pty.isRunning === true,
       });
@@ -2431,7 +2440,9 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
   });
   delegatedSession = session;
   if (!(await session.bind())) return false;
-  // A runtime change (a new Claude session id, a new Codex thread) ends the delegation.
+  // A runtime change (a new Claude session id, a new Codex thread) ends the delegation. The
+  // binding store's commit observers report it at once; this poll is the backstop for a change
+  // no commit announces (a harness process replaced in place).
   const watch = setInterval(() => {
     if (!session.active) {
       clearInterval(watch);
@@ -3614,6 +3625,7 @@ const subagentHub: SubagentHub | null = serveMode
       startDelegated: async (directory, extra, launch) => {
         const outcome = await createSessionHandlers_.startSession(directory, extra, undefined, {
           onSpawn: launch.onSpawn,
+          ...(launch.beforeEffect !== undefined && { beforeEffect: launch.beforeEffect }),
         });
         return outcome.ok
           ? {
@@ -3642,13 +3654,27 @@ const subagentHub: SubagentHub | null = serveMode
         process.env['CODEX_HOME']
           ? path.resolve(process.env['CODEX_HOME'])
           : path.join(os.homedir(), '.codex'),
-      codexParents: process.env['REMI_SUBAGENTS_CODEX_PARENT'] === 'verified',
-      resolveRepository: async (directory) => {
-        const prepared = await prepareWorkspace({ repository: directory });
-        return prepared.ok
-          ? { ok: true, repository: prepared.workspace.repository }
-          : { ok: false, error: prepared.error };
+      ordinaryCodexHomes: () => {
+        if ('error' in remiConfig.profiles) return null;
+        const homes = [path.join(os.homedir(), '.codex')];
+        if (process.env['CODEX_HOME']) homes.push(path.resolve(process.env['CODEX_HOME']));
+        for (const profile of Object.values(remiConfig.profiles.entries)) {
+          if (profile.codex) homes.push(profile.codex.dir);
+        }
+        return homes;
       },
+      // Codex parents stay disabled in this build: native fork, resume and thread rotation have
+      // not qualified on a dedicated home yet (M1 evidence), so no verified home is passed.
+      codexParentHome: undefined,
+      resolveRepository: async (directory) => {
+        const git = findGit();
+        if (git === null) return { ok: false, error: 'git is not available on this machine' };
+        const found = await resolveGitRepository(git, directory, Date.now() + 60_000);
+        return found.kind === 'repository' && !found.mainIsBare
+          ? { ok: true, repository: found.repository, top: found.top }
+          : { ok: false, error: 'the directory is not in a checkout of a git repository' };
+      },
+      childCheckout: (repository) => readChildCheckout(repository),
       log,
     })
   : null;

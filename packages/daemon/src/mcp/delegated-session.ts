@@ -65,16 +65,25 @@ export function awaitLaunchFrame(port: IpcPort, timeoutMs: number): Promise<Laun
       resolve(frame);
     };
     const onMessage = (message: unknown): void => {
+      if (!isObject(message) || message['t'] !== 'launch' || message['v'] !== 1) {
+        finish(null);
+        return;
+      }
+      const { nonce, role, hostArgs, codexHome } = message;
       if (
-        isObject(message) &&
-        message['t'] === 'launch' &&
-        message['v'] === 1 &&
-        typeof message['nonce'] === 'string' &&
-        (message['role'] === 'parent' || message['role'] === 'child') &&
-        isStringArray(message['hostArgs']) &&
-        (message['codexHome'] === undefined || typeof message['codexHome'] === 'string')
+        typeof nonce === 'string' &&
+        (role === 'parent' || role === 'child') &&
+        isStringArray(hostArgs) &&
+        (codexHome === undefined || typeof codexHome === 'string')
       ) {
-        finish(message as unknown as LaunchFrame);
+        finish({
+          t: 'launch',
+          v: 1,
+          nonce,
+          role,
+          hostArgs,
+          ...(codexHome !== undefined && { codexHome }),
+        });
       } else {
         finish(null);
       }
@@ -111,25 +120,26 @@ export class DelegatedSession {
   private state: 'binding' | 'bound' | 'closed' = 'binding';
   private boundIncarnation: string | null = null;
   private lastStatus: string | null = null;
-  private readonly waits = new Set<AbortController>();
+  private fenced: Promise<void> = Promise.resolve();
+  /** Pending mailbox waits by the hub's wait id, so the hub can cancel one it no longer needs. */
+  private readonly waits = new Map<string, AbortController>();
   private readonly onMessage = (message: unknown): void => {
     void this.receive(message);
   };
 
   constructor(private readonly deps: DelegatedSessionDeps) {
     this.role = deps.launch.role;
-    if (this.role === 'child' && deps.writer) {
-      this.mailbox = new SessionMailbox();
-      const mailbox = this.mailbox;
-      this.inbox = new SessionInbox(deps.writer, {
-        onAccepted: (sender, text) => mailbox.append({ kind: 'input', sender: sender.kind, text }),
-        onLatchChange: (active) =>
-          mailbox.append({ kind: 'status', status: active ? 'human_active' : 'agent_allowed' }),
-      });
-    } else {
-      this.inbox = null;
-      this.mailbox = null;
-    }
+    const mailbox = this.role === 'child' ? new SessionMailbox() : null;
+    this.mailbox = mailbox;
+    this.inbox =
+      mailbox && deps.writer
+        ? new SessionInbox(deps.writer, {
+            onAccepted: (sender, text) =>
+              mailbox.append({ kind: 'input', sender: sender.kind, text }),
+            onLatchChange: (active) =>
+              mailbox.append({ kind: 'status', status: active ? 'human_active' : 'agent_allowed' }),
+          })
+        : null;
     deps.port.once('disconnect', () => this.close('the hub channel closed'));
   }
 
@@ -223,15 +233,30 @@ export class DelegatedSession {
     this.mailbox.append({ kind: 'turn', outcome, ...(text && { text }) });
   }
 
+  /** End the delegation and drop the hub's channel. */
   close(reason: string): void {
-    if (this.state === 'closed') return;
+    void this.fence(reason);
+    this.disconnect();
+  }
+
+  /**
+   * End the delegation without dropping the channel yet: no request is taken any more, queued
+   * agent sends and owner controls are refused, waiters are released, and the mailbox closes.
+   * Resolves once no agent write or owner control is running, i.e. once the worker is fenced.
+   */
+  private fence(reason: string): Promise<void> {
+    if (this.state === 'closed') return this.fenced;
     this.state = 'closed';
     this.deps.port.off('message', this.onMessage);
-    this.inbox?.close();
-    for (const wait of this.waits) wait.abort();
+    this.fenced = this.inbox?.close() ?? Promise.resolve();
+    for (const wait of this.waits.values()) wait.abort();
     this.waits.clear();
     this.mailbox?.close(reason);
     this.deps.log(`[Delegation] ${this.role} delegation ended: ${reason}`);
+    return this.fenced;
+  }
+
+  private disconnect(): void {
     try {
       if (this.deps.port.connected) this.deps.port.disconnect?.();
     } catch {
@@ -259,30 +284,48 @@ export class DelegatedSession {
     if (message['nonce'] !== this.deps.launch.nonce) return;
     // The runtime must still be the one the hub bound to.
     if (!this.current()) {
-      this.reply(id, { error: 'stale' });
+      this.reply(id, message['op'] === 'check' ? { current: false } : { error: 'stale' });
       this.noteIncarnation();
+      return;
+    }
+    // The hub's authority check right before it spawns or makes a worktree (both roles).
+    if (message['op'] === 'check') {
+      this.reply(id, { current: true });
+      return;
+    }
+    if (message['op'] === 'close') {
+      // Acknowledge only once fenced: nothing the delegation queued can take effect after this.
+      await this.fence('the delegating parent closed this worker');
+      this.reply(id, { closed: true, fenced: true });
+      this.disconnect();
       return;
     }
     const inbox = this.inbox;
     const mailbox = this.mailbox;
-    if (!inbox || !mailbox) {
+    if (!mailbox) {
       this.reply(id, { error: 'unsupported' });
       return;
     }
     switch (message['op']) {
       case 'send': {
+        if (!inbox) {
+          this.reply(id, { error: 'unsupported' });
+          return;
+        }
         const requestId = message['requestId'];
         const parent = message['parentSessionId'];
         const text = message['text'];
+        const deadline = message['deadline'];
         if (
           typeof requestId !== 'string' ||
           typeof parent !== 'string' ||
-          typeof text !== 'string'
+          typeof text !== 'string' ||
+          typeof deadline !== 'number'
         ) {
           this.reply(id, { error: 'malformed' });
           return;
         }
-        const result = await inbox.sendAgent(requestId, parent, text);
+        const result = await inbox.sendAgent(requestId, parent, text, deadline);
         this.reply(id, { result });
         return;
       }
@@ -299,28 +342,38 @@ export class DelegatedSession {
       case 'wait': {
         const cursor = message['cursor'];
         const timeoutMs = message['timeoutMs'];
+        const waitId = message['waitId'];
+        if (typeof waitId !== 'string' || this.waits.has(waitId)) {
+          this.reply(id, { error: 'malformed' });
+          return;
+        }
         const controller = new AbortController();
-        this.waits.add(controller);
-        const ready = await mailbox.wait(
-          typeof cursor === 'string' ? cursor : undefined,
-          typeof timeoutMs === 'number' ? timeoutMs : 0,
-          controller.signal,
-        );
-        this.waits.delete(controller);
-        this.reply(id, { ready, closed: mailbox.closed });
+        this.waits.set(waitId, controller);
+        try {
+          const ready = await mailbox.wait(
+            typeof cursor === 'string' ? cursor : undefined,
+            typeof timeoutMs === 'number' ? timeoutMs : 0,
+            controller.signal,
+          );
+          this.reply(id, { ready, closed: mailbox.closed });
+        } finally {
+          this.waits.delete(waitId);
+        }
+        return;
+      }
+      case 'cancel': {
+        // The hub's caller went away: its wait ends now instead of at its timeout.
+        const waitId = message['waitId'];
+        if (typeof waitId === 'string') this.waits.get(waitId)?.abort();
+        this.reply(id, { cancelled: true });
         return;
       }
       case 'takeover': {
-        this.reply(id, { result: await inbox.takeOver() });
+        this.reply(id, inbox ? { result: await inbox.takeOver() } : { error: 'unsupported' });
         return;
       }
       case 'handback': {
-        this.reply(id, { result: await inbox.handBack() });
-        return;
-      }
-      case 'close': {
-        this.reply(id, { closed: true });
-        this.close('the delegating parent closed this worker');
+        this.reply(id, inbox ? { result: await inbox.handBack() } : { error: 'unsupported' });
         return;
       }
       default:
@@ -336,24 +389,38 @@ export class DelegatedSession {
 /**
  * Claude's main input view, read from its terminal output: the positive readiness observation
  * for a worker's FIRST turn, before any hook has reported a status (Claude fires no idle hook at
- * startup). Ready only when the output has been quiet for 1.5 s and the latest frame shows the
- * input view's footer after any dialog it showed ("Enter to confirm", "Esc to cancel" and the
- * like): a folder-trust or import dialog is never mistaken for the prompt.
+ * startup). Ready only when the output has been quiet for 1.5 s and, in what was drawn since the
+ * screen was last cleared or switched, the input view's footer comes after every dialog marker
+ * ("Enter to confirm", "Esc to cancel" and the like) and every working marker ("esc to
+ * interrupt"): a folder-trust or import dialog, a running turn, or a footer from a screen that has
+ * since been cleared is never mistaken for the prompt.
  */
 export class ClaudeInputView {
   private tail = '';
   private lastOutputAt = 0;
   private static readonly READY = ['forshortcuts', 'modeon', 'editson', 'permissionson'];
-  private static readonly DIALOG = [
+  private static readonly NOT_READY = [
     'toconfirm',
     'esctocancel',
     'esctodisable',
     'entertoselect',
     'doyouwant',
+    'esctointerrupt',
   ];
+  /** Erase the whole display, reset, or switch screens: what came before is no longer shown. */
+  private static readonly NEW_SCREEN = /\u001b\[[23]J|\u001bc|\u001b\[\?(?:1049|1047|47)[hl]/g;
 
   note(text: string, now = Date.now()): void {
-    const flat = text
+    let chunk = text;
+    let last = -1;
+    for (const match of chunk.matchAll(ClaudeInputView.NEW_SCREEN)) {
+      last = (match.index ?? 0) + match[0].length;
+    }
+    if (last >= 0) {
+      this.tail = '';
+      chunk = chunk.slice(last);
+    }
+    const flat = chunk
       .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
       .replace(/\u001b\[[0-9;?<>=]*[ -/]*[@-~]/g, ' ')
       .replace(/\u001b[@-_]/g, ' ')
@@ -368,7 +435,7 @@ export class ClaudeInputView {
     const last = (markers: readonly string[]) =>
       Math.max(...markers.map((m) => this.tail.lastIndexOf(m)));
     const ready = last(ClaudeInputView.READY);
-    return ready >= 0 && ready > last(ClaudeInputView.DIALOG);
+    return ready >= 0 && ready > last(ClaudeInputView.NOT_READY);
   }
 }
 
@@ -385,22 +452,42 @@ export interface ClaudeWriterDeps {
 }
 
 /**
- * Claude: the existing guarded `submitInput` path. Ready only after a positive observation that
- * came after this writer's last claimed turn: a hook-reported `idle` status, or, for the first
- * turn only, Claude's input view on screen (`ClaudeInputView`). A hook prompt open or the shared
- * `promptUp` set refuses. The guard checks the same, and the PTY and the binding, before the
- * text and again before the Enter. Text without its Enter is `partial`.
+ * Claude: the existing guarded `submitInput` path. Ready only on a positive observation that is
+ * still current: a hook-reported `idle` status not yet consumed by a claimed turn and not followed
+ * by any other status or by human input, or, for the first turn only (no status but `starting`
+ * seen yet, nothing claimed), Claude's input view on screen (`ClaudeInputView`). A hook prompt
+ * open or the shared `promptUp` set refuses. The guard rechecks all of it before the text, and
+ * before the Enter that the claimed turn is still this write's (no human input since); text
+ * without its Enter is `partial`.
  */
 export class ClaudeInboxWriter implements InboxWriter {
-  private idleEpoch = 0;
-  private claimedEpoch = 0;
+  /** An idle observation that no claim, status or human input has made stale. */
+  private idle = false;
+  /** Bumped by every status that is not idle: a readiness read before it is stale. */
+  private statusGeneration = 0;
+  /** Bumped by human input: a claimed turn from before it is not this writer's any more. */
+  private humanGeneration = 0;
+  /** A status other than `starting` was seen: the startup screen read no longer applies. */
+  private statusSeen = false;
   private claims = 0;
 
   constructor(private readonly deps: ClaudeWriterDeps) {}
 
   /** Feed every status the session reports. */
   noteStatus(status: string): void {
-    if (status === 'idle') this.idleEpoch++;
+    if (status === 'idle') {
+      this.idle = true;
+      this.statusSeen = true;
+      return;
+    }
+    this.idle = false;
+    this.statusGeneration++;
+    if (status !== 'starting') this.statusSeen = true;
+  }
+
+  noteHuman(): void {
+    this.idle = false;
+    this.humanGeneration++;
   }
 
   incarnation(): string | null {
@@ -423,14 +510,16 @@ export class ClaudeInboxWriter implements InboxWriter {
     );
   }
 
+  /** A positive observation that is current right now. */
+  private observedReady(): boolean {
+    if (this.idle) return true;
+    return this.claims === 0 && !this.statusSeen && this.deps.inputView?.ready() === true;
+  }
+
   readiness(): InboxReadiness {
     if (this.incarnation() === null) return 'unavailable';
     if (this.promptOpen()) return 'prompt_up';
-    if (this.idleEpoch > this.claimedEpoch) return 'ready';
-    if (this.claims === 0 && this.idleEpoch === 0 && this.deps.inputView?.ready() === true) {
-      return 'ready';
-    }
-    return 'busy';
+    return this.observedReady() ? 'ready' : 'busy';
   }
 
   async write(
@@ -440,26 +529,33 @@ export class ClaudeInboxWriter implements InboxWriter {
   ): Promise<WriterOutcome> {
     const pty = this.deps.pty();
     if (!pty) return { kind: 'refused', code: 'unavailable' };
+    const statusAt = this.statusGeneration;
+    const humanAt = this.humanGeneration;
     let refusal: InboxRefusalCode | null = null;
     let textWritten = false;
     let enterAllowed = false;
-    const check = (): InboxRefusalCode | null => {
+    const check = (phase: 'text' | 'enter'): InboxRefusalCode | null => {
       const outer = guard();
       if (outer !== null) return outer;
       if (this.deps.pty() !== pty || !pty.isRunning) return 'unavailable';
       if (this.promptOpen()) return 'prompt_up';
+      // The claimed turn stays this write's only while no person has typed meanwhile.
+      if (this.humanGeneration !== humanAt) return 'busy';
+      if (phase === 'text' && (this.statusGeneration !== statusAt || !this.observedReady())) {
+        return 'busy';
+      }
       return null;
     };
     try {
       await pty.submitInput(text, (phase) => {
-        const now = check();
+        const now = check(phase);
         if (now !== null) {
           refusal = now;
           return false;
         }
         if (phase === 'text') {
           // Claim the turn at the write boundary, before any other send can see the old idle.
-          this.claimedEpoch = this.idleEpoch;
+          this.idle = false;
           this.claims++;
           claim();
           textWritten = true;
@@ -479,6 +575,10 @@ export class ClaudeInboxWriter implements InboxWriter {
 
 export interface CodexWriterDeps {
   readonly sessionId: string;
+  /**
+   * The session's start-only structured writer (`HarnessSession.agentChat`): it starts a turn on
+   * an idle thread and refuses `busy` on an active one, never steering it.
+   */
   readonly writer: () => HarnessStructuredChat | undefined;
   /** The bound Codex thread id, read fresh; throws when it cannot be read. */
   readonly threadId: () => string | undefined;
@@ -486,9 +586,10 @@ export interface CodexWriterDeps {
 }
 
 /**
- * Codex: the session's structured writer (`HarnessStructuredChat`) on its exact bound thread,
- * with the writer's own `turn/start`/`turn/steer` arbitration, prompt guard and synchronous
- * commit. Nothing is typed into the TUI.
+ * Codex: the session's start-only structured writer on its exact bound thread, with the writer's
+ * prompt guard and synchronous commit. An agent send starts a turn on an idle thread and is
+ * refused `busy` while a turn runs (M1); steering an active turn stays a human's, on the human
+ * path with its grant checks. Nothing is typed into the TUI.
  */
 export class CodexInboxWriter implements InboxWriter {
   constructor(private readonly deps: CodexWriterDeps) {}
@@ -507,6 +608,7 @@ export class CodexInboxWriter implements InboxWriter {
     return `codex:${thread}:${contextKey(context)}`;
   }
 
+  /** The writer reads the thread's own state at the write; an active turn there is `busy`. */
   readiness(): InboxReadiness {
     return this.incarnation() === null ? 'unavailable' : 'ready';
   }
@@ -547,7 +649,13 @@ export class CodexInboxWriter implements InboxWriter {
     } catch {
       return { kind: 'uncertain' };
     }
-    if (outcome.outcome === 'accepted') return { kind: 'accepted', method: outcome.method };
+    if (outcome.outcome === 'accepted') {
+      // Belt and braces: a start-only writer never steers; if one did, the delivery is not what
+      // an agent send may do, so it is not reported accepted.
+      return outcome.method === 'turn/steer'
+        ? { kind: 'uncertain' }
+        : { kind: 'accepted', method: outcome.method };
+    }
     if (outcome.outcome === 'uncertain') return { kind: 'uncertain' };
     switch (outcome.code) {
       case 'busy':

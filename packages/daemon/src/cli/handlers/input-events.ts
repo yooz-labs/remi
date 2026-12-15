@@ -1350,6 +1350,25 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     return 'delivered';
   }
 
+  /**
+   * The runtime a chat message was admitted against: the host's binding and the PTY, captured
+   * before the message waits for its turn (a delegated worker's inbox, M1), so a rotation or a new
+   * PTY while it waits refuses it rather than typing into the new runtime.
+   */
+  type ChatSnapshot = { readonly binding: string | undefined; readonly pty: ManagedSession['pty'] };
+
+  /** Capture the host's binding even for a legacy sender with none (#1488); null when unreadable. */
+  const chatSnapshot = (session: ManagedSession): ChatSnapshot | null => {
+    try {
+      return {
+        binding: bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined,
+        pty: session.pty,
+      };
+    } catch {
+      return null;
+    }
+  };
+
   /** The guarded chat path: refuse while a prompt is up, then type the text and its Enter. */
   const submitChat = async (
     connectionId: UUID,
@@ -1357,6 +1376,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     session: ManagedSession,
     content: string,
     messageId: UUID | undefined,
+    snapshot: ChatSnapshot,
   ): Promise<void> => {
     // #1140: structured input is typed followed by Enter. While Claude
     // shows a dialog (a permission prompt, or a hook-less one) it ignores
@@ -1399,16 +1419,8 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       return;
     }
 
-    // Capture the host's binding even for a legacy sender with none (#1488).
-    // A failed read cannot establish a context safe to type into.
-    let capturedBinding: string | undefined;
-    try {
-      capturedBinding = bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined;
-    } catch {
-      send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
-      return;
-    }
-    const pty = session.pty;
+    const capturedBinding = snapshot.binding;
+    const pty = snapshot.pty;
     let inputMayBePartial = false;
     let refused = false;
     let sentAt: number | undefined;
@@ -1604,17 +1616,23 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         return;
       }
 
+      // A failed read cannot establish a context safe to type into.
+      const snapshot = chatSnapshot(session);
+      if (snapshot === null) {
+        send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
+        return;
+      }
       if (humanInput !== undefined) {
         // M1: a delegated worker takes human chat in its inbox's turn order, latch first.
         const ran = await humanInput.serialize(session.sessionId, () =>
-          submitChat(connectionId, sessionId, session, content, messageId),
+          submitChat(connectionId, sessionId, session, content, messageId, snapshot),
         );
         if (ran === 'full') {
           send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
         }
         return;
       }
-      await submitChat(connectionId, sessionId, session, content, messageId);
+      await submitChat(connectionId, sessionId, session, content, messageId, snapshot);
     },
 
     // The WebSocket path: route the answer and reply over the connection on

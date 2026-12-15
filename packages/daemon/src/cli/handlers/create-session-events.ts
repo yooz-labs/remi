@@ -269,6 +269,25 @@ export interface CreateSessionHandlerDeps {
 
 export type CreateSessionHandlers = ReturnType<typeof createCreateSessionHandlers>;
 
+/** The hub's authority recheck for a delegated launch (M1): a refusal, or null to go on. */
+async function delegatedRecheck(
+  delegated: DelegatedSpawn | undefined,
+  stage: 'worktree' | 'spawn',
+): Promise<{ ok: false; error: string } | null> {
+  if (delegated?.beforeEffect === undefined) return null;
+  let reason: string | null;
+  try {
+    reason = await delegated.beforeEffect(stage);
+  } catch {
+    reason = 'the delegating parent could not be confirmed';
+  }
+  if (reason === null) return null;
+  log(
+    `Session start refused at the ${stage}: the delegation is no longer authorized; nothing spawned`,
+  );
+  return { ok: false, error: `The delegating parent lost its authority: ${reason}` };
+}
+
 export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
   const {
     harnesses,
@@ -433,6 +452,17 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         (harness === 'opencode' || harness === 'agy' || !configured[harness])
       )
         return { ok: false, error: 'This profile does not configure that harness.' };
+      // M1: a delegated launch's policy was resolved without a profile's arguments or environment,
+      // so it runs only on the built-in default profile; anything else is refused before a port.
+      if (delegated !== undefined && (chosen !== 'default' || configured !== undefined)) {
+        log(
+          'Session start refused: a delegated launch needs the built-in default profile; nothing spawned',
+        );
+        return {
+          ok: false,
+          error: `Interactive subagents run only on the built-in default profile; this folder uses profile ${chosen}.`,
+        };
+      }
       if (workspaceRequest.workspace?.worktree !== undefined && resumes(request.spawnArgs)) {
         log('Session start refused: a resume into a new worktree; nothing spawned');
         return { ok: false, error: RESUME_INTO_WORKTREE_TEXT };
@@ -455,6 +485,8 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         let workspace: SessionWorkspace | undefined;
         let workspaceNotice: string | undefined;
         if (workspaceRequest.workspace !== undefined) {
+          const stop = await delegatedRecheck(delegated, 'worktree');
+          if (stop !== null) return stop;
           const prepared = await prepareWorkspace(workspaceRequest.workspace);
           if (!prepared.ok) {
             log(`Session start refused: ${prepared.detail}; nothing spawned`);
@@ -482,6 +514,13 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : 'entries' in profiles && Object.keys(profiles.entries).length > 0
               ? chosen
               : undefined;
+        const stopSpawn = await delegatedRecheck(delegated, 'spawn');
+        if (stopSpawn !== null) {
+          // A worktree made for this request stays (ADR 0036); the log says where.
+          if (made !== undefined)
+            log(`Delegated launch stopped; worktree left at ${escapeUnsafeText(made.directory)}`);
+          return stopSpawn;
+        }
         const result = await spawnDaemon(
           freePort,
           resolvedDirectory,

@@ -9,8 +9,9 @@
  * exact effect boundary between the two guard phases.
  *
  * Codex: the real `CodexTextWriter` and `AppServerClient` over a Unix WebSocket to the shared
- * `FakeAppServer` fixture, through the real `CodexInboxWriter`, so `turn/start` versus
- * `turn/steer` is the writer's own arbitration.
+ * `FakeAppServer` fixture, through the session's real start-only client (`startOnlyClient`) and
+ * the real `CodexInboxWriter`, so `turn/start` versus a `busy` refusal is the writer's own
+ * arbitration.
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -18,6 +19,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { AppServerClient } from '../../src/harness/codex/app-server-client.ts';
+import { startOnlyClient } from '../../src/harness/codex/codex-session.ts';
 import { CodexTextWriter } from '../../src/harness/codex/codex-text-writer.ts';
 import type { DecisionChannel, HarnessStructuredChat } from '../../src/harness/types.ts';
 import {
@@ -256,8 +258,9 @@ describe('Claude worker through the guarded PTY path', () => {
     });
     await sleep(100);
     expect(rig.lines()).toEqual([]);
-    // Only the owner's hand-back clears the fence.
+    // Only the owner's hand-back clears the fence; readiness is then observed afresh.
     expect(await rig.inbox.handBack()).toEqual({ outcome: 'accepted' });
+    rig.writer.noteStatus('idle');
     expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(accepted());
     await until(() => rig.lines().length === 1, 'the line after hand-back');
     expect(rig.lines()).toEqual(['halfafter']);
@@ -388,6 +391,199 @@ describe('Claude worker through the guarded PTY path', () => {
   });
 });
 
+describe('fencing, admission snapshots and the replay fence', () => {
+  test('close refuses queued agent sends and owner controls, and resolves after the running write', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let hold = true;
+    const rig = await claudeRig(async () => {
+      if (hold) await gate;
+    });
+    rig.writer.noteStatus('idle');
+    const running = rig.inbox.sendAgent('f1', 'parent', 'in flight');
+    await until(() => rig.inbox.pending === 1 && rig.lines().length === 0, 'the write to start');
+    await sleep(50);
+    const queued = rig.inbox.sendAgent('f2', 'parent', 'queued');
+    const take = rig.inbox.takeOver();
+    const back = rig.inbox.handBack();
+    let fenced = false;
+    const closing = rig.inbox.close().then(() => {
+      fenced = true;
+    });
+    // Queued agent work and controls are refused at once, without running.
+    expect(await queued).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(await take).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(await back).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(rig.inbox.isHumanActive).toBe(false);
+    await sleep(50);
+    expect(fenced).toBe(false);
+    hold = false;
+    release();
+    // The running write was stopped at its next boundary (the Enter): text only, so uncertain.
+    expect(await running).toEqual({ outcome: 'uncertain' });
+    await closing;
+    expect(fenced).toBe(true);
+    expect(await rig.inbox.sendAgent('f3', 'parent', 'late')).toEqual({
+      outcome: 'refused',
+      code: 'unavailable',
+    });
+    // A person's input still runs after the delegation closed.
+    let ran = false;
+    await rig.inbox.runHuman(async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+  });
+
+  test('a send captures the runtime at admission: a rotation while it waits refuses it', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const holder = rig.inbox.runHuman(() => gate);
+    // The latch from the human op would refuse it anyway; hand back first so only the rotation can.
+    const back = rig.inbox.handBack();
+    const waiting = rig.inbox.sendAgent('a1', 'parent', 'for the old runtime');
+    rig.state.binding = 'claude-session-rotated';
+    release();
+    await holder;
+    await back;
+    rig.writer.noteStatus('idle');
+    expect(await waiting).toEqual({ outcome: 'refused', code: 'unavailable' });
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+    // A send admitted against the new runtime goes through.
+    expect(await rig.inbox.sendAgent('a2', 'parent', 'for the new runtime')).toEqual(accepted());
+  });
+
+  test("a send past the hub's deadline writes nothing", async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('d1', 'parent', 'too late', Date.now() - 1)).toEqual({
+      outcome: 'refused',
+      code: 'unavailable',
+    });
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+    expect(await rig.inbox.sendAgent('d2', 'parent', 'in time', Date.now() + 10_000)).toEqual(
+      accepted(),
+    );
+  });
+
+  test('accepted ids are never forgotten: a full memory refuses new ids, old ones replay', async () => {
+    const rig = await claudeRig();
+    for (let i = 0; i < INBOX_LIMITS.rememberedRequests; i++) {
+      rig.writer.noteStatus('idle');
+      expect(await rig.inbox.sendAgent(`id-${i}`, 'parent', `line ${i}`)).toEqual(accepted());
+    }
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('one-more', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'unavailable',
+    });
+    // The very first id still answers with its first result and is not written again.
+    expect(await rig.inbox.sendAgent('id-0', 'parent', 'line 0')).toEqual(accepted());
+    await until(() => rig.lines().length === INBOX_LIMITS.rememberedRequests, 'every line', 20_000);
+    await sleep(100);
+    expect(rig.lines()).toHaveLength(INBOX_LIMITS.rememberedRequests);
+  }, 60_000);
+});
+
+describe('Claude readiness stays current', () => {
+  test('a busy status after an idle one makes the old idle stale', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    rig.writer.noteStatus('working');
+    expect(await rig.inbox.sendAgent('b1', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('b2', 'parent', 'x')).toEqual(accepted());
+  });
+
+  test('human input makes an idle stale, and hand-back does not restore it', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    await rig.inbox.runHuman(async () => {});
+    await rig.inbox.handBack();
+    expect(await rig.inbox.sendAgent('h1', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('h2', 'parent', 'x')).toEqual(accepted());
+  });
+
+  test('a status that arrives between the turn check and the text refuses the text', async () => {
+    let arm = false;
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    // `readiness()` passes; the status lands right before the guard's text phase.
+    const original = rig.writer.readiness.bind(rig.writer);
+    rig.writer.readiness = () => {
+      const r = original();
+      if (arm) rig.writer.noteStatus('working');
+      return r;
+    };
+    arm = true;
+    expect(await rig.inbox.sendAgent('s1', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+  });
+
+  test('the startup screen read: a cleared screen or a running turn is not the input view', () => {
+    const quiet = Date.now() - 5_000;
+    const cleared = new ClaudeInputView();
+    cleared.note('\u23f8 manual mode on \u00b7 ? for shortcuts', quiet);
+    expect(cleared.ready()).toBe(true);
+    // The screen is cleared and something else drawn: the earlier footer is gone.
+    cleared.note('\u001b[2J\u001b[HLoading your workspace', quiet);
+    expect(cleared.ready()).toBe(false);
+    const alt = new ClaudeInputView();
+    alt.note('? for shortcuts', quiet);
+    alt.note('\u001b[?1049hsomething else', quiet);
+    expect(alt.ready()).toBe(false);
+    const working = new ClaudeInputView();
+    working.note('? for shortcuts', quiet);
+    working.note('\u2733 Thinking\u2026 (esc to interrupt)', quiet);
+    expect(working.ready()).toBe(false);
+    // A clear in the same chunk keeps only what follows it.
+    const redrawn = new ClaudeInputView();
+    redrawn.note('Do you want to continue?\u001b[2J\u276f \r\n? for shortcuts', quiet);
+    expect(redrawn.ready()).toBe(true);
+  });
+
+  test('the startup screen read is rechecked at the text, not only at the turn', async () => {
+    const view = new ClaudeInputView();
+    const quiet = Date.now() - 5_000;
+    view.note('? for shortcuts', quiet);
+    let arm = true;
+    const rig = await claudeRig(undefined, view);
+    const original = rig.writer.readiness.bind(rig.writer);
+    rig.writer.readiness = () => {
+      const r = original();
+      // A dialog draws over the input view right after the turn's readiness read.
+      if (arm) view.note('Do you trust this folder? Enter to confirm', quiet);
+      return r;
+    };
+    expect(await rig.inbox.sendAgent('v1', 'parent', 'x')).toEqual({
+      outcome: 'refused',
+      code: 'busy',
+    });
+    arm = false;
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+  });
+});
+
 describe('Codex worker through the structured writer', () => {
   const threadId = '019ce646-7665-7bc3-b088-7db14760ca89';
   const turnId = '019ce646-9999-7bc3-b088-7db14760ca89';
@@ -420,7 +616,7 @@ describe('Codex worker through the structured writer', () => {
     server.onRequest('turn/steer', () => ({ turnId }));
     const context = { threadId, epoch: {} };
     const textWriter = new CodexTextWriter({
-      client,
+      client: startOnlyClient(client),
       current: () => context,
       blocked: () => false,
     });
@@ -454,7 +650,7 @@ describe('Codex worker through the structured writer', () => {
     };
   }
 
-  test('an idle thread starts a turn; an active one is steered', async () => {
+  test('an idle thread starts a turn; an active one is busy and never steered', async () => {
     const rig = await codexRig();
     expect(await rig.inbox.sendAgent('c1', 'parent', 'start please')).toEqual({
       outcome: 'accepted',
@@ -462,11 +658,29 @@ describe('Codex worker through the structured writer', () => {
     });
     rig.thread.status = { type: 'active', activeFlags: [] };
     expect(await rig.inbox.sendAgent('c2', 'parent', 'and steer')).toEqual({
-      outcome: 'accepted',
-      method: 'turn/steer',
+      outcome: 'refused',
+      code: 'busy',
     });
     expect(rig.sent('turn/start')).toBe(1);
-    expect(rig.sent('turn/steer')).toBe(1);
+    expect(rig.sent('turn/steer')).toBe(0);
+    // The app-server was never even asked which turn to steer.
+    expect(rig.sent('thread/turns/list')).toBe(0);
+  });
+
+  test('the human path on the same connection still steers an active turn', async () => {
+    const rig = await codexRig();
+    rig.thread.status = { type: 'active', activeFlags: [] };
+    const context = { threadId, epoch: {} };
+    const human = new CodexTextWriter({
+      client: rig.client,
+      current: () => context,
+      blocked: () => false,
+    });
+    const steered = await human.send(
+      { id: '019ce646-bbbb-7bc3-b088-7db14760ca89', threadId, text: 'human steer' },
+      () => true,
+    );
+    expect(steered).toMatchObject({ outcome: 'accepted', method: 'turn/steer' });
   });
 
   test('a thread waiting on an approval refuses prompt_up and sends nothing', async () => {

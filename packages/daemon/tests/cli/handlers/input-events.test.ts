@@ -2861,4 +2861,70 @@ describe('createInputHandlers', () => {
       expect(sessionRegistry.getSession(sessionId)?.currentQuestions.size).toBe(0);
     });
   });
+
+  describe("a delegated worker's human chat (M1)", () => {
+    test('the binding is captured before the message waits for its turn; a rotation meanwhile refuses it', async () => {
+      const typed: string[] = [];
+      // The PTY's own guard phases, as `submitInput` calls them.
+      const pty = {
+        id: generateId(),
+        write: () => {},
+        submitInput: async (
+          content: string,
+          guard?: (phase: 'text' | 'enter') => boolean,
+        ): Promise<void> => {
+          if (guard && !guard('text')) return;
+          typed.push(content);
+          if (guard && !guard('enter')) return;
+          typed.push('<enter>');
+        },
+        close: async () => {},
+      } as unknown as PTYSession;
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(sessionId, '/test/dir', pty, fakeMessageAPI(new Map()));
+      sessionRegistry.attachConnection(sessionId, CID);
+      const record = (claudeSessionId: string) =>
+        sessionStore.save({
+          remiSessionId: sessionId,
+          claudeSessionId,
+          projectPath: '/test/dir',
+          port: 0,
+          pid: 0,
+          startedAt: new Date().toISOString(),
+          exitedAt: null,
+          exitCode: null,
+        });
+      record('11111111-2222-3333-4444-555555555555');
+      // The inbox's turn order: the effect runs only once the gate opens.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        humanInput: {
+          serialize: async (_id, effect) => {
+            await gate;
+            await effect();
+            return 'ran';
+          },
+          noteRaw: () => {},
+        },
+      });
+      const pending = handlers.onUserInput(CID, sessionId, 'for the old runtime', false);
+      await new Promise((r) => setTimeout(r, 20));
+      // Claude rotated while the message waited.
+      record('99999999-2222-3333-4444-555555555555');
+      release();
+      await pending;
+      expect(typed).toEqual([]);
+      const errors = sendCalls
+        .map((c) => c.message)
+        .filter((m): m is Extract<ProtocolMessage, { type: 'error' }> => m.type === 'error');
+      expect(errors.map((e) => e.code)).toEqual(['STALE_BINDING']);
+    });
+  });
 });

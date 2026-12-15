@@ -14,13 +14,26 @@
  * launch nonce and runtime incarnation, and this hub's epoch, with an 8-hour lease. It is
  * revoked on parent exit, a runtime or thread change, owner revocation, lease expiry and hub
  * shutdown; revocation deletes the file, drops the shim, and ends every child's delegation (the
- * children stay live as ordinary sessions).
+ * children stay live as ordinary sessions). The owner's `revoke` and the parent's `close_agent`
+ * are answered only once each worker confirmed it is fenced: its queued agent sends and owner
+ * controls refused, no agent write running. Right before a worker's worktree is made and again
+ * right before its process is spawned, the parent daemon itself confirms its runtime is still the
+ * bound one.
  *
  * Workers: at most four live or starting children per parent (reservations included), depth
  * one (a child gets no descriptor and has no spawning authority), each in a fresh worktree of the
- * parent's canonical repository, each launched at the host's child posture, which must be at or
- * below both the parent's posture and the host baseline. Every check runs before a port or a
- * worktree is allocated. No tool can answer a permission or clear the human latch.
+ * parent's canonical repository at a commit read beforehand. Each worker's whole launch policy
+ * (the host's arguments plus every settings file, rule and home it will read, from that commit
+ * and the host's environment) must be within the host baseline and within both the policy the
+ * parent was launched with and the one it reads now (`delegation-posture.ts`). Delegated launches
+ * run on the built-in default profile only, so no profile's arguments or environment change
+ * either side. Every check runs before a port or a worktree is allocated. No tool can answer a
+ * permission or clear the human latch.
+ *
+ * A message needs a stable request id: an accepted or uncertain id is remembered for the whole
+ * delegation, so a retry is never written twice. A worker's initial task reports how it ended
+ * (`initial_task` in `read_messages` and `wait_agent`). Closed workers' and revoked parents'
+ * records are dropped ten minutes after they end.
  */
 
 import type { ChildProcess } from 'node:child_process';
@@ -29,13 +42,18 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CreateSessionExtra } from '../server/client-message-events.ts';
 import {
+  type ClaudeSources,
+  type CodexSources,
   type DelegatedHarness,
-  HOST_CHILD_POSTURE,
-  type PostureResolution,
-  containmentRefusal,
-  hostChildArgs,
-  parseParentArgs,
-  resolveParentPosture,
+  type FileRead,
+  type PolicyResolution,
+  claudeUserDir,
+  diskClaudeSources,
+  policyRefusal,
+  readCodexRules,
+  readFileSource,
+  resolveChildLaunch,
+  resolveParentPolicy,
 } from '../session/delegation-posture.ts';
 import { agentTextRefusal } from '../session/session-inbox.ts';
 import { MAILBOX_LIMITS } from '../session/session-mailbox.ts';
@@ -58,8 +76,21 @@ export const SUBAGENT_LIMITS = {
   bindTimeoutMs: 60_000,
   sendTimeoutMs: 30_000,
   readTimeoutMs: 10_000,
+  /** How long the hub waits for a worker to confirm it is fenced. */
+  fenceTimeoutMs: 5_000,
+  /** How long a parent's authority check may take right before a spawn effect. */
+  checkTimeoutMs: 5_000,
   initialTaskWindowMs: 5 * 60_000,
-  rememberedSends: 256,
+  /**
+   * Messages one worker takes over its delegation. Every accepted or uncertain request id is
+   * remembered for the delegation's whole life (the replay fence); past this many, a new message
+   * is refused `limit` rather than any old id forgotten.
+   */
+  messagesPerWorker: 1024,
+  /** How long a closed worker's or revoked parent's record stays before it is dropped. */
+  closedRetentionMs: 10 * 60_000,
+  /** Closed handles a parent still answers `close_agent` for after their records are dropped. */
+  retiredHandles: 256,
 } as const;
 
 /** What the hub hands the spawn path for a delegated launch. */
@@ -69,6 +100,11 @@ export interface DelegatedLaunch {
   readonly codexHome?: string | undefined;
   /** Called right after the daemon process is spawned, with its IPC handle. */
   readonly onSpawn: (child: ChildProcess, pid: number) => void;
+  /**
+   * Called right before the worktree is made and right before the process is spawned; a reason
+   * stops the launch there (the parent lost its authority meanwhile).
+   */
+  readonly beforeEffect?: ((stage: 'worktree' | 'spawn') => Promise<string | null>) | undefined;
 }
 
 export type StartDelegated = (
@@ -78,6 +114,21 @@ export type StartDelegated = (
 ) => Promise<
   { ok: true; sessionId: string; port: number; directory?: string } | { ok: false; error: string }
 >;
+
+/**
+ * What a new worker's checkout will hold, read from git before anything is allocated: the commit
+ * its worktree is made at, the Claude project settings files at that commit, and whether it has a
+ * project `.codex` directory.
+ */
+export type ChildCheckout =
+  | {
+      readonly ok: true;
+      readonly commit: string;
+      readonly project: FileRead;
+      readonly local: FileRead;
+      readonly projectCodex: boolean | 'error';
+    }
+  | { readonly ok: false; readonly error: string };
 
 export interface SubagentHubDeps {
   readonly remiHome: string;
@@ -89,39 +140,56 @@ export interface SubagentHubDeps {
   readonly ownerKey: () => string | null;
   /** How the harness starts the shim: the host-resolved remi executable. */
   readonly shimCommand: () => { command: string; args: readonly string[] };
-  /** The hub's ordinary Codex home (realpath), which a delegated parent's must differ from. */
+  /** The Codex home an ordinary Codex worker runs on (the hub's own, inherited by its children). */
   readonly ordinaryCodexHome: () => string;
-  /** Resolve a directory to its repository's main worktree. */
+  /**
+   * Every Codex home an ordinary session may use: the built-in one, `CODEX_HOME`, and every
+   * configured profile's. A delegated parent's home must be none of them, nor inside or around one.
+   * Null when the profile settings cannot be read (then no home can be shown to be apart).
+   */
+  readonly ordinaryCodexHomes: () => readonly string[] | null;
+  /** Resolve a directory to its checkout's top level and its repository's main worktree. */
   readonly resolveRepository: (
     directory: string,
-  ) => Promise<{ ok: true; repository: string } | { ok: false; error: string }>;
+  ) => Promise<{ ok: true; repository: string; top: string } | { ok: false; error: string }>;
+  /** Read what a new worker's checkout of `repository` will hold (see `ChildCheckout`). */
+  readonly childCheckout: (repository: string) => Promise<ChildCheckout>;
   readonly log: (message: string) => void;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly leaseMs?: number;
   /**
-   * Whether Codex parents may enroll. Off unless the hub's environment sets
-   * `REMI_SUBAGENTS_CODEX_PARENT=verified`: the card requires a live check of the dedicated
-   * home (a sibling on the ordinary server, native fork and resume, thread rotation) before the
-   * grant is enabled, and that check needs an owner-provisioned home (M1 report).
+   * The one Codex home a delegated Codex parent may use, once its isolation has been verified live
+   * (a sibling on the ordinary server, native fork and resume, thread rotation; M1 evidence).
+   * Absent, Codex parents cannot enroll: the hub enables them for no home it has not been given.
    */
-  readonly codexParents?: boolean;
+  readonly codexParentHome?: string | undefined;
+  readonly closedRetentionMs?: number;
+  readonly initialTaskWindowMs?: number;
 }
+
+type InitialTask = 'none' | 'pending' | 'accepted' | 'uncertain' | 'expired' | 'refused' | 'closed';
 
 interface ParentRecord {
   readonly credential: Credential;
   readonly harness: DelegatedHarness;
   readonly directory: string;
   readonly repository: string;
-  readonly posture: PostureResolution;
+  readonly args: readonly string[];
+  /** The policy the parent was launched with. */
+  readonly policy: PolicyResolution;
   readonly codexHome?: string | undefined;
   readonly files: readonly string[];
   readonly expiresAt: number;
   sessionId: string | null;
   channel: ChildChannel | null;
   revoked: string | null;
+  /** Resolves once every worker of a revoked parent is fenced (or could not confirm it). */
+  revocation: Promise<{ workers: number; fenced: number }> | null;
   shim: object | null;
   reservations: number;
   readonly children: Set<string>;
+  /** Handles whose records were dropped after they closed, with whether they were fenced. */
+  readonly retired: Map<string, boolean>;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -132,7 +200,13 @@ interface ChildRecord {
   readonly sessionId: string;
   readonly channel: ChildChannel;
   closed: string | null;
-  /** Request id to result, for deduplication; a lost reply is remembered as `uncertain`. */
+  /** Set when the hub ended the delegation: resolves true once the worker confirmed its fence. */
+  fenced: Promise<boolean> | null;
+  initialTask: InitialTask;
+  /**
+   * Request id to result, for deduplication. Never evicted: a refused result is dropped (it wrote
+   * nothing); every other one stays for the delegation, so no id can be written twice.
+   */
   readonly sends: Map<string, Promise<Record<string, unknown>>>;
 }
 
@@ -143,6 +217,32 @@ const refused = (code: string, reason?: string): Record<string, unknown> => ({
   code,
   ...(reason !== undefined && { reason }),
 });
+
+/** Codes a retry may clear (nothing was written, and the worker may become ready). */
+const RETRYABLE = new Set(['busy', 'prompt_up', 'human_active', 'unavailable']);
+
+function realpathOr(value: string): string {
+  try {
+    return fs.realpathSync(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+/** `a` equals, contains or is inside `b`. */
+function overlaps(a: string, b: string): boolean {
+  const inside = (x: string, y: string) => x === y || x.startsWith(`${y}${path.sep}`);
+  return inside(a, b) || inside(b, a);
+}
+
+function existence(file: string): boolean | 'error' {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : 'error';
+  }
+}
 
 export class SubagentHub {
   readonly epoch = randomBytes(12).toString('base64url');
@@ -156,6 +256,15 @@ export class SubagentHub {
 
   get socketPath(): string | null {
     return this.layout?.socketPath ?? null;
+  }
+
+  /** Records held, for tests and diagnostics. */
+  get records(): { parents: number; children: number } {
+    return { parents: this.parents.size, children: this.children.size };
+  }
+
+  private get env(): Readonly<Record<string, string | undefined>> {
+    return this.deps.env ?? process.env;
   }
 
   async start(): Promise<void> {
@@ -192,7 +301,12 @@ export class SubagentHub {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    for (const parent of this.parents.values()) this.revoke(parent, 'the hub stopped');
+    const revocations = [...this.parents.values()].map((p) => this.revoke(p, 'the hub stopped'));
+    // Best effort: the workers drop their delegation on their own when the channel goes.
+    await Promise.race([
+      Promise.all(revocations),
+      new Promise((resolve) => setTimeout(resolve, SUBAGENT_LIMITS.fenceTimeoutMs).unref?.()),
+    ]);
     await this.server?.stop();
     if (this.layout) {
       sweepRuntimeLayout(this.layout);
@@ -213,39 +327,116 @@ export class SubagentHub {
     if (this.stopped) return 'the hub is stopping';
     if (parent.revoked !== null) return parent.revoked;
     if (Date.now() >= parent.expiresAt) {
-      this.revoke(parent, 'the lease expired');
+      void this.revoke(parent, 'the lease expired');
       return 'the lease expired';
     }
     const binding = parent.channel?.current ?? null;
     if (parent.sessionId === null || binding === null) return 'the parent is not running';
     const live = this.deps.liveSession(parent.sessionId);
     if (live === null || live.pid !== binding.pid) {
-      this.revoke(parent, 'the parent session ended');
+      void this.revoke(parent, 'the parent session ended');
       return 'the parent session ended';
     }
     return null;
   }
 
-  private revoke(parent: ParentRecord, reason: string): void {
-    if (parent.revoked !== null) return;
+  /**
+   * The parent's authority confirmed by the parent daemon itself: its runtime is still the one the
+   * hub bound (no rotation the timer has not reported yet). Called right before a spawn's effects.
+   */
+  private async confirmParent(parent: ParentRecord): Promise<string | null> {
+    const why = this.authority(parent);
+    if (why !== null) return why;
+    const channel = parent.channel;
+    if (channel === null) return 'the parent is not running';
+    const reply = await channel.request('check', {}, SUBAGENT_LIMITS.checkTimeoutMs);
+    if (!reply.ok || reply.value['current'] !== true) {
+      void this.revoke(parent, 'the parent runtime changed');
+      return 'the parent runtime changed';
+    }
+    return this.authority(parent);
+  }
+
+  /**
+   * End a parent's delegation: its credential files go, its shim is dropped and every worker's
+   * delegation ends. Resolves once every worker confirmed it is fenced or could not.
+   */
+  private revoke(
+    parent: ParentRecord,
+    reason: string,
+  ): Promise<{ workers: number; fenced: number }> {
+    if (parent.revocation !== null) return parent.revocation;
     parent.revoked = reason;
     if (parent.timer) clearTimeout(parent.timer);
     for (const file of parent.files) fs.rmSync(file, { force: true });
     this.server?.dropShims((id) => id === parent.credential.id);
+    // The workers this revocation ends; one already closed was fenced (or found gone) before.
+    const fences: Promise<boolean>[] = [];
     for (const handle of parent.children) {
       const child = this.children.get(handle);
-      if (child) this.endChild(child, `the parent's delegation ended: ${reason}`);
+      if (child && child.closed === null) {
+        fences.push(this.endChild(child, `the parent's delegation ended: ${reason}`));
+      }
     }
     this.deps.log(
       `[Subagents] parent ${parent.sessionId?.slice(0, 8) ?? 'pending'} revoked: ${reason}`,
     );
+    parent.revocation = Promise.all(fences).then((results) => ({
+      workers: results.length,
+      fenced: results.filter(Boolean).length,
+    }));
+    void parent.revocation.then(() => this.later(() => this.dropParent(parent)));
+    return parent.revocation;
   }
 
-  private endChild(child: ChildRecord, reason: string): void {
-    if (child.closed !== null) return;
-    child.closed = reason;
-    // Best effort: the child ends its own delegation when the channel goes.
-    void child.channel.request('close', {}, 2_000).finally(() => child.channel.close(reason));
+  /**
+   * End one worker's delegation. Resolves true once the worker confirmed that no agent input it
+   * queued or is writing can take effect any more, false when it could not confirm (it is gone,
+   * or did not answer; its channel is closed either way, which ends its delegation on its side).
+   */
+  private endChild(child: ChildRecord, reason: string): Promise<boolean> {
+    if (child.fenced !== null) return child.fenced;
+    if (child.closed === null) child.closed = reason;
+    if (child.initialTask === 'pending') child.initialTask = 'closed';
+    child.fenced = (async () => {
+      const reply = await child.channel.request('close', {}, SUBAGENT_LIMITS.fenceTimeoutMs);
+      child.channel.close(reason);
+      return reply.ok && reply.value['fenced'] === true;
+    })();
+    void child.fenced.then(() => this.later(() => this.dropChild(child)));
+    return child.fenced;
+  }
+
+  private later(fn: () => void): void {
+    const timer = setTimeout(fn, this.deps.closedRetentionMs ?? SUBAGENT_LIMITS.closedRetentionMs);
+    timer.unref?.();
+  }
+
+  /** Forget a closed worker's record; its parent still knows the handle was closed. */
+  private dropChild(child: ChildRecord): void {
+    if (this.children.get(child.handle) !== child) return;
+    this.children.delete(child.handle);
+    child.parent.children.delete(child.handle);
+    void child.fenced?.then((fenced) => {
+      const retired = child.parent.retired;
+      retired.set(child.handle, fenced);
+      while (retired.size > SUBAGENT_LIMITS.retiredHandles) {
+        const oldest = retired.keys().next();
+        if (oldest.done) break;
+        retired.delete(oldest.value);
+      }
+    });
+  }
+
+  /** Forget a revoked parent once its workers' records are gone. */
+  private dropParent(parent: ParentRecord): void {
+    for (const handle of [...parent.children]) {
+      const child = this.children.get(handle);
+      if (child) this.dropChild(child);
+    }
+    if (this.parents.get(parent.credential.id) === parent) {
+      this.parents.delete(parent.credential.id);
+    }
   }
 
   // ------------------------------------------------------------------------------------------
@@ -284,16 +475,42 @@ export class SubagentHub {
     }
   }
 
-  private ownedChild(parent: ParentRecord, args: Record<string, unknown>): ChildRecord {
+  /** The parent's worker for `agent_id`: live, or a closed one whose record was dropped. */
+  private ownedChild(
+    parent: ParentRecord,
+    args: Record<string, unknown>,
+  ): ChildRecord | { readonly retired: true; readonly fenced: boolean } {
     const handle = args['agent_id'];
-    const child = isIdent(handle, 64) ? this.children.get(handle) : undefined;
-    if (!child || child.parent !== parent) throw new ToolError('no such agent');
-    return child;
+    if (!isIdent(handle, 64)) throw new ToolError('no such agent');
+    const child = this.children.get(handle);
+    if (child && child.parent === parent) return child;
+    const retired = parent.retired.get(handle);
+    if (retired !== undefined) return { retired: true, fenced: retired };
+    throw new ToolError('no such agent');
   }
 
   // ------------------------------------------------------------------------------------------
   // Tools
   // ------------------------------------------------------------------------------------------
+
+  /** What a launch by this parent reads now, from disk. */
+  private parentSources(
+    harness: DelegatedHarness,
+    directory: string,
+    codexHome: string | undefined,
+  ): { claude?: ClaudeSources; codex?: CodexSources } {
+    if (harness === 'claude') return { claude: diskClaudeSources(directory, this.env) };
+    return {
+      codex: {
+        rules: codexHome === undefined ? 'error' : readCodexRules(codexHome),
+        config:
+          codexHome === undefined
+            ? { kind: 'error' }
+            : readFileSource(path.join(codexHome, 'config.toml')),
+        projectCodex: existence(path.join(directory, '.codex')),
+      },
+    };
+  }
 
   private async spawnAgent(
     parent: ParentRecord,
@@ -304,9 +521,8 @@ export class SubagentHub {
       return refused('unsupported', 'the harness must be claude or codex');
     }
     const task = args['task'];
-    if (task !== undefined && agentTextRefusal(task) !== null) {
-      return refused('malformed', agentTextRefusal(task) as string);
-    }
+    const taskRefusal = task === undefined ? null : agentTextRefusal(task);
+    if (taskRefusal !== null) return refused('malformed', taskRefusal);
     if (!this.deps.availableHarnesses().includes(harness)) {
       return refused('unavailable', `${harness} is not available on this machine`);
     }
@@ -314,32 +530,67 @@ export class SubagentHub {
     if (live + parent.reservations >= SUBAGENT_LIMITS.childrenPerParent) {
       return refused('limit', `at most ${SUBAGENT_LIMITS.childrenPerParent} workers per parent`);
     }
-    // Posture before any allocation (port, worktree, process).
-    const posture = containmentRefusal(parent.posture, HOST_CHILD_POSTURE);
-    if (posture !== null) return refused('posture', posture);
-
+    // Reserved from here, so concurrent spawns waiting on the checks below count against the cap.
     parent.reservations++;
-    let channel: ChildChannel | null = null;
+    const spawned: { channel: ChildChannel | null } = { channel: null };
     try {
+      // Policy before any allocation (port, worktree, process): the worker's whole launch,
+      // resolved from what it will read, within the parent's launch policy and its current one.
+      const checkout = await this.deps.childCheckout(parent.repository);
+      if (!checkout.ok) return refused('unavailable', checkout.error);
+      const home = this.deps.ordinaryCodexHome();
+      const childLaunch = resolveChildLaunch(harness, {
+        claude: {
+          user: readFileSource(path.join(claudeUserDir(this.env), 'settings.json')),
+          project: checkout.project,
+          local: checkout.local,
+        },
+        codex: {
+          rules: readCodexRules(home),
+          config: readFileSource(path.join(home, 'config.toml')),
+          projectCodex: checkout.projectCodex,
+        },
+      });
+      const current = resolveParentPolicy(
+        parent.harness,
+        parent.args,
+        this.parentSources(parent.harness, parent.directory, parent.codexHome),
+      );
+      const contained =
+        policyRefusal(parent.policy, childLaunch) ?? policyRefusal(current, childLaunch);
+      if (contained !== null || !childLaunch.ok) {
+        return refused('posture', contained ?? 'the worker policy is not comparable');
+      }
+      const why = await this.confirmParent(parent);
+      if (why !== null) return refused('revoked', why);
+
       const branch = `remi-agent-${(parent.sessionId ?? 'x').slice(0, 8)}-${randomBytes(4).toString('hex')}`;
       const outcome = await this.deps.startDelegated(
         undefined,
-        { harness, workspace: { repository: parent.repository, worktree: { branch } } },
+        {
+          harness,
+          workspace: {
+            repository: parent.repository,
+            // At the commit whose settings were just compared.
+            worktree: { branch, base: checkout.commit },
+          },
+        },
         {
           role: 'child',
-          hostArgs: hostChildArgs(harness),
+          hostArgs: childLaunch.args,
+          beforeEffect: () => this.confirmParent(parent),
           onSpawn: (process, pid) => {
-            channel = new ChildChannel(
+            spawned.channel = new ChildChannel(
               process,
               pid,
-              { role: 'child', hostArgs: hostChildArgs(harness) },
+              { role: 'child', hostArgs: childLaunch.args },
               {},
               (sessionId, p) => this.deps.liveSession(sessionId)?.pid === p,
             );
           },
         },
       );
-      const opened = channel as ChildChannel | null;
+      const opened = spawned.channel;
       if (!outcome.ok) {
         opened?.close('the worker did not start');
         return refused('unavailable', outcome.error);
@@ -366,18 +617,26 @@ export class SubagentHub {
         sessionId: binding.sessionId,
         channel: opened,
         closed: null,
+        fenced: null,
+        initialTask: typeof task === 'string' ? 'pending' : 'none',
         sends: new Map(),
       };
       this.children.set(handle, child);
       parent.children.add(handle);
       opened.events.onClosed = (reason) => {
         if (child.closed === null) child.closed = reason;
+        if (child.initialTask === 'pending') child.initialTask = 'closed';
+        // A worker whose channel went without the hub ending it is gone: nothing to fence.
+        if (child.fenced === null) {
+          child.fenced = Promise.resolve(false);
+          this.later(() => this.dropChild(child));
+        }
       };
       // The parent may have lost its authority while the worker started.
-      const why = this.authority(parent);
-      if (why !== null) {
-        this.endChild(child, why);
-        return refused('revoked', why);
+      const lost = this.authority(parent);
+      if (lost !== null) {
+        await this.endChild(child, lost);
+        return refused('revoked', lost);
       }
       if (typeof task === 'string') void this.deliverInitialTask(child, task);
       this.deps.log(
@@ -389,29 +648,48 @@ export class SubagentHub {
         session_id: binding.sessionId,
         harness,
         ...(outcome.directory !== undefined && { directory: outcome.directory }),
-        initial_task: typeof task === 'string' ? 'pending' : 'none',
+        initial_task: child.initialTask,
       };
     } finally {
       parent.reservations--;
     }
   }
 
-  /** The initial task goes through the inbox like any message, once the worker is ready. */
+  /**
+   * The initial task goes through the inbox like any message, once the worker is ready. Its
+   * outcome is the worker's `initial_task`, which `read_messages` and `wait_agent` report:
+   * `accepted`, `uncertain`, `refused`, `closed`, or `expired` when the worker never became ready
+   * within the window (a folder-trust dialog, or a person holding it).
+   */
   private async deliverInitialTask(child: ChildRecord, task: string): Promise<void> {
-    const deadline = Date.now() + SUBAGENT_LIMITS.initialTaskWindowMs;
+    const deadline =
+      Date.now() + (this.deps.initialTaskWindowMs ?? SUBAGENT_LIMITS.initialTaskWindowMs);
     const requestId = `initial-${child.handle}`;
-    while (Date.now() < deadline && child.closed === null) {
-      const result = await this.send(child, requestId, task);
-      // Only a refusal wrote nothing; anything else (accepted, uncertain) is final. A worker that
-      // is starting (no thread or input view yet), shows a dialog (folder trust), or is in a
-      // person's hands keeps the task pending until the window ends.
-      if (
-        result['outcome'] !== 'refused' ||
-        !['busy', 'prompt_up', 'human_active', 'unavailable'].includes(String(result['code']))
-      ) {
+    while (child.initialTask === 'pending') {
+      if (child.closed !== null) {
+        child.initialTask = 'closed';
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      if (Date.now() >= deadline) {
+        child.initialTask = 'expired';
+        this.deps.log(`[Subagents] worker ${child.handle}: the initial task expired unsent`);
+        return;
+      }
+      const result = await this.send(child, requestId, task);
+      if (child.initialTask !== 'pending') return;
+      if (result['outcome'] === 'accepted') {
+        child.initialTask = 'accepted';
+        return;
+      }
+      if (result['outcome'] !== 'refused') {
+        child.initialTask = 'uncertain';
+        return;
+      }
+      if (!RETRYABLE.has(String(result['code']))) {
+        child.initialTask = child.closed !== null ? 'closed' : 'refused';
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, deadline - Date.now())));
     }
   }
 
@@ -422,19 +700,28 @@ export class SubagentHub {
   ): Promise<Record<string, unknown>> {
     const known = child.sends.get(requestId);
     if (known) return known;
+    if (child.sends.size >= SUBAGENT_LIMITS.messagesPerWorker) {
+      return Promise.resolve(
+        refused('limit', 'this worker took its last message; close it and spawn another'),
+      );
+    }
     const result = (async (): Promise<Record<string, unknown>> => {
       const why = this.authority(child.parent);
       if (why !== null) return refused('revoked', why);
       if (child.closed !== null) return refused('closed', child.closed);
+      // The worker writes nothing past this: the parent's lease, or this request's own deadline.
+      const deadline = Math.min(child.parent.expiresAt, Date.now() + SUBAGENT_LIMITS.sendTimeoutMs);
       const reply = await child.channel.request(
         'send',
-        { requestId, parentSessionId: child.parent.sessionId, text },
+        { requestId, parentSessionId: child.parent.sessionId, text, deadline },
         SUBAGENT_LIMITS.sendTimeoutMs,
       );
       if (!reply.ok) return { outcome: 'uncertain', reason: 'the worker channel was lost' };
       const value = reply.value['result'];
-      if (!value || typeof value !== 'object') return { outcome: 'uncertain' };
-      return value as Record<string, unknown>;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return { outcome: 'uncertain' };
+      }
+      return { ...value };
     })();
     child.sends.set(requestId, result);
     // A refusal wrote nothing, so the same request id may be tried again.
@@ -443,9 +730,6 @@ export class SubagentHub {
         child.sends.delete(requestId);
       }
     });
-    while (child.sends.size > SUBAGENT_LIMITS.rememberedSends) {
-      child.sends.delete(child.sends.keys().next().value as string);
-    }
     return result;
   }
 
@@ -454,18 +738,21 @@ export class SubagentHub {
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const child = this.ownedChild(parent, args);
+    if (!('handle' in child)) return refused('closed', 'the worker is closed');
     const text = args['message'];
     const refusal = agentTextRefusal(text);
-    if (refusal !== null) return refused('malformed', refusal);
-    const requestId = args['request_id'];
-    if (requestId !== undefined && !isIdent(requestId, 64)) {
-      return refused('malformed', 'request_id must be up to 64 letters, digits, or ._:-');
+    if (refusal !== null || typeof text !== 'string') {
+      return refused('malformed', refusal ?? 'the message must be text');
     }
-    return this.send(
-      child,
-      typeof requestId === 'string' ? `p-${requestId}` : `h-${randomBytes(9).toString('hex')}`,
-      text as string,
-    );
+    // A stable id is what makes a retry safe: the same id is never written twice.
+    const requestId = args['request_id'];
+    if (!isIdent(requestId, 64)) {
+      return refused(
+        'malformed',
+        'request_id is required: up to 64 letters, digits, or ._:-, the same on a retry',
+      );
+    }
+    return this.send(child, `p-${requestId}`, text);
   }
 
   private async readMessages(
@@ -473,7 +760,11 @@ export class SubagentHub {
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const child = this.ownedChild(parent, args);
-    if (child.closed !== null) return { closed: true, reason: child.closed, entries: [] };
+    if (!('handle' in child)) return { closed: true, reason: 'the worker is closed', entries: [] };
+    const initial = { initial_task: child.initialTask };
+    if (child.closed !== null) {
+      return { closed: true, reason: child.closed, entries: [], ...initial };
+    }
     const cursor = args['cursor'];
     const limit = args['limit'];
     if (cursor !== undefined && typeof cursor !== 'string') return refused('malformed', 'cursor');
@@ -488,13 +779,25 @@ export class SubagentHub {
       },
       SUBAGENT_LIMITS.readTimeoutMs,
     );
-    if (!reply.ok)
-      return { closed: true, reason: child.closed ?? 'the worker channel was lost', entries: [] };
-    const read = reply.value['read'] as Record<string, unknown> | undefined;
-    if (!read) return refused('unavailable');
-    if (read['kind'] === 'expired') return { expired: true, cursor: read['cursor'] };
-    if (read['kind'] === 'invalid_cursor') return refused('malformed', 'unknown cursor');
-    return { entries: read['entries'], cursor: read['cursor'], closed: read['closed'] === true };
+    if (!reply.ok) {
+      return {
+        closed: true,
+        reason: child.closed ?? 'the worker channel was lost',
+        entries: [],
+        ...initial,
+      };
+    }
+    const read = reply.value['read'];
+    if (!read || typeof read !== 'object' || Array.isArray(read)) return refused('unavailable');
+    const page = read as Record<string, unknown>;
+    if (page['kind'] === 'expired') return { expired: true, cursor: page['cursor'], ...initial };
+    if (page['kind'] === 'invalid_cursor') return refused('malformed', 'unknown cursor');
+    return {
+      entries: page['entries'],
+      cursor: page['cursor'],
+      closed: page['closed'] === true,
+      ...initial,
+    };
   }
 
   private async waitAgent(
@@ -503,25 +806,51 @@ export class SubagentHub {
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const child = this.ownedChild(parent, args);
-    if (child.closed !== null) return { ready: true, closed: true, reason: child.closed };
+    if (!('handle' in child)) return { ready: true, closed: true, reason: 'the worker is closed' };
+    if (child.closed !== null) {
+      return { ready: true, closed: true, reason: child.closed, initial_task: child.initialTask };
+    }
     const cursor = args['cursor'];
     if (cursor !== undefined && typeof cursor !== 'string') return refused('malformed', 'cursor');
     const seconds = typeof args['timeout_seconds'] === 'number' ? args['timeout_seconds'] : 30;
     const timeoutMs = Math.max(0, Math.min(MAILBOX_LIMITS.waitMs, Math.floor(seconds * 1000)));
-    const reply = await Promise.race([
-      child.channel.request(
-        'wait',
-        { ...(cursor !== undefined && { cursor }), timeoutMs },
-        timeoutMs + 5_000,
-      ),
-      new Promise<null>((resolve) =>
-        signal.addEventListener('abort', () => resolve(null), { once: true }),
-      ),
-    ]);
-    if (reply === null) return { ready: false, cancelled: true };
-    if (!reply.ok)
-      return { ready: true, closed: true, reason: child.closed ?? 'the worker channel was lost' };
-    return { ready: reply.value['ready'] === true, closed: reply.value['closed'] === true };
+    const waitId = randomBytes(9).toString('base64url');
+    let onAbort: (() => void) | null = null;
+    const cancelled = new Promise<null>((resolve) => {
+      onAbort = () => resolve(null);
+      if (signal.aborted) resolve(null);
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const reply = await Promise.race([
+        child.channel.request(
+          'wait',
+          { ...(cursor !== undefined && { cursor }), timeoutMs, waitId },
+          timeoutMs + 5_000,
+        ),
+        cancelled,
+      ]);
+      if (reply === null) {
+        // The caller went away: end the worker's wait now rather than at its timeout.
+        void child.channel.request('cancel', { waitId }, SUBAGENT_LIMITS.checkTimeoutMs);
+        return { ready: false, cancelled: true };
+      }
+      if (!reply.ok) {
+        return {
+          ready: true,
+          closed: true,
+          reason: child.closed ?? 'the worker channel was lost',
+          initial_task: child.initialTask,
+        };
+      }
+      return {
+        ready: reply.value['ready'] === true,
+        closed: reply.value['closed'] === true,
+        initial_task: child.initialTask,
+      };
+    } finally {
+      if (onAbort !== null) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async closeAgent(
@@ -529,8 +858,10 @@ export class SubagentHub {
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const child = this.ownedChild(parent, args);
-    this.endChild(child, 'closed by the parent');
-    return { closed: true };
+    if (!('handle' in child)) return { closed: true, fenced: child.fenced };
+    // Answered once the worker is fenced, so nothing the parent sent before can land after this.
+    const fenced = await this.endChild(child, 'closed by the parent');
+    return { closed: true, fenced };
   }
 
   // ------------------------------------------------------------------------------------------
@@ -549,8 +880,9 @@ export class SubagentHub {
       case 'revoke': {
         const parent = this.parentBySession(args['session_id']);
         if (!parent) throw new ToolError('no enrolled parent with that session id');
-        this.revoke(parent, 'revoked by the owner');
-        return { revoked: true };
+        // Answered once every worker is fenced (or could not confirm it).
+        const { workers, fenced } = await this.revoke(parent, 'revoked by the owner');
+        return { revoked: true, workers, fenced };
       }
       case 'takeover':
       case 'handback': {
@@ -599,27 +931,25 @@ export class SubagentHub {
     if (typeof directory !== 'string' || !path.isAbsolute(directory)) {
       throw new ToolError('directory must be an absolute path');
     }
-    const launchArgs = args['args'] ?? [];
-    if (!Array.isArray(launchArgs) || !launchArgs.every((a) => typeof a === 'string')) {
+    const rawArgs = args['args'] ?? [];
+    if (!Array.isArray(rawArgs) || !rawArgs.every((a) => typeof a === 'string')) {
       throw new ToolError('args must be a list of strings');
     }
-    const parsed = parseParentArgs(harness, launchArgs as string[]);
-    if (!parsed.ok) throw new ToolError(parsed.reason);
-    const posture = resolveParentPosture(harness, launchArgs as string[], directory, this.deps.env);
-    if (!posture.ok)
-      throw new ToolError(`the parent's posture is not comparable: ${posture.reason}`);
+    const launchArgs: string[] = [...rawArgs];
     const repo = await this.deps.resolveRepository(directory);
     if (!repo.ok) throw new ToolError(repo.error);
-
-    let codexHome: string | undefined;
-    if (harness === 'codex') {
-      if (this.deps.codexParents !== true) {
-        throw new ToolError(
-          'Codex parents are not enabled on this hub until their isolation is verified live; enroll a Claude parent (Codex workers are supported)',
-        );
-      }
-      codexHome = this.checkCodexHome(args['codex_home']);
+    // Claude reads its project settings in the directory it starts in; the comparison reads the
+    // same files only when that is the checkout's top level.
+    if (realpathOr(directory) !== realpathOr(repo.top)) {
+      throw new ToolError('enroll a parent at the top level of its checkout');
     }
+    const codexHome = harness === 'codex' ? this.checkCodexHome(args['codex_home']) : undefined;
+    const policy = resolveParentPolicy(
+      harness,
+      launchArgs,
+      this.parentSources(harness, directory, codexHome),
+    );
+    if (!policy.ok) throw new ToolError(`the parent's policy is not comparable: ${policy.reason}`);
 
     const credential = mintCredential();
     const credentialPath = path.join(this.layout.credentialDir, `${credential.id}.cred`);
@@ -634,7 +964,7 @@ export class SubagentHub {
       '--credential',
       credentialPath,
     ];
-    const hostArgs = [...(launchArgs as string[])];
+    const hostArgs = [...launchArgs];
     if (harness === 'claude') {
       const descriptor = path.join(this.layout.launchDir, `${credential.id}.json`);
       writePrivateFile(
@@ -657,21 +987,24 @@ export class SubagentHub {
       harness,
       directory,
       repository: repo.repository,
-      posture,
+      args: launchArgs,
+      policy,
       codexHome,
       files,
       expiresAt: Date.now() + (this.deps.leaseMs ?? SUBAGENT_LIMITS.leaseMs),
       sessionId: null,
       channel: null,
       revoked: null,
+      revocation: null,
       shim: null,
       reservations: 0,
       children: new Set(),
+      retired: new Map(),
       timer: null,
     };
     this.parents.set(credential.id, parent);
     parent.timer = setTimeout(
-      () => this.revoke(parent, 'the lease expired'),
+      () => void this.revoke(parent, 'the lease expired'),
       Math.max(0, parent.expiresAt - Date.now()),
     );
 
@@ -688,8 +1021,8 @@ export class SubagentHub {
             pid,
             { role: 'parent', hostArgs, ...(codexHome !== undefined && { codexHome }) },
             {
-              onIncarnation: () => this.revoke(parent, 'the parent runtime changed'),
-              onClosed: (reason) => this.revoke(parent, reason),
+              onIncarnation: () => void this.revoke(parent, 'the parent runtime changed'),
+              onClosed: (reason) => void this.revoke(parent, reason),
             },
             (sessionId, p) => this.deps.liveSession(sessionId)?.pid === p,
           );
@@ -697,10 +1030,10 @@ export class SubagentHub {
       },
     );
     if (!outcome.ok) {
-      this.revoke(parent, 'the parent did not start');
+      void this.revoke(parent, 'the parent did not start');
       throw new ToolError(outcome.error);
     }
-    const channel = parent.channel as ChildChannel | null;
+    const channel: ChildChannel | null = parent.channel;
     const binding = channel
       ? await Promise.race([
           channel.bound,
@@ -710,7 +1043,7 @@ export class SubagentHub {
         ])
       : null;
     if (binding === null || binding.sessionId !== outcome.sessionId) {
-      this.revoke(parent, 'the parent did not bind');
+      void this.revoke(parent, 'the parent did not bind');
       throw new ToolError('the parent started but did not bind; it has no delegation');
     }
     parent.sessionId = binding.sessionId;
@@ -723,8 +1056,18 @@ export class SubagentHub {
     };
   }
 
-  /** A delegated Codex parent's home: owner-provisioned, private, not the ordinary one, unshared. */
+  /**
+   * A delegated Codex parent's home: the one home the hub was told is verified, owner-provisioned
+   * and private, apart from every ordinary home (not one of them, nor inside or around one), with
+   * no app-server of its own yet, and reserved by no other live parent.
+   */
   private checkCodexHome(value: unknown): string {
+    const verified = this.deps.codexParentHome;
+    if (verified === undefined) {
+      throw new ToolError(
+        'Codex parents are not enabled on this hub until their isolation is verified live; enroll a Claude parent (Codex workers are supported)',
+      );
+    }
     if (typeof value !== 'string' || !path.isAbsolute(value)) {
       throw new ToolError('a Codex parent needs --codex-home, an owner-provisioned dedicated home');
     }
@@ -736,25 +1079,29 @@ export class SubagentHub {
     } catch {
       throw new ToolError('the Codex home does not exist');
     }
+    if (real !== realpathOr(verified)) {
+      throw new ToolError('that Codex home is not the one verified for delegated parents');
+    }
     if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
       throw new ToolError('the Codex home must be a directory only you can use (chmod 700)');
     }
-    let ordinary: string;
-    try {
-      ordinary = fs.realpathSync(this.deps.ordinaryCodexHome());
-    } catch {
-      ordinary = this.deps.ordinaryCodexHome();
+    const ordinaryHomes = this.deps.ordinaryCodexHomes();
+    if (ordinaryHomes === null) {
+      throw new ToolError(
+        'the profile settings cannot be read, so the Codex home cannot be checked',
+      );
     }
-    if (real === ordinary) throw new ToolError('the Codex home must not be the ordinary one');
+    for (const ordinary of ordinaryHomes) {
+      if (overlaps(real, realpathOr(ordinary))) {
+        throw new ToolError('the Codex home must be apart from every ordinary or profile home');
+      }
+    }
     // Its own app-server starts with this parent: one already listening (or a stale socket) is
     // shared with something else, or left by an earlier parent, so it is not this launch's own.
-    try {
-      fs.lstatSync(path.join(real, 'app-server-control', 'app-server-control.sock'));
+    if (existence(path.join(real, 'app-server-control', 'app-server-control.sock')) !== false) {
       throw new ToolError(
         'the Codex home already has an app-server control socket; stop that app-server first',
       );
-    } catch (error) {
-      if (error instanceof ToolError) throw error;
     }
     for (const parent of this.parents.values()) {
       if (parent.revoked === null && parent.codexHome === real) {

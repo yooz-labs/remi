@@ -15,7 +15,8 @@
  * A request on an unbound, replaced or closed channel is refused, and channel loss resolves
  * every pending request as `lost` (the caller decides `uncertain`; nothing is replayed).
  *
- * Only inbox send/read/wait/close and the owner's takeover/hand-back cross it.
+ * Only inbox send/read/wait (and cancelling a wait)/close, the hub's authority check of a
+ * parent's runtime, and the owner's takeover/hand-back cross it.
  */
 
 import type { ChildProcess } from 'node:child_process';
@@ -34,7 +35,15 @@ export interface LaunchFrame {
   readonly codexHome?: string | undefined;
 }
 
-export type ChannelOp = 'send' | 'read' | 'wait' | 'close' | 'takeover' | 'handback';
+export type ChannelOp =
+  | 'send'
+  | 'read'
+  | 'wait'
+  | 'cancel'
+  | 'close'
+  | 'check'
+  | 'takeover'
+  | 'handback';
 
 export interface ChannelBinding {
   readonly sessionId: string;

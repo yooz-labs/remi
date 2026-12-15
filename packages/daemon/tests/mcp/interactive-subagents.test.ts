@@ -424,7 +424,11 @@ describe('interactive subagents through the hub, the shim and the private channe
   }, 30_000);
 
   test('a send is busy until the turn ends; a repeated request id is written once', async () => {
-    const busy = await mcp.call('send_message', { agent_id: worker.agentId, message: 'too soon' });
+    const busy = await mcp.call('send_message', {
+      agent_id: worker.agentId,
+      message: 'too soon',
+      request_id: 'r-1',
+    });
     expect(busy.value).toEqual({ outcome: 'refused', code: 'busy' });
     const before = await mcp.call('read_messages', { agent_id: worker.agentId });
     const cursor = before.value['cursor'] as string;
@@ -490,13 +494,22 @@ describe('interactive subagents through the hub, the shim and the private channe
     const refused = await mcp.call('send_message', {
       agent_id: worker.agentId,
       message: 'blocked',
+      request_id: 'r-blocked',
     });
     expect(refused.value).toEqual({ outcome: 'refused', code: 'human_active' });
     const back = await owner('handback', worker.sessionId);
     expect(back.code, back.err).toBe(0);
+    // Hand-back makes any earlier readiness stale: the worker must be seen idle again.
+    await postHook(worker.sessionId, claudeIdOf(worker.agent), {
+      hook_event_name: 'Notification',
+      notification_type: 'idle_prompt',
+      message: 'Claude is waiting for your input',
+    });
+    await new Promise((r) => setTimeout(r, 300));
     const sent = await mcp.call('send_message', {
       agent_id: worker.agentId,
       message: 'after hand-back',
+      request_id: 'r-after',
     });
     expect(sent.value).toEqual({ outcome: 'accepted', method: 'pty' });
     await pollUntil(() => worker.agent.stdin().includes('after hand-back'), 10_000, 'the line');
@@ -571,15 +584,71 @@ describe('interactive subagents through the hub, the shim and the private channe
     await mcp.call('close_agent', { agent_id: spawned.value['agent_id'] });
   }, 60_000);
 
+  test('a worker whose checkout would carry an allow rule its parent lacks is refused before allocation', async () => {
+    const git = (...a: string[]) =>
+      spawnSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...a], {
+        cwd: rig.repo,
+        stdio: 'ignore',
+      });
+    const settings = path.join(rig.repo, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, JSON.stringify({ permissions: { allow: ['Bash(curl:*)'] } }));
+    git('add', '.claude/settings.json');
+    git('commit', '-qm', 'allow curl');
+    // The parent's own checkout does not carry it (an uncommitted edit); a new worktree would.
+    fs.writeFileSync(settings, '{}');
+    const worktrees = path.join(path.dirname(rig.repo), 'remi-worktrees');
+    const before = fs.readdirSync(worktrees).length;
+    const agentsBefore = agents('claude').length;
+    const refused = await mcp.call('spawn_agent', { harness: 'claude' });
+    expect(refused.value['code'], refused.text).toBe('posture');
+    expect(String(refused.value['reason'])).toContain('allow rules');
+    expect(fs.readdirSync(worktrees).length).toBe(before);
+    expect(agents('claude').length).toBe(agentsBefore);
+    git('checkout', '--', '.claude/settings.json');
+    git('rm', '-q', '.claude/settings.json');
+    git('commit', '-qm', 'drop it');
+  }, 60_000);
+
+  test("a Codex worker's MCP servers are off for its launch; an allowing rule in its home refuses it", async () => {
+    const home = rig.server.codexHome;
+    fs.writeFileSync(path.join(home, 'config.toml'), '[mcp_servers.docs]\ncommand = "docs"\n');
+    const spawned = await mcp.call('spawn_agent', { harness: 'codex' });
+    expect(spawned.value['outcome'], spawned.text).toBe('accepted');
+    const a = await waitForAgent(spawned.value['directory'] as string, 'codex');
+    const at = a.argv.indexOf('mcp_servers.docs.enabled=false');
+    expect(at).toBeGreaterThan(0);
+    expect(a.argv[at - 1]).toBe('-c');
+    expect((await mcp.call('close_agent', { agent_id: spawned.value['agent_id'] })).value).toEqual({
+      closed: true,
+      fenced: true,
+    });
+    fs.rmSync(path.join(home, 'config.toml'));
+    fs.mkdirSync(path.join(home, 'rules'));
+    fs.writeFileSync(
+      path.join(home, 'rules', 'default.rules'),
+      'prefix_rule(pattern=["curl"], decision="allow")\n',
+    );
+    const refused = await mcp.call('spawn_agent', { harness: 'codex' });
+    expect(refused.value['code'], refused.text).toBe('posture');
+    fs.rmSync(path.join(home, 'rules'), { recursive: true });
+  }, 60_000);
+
   test('close_agent ends the delegation, idempotently; the session stays for the human', async () => {
+    // Answered once the worker confirmed it is fenced.
     const closed = await mcp.call('close_agent', { agent_id: worker.agentId });
-    expect(closed.value).toEqual({ closed: true });
+    expect(closed.value).toEqual({ closed: true, fenced: true });
     expect((await mcp.call('close_agent', { agent_id: worker.agentId })).value).toEqual({
       closed: true,
+      fenced: true,
     });
     const read = await mcp.call('read_messages', { agent_id: worker.agentId });
     expect(read.value['closed']).toBe(true);
-    const send = await mcp.call('send_message', { agent_id: worker.agentId, message: 'late' });
+    const send = await mcp.call('send_message', {
+      agent_id: worker.agentId,
+      message: 'late',
+      request_id: 'r-late',
+    });
     expect(send.value['outcome']).toBe('refused');
     expect(liveEntries().some((e) => e.sessionId === worker.sessionId)).toBe(true);
   }, 30_000);
@@ -591,6 +660,8 @@ describe('interactive subagents through the hub, the shim and the private channe
     const credentialPath = config.args[config.args.indexOf('--credential') + 1];
     const revoked = await owner('revoke', parent.sessionId);
     expect(revoked.code, revoked.err).toBe(0);
+    // Answered once every worker still delegated confirmed its fence.
+    expect(JSON.parse(revoked.out)).toEqual({ revoked: true, workers: 1, fenced: 1 });
     expect(fs.existsSync(credentialPath)).toBe(false);
     expect(fs.existsSync(parent.descriptor)).toBe(false);
     const after = await mcp.call('read_messages', { agent_id: extra.value['agent_id'] });

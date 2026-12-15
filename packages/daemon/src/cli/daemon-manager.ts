@@ -632,6 +632,11 @@ export interface SpawnResult {
  */
 export interface DelegatedSpawn {
   readonly onSpawn: (child: ReturnType<typeof spawn>, pid: number) => void;
+  /**
+   * The hub's authority recheck right before the launch's effects (the start path calls it before
+   * the worktree is made and before the daemon is spawned); a reason stops the launch there.
+   */
+  readonly beforeEffect?: ((stage: 'worktree' | 'spawn') => Promise<string | null>) | undefined;
 }
 
 export async function spawnRemiDaemon(

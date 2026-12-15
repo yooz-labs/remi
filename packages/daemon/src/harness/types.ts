@@ -201,6 +201,11 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
+   * on an idle thread and refuses `busy` while one runs, never steering it.
+   */
+  readonly agentChat?: HarnessStructuredChat | undefined;
   readonly compact?:
     | ((
         request: CompactionRequest,
