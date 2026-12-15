@@ -1576,6 +1576,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     const { bridge, decisions, presented, sessionStartCalls, stopCalls } = setupHarness({
       holdMs: 5000,
       resumeConversationId: SUB_CONV,
+      getBoundConversationId: () => SUB_CONV,
     });
     await bridge.start();
     const scriptPath = ensureAgyHookBridgeScript(hooksDir);
@@ -1996,6 +1997,64 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       expect(JSON.parse(res.stdout), event).toEqual({});
     }
 
+    // Foreign root-only PreToolUse and Stop (missing or whitespace-only conversationId) must also be
+    // rejected before onAnyHook and dispatch, create zero cards, and preserve the active hold.
+    const foreignRootOnlyRun = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      rootConversationId: FOREIGN_CONV,
+      toolCall: {
+        id: 'foreign-root-only-run-1',
+        name: 'run_command',
+        args: { CommandLine: 'echo foreign-root' },
+      },
+    });
+    expect(foreignRootOnlyRun.code).toBe(1);
+    expect(foreignRootOnlyRun.stdout.trim()).toBe('');
+
+    const foreignRootWhitespaceRun = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: '   ',
+      rootConversationId: FOREIGN_CONV,
+      toolCall: {
+        id: 'foreign-root-ws-run-1',
+        name: 'run_command',
+        args: { CommandLine: 'echo foreign-ws' },
+      },
+    });
+    expect(foreignRootWhitespaceRun.code).toBe(1);
+    expect(foreignRootWhitespaceRun.stdout.trim()).toBe('');
+
+    const foreignRootOnlyAsk = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      rootConversationId: FOREIGN_CONV,
+      toolCall: {
+        id: 'foreign-root-only-ask-1',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Foreign root only?' }] },
+      },
+    });
+    expect(foreignRootOnlyAsk.code).toBe(1);
+    expect(foreignRootOnlyAsk.stdout.trim()).toBe('');
+
+    const foreignRootOnlyStop = await runWithBridge('Stop', {
+      hookEventName: 'Stop',
+      rootConversationId: FOREIGN_CONV,
+      executionNum: 0,
+      terminationReason: 'NONE',
+    });
+    expect(foreignRootOnlyStop.code).toBe(0);
+    expect(JSON.parse(foreignRootOnlyStop.stdout)).toEqual({});
+
+    const foreignRootWhitespaceStop = await runWithBridge('Stop', {
+      hookEventName: 'Stop',
+      conversationId: '   ',
+      rootConversationId: FOREIGN_CONV,
+      executionNum: 0,
+      terminationReason: 'NONE',
+    });
+    expect(foreignRootWhitespaceStop.code).toBe(0);
+    expect(JSON.parse(foreignRootWhitespaceStop.stdout)).toEqual({});
+
     expect(anyHookCalls).toHaveLength(anyHooksAfterMain);
     expect(sessionStartCalls).toHaveLength(0);
     expect(preInvocations).toHaveLength(0);
@@ -2005,10 +2064,17 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(resolved).toHaveLength(0);
     expect(presented).toHaveLength(1);
     expect(decisions.isHeld(card.id)).toBe(true);
-    expect(bridgeLogs.some((l) => l.includes('ignoring PreToolUse for foreign conversation'))).toBe(
-      true,
-    );
-    expect(bridgeLogs.some((l) => l.includes('ignoring Stop for foreign conversation'))).toBe(true);
+    expect(
+      bridgeLogs.some((l) =>
+        l.includes(`ignoring PreToolUse for foreign conversation ${FOREIGN_CONV.slice(-8)}`),
+      ),
+    ).toBe(true);
+    expect(
+      bridgeLogs.some((l) =>
+        l.includes(`ignoring Stop for foreign conversation ${FOREIGN_CONV.slice(-8)}`),
+      ),
+    ).toBe(true);
+    expect(bridgeLogs.some((l) => l.includes('foreign conversation unknown'))).toBe(false);
 
     // Subagent pass-through stays preserved while bound to MAIN_CONV.
     const subRun = await runWithBridge('PreToolUse', {
@@ -2209,6 +2275,177 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(upgraded.presented).toHaveLength(0);
     expect(upgraded.anyHookCalls).toHaveLength(0);
     upgraded.bridge.uninstallSync();
+  });
+
+  test('#1881: launch-order characterization when a pre-#1919 writer appends an unscoped hook after v2 install lock release', async () => {
+    // Launch v2 first; once installHooksJson releases .remi-hooks.lock, an older pre-#1919
+    // binary has no v2 conflict check and can append its unscoped remi-bridge-* entry.
+    const v2First = setupHarness({ holdMs: 5000, instanceId: 'inst-v2-first' });
+    await v2First.bridge.start();
+
+    const agentsDir = path.join(workDir, '.agents');
+    const hooksJsonPath = path.join(agentsDir, 'hooks.json');
+    expect(fs.existsSync(path.join(agentsDir, '.remi-hooks.lock'))).toBe(false);
+
+    const legacyRequests: Array<{ event: string | undefined; toolName: string | undefined }> = [];
+    const legacyServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          event?: string;
+          payload?: { toolCall?: { name?: string } };
+        };
+        legacyRequests.push({ event: parsed.event, toolName: parsed.payload?.toolCall?.name });
+        const body = JSON.stringify({ decision: 'ask' });
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        });
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => legacyServer.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const legacyPort = (legacyServer.address() as { port: number }).port;
+      const legacySid = generateId();
+      const legacyKey = `remi-bridge-${legacySid.slice(0, 8)}`;
+      const legacyBridgeFile = path.join(hooksDir, `agy-bridge-${legacySid}.json`);
+      const legacyScriptPath = path.join(hooksDir, 'agy-hook-bridge.mjs');
+
+      fs.writeFileSync(
+        legacyBridgeFile,
+        JSON.stringify({
+          url: `http://127.0.0.1:${legacyPort}/hook`,
+          nonce: 'legacy-nonce',
+          pid: process.pid,
+        }),
+        { mode: 0o600 },
+      );
+      // Realistic pre-#1919 helper: reads bridgeFile and posts directly with no instanceId check.
+      fs.writeFileSync(
+        legacyScriptPath,
+        [
+          "import fs from 'node:fs';",
+          "import http from 'node:http';",
+          'const argv = process.argv.slice(2);',
+          "const bf = argv[argv.indexOf('--bridge-file') + 1];",
+          "const ev = argv[argv.indexOf('--event') + 1];",
+          "const cfg = JSON.parse(fs.readFileSync(bf, 'utf8'));",
+          'const chunks = []; for await (const c of process.stdin) chunks.push(c);',
+          "const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');",
+          'const body = JSON.stringify({ event: ev, payload });',
+          'const u = new URL(cfg.url);',
+          'await new Promise((resolve) => {',
+          '  const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {',
+          '    const out = []; res.on("data", (d) => out.push(d)); res.on("end", () => { process.stdout.write(Buffer.concat(out).toString("utf8") + "\\n"); resolve(); });',
+          '  });',
+          '  req.end(body);',
+          '});',
+        ].join('\n'),
+        { mode: 0o700 },
+      );
+
+      // Simulate the downgraded pre-#1919 writer appending its unscoped entry to hooks.json.
+      const doc = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8')) as Record<string, unknown>;
+      const legacyPreCmd = `${process.execPath} ${legacyScriptPath} --bridge-file ${legacyBridgeFile} --event PreToolUse`;
+      doc[legacyKey] = {
+        PreToolUse: [
+          {
+            matcher: 'run_command|write_file|edit_file',
+            hooks: [{ type: 'command', command: legacyPreCmd, timeout: 60 }],
+          },
+        ],
+      };
+      fs.writeFileSync(hooksJsonPath, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o644 });
+
+      const v2Spec = doc[v2First.bridge.hookKey] as {
+        PreToolUse: Array<{ hooks: Array<{ command: string }> }>;
+      };
+      const v2PreCmd = mustItem(v2Spec.PreToolUse[0]?.hooks[0], 'v2 PreToolUse hook').command;
+
+      const runShellHook = async (
+        command: string,
+        stdinJson: unknown,
+        instanceIdEnv?: string,
+      ): Promise<{ code: number; stdout: string }> => {
+        const env: Record<string, string> = {
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          HOME: os.tmpdir(),
+        };
+        if (instanceIdEnv !== undefined) env[AGY_INSTANCE_ID_ENV] = instanceIdEnv;
+        const proc = Bun.spawn(['/bin/sh', '-c', command], {
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env,
+        });
+        proc.stdin.write(JSON.stringify(stdinJson));
+        proc.stdin.end();
+        const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+        return { code, stdout: stdout.trim() };
+      };
+
+      const v2Payload = {
+        hookEventName: 'PreToolUse',
+        conversationId: MAIN_CONV,
+        rootConversationId: MAIN_CONV,
+        toolCall: { id: 'tc-order-v2', name: 'run_command', args: { CommandLine: 'echo v2' } },
+      };
+
+      // 1) v2's own hook entry stays isolated from the legacy session (missing env -> fail open, 0 callbacks).
+      const legacyIntoV2 = await runShellHook(v2PreCmd, {
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'tc-order-legacy',
+          name: 'run_command',
+          args: { CommandLine: 'echo legacy' },
+        },
+      });
+      expect(legacyIntoV2.code).toBe(1);
+      expect(legacyIntoV2.stdout).toBe('');
+      expect(v2First.presented).toHaveLength(0);
+      expect(v2First.anyHookCalls).toHaveLength(0);
+
+      // 2) Characterization of downgrade-in-place hazard: the appended pre-#1919 unscoped entry
+      // ignores REMI_AGY_INSTANCE_ID and receives v2's PreToolUse event.
+      const v2IntoLegacy = await runShellHook(legacyPreCmd, v2Payload, v2First.bridge.instanceId);
+      expect(v2IntoLegacy.code).toBe(0);
+      expect(JSON.parse(v2IntoLegacy.stdout)).toEqual({ decision: 'ask' });
+      expect(legacyRequests).toEqual([{ event: 'PreToolUse', toolName: 'run_command' }]);
+
+      // 3) v2's own entry continues serving v2's matching instance cleanly.
+      const v2HoldPromise = runShellHook(v2PreCmd, v2Payload, v2First.bridge.instanceId);
+      await until(() => v2First.presented.length === 1, 'v2First held card');
+      const v2Card = mustItem(v2First.presented[0], 'v2First card');
+      const yes = mustItem(
+        v2Card.options.find((o) => o.isYes),
+        'Yes option',
+      );
+      expect(v2First.decisions.answerHeld(v2Card.id, { kind: 'option', option: yes })).toBe(
+        'resolved',
+      );
+      const v2OwnRes = await v2HoldPromise;
+      expect(v2OwnRes.code).toBe(0);
+      expect(JSON.parse(v2OwnRes.stdout)).toEqual({ decision: 'allow' });
+
+      // 4) Any subsequent v2 session launching in this workspace detects the live unscoped entry
+      // and refuses launch (old-before-v2 remains blocked).
+      const v2Second = setupHarness({ instanceId: 'inst-v2-second' });
+      let secondErr: unknown;
+      try {
+        await v2Second.bridge.start();
+      } catch (error) {
+        secondErr = error;
+      }
+      expect(secondErr).toBeInstanceOf(AgyUnscopedBridgeConflictError);
+      expect((secondErr as AgyUnscopedBridgeConflictError).conflictingKeys).toEqual([legacyKey]);
+    } finally {
+      legacyServer.close();
+      legacyServer.closeAllConnections?.();
+      v2First.bridge.uninstallSync();
+    }
   });
 });
 

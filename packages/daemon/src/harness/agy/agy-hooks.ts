@@ -88,6 +88,17 @@ export function normalizeConversationId(value: unknown): string | null {
 }
 
 /**
+ * Effective conversation id for foreign-conversation checks: normalized `conversationId`,
+ * falling back to normalized `rootConversationId` when `conversationId` is absent.
+ */
+export function effectiveConversationId(payload: AgyHookPayload): string | null {
+  return (
+    normalizeConversationId(payload.conversationId) ??
+    normalizeConversationId(payload.rootConversationId)
+  );
+}
+
+/**
  * True when a hook payload comes from an agy subagent rather than the main agent (#1881).
  *
  * Verified live against agy 1.5.30 (2026-12-13, headless `-p` probe with a subagent): every
@@ -174,8 +185,9 @@ export interface AgyHooksBridgeDeps {
   readonly resumeConversationId?: string | null;
   /**
    * Optional bound conversation id for this session. When it returns a non-empty id,
-   * any non-subagent (foreign main) hook carrying a different `conversationId` is
-   * rejected before `onAnyHook` or event dispatch (#1881).
+   * any non-subagent (foreign main) hook carrying a different `conversationId` (or
+   * `rootConversationId` when `conversationId` is absent) is rejected before `onAnyHook`
+   * or event dispatch (#1881).
    */
   readonly getBoundConversationId?: () => string | null;
   readonly decisions: AgyDecisions;
@@ -671,7 +683,7 @@ export class AgyHooksBridge {
         : (payload.hookEventName ?? '');
 
     if (this.isForeignMainPayload(payload)) {
-      const convId = normalizeConversationId(payload.conversationId) ?? 'unknown';
+      const convId = effectiveConversationId(payload) ?? 'unknown';
       const boundConvId =
         normalizeConversationId(this.deps.getBoundConversationId?.()) ?? 'unknown';
       this.deps.log(
@@ -767,7 +779,7 @@ export class AgyHooksBridge {
     if (this.isSubagentPayload(payload)) return false;
     const boundConvId = normalizeConversationId(this.deps.getBoundConversationId?.());
     if (boundConvId === null) return false;
-    const convId = normalizeConversationId(payload.conversationId);
+    const convId = effectiveConversationId(payload);
     return convId !== null && convId !== boundConvId;
   }
 

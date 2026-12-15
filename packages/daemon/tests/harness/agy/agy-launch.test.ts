@@ -1834,6 +1834,45 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       expect(a.presented).toHaveLength(1);
       expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
 
+      // Foreign root-only hooks (missing conversationId, foreign rootConversationId) must also
+      // be rejected without creating cards, releasing cardA, or rebinding transcriptA.
+      const foreignRootStartResp = await postDirectA('SessionStart', {
+        hookEventName: 'SessionStart',
+        rootConversationId: CHILD_CONV_ID,
+        transcriptPath: foreignTranscript,
+      });
+      expect(foreignRootStartResp.status).toBe(200);
+      expect(await foreignRootStartResp.json()).toEqual({});
+
+      const foreignRootStopResp = await postDirectA('Stop', {
+        hookEventName: 'Stop',
+        rootConversationId: CHILD_CONV_ID,
+        transcriptPath: foreignTranscript,
+        executionNum: 0,
+        terminationReason: 'NONE',
+      });
+      expect(foreignRootStopResp.status).toBe(200);
+      expect(await foreignRootStopResp.json()).toEqual({});
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      const foreignRootPreViaScript = await runHookAs(
+        preCmdA,
+        {
+          hookEventName: 'PreToolUse',
+          rootConversationId: CHILD_CONV_ID,
+          toolCall: {
+            id: 'tc-foreign-root-only',
+            name: 'run_command',
+            args: { CommandLine: 'echo foreign-root-only' },
+          },
+        },
+        cfgA.instanceId,
+      );
+      expect(foreignRootPreViaScript.code).toBe(1);
+      expect(foreignRootPreViaScript.stdout).toBe('');
+      expect(a.presented).toHaveLength(1);
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
       // Subagent pass-through for Session A still works while cardA is held.
       const subPassA = await runHookAs(
         preCmdA,

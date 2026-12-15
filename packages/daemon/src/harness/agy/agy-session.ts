@@ -41,6 +41,7 @@ import {
   AgyHooksBridge,
   type AgyPermissionCardsSetting,
   AgyUnscopedBridgeConflictError,
+  effectiveConversationId,
   isSubagentCall,
   normalizeConversationId,
   resolveAgyHeldMatcher,
@@ -298,9 +299,14 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   const bindPayloadMetadata = (payload: AgyHookPayload): void => {
     const convId = normalizeConversationId(payload.conversationId);
-    if (convId !== null && boundConversationId !== null && convId !== boundConversationId) {
+    const effectiveConvId = effectiveConversationId(payload);
+    if (
+      effectiveConvId !== null &&
+      boundConversationId !== null &&
+      effectiveConvId !== boundConversationId
+    ) {
       log(
-        `ignoring hook metadata for foreign conversation ${convId.slice(-8)} (bound to ${boundConversationId.slice(-8)})`,
+        `ignoring hook metadata for foreign conversation ${effectiveConvId.slice(-8)} (bound to ${boundConversationId.slice(-8)})`,
       );
       return;
     }
