@@ -1,8 +1,9 @@
 /**
  * M1: a delegated launch through the create path. It runs only on the built-in default profile
  * (its policy was resolved without a profile's arguments or environment), refused before a port;
- * and the hub's authority recheck runs right before the worktree is made and right before the
- * daemon is spawned, with a real git repository and worktree.
+ * it never carries a workspace request (the hub makes a worker's pinned worktree itself); and a
+ * spawn the hub's last authority check stopped (`DelegationStoppedError`, raised inside the real
+ * spawn, `delegated-spawn-boundary.test.ts`) is reported with its reason.
  */
 
 import { afterEach, beforeEach, expect, test } from 'bun:test';
@@ -10,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { DelegationStoppedError } from '../../../src/cli/daemon-manager.ts';
 import { createCreateSessionHandlers } from '../../../src/cli/handlers/create-session-events.ts';
 import { validateClaudeRemoteArgs } from '../../../src/harness/claude-args.ts';
 import { HarnessRegistry } from '../../../src/harness/registry.ts';
@@ -105,60 +107,51 @@ test('a delegated launch in a folder mapped to a configured profile is refused b
   expect(counters.spawned).toBe(1);
 });
 
-test('the authority recheck runs before the worktree and before the spawn, and can stop either', async () => {
+test('a delegated launch never carries a workspace request; nothing is made or reserved', async () => {
   const counters = { reserved: 0, spawned: 0 };
   const h = handlers(noProfiles, counters);
   const workspace = { repository: repo, worktree: { branch: 'agent-a' } };
-  const stages: string[] = [];
-
-  // Refused at the worktree: no worktree is made, nothing spawned.
-  const atWorktree = await h.startSession(undefined, { harness: 'claude', workspace }, undefined, {
+  const outcome = await h.startSession(undefined, { harness: 'claude', workspace }, undefined, {
     onSpawn: () => {},
-    beforeEffect: async (stage) => {
-      stages.push(stage);
-      return stage === 'worktree' ? 'the parent runtime changed' : null;
-    },
   });
-  expect(atWorktree).toMatchObject({ ok: false });
-  expect((atWorktree as { error: string }).error).toContain('the parent runtime changed');
-  expect(stages).toEqual(['worktree']);
+  expect(outcome).toMatchObject({ ok: false });
   expect(worktrees()).toEqual([]);
-  expect(counters.spawned).toBe(0);
+  expect(counters).toEqual({ reserved: 0, spawned: 0 });
+  // The same request, not delegated, makes its worktree as before.
+  expect(await h.startSession(undefined, { harness: 'claude', workspace })).toMatchObject({
+    ok: true,
+  });
+  expect(worktrees()).toEqual(['project-agent-a']);
+});
 
-  // Refused at the spawn: the worktree was made (and stays, ADR 0036), nothing spawned.
-  stages.length = 0;
-  const atSpawn = await h.startSession(
-    undefined,
-    { harness: 'claude', workspace: { repository: repo, worktree: { branch: 'agent-b' } } },
-    undefined,
-    {
-      onSpawn: () => {},
-      beforeEffect: async (stage) => {
-        stages.push(stage);
-        return stage === 'spawn' ? 'the lease expired' : null;
-      },
+test("a spawn stopped by the hub's last authority check reports the reason", async () => {
+  const h = createCreateSessionHandlers({
+    profiles: noProfiles,
+    sidecar: emptySidecar,
+    resumeOwner: noResumeOwner,
+    harnesses: new HarnessRegistry({
+      claude: { command: 'claude', validateRemoteArgs: validateClaudeRemoteArgs },
+    }),
+    liveSessionsRegistry: new SessionRegistryFile(path.join(root, 'live-sessions')),
+    spawningPorts: new Set(),
+    basePort: 20000,
+    portRange: 10,
+    bindHost: '127.0.0.1',
+    inheritedArgs: () => [],
+    findAvailableTcpPort: async () => 20003,
+    spawnDaemon: async (_port, _directory, _args, delegated) => {
+      const reason = await delegated?.beforeSpawn?.();
+      if (reason) throw new DelegationStoppedError(reason);
+      return { sessionId: '55555555-5555-4555-8555-555555555555', port: 20003, pid: 1 };
     },
-  );
-  expect(atSpawn).toMatchObject({ ok: false });
-  expect(stages).toEqual(['worktree', 'spawn']);
-  expect(worktrees()).toEqual(['project-agent-b']);
-  expect(counters.spawned).toBe(0);
-
-  // Both checks pass: spawned.
-  stages.length = 0;
-  const ok = await h.startSession(
-    undefined,
-    { harness: 'claude', workspace: { repository: repo, worktree: { branch: 'agent-c' } } },
-    undefined,
-    {
-      onSpawn: () => {},
-      beforeEffect: async (stage) => {
-        stages.push(stage);
-        return null;
-      },
-    },
-  );
-  expect(ok).toMatchObject({ ok: true });
-  expect(stages).toEqual(['worktree', 'spawn']);
-  expect(counters.spawned).toBe(1);
+    send: () => true,
+  });
+  const outcome = await h.startSession(repo, { harness: 'claude' }, undefined, {
+    onSpawn: () => {},
+    beforeSpawn: async () => 'the lease expired',
+  });
+  expect(outcome).toEqual({
+    ok: false,
+    error: 'The delegating parent lost its authority: the lease expired',
+  });
 });

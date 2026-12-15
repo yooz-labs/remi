@@ -15,25 +15,31 @@
  * revoked on parent exit, a runtime or thread change, owner revocation, lease expiry and hub
  * shutdown; revocation deletes the file, drops the shim, and ends every child's delegation (the
  * children stay live as ordinary sessions). The owner's `revoke` and the parent's `close_agent`
- * are answered only once each worker confirmed it is fenced: its queued agent sends and owner
- * controls refused, no agent write running. Right before a worker's worktree is made and again
- * right before its process is spawned, the parent daemon itself confirms its runtime is still the
- * bound one.
+ * are answered only once each worker confirmed it is fenced (its queued agent sends and owner
+ * controls refused, no agent write running) or could not: a revocation joins every tracked
+ * worker's fence, one a concurrent `close_agent` started included, and reports how many were
+ * `fenced` and how many stay `unconfirmed`. Right before a worker's worktree is claimed (after
+ * every read-only step) and again right before its process is spawned (in the spawn itself, after
+ * every asynchronous step), the parent daemon itself confirms its runtime is still the bound one.
  *
  * Workers: at most four live or starting children per parent (reservations included), depth
  * one (a child gets no descriptor and has no spawning authority), each in a fresh worktree of the
- * parent's canonical repository at a commit read beforehand. Each worker's whole launch policy
- * (the host's arguments plus every settings file, rule and home it will read, from that commit
- * and the host's environment) must be within the host baseline and within both the policy the
- * parent was launched with and the one it reads now (`delegation-posture.ts`). Delegated launches
- * run on the built-in default profile only, so no profile's arguments or environment change
- * either side. Every check runs before a port or a worktree is allocated. No tool can answer a
- * permission or clear the human latch.
+ * parent's canonical repository at a commit read beforehand (`child-checkout.ts`). Each worker's
+ * whole launch policy (the host's arguments plus every settings file, rule and home it will read,
+ * from that commit and the host's environment) must be verified and within the host baseline and
+ * within both the policy the parent was launched with and the one it reads now
+ * (`delegation-posture.ts`); this runs before the worktree is made, again on the made worktree
+ * before a port is chosen, and the worker daemon checks the actual files against the same policy
+ * right before its harness starts. Delegated launches run on the built-in default profile only,
+ * so no profile's arguments or environment change either side. No tool can answer a permission
+ * or clear the human latch.
  *
  * A message needs a stable request id: an accepted or uncertain id is remembered for the whole
  * delegation, so a retry is never written twice. A worker's initial task reports how it ended
- * (`initial_task` in `read_messages` and `wait_agent`). Closed workers' and revoked parents'
- * records are dropped ten minutes after they end.
+ * (`initial_task` in `read_messages` and `wait_agent`); a send already on its way when the worker
+ * closes settles on its own and keeps its `accepted` or `uncertain`, and `closed` means closure
+ * kept it from being delivered. Closed workers' and revoked parents' records are dropped ten
+ * minutes after they end.
  */
 
 import type { ChildProcess } from 'node:child_process';
@@ -42,18 +48,30 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CreateSessionExtra } from '../server/client-message-events.ts';
 import {
+  CLAUDE_MANAGED_PATHS,
+  CODEX_MANAGED_PATHS,
+  type ChildLaunchResolution,
   type ClaudeSources,
+  type ClaudeWorkerSources,
   type CodexSources,
+  type CodexWorkerSources,
   type DelegatedHarness,
   type FileRead,
   type PolicyResolution,
+  claudeGlobalConfigPath,
   claudeUserDir,
   diskClaudeSources,
+  diskClaudeWorkerSources,
+  diskCodexWorkerSources,
+  managedState,
+  policyDigest,
   policyRefusal,
   readCodexRules,
   readFileSource,
   resolveChildLaunch,
   resolveParentPolicy,
+  userExtensionsOf,
+  verifyWorkerLaunch,
 } from '../session/delegation-posture.ts';
 import { agentTextRefusal } from '../session/session-inbox.ts';
 import { MAILBOX_LIMITS } from '../session/session-mailbox.ts';
@@ -98,13 +116,15 @@ export interface DelegatedLaunch {
   readonly role: DelegationRole;
   readonly hostArgs: readonly string[];
   readonly codexHome?: string | undefined;
+  /** A worker's policy digest, which its daemon checks its actual sources against. */
+  readonly expect?: string | undefined;
   /** Called right after the daemon process is spawned, with its IPC handle. */
   readonly onSpawn: (child: ChildProcess, pid: number) => void;
   /**
-   * Called right before the worktree is made and right before the process is spawned; a reason
-   * stops the launch there (the parent lost its authority meanwhile).
+   * Called by the spawn itself after its asynchronous preparation, immediately before the process
+   * is spawned; a reason stops the launch there (the parent lost its authority meanwhile).
    */
-  readonly beforeEffect?: ((stage: 'worktree' | 'spawn') => Promise<string | null>) | undefined;
+  readonly beforeSpawn?: (() => Promise<string | null>) | undefined;
 }
 
 export type StartDelegated = (
@@ -124,11 +144,26 @@ export type ChildCheckout =
   | {
       readonly ok: true;
       readonly commit: string;
+      /** Where the worktree will be made. */
+      readonly directory: string;
       readonly project: FileRead;
       readonly local: FileRead;
+      readonly mcpJson: FileRead;
+      /** The names directly under `.claude/` at the commit. */
+      readonly projectEntries: readonly string[];
       readonly projectCodex: boolean | 'error';
     }
   | { readonly ok: false; readonly error: string };
+
+/** A made worker worktree, or why none was made (`revoked`: the parent lost its authority). */
+export type ChildWorktree =
+  | { readonly ok: true; readonly repository: string; readonly directory: string }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly revoked?: boolean;
+      readonly detail?: string;
+    };
 
 export interface SubagentHubDeps {
   readonly remiHome: string;
@@ -152,8 +187,24 @@ export interface SubagentHubDeps {
   readonly resolveRepository: (
     directory: string,
   ) => Promise<{ ok: true; repository: string; top: string } | { ok: false; error: string }>;
-  /** Read what a new worker's checkout of `repository` will hold (see `ChildCheckout`). */
-  readonly childCheckout: (repository: string) => Promise<ChildCheckout>;
+  /** Read what a new worker's checkout of `repository` on `branch` will hold (`ChildCheckout`). */
+  readonly childCheckout: (repository: string, branch: string) => Promise<ChildCheckout>;
+  /**
+   * Make that checkout: `recheck` runs after the read-only steps, immediately before the
+   * directory is claimed and Git runs.
+   */
+  readonly makeChildWorktree: (
+    repository: string,
+    commit: string,
+    branch: string,
+    directory: string,
+    recheck: () => Promise<string | null>,
+  ) => Promise<ChildWorktree>;
+  /** remi's own status-line script, the one user-settings command a worker may carry. */
+  readonly remiStatusLine?: string | undefined;
+  /** Managed-settings paths to check (tests); the platform's by default. */
+  readonly claudeManagedPaths?: readonly string[];
+  readonly codexManagedPaths?: readonly string[];
   readonly log: (message: string) => void;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly leaseMs?: number;
@@ -168,6 +219,13 @@ export interface SubagentHubDeps {
 }
 
 type InitialTask = 'none' | 'pending' | 'accepted' | 'uncertain' | 'expired' | 'refused' | 'closed';
+
+/** How a revocation's fences ended: every tracked worker is `fenced` or `unconfirmed`. */
+export interface RevocationResult {
+  readonly workers: number;
+  readonly fenced: number;
+  readonly unconfirmed: number;
+}
 
 interface ParentRecord {
   readonly credential: Credential;
@@ -184,7 +242,7 @@ interface ParentRecord {
   channel: ChildChannel | null;
   revoked: string | null;
   /** Resolves once every worker of a revoked parent is fenced (or could not confirm it). */
-  revocation: Promise<{ workers: number; fenced: number }> | null;
+  revocation: Promise<RevocationResult> | null;
   shim: object | null;
   reservations: number;
   readonly children: Set<string>;
@@ -203,6 +261,12 @@ interface ChildRecord {
   /** Set when the hub ended the delegation: resolves true once the worker confirmed its fence. */
   fenced: Promise<boolean> | null;
   initialTask: InitialTask;
+  /** True while the initial task's send is on its way: closure does not decide its outcome. */
+  initialSending: boolean;
+  /** Settles once the initial task's outcome is decided. */
+  initialDelivery: Promise<void>;
+  /** Sends the hub is waiting on, so a fence can let their replies land before the channel goes. */
+  readonly inflight: Set<Promise<unknown>>;
   /**
    * Request id to result, for deduplication. Never evicted: a refused result is dropped (it wrote
    * nothing); every other one stays for the delegation, so no id can be written twice.
@@ -361,30 +425,26 @@ export class SubagentHub {
    * End a parent's delegation: its credential files go, its shim is dropped and every worker's
    * delegation ends. Resolves once every worker confirmed it is fenced or could not.
    */
-  private revoke(
-    parent: ParentRecord,
-    reason: string,
-  ): Promise<{ workers: number; fenced: number }> {
+  private revoke(parent: ParentRecord, reason: string): Promise<RevocationResult> {
     if (parent.revocation !== null) return parent.revocation;
     parent.revoked = reason;
     if (parent.timer) clearTimeout(parent.timer);
     for (const file of parent.files) fs.rmSync(file, { force: true });
     this.server?.dropShims((id) => id === parent.credential.id);
-    // The workers this revocation ends; one already closed was fenced (or found gone) before.
+    // Every tracked worker's fence: an existing one (a concurrent `close_agent`, or one already
+    // closed) is joined, and one is started where none exists.
     const fences: Promise<boolean>[] = [];
     for (const handle of parent.children) {
       const child = this.children.get(handle);
-      if (child && child.closed === null) {
-        fences.push(this.endChild(child, `the parent's delegation ended: ${reason}`));
-      }
+      if (child) fences.push(this.endChild(child, `the parent's delegation ended: ${reason}`));
     }
     this.deps.log(
       `[Subagents] parent ${parent.sessionId?.slice(0, 8) ?? 'pending'} revoked: ${reason}`,
     );
-    parent.revocation = Promise.all(fences).then((results) => ({
-      workers: results.length,
-      fenced: results.filter(Boolean).length,
-    }));
+    parent.revocation = Promise.all(fences).then((results) => {
+      const fenced = results.filter(Boolean).length;
+      return { workers: results.length, fenced, unconfirmed: results.length - fenced };
+    });
     void parent.revocation.then(() => this.later(() => this.dropParent(parent)));
     return parent.revocation;
   }
@@ -397,9 +457,17 @@ export class SubagentHub {
   private endChild(child: ChildRecord, reason: string): Promise<boolean> {
     if (child.fenced !== null) return child.fenced;
     if (child.closed === null) child.closed = reason;
-    if (child.initialTask === 'pending') child.initialTask = 'closed';
+    if (child.initialTask === 'pending' && !child.initialSending) child.initialTask = 'closed';
     child.fenced = (async () => {
       const reply = await child.channel.request('close', {}, SUBAGENT_LIMITS.fenceTimeoutMs);
+      // The worker answers a send it was writing before it answers the fence, but the replies
+      // may cross: let those still on their way land before the channel goes.
+      if (reply.ok && child.inflight.size > 0) {
+        await Promise.race([
+          Promise.allSettled([...child.inflight]),
+          new Promise((resolve) => setTimeout(resolve, SUBAGENT_LIMITS.fenceTimeoutMs).unref?.()),
+        ]);
+      }
       child.channel.close(reason);
       return reply.ok && reply.value['fenced'] === true;
     })();
@@ -512,6 +580,51 @@ export class SubagentHub {
     };
   }
 
+  /** What a worker's launch reads, from its pinned commit and the host's directories. */
+  private plannedChildSources(
+    home: string,
+    checkout: Extract<ChildCheckout, { ok: true }>,
+  ): { claude: ClaudeWorkerSources; codex: CodexWorkerSources } {
+    const userDir = claudeUserDir(this.env);
+    return {
+      claude: {
+        user: readFileSource(path.join(userDir, 'settings.json')),
+        project: checkout.project,
+        local: checkout.local,
+        extras: {
+          mcpJson: checkout.mcpJson,
+          globalConfig: readFileSource(claudeGlobalConfigPath(this.env)),
+          directory: checkout.directory,
+          projectEntries: checkout.projectEntries,
+          userExtensions: userExtensionsOf(userDir),
+          managed: managedState(this.deps.claudeManagedPaths ?? CLAUDE_MANAGED_PATHS),
+          ...(this.deps.remiStatusLine !== undefined && {
+            remiStatusLine: this.deps.remiStatusLine,
+          }),
+        },
+      },
+      codex: {
+        rules: readCodexRules(home),
+        config: readFileSource(path.join(home, 'config.toml')),
+        projectCodex: checkout.projectCodex,
+        managed: managedState(this.deps.codexManagedPaths ?? CODEX_MANAGED_PATHS),
+      },
+    };
+  }
+
+  /**
+   * A worker launch within the parent: within the policy it was launched with and the one it
+   * reads now. Null when contained, or the reason.
+   */
+  private containment(parent: ParentRecord, launch: ChildLaunchResolution): string | null {
+    const current = resolveParentPolicy(
+      parent.harness,
+      parent.args,
+      this.parentSources(parent.harness, parent.directory, parent.codexHome),
+    );
+    return policyRefusal(parent.policy, launch) ?? policyRefusal(current, launch);
+  }
+
   private async spawnAgent(
     parent: ParentRecord,
     args: Record<string, unknown>,
@@ -535,55 +648,72 @@ export class SubagentHub {
     const spawned: { channel: ChildChannel | null } = { channel: null };
     try {
       // Policy before any allocation (port, worktree, process): the worker's whole launch,
-      // resolved from what it will read, within the parent's launch policy and its current one.
-      const checkout = await this.deps.childCheckout(parent.repository);
+      // resolved from what it will read at its pinned commit, within the parent's launch policy
+      // and its current one.
+      const branch = `remi-agent-${(parent.sessionId ?? 'x').slice(0, 8)}-${randomBytes(4).toString('hex')}`;
+      const checkout = await this.deps.childCheckout(parent.repository, branch);
       if (!checkout.ok) return refused('unavailable', checkout.error);
       const home = this.deps.ordinaryCodexHome();
-      const childLaunch = resolveChildLaunch(harness, {
-        claude: {
-          user: readFileSource(path.join(claudeUserDir(this.env), 'settings.json')),
-          project: checkout.project,
-          local: checkout.local,
-        },
-        codex: {
-          rules: readCodexRules(home),
-          config: readFileSource(path.join(home, 'config.toml')),
-          projectCodex: checkout.projectCodex,
-        },
-      });
-      const current = resolveParentPolicy(
-        parent.harness,
-        parent.args,
-        this.parentSources(parent.harness, parent.directory, parent.codexHome),
-      );
-      const contained =
-        policyRefusal(parent.policy, childLaunch) ?? policyRefusal(current, childLaunch);
-      if (contained !== null || !childLaunch.ok) {
+      const planned = resolveChildLaunch(harness, this.plannedChildSources(home, checkout));
+      const contained = this.containment(parent, planned);
+      if (contained !== null || !planned.ok) {
         return refused('posture', contained ?? 'the worker policy is not comparable');
       }
       const why = await this.confirmParent(parent);
       if (why !== null) return refused('revoked', why);
 
-      const branch = `remi-agent-${(parent.sessionId ?? 'x').slice(0, 8)}-${randomBytes(4).toString('hex')}`;
+      // The worktree, at the compared commit; the parent's authority is rechecked after the
+      // read-only steps, immediately before the directory is claimed.
+      const made = await this.deps.makeChildWorktree(
+        parent.repository,
+        checkout.commit,
+        branch,
+        checkout.directory,
+        () => this.confirmParent(parent),
+      );
+      if (!made.ok) {
+        if (made.detail !== undefined) this.deps.log(`[Subagents] worktree: ${made.detail}`);
+        return refused(made.revoked === true ? 'revoked' : 'unavailable', made.error);
+      }
+      // The checkout as made (a checkout filter or hook can change it), before any port.
+      const actual = resolveChildLaunch(
+        harness,
+        harness === 'claude'
+          ? {
+              claude: diskClaudeWorkerSources(made.directory, this.env, {
+                managedPaths: this.deps.claudeManagedPaths,
+                remiStatusLine: this.deps.remiStatusLine,
+              }),
+            }
+          : {
+              codex: diskCodexWorkerSources(
+                home,
+                made.directory,
+                this.deps.codexManagedPaths ?? CODEX_MANAGED_PATHS,
+              ),
+            },
+      );
+      const drift =
+        this.containment(parent, actual) ??
+        verifyWorkerLaunch(actual, { digest: policyDigest(planned.policy), args: planned.args });
+      if (drift !== null || !actual.ok) {
+        this.deps.log('[Subagents] the made worktree differs from its commit; it stays, unused');
+        return refused('posture', drift ?? 'the worker policy is not comparable');
+      }
+      const expect = policyDigest(actual.policy);
       const outcome = await this.deps.startDelegated(
-        undefined,
-        {
-          harness,
-          workspace: {
-            repository: parent.repository,
-            // At the commit whose settings were just compared.
-            worktree: { branch, base: checkout.commit },
-          },
-        },
+        made.directory,
+        { harness },
         {
           role: 'child',
-          hostArgs: childLaunch.args,
-          beforeEffect: () => this.confirmParent(parent),
+          hostArgs: actual.args,
+          expect,
+          beforeSpawn: () => this.confirmParent(parent),
           onSpawn: (process, pid) => {
             spawned.channel = new ChildChannel(
               process,
               pid,
-              { role: 'child', hostArgs: childLaunch.args },
+              { role: 'child', hostArgs: actual.args, expect },
               {},
               (sessionId, p) => this.deps.liveSession(sessionId)?.pid === p,
             );
@@ -592,8 +722,12 @@ export class SubagentHub {
       );
       const opened = spawned.channel;
       if (!outcome.ok) {
+        // The worker daemon's own check of its actual sources, if that is what stopped it.
+        const refusal = opened?.launchRefusal ?? null;
         opened?.close('the worker did not start');
-        return refused('unavailable', outcome.error);
+        return refusal !== null
+          ? refused('posture', refusal)
+          : refused('unavailable', outcome.error);
       }
       if (opened === null) return refused('unavailable', 'the worker has no private channel');
       const binding = await Promise.race([
@@ -619,13 +753,16 @@ export class SubagentHub {
         closed: null,
         fenced: null,
         initialTask: typeof task === 'string' ? 'pending' : 'none',
+        initialSending: false,
+        initialDelivery: Promise.resolve(),
+        inflight: new Set(),
         sends: new Map(),
       };
       this.children.set(handle, child);
       parent.children.add(handle);
       opened.events.onClosed = (reason) => {
         if (child.closed === null) child.closed = reason;
-        if (child.initialTask === 'pending') child.initialTask = 'closed';
+        if (child.initialTask === 'pending' && !child.initialSending) child.initialTask = 'closed';
         // A worker whose channel went without the hub ending it is gone: nothing to fence.
         if (child.fenced === null) {
           child.fenced = Promise.resolve(false);
@@ -638,7 +775,7 @@ export class SubagentHub {
         await this.endChild(child, lost);
         return refused('revoked', lost);
       }
-      if (typeof task === 'string') void this.deliverInitialTask(child, task);
+      if (typeof task === 'string') child.initialDelivery = this.deliverInitialTask(child, task);
       this.deps.log(
         `[Subagents] worker ${handle} (${harness}) spawned for parent ${parent.sessionId?.slice(0, 8)}`,
       );
@@ -647,7 +784,7 @@ export class SubagentHub {
         agent_id: handle,
         session_id: binding.sessionId,
         harness,
-        ...(outcome.directory !== undefined && { directory: outcome.directory }),
+        directory: made.directory,
         initial_task: child.initialTask,
       };
     } finally {
@@ -659,7 +796,9 @@ export class SubagentHub {
    * The initial task goes through the inbox like any message, once the worker is ready. Its
    * outcome is the worker's `initial_task`, which `read_messages` and `wait_agent` report:
    * `accepted`, `uncertain`, `refused`, `closed`, or `expired` when the worker never became ready
-   * within the window (a folder-trust dialog, or a person holding it).
+   * within the window (a folder-trust dialog, or a person holding it). A send already on its way
+   * settles on its own: closing the worker meanwhile does not turn its `accepted` or `uncertain`
+   * into `closed`, which means only that closure kept the task from being delivered.
    */
   private async deliverInitialTask(child: ChildRecord, task: string): Promise<void> {
     const deadline =
@@ -675,8 +814,13 @@ export class SubagentHub {
         this.deps.log(`[Subagents] worker ${child.handle}: the initial task expired unsent`);
         return;
       }
-      const result = await this.send(child, requestId, task);
-      if (child.initialTask !== 'pending') return;
+      child.initialSending = true;
+      let result: Record<string, unknown>;
+      try {
+        result = await this.send(child, requestId, task);
+      } finally {
+        child.initialSending = false;
+      }
       if (result['outcome'] === 'accepted') {
         child.initialTask = 'accepted';
         return;
@@ -685,12 +829,27 @@ export class SubagentHub {
         child.initialTask = 'uncertain';
         return;
       }
+      if (child.closed !== null) {
+        child.initialTask = 'closed';
+        return;
+      }
       if (!RETRYABLE.has(String(result['code']))) {
-        child.initialTask = child.closed !== null ? 'closed' : 'refused';
+        child.initialTask = 'refused';
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, deadline - Date.now())));
     }
+  }
+
+  /** The initial task's outcome once a send on its way has settled (bounded). */
+  private async settledInitialTask(child: ChildRecord): Promise<InitialTask> {
+    if (child.initialTask === 'pending' && child.initialSending) {
+      await Promise.race([
+        child.initialDelivery,
+        new Promise((resolve) => setTimeout(resolve, SUBAGENT_LIMITS.sendTimeoutMs).unref?.()),
+      ]);
+    }
+    return child.initialTask;
   }
 
   private send(
@@ -724,6 +883,8 @@ export class SubagentHub {
       return { ...value };
     })();
     child.sends.set(requestId, result);
+    child.inflight.add(result);
+    void result.finally(() => child.inflight.delete(result));
     // A refusal wrote nothing, so the same request id may be tried again.
     void result.then((value) => {
       if (value['outcome'] === 'refused' && child.sends.get(requestId) === result) {
@@ -761,10 +922,11 @@ export class SubagentHub {
   ): Promise<Record<string, unknown>> {
     const child = this.ownedChild(parent, args);
     if (!('handle' in child)) return { closed: true, reason: 'the worker is closed', entries: [] };
-    const initial = { initial_task: child.initialTask };
     if (child.closed !== null) {
-      return { closed: true, reason: child.closed, entries: [], ...initial };
+      const initialTask = await this.settledInitialTask(child);
+      return { closed: true, reason: child.closed, entries: [], initial_task: initialTask };
     }
+    const initial = { initial_task: child.initialTask };
     const cursor = args['cursor'];
     const limit = args['limit'];
     if (cursor !== undefined && typeof cursor !== 'string') return refused('malformed', 'cursor');
@@ -784,7 +946,7 @@ export class SubagentHub {
         closed: true,
         reason: child.closed ?? 'the worker channel was lost',
         entries: [],
-        ...initial,
+        initial_task: await this.settledInitialTask(child),
       };
     }
     const read = reply.value['read'];
@@ -808,7 +970,8 @@ export class SubagentHub {
     const child = this.ownedChild(parent, args);
     if (!('handle' in child)) return { ready: true, closed: true, reason: 'the worker is closed' };
     if (child.closed !== null) {
-      return { ready: true, closed: true, reason: child.closed, initial_task: child.initialTask };
+      const initialTask = await this.settledInitialTask(child);
+      return { ready: true, closed: true, reason: child.closed, initial_task: initialTask };
     }
     const cursor = args['cursor'];
     if (cursor !== undefined && typeof cursor !== 'string') return refused('malformed', 'cursor');
@@ -840,7 +1003,7 @@ export class SubagentHub {
           ready: true,
           closed: true,
           reason: child.closed ?? 'the worker channel was lost',
-          initial_task: child.initialTask,
+          initial_task: await this.settledInitialTask(child),
         };
       }
       return {
@@ -881,8 +1044,8 @@ export class SubagentHub {
         const parent = this.parentBySession(args['session_id']);
         if (!parent) throw new ToolError('no enrolled parent with that session id');
         // Answered once every worker is fenced (or could not confirm it).
-        const { workers, fenced } = await this.revoke(parent, 'revoked by the owner');
-        return { revoked: true, workers, fenced };
+        const { workers, fenced, unconfirmed } = await this.revoke(parent, 'revoked by the owner');
+        return { revoked: true, workers, fenced, unconfirmed };
       }
       case 'takeover':
       case 'handback': {

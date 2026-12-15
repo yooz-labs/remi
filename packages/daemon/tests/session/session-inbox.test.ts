@@ -266,6 +266,34 @@ describe('Claude worker through the guarded PTY path', () => {
     expect(rig.lines()).toEqual(['halfafter']);
   });
 
+  test('a status between the text and its Enter refuses the Enter and fences agent input', async () => {
+    let arm = true;
+    const rig = await claudeRig((r) => {
+      // Claude reports something other than idle after the turn was claimed.
+      if (arm) r.writer.noteStatus('working');
+    });
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('g1', 'parent', 'half')).toEqual({ outcome: 'uncertain' });
+    expect(rig.inbox.isFenced).toBe(true);
+    await sleep(100);
+    // The text is there without its Enter.
+    expect(rig.lines()).toEqual([]);
+    arm = false;
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('g2', 'parent', 'after')).toEqual({
+      outcome: 'refused',
+      code: 'unavailable',
+    });
+    // An idle report between the text and its Enter is no new status generation: the write
+    // goes through (readiness, consumed by the claim, is not read again at the Enter).
+    expect(await rig.inbox.handBack()).toEqual({ outcome: 'accepted' });
+    const idleRig = await claudeRig((r) => r.writer.noteStatus('idle'));
+    idleRig.writer.noteStatus('idle');
+    expect(await idleRig.inbox.sendAgent('g3', 'parent', 'whole')).toEqual(accepted());
+    await until(() => idleRig.lines().length === 1, 'the whole line');
+    expect(idleRig.lines()).toEqual(['whole']);
+  });
+
   test('a raw human keystroke at the effect boundary sets the latch before the Enter', async () => {
     let arm = true;
     const rig = await claudeRig((r) => {

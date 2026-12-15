@@ -3,9 +3,9 @@
  * shim and owner clients (`connectHub`), and real IPC children running the daemon side of the
  * channel (`fixtures/delegated-daemon.ts`), so binding, lease expiry and runtime-change
  * revocation run exactly as in a session daemon. The spawn itself is the only thing the test
- * provides: it starts the fixture instead of a whole session daemon (and, as the start path does,
- * asks the hub's `beforeEffect` first). A worker's checkout is read from a real git repository by
- * the real `readChildCheckout`.
+ * provides: it starts the fixture instead of a whole session daemon (and, as the spawn does,
+ * asks the hub's `beforeSpawn` first). A worker's checkout is read from, and its worktree made in,
+ * a real git repository by the real `readChildCheckout` and `makeChildWorktree`.
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { readChildCheckout } from '../../src/mcp/child-checkout.ts';
+import { makeChildWorktree, readChildCheckout } from '../../src/mcp/child-checkout.ts';
 import { type HubReply, connectHub } from '../../src/mcp/hub-client.ts';
 import { parseCredentialFile } from '../../src/mcp/runtime-dir.ts';
 import { SubagentHub, type SubagentHubDeps } from '../../src/mcp/subagent-hub.ts';
@@ -61,7 +61,7 @@ function rig(
   const hub = new SubagentHub({
     remiHome: home,
     startDelegated: async (_directory, _extra, launch) => {
-      const stop = await launch.beforeEffect?.('spawn');
+      const stop = await launch.beforeSpawn?.();
       if (stop) return { ok: false, error: stop };
       const sessionId = crypto.randomUUID();
       const child = spawn(process.execPath, [FIXTURE, sessionId, incarnation, mode], {
@@ -72,6 +72,11 @@ function rig(
       live.set(sessionId, pid);
       child.once('exit', () => live.delete(sessionId));
       launch.onSpawn(child, pid);
+      if (mode === 'refuse-launch' && launch.role === 'child') {
+        // As the real spawn does when its daemon exits before registering.
+        await new Promise((resolve) => child.once('exit', resolve));
+        return { ok: false, error: 'The session could not start.' };
+      }
       return { ok: true, sessionId, port: 0 };
     },
     availableHarnesses: () => ['claude', 'codex'],
@@ -81,7 +86,12 @@ function rig(
     ordinaryCodexHome: () => path.join(root, 'ordinary-codex'),
     ordinaryCodexHomes: () => [path.join(root, 'ordinary-codex'), path.join(root, 'profile-codex')],
     resolveRepository: async () => ({ ok: true, repository: repo, top: repo }),
-    childCheckout: readChildCheckout,
+    childCheckout: (repository, branch) => readChildCheckout(repository, branch),
+    makeChildWorktree: (repository, commit, branch, directory, recheck) =>
+      makeChildWorktree(repository, commit, branch, directory, recheck),
+    // Nothing of the machine running the tests.
+    claudeManagedPaths: [],
+    codexManagedPaths: [],
     // The Claude user settings of this rig, not of whoever runs the tests.
     env: { CLAUDE_CONFIG_DIR: path.join(root, 'claude-user') },
     log: () => {},
@@ -342,7 +352,10 @@ describe('SubagentHub effects and their authority', () => {
     >;
     const parentSession = parents[0]?.['session_id'];
     const revoked = await owner.request('revoke', { session_id: parentSession }, 20_000);
-    expect(revoked).toEqual({ ok: true, result: { revoked: true, workers: 1, fenced: 1 } });
+    expect(revoked).toEqual({
+      ok: true,
+      result: { revoked: true, workers: 1, fenced: 1, unconfirmed: 0 },
+    });
     await until(
       () => r.hub.records.parents === 0 && r.hub.records.children === 0,
       'records dropped',
@@ -394,5 +407,106 @@ describe('SubagentHub effects and their authority', () => {
       5_000,
     );
     expect(waited).toMatchObject({ ok: true, result: { initial_task: 'expired' } });
+  }, 30_000);
+
+  test("a revocation joins a concurrent close_agent's fence and counts the unconfirmed", async () => {
+    const r = rig('slow-write', { leaseMs: 60_000 });
+    await r.hub.start();
+    expect((await enroll(r)).ok).toBe(true);
+    const connection = await shim(r);
+    const first = resultOf(await connection.request('spawn_agent', { harness: 'claude' }, 20_000));
+    const second = resultOf(await connection.request('spawn_agent', { harness: 'claude' }, 20_000));
+    // A write is running in the first worker, so its fence waits for it.
+    const sending = connection.request(
+      'send_message',
+      { agent_id: first['agent_id'], message: 'hello', request_id: 'r1' },
+      20_000,
+    );
+    await sleep(300);
+    const closing = connection.request('close_agent', { agent_id: first['agent_id'] }, 20_000);
+    await sleep(100);
+    // The second worker is gone without the hub ending it: nothing can confirm its fence.
+    const secondPid = r.children[2]?.pid as number;
+    process.kill(secondPid, 'SIGKILL');
+    await sleep(300);
+    const owner = await connectHub(r.hub.socketPath as string, 'owner', OWNER_KEY);
+    cleanups.push(() => owner.close());
+    const parents = resultOf(await owner.request('list', {}, 5_000))['parents'] as Array<
+      Record<string, unknown>
+    >;
+    const revoked = await owner.request(
+      'revoke',
+      { session_id: parents[0]?.['session_id'] },
+      20_000,
+    );
+    // Both tracked workers are counted: the closing one joined (fenced once its write ended),
+    // the gone one unconfirmed.
+    expect(revoked).toEqual({
+      ok: true,
+      result: { revoked: true, workers: 2, fenced: 1, unconfirmed: 1 },
+    });
+    expect(second['outcome']).toBe('accepted');
+    // The revocation dropped the parent's shim, so its own pending calls end with it.
+    await Promise.all([sending, closing]);
+  }, 60_000);
+
+  test('an initial task on its way when the worker closes keeps its accepted outcome', async () => {
+    const r = rig('slow-write', { leaseMs: 60_000 });
+    await r.hub.start();
+    expect((await enroll(r)).ok).toBe(true);
+    const connection = await shim(r);
+    const spawned = resultOf(
+      await connection.request('spawn_agent', { harness: 'claude', task: 'first task' }, 20_000),
+    );
+    // The task's write is running (1.5 s) when the parent closes the worker.
+    await sleep(300);
+    expect(
+      await connection.request('close_agent', { agent_id: spawned['agent_id'] }, 20_000),
+    ).toMatchObject({ ok: true, result: { closed: true, fenced: true } });
+    const read = resultOf(
+      await connection.request('read_messages', { agent_id: spawned['agent_id'] }, 20_000),
+    );
+    expect(read).toMatchObject({ closed: true, initial_task: 'accepted' });
+    const waited = resultOf(
+      await connection.request(
+        'wait_agent',
+        { agent_id: spawned['agent_id'], timeout_seconds: 0 },
+        20_000,
+      ),
+    );
+    expect(waited).toMatchObject({ closed: true, initial_task: 'accepted' });
+  }, 60_000);
+
+  test('closure that kept an initial task from being sent reports closed', async () => {
+    const r = rig('never-ready', { leaseMs: 60_000, initialTaskWindowMs: 60_000 });
+    await r.hub.start();
+    expect((await enroll(r)).ok).toBe(true);
+    const connection = await shim(r);
+    const spawned = resultOf(
+      await connection.request('spawn_agent', { harness: 'claude', task: 'first task' }, 20_000),
+    );
+    await sleep(300);
+    await connection.request('close_agent', { agent_id: spawned['agent_id'] }, 20_000);
+    const read = resultOf(
+      await connection.request('read_messages', { agent_id: spawned['agent_id'] }, 20_000),
+    );
+    expect(read).toMatchObject({ closed: true, initial_task: 'closed' });
+  }, 60_000);
+
+  test("a worker daemon's refusal of its own launch reaches the parent as posture, with its reason", async () => {
+    const r = rig('refuse-launch', { leaseMs: 60_000 });
+    await r.hub.start();
+    expect((await enroll(r)).ok).toBe(true);
+    const connection = await shim(r);
+    const refusedSpawn = await connection.request('spawn_agent', { harness: 'claude' }, 20_000);
+    expect(refusedSpawn).toMatchObject({
+      ok: true,
+      result: {
+        outcome: 'refused',
+        code: 'posture',
+        reason: 'the user Claude settings carry hooks',
+      },
+    });
+    expect(r.hub.records).toEqual({ parents: 1, children: 0 });
   }, 30_000);
 });

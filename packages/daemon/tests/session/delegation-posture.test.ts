@@ -7,17 +7,25 @@ import * as path from 'node:path';
 import {
   ABSENT,
   type ClaudeSources,
-  type CodexSources,
+  type ClaudeWorkerExtras,
+  type ClaudeWorkerSources,
+  type CodexWorkerSources,
   type FileRead,
   HOST_CHILD_POSTURE,
   diskClaudeSources,
+  diskClaudeWorkerSources,
+  diskCodexWorkerSources,
   hostChildArgs,
+  managedState,
   parseParentArgs,
+  policyDigest,
   policyRefusal,
   readCodexRules,
   resolveChildLaunch,
   resolveClaudePolicy,
   resolveCodexPolicy,
+  ruleScope,
+  verifyWorkerLaunch,
 } from '../../src/session/delegation-posture.ts';
 
 const dirs: string[] = [];
@@ -40,10 +48,28 @@ function claude(
   };
 }
 
-const codex = (over: Partial<CodexSources> = {}): CodexSources => ({
+/** A clean worker launch: nothing unverified around its settings files. */
+const CLEAN_EXTRAS: ClaudeWorkerExtras = {
+  mcpJson: ABSENT,
+  globalConfig: ABSENT,
+  directory: '/work/repo-worker',
+  projectEntries: [],
+  userExtensions: [],
+  managed: 'none',
+};
+
+function worker(
+  settings: Parameters<typeof claude>[0] = {},
+  extras: Partial<ClaudeWorkerExtras> = {},
+): ClaudeWorkerSources {
+  return { ...claude(settings), extras: { ...CLEAN_EXTRAS, ...extras } };
+}
+
+const codex = (over: Partial<CodexWorkerSources> = {}): CodexWorkerSources => ({
   rules: 'none',
   config: ABSENT,
   projectCodex: false,
+  managed: 'none',
   ...over,
 });
 
@@ -221,7 +247,7 @@ describe('containment', () => {
   const parentClaude = (args: string[], settings: Parameters<typeof claude>[0] = {}) =>
     resolveClaudePolicy(args, claude(settings));
   const childClaude = (settings: Parameters<typeof claude>[0] = {}) =>
-    resolveChildLaunch('claude', { claude: claude(settings) });
+    resolveChildLaunch('claude', { claude: worker(settings) });
 
   test('the host child posture is within the baseline and needs a parent at least as broad', () => {
     expect(hostChildArgs('claude')).toEqual(['--permission-mode', 'default']);
@@ -245,16 +271,35 @@ describe('containment', () => {
     ).toContain("host's baseline");
   });
 
-  test('a worker needs its allow rules and directories within the parent and its ask and deny rules to include them', () => {
+  test('a Claude worker has no grant: allow rules (even shared), directories and sandbox refuse it', () => {
+    // An allow rule its parent has too is still refused (ADV-M1).
     const shared = { user: { permissions: { allow: ['Bash(git status)'] } } };
-    expect(policyRefusal(parentClaude([], shared), childClaude(shared))).toBeNull();
-    // The worker's checkout carries an allow rule the parent's does not.
+    expect(policyRefusal(parentClaude([], shared), childClaude(shared))).toContain('allow rules');
     expect(
       policyRefusal(
-        parentClaude([], shared),
-        childClaude({ ...shared, project: { permissions: { allow: ['Bash(curl:*)'] } } }),
+        parentClaude([]),
+        childClaude({ project: { permissions: { allow: ['Bash(curl:*)'] } } }),
       ),
     ).toContain('allow rules');
+    // An extra directory reaches outside the worktree, whether or not the parent has it.
+    const dirs = { project: { permissions: { additionalDirectories: ['/x'] } } };
+    expect(policyRefusal(parentClaude([], dirs), childClaude(dirs))).toContain('directories');
+    // A sandbox block on either side is not compared, so it refuses.
+    const sandbox = { user: { sandbox: { enabled: true } } };
+    expect(policyRefusal(parentClaude([], sandbox), childClaude(sandbox))).toContain('sandbox');
+    expect(policyRefusal(parentClaude([], sandbox), childClaude())).toContain('sandbox');
+    // The parent keeps its own grants: a parent with allow rules and directories may delegate.
+    expect(
+      policyRefusal(
+        parentClaude([], {
+          local: { permissions: { allow: ['Read'], additionalDirectories: ['/y'] } },
+        }),
+        childClaude(),
+      ),
+    ).toBeNull();
+  });
+
+  test("a worker's ask and deny rules include the parent's, and none depends on its directory", () => {
     // The parent's local deny and ask rules, which a fresh worktree would not carry.
     expect(
       policyRefusal(
@@ -268,15 +313,11 @@ describe('containment', () => {
         childClaude(),
       ),
     ).toContain('ask rules');
-    expect(
-      policyRefusal(
-        parentClaude([]),
-        childClaude({ project: { permissions: { additionalDirectories: ['/x'] } } }),
-      ),
-    ).toContain('directories');
-    expect(
-      policyRefusal(parentClaude([]), childClaude({ project: { sandbox: { enabled: true } } })),
-    ).toContain('sandbox');
+    // Shared through the user settings: contained.
+    const user = {
+      user: { permissions: { deny: ['Bash(rm:*)', 'Read(//etc/**)'], ask: ['Edit'] } },
+    };
+    expect(policyRefusal(parentClaude([], user), childClaude(user))).toBeNull();
     // Extra restrictions on the worker are fine.
     expect(
       policyRefusal(
@@ -284,6 +325,43 @@ describe('containment', () => {
         childClaude({ project: { permissions: { deny: ['Bash(rm:*)'], ask: ['Edit'] } } }),
       ),
     ).toBeNull();
+    // A rule relative to the directory it is read in means something else in the worktree.
+    const relative = { user: { permissions: { deny: ['Read(./.env)'] } } };
+    expect(policyRefusal(parentClaude([], relative), childClaude(relative))).toContain(
+      'depends on its directory',
+    );
+    expect(
+      policyRefusal(
+        parentClaude([]),
+        childClaude({ project: { permissions: { ask: ['Edit(src/**)'] } } }),
+      ),
+    ).toContain('depends on its directory');
+    // A tool whose specifier this file does not know is not proved either.
+    expect(
+      policyRefusal(
+        parentClaude([], { local: { permissions: { deny: ['Frobnicate(x)'] } } }),
+        childClaude({ local: { permissions: { deny: ['Frobnicate(x)'] } } }),
+      ),
+    ).toContain('depends on its directory');
+  });
+
+  test('rule scope: fixed, directory-dependent, or unknown', () => {
+    expect(ruleScope('Read')).toBe('fixed');
+    expect(ruleScope('Read(//etc/passwd)')).toBe('fixed');
+    expect(ruleScope('Edit(~/notes/**)')).toBe('fixed');
+    expect(ruleScope('Read(./.env)')).toBe('cwd');
+    expect(ruleScope('Read(.env)')).toBe('cwd');
+    // Relative to the settings file: moves with the checkout.
+    expect(ruleScope('Edit(/src/**)')).toBe('cwd');
+    expect(ruleScope('Bash(rm:*)')).toBe('fixed');
+    expect(ruleScope('Bash(npm run test:*)')).toBe('fixed');
+    expect(ruleScope('Bash(./deploy.sh)')).toBe('cwd');
+    expect(ruleScope('Bash(cat ../secret)')).toBe('cwd');
+    expect(ruleScope('WebFetch(domain:example.com)')).toBe('fixed');
+    expect(ruleScope('mcp__docs__search')).toBe('fixed');
+    expect(ruleScope('mcp__docs(x)')).toBe('fixed');
+    expect(ruleScope('Frobnicate(x)')).toBe('unknown');
+    expect(ruleScope('Read(x')).toBe('unknown');
   });
 
   test('across harnesses, the side that would need a rule mapping must have no rules', () => {
@@ -306,7 +384,7 @@ describe('containment', () => {
     expect(policyRefusal(codexParent, childClaude())).toBeNull();
     expect(
       policyRefusal(codexParent, childClaude({ user: { permissions: { allow: ['Read'] } } })),
-    ).toContain('Codex mapping');
+    ).toContain('allow rules');
     expect(policyRefusal(codexParent, codexChild)).toBeNull();
   });
 
@@ -326,5 +404,238 @@ describe('containment', () => {
       ok: true,
       policy: { posture: HOST_CHILD_POSTURE },
     });
+  });
+});
+
+describe('unverified worker sources (ADV-M1)', () => {
+  const REMI = { url: 'http://127.0.0.1:4100/hooks', events: ['PermissionRequest', 'Stop'] };
+  const remiHooks = (url = REMI.url) => ({
+    PermissionRequest: [{ hooks: [{ type: 'http', url, timeout: 3600 }] }],
+    Stop: [{ hooks: [{ type: 'http', url, timeout: 5 }] }],
+  });
+  const reason = (sources: ClaudeWorkerSources): string | null => {
+    const launch = resolveChildLaunch('claude', { claude: sources });
+    return launch.ok ? null : launch.reason;
+  };
+
+  test('hooks, environment overrides, MCP, plugins, helpers and unknown settings refuse a worker', () => {
+    expect(reason(worker())).toBeNull();
+    expect(reason(worker({ user: { model: 'opus', theme: 'dark', permissions: {} } }))).toBeNull();
+    const hook = { PreToolUse: [{ hooks: [{ type: 'command', command: 'x' }] }] };
+    expect(reason(worker({ user: { hooks: hook } }))).toContain('hooks');
+    expect(reason(worker({ project: { env: { PATH: '/evil' } } }))).toContain('environment');
+    expect(reason(worker({ user: { enabledPlugins: { a: true } } }))).toContain('MCP');
+    expect(reason(worker({ local: { enableAllProjectMcpServers: true } }))).toContain('MCP');
+    expect(reason(worker({ user: { statusLine: { type: 'command' } } }))).toContain('helper');
+    // remi's own status line, in the user settings, is its own injection; another script is not.
+    const remiLine = { type: 'command', command: '/h/.remi/statusline.sh' };
+    expect(
+      reason(
+        worker({ user: { statusLine: remiLine } }, { remiStatusLine: '/h/.remi/statusline.sh' }),
+      ),
+    ).toBeNull();
+    expect(
+      reason(
+        worker(
+          { user: { statusLine: { ...remiLine, command: '/tmp/x.sh' } } },
+          { remiStatusLine: '/h/.remi/statusline.sh' },
+        ),
+      ),
+    ).toContain('helper');
+    expect(
+      reason(
+        worker({ project: { statusLine: remiLine } }, { remiStatusLine: '/h/.remi/statusline.sh' }),
+      ),
+    ).toContain('helper');
+    expect(reason(worker({ user: { apiKeyHelper: 'x' } }))).toContain('helper');
+    expect(reason(worker({ user: { somethingNew: 1 } }))).toContain('unverified setting');
+  });
+
+  test("only remi's own hooks, in the local settings, to this worker's hook server, are allowed", () => {
+    // At the hub, before the worker daemon registered them: any hook refuses.
+    expect(reason(worker({ local: { hooks: remiHooks() } }))).toContain('hooks');
+    // At launch, remi's exact registration passes.
+    expect(reason(worker({ local: { hooks: remiHooks() } }, { remiHooks: REMI }))).toBeNull();
+    // Another URL, another event, a matcher, an extra key or a command hook does not.
+    expect(
+      reason(worker({ local: { hooks: remiHooks('http://127.0.0.1:9/x') } }, { remiHooks: REMI })),
+    ).toContain('hooks');
+    expect(
+      reason(
+        worker(
+          {
+            local: {
+              hooks: {
+                ...remiHooks(),
+                PreToolUse: [{ hooks: [{ type: 'http', url: REMI.url, timeout: 5 }] }],
+              },
+            },
+          },
+          { remiHooks: REMI },
+        ),
+      ),
+    ).toContain('hooks');
+    expect(
+      reason(
+        worker(
+          {
+            local: {
+              hooks: {
+                Stop: [{ matcher: '*', hooks: [{ type: 'http', url: REMI.url, timeout: 5 }] }],
+              },
+            },
+          },
+          { remiHooks: REMI },
+        ),
+      ),
+    ).toContain('hooks');
+    expect(
+      reason(
+        worker(
+          {
+            local: {
+              hooks: {
+                Stop: [{ hooks: [{ type: 'command', command: 'x', url: REMI.url, timeout: 5 }] }],
+              },
+            },
+          },
+          { remiHooks: REMI },
+        ),
+      ),
+    ).toContain('hooks');
+    // remi writes its hooks only to the local file: the same shape elsewhere is not remi's.
+    expect(reason(worker({ project: { hooks: remiHooks() } }, { remiHooks: REMI }))).toContain(
+      'hooks',
+    );
+  });
+
+  test('project MCP, global MCP, extra project configuration, user extensions and managed settings refuse', () => {
+    expect(reason(worker({}, { mcpJson: text({ mcpServers: {} }) }))).toContain('.mcp.json');
+    expect(reason(worker({}, { globalConfig: text({ mcpServers: { a: {} } }) }))).toContain(
+      'MCP servers',
+    );
+    expect(
+      reason(
+        worker(
+          {},
+          { globalConfig: text({ projects: { '/work/repo-worker': { mcpServers: { a: {} } } } }) },
+        ),
+      ),
+    ).toContain('MCP servers');
+    // Another project's servers do not load here.
+    expect(
+      reason(
+        worker(
+          {},
+          { globalConfig: text({ projects: { '/elsewhere': { mcpServers: { a: {} } } } }) },
+        ),
+      ),
+    ).toBeNull();
+    expect(reason(worker({}, { globalConfig: text('{not json') }))).toContain('not JSON');
+    expect(
+      reason(worker({}, { projectEntries: ['settings.json', 'CLAUDE.md', 'settings.local.json'] })),
+    ).toBeNull();
+    expect(reason(worker({}, { projectEntries: ['skills'] }))).toContain('.claude/skills');
+    expect(reason(worker({}, { projectEntries: 'error' }))).toContain('could not be read');
+    expect(reason(worker({}, { userExtensions: ['commands'] }))).toContain('commands');
+    expect(reason(worker({}, { managed: 'present' }))).toContain('managed');
+    expect(reason(worker({}, { managed: 'error' }))).toContain('managed');
+  });
+
+  test('a Codex worker refuses hooks, environment overrides, plugins, unknown keys and managed config', () => {
+    const codexReason = (config: string, managed: 'none' | 'present' = 'none') => {
+      const launch = resolveChildLaunch('codex', {
+        codex: codex({ config: text(config), managed }),
+      });
+      return launch.ok ? null : launch.reason;
+    };
+    expect(codexReason('model = "x"\n[projects."/p"]\ntrust_level = "trusted"\n')).toBeNull();
+    expect(codexReason('notify = ["x"]\n')).toContain('hooks');
+    expect(codexReason('[hooks]\nstate = 1\n')).toContain('hooks');
+    expect(codexReason('[shell_environment_policy]\nset = { A = "b" }\n')).toContain('environment');
+    expect(codexReason('[plugins."x@y"]\nenabled = true\n')).toContain('plugins');
+    expect(codexReason('[features]\njs_repl = true\n')).toContain('unverified setting');
+    expect(codexReason('model = "x"\n', 'present')).toContain('managed');
+  });
+
+  test('the worker daemon accepts exactly the policy and arguments the hub compared', () => {
+    const user = { user: { permissions: { deny: ['Bash(rm:*)'] } } };
+    const planned = resolveChildLaunch('claude', { claude: worker(user) });
+    if (!planned.ok) throw new Error(planned.reason);
+    const expected = { digest: policyDigest(planned.policy), args: planned.args };
+    // The same sources plus remi's own hooks: unchanged.
+    const atLaunch = resolveChildLaunch('claude', {
+      claude: worker({ ...user, local: { hooks: remiHooks() } }, { remiHooks: REMI }),
+    });
+    expect(verifyWorkerLaunch(atLaunch, expected)).toBeNull();
+    // A deny rule gone, a hook added, or other arguments: refused.
+    expect(
+      verifyWorkerLaunch(resolveChildLaunch('claude', { claude: worker() }), expected),
+    ).toContain('changed');
+    expect(
+      verifyWorkerLaunch(
+        resolveChildLaunch('claude', {
+          claude: worker(
+            { ...user, user: { ...user.user, hooks: remiHooks() } },
+            { remiHooks: REMI },
+          ),
+        }),
+        expected,
+      ),
+    ).toContain('not comparable');
+    expect(
+      verifyWorkerLaunch(planned, { digest: expected.digest, args: ['--permission-mode', 'plan'] }),
+    ).toContain('arguments changed');
+    // Codex: an MCP server added after the check changes the arguments.
+    const codexPlanned = resolveChildLaunch('codex', { codex: codex() });
+    if (!codexPlanned.ok) throw new Error(codexPlanned.reason);
+    const codexNow = resolveChildLaunch('codex', {
+      codex: codex({ config: text('[mcp_servers.late]\ncommand = "x"\n') }),
+    });
+    expect(
+      verifyWorkerLaunch(codexNow, {
+        digest: policyDigest(codexPlanned.policy),
+        args: codexPlanned.args,
+      }),
+    ).toContain('arguments changed');
+  });
+
+  test('the disk readers see the files a launch reads', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-worker-src-'));
+    dirs.push(root);
+    const project = path.join(root, 'project');
+    const user = path.join(root, 'user');
+    fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(user, 'skills', 'x'), { recursive: true });
+    fs.mkdirSync(path.join(user, 'commands'), { recursive: true });
+    fs.writeFileSync(path.join(project, '.claude', 'settings.json'), '{}');
+    fs.writeFileSync(path.join(project, '.mcp.json'), '{}');
+    fs.writeFileSync(path.join(user, '.claude.json'), '{"mcpServers":{}}');
+    const managed = path.join(root, 'managed-settings.json');
+    const read = diskClaudeWorkerSources(
+      project,
+      { CLAUDE_CONFIG_DIR: user },
+      {
+        managedPaths: [managed],
+      },
+    );
+    expect(read.extras.projectEntries).toEqual(['settings.json']);
+    // An empty `commands` directory grants nothing; a skill does.
+    expect(read.extras.userExtensions).toEqual(['skills']);
+    expect(read.extras.mcpJson.kind).toBe('text');
+    expect(read.extras.globalConfig.kind).toBe('text');
+    expect(read.extras.managed).toBe('none');
+    fs.writeFileSync(managed, '{}');
+    expect(managedState([managed])).toBe('present');
+    const codexHome = path.join(root, 'codex');
+    fs.mkdirSync(codexHome);
+    expect(diskCodexWorkerSources(codexHome, project, [])).toMatchObject({
+      rules: 'none',
+      config: { kind: 'absent' },
+      projectCodex: false,
+      managed: 'none',
+    });
+    fs.mkdirSync(path.join(project, '.codex'));
+    expect(diskCodexWorkerSources(codexHome, project, []).projectCodex).toBe(true);
   });
 });

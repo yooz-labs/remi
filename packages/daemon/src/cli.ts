@@ -272,10 +272,11 @@ import { shortThreadId } from './harness/codex/thread-id.ts';
 import { ClaudeHarness } from './harness/index.ts';
 import type { Harness, HarnessSession } from './harness/index.ts';
 import { HarnessRegistry } from './harness/registry.ts';
+import { REMI_REGISTERED_HOOK_EVENTS } from './hooks/hook-types.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
 import type { LaunchFrame } from './mcp/child-channel.ts';
-import { readChildCheckout } from './mcp/child-checkout.ts';
+import { makeChildWorktree, readChildCheckout } from './mcp/child-checkout.ts';
 import {
   ClaudeInboxWriter,
   ClaudeInputView,
@@ -283,6 +284,8 @@ import {
   DelegatedSession,
   type IpcPort,
   awaitLaunchFrame,
+  refuseLaunch,
+  workerLaunchRefusal,
 } from './mcp/delegated-session.ts';
 import { SubagentHub } from './mcp/subagent-hub.ts';
 // Static, unlike the publisher below it: this is a pure decision with no
@@ -3625,15 +3628,10 @@ const subagentHub: SubagentHub | null = serveMode
       startDelegated: async (directory, extra, launch) => {
         const outcome = await createSessionHandlers_.startSession(directory, extra, undefined, {
           onSpawn: launch.onSpawn,
-          ...(launch.beforeEffect !== undefined && { beforeEffect: launch.beforeEffect }),
+          ...(launch.beforeSpawn !== undefined && { beforeSpawn: launch.beforeSpawn }),
         });
         return outcome.ok
-          ? {
-              ok: true,
-              sessionId: outcome.sessionId,
-              port: outcome.port,
-              ...(outcome.workspace !== undefined && { directory: outcome.workspace.directory }),
-            }
+          ? { ok: true, sessionId: outcome.sessionId, port: outcome.port }
           : outcome;
       },
       availableHarnesses: () => harnessRegistry.available(),
@@ -3674,7 +3672,10 @@ const subagentHub: SubagentHub | null = serveMode
           ? { ok: true, repository: found.repository, top: found.top }
           : { ok: false, error: 'the directory is not in a checkout of a git repository' };
       },
-      childCheckout: (repository) => readChildCheckout(repository),
+      childCheckout: (repository, branch) => readChildCheckout(repository, branch),
+      remiStatusLine: path.join(REMI_DIR, 'statusline.sh'),
+      makeChildWorktree: (repository, commit, branch, directory, recheck) =>
+        makeChildWorktree(repository, commit, branch, directory, recheck),
       log,
     })
   : null;
@@ -5123,6 +5124,28 @@ if (cliDaemonMode) {
           console.error(`Hook config install failed: ${msg}. Question forwarding may not work.`);
           hookConfigManager = null;
         }
+      }
+    }
+
+    // M1 (ADV-M1): a delegated worker checks what its harness will actually read, remi's own
+    // hooks just installed included, against the policy the hub compared; any difference, or
+    // anything unverified, and the harness never starts.
+    if (delegatedLaunch !== null) {
+      const refusal = workerLaunchRefusal(delegatedLaunch, harnessId, workingDirectory, {
+        codexHome: process.env['CODEX_HOME']
+          ? path.resolve(process.env['CODEX_HOME'])
+          : path.join(os.homedir(), '.codex'),
+        remiHooks:
+          hookConfigManager !== null && hookServer !== null
+            ? { url: hookServer.url, events: REMI_REGISTERED_HOOK_EVENTS }
+            : undefined,
+        remiStatusLine: path.join(REMI_DIR, 'statusline.sh'),
+      });
+      if (refusal !== null) {
+        console.error(`Delegated worker refused before its harness started: ${refusal}`);
+        hookConfigManager?.uninstall();
+        await refuseLaunch(process as unknown as IpcPort, delegatedLaunch, refusal);
+        process.exit(2);
       }
     }
 

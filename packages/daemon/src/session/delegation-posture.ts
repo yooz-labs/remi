@@ -20,18 +20,33 @@
  * - `command`: running a shell command with effects (reads a harness runs on its own are not
  *   compared: every supported posture allows them).
  * - `write`: changing files.
- * A child's mode must be at or below both the parent's and the host baseline. Rules are compared
- * as sets: a Claude child's `allow` rules and extra directories must be within its parent's, its
- * `ask` and `deny` rules must include the parent's, and its sandbox block must equal the parent's.
- * Across harnesses there is no verified rule mapping, so the side that would need one must have
- * none: a Codex child needs a Claude parent with no `deny` rules and no sandbox block (and, as
- * always, a Codex home with no allowing rule); a Claude child of a Codex parent needs no `allow`
- * rules, extra directories or sandbox block.
+ * A child's mode must be at or below both the parent's and the host baseline.
+ *
+ * A Claude worker (ADV-M1) has no grant of its own: any `allow` rule (even one its parent has
+ * too), any `additionalDirectories` entry and any `sandbox` block refuses it, and so does a
+ * `sandbox` block in its parent. Its `ask` and `deny` rules must include the parent's, and every
+ * `ask` or `deny` rule on either side must have an effect that does not depend on the directory
+ * it is read in (`ruleScope`): a path rule relative to the working directory or to its settings
+ * file, or a command rule naming a relative path, means something else in the worker's worktree,
+ * so it refuses the spawn. Across harnesses there is no verified rule mapping, so the side that
+ * would need one must have none: a Codex child needs a Claude parent with no `deny` rules and no
+ * sandbox block (and, as always, a Codex home with no allowing rule); a Claude child of a Codex
+ * parent needs no `allow` rules, extra directories or sandbox block.
+ *
+ * Beyond the policy, a worker's launch may read nothing whose effect this file has not verified
+ * (`workerSourcesRefusal`): no hook, environment override, MCP server, plugin, helper command,
+ * skill, custom command, agent definition or unknown setting in any settings file it loads, no
+ * project `.mcp.json`, no MCP server in its Claude global config, and no managed (enterprise)
+ * settings. The only injections allowed are remi's own: its HTTP hooks to the worker daemon's own
+ * hook server in `.claude/settings.local.json`, its status-line script in the user settings
+ * (`statusline-installer.ts`), and the host arguments below. The hub checks this
+ * at the worker's pinned commit before anything is allocated, again on the made worktree before a
+ * port is chosen, and the worker daemon checks the actual files right before the harness starts
+ * (`verifyWorkerLaunch`), refusing any change since.
  *
  * The child's launch is the host's (`hostChildArgs`, plus a launch-only `-c
  * mcp_servers.<name>.enabled=false` for every MCP server a Codex worker's home configures), so
- * the parent never chooses it. Not compared, and so the same for parent and child only when they
- * read the same files: hooks, `env` and MCP servers in Claude settings, and managed settings.
+ * the parent never chooses it.
  *
  * The cross-harness ladder is the table below; `M1` evidence records the live check of each
  * host child posture (Claude `--permission-mode default` prompts for a write; Codex
@@ -147,6 +162,159 @@ export interface CodexSources {
   readonly config: FileRead;
   /** Whether the launch's checkout carries a project `.codex` directory. */
   readonly projectCodex: boolean | 'error';
+}
+
+/** Remi's own hook registration: the one injection a worker's settings may carry. */
+export interface RemiHooks {
+  /** The worker daemon's own hook server URL. */
+  readonly url: string;
+  /** The events remi registers. */
+  readonly events: readonly string[];
+}
+
+/** Whether any managed (enterprise) settings exist for a harness. */
+export type ManagedState = 'none' | 'present' | 'error';
+
+/** Everything a Claude worker's launch reads besides its three settings files. */
+export interface ClaudeWorkerExtras {
+  /** The project's `.mcp.json`. */
+  readonly mcpJson: FileRead;
+  /** Claude's global config (`.claude.json`), whose `mcpServers` load in every project. */
+  readonly globalConfig: FileRead;
+  /** The worker's directory, to find its own entry in the global config. */
+  readonly directory: string;
+  /** The names directly under the project's `.claude/` directory. */
+  readonly projectEntries: readonly string[] | 'error';
+  /** The user directory's non-empty `skills`, `commands` and `agents` directories. */
+  readonly userExtensions: readonly string[] | 'error';
+  readonly managed: ManagedState;
+  /** Present only at launch, once the worker daemon registered its own hooks. */
+  readonly remiHooks?: RemiHooks | undefined;
+  /** remi's own status-line script (`<remi home>/statusline.sh`), which remi registers itself. */
+  readonly remiStatusLine?: string | undefined;
+}
+
+export interface ClaudeWorkerSources extends ClaudeSources {
+  readonly extras: ClaudeWorkerExtras;
+}
+
+export interface CodexWorkerSources extends CodexSources {
+  readonly managed: ManagedState;
+}
+
+/** Where Claude Code reads managed settings and MCP servers (macOS, Linux). */
+export const CLAUDE_MANAGED_PATHS: readonly string[] = [
+  '/Library/Application Support/ClaudeCode/managed-settings.json',
+  '/Library/Application Support/ClaudeCode/managed-mcp.json',
+  '/Library/Application Support/ClaudeCode/managed-settings.d',
+  '/Library/Managed Preferences/com.anthropic.claudecode.plist',
+  '/etc/claude-code/managed-settings.json',
+  '/etc/claude-code/managed-mcp.json',
+  '/etc/claude-code/managed-settings.d',
+];
+
+/** Where Codex reads managed configuration and requirements (macOS, Linux). */
+export const CODEX_MANAGED_PATHS: readonly string[] = [
+  '/etc/codex/managed_config.toml',
+  '/etc/codex/requirements.toml',
+  '/Library/Managed Preferences/com.openai.codex.plist',
+];
+
+export function managedState(paths: readonly string[]): ManagedState {
+  let state: ManagedState = 'none';
+  for (const file of paths) {
+    try {
+      fs.lstatSync(file);
+      return 'present';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') state = 'error';
+    }
+  }
+  return state;
+}
+
+/** The project `.claude/` entries a worker's checkout may hold: the settings files and memory. */
+export const CLAUDE_PROJECT_ENTRIES: ReadonlySet<string> = new Set([
+  'settings.json',
+  'settings.local.json',
+  'CLAUDE.md',
+]);
+
+/** User-directory extensions that can grant tools (`allowed-tools`) or set an agent's mode. */
+const USER_EXTENSION_DIRS = ['skills', 'commands', 'agents'] as const;
+
+function entriesOf(dir: string): string[] | 'error' {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : 'error';
+  }
+}
+
+/** The non-empty extension directories of a Claude user directory. */
+export function userExtensionsOf(userDir: string): string[] | 'error' {
+  const found: string[] = [];
+  for (const name of USER_EXTENSION_DIRS) {
+    const entries = entriesOf(path.join(userDir, name));
+    if (entries === 'error') return 'error';
+    if (entries.length > 0) found.push(name);
+  }
+  return found;
+}
+
+/** Claude's global config file (`.claude.json` in `CLAUDE_CONFIG_DIR`, else in the home). */
+export function claudeGlobalConfigPath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return env['CLAUDE_CONFIG_DIR']
+    ? path.join(env['CLAUDE_CONFIG_DIR'], '.claude.json')
+    : path.join(os.homedir(), '.claude.json');
+}
+
+/** What a Claude worker launched in `directory` reads from disk now. */
+export function diskClaudeWorkerSources(
+  directory: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: {
+    readonly managedPaths?: readonly string[] | undefined;
+    readonly remiHooks?: RemiHooks | undefined;
+    readonly remiStatusLine?: string | undefined;
+  } = {},
+): ClaudeWorkerSources {
+  return {
+    ...diskClaudeSources(directory, env),
+    extras: {
+      mcpJson: readFileSource(path.join(directory, '.mcp.json')),
+      globalConfig: readFileSource(claudeGlobalConfigPath(env)),
+      directory,
+      projectEntries: entriesOf(path.join(directory, '.claude')),
+      userExtensions: userExtensionsOf(claudeUserDir(env)),
+      managed: managedState(options.managedPaths ?? CLAUDE_MANAGED_PATHS),
+      ...(options.remiHooks !== undefined && { remiHooks: options.remiHooks }),
+      ...(options.remiStatusLine !== undefined && { remiStatusLine: options.remiStatusLine }),
+    },
+  };
+}
+
+/** What a Codex worker on `home`, launched in `directory`, reads from disk now. */
+export function diskCodexWorkerSources(
+  home: string,
+  directory: string,
+  managedPaths: readonly string[] = CODEX_MANAGED_PATHS,
+): CodexWorkerSources {
+  let projectCodex: boolean | 'error';
+  try {
+    fs.lstatSync(path.join(directory, '.codex'));
+    projectCodex = true;
+  } catch (error) {
+    projectCodex = (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : 'error';
+  }
+  return {
+    rules: readCodexRules(home),
+    config: readFileSource(path.join(home, 'config.toml')),
+    projectCodex,
+    managed: managedState(managedPaths),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -507,19 +675,24 @@ export function resolveParentPolicy(
 /**
  * A child's launch: the host's arguments (`hostChildArgs`, and for Codex a launch-only
  * `-c mcp_servers.<name>.enabled=false` for each configured MCP server, since MCP tools run
- * outside Codex's sandbox), and the policy that launch resolves to.
+ * outside Codex's sandbox), and the policy that launch resolves to. Anything the launch would
+ * read whose effect is not verified (`workerSourcesRefusal`) makes it not comparable.
  */
 export function resolveChildLaunch(
   harness: DelegatedHarness,
-  sources: { readonly claude?: ClaudeSources; readonly codex?: CodexSources },
+  sources: { readonly claude?: ClaudeWorkerSources; readonly codex?: CodexWorkerSources },
 ): ChildLaunchResolution {
   const base = hostChildArgs(harness);
   if (harness === 'claude') {
     if (!sources.claude) return { ok: false, reason: 'no Claude settings sources' };
+    const unverified = claudeWorkerSourcesRefusal(sources.claude);
+    if (unverified !== null) return { ok: false, reason: unverified };
     const policy = resolveClaudePolicy(base, sources.claude);
     return policy.ok ? { ok: true, policy: policy.policy, args: base } : policy;
   }
   if (!sources.codex) return { ok: false, reason: 'no Codex sources' };
+  const unverified = codexWorkerSourcesRefusal(sources.codex);
+  if (unverified !== null) return { ok: false, reason: unverified };
   const policy = resolveCodexPolicy(base, sources.codex, 'child');
   if (!policy.ok) return policy;
   const servers = codexMcpServers(sources.codex.config);
@@ -527,6 +700,246 @@ export function resolveChildLaunch(
   const args = [...base];
   for (const name of servers.names) args.push('-c', `mcp_servers.${name}.enabled=false`);
   return { ok: true, policy: policy.policy, args };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unverified sources (ADV-M1)
+// ---------------------------------------------------------------------------------------------
+
+/** Claude settings keys verified to add no authority, hook, environment or tool. */
+const VERIFIED_CLAUDE_KEYS: ReadonlySet<string> = new Set([
+  '$schema',
+  'permissions',
+  // Compared by the policy (any block refuses a worker).
+  'sandbox',
+  'model',
+  'effortLevel',
+  'theme',
+  'includeCoAuthoredBy',
+  'cleanupPeriodDays',
+]);
+
+/** Why a settings key is refused, by what it can do. */
+function claudeKeyKind(key: string): string {
+  if (key === 'hooks' || key === 'disableAllHooks') return 'hooks';
+  if (key === 'env') return 'an environment override';
+  if (/mcp|plugin|marketplace/i.test(key)) return 'MCP servers or plugins';
+  if (/helper|statusline|refresh|export/i.test(key)) return 'a helper command';
+  return `the unverified setting ${JSON.stringify(key).slice(0, 80)}`;
+}
+
+/** Is `hooks` exactly remi's own registration: HTTP hooks to this worker's hook server? */
+function onlyRemiHooks(hooks: unknown, remi: RemiHooks | undefined): boolean {
+  if (remi === undefined || !isRecord(hooks)) return false;
+  for (const [event, matchers] of Object.entries(hooks)) {
+    if (!remi.events.includes(event) || !Array.isArray(matchers)) return false;
+    for (const matcher of matchers) {
+      if (!isRecord(matcher) || Object.keys(matcher).some((k) => k !== 'hooks')) return false;
+      const entries = matcher['hooks'];
+      if (!Array.isArray(entries)) return false;
+      for (const entry of entries) {
+        if (
+          !isRecord(entry) ||
+          Object.keys(entry).some((k) => k !== 'type' && k !== 'url' && k !== 'timeout') ||
+          entry['type'] !== 'http' ||
+          entry['url'] !== remi.url ||
+          typeof entry['timeout'] !== 'number'
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/** Is `value` exactly the status line remi registers: its own script, as a command? */
+function isRemiStatusLine(value: unknown, script: string | undefined): boolean {
+  return (
+    script !== undefined &&
+    isRecord(value) &&
+    Object.keys(value).length === 2 &&
+    value['type'] === 'command' &&
+    value['command'] === script
+  );
+}
+
+function claudeSettingsRefusal(
+  name: string,
+  read: FileRead,
+  extras: ClaudeWorkerExtras,
+): string | null {
+  if (read.kind === 'absent') return null;
+  if (read.kind === 'error') return `the ${name} Claude settings could not be read`;
+  let value: unknown;
+  try {
+    value = JSON.parse(read.text);
+  } catch {
+    return `the ${name} Claude settings are not JSON`;
+  }
+  if (!isRecord(value)) return `the ${name} Claude settings are not an object`;
+  for (const key of Object.keys(value)) {
+    if (VERIFIED_CLAUDE_KEYS.has(key)) continue;
+    // remi's own injections, each in the one file remi writes it to.
+    if (key === 'hooks' && name === 'local' && onlyRemiHooks(value[key], extras.remiHooks))
+      continue;
+    if (
+      key === 'statusLine' &&
+      name === 'user' &&
+      isRemiStatusLine(value[key], extras.remiStatusLine)
+    ) {
+      continue;
+    }
+    return `the ${name} Claude settings carry ${claudeKeyKind(key)}`;
+  }
+  return null;
+}
+
+/** MCP servers a Claude global config would load for `directory`, or a reason it cannot say. */
+function globalMcpRefusal(read: FileRead, directory: string): string | null {
+  if (read.kind === 'absent') return null;
+  if (read.kind === 'error') return 'the Claude global config could not be read';
+  let value: unknown;
+  try {
+    value = JSON.parse(read.text);
+  } catch {
+    return 'the Claude global config is not JSON';
+  }
+  if (!isRecord(value)) return 'the Claude global config is not an object';
+  const servers = (v: unknown) => isRecord(v) && Object.keys(v).length > 0;
+  if (servers(value['mcpServers'])) return 'the Claude global config has MCP servers';
+  const projects = value['projects'];
+  const entry = isRecord(projects) ? projects[directory] : undefined;
+  if (isRecord(entry) && servers(entry['mcpServers'])) {
+    return "the Claude global config has MCP servers for the worker's directory";
+  }
+  return null;
+}
+
+/** Why a Claude worker's launch reads something unverified, or null. */
+export function claudeWorkerSourcesRefusal(sources: ClaudeWorkerSources): string | null {
+  const { extras } = sources;
+  if (extras.managed !== 'none') {
+    return extras.managed === 'present'
+      ? 'managed Claude settings are present on this machine'
+      : 'managed Claude settings could not be checked';
+  }
+  for (const [name, read] of [
+    ['user', sources.user],
+    ['project', sources.project],
+    ['local', sources.local],
+  ] as const) {
+    const why = claudeSettingsRefusal(name, read, extras);
+    if (why !== null) return why;
+  }
+  if (extras.mcpJson.kind !== 'absent') return 'the checkout carries a project .mcp.json';
+  const global = globalMcpRefusal(extras.globalConfig, extras.directory);
+  if (global !== null) return global;
+  if (extras.projectEntries === 'error')
+    return "the checkout's .claude directory could not be read";
+  const extra = extras.projectEntries.find((n) => !CLAUDE_PROJECT_ENTRIES.has(n));
+  if (extra !== undefined) {
+    return `the checkout carries the unverified Claude configuration .claude/${extra.slice(0, 80)}`;
+  }
+  if (extras.userExtensions === 'error') return 'the Claude user directory could not be read';
+  if (extras.userExtensions.length > 0) {
+    return `the Claude user directory has ${extras.userExtensions.join(', ')}, which can grant tools`;
+  }
+  return null;
+}
+
+/** Codex config keys verified to add no authority, hook, environment or tool. */
+const VERIFIED_CODEX_KEYS: ReadonlySet<string> = new Set([
+  'model',
+  'model_reasoning_effort',
+  'model_reasoning_summary',
+  'model_verbosity',
+  'model_context_window',
+  'model_auto_compact_token_limit',
+  'service_tier',
+  // Both set explicitly by the host arguments, which take precedence.
+  'approval_policy',
+  'sandbox_mode',
+  // Per-project trust; the host arguments set approval and sandbox explicitly.
+  'projects',
+  'tui',
+  'notice',
+  // Each server is switched off for the launch (`resolveChildLaunch`).
+  'mcp_servers',
+]);
+
+function codexKeyKind(key: string): string {
+  if (key === 'hooks' || key === 'notify') return 'hooks';
+  if (key === 'shell_environment_policy') return 'an environment override';
+  if (/plugin|marketplace/i.test(key)) return 'plugins';
+  return `the unverified setting ${JSON.stringify(key).slice(0, 80)}`;
+}
+
+/** Why a Codex worker's launch reads something unverified, or null. */
+export function codexWorkerSourcesRefusal(sources: CodexWorkerSources): string | null {
+  if (sources.managed !== 'none') {
+    return sources.managed === 'present'
+      ? 'managed Codex configuration is present on this machine'
+      : 'managed Codex configuration could not be checked';
+  }
+  if (sources.config.kind === 'absent') return null;
+  if (sources.config.kind === 'error') return 'the Codex config.toml could not be read';
+  let value: unknown;
+  try {
+    value = Bun.TOML.parse(sources.config.text);
+  } catch {
+    return 'the Codex config.toml is not TOML';
+  }
+  if (!isRecord(value)) return 'the Codex config.toml is not a table';
+  for (const key of Object.keys(value)) {
+    if (!VERIFIED_CODEX_KEYS.has(key)) return `the Codex config.toml carries ${codexKeyKind(key)}`;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rule scope
+// ---------------------------------------------------------------------------------------------
+
+/** Claude tools whose rule specifier is a path pattern. */
+const PATH_TOOLS: ReadonlySet<string> = new Set([
+  'Read',
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'NotebookRead',
+  'Glob',
+  'Grep',
+  'LS',
+]);
+/** Claude tools whose rule specifier names no file system path. */
+const PATHLESS_TOOLS: ReadonlySet<string> = new Set(['WebFetch', 'WebSearch', 'Task', 'Agent']);
+
+/**
+ * Whether a permission rule means the same thing in every directory it is read in: `fixed`, or
+ * `cwd` when it depends on the working directory or on where its settings file is (a path rule
+ * that is not `//absolute` or `~/home`-relative; a command rule naming a relative path), or
+ * `unknown` for a tool whose specifier this file does not know.
+ */
+export function ruleScope(rule: string): 'fixed' | 'cwd' | 'unknown' {
+  const open = rule.indexOf('(');
+  if (open < 0) return 'fixed';
+  if (!rule.endsWith(')')) return 'unknown';
+  const tool = rule.slice(0, open);
+  const spec = rule.slice(open + 1, -1);
+  if (PATH_TOOLS.has(tool)) return spec.startsWith('//') || spec.startsWith('~/') ? 'fixed' : 'cwd';
+  if (tool === 'Bash') return /(^|[\s=:'"])\.{1,2}(\/|$|\s)/.test(spec) ? 'cwd' : 'fixed';
+  if (PATHLESS_TOOLS.has(tool) || tool.startsWith('mcp__')) return 'fixed';
+  return 'unknown';
+}
+
+/** The first `ask` or `deny` rule whose effect depends on where it is read, or null. */
+function scopedRule(policy: ClaudePolicy): string | null {
+  for (const rule of [...policy.ask, ...policy.deny]) {
+    if (ruleScope(rule) !== 'fixed') return rule;
+  }
+  return null;
 }
 
 const subset = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
@@ -547,14 +960,24 @@ export function policyRefusal(
   const c = child.policy;
   if (!postureWithin(c.posture, host)) return "the worker would exceed the host's baseline";
   if (!postureWithin(c.posture, p.posture)) return 'the worker would exceed its parent';
+  if (c.harness === 'claude') {
+    // A Claude worker has no grant of its own, whatever its parent has (ADV-M1).
+    if (c.allow.size > 0) return 'the worker would have allow rules (a worker may have none)';
+    if (c.directories.size > 0) return 'the worker would reach directories outside its worktree';
+    if (c.sandbox !== '') return 'the worker would have sandbox settings (not compared)';
+    const scoped = scopedRule(c);
+    if (scoped !== null) {
+      return `the worker's rule ${JSON.stringify(scoped).slice(0, 120)} depends on its directory`;
+    }
+  }
   if (p.harness === 'claude' && c.harness === 'claude') {
-    if (!subset(c.allow, p.allow)) return 'the worker would have allow rules its parent lacks';
+    if (p.sandbox !== '') return "the parent's sandbox settings are not compared";
+    const scoped = scopedRule(p);
+    if (scoped !== null) {
+      return `the parent's rule ${JSON.stringify(scoped).slice(0, 120)} depends on its directory`;
+    }
     if (!subset(p.ask, c.ask)) return 'the worker would lack ask rules its parent has';
     if (!subset(p.deny, c.deny)) return 'the worker would lack deny rules its parent has';
-    if (!subset(c.directories, p.directories)) {
-      return 'the worker would reach directories its parent cannot';
-    }
-    if (c.sandbox !== p.sandbox) return "the worker's sandbox settings differ from its parent's";
     return null;
   }
   if (p.harness === 'claude' && c.harness === 'codex') {
@@ -562,11 +985,51 @@ export function policyRefusal(
     if (p.sandbox !== '') return "the parent's sandbox settings have no verified Codex mapping";
     return null;
   }
-  if (p.harness === 'codex' && c.harness === 'claude') {
-    if (c.allow.size > 0 || c.directories.size > 0 || c.sandbox !== '') {
-      return "the worker's Claude rules have no verified Codex mapping";
-    }
-    return null;
+  // A Claude worker of a Codex parent was checked above: it has no allow rule, directory or
+  // sandbox, which is all a mapping would have to cover.
+  return null;
+}
+
+/** A policy as one comparable string: the hub sends it, the worker daemon checks its own. */
+export function policyDigest(policy: EffectivePolicy): string {
+  if (policy.harness === 'codex')
+    return canonicalJson({ harness: 'codex', posture: policy.posture });
+  const sorted = (set: ReadonlySet<string>) => [...set].sort();
+  return canonicalJson({
+    harness: 'claude',
+    posture: policy.posture,
+    allow: sorted(policy.allow),
+    ask: sorted(policy.ask),
+    deny: sorted(policy.deny),
+    directories: sorted(policy.directories),
+    sandbox: policy.sandbox,
+  });
+}
+
+/** What the hub checked for a worker's launch: the policy digest and the complete host arguments. */
+export interface ExpectedWorkerLaunch {
+  readonly digest: string;
+  readonly args: readonly string[];
+}
+
+/**
+ * The worker daemon's own check, right before its harness starts: what the launch actually reads
+ * now (remi's hooks included) resolves, is verified, and is exactly what the hub compared.
+ * Returns null, or why the harness must not start.
+ */
+export function verifyWorkerLaunch(
+  launch: ChildLaunchResolution,
+  expected: ExpectedWorkerLaunch,
+): string | null {
+  if (!launch.ok) return `the worker's launch is not comparable (${launch.reason})`;
+  if (policyDigest(launch.policy) !== expected.digest) {
+    return "the worker's settings changed after the hub checked them";
+  }
+  if (
+    launch.args.length !== expected.args.length ||
+    launch.args.some((a, i) => a !== expected.args[i])
+  ) {
+    return "the worker's launch arguments changed after the hub checked them";
   }
   return null;
 }

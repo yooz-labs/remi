@@ -12,6 +12,8 @@
  *    session id and its runtime incarnation (`bound`), which the hub checks against the pid it
  *    spawned and the live-sessions entry;
  * 3. the hub acknowledges (`ack`); from then requests carry per-channel ids.
+ * A worker daemon that finds its actual launch sources differ from what the hub checked answers
+ * the launch with `refused` and its reason instead of binding, and does not start its harness.
  * A request on an unbound, replaced or closed channel is refused, and channel loss resolves
  * every pending request as `lost` (the caller decides `uncertain`; nothing is replayed).
  *
@@ -33,6 +35,8 @@ export interface LaunchFrame {
   readonly hostArgs: readonly string[];
   /** A delegated Codex parent's dedicated home (its own app-server and config). */
   readonly codexHome?: string | undefined;
+  /** A worker's policy digest (`policyDigest`), which its daemon checks before its harness starts. */
+  readonly expect?: string | undefined;
 }
 
 export type ChannelOp =
@@ -75,6 +79,7 @@ export class ChildChannel {
   private state: 'spawned' | 'launching' | 'bound' | 'closed' = 'spawned';
   private readonly launch: LaunchFrame;
   private binding: ChannelBinding | null = null;
+  private refusal: string | null = null;
   private resolveBound!: (binding: ChannelBinding | null) => void;
   /** Resolves with the binding, or null when the channel closed before binding. */
   readonly bound: Promise<ChannelBinding | null> = new Promise((resolve) => {
@@ -105,6 +110,11 @@ export class ChildChannel {
     return this.state === 'bound' ? this.binding : null;
   }
 
+  /** Why the daemon refused its launch (its own check of its sources), or null. */
+  get launchRefusal(): string | null {
+    return this.refusal;
+  }
+
   private post(frame: Record<string, unknown>): boolean {
     try {
       if (!this.child.connected || typeof this.child.send !== 'function') return false;
@@ -132,6 +142,15 @@ export class ChildChannel {
       return;
     }
     if (this.state === 'launching') {
+      if (
+        message['t'] === 'refused' &&
+        message['nonce'] === this.nonce &&
+        typeof message['reason'] === 'string'
+      ) {
+        this.refusal = message['reason'].slice(0, 500);
+        this.close('the session daemon refused its launch');
+        return;
+      }
       if (
         message['t'] === 'bound' &&
         message['nonce'] === this.nonce &&

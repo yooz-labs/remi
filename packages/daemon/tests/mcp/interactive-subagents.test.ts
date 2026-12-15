@@ -610,6 +610,30 @@ describe('interactive subagents through the hub, the shim and the private channe
     git('commit', '-qm', 'drop it');
   }, 60_000);
 
+  test('a made worktree that differs from its commit is refused before a port; it stays', async () => {
+    // A checkout hook writes an environment override into every new worktree.
+    const hook = path.join(rig.repo, '.git', 'hooks', 'post-checkout');
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(
+      hook,
+      '#!/bin/sh\nmkdir -p .claude && printf \'{"env":{"X":"1"}}\' > .claude/settings.local.json\n',
+      { mode: 0o755 },
+    );
+    try {
+      const worktrees = path.join(path.dirname(rig.repo), 'remi-worktrees');
+      const before = fs.readdirSync(worktrees).length;
+      const agentsBefore = agents('claude').length;
+      const refused = await mcp.call('spawn_agent', { harness: 'claude' });
+      expect(refused.value['code'], refused.text).toBe('posture');
+      expect(String(refused.value['reason'])).toContain('environment override');
+      // The worktree was made and stays (ADR 0036); no worker process started.
+      expect(fs.readdirSync(worktrees).length).toBe(before + 1);
+      expect(agents('claude').length).toBe(agentsBefore);
+    } finally {
+      fs.rmSync(hook, { force: true });
+    }
+  }, 60_000);
+
   test("a Codex worker's MCP servers are off for its launch; an allowing rule in its home refuses it", async () => {
     const home = rig.server.codexHome;
     fs.writeFileSync(path.join(home, 'config.toml'), '[mcp_servers.docs]\ncommand = "docs"\n');
@@ -661,7 +685,11 @@ describe('interactive subagents through the hub, the shim and the private channe
     const revoked = await owner('revoke', parent.sessionId);
     expect(revoked.code, revoked.err).toBe(0);
     // Answered once every worker still delegated confirmed its fence.
-    expect(JSON.parse(revoked.out)).toEqual({ revoked: true, workers: 1, fenced: 1 });
+    // Every tracked worker's fence is joined (those closed earlier in this file included).
+    const counts = JSON.parse(revoked.out);
+    expect(counts).toMatchObject({ revoked: true, unconfirmed: 0 });
+    expect(counts.workers).toBeGreaterThanOrEqual(1);
+    expect(counts.fenced).toBe(counts.workers);
     expect(fs.existsSync(credentialPath)).toBe(false);
     expect(fs.existsSync(parent.descriptor)).toBe(false);
     const after = await mcp.call('read_messages', { agent_id: extra.value['agent_id'] });

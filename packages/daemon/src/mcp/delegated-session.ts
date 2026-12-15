@@ -23,6 +23,15 @@ import type { ChatSubmitOutcome, ProtocolMessage } from '@remi/shared';
 import type { DecisionChannel, HarnessStructuredChat } from '../harness/types.ts';
 import type { PTYSession } from '../pty/index.ts';
 import {
+  CODEX_MANAGED_PATHS,
+  type ChildLaunchResolution,
+  type RemiHooks,
+  diskClaudeWorkerSources,
+  diskCodexWorkerSources,
+  resolveChildLaunch,
+  verifyWorkerLaunch,
+} from '../session/delegation-posture.ts';
+import {
   type InboxReadiness,
   type InboxRefusalCode,
   type InboxWriter,
@@ -34,7 +43,7 @@ import type { DelegationRole, LaunchFrame } from './child-channel.ts';
 
 /** The IPC surface of `process` this module uses (injectable for tests). */
 export interface IpcPort {
-  send?: ((message: unknown) => boolean) | undefined;
+  send?: ((message: unknown, callback?: (error: unknown) => void) => boolean) | undefined;
   readonly connected?: boolean | undefined;
   on(event: 'message', listener: (message: unknown) => void): unknown;
   once(event: 'disconnect', listener: () => void): unknown;
@@ -69,12 +78,13 @@ export function awaitLaunchFrame(port: IpcPort, timeoutMs: number): Promise<Laun
         finish(null);
         return;
       }
-      const { nonce, role, hostArgs, codexHome } = message;
+      const { nonce, role, hostArgs, codexHome, expect } = message;
       if (
         typeof nonce === 'string' &&
         (role === 'parent' || role === 'child') &&
         isStringArray(hostArgs) &&
-        (codexHome === undefined || typeof codexHome === 'string')
+        (codexHome === undefined || typeof codexHome === 'string') &&
+        (expect === undefined || (typeof expect === 'string' && expect.length <= 65_536))
       ) {
         finish({
           t: 'launch',
@@ -83,6 +93,7 @@ export function awaitLaunchFrame(port: IpcPort, timeoutMs: number): Promise<Laun
           role,
           hostArgs,
           ...(codexHome !== undefined && { codexHome }),
+          ...(expect !== undefined && { expect }),
         });
       } else {
         finish(null);
@@ -94,6 +105,67 @@ export function awaitLaunchFrame(port: IpcPort, timeoutMs: number): Promise<Laun
       if (port.send?.({ t: 'listening', pid: process.pid }) !== true) finish(null);
     } catch {
       finish(null);
+    }
+  });
+}
+
+/**
+ * A worker daemon's own check, right before its harness starts (ADV-M1): what its launch actually
+ * reads now (`delegation-posture.ts`, remi's own hooks allowed in `.claude/settings.local.json`)
+ * is verified and is exactly the policy and arguments the hub compared. Null for a parent, or
+ * when the launch may start; otherwise why it must not.
+ */
+export function workerLaunchRefusal(
+  launch: LaunchFrame,
+  harness: string,
+  directory: string,
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly codexHome: string;
+    readonly remiHooks?: RemiHooks | undefined;
+    readonly remiStatusLine?: string | undefined;
+    readonly claudeManagedPaths?: readonly string[];
+    readonly codexManagedPaths?: readonly string[];
+  },
+): string | null {
+  if (launch.role !== 'child') return null;
+  if (launch.expect === undefined) return 'the hub sent no checked policy for this worker';
+  let resolved: ChildLaunchResolution;
+  if (harness === 'claude') {
+    resolved = resolveChildLaunch('claude', {
+      claude: diskClaudeWorkerSources(directory, options.env ?? process.env, {
+        managedPaths: options.claudeManagedPaths,
+        remiHooks: options.remiHooks,
+        remiStatusLine: options.remiStatusLine,
+      }),
+    });
+  } else if (harness === 'codex') {
+    resolved = resolveChildLaunch('codex', {
+      codex: diskCodexWorkerSources(
+        options.codexHome,
+        directory,
+        options.codexManagedPaths ?? CODEX_MANAGED_PATHS,
+      ),
+    });
+  } else {
+    return `the ${harness} harness cannot be a delegated worker`;
+  }
+  return verifyWorkerLaunch(resolved, { digest: launch.expect, args: launch.hostArgs });
+}
+
+/** Tell the hub this launch is refused, and why; resolves once the frame is sent (bounded). */
+export function refuseLaunch(port: IpcPort, launch: LaunchFrame, reason: string): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      const sent = port.send?.({ t: 'refused', nonce: launch.nonce, reason }, done);
+      if (sent !== true) done();
+    } catch {
+      done();
     }
   });
 }
@@ -456,9 +528,11 @@ export interface ClaudeWriterDeps {
  * still current: a hook-reported `idle` status not yet consumed by a claimed turn and not followed
  * by any other status or by human input, or, for the first turn only (no status but `starting`
  * seen yet, nothing claimed), Claude's input view on screen (`ClaudeInputView`). A hook prompt
- * open or the shared `promptUp` set refuses. The guard rechecks all of it before the text, and
- * before the Enter that the claimed turn is still this write's (no human input since); text
- * without its Enter is `partial`.
+ * open or the shared `promptUp` set refuses. Before the text AND before the Enter the guard
+ * checks the inbox's guard, the PTY, no prompt up, no human input since the write began, and the
+ * status generation the turn was claimed at (no status other than idle since). Readiness is
+ * checked before the text only: claiming the turn consumes it. Text whose Enter is then refused
+ * is `partial`, which fences agent input in the inbox until the owner hands back (ADV-M1).
  */
 export class ClaudeInboxWriter implements InboxWriter {
   /** An idle observation that no claim, status or human input has made stale. */
@@ -539,11 +613,12 @@ export class ClaudeInboxWriter implements InboxWriter {
       if (outer !== null) return outer;
       if (this.deps.pty() !== pty || !pty.isRunning) return 'unavailable';
       if (this.promptOpen()) return 'prompt_up';
-      // The claimed turn stays this write's only while no person has typed meanwhile.
+      // The claimed turn stays this write's only while no person has typed meanwhile and no
+      // status but idle arrived since the generation it was claimed at.
       if (this.humanGeneration !== humanAt) return 'busy';
-      if (phase === 'text' && (this.statusGeneration !== statusAt || !this.observedReady())) {
-        return 'busy';
-      }
+      if (this.statusGeneration !== statusAt) return 'busy';
+      // Claiming consumes readiness, so it is read before the text only.
+      if (phase === 'text' && !this.observedReady()) return 'busy';
       return null;
     };
     try {
@@ -576,8 +651,8 @@ export class ClaudeInboxWriter implements InboxWriter {
 export interface CodexWriterDeps {
   readonly sessionId: string;
   /**
-   * The session's start-only structured writer (`HarnessSession.agentChat`): it starts a turn on
-   * an idle thread and refuses `busy` on an active one, never steering it.
+   * The session's start-only structured writer (`HarnessSession.agentChat`): it refuses `busy`
+   * when its read finds the thread active, and otherwise sends `turn/start`, never `turn/steer`.
    */
   readonly writer: () => HarnessStructuredChat | undefined;
   /** The bound Codex thread id, read fresh; throws when it cannot be read. */
@@ -587,9 +662,15 @@ export interface CodexWriterDeps {
 
 /**
  * Codex: the session's start-only structured writer on its exact bound thread, with the writer's
- * prompt guard and synchronous commit. An agent send starts a turn on an idle thread and is
- * refused `busy` while a turn runs (M1); steering an active turn stays a human's, on the human
- * path with its grant checks. Nothing is typed into the TUI.
+ * prompt guard and synchronous commit. An agent send is refused `busy` when the writer's
+ * `thread/read` observes a turn running, and otherwise sends `turn/start`; steering stays a
+ * human's, on the human path with its grant checks. Nothing is typed into the TUI.
+ *
+ * Known race (ADV-M1, not closed): the busy check is a read, not an admission. Codex 0.177.4's
+ * `turn/start` has no idle-only precondition, and the app-server appends its input to a turn
+ * that started after remi's read (a person at the TUI, say). Such an agent message lands in that
+ * turn and is still reported `accepted` with that turn's id. Closing it needs an atomic
+ * idle-only start upstream.
  */
 export class CodexInboxWriter implements InboxWriter {
   constructor(private readonly deps: CodexWriterDeps) {}

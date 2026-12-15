@@ -633,10 +633,19 @@ export interface SpawnResult {
 export interface DelegatedSpawn {
   readonly onSpawn: (child: ReturnType<typeof spawn>, pid: number) => void;
   /**
-   * The hub's authority recheck right before the launch's effects (the start path calls it before
-   * the worktree is made and before the daemon is spawned); a reason stops the launch there.
+   * The hub's authority recheck, run here after every asynchronous step of the spawn's
+   * preparation, immediately before `spawn()` (ADV-M1); a reason stops the launch with nothing
+   * spawned (`DelegationStoppedError`).
    */
-  readonly beforeEffect?: ((stage: 'worktree' | 'spawn') => Promise<string | null>) | undefined;
+  readonly beforeSpawn?: (() => Promise<string | null>) | undefined;
+}
+
+/** A delegated launch the hub's last authority check stopped right before its spawn (M1). */
+export class DelegationStoppedError extends Error {
+  constructor(readonly reason: string) {
+    super(`The delegating parent lost its authority: ${reason}`);
+    this.name = 'DelegationStoppedError';
+  }
 }
 
 export async function spawnRemiDaemon(
@@ -684,6 +693,21 @@ export async function spawnRemiDaemon(
   // before its own --dir chdir logic runs — e.g. gitInfo at module load —
   // names the wrong project.
   const childCwd = resolveExistingDirectory(directory);
+
+  // M1: the delegating parent's authority, after every await above and with none between this
+  // check and the spawn.
+  if (delegated?.beforeSpawn !== undefined) {
+    let reason: string | null;
+    try {
+      reason = await delegated.beforeSpawn();
+    } catch {
+      reason = 'the delegating parent could not be confirmed';
+    }
+    if (reason !== null) {
+      fs.closeSync(logFd);
+      throw new DelegationStoppedError(reason);
+    }
+  }
 
   let child: ReturnType<typeof spawn>;
   try {
