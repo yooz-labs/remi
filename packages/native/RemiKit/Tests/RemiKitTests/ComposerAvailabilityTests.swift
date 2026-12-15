@@ -101,6 +101,20 @@ struct ComposerAvailabilityTests {
             draft: "hello", isLive: true, state: idle, acceptsTypedChat: true))
     }
 
+    /// Focus after Send follows the composer order current when Send returns, and is checked again
+    /// before it moves: a tile that turned read-only in either wait is skipped or left alone.
+    @Test func focusAfterSendSkipsATileThatTurnedReadOnly() {
+        let before = ["a", "b", "c"]
+        #expect(RemiBoardTileStateRules.focusAfterSend(from: "a", composerOrder: before) == "b")
+        // A list update during Send made "b" read-only, so it left the composer order.
+        let duringSend = ["a", "c"]
+        #expect(RemiBoardTileStateRules.focusAfterSend(from: "a", composerOrder: duringSend) == "c")
+        #expect(RemiBoardTileStateRules.focusAfterSend(from: "a", composerOrder: ["a"]) == nil)
+        // "c" turned read-only during the scroll delay: focus is not assigned.
+        #expect(RemiBoardTileStateRules.canFocus("c", composerOrder: duringSend))
+        #expect(!RemiBoardTileStateRules.canFocus("c", composerOrder: ["a"]))
+    }
+
     @Test func onlyLiveSessionsWithAWriterHaveAComposer() throws {
         let list = try decode(SessionListResponse.self, "session_list_response_accepts_typed_chat")
         let summaries = list.sessions.map { session in

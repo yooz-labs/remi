@@ -71,6 +71,9 @@ struct PhoneBoardScreen: View {
     @State private var focusTask: Task<Void, Never>?
     /// Focus captured immediately before `columnLayout` changes, before the composer observer can clear it.
     @State private var focusBeforeColumnChange: String?
+    /// The current cursor order (live tiles with a working composer), read by `focusNext` after a
+    /// send returns, so it never targets a tile that turned read-only meanwhile (#1881 P2).
+    @State private var composerOrder: [String] = []
 
     private var density: RemiTileSize { RemiTileSize.phoneDensity(stored: densityStorage) }
 
@@ -170,22 +173,22 @@ struct PhoneBoardScreen: View {
             .filter { $0.hasComposer && displayedSize(for: $0).showsComposer }
             .map(RemiBoardOrder.key(for:))
         return ScrollViewReader { reader in
-            boardScroll(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)
+            boardScroll(ordered: ordered, order: order, reader: reader)
         }
         .onChange(of: order, initial: true) { _, keys in shownOrder = keys }
+        .onChange(of: liveOrder, initial: true) { _, keys in composerOrder = keys }
     }
 
     private func boardScroll(
-        ordered: [RemiSessionSummary], order: [String], liveOrder: [String], reader: ScrollViewProxy
+        ordered: [RemiSessionSummary], order: [String], reader: ScrollViewProxy
     ) -> some View {
         return ScrollView {
             if !RemiBoardCardPresentation(columnCount: columnLayout.columnCount).isMultiColumn {
-                singleColumnStack(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)
+                singleColumnStack(ordered: ordered, order: order, reader: reader)
             } else {
                 multipleColumnStack(
                     ordered: ordered,
                     order: order,
-                    liveOrder: liveOrder,
                     reader: reader,
                     columnLayout: columnLayout
                 )
@@ -224,13 +227,13 @@ struct PhoneBoardScreen: View {
 
     /// The pre-columns stack, kept unchanged for one column by `handoff/ipad-board.md`.
     private func singleColumnStack(
-        ordered: [RemiSessionSummary], order: [String], liveOrder: [String], reader: ScrollViewProxy
+        ordered: [RemiSessionSummary], order: [String], reader: ScrollViewProxy
     ) -> some View {
         LazyVStack(spacing: RemiTheme.Spacing.s) {
             boardHeader(isEmpty: ordered.isEmpty)
             if !ordered.isEmpty {
                 ForEach(ordered) { session in
-                    tile(session, order: order, liveOrder: liveOrder, reader: reader)
+                    tile(session, order: order, reader: reader)
                         .id(RemiBoardOrder.key(for: session))
                 }
             }
@@ -245,7 +248,6 @@ struct PhoneBoardScreen: View {
     private func multipleColumnStack(
         ordered: [RemiSessionSummary],
         order: [String],
-        liveOrder: [String],
         reader: ScrollViewProxy,
         columnLayout: RemiBoardColumns
     ) -> some View {
@@ -266,7 +268,7 @@ struct PhoneBoardScreen: View {
                     spacing: RemiBoardColumns.spacing
                 ) {
                     ForEach(ordered) { session in
-                        tile(session, order: order, liveOrder: liveOrder, reader: reader)
+                        tile(session, order: order, reader: reader)
                             .id(RemiBoardOrder.key(for: session))
                     }
                 }
@@ -282,13 +284,16 @@ struct PhoneBoardScreen: View {
     /// Moves the cursor to the next live tile: scrolls it into view first, because a lazy stack
     /// has not built a tile that is off screen, then focuses it once it exists. A layout change
     /// can cancel this pending target and reassert the prior focused card; focus is not lost.
-    private func focusNext(after key: String, in liveOrder: [String], reader: ScrollViewProxy) {
-        guard let next = RemiBoardOrder.next(after: key, in: liveOrder) else { return }
+    /// The target comes from the composer order current when the send returns and is checked again
+    /// before focus moves, so a tile that turned read-only in either wait never takes focus (#1881 P2).
+    private func focusNext(after key: String, reader: ScrollViewProxy) {
+        guard let next = RemiBoardTileStateRules.focusAfterSend(from: key, composerOrder: composerOrder) else { return }
         reader.scrollTo(next, anchor: .center)
         // A second send inside the wait replaces the first, so the earlier one cannot overwrite it.
         focusTask?.cancel()
         focusTask = Task {
             guard (try? await Task.sleep(for: .milliseconds(60))) != nil else { return }
+            guard RemiBoardTileStateRules.canFocus(next, composerOrder: composerOrder) else { return }
             focus = next
         }
     }
@@ -337,7 +342,7 @@ struct PhoneBoardScreen: View {
     }
 
     private func tile(
-        _ session: RemiSessionSummary, order: [String], liveOrder: [String], reader: ScrollViewProxy
+        _ session: RemiSessionSummary, order: [String], reader: ScrollViewProxy
     ) -> some View {
         let key = RemiBoardOrder.key(for: session)
         let size = displayedSize(for: session)
@@ -360,7 +365,7 @@ struct PhoneBoardScreen: View {
                 if sent {
                     interactions[key] = Date()
                     // Straight on to the next card, so a run of commands is type, send, type.
-                    focusNext(after: key, in: liveOrder, reader: reader)
+                    focusNext(after: key, reader: reader)
                 }
                 return sent
             },

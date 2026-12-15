@@ -79,4 +79,20 @@ public enum RemiBoardTileStateRules {
         guard let focusedKey, composerKeys.contains(focusedKey) else { return nil }
         return focusedKey
     }
+
+    /// The tile focus moves to after a send, read from the composer order current when the send
+    /// returns, never from one captured before it: a session-list update during the send can make
+    /// the next tile read-only (#1881 P2).
+    /// - Parameters:
+    ///   - key: The tile that sent.
+    ///   - composerOrder: The current order of tiles with a working composer.
+    public static func focusAfterSend(from key: String, composerOrder: [String]) -> String? {
+        RemiBoardOrder.next(after: key, in: composerOrder)
+    }
+
+    /// Whether a pending focus target still has a composer at the moment focus is assigned; checked
+    /// again after the scroll delay, because the tile can turn read-only during it (#1881 P2).
+    public static func canFocus(_ key: String, composerOrder: [String]) -> Bool {
+        composerOrder.contains(key)
+    }
 }
