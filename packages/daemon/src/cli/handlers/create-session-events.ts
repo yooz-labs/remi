@@ -36,6 +36,7 @@ import {
   prepareWorkspace,
 } from '../../workspace/worktree.ts';
 import {
+  type DelegatedSpawn,
   ProfileRefusedError,
   spawnRemiDaemon as defaultSpawnRemiDaemon,
 } from '../daemon-manager.ts';
@@ -70,6 +71,7 @@ export type StartChildSession = (
   directory: string | undefined,
   extra?: CreateSessionExtra,
   policy?: ProfilePolicySnapshot,
+  delegated?: DelegatedSpawn,
 ) => Promise<StartSessionOutcome>;
 
 /** What a requester is told when the child could not be started: the cause is in the host's log (G8). */
@@ -261,6 +263,7 @@ export interface CreateSessionHandlerDeps {
     port: number,
     directory: string | undefined,
     extraArgs: string[],
+    delegated?: DelegatedSpawn,
   ) => Promise<SpawnResult>;
 }
 
@@ -277,7 +280,8 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     inheritedArgs,
     send,
     findAvailableTcpPort = defaultFindAvailableTcpPort,
-    spawnDaemon = defaultSpawnRemiDaemon,
+    spawnDaemon = (port, directory, extraArgs, delegated) =>
+      defaultSpawnRemiDaemon(port, directory, extraArgs, undefined, delegated),
   } = deps;
 
   // Only serialize the snapshot/probe/reserve step. Child preparation and startup can take much
@@ -311,7 +315,12 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
    * resume through a hub, #1129). Never throws: a failure is a refusal with the generic text, and
    * the host's log has the cause.
    */
-  const startSession: StartChildSession = async (directory, extra, policy) => {
+  /**
+   * `delegated` is the hub's own launch descriptor for interactive subagents (M1): it adds the
+   * private IPC channel, and only the hub's subagent code passes it. A public create or resume
+   * request reaches this function without it, so it can never produce a delegated launch.
+   */
+  const startSession: StartChildSession = async (directory, extra, policy, delegated) => {
     // A worktree made for this request, so a failed spawn can say where it was left.
     let made: SessionWorkspace | undefined;
     try {
@@ -473,11 +482,16 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : 'entries' in profiles && Object.keys(profiles.entries).length > 0
               ? chosen
               : undefined;
-        const result = await spawnDaemon(freePort, resolvedDirectory, [
-          ...inheritedArgs(),
-          ...(profile === undefined ? [] : ['--remi-profile', profile]),
-          ...request.spawnArgs,
-        ]);
+        const result = await spawnDaemon(
+          freePort,
+          resolvedDirectory,
+          [
+            ...inheritedArgs(),
+            ...(profile === undefined ? [] : ['--remi-profile', profile]),
+            ...request.spawnArgs,
+          ],
+          ...(delegated === undefined ? [] : [delegated]),
+        );
         try {
           await deps.rememberRepository?.(resolvedDirectory, workspace?.repository);
         } catch {

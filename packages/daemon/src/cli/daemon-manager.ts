@@ -625,11 +625,21 @@ export interface SpawnResult {
  * Unlike startDaemon(), this does not check for existing daemons or write PID files.
  * Polls the live-sessions registry until the new daemon registers.
  */
+/**
+ * A delegated launch (M1): the child also gets the hub's private IPC channel on `stdio[3]`, and
+ * `onSpawn` receives its process handle right after the spawn, before the child registers, so
+ * the hub can send the launch descriptor the child waits for.
+ */
+export interface DelegatedSpawn {
+  readonly onSpawn: (child: ReturnType<typeof spawn>, pid: number) => void;
+}
+
 export async function spawnRemiDaemon(
   port: number,
   directory?: string,
   extraArgs: string[] = [],
   timeoutMs = 10000,
+  delegated?: DelegatedSpawn,
 ): Promise<SpawnResult> {
   ensureRemiDir();
   const { SessionRegistryFile } = await import('../session/session-registry-file.ts');
@@ -640,6 +650,8 @@ export async function spawnRemiDaemon(
   if (directory) {
     spawnArgs.push('--dir', directory);
   }
+  // Before the caller's arguments, which end with `--harness <id> [-- <args>]`.
+  if (delegated) spawnArgs.push('--internal-delegation');
   spawnArgs.push(...extraArgs);
 
   rotateIfNeeded(LOG_FILE);
@@ -672,7 +684,7 @@ export async function spawnRemiDaemon(
   try {
     child = spawn(command, spawnArgs, {
       detached: true,
-      stdio: ['ignore', logFd, logFd],
+      stdio: delegated ? ['ignore', logFd, logFd, 'ipc'] : ['ignore', logFd, logFd],
       env: childEnv,
       ...(childCwd !== undefined && { cwd: childCwd }),
     });
@@ -686,6 +698,14 @@ export async function spawnRemiDaemon(
   if (!pid) {
     fs.closeSync(logFd);
     throw new Error(`Failed to start daemon process (command: ${command})`);
+  }
+
+  if (delegated) {
+    try {
+      delegated.onSpawn(child, pid);
+    } catch {
+      // The channel closes itself on a failed launch frame; the registration wait still runs.
+    }
   }
 
   let exitCode: number | null | undefined;

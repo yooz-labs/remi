@@ -23,6 +23,11 @@ interface Host {
   readonly harnessFor: (sessionId: UUID) => HarnessSession | undefined;
   readonly directAdapter: () => WebSocketAdapter | undefined;
   readonly relayAuthority?: SecurePushStore;
+  /**
+   * A delegated worker's inbox (M1): the human send runs in the inbox's turn order and sets its
+   * `human_active` latch first. Absent, the send runs as before.
+   */
+  readonly humanChat?: (effect: () => Promise<ChatSubmitOutcome>) => Promise<ChatSubmitOutcome>;
 }
 interface Authority {
   readonly connection: Connection;
@@ -257,11 +262,13 @@ export class StructuredChatService {
       if (!authority || !this.own(authority, () => {})) return refused();
       if (authority.threadId !== value.binding.harnessSessionId)
         return { outcome: 'refused', code: 'binding_changed' };
-      return authority.writer.submit(
-        value,
-        () => this.own(authority, () => {}),
-        (send) => this.own(authority, send),
-      );
+      const submit = (): Promise<ChatSubmitOutcome> =>
+        authority.writer.submit(
+          value,
+          () => this.own(authority, () => {}),
+          (send) => this.own(authority, send),
+        );
+      return this.host.humanChat ? this.host.humanChat(submit) : submit();
     });
     // Receipt reuse and fresh writes have the same delivery authority. A changed
     // owner may not receive an old accepted result/turn id, even on this socket.

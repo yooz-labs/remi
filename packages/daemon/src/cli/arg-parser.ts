@@ -171,6 +171,12 @@ export interface ParsedArgs {
    */
   readonly harness: HarnessId | undefined;
   readonly remiProfile: string | undefined;
+  /**
+   * `--internal-delegation` (M1): this session daemon was launched by the hub for interactive
+   * subagents and waits for its launch descriptor on the inherited IPC channel. Without that
+   * channel the flag refuses to start; it grants nothing by itself.
+   */
+  readonly internalDelegation: boolean;
   readonly showVersion: boolean;
   readonly showHelp: boolean;
   /** Callers MUST check this before using any other field. */
@@ -236,6 +242,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let sawAgyFlag = false;
   let sawHarnessFlag = false;
   let remiProfile: string | undefined;
+  let internalDelegation = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -257,6 +264,8 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
 
     if (arg === '--daemon') {
       daemonMode = true;
+    } else if (arg === '--internal-delegation') {
+      internalDelegation = true;
     } else if (arg === '--resume') {
       if (nextArg && !nextArg.startsWith('-')) {
         resume = nextArg;
@@ -543,6 +552,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
 
   return {
     remiProfile,
+    internalDelegation,
     port,
     noTelegram,
     maxBulletLength,

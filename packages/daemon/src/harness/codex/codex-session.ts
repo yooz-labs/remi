@@ -793,7 +793,8 @@ export function createCodexSession(
     {
       sessionId,
       workingDirectory,
-      extraArgs: ['--no-alt-screen', ...checked.args],
+      // Host arguments (M1) precede the validated ones: those may end with `--` and prompt words.
+      extraArgs: ['--no-alt-screen', ...(ctx.hostArgs ?? []), ...checked.args],
       passThrough: ctx.passThrough,
       // Codex's inline mode manages its own scroll regions; the reserved status row was built for Claude's.
       reservedRows: 0,

@@ -54,6 +54,12 @@ export interface HarnessLaunchContext {
   readonly sendMessage: (sessionId: UUID, message: ProtocolMessage) => void;
   /** Wrapper teardown hook run on local terminal write failure (#1885). */
   readonly onLocalWriteDetach?: () => void;
+  /**
+   * Harness arguments the HOST adds after the caller's arguments were validated (M1: a delegated
+   * parent's MCP wiring and posture flags, a delegated worker's posture flags). They arrive over
+   * the hub's private launch channel, never from a client request.
+   */
+  readonly hostArgs?: readonly string[] | undefined;
 }
 
 /**

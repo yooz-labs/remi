@@ -1183,3 +1183,27 @@ describe('Antigravity (`agy` / `--agy`) parsing (Card A1)', () => {
     expect(r.explicitArgs).toEqual(['--agy']);
   });
 });
+
+describe('--internal-delegation (M1)', () => {
+  test('marks a hub-launched session daemon and is never a harness argument', () => {
+    const r = parseArgs([
+      '--daemon',
+      '--internal-delegation',
+      '--harness',
+      'claude',
+      '--',
+      '--model',
+      'x',
+    ]);
+    expect(r.error).toBeUndefined();
+    expect(r.internalDelegation).toBe(true);
+    expect(r.explicitArgs).toEqual(['--model', 'x']);
+    expect(parseArgs(['--daemon']).internalDelegation).toBe(false);
+  });
+
+  test('after `--` it is a harness word, not the flag', () => {
+    const r = parseArgs(['--daemon', '--', '--internal-delegation']);
+    expect(r.internalDelegation).toBe(false);
+    expect(r.explicitArgs).toEqual(['--internal-delegation']);
+  });
+});

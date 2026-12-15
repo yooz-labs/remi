@@ -393,7 +393,9 @@ export async function createClaudeSession(
   // daemons in the same cwd cannot race-claim each other's transcripts
   // through mtime-based discovery.
   try {
-    const binding = resolveClaudeBinding(extraArgs, {
+    // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
+    // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
+    const binding = resolveClaudeBinding([...extraArgs, ...(ctx.hostArgs ?? [])], {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(

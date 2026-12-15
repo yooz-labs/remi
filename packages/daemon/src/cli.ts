@@ -274,6 +274,15 @@ import type { Harness, HarnessSession } from './harness/index.ts';
 import { HarnessRegistry } from './harness/registry.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
+import type { LaunchFrame } from './mcp/child-channel.ts';
+import {
+  ClaudeInboxWriter,
+  CodexInboxWriter,
+  DelegatedSession,
+  type IpcPort,
+  awaitLaunchFrame,
+} from './mcp/delegated-session.ts';
+import { SubagentHub } from './mcp/subagent-hub.ts';
 // Static, unlike the publisher below it: this is a pure decision with no
 // side effects and nothing to load, so there is nothing for a dynamic import
 // to defer -- and it is needed on the path where mDNS never starts at all.
@@ -340,6 +349,7 @@ import {
 } from './session/legacy-writers.ts';
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
+import type { InboxWriter } from './session/session-inbox.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
 import type { TerminalIngress } from './terminal/ingress.ts';
@@ -352,6 +362,7 @@ import { ImageInsertionCoordinator } from './tunnel/image-insertion-coordinator.
 import { ImageStagingService } from './tunnel/image-staging-service.ts';
 import { WorkspaceCache } from './workspace/describe.ts';
 import { RecentRepositoryStore } from './workspace/recent-store.ts';
+import { prepareWorkspace } from './workspace/worktree.ts';
 
 // ---------------------------------------------------------------------------
 // Logging: In wrapper mode, all daemon logs go to ~/.remi/remi.log
@@ -515,6 +526,14 @@ const cliSubcommandArg = parsedArgs.subcommandArg;
 // dispatch below, so it falls through to the shared daemon/wrapper boot path.
 const serveMode = cliSubcommand === 'serve';
 const cliDaemonMode = parsedArgs.daemonMode || serveMode;
+// M1: only a hub-spawned session daemon, with the hub's IPC channel, can be delegated.
+if (
+  parsedArgs.internalDelegation &&
+  (serveMode || !parsedArgs.daemonMode || typeof process.send !== 'function')
+) {
+  console.error('--internal-delegation is for session daemons the remi hub launches.');
+  process.exit(2);
+}
 const cliPermanentCode = parsedArgs.permanentCode;
 if (serveMode && !cliNoRelay && (parsedArgs.relay || remiConfig.network.relay)) {
   const notice = legacyRelayUrlNotice(cliSignalingUrl ?? remiConfig.network.signaling_url);
@@ -2094,7 +2113,14 @@ const turnTimer = new TurnTimer();
  * change while the daemon runs is seen. `onTurnStop` below is Claude's way in; the Codex harness
  * is handed the same sink and calls it from its `turn/completed` frames.
  */
-const turnEvents = createTurnEventSink({
+// Interactive subagents (M1): this daemon's delegation, when the hub launched it as a delegating
+// parent or a delegated worker (`--internal-delegation`). Null for every other session and the hub.
+let delegatedSession: DelegatedSession | null = null;
+let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
+
+const turnEventSink = createTurnEventSink({
+  // A delegated worker's parent reads how its turns end; only that push is suppressed (M1).
+  suppressTurnCompleted: () => delegatedSession?.suppressesTurnCompletePush() === true,
   config: () => ({
     onTurnComplete: remiConfig.notifications.on_turn_complete,
     turnCompleteMinSeconds: remiConfig.notifications.turn_complete_min_seconds,
@@ -2114,6 +2140,18 @@ const turnEvents = createTurnEventSink({
   log,
   onError: () => logError('[TurnComplete] push failed'),
 });
+/** The sink, with a delegated worker's mailbox told how each turn ended (M1). */
+const turnEvents: typeof turnEventSink = {
+  turnCompleted: (event) => {
+    if (!event.reentry) delegatedSession?.observeTurn('completed', event.lastAssistantMessage);
+    turnEventSink.turnCompleted(event);
+  },
+  turnFailed: (event) => {
+    delegatedSession?.observeTurn('failed', event.errorDetails ?? event.error);
+    turnEventSink.turnFailed(event);
+  },
+  turnSucceeded: (sessionId) => turnEventSink.turnSucceeded(sessionId),
+};
 
 /**
  * Claude's `Stop` listener (#914): the #914 session filter, then the turn's duration from the
@@ -2323,6 +2361,86 @@ async function startMdnsIfNeeded(
 }
 
 // ---------------------------------------------------------------------------
+// Interactive subagents (M1): a delegated session daemon's side
+// ---------------------------------------------------------------------------
+
+/** The session's messages, with a delegated daemon's mailbox and Claude writer fed first. */
+function delegatedMessageFanout(sessionId: UUID, message: ProtocolMessage): void {
+  try {
+    if (message.type === 'session_update')
+      delegatedClaudeWriter?.noteStatus(message.session.status);
+    delegatedSession?.observeMessage(message);
+  } catch {
+    logError('[Delegation] mailbox bookkeeping failed');
+  }
+  ptyMessageFanout(sessionId, message);
+}
+
+/** The runtime incarnation: the harness process and its bound session or thread id. */
+function delegatedIncarnation(sessionId: UUID): string | null {
+  const pty = harnessSessions.get(sessionId)?.pty;
+  if (!pty?.isRunning || pty.childPid === null) return null;
+  let runtime: string | null | undefined;
+  try {
+    const identity = bindingStore.getIdentity(sessionId);
+    runtime =
+      harnessId === 'claude'
+        ? bindingStore.get(sessionId)?.claudeSessionId
+        : identity?.harnessSessionId;
+  } catch {
+    return null;
+  }
+  return `${pty.childPid}|${runtime ?? ''}`;
+}
+
+/** Bind this daemon's delegation over the hub's channel; false leaves an ordinary session. */
+async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boolean> {
+  let writer: InboxWriter | undefined;
+  if (launch.role === 'child') {
+    if (harnessId === 'claude') {
+      delegatedClaudeWriter = new ClaudeInboxWriter({
+        sessionId,
+        pty: () => harnessSessions.get(sessionId)?.pty,
+        decisions: () => harnessSessions.get(sessionId)?.decisions,
+        promptUp: () => promptUpWiring.promptUp?.(sessionId) ?? null,
+        binding: () => bindingStore.get(sessionId)?.claudeSessionId ?? undefined,
+      });
+      writer = delegatedClaudeWriter;
+    } else if (harnessId === 'codex') {
+      writer = new CodexInboxWriter({
+        sessionId,
+        writer: () => harnessSessions.get(sessionId)?.structuredChat,
+        threadId: () => bindingStore.getIdentity(sessionId)?.harnessSessionId ?? undefined,
+        running: () => harnessSessions.get(sessionId)?.pty.isRunning === true,
+      });
+    } else {
+      return false;
+    }
+  }
+  const session = new DelegatedSession({
+    port: process as unknown as IpcPort,
+    launch,
+    sessionId,
+    incarnation: () => delegatedIncarnation(sessionId),
+    writer,
+    log,
+  });
+  delegatedSession = session;
+  if (!(await session.bind())) return false;
+  // A runtime change (a new Claude session id, a new Codex thread) ends the delegation.
+  const watch = setInterval(() => {
+    if (!session.active) {
+      clearInterval(watch);
+      return;
+    }
+    session.noteIncarnation();
+  }, 1_000);
+  watch.unref?.();
+  log(`[Delegation] bound as ${launch.role}`);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Create session helper (shared between wrapper and daemon modes)
 // ---------------------------------------------------------------------------
 async function createNewSession(
@@ -2332,6 +2450,7 @@ async function createNewSession(
   extraArgs: string[] = [],
   passThrough = false,
   reservedRows = 0,
+  hostArgs?: readonly string[],
 ): Promise<PTYSession> {
   const runtime = securePushContexts.begin(sessionId);
   securePushRuntimes.set(sessionId, runtime);
@@ -2398,6 +2517,7 @@ async function createNewSession(
       sendAndRecord,
       sendMessage,
       ...(passThrough && { onLocalWriteDetach: handleLocalWriteDetach }),
+      ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
     });
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
@@ -2672,6 +2792,19 @@ const inputHandlers: InputHandlers = createInputHandlers({
   // #1177: a Codex session takes no typed chat (its TUI cannot be read), whatever
   // client sends it; raw keystrokes still reach it.
   acceptsTypedChat: (sessionId) => harnessSessions.get(sessionId)?.acceptsTypedChat,
+  // M1: a delegated worker's human chat goes through its inbox, latch first.
+  humanInput: {
+    serialize: async (_sessionId, effect) => {
+      const inbox = delegatedSession?.inbox;
+      if (!inbox) {
+        await effect();
+        return 'ran';
+      }
+      const result = await inbox.runHuman(effect);
+      return result === undefined ? 'ran' : 'full';
+    },
+    noteRaw: () => delegatedSession?.inbox?.noteHumanInput(),
+  },
   // #585: a locally answered question dismisses its card + lock-screen push on
   // every other client.
   // #1235: the handler says whether the answer was applied, and from where.
@@ -3463,6 +3596,56 @@ const createSessionHandlers_: CreateSessionHandlers = createCreateSessionHandler
       recentRepositoryStore.remember(directory, repository),
   }),
 });
+
+/**
+ * Interactive subagents (M1): the hub's private socket for enrolled parents' MCP shims and the
+ * owner's `remi subagents` command. Delegated launches reuse the create path's checks, port
+ * reservation, workspace resolver and spawn, with the hub's own launch descriptor.
+ */
+const subagentHub: SubagentHub | null = serveMode
+  ? new SubagentHub({
+      remiHome: REMI_DIR,
+      startDelegated: async (directory, extra, launch) => {
+        const outcome = await createSessionHandlers_.startSession(directory, extra, undefined, {
+          onSpawn: launch.onSpawn,
+        });
+        return outcome.ok
+          ? {
+              ok: true,
+              sessionId: outcome.sessionId,
+              port: outcome.port,
+              ...(outcome.workspace !== undefined && { directory: outcome.workspace.directory }),
+            }
+          : outcome;
+      },
+      availableHarnesses: () => harnessRegistry.available(),
+      liveSession: (id) => {
+        const entry = liveSessionsRegistry.listLive().find((e) => e.sessionId === id);
+        return entry ? { pid: entry.pid } : null;
+      },
+      ownerKey: () => localCapabilityToken || null,
+      // One host-resolved remi executable; the entry point when running from source.
+      shimCommand: () =>
+        import.meta.path.startsWith('/$bunfs/')
+          ? { command: process.execPath, args: [] }
+          : {
+              command: process.execPath,
+              args: ['--no-env-file', path.resolve(import.meta.dir, 'entry.ts')],
+            },
+      ordinaryCodexHome: () =>
+        process.env['CODEX_HOME']
+          ? path.resolve(process.env['CODEX_HOME'])
+          : path.join(os.homedir(), '.codex'),
+      codexParents: process.env['REMI_SUBAGENTS_CODEX_PARENT'] === 'verified',
+      resolveRepository: async (directory) => {
+        const prepared = await prepareWorkspace({ repository: directory });
+        return prepared.ok
+          ? { ok: true, repository: prepared.workspace.repository }
+          : { ok: false, error: prepared.error };
+      },
+      log,
+    })
+  : null;
 
 const resumeSessionHandlers: ResumeSessionHandlers = createResumeSessionHandlers({
   // The ack after a resume is its own read phase: creating the session wrote a new record.
@@ -4265,6 +4448,13 @@ if (!serveMode && authEnabled && harnessId === 'codex') {
       const adapter = registry.getAdapter('websocket');
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
     },
+    // M1: a delegated worker's human chat goes through its inbox, latch first.
+    humanChat: async (effect) => {
+      const inbox = delegatedSession?.inbox;
+      if (!inbox) return effect();
+      // A full inbox refuses `busy`, which is already one of the codec's outcomes.
+      return inbox.runHuman(effect);
+    },
   });
 }
 
@@ -4414,6 +4604,12 @@ async function performCleanup(): Promise<void> {
   terminalViewService.current?.close();
   imageInsertionCoordinator?.close();
   structuredChatService?.close();
+  delegatedSession?.close('the session daemon is stopping');
+  try {
+    await subagentHub?.stop();
+  } catch {
+    logError('[Subagents] cleanup failed');
+  }
   if (imageStagingService && !(await imageStagingService.close()))
     logError('Image staging cleanup remains charged until process exit.');
   for (const sessionId of securePushRuntimes.keys()) retireSecurePushRuntime(sessionId);
@@ -4798,6 +4994,15 @@ if (cliDaemonMode) {
       await registry.startAdapter('relay');
     }
 
+    if (subagentHub) {
+      try {
+        await subagentHub.start();
+      } catch (err) {
+        // Interactive subagents are optional; the hub serves everything else without them.
+        logError(`[Subagents] the private socket is unavailable: ${errorToString(err)}`);
+      }
+    }
+
     console.log('');
     console.log('Remi hub ready!');
     console.log(`  WebSocket: ${publicWsScheme}://${bindHost}:${PORT}/ws`);
@@ -4820,6 +5025,26 @@ if (cliDaemonMode) {
     const workingDirectory = process.cwd();
     const sessionId = sessionRegistry.createSessionId();
     setPrimarySessionId(sessionId);
+
+    // M1: a delegated launch takes its descriptor from the hub's IPC channel before anything
+    // starts. Without one, it does not start at all.
+    let delegatedLaunch: LaunchFrame | null = null;
+    if (parsedArgs.internalDelegation) {
+      delegatedLaunch = await awaitLaunchFrame(process as unknown as IpcPort, 10_000);
+      if (
+        delegatedLaunch === null ||
+        (delegatedLaunch.codexHome !== undefined &&
+          (harnessId !== 'codex' || delegatedLaunch.role !== 'parent'))
+      ) {
+        console.error('The hub did not send a usable delegated launch; not starting.');
+        process.exit(2);
+      }
+      if (delegatedLaunch.codexHome !== undefined) {
+        // A delegated Codex parent's TUI and remi's app-server client share its dedicated home.
+        process.env['CODEX_HOME'] = delegatedLaunch.codexHome;
+        if (launchEnvironment) launchEnvironment['CODEX_HOME'] = delegatedLaunch.codexHome;
+      }
+    }
 
     updateRemiStatus({ wsPort: PORT, sessionId, sessionStatus: 'starting', mode: 'session' });
 
@@ -4885,12 +5110,15 @@ if (cliDaemonMode) {
       await createNewSession(
         sessionId,
         workingDirectory,
-        ptyMessageFanout,
+        delegatedLaunch === null ? ptyMessageFanout : delegatedMessageFanout,
         harnessId === 'codex'
           ? codexLaunchArgs
           : harnessId === 'agy'
             ? agyLaunchArgs
             : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+        false,
+        0,
+        delegatedLaunch?.hostArgs,
       );
     } catch (err) {
       const msg = errorToString(err);
@@ -4899,6 +5127,11 @@ if (cliDaemonMode) {
       await registry.stopAll();
       // A Codex or Antigravity launch the harness refuses after the preflight passed keeps its own exit code.
       process.exit(codexLaunchRefusal(err)?.exitCode ?? agyLaunchRefusal(err)?.exitCode ?? 1);
+    }
+
+    if (delegatedLaunch !== null && !(await bindDelegation(sessionId, delegatedLaunch))) {
+      // The session runs on as an ordinary one; it just has no delegation.
+      logError('[Delegation] the hub channel did not bind; running without delegation');
     }
 
     const managedSession = sessionRegistry.getSession(sessionId);
