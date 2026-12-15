@@ -1,7 +1,13 @@
 /** M1: the bounded semantic mailbox a delegating parent reads its worker through. */
 
 import { describe, expect, test } from 'bun:test';
-import { MAILBOX_LIMITS, SessionMailbox, truncateUtf8 } from '../../src/session/session-mailbox.ts';
+import { FRAME_LIMIT_BYTES, encodeFrame } from '../../src/mcp/frames.ts';
+import {
+  MAILBOX_LIMITS,
+  SessionMailbox,
+  truncateUtf8,
+  wireBytes,
+} from '../../src/session/session-mailbox.ts';
 
 describe('SessionMailbox', () => {
   test('reads pages of at most 64 entries and resumes from the returned cursor', () => {
@@ -84,5 +90,47 @@ describe('SessionMailbox', () => {
     const last = box.read(after);
     expect(last).toMatchObject({ kind: 'entries', closed: true });
     expect(box.append({ kind: 'status', status: 'late' })).toBeNull();
+  });
+
+  test('a page is bounded by its size encoded twice, so it always fits both frames', () => {
+    const box = new SessionMailbox();
+    // 64 entries of 15 KiB each: within the entry and count limits, far over one frame together.
+    for (let i = 0; i < 64; i++)
+      box.append({ kind: 'turn', outcome: 'completed', text: 'x'.repeat(15 * 1024) });
+    let cursor: string | undefined;
+    const seen: number[] = [];
+    for (let page = 0; page < 64; page++) {
+      const read = box.read(cursor);
+      if (read.kind !== 'entries') throw new Error('expected entries');
+      if (read.entries.length === 0) break;
+      expect(read.entries.reduce((n, e) => n + wireBytes(e), 0)).toBeLessThanOrEqual(
+        MAILBOX_LIMITS.pageWireBytes,
+      );
+      // The hub's frame, then the shim's MCP frame around the hub's JSON as text.
+      const result = { entries: read.entries, cursor: read.cursor, closed: read.closed };
+      expect(encodeFrame({ t: 'res', id: 1, ok: true, result })).not.toBeNull();
+      const mcp = {
+        jsonrpc: '2.0',
+        id: 1,
+        result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false },
+      };
+      expect(encodeFrame(mcp)).not.toBeNull();
+      seen.push(...read.entries.map((e) => e.seq));
+      cursor = read.cursor;
+    }
+    // Every entry once, in order: the cursor resumes right after the last one returned.
+    expect(seen).toEqual(Array.from({ length: 64 }, (_, i) => i + 1));
+  });
+
+  test('an entry whose escaping would outgrow its frame share is cut further', () => {
+    const box = new SessionMailbox();
+    // Within 16 KiB of text, but each control character is six bytes in JSON and seven again.
+    box.append({ kind: 'turn', outcome: 'failed', text: '\u0001'.repeat(16 * 1024) });
+    const read = box.read(undefined);
+    if (read.kind !== 'entries') throw new Error('expected entries');
+    const entry = read.entries[0];
+    expect(entry?.truncated).toBe(true);
+    expect(wireBytes(entry)).toBeLessThanOrEqual(MAILBOX_LIMITS.entryWireBytes);
+    expect(MAILBOX_LIMITS.pageWireBytes + 4096).toBeLessThan(FRAME_LIMIT_BYTES);
   });
 });

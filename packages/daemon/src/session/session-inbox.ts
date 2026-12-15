@@ -17,13 +17,19 @@
  * - A request that reaches its turn while the runtime is busy is refused `busy`, not queued
  *   further; an open prompt is `prompt_up`; no runtime is `unavailable`.
  * - Human input (any authenticated human chat path, or the owner's takeover) sets the
- *   `human_active` latch BEFORE its effect. While it is set, agent input is refused
- *   `human_active`. Only `handBack` (the machine owner's local control path) clears it.
+ *   `human_active` latch BEFORE its effect, and tells the writer any readiness it observed is
+ *   stale. While it is set, agent input is refused `human_active`. Only `handBack` (the machine
+ *   owner's local control path) clears it.
  * - A write that may have reached the harness and then failed is `uncertain`; it is never
  *   retried. A partial write (text typed, Enter not) fences all further agent input until the
  *   owner hands back.
  * - A request id seen before returns the first result (or joins the pending one); it is never
- *   written twice.
+ *   written twice. Ids are remembered for the inbox's whole life (up to 1024; past that a new id
+ *   is refused, never an old one forgotten).
+ * - An agent request may carry the hub's deadline for its authority; past it, nothing is written.
+ * - `close` (revocation, parent exit, `close_agent`) refuses every queued agent send and owner
+ *   control at once and resolves only when no agent or control operation is running, so the hub
+ *   can report a worker fenced only once it is.
  */
 
 export type InboxSender =
@@ -64,12 +70,19 @@ export interface InboxWriter {
     guard: () => InboxRefusalCode | null,
     claim: () => void,
   ): Promise<WriterOutcome>;
+  /** Human input reached (or is about to reach) the session: any readiness observed is stale. */
+  noteHuman?(): void;
 }
 
 export const INBOX_LIMITS = {
   queue: 16,
   textBytes: 16 * 1024,
-  rememberedRequests: 256,
+  /**
+   * Agent request ids the inbox remembers for its whole life (a refused one is forgotten, since it
+   * wrote nothing). Never evicted: when it is full, a new id is refused, so an old id can never
+   * be written a second time.
+   */
+  rememberedRequests: 1024,
 } as const;
 
 /**
@@ -92,8 +105,13 @@ export function agentTextRefusal(text: unknown): string | null {
   return null;
 }
 
+type OperationKind = 'agent' | 'control' | 'human';
+
 interface Operation {
+  readonly kind: OperationKind;
   readonly run: () => Promise<void>;
+  /** Settle without running (the inbox closed before the operation's turn). */
+  readonly cancel: () => void;
 }
 
 export interface SessionInboxEvents {
@@ -102,9 +120,12 @@ export interface SessionInboxEvents {
   onLatchChange?: (humanActive: boolean) => void;
 }
 
+const REFUSED_UNAVAILABLE = { outcome: 'refused', code: 'unavailable' } as const;
+
 export class SessionInbox {
   private readonly queue: Operation[] = [];
-  private running = false;
+  private running: Operation | null = null;
+  private settledRunning: Promise<void> = Promise.resolve();
   private humanActive = false;
   private fenced = false;
   private closed = false;
@@ -123,20 +144,41 @@ export class SessionInbox {
     return this.fenced;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   get pending(): number {
     return this.queue.length + (this.running ? 1 : 0);
   }
 
-  /** The agent path: one plain chat line from a delegating parent. */
-  sendAgent(requestId: string, parentSessionId: string, text: string): Promise<InboxResult> {
+  /**
+   * The agent path: one plain chat line from a delegating parent. The runtime is captured here,
+   * at admission, and must still be the same at the request's turn and at every effect boundary.
+   * `deadline` (epoch milliseconds) is the hub's authority for this one request: past it, nothing
+   * is written.
+   */
+  sendAgent(
+    requestId: string,
+    parentSessionId: string,
+    text: string,
+    deadline?: number,
+  ): Promise<InboxResult> {
     const known = this.results.get(requestId);
     if (known) return known;
+    if (this.closed) return Promise.resolve(REFUSED_UNAVAILABLE);
+    // The replay fence: a full memory refuses new ids rather than forget an old one.
+    if (this.results.size >= INBOX_LIMITS.rememberedRequests) {
+      return Promise.resolve(REFUSED_UNAVAILABLE);
+    }
+    const admitted = this.writer.incarnation();
+    if (admitted === null) return Promise.resolve(REFUSED_UNAVAILABLE);
     const sender: InboxSender = { kind: 'agent', parentSessionId };
-    const result = this.admit(async () => {
-      if (agentTextRefusal(text) !== null) return { outcome: 'refused', code: 'unavailable' };
-      return this.write(sender, text);
+    const result = this.admit('agent', async () => {
+      if (agentTextRefusal(text) !== null) return REFUSED_UNAVAILABLE;
+      return this.write(sender, text, admitted, deadline);
     });
-    this.remember(requestId, result);
+    this.results.set(requestId, result);
     // A refusal wrote nothing, so the same request id may be tried again.
     void result.then((value) => {
       if (value.outcome === 'refused' && this.results.get(requestId) === result) {
@@ -149,10 +191,11 @@ export class SessionInbox {
   /**
    * The human chat path: set the latch, then run the existing human write inside the turn lock,
    * so it is serialized with agent sends. The callback keeps its own guards and result codec.
+   * It still runs after the delegation closed: a person's input never depends on the delegation.
    */
   runHuman<T>(effect: () => Promise<T>): Promise<T | { outcome: 'refused'; code: 'busy' }> {
-    return this.admitRaw(async () => {
-      this.setHumanActive(true);
+    return this.admitRaw('human', async () => {
+      this.noteHuman();
       return effect();
     });
   }
@@ -162,29 +205,52 @@ export class SessionInbox {
    * is set synchronously, before the caller writes.
    */
   noteHumanInput(): void {
-    this.setHumanActive(true);
+    this.noteHuman();
   }
 
   /** Owner takeover: queued like any admission, so it takes effect at a write boundary. */
   takeOver(): Promise<InboxResult> {
-    return this.admit(async () => {
-      this.setHumanActive(true);
+    return this.admit('control', async () => {
+      if (this.closed) return REFUSED_UNAVAILABLE;
+      this.noteHuman();
       return { outcome: 'accepted' };
     });
   }
 
   /** Owner hand-back: clears the latch and the partial-write fence at a write boundary. */
   handBack(): Promise<InboxResult> {
-    return this.admit(async () => {
+    return this.admit('control', async () => {
+      if (this.closed) return REFUSED_UNAVAILABLE;
       this.fenced = false;
+      // Whatever the person did meanwhile, readiness must be observed again.
+      this.writer.noteHuman?.();
       this.setHumanActive(false);
       return { outcome: 'accepted' };
     });
   }
 
-  /** Stop admitting agent input for good (delegation revoked or runtime gone). */
-  close(): void {
+  /**
+   * Stop admitting agent input for good (delegation revoked or runtime gone). Queued agent sends
+   * and owner controls are refused now, without running; a running agent write is stopped at its
+   * next effect boundary by its guard. Queued human input still runs. Resolves once no agent or
+   * control operation is running any more: from then, the delegation can cause no effect.
+   */
+  close(): Promise<void> {
     this.closed = true;
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      const op = this.queue[i];
+      if (op === undefined || op.kind === 'human') continue;
+      this.queue.splice(i, 1);
+      op.cancel();
+    }
+    return this.running !== null && this.running.kind !== 'human'
+      ? this.settledRunning
+      : Promise.resolve();
+  }
+
+  private noteHuman(): void {
+    this.writer.noteHuman?.();
+    this.setHumanActive(true);
   }
 
   private setHumanActive(value: boolean): void {
@@ -193,30 +259,31 @@ export class SessionInbox {
     this.events.onLatchChange?.(value);
   }
 
-  private remember(requestId: string, result: Promise<InboxResult>): void {
-    this.results.set(requestId, result);
-    while (this.results.size > INBOX_LIMITS.rememberedRequests) {
-      const oldest = this.results.keys().next().value as string;
-      this.results.delete(oldest);
-    }
+  private admit(kind: 'agent' | 'control', op: () => Promise<InboxResult>): Promise<InboxResult> {
+    return this.admitRaw(kind, op, () => REFUSED_UNAVAILABLE);
   }
 
-  private admit(op: () => Promise<InboxResult>): Promise<InboxResult> {
-    return this.admitRaw(op);
-  }
-
-  private admitRaw<T>(op: () => Promise<T>): Promise<T | { outcome: 'refused'; code: 'busy' }> {
+  private admitRaw<T>(
+    kind: OperationKind,
+    op: () => Promise<T>,
+    cancelled?: () => T,
+  ): Promise<T | { outcome: 'refused'; code: 'busy' }> {
     if (this.queue.length + (this.running ? 1 : 0) >= INBOX_LIMITS.queue) {
       return Promise.resolve({ outcome: 'refused', code: 'busy' } as const);
     }
     return new Promise((resolve, reject) => {
       this.queue.push({
+        kind,
         run: async () => {
           try {
             resolve(await op());
           } catch (error) {
             reject(error);
           }
+        },
+        cancel: () => {
+          if (cancelled) resolve(cancelled());
+          else reject(new Error('the inbox closed'));
         },
       });
       this.pump();
@@ -227,43 +294,39 @@ export class SessionInbox {
     if (this.running) return;
     const next = this.queue.shift();
     if (!next) return;
-    this.running = true;
-    void next.run().finally(() => {
-      this.running = false;
+    this.running = next;
+    this.settledRunning = next.run().finally(() => {
+      this.running = null;
       this.pump();
     });
   }
 
   /** The agent write, inside the turn lock. */
-  private async write(sender: InboxSender, text: string): Promise<InboxResult> {
+  private async write(
+    sender: InboxSender,
+    text: string,
+    admitted: string,
+    deadline: number | undefined,
+  ): Promise<InboxResult> {
     const refusal = (): InboxRefusalCode | null => {
       if (this.closed) return 'unavailable';
+      if (deadline !== undefined && Date.now() > deadline) return 'unavailable';
       if (sender.kind === 'agent' && this.humanActive) return 'human_active';
       if (this.fenced) return 'unavailable';
+      if (this.writer.incarnation() !== admitted) return 'unavailable';
       return null;
     };
-    const admitted = this.writer.incarnation();
     const early = refusal();
     if (early !== null) return { outcome: 'refused', code: early };
-    if (admitted === null) return { outcome: 'refused', code: 'unavailable' };
     const ready = this.writer.readiness();
     if (ready !== 'ready') return { outcome: 'refused', code: ready };
 
     let effected = false;
     let outcome: WriterOutcome;
     try {
-      outcome = await this.writer.write(
-        text,
-        () => {
-          const now = refusal();
-          if (now !== null) return now;
-          if (this.writer.incarnation() !== admitted) return 'unavailable';
-          return null;
-        },
-        () => {
-          effected = true;
-        },
-      );
+      outcome = await this.writer.write(text, refusal, () => {
+        effected = true;
+      });
     } catch {
       outcome = effected ? { kind: 'uncertain' } : { kind: 'refused', code: 'unavailable' };
     }

@@ -7,8 +7,10 @@
  * terminal bytes, permission authority and credential data never enter it.
  *
  * Bounds, all fixed: at most 256 entries and 1 MiB of entry text, oldest dropped first; one
- * entry's text is cut to 16 KiB; a page holds at most 64 entries; a wait lasts at most 30
- * seconds. Cursors are opaque and scoped to this mailbox (a random tag per instance), so a cursor
+ * entry's text is cut to 16 KiB, and further until the entry encoded twice (the hub's frame, then
+ * MCP's text content inside the shim's frame) is at most 48 KiB; a page holds at most 64 entries
+ * and at most 96 KiB of entries encoded twice, so a page always fits the 128 KiB frames; a wait
+ * lasts at most 30 seconds. Cursors are opaque and scoped to this mailbox (a random tag per instance), so a cursor
  * from another child, or from before a restart, is refused rather than read as a position here.
  * A cursor older than the ring's oldest entry gets an explicit `expired` result with a cursor
  * to resume from.
@@ -21,6 +23,10 @@ export const MAILBOX_LIMITS = {
   bytes: 1024 * 1024,
   entryTextBytes: 16 * 1024,
   pageEntries: 64,
+  /** One entry, JSON-encoded twice (`wireBytes`). */
+  entryWireBytes: 48 * 1024,
+  /** One page's entries, JSON-encoded twice; always at least one entry. */
+  pageWireBytes: 96 * 1024,
   waitMs: 30_000,
 } as const;
 
@@ -53,6 +59,15 @@ export type MailboxRead =
   | { readonly kind: 'invalid_cursor' };
 
 const utf8Length = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/**
+ * An entry's size once encoded twice: as a value in the hub's JSON frame, then that JSON again as
+ * the MCP text content in the shim's frame. Escaping grows with each encoding (a control character
+ * is six bytes, then seven), so this is the size that must fit.
+ */
+export function wireBytes(value: unknown): number {
+  return utf8Length(JSON.stringify(JSON.stringify(value)));
+}
 
 /** Cut `text` to at most `max` UTF-8 bytes without splitting a code point. */
 export function truncateUtf8(text: string, max: number): { text: string; truncated: boolean } {
@@ -100,35 +115,43 @@ export class SessionMailbox {
     return this.push(body);
   }
 
-  private push(body: MailboxEntryBody): number {
-    let entryBody = body;
-    let truncated = false;
-    const text = entryText(body);
-    const cut = truncateUtf8(text, MAILBOX_LIMITS.entryTextBytes);
-    if (cut.truncated) {
-      truncated = true;
-      entryBody =
-        body.kind === 'input'
+  /** The entry for `body` with its text cut to `limit` UTF-8 bytes, without a sequence yet. */
+  private entryOf(body: MailboxEntryBody, limit: number): MailboxEntry {
+    const cut = truncateUtf8(entryText(body), limit);
+    const entryBody: MailboxEntryBody = !cut.truncated
+      ? body
+      : body.kind === 'input'
+        ? { ...body, text: cut.text }
+        : body.kind === 'turn'
           ? { ...body, text: cut.text }
-          : body.kind === 'turn'
-            ? { ...body, text: cut.text }
-            : body.kind === 'status'
-              ? { ...body, status: cut.text }
-              : { ...body, reason: cut.text };
-    }
-    const entry: MailboxEntry = {
+          : body.kind === 'status'
+            ? { ...body, status: cut.text }
+            : { ...body, reason: cut.text };
+    return {
       ...entryBody,
-      seq: this.nextSeq++,
+      seq: this.nextSeq,
       at: new Date().toISOString(),
-      ...(truncated && { truncated: true as const }),
+      ...(cut.truncated && { truncated: true as const }),
     };
+  }
+
+  private push(body: MailboxEntryBody): number {
+    let limit = MAILBOX_LIMITS.entryTextBytes;
+    let entry = this.entryOf(body, limit);
+    // Escaping can make a short text large on the wire: cut until the entry fits its frame share.
+    while (wireBytes(entry) > MAILBOX_LIMITS.entryWireBytes && limit > 0) {
+      limit = Math.floor(limit / 2);
+      entry = this.entryOf(body, limit);
+    }
+    this.nextSeq++;
     this.ring.push(entry);
     this.bytes += utf8Length(entryText(entry));
     while (
       this.ring.length > MAILBOX_LIMITS.entries ||
       (this.bytes > MAILBOX_LIMITS.bytes && this.ring.length > 1)
     ) {
-      const dropped = this.ring.shift() as MailboxEntry;
+      const dropped = this.ring.shift();
+      if (dropped === undefined) break;
       this.bytes -= utf8Length(entryText(dropped));
     }
     this.wake();
@@ -170,6 +193,11 @@ export class SessionMailbox {
     return this.cursorFor(this.nextSeq - 1);
   }
 
+  /**
+   * A page after `cursor`: at most `limit` (and 64) entries and at most `pageWireBytes` of them
+   * encoded twice, always at least one when one exists. The cursor names the last entry returned,
+   * so the next read resumes right after it.
+   */
   read(cursor: string | undefined, limit: number = MAILBOX_LIMITS.pageEntries): MailboxRead {
     const after = this.parse(cursor);
     if (after === null) return { kind: 'invalid_cursor' };
@@ -179,7 +207,16 @@ export class SessionMailbox {
       return { kind: 'expired', cursor: this.cursorFor(oldest - 1) };
     }
     const max = Math.max(1, Math.min(MAILBOX_LIMITS.pageEntries, Math.floor(limit) || 1));
-    const entries = this.ring.filter((e) => e.seq > after).slice(0, max);
+    const entries: MailboxEntry[] = [];
+    let used = 0;
+    for (const entry of this.ring) {
+      if (entry.seq <= after) continue;
+      if (entries.length >= max) break;
+      const size = wireBytes(entry);
+      if (entries.length > 0 && used + size > MAILBOX_LIMITS.pageWireBytes) break;
+      entries.push(entry);
+      used += size;
+    }
     const last = entries.at(-1)?.seq ?? Math.max(after, oldest - 1);
     const drained = last >= this.nextSeq - 1;
     return {

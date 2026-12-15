@@ -115,7 +115,16 @@ export class HubSocketServer {
     const tag = socket as net.Socket & { remiCredential?: string };
 
     const send = (frame: Frame): void => {
-      const line = encodeFrame(frame);
+      let line = encodeFrame(frame);
+      // A result too large for one frame fails that request alone; the connection stays.
+      if (line === null && frame['t'] === 'res') {
+        line = encodeFrame({
+          t: 'res',
+          id: frame['id'],
+          ok: false,
+          error: 'the result is too large',
+        });
+      }
       if (line === null) {
         socket.destroy();
         return;
@@ -166,18 +175,19 @@ export class HubSocketServer {
             return;
           }
           if (kind === 'shim') {
-            const id = frame['credentialId'];
-            const secret = isIdent(id, 64) ? this.handlers.credentialSecret(id) : null;
-            if (!secret || !macEqual(mac, proofMac(secret, 'shim', nonce, id as string))) {
+            const offered = frame['credentialId'];
+            const id = isIdent(offered, 64) ? offered : null;
+            const secret = id === null ? null : this.handlers.credentialSecret(id);
+            if (id === null || !secret || !macEqual(mac, proofMac(secret, 'shim', nonce, id))) {
               deny('credential refused');
               return;
             }
-            if (!this.handlers.claimShim(id as string, socket)) {
+            if (!this.handlers.claimShim(id, socket)) {
               deny('credential in use');
               return;
             }
             claimed = true;
-            credentialId = id as string;
+            credentialId = id;
             tag.remiCredential = credentialId;
           } else {
             const key = this.handlers.ownerKey();
