@@ -2478,6 +2478,10 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
       writer = new AcpInboxWriter({
         writer: () => current()?.promptWriter,
         running: () => current()?.runtime.isRunning === true,
+        binding: () => {
+          const identity = bindingStore.getIdentity(sessionId);
+          return identity?.harness === 'agy' ? (identity.harnessSessionId ?? undefined) : undefined;
+        },
       });
     } else if (harnessId === 'codex') {
       writer = new CodexInboxWriter({

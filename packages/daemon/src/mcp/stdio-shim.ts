@@ -29,11 +29,16 @@ export const TOOLS = [
   {
     name: 'spawn_agent',
     description:
-      'Start an interactive worker session (Claude or Codex) in a fresh git worktree of your repository. It runs with approval required for commands and edits, and appears as an ordinary session the human can watch and take over. Optionally give it a first task.',
+      'Start an interactive worker session (Claude, Codex, or Antigravity over ACP where this host qualified it) in a fresh git worktree of your repository. It runs with approval required for commands and edits, and appears as an ordinary session the human can watch and take over. Optionally give it a first task.',
     inputSchema: {
       type: 'object',
       properties: {
-        harness: { type: 'string', enum: ['claude', 'codex'], description: 'Default claude.' },
+        harness: {
+          type: 'string',
+          enum: ['claude', 'codex', 'agy'],
+          description:
+            'Default claude. agy needs [agy] hub_backend = "acp" and a qualified host; otherwise it is refused unavailable.',
+        },
         task: {
           type: 'string',
           description: 'One line of plain text, sent once the worker is ready.',

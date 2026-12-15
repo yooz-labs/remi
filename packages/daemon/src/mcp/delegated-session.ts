@@ -762,6 +762,8 @@ export interface AcpWriterDeps {
   /** The session's one idle-gated ACP prompt writer (`HarnessSession.promptWriter`). */
   readonly writer: () => HarnessPromptWriter | undefined;
   readonly running: () => boolean;
+  /** The session's durable agy binding (its ACP session id), read fresh; undefined when none. */
+  readonly binding: () => string | undefined;
 }
 
 /**
@@ -770,17 +772,34 @@ export interface AcpWriterDeps {
  * them. Busy (a prompt outstanding), a held permission or a pending question refuse before any
  * frame; the inbox's guard runs inside the writer's synchronous check-and-write. The outcome is
  * agy's own settlement of that exact prompt: `accepted` with its stop reason, or `uncertain`
- * (lost, or agy answered with an error after which part of the turn may have run; the writer is
- * idle again in that case), never retried.
+ * (lost, or agy answered with an error after which part of the turn may have run; either fences
+ * the writer), never retried. The writer's bound ACP session must be the durable binding, both
+ * for the incarnation and at the effect boundary.
  */
 export class AcpInboxWriter implements InboxWriter {
+  /** A parent's message never waits behind a running turn; it is refused at admission. */
+  readonly immediateAdmission = true;
+
   constructor(private readonly deps: AcpWriterDeps) {}
 
   incarnation(): string | null {
     if (!this.deps.running()) return null;
     const writer = this.deps.writer();
     const key = writer?.incarnation() ?? null;
-    return key === null ? null : `agy-acp:${key}`;
+    if (key === null || writer === undefined || !this.boundToBinding(writer)) return null;
+    return `agy-acp:${key}`;
+  }
+
+  /** Does the writer send to the session's durable binding (never to another ACP session)? */
+  private boundToBinding(writer: HarnessPromptWriter): boolean {
+    let binding: string | undefined;
+    try {
+      binding = this.deps.binding();
+    } catch {
+      return false;
+    }
+    const bound = writer.boundSessionId();
+    return bound !== null && binding !== undefined && bound === binding;
   }
 
   readiness(): InboxReadiness {
@@ -798,6 +817,7 @@ export class AcpInboxWriter implements InboxWriter {
     let refusal: InboxRefusalCode | null = null;
     const start = writer.send(text, 'agent', () => {
       refusal = guard();
+      if (refusal === null && !this.boundToBinding(writer)) refusal = 'unavailable';
       if (refusal !== null) return false;
       claim();
       return true;

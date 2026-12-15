@@ -87,7 +87,10 @@ export type AgySources =
 
 /**
  * The posture of a qualified agy ACP launch: `toolPermission: "strict"` asks a person before every
- * command and every file write (and read), which the A3b qualification verified live.
+ * command and every file write (and read). That behavior was observed live only in the historical
+ * A3 run (#1923, the deprecated sign-in copy setup; `evidence/A3/`); the fresh A3b qualification
+ * under Q2 owner-provisioned homes has not run yet, and ACP stays unavailable until its receipt
+ * exists.
  */
 export const AGY_ACP_POSTURE: Posture = { command: 'approval', write: 'approval' };
 
