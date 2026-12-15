@@ -15,7 +15,9 @@
  * - A request captures the runtime incarnation at admission; at its turn and again at the
  *   effect boundary (the writer's guard) the incarnation, the latch and the fence are checked.
  * - A request that reaches its turn while the runtime is busy is refused `busy`, not queued
- *   further; an open prompt is `prompt_up`; no runtime is `unavailable`.
+ *   further; an open prompt is `prompt_up`; no runtime is `unavailable`. A writer that admits
+ *   only at once (`immediateAdmission`, agy ACP) never queues an agent request at all: while
+ *   any operation runs or waits, or the writer is not ready, it is refused at admission.
  * - Human input (any authenticated human chat path, or the owner's takeover) sets the
  *   `human_active` latch BEFORE its effect, and tells the writer any readiness it observed is
  *   stale. While it is set, agent input is refused `human_active`. Only `handBack` (the machine
@@ -72,6 +74,12 @@ export interface InboxWriter {
   ): Promise<WriterOutcome>;
   /** Human input reached (or is about to reach) the session: any readiness observed is stale. */
   noteHuman?(): void;
+  /**
+   * A3b: agent input is admitted only when it can be written now. A request that would wait in
+   * the queue (behind a running turn, say) is refused at admission with the writer's readiness,
+   * so it can never be written after the turn it arrived during.
+   */
+  readonly immediateAdmission?: boolean;
 }
 
 export const INBOX_LIMITS = {
@@ -173,6 +181,15 @@ export class SessionInbox {
     }
     const admitted = this.writer.incarnation();
     if (admitted === null) return Promise.resolve(REFUSED_UNAVAILABLE);
+    if (this.writer.immediateAdmission === true) {
+      // Nothing waits: an empty queue and a ready writer, or a refusal now. The operation below
+      // then runs synchronously to the writer's own check-and-write.
+      if (this.running !== null || this.queue.length > 0) {
+        return Promise.resolve({ outcome: 'refused', code: 'busy' });
+      }
+      const ready = this.writer.readiness();
+      if (ready !== 'ready') return Promise.resolve({ outcome: 'refused', code: ready });
+    }
     const sender: InboxSender = { kind: 'agent', parentSessionId };
     const result = this.admit('agent', async () => {
       if (agentTextRefusal(text) !== null) return REFUSED_UNAVAILABLE;
@@ -272,20 +289,27 @@ export class SessionInbox {
       return Promise.resolve({ outcome: 'refused', code: 'busy' } as const);
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({
+      const operation: Operation = {
         kind,
         run: async () => {
+          let result: { ok: true; value: T } | { ok: false; error: unknown };
           try {
-            resolve(await op());
+            result = { ok: true, value: await op() };
           } catch (error) {
-            reject(error);
+            result = { ok: false, error };
           }
+          // The turn lock is released before the caller hears the result, so a caller that sends
+          // again at once finds the inbox free (an immediate-admission writer would refuse it).
+          if (this.running === operation) this.running = null;
+          if (result.ok) resolve(result.value);
+          else reject(result.error);
         },
         cancel: () => {
           if (cancelled) resolve(cancelled());
           else reject(new Error('the inbox closed'));
         },
-      });
+      };
+      this.queue.push(operation);
       this.pump();
     });
   }
@@ -296,7 +320,8 @@ export class SessionInbox {
     if (!next) return;
     this.running = next;
     this.settledRunning = next.run().finally(() => {
-      this.running = null;
+      // A caller may already have started the next operation (see `admitRaw`).
+      if (this.running === next) this.running = null;
       this.pump();
     });
   }

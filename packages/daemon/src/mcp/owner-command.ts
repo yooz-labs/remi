@@ -2,7 +2,7 @@
  * `remi subagents` (M1): the machine owner's local control of interactive subagents, over the
  * running hub's private socket, proved with the local capability (`~/.remi/capability.key`).
  *
- *   remi subagents enroll [--harness claude|codex] [--dir <repo>] [--codex-home <dir>] [-- <args>]
+ *   remi subagents enroll [--harness claude|codex|agy] [--dir <repo>] [--codex-home <dir>] [-- <args>]
  *   remi subagents ls
  *   remi subagents takeover <session-id>    pause agent input to a worker (human_active)
  *   remi subagents handback <session-id>    let the parent message the worker again
@@ -19,7 +19,7 @@ import { connectHub } from './hub-client.ts';
 import { readPrivateFile } from './runtime-dir.ts';
 
 export const SUBAGENTS_USAGE = `Usage:
-  remi subagents enroll [--harness claude|codex] [--dir <repo>] [--codex-home <dir>] [-- <args>]
+  remi subagents enroll [--harness claude|codex|agy] [--dir <repo>] [--codex-home <dir>] [-- <args>]
   remi subagents ls
   remi subagents takeover <session-id>
   remi subagents handback <session-id>

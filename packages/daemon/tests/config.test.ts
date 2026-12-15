@@ -810,7 +810,7 @@ describe('network.relay is off by default (#1193)', () => {
 
 describe('agy permission_cards config (#1881)', () => {
   test('missing and empty [agy] tables default to auto', () => {
-    expect(DEFAULT_CONFIG.agy).toEqual({ permission_cards: 'auto' });
+    expect(DEFAULT_CONFIG.agy).toEqual({ permission_cards: 'auto', hub_backend: 'pty' });
     expect(loadConfig(path.join(TEST_DIR, 'missing.toml')).agy.permission_cards).toBe('auto');
     fs.writeFileSync(TEST_CONFIG, '[agy]\n');
     expect(loadConfig(TEST_CONFIG).agy.permission_cards).toBe('auto');
@@ -848,7 +848,7 @@ describe('agy permission_cards config (#1881)', () => {
     expect(() =>
       applyEnvOverrides({
         ...DEFAULT_CONFIG,
-        agy: { permission_cards: 'bogus' as 'auto' },
+        agy: { permission_cards: 'bogus' as 'auto', hub_backend: 'pty' },
       }),
     ).toThrow(/Invalid agy\.permission_cards/);
   });
@@ -859,5 +859,114 @@ describe('agy permission_cards config (#1881)', () => {
     expect(generated).toContain('permission_cards = "auto"');
     fs.writeFileSync(TEST_CONFIG, generated);
     expect(loadConfig(TEST_CONFIG).agy).toEqual(DEFAULT_CONFIG.agy);
+  });
+});
+
+describe('agy hub_backend and acp_home config (A3b)', () => {
+  test('defaults to the pty backend with no ACP home', () => {
+    const config = loadConfig(path.join(TEST_DIR, 'missing.toml'));
+    expect(config.agy.hub_backend).toBe('pty');
+    expect(config.agy.acp_home).toBeUndefined();
+    expect('acp_home' in config.agy).toBe(false);
+    fs.writeFileSync(TEST_CONFIG, '[agy]\n');
+    expect(loadConfig(TEST_CONFIG).agy).toEqual({ permission_cards: 'auto', hub_backend: 'pty' });
+  });
+
+  test('loads acp with an absolute home, survives env overrides, and formats both keys', () => {
+    fs.writeFileSync(
+      TEST_CONFIG,
+      '[agy]\npermission_cards = "never"\nhub_backend = "acp"\nacp_home = "/srv/agy-acp"\n',
+    );
+    const config = loadConfig(TEST_CONFIG);
+    expect(config.agy).toEqual({
+      permission_cards: 'never',
+      hub_backend: 'acp',
+      acp_home: '/srv/agy-acp',
+    });
+    expect(applyEnvOverrides(config).agy).toEqual(config.agy);
+    const formatted = formatConfig(config, TEST_CONFIG);
+    expect(formatted).toContain('hub_backend = "acp"');
+    expect(formatted).toContain('acp_home = "/srv/agy-acp"');
+    expect(formatted).toContain('permission_cards = "never"');
+  });
+
+  test('the root path is accepted as an already normalized absolute path', () => {
+    fs.writeFileSync(TEST_CONFIG, '[agy]\nacp_home = "/"\n');
+    expect(loadConfig(TEST_CONFIG).agy.acp_home).toBe('/');
+  });
+
+  test('pty with an acp_home loads and leaves permission_cards unaffected', () => {
+    fs.writeFileSync(TEST_CONFIG, '[agy]\nhub_backend = "pty"\nacp_home = "/tmp/acp"\n');
+    const config = loadConfig(TEST_CONFIG);
+    expect(config.agy.hub_backend).toBe('pty');
+    expect(config.agy.acp_home).toBe('/tmp/acp');
+    expect(config.agy.permission_cards).toBe('auto');
+  });
+
+  test('formatConfig shows an unset acp_home', () => {
+    const formatted = formatConfig(DEFAULT_CONFIG, path.join(TEST_DIR, 'nonexistent.toml'));
+    expect(formatted).toContain('hub_backend = "pty"');
+    expect(formatted).toContain('acp_home = (not set)');
+  });
+
+  test('rejects an unsupported hub_backend value', () => {
+    for (const value of ['"ACP"', '"tty"', '""', 'true', '1', '["acp"]', '{ value = "acp" }']) {
+      const toml = `[agy]\nhub_backend = ${value}\n`;
+      fs.writeFileSync(TEST_CONFIG, toml);
+      expect(() => loadConfig(TEST_CONFIG), toml).toThrow(
+        /Invalid agy\.hub_backend in .*: expected "pty" or "acp"/,
+      );
+    }
+    expect(() =>
+      applyEnvOverrides({
+        ...DEFAULT_CONFIG,
+        agy: { permission_cards: 'auto', hub_backend: 'bogus' as 'pty' },
+      }),
+    ).toThrow(/Invalid agy\.hub_backend/);
+  });
+
+  test('rejects an acp_home that is not an absolute normalized path', () => {
+    for (const value of [
+      '""',
+      '"relative/home"',
+      '"./home"',
+      '"~"',
+      '"~/agy"',
+      '"/srv/../etc"',
+      '"/srv/./agy"',
+      '"/srv//agy"',
+      '"/srv/agy/"',
+      '"/srv/a\\u0000b"',
+      'true',
+      '1',
+      '["/srv/agy"]',
+      '{ path = "/srv/agy" }',
+    ]) {
+      const toml = `[agy]\nacp_home = ${value}\n`;
+      fs.writeFileSync(TEST_CONFIG, toml);
+      expect(() => loadConfig(TEST_CONFIG), toml).toThrow(
+        /Invalid agy\.acp_home in .*: expected an absolute path/,
+      );
+    }
+    expect(() =>
+      applyEnvOverrides({
+        ...DEFAULT_CONFIG,
+        agy: { permission_cards: 'auto', hub_backend: 'acp', acp_home: 'relative' },
+      }),
+    ).toThrow(/Invalid agy\.acp_home/);
+  });
+
+  test('unknown [agy] keys still fail closed next to the new keys', () => {
+    fs.writeFileSync(TEST_CONFIG, '[agy]\nhub_backend = "acp"\nacp_homes = "/srv/agy"\n');
+    expect(() => loadConfig(TEST_CONFIG)).toThrow(/unsupported key\(s\): acp_homes/);
+  });
+
+  test('the generated default config documents both keys and leaves acp_home commented out', () => {
+    const generated = generateDefaultConfig();
+    expect(generated).toContain('hub_backend = "pty"');
+    expect(generated).toContain('# acp_home = ');
+    expect(generated).not.toMatch(/^acp_home/m);
+    fs.writeFileSync(TEST_CONFIG, generated);
+    expect(loadConfig(TEST_CONFIG).agy).toEqual({ permission_cards: 'auto', hub_backend: 'pty' });
   });
 });

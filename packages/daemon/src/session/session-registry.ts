@@ -27,6 +27,7 @@ import { generateId, now } from '@remi/shared';
 import type { MessageAPI } from '../api/message-api.ts';
 import type {
   HarnessSession,
+  HeadlessHarnessSession,
   RegisteredHarnessSession,
   SessionLaunch,
   SessionRuntime,
@@ -879,6 +880,17 @@ export function normalizeHarnessSession(
 ): RegisteredHarnessSession & { readonly terminal: TerminalHandle } {
   const { pty, ...rest } = produced;
   return { ...rest, ...ptySessionLaunch(pty) };
+}
+
+/**
+ * A3b: a headless session (agy ACP) keeps the runtime it was produced with and has no terminal,
+ * so every terminal operation refuses before it would touch one (A3a).
+ */
+export function normalizeHeadlessHarnessSession(
+  produced: HeadlessHarnessSession,
+): RegisteredHarnessSession & { readonly terminal?: undefined } {
+  const { pty: _none, ...rest } = produced;
+  return { ...rest, terminal: undefined };
 }
 
 /**

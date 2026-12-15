@@ -170,6 +170,13 @@ export interface ParsedArgs {
    * of `new` lists it.
    */
   readonly harness: HarnessId | undefined;
+  /**
+   * `--backend <pty|acp>` (A3b): the Antigravity backend for this launch, absent when not given.
+   * Parsed before `--` only, and only with an explicit agy harness (`remi agy`, `--agy`,
+   * `--harness agy`); any other harness, or none, is an error. The parser does not decide whether
+   * the combination can run; the launch refuses unsupported ones.
+   */
+  readonly agyBackend?: 'pty' | 'acp';
   readonly remiProfile: string | undefined;
   /**
    * `--internal-delegation` (M1): this session daemon was launched by the hub for interactive
@@ -241,6 +248,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let harness: HarnessId | undefined;
   let sawAgyFlag = false;
   let sawHarnessFlag = false;
+  let agyBackend: 'pty' | 'acp' | undefined;
   let remiProfile: string | undefined;
   let internalDelegation = false;
 
@@ -459,6 +467,17 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         harness = nextArg;
         i++;
       }
+    } else if (arg === '--backend' || arg?.startsWith('--backend=')) {
+      const inline = arg !== '--backend';
+      const value = inline ? arg.slice('--backend='.length) : nextArg;
+      if (!inline && nextArg !== undefined && !nextArg.startsWith('-')) i++;
+      if (value !== 'pty' && value !== 'acp') {
+        if (error === undefined) error = 'Error: --backend expects "pty" or "acp".';
+      } else if (agyBackend !== undefined && agyBackend !== value) {
+        if (error === undefined) error = 'Error: --backend given twice with different values.';
+      } else {
+        agyBackend = value;
+      }
     } else if (arg !== undefined && REMOVED_SWITCH_FLAGS.has(arg)) {
       removedFlags.push(arg);
     } else if (arg !== undefined && REMOVED_VALUE_FLAGS.has(arg)) {
@@ -543,6 +562,11 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     const flagName = sawAgyFlag && !sawHarnessFlag ? '--agy' : `--harness ${harness}`;
     error = `Error: ${flagName} conflicts with the ${subcommand} subcommand.`;
   }
+  if (error === undefined && agyBackend !== undefined) {
+    // Only an explicit agy choice: the parser cannot see the configured default or a profile.
+    const alias = isHarnessSubcommand(subcommand) ? subcommand : undefined;
+    if ((harness ?? alias) !== 'agy') error = 'Error: --backend is only for remi agy.';
+  }
   if (error === undefined && qrVersion !== undefined && subcommand !== 'pair') {
     error = 'Error: --qr-version is only valid with remi pair.';
   }
@@ -593,6 +617,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     passthroughArgs,
     explicitArgs,
     harness,
+    ...(agyBackend === undefined ? {} : { agyBackend }),
     showVersion,
     showHelp,
     error,
