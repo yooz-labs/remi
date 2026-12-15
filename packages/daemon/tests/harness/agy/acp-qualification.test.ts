@@ -165,6 +165,21 @@ describe('checkAcpWorkspace', () => {
     expect(reason(join(aliasParent, 'ws'))).toBe('customization_present');
   });
 
+  test('checks the canonical chain too (the real target sits under a hook-bearing folder)', () => {
+    // Outside a repository: the alias's own ancestors are clean, the real path's are not.
+    const hooked = join(root, 'hooked-parent');
+    mkdirSync(join(hooked, '.agents'), { recursive: true });
+    writeFileSync(join(hooked, '.agents/hooks.json'), '{}');
+    const real = join(hooked, 'real');
+    mkdirSync(real);
+    const cleanParent = join(root, 'clean-parent');
+    mkdirSync(cleanParent);
+    symlinkSync(real, join(cleanParent, 'ws'));
+    const result = checkAcpWorkspace(join(cleanParent, 'ws'));
+    expect(result.ok ? 'ok' : result.reason).toBe('customization_present');
+    if (!result.ok) expect(result.path).toBe(join(hooked, '.agents/hooks.json'));
+  });
+
   test('refuses a relative or missing working directory', () => {
     expect(reason('relative/path')).toBe('not_absolute');
     expect(reason(join(root, 'missing'))).toBe('cwd_unreadable');
