@@ -15,6 +15,7 @@ import { PTYSession } from '../src/pty/pty-session.ts';
 import {
   SessionRegistry,
   normalizeHarnessSession,
+  pinnedLaunch,
   ptySessionLaunch,
 } from '../src/session/session-registry.ts';
 import { headlessLaunch } from './helpers/headless-launch.ts';
@@ -1336,6 +1337,32 @@ describe('SessionRegistry runtime and terminal (A3a)', () => {
     expect(registry.getAttachmentToken(connection)).toBe(token);
     expect(fresh.runtime.closeCalls).toBe(0);
     expect(closed).toEqual([{ sessionId: oldId, reason: 'pty_exit' }]);
+  });
+
+  test('a pinned launch resolves only while the map and the registry hold its runtime', () => {
+    const sessionId = registry.createSessionId();
+    const launches = new Map<UUID, ReturnType<typeof headlessLaunch>>();
+    const original = headlessLaunch(4242);
+    launches.set(sessionId, original);
+    registry.registerSession(sessionId, '/test/dir', original, createMockMessageAPI());
+    const pinned = original.runtime;
+    expect(pinnedLaunch(launches, registry, sessionId, pinned)).toBe(original);
+
+    // A replacement with the same pid (and, for the caller, the same binding) in the map only.
+    const replacement = headlessLaunch(4242);
+    launches.set(sessionId, replacement);
+    expect(pinnedLaunch(launches, registry, sessionId, pinned)).toBeUndefined();
+
+    // ...and in the registry only.
+    launches.set(sessionId, original);
+    registry.handlePTYExit(sessionId);
+    registry.registerSession(sessionId, '/test/dir', replacement, createMockMessageAPI());
+    expect(pinnedLaunch(launches, registry, sessionId, pinned)).toBeUndefined();
+
+    // Both hold the replacement: still not the pinned launch.
+    launches.set(sessionId, replacement);
+    expect(pinnedLaunch(launches, registry, sessionId, pinned)).toBeUndefined();
+    expect(pinnedLaunch(launches, registry, sessionId, replacement.runtime)).toBe(replacement);
   });
 
   test('the exit path closes the session without closing its runtime', () => {

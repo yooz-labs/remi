@@ -356,7 +356,7 @@ import {
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import type { InboxWriter } from './session/session-inbox.ts';
-import { normalizeHarnessSession } from './session/session-registry.ts';
+import { normalizeHarnessSession, pinnedLaunch } from './session/session-registry.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
 import type { TerminalIngress } from './terminal/ingress.ts';
@@ -2394,9 +2394,16 @@ function delegatedMessageFanout(sessionId: UUID, message: ProtocolMessage): void
   ptyMessageFanout(sessionId, message);
 }
 
-/** The runtime incarnation: the harness process and its bound session or thread id. */
-function delegatedIncarnation(sessionId: UUID): string | null {
-  const runtime = harnessSessions.get(sessionId)?.runtime;
+/**
+ * The runtime incarnation: the harness process and its bound session or thread id. Read through
+ * the launch pinned at bind (A3a review), so a replacement launch is no incarnation at all, even
+ * with the same pid and binding; the wire format is unchanged.
+ */
+function delegatedIncarnation(
+  sessionId: UUID,
+  current: () => RegisteredHarnessSession | undefined,
+): string | null {
+  const runtime = current()?.runtime;
   if (!runtime?.isRunning || runtime.childPid === null) return null;
   let bound: string | null | undefined;
   try {
@@ -2413,13 +2420,21 @@ function delegatedIncarnation(sessionId: UUID): string | null {
 
 /** Bind this daemon's delegation over the hub's channel; false leaves an ordinary session. */
 async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boolean> {
+  // The launch this delegation belongs to, pinned now (A3a review): the incarnation and the
+  // writer reads resolve through it, and refuse once the per-session map or the registry holds
+  // another runtime. A missing launch leaves nothing pinned, so the bind fails as before.
+  const pinned = harnessSessions.get(sessionId)?.runtime;
+  const current = (): RegisteredHarnessSession | undefined =>
+    pinned === undefined
+      ? undefined
+      : pinnedLaunch(harnessSessions, sessionRegistry, sessionId, pinned);
   let writer: InboxWriter | undefined;
   if (launch.role === 'child') {
     if (harnessId === 'claude') {
       delegatedClaudeWriter = new ClaudeInboxWriter({
         sessionId,
-        pty: () => harnessSessions.get(sessionId)?.terminal,
-        decisions: () => harnessSessions.get(sessionId)?.decisions,
+        pty: () => current()?.terminal,
+        decisions: () => current()?.decisions,
         promptUp: () => promptUpWiring.promptUp?.(sessionId) ?? null,
         binding: () => bindingStore.get(sessionId)?.claudeSessionId ?? undefined,
         inputView: delegatedInputView ?? undefined,
@@ -2428,9 +2443,9 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     } else if (harnessId === 'codex') {
       writer = new CodexInboxWriter({
         sessionId,
-        writer: () => harnessSessions.get(sessionId)?.agentChat,
+        writer: () => current()?.agentChat,
         threadId: () => bindingStore.getIdentity(sessionId)?.harnessSessionId ?? undefined,
-        running: () => harnessSessions.get(sessionId)?.runtime.isRunning === true,
+        running: () => current()?.runtime.isRunning === true,
       });
     } else {
       return false;
@@ -2440,7 +2455,7 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     port: process as unknown as IpcPort,
     launch,
     sessionId,
-    incarnation: () => delegatedIncarnation(sessionId),
+    incarnation: () => delegatedIncarnation(sessionId, current),
     writer,
     log,
   });

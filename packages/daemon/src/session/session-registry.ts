@@ -880,3 +880,23 @@ export function normalizeHarnessSession(
   const { pty, ...rest } = produced;
   return { ...rest, ...ptySessionLaunch(pty) };
 }
+
+/**
+ * The launch a delegation was bound to (A3a review), read fresh at each use: the per-session map's
+ * entry, only while both that map and the registry still hold the runtime pinned at bind. A launch
+ * that replaced it is never the delegation's, even with the same child pid and binding, so the
+ * incarnation and every writer read refuse it rather than delivering into it.
+ */
+export function pinnedLaunch<T extends SessionLaunch>(
+  launches: ReadonlyMap<UUID, T>,
+  registry: SessionRegistry,
+  sessionId: UUID,
+  pinned: SessionRuntime,
+): T | undefined {
+  const launch = launches.get(sessionId);
+  return launch !== undefined &&
+    launch.runtime === pinned &&
+    registry.getSession(sessionId)?.runtime === pinned
+    ? launch
+    : undefined;
+}
