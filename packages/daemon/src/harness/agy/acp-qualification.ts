@@ -247,18 +247,17 @@ export const ACP_QUALIFICATION_PROVENANCE = {
 export type AcpQualificationProvenance = typeof ACP_QUALIFICATION_PROVENANCE;
 
 /**
- * An allowlisted summary of a settings object: the `toolPermission` string, how many
- * `permissions.allow`, `ask` and `deny` rules it holds, and its top-level key names. No other
- * value is copied, so a secret in the settings never reaches a receipt or evidence.
+ * An allowlisted summary of a settings object: whether `toolPermission` is the fixed qualified
+ * `strict` value, and how many `permissions.allow`, `ask` and `deny` rules it holds. No key name
+ * and no other value is copied, so a secret in the settings (as a value or as a key) never
+ * reaches a receipt or evidence.
  */
 export interface AcpSettingsPolicySummary {
-  /** The `toolPermission` value when it is a string, else null. */
-  readonly toolPermission: string | null;
+  /** The fixed `strict` value when `toolPermission` is exactly that, else null (never copied). */
+  readonly toolPermission: typeof QUALIFIED_TOOL_PERMISSION | null;
   readonly permissionsAllowCount: number;
   readonly permissionsAskCount: number;
   readonly permissionsDenyCount: number;
-  /** The top-level key names, sorted; never their values. */
-  readonly topLevelKeys: readonly string[];
 }
 
 export interface AcpQualificationReceipt {
@@ -287,24 +286,20 @@ export function fileSha256(path: string): string {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The first key, at any depth, whose name contains `skip` (case-insensitive), or null. */
-function findSkipKey(value: unknown, path: string): string | null {
-  if (Array.isArray(value)) {
-    for (const [i, item] of value.entries()) {
-      const found = findSkipKey(item, `${path}[${i}]`);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (!isRecord(value)) return null;
-  for (const key of Object.keys(value)) {
-    const keyPath = path ? `${path}.${key}` : key;
-    if (key.toLowerCase().includes('skip')) return keyPath;
-    const found = findSkipKey(value[key], keyPath);
-    if (found) return found;
-  }
-  return null;
+/** Does any key, at any depth, name a skip (contain `skip`, case-insensitive)? */
+function hasSkipKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasSkipKey);
+  if (!isRecord(value)) return false;
+  return Object.keys(value).some(
+    (key) => key.toLowerCase().includes('skip') || hasSkipKey(value[key]),
+  );
 }
+
+/**
+ * The fixed reason for a settings key naming a skip. It never names the key or its path: a key
+ * name is settings content, and this reason reaches logs and qualification evidence.
+ */
+export const SETTINGS_SKIP_KEY_REASON = 'settings hold a key naming a skip';
 
 /**
  * Does a parsed agy `settings.json` still say the qualified policy? Returns the refusal reason,
@@ -327,8 +322,7 @@ export function checkAcpSettingsPolicy(settings: unknown): string | null {
       if (!Array.isArray(allow) || allow.length > 0) return 'settings allow permissions';
     }
   }
-  const skip = findSkipKey(settings, '');
-  if (skip) return `settings key ${skip} names a skip`;
+  if (hasSkipKey(settings)) return SETTINGS_SKIP_KEY_REASON;
   return null;
 }
 
@@ -344,14 +338,13 @@ const ruleCount = (permissions: unknown, name: string): number => {
  */
 export function summarizeAcpSettingsPolicy(settings: unknown): AcpSettingsPolicySummary {
   const record = isRecord(settings) ? settings : {};
-  const toolPermission = record['toolPermission'];
   const permissions = record['permissions'];
   return {
-    toolPermission: typeof toolPermission === 'string' ? toolPermission : null,
+    toolPermission:
+      record['toolPermission'] === QUALIFIED_TOOL_PERMISSION ? QUALIFIED_TOOL_PERMISSION : null,
     permissionsAllowCount: ruleCount(permissions, 'allow'),
     permissionsAskCount: ruleCount(permissions, 'ask'),
     permissionsDenyCount: ruleCount(permissions, 'deny'),
-    topLevelKeys: Object.keys(record).sort(),
   };
 }
 
@@ -505,7 +498,6 @@ const POLICY_KEYS = [
   'permissionsAllowCount',
   'permissionsAskCount',
   'permissionsDenyCount',
-  'topLevelKeys',
 ] as const;
 
 const isCount = (value: unknown): boolean =>
@@ -514,13 +506,10 @@ const isCount = (value: unknown): boolean =>
 /** The receipt's settings policy summary: exact keys, and the qualified strict values. */
 function policySummaryRefusal(policy: unknown): string | null {
   if (!isRecord(policy) || !exactKeys(policy, POLICY_KEYS)) return 'receipt settings are malformed';
-  const keys = policy['topLevelKeys'];
   if (
     !isCount(policy['permissionsAllowCount']) ||
     !isCount(policy['permissionsAskCount']) ||
-    !isCount(policy['permissionsDenyCount']) ||
-    !Array.isArray(keys) ||
-    keys.some((k) => typeof k !== 'string')
+    !isCount(policy['permissionsDenyCount'])
   ) {
     return 'receipt settings are malformed';
   }

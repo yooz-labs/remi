@@ -51,8 +51,8 @@
  * `<remi state dir>/agy-acp/receipt.json` (`AGY_ACP_RECEIPT_RELATIVE`).
  *
  * The receipt is schema 2: the settings enter only as their sha256 and an allowlisted policy
- * summary (`summarizeAcpSettingsPolicy`: the `toolPermission` string, the allow, ask and deny
- * rule counts and the top-level key names), with the Q2 provenance the reader requires.
+ * summary (`summarizeAcpSettingsPolicy`: the fixed `strict` value and the allow, ask and deny
+ * rule counts; no key name), with the Q2 provenance the reader requires.
  *
  * `--evidence <dir>` writes `qualification.json` (the receipt summary with redacted paths, every
  * check, the agy version, binary and settings hashes, environment key names only) and
@@ -1276,7 +1276,15 @@ function finish(
               version: receipt.binary.version,
             },
             home: redact(receipt.home),
-            settings: { sha256: receipt.settings.sha256, policy: receipt.settings.policy },
+            settings: {
+              sha256: receipt.settings.sha256,
+              policy: {
+                toolPermission: receipt.settings.policy.toolPermission,
+                permissionsAllowCount: receipt.settings.policy.permissionsAllowCount,
+                permissionsAskCount: receipt.settings.policy.permissionsAskCount,
+                permissionsDenyCount: receipt.settings.policy.permissionsDenyCount,
+              },
+            },
             userConfig: receipt.userConfig,
             args: receipt.args,
             envKeys: receipt.envKeys,

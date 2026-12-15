@@ -34,7 +34,8 @@ the policy run with `--write-receipt <remi state dir>/agy-acp/receipt.json`, the
 
 The receipt no longer holds the settings object.
 It records the settings' sha256 and an allowlisted policy summary (`summarizeAcpSettingsPolicy`):
-the `toolPermission` string, the `permissions.allow`, `ask` and `deny` rule counts, and the sorted top-level key names, never a value.
+the fixed `strict` value when `toolPermission` is exactly that (else null) and the `permissions.allow`, `ask` and `deny` rule counts, never a settings key name or value.
+A settings key naming a skip is refused with a fixed reason that names no key or path (ADV-A3b).
 It also records the Q2 provenance, which the reader requires with exact keys and values:
 `ruling: "Q2"`, `homes: "owner-provisioned"`, `signInImported: false`, `script: "packages/daemon/tests/harness/agy/acp-policy-live.ts"`.
 `readAcpReceipt` and `verifyAcpReceipt` accept only schema 2;

@@ -29,6 +29,7 @@ import {
   AGY_USER_CONFIG_RELATIVE,
   type AcpQualificationReceipt,
   QUALIFIED_TOOL_PERMISSION,
+  SETTINGS_SKIP_KEY_REASON,
   buildAcpEnv,
   buildAcpReceipt,
   checkAcpSettingsPolicy,
@@ -454,20 +455,62 @@ describe('checkAcpSettingsPolicy', () => {
     [
       'dangerouslySkipPermissions',
       { toolPermission: 'strict', dangerouslySkipPermissions: false },
-      'settings key dangerouslySkipPermissions names a skip',
+      SETTINGS_SKIP_KEY_REASON,
     ],
     [
       'a nested key naming a skip, in any case',
       { toolPermission: 'strict', ui: [{ SKIPConfirm: true }] },
-      'settings key ui[0].SKIPConfirm names a skip',
+      SETTINGS_SKIP_KEY_REASON,
     ],
   ])('refuses %s', (_label, settings, expected) => {
     expect(checkAcpSettingsPolicy(settings)).toBe(expected);
   });
 });
 
+describe('settings key names never leave the settings (ADV-A3b)', () => {
+  // A secret carried as a key name, at the top level and nested under a key naming a skip.
+  const secretKey = 'sk-live-canary-key-7f3a';
+  const settings = {
+    toolPermission: 'strict',
+    [secretKey]: 'value',
+    nested: { [`skip_${secretKey}`]: true },
+    permissions: { ask: ['command(uname)'] },
+  };
+
+  test('the skip diagnostic is fixed and names no key or path', () => {
+    const reason = checkAcpSettingsPolicy(settings);
+    expect(reason).toBe(SETTINGS_SKIP_KEY_REASON);
+    expect(reason).not.toContain(secretKey);
+    expect(reason).not.toContain('nested');
+  });
+
+  test('a secret key is absent from the built, written and read receipt', () => {
+    const receipt = buildAcpReceipt({
+      binary: { path: '/opt/agy/bin/agy', sha256: 'a'.repeat(64), version: '1.5.31' },
+      home: '/Volumes/agy-homes/strict',
+      settingsSha256: 'b'.repeat(64),
+      settings,
+      userConfig: {},
+      envKeys: ['HOME', 'PATH', 'TMPDIR'],
+      qualifiedAt: '2026-12-15T00:00:00.000Z',
+    });
+    expect(JSON.stringify(receipt)).not.toContain(secretKey);
+    expect(JSON.stringify(receipt)).not.toContain('nested');
+    expect(receipt.settings.policy).toEqual({
+      toolPermission: 'strict',
+      permissionsAllowCount: 0,
+      permissionsAskCount: 1,
+      permissionsDenyCount: 0,
+    });
+    const path = join(root, 'state-secret-key', AGY_ACP_RECEIPT_RELATIVE);
+    writeAcpReceipt(path, receipt);
+    expect(readFileSync(path, 'utf8')).not.toContain(secretKey);
+    expect(JSON.stringify(readAcpReceipt(path))).not.toContain(secretKey);
+  });
+});
+
 describe('summarizeAcpSettingsPolicy', () => {
-  test('keeps the tool permission, the rule counts and the top-level key names only', () => {
+  test('keeps the fixed strict value and the rule counts only', () => {
     expect(
       summarizeAcpSettingsPolicy({
         toolPermission: 'strict',
@@ -479,8 +522,14 @@ describe('summarizeAcpSettingsPolicy', () => {
       permissionsAllowCount: 0,
       permissionsAskCount: 2,
       permissionsDenyCount: 1,
-      topLevelKeys: ['permissions', 'theme', 'toolPermission'],
     });
+  });
+
+  test('records a tool permission other than strict as null, never its value', () => {
+    expect(summarizeAcpSettingsPolicy({ toolPermission: 'always-proceed' }).toolPermission).toBe(
+      null,
+    );
+    expect(summarizeAcpSettingsPolicy({ toolPermission: 'STRICT' }).toolPermission).toBe(null);
   });
 
   test('summarizes anything that is not settings as empty', () => {
@@ -489,14 +538,12 @@ describe('summarizeAcpSettingsPolicy', () => {
       permissionsAllowCount: 0,
       permissionsAskCount: 0,
       permissionsDenyCount: 0,
-      topLevelKeys: [],
     };
     expect(summarizeAcpSettingsPolicy(null)).toEqual(empty);
     expect(summarizeAcpSettingsPolicy(['strict'])).toEqual(empty);
-    expect(summarizeAcpSettingsPolicy({ toolPermission: 1, permissions: { allow: 'x' } })).toEqual({
-      ...empty,
-      topLevelKeys: ['permissions', 'toolPermission'],
-    });
+    expect(summarizeAcpSettingsPolicy({ toolPermission: 1, permissions: { allow: 'x' } })).toEqual(
+      empty,
+    );
   });
 
   test('a secret in the settings never reaches the built, written or read receipt', () => {
@@ -516,10 +563,10 @@ describe('summarizeAcpSettingsPolicy', () => {
       qualifiedAt: '2026-12-15T00:00:00.000Z',
     });
     expect(JSON.stringify(receipt)).not.toContain(canary);
-    expect(receipt.settings.policy.topLevelKeys).toEqual([
-      'apiKey',
-      'nested',
-      'permissions',
+    expect(Object.keys(receipt.settings.policy).sort()).toEqual([
+      'permissionsAllowCount',
+      'permissionsAskCount',
+      'permissionsDenyCount',
       'toolPermission',
     ]);
     const path = join(root, 'state', AGY_ACP_RECEIPT_RELATIVE);
@@ -723,6 +770,17 @@ describe('the receipt file', () => {
         settings: {
           ...sampleReceipt().settings,
           policy: { ...sampleReceipt().settings.policy, apiKey: 'x' },
+        },
+      },
+      'receipt settings are malformed',
+    ],
+    [
+      'a policy summary that still carries top-level key names (ADV-A3b)',
+      {
+        ...sampleReceipt(),
+        settings: {
+          ...sampleReceipt().settings,
+          policy: { ...sampleReceipt().settings.policy, topLevelKeys: ['toolPermission'] },
         },
       },
       'receipt settings are malformed',
