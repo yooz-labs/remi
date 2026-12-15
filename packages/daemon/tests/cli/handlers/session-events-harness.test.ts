@@ -84,7 +84,11 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
     };
   }
 
-  function stopSessionWith(harness: SessionHandlerDeps['harness'], launch?: SessionLaunch) {
+  function stopSessionWith(
+    harness: SessionHandlerDeps['harness'],
+    launch?: SessionLaunch,
+    promptUp?: SessionHandlerDeps['promptUp'],
+  ) {
     const submitted: string[] = [];
     const pty = {
       id: generateId(),
@@ -113,6 +117,7 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
         projectsDir: path.join(tmpDir, 'claude-projects'),
       }),
       harness,
+      ...(promptUp !== undefined && { promptUp }),
       liveSessionsRegistry: new SessionRegistryFile(tmpDir),
       currentPort: () => 8765,
       untrackConnection: () => {},
@@ -162,6 +167,22 @@ describe('createSessionHandlers, driven by the harness (#1163)', () => {
     expect(ack.type).toBe('kill_session_response');
     expect(ack.success).toBe(true);
     expect(ack.requestId).toBe(REQ);
+  });
+
+  test('Stop never asks the screen-backed prompt check about a session without a terminal (A3a)', () => {
+    const launch = headlessLaunch();
+    const asked: UUID[] = [];
+    const { submitted } = stopSessionWith(claude, launch, (sid) => {
+      asked.push(sid);
+      return 'terminal';
+    });
+
+    expect(asked).toEqual([]);
+    expect(submitted).toEqual([]);
+    expect(launch.runtime.closeCalls).toBe(1);
+    const ack = sendCalls[0]?.message as { type: string; success: boolean };
+    expect(ack.type).toBe('kill_session_response');
+    expect(ack.success).toBe(true);
   });
 
   test("ClaudeHarness's exit input still types /exit through the same handler", () => {

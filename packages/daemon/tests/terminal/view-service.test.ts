@@ -4,12 +4,14 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createPing, encodeTerminalViewFrame, serialize } from '@remi/shared';
+import { MessageAPI } from '../../src/api/message-api.ts';
 import {
   InterprocessFileLockError,
   withInterprocessFileLockNonblocking,
 } from '../../src/storage/interprocess-file-lock.ts';
 import type { TerminalSendSlot } from '../../src/terminal/send-slot.ts';
 import { TerminalViewService } from '../../src/terminal/view-service.ts';
+import { headlessLaunch } from '../helpers/headless-launch.ts';
 import {
   type TerminalServiceFixture,
   terminalServiceFixture,
@@ -33,6 +35,52 @@ const views = (f: TerminalServiceFixture) =>
     JSON.parse(fs.readFileSync(join(f.files.home, 'terminal-view/reservations.json'), 'utf8'))
       .records as { kind: string }[]
   ).filter((row) => row.kind === 'view');
+
+test('a session without a terminal is refused before its capture context or runtime is read (A3a)', async () => {
+  const f = await fixture();
+  const peer = await f.client();
+  expect(f.service.isAvailable(peer.id)).toBe(true);
+  // The same id and attachment, now a launch with no terminal behind it.
+  f.registry.handlePTYExit(f.sessionId);
+  const launch = headlessLaunch(4242);
+  f.registry.registerSession(
+    f.sessionId,
+    f.files.work,
+    launch,
+    new MessageAPI({ sessionId: f.sessionId }),
+    true,
+  );
+  f.registry.attachConnection(f.sessionId, peer.id);
+  // Both terminal-dependent reads recorded; each still runs the real lookup.
+  const reads: string[] = [];
+  const contextFor = f.capture.contextFor.bind(f.capture);
+  f.capture.contextFor = (id) => {
+    reads.push('contextFor');
+    return contextFor(id);
+  };
+  const headless = new TerminalViewService({
+    identityStore: f.trust,
+    sessions: f.registry,
+    bindings: f.bindings,
+    capture: f.capture,
+    directAdapter: () => f.adapter,
+    runtimeFor: () => {
+      reads.push('runtimeFor');
+      return {};
+    },
+  });
+  try {
+    expect(headless.isAvailable(peer.id)).toBe(false);
+    headless.handle(peer.id, { kind: 'request', request: peer.open() });
+    await Bun.sleep(40);
+    expect(reads).toEqual([]);
+    expect(peer.frames.some((frame) => frame.type === 'session_terminal_opened')).toBe(false);
+    expect(launch.runtime.closeCalls).toBe(0);
+  } finally {
+    f.capture.contextFor = contextFor;
+    headless.close();
+  }
+});
 
 test('overdue actual maintenance preserves a new Open until its first native response', async () => {
   const f = await fixture();

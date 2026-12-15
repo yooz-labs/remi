@@ -1092,6 +1092,17 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       pendingHeldOutcome instanceof Promise ? await pendingHeldOutcome : pendingHeldOutcome;
     if (heldOutcome !== null) return heldOutcome;
 
+    // Everything below types into the terminal, behind checks that read its screen. A session
+    // without one (A3a) is refused here, before any of those reads and before the card is
+    // retired or consumed: the card is kept, nothing is typed. Held answers above still apply.
+    const terminal = session.terminal;
+    if (terminal === undefined) {
+      log(
+        `[Answer] refusing PTY submit for ${questionId.slice(0, 8)}: the session has no terminal`,
+      );
+      return 'stale';
+    }
+
     // Submit the answer to the PTY, where Claude's native prompt is waiting.
     // Only prompts no held hook stands behind reach this point: hook-less
     // prompts (sandbox, trust, agent-team dialogs) and the cards pushed by id
@@ -1300,15 +1311,6 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const refusal = screenRefusal(active, answer, ptyInput, screenOptions);
       if (refusal !== null) return refuseSubmit(refusal, ptyInput, screenOptions);
 
-      // A typed answer needs a terminal (A3a); refused before anything is queued, card kept.
-      const terminal = session.terminal;
-      if (terminal === undefined) {
-        log(
-          `[Answer] refusing PTY submit for ${questionId.slice(0, 8)}: the session has no terminal`,
-        );
-        preserveQuestion = true;
-        return 'stale';
-      }
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
       const submitted = applyAnswerCommit(() => terminal.submitInput(ptyInput), commit);

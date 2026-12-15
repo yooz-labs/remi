@@ -135,8 +135,11 @@ export class TerminalViewService {
 
   /** Caller holds the original grant lock; this does not acquire it recursively. */
   private actor(connection: Connection, sessionId: string, epoch: string | null): Authority | null {
-    const identity = connectionDeviceIdentityInsideLock(connection, epoch);
     const session = this.host.sessions.getSessionForConnection(connection.id);
+    // Narrowed first (A3a): a session without a terminal has no capture to resolve, so neither
+    // the capture context nor the producer runtime is read for it.
+    if (!session || session.sessionId !== sessionId || session.terminal === undefined) return null;
+    const identity = connectionDeviceIdentityInsideLock(connection, epoch);
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
     const runtime = this.host.runtimeFor(sessionId);
     const context = this.host.capture.contextFor(sessionId);
@@ -149,9 +152,6 @@ export class TerminalViewService {
       !connection.isConnected ||
       connection.connectionListenerTransport !== 'public-tls' ||
       this.direct(connection.id) !== connection ||
-      !session ||
-      session.sessionId !== sessionId ||
-      session.terminal === undefined ||
       !session.runtime.isRunning ||
       !attachment ||
       !runtime ||

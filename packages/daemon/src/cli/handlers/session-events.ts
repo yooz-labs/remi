@@ -219,7 +219,11 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       // highlighted option (usually "1. Yes"), approving whatever the prompt
       // asks. Nothing is typed then; the session is force-closed below, the
       // same path a failed /exit write takes.
-      const up = promptUp?.(sessionId) ?? null;
+      // The exit input is typed into the terminal; a session without one (A3a) is force-closed
+      // through its runtime, the same path a harness with no exit input takes. Read first, so the
+      // screen-backed prompt check is never asked about a session that has no screen.
+      const terminal = session.terminal;
+      const up = terminal === undefined ? null : (promptUp?.(sessionId) ?? null);
       const exitInput = harness.gracefulExitInput;
       let capturedBinding: string | null = null;
       let bindingReadable = true;
@@ -228,12 +232,11 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       } catch {
         bindingReadable = false;
       }
-      // The exit input is typed into the terminal; a session without one (A3a) is force-closed
-      // through its runtime, the same path a harness with no exit input takes.
-      const terminal = session.terminal;
       const forceClose =
-        up !== null || exitInput === null || !bindingReadable || terminal === undefined;
-      if (up !== null) {
+        terminal === undefined || up !== null || exitInput === null || !bindingReadable;
+      if (terminal === undefined) {
+        log(`[Stop] ${sessionName} has no terminal; forcing close`);
+      } else if (up !== null) {
         log(
           `[Stop] a prompt is up for ${sessionName} (${up}); not typing ${exitInput ?? 'an exit command'} into it, forcing close`,
         );
@@ -241,8 +244,6 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
         log(`[Stop] ${sessionName} has no graceful exit input; forcing close`);
       } else if (!bindingReadable) {
         log(`[Stop] ${sessionName}'s binding cannot be checked; forcing close`);
-      } else if (terminal === undefined) {
-        log(`[Stop] ${sessionName} has no terminal; forcing close`);
       } else {
         const runtime = session.runtime;
         terminal

@@ -193,6 +193,56 @@ describe('createInputHandlers', () => {
       expect(sessionRegistry.getQuestion(sessionId, QID)).not.toBeNull();
     });
 
+    test('a typed answer reads no screen and neither retires nor consumes the card', async () => {
+      const { sessionId } = headless();
+      const question = {
+        id: QID,
+        text: 'pick',
+        options: [
+          { value: '1', label: 'One', isRecommended: true, isYes: false, isNo: false },
+          { value: '2', label: 'Two', isRecommended: false, isYes: false, isNo: false },
+        ],
+        allowsFreeText: false,
+        isAnswered: false,
+      };
+      sessionRegistry.addQuestion(sessionId, question);
+      // Every terminal-dependent read, and the gate retirement that consumes the card, recorded.
+      const called: string[] = [];
+      const resolved: UUID[] = [];
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        isPromptCurrent: () => {
+          called.push('isPromptCurrent');
+          return true;
+        },
+        isPromptObservedOnPTY: () => {
+          called.push('isPromptObservedOnPTY');
+          return true;
+        },
+        observedPromptOptions: () => {
+          called.push('observedPromptOptions');
+          return question.options;
+        },
+        retireQuestion: () => called.push('retireQuestion'),
+        onQuestionResolved: (_sid, questionId) => resolved.push(questionId),
+      });
+
+      await handlers.onAnswer(CID, sessionId, QID, '1');
+      expect(called).toEqual([]);
+      expect(resolved).toEqual([]);
+      expect(sessionRegistry.getQuestion(sessionId, QID)).not.toBeNull();
+
+      const outcome = await handlers.guardedAnswer(sessionId, QID, '1', (effect) => ({
+        kind: 'committed',
+        value: effect(),
+      }));
+      expect(outcome).toBe('stale');
+      expect(called).toEqual([]);
+      expect(sessionRegistry.getQuestion(sessionId, QID)).not.toBeNull();
+    });
+
     test('a cancel clears the card and types no Esc', async () => {
       const { sessionId } = headless();
       sessionRegistry.addQuestion(sessionId, {
