@@ -208,7 +208,10 @@ public struct RemiBoardTile<Question: View>: View {
         return RemiBoardCardResize.trailingControlInset
     }
     private var canSend: Bool {
-        RemiBoardTileStateRules.canSend(draft: draft, isLive: session.isLive, state: sendState)
+        RemiBoardTileStateRules.canSend(
+            draft: draft, isLive: session.isLive, state: sendState,
+            acceptsTypedChat: session.acceptsTypedChat
+        )
     }
 
     /// Nil for a compact row, which is as tall as its line.
@@ -243,7 +246,9 @@ public struct RemiBoardTile<Question: View>: View {
             } else {
                 rowSummary
             }
-            if size.showsComposer { quickComposer }
+            if size.showsComposer {
+                if session.isLive, !session.acceptsTypedChat { readOnlyNotice } else { quickComposer }
+            }
         }
         .padding(RemiTheme.Spacing.s)
         .modifier(BoardTileSizing(
@@ -458,6 +463,19 @@ public struct RemiBoardTile<Question: View>: View {
             .font(RemiTheme.Typography.metadata)
             .foregroundStyle(.secondary)
         }
+    }
+
+    /// In place of the composer for a live session without a chat writer (#1881 P2): no text
+    /// field, so focus never lands on a disabled one.
+    private var readOnlyNotice: some View {
+        Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: "terminal")
+            .font(RemiTheme.Typography.metadata)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RemiTheme.Spacing.xs)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .background(.background.opacity(0.7), in: .rect(cornerRadius: RemiTheme.Radius.compact))
+            .padding(.trailing, cornerResizeTrailingInset)
     }
 
     private var quickComposer: some View {

@@ -40,6 +40,26 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// The session's visible configured profile (#1749); absent for the default, a hidden one, or
     /// a daemon without `session_profiles`.
     public var profile: SessionProfileRef?
+    /// Whether the session has a chat writer (#1881 P2): typed chat or a structured writer. A
+    /// static property of the session; `false` (an `agy` PTY session) means remote chat is refused
+    /// for its lifetime. Absent from an older daemon; read it through `acceptsChat`.
+    public var acceptsTypedChat: Bool?
+
+    /// Whether the app offers a composer for this session (#1881 P2). The daemon's
+    /// `acceptsTypedChat` decides. An older daemon omits it: Claude (or no harness) and Codex keep
+    /// their composer as before, and any other harness is read-only, because no harness but those
+    /// two had a chat writer before the field existed.
+    public var acceptsChat: Bool {
+        acceptsTypedChat ?? Self.legacyHarnessHasChatWriter(harness)
+    }
+
+    /// The fallback for a daemon that omits `acceptsTypedChat`.
+    public static func legacyHarnessHasChatWriter(_ harness: String?) -> Bool {
+        switch harness?.lowercased() {
+        case nil, "claude", "codex": true
+        default: false
+        }
+    }
 }
 
 /// `{ "type": "session_list_response", ... }`: the sessions a machine has.

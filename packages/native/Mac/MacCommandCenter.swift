@@ -169,7 +169,8 @@ struct MacCommandCenter: View {
     private func boardOrder(now: Date) -> (all: [RemiSessionSummary], visible: [RemiSessionSummary], held: [String: Int]) {
         // Only tiles on screen with a composer count: a draft left on a hidden or finished
         // tile must not freeze the board.
-        let composerKeys = Set(filtered.filter(\.isLive).map(RemiBoardOrder.key(for:)))
+        // Read-only live tiles (#1881 P2) have no text field, so focus never moves to one.
+        let composerKeys = Set(filtered.filter(\.hasComposer).map(RemiBoardOrder.key(for:)))
         let writing = RemiBoardOrder.isWriting(hasFocus: focus.map { composerKeys.contains($0) } ?? false, drafts: drafts, composerKeys: composerKeys)
         let held = writing ? RemiBoardOrder.held(from: shownOrder) : [:]
         let all = RemiBoardOrder.arrange(sessions, state: board, interactions: interactions, held: held, now: now)
@@ -206,7 +207,7 @@ struct MacCommandCenter: View {
         let ordering = boardOrder(now: now)
         let allKeys = ordering.all.map(RemiBoardOrder.key(for:))
         // The cursor goes only to a tile with a working composer.
-        let liveKeys = ordering.visible.filter(\.isLive).map(RemiBoardOrder.key(for:))
+        let liveKeys = ordering.visible.filter(\.hasComposer).map(RemiBoardOrder.key(for:))
         let frames = RemiBoardOrder.layout(
             sessions,
             state: board,

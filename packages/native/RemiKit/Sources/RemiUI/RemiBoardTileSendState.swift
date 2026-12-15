@@ -26,8 +26,12 @@ public enum RemiBoardTileStateRules {
     ///   - draft: The text currently in the tile's composer.
     ///   - isLive: Whether the session can accept a message.
     ///   - state: The tile's current transient send feedback.
-    static func canSend(draft: String, isLive: Bool, state: RemiBoardTileSendState) -> Bool {
+    ///   - acceptsTypedChat: Whether the session has a chat writer (#1881 P2).
+    static func canSend(
+        draft: String, isLive: Bool, state: RemiBoardTileSendState, acceptsTypedChat: Bool = true
+    ) -> Bool {
         isLive
+            && acceptsTypedChat
             && !state.isSending
             && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }

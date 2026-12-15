@@ -167,7 +167,7 @@ struct PhoneBoardScreen: View {
         let order = ordered.map(RemiBoardOrder.key(for:))
         // The cursor goes only to live tiles whose displayed size has a working composer.
         let liveOrder = ordered
-            .filter { $0.isLive && displayedSize(for: $0).showsComposer }
+            .filter { $0.hasComposer && displayedSize(for: $0).showsComposer }
             .map(RemiBoardOrder.key(for:))
         return ScrollViewReader { reader in
             boardScroll(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)
@@ -323,7 +323,8 @@ struct PhoneBoardScreen: View {
     /// The tiles on screen that have a working composer. A draft in a compact row must not freeze
     /// the order, while a draft in any visible composer still does.
     private var composerKeys: Set<String> {
-        Set(filtered.filter { $0.isLive && displayedSize(for: $0).showsComposer }.map(RemiBoardOrder.key(for:)))
+        // Read-only live tiles (#1881 P2) have no text field, so focus never moves to one.
+        Set(filtered.filter { $0.hasComposer && displayedSize(for: $0).showsComposer }.map(RemiBoardOrder.key(for:)))
     }
 
     private func arranged(now: Date) -> [RemiSessionSummary] {

@@ -714,7 +714,8 @@ struct PhoneLiveRootView: View {
                         sessionID: session.sessionId
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
-                        machineID: machine.id, sessionID: session.sessionId))
+                        machineID: machine.id, sessionID: session.sessionId)),
+                    acceptsTypedChat: session.acceptsChat
                 )
             }
         }
