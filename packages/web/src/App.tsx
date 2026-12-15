@@ -5,6 +5,7 @@
  */
 
 import { ChatView } from '@/components/chat';
+import { chatUnavailableReason } from '@/components/chat/ChatView';
 import { AppLayout } from '@/components/layout';
 import { ConnectModal, NewSessionModal, SessionList } from '@/components/session';
 import { SettingsPanel } from '@/components/settings';
@@ -697,6 +698,7 @@ function App() {
                     ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
                     ...(message.harness !== undefined && { harness: message.harness }),
                     ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
+                    ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
                     profile: message.profile,
                     profileDisplay,
                     // #662/#663: refresh on EVERY hello_ack, not just the
@@ -725,6 +727,7 @@ function App() {
               ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
               ...(message.harness !== undefined && { harness: message.harness }),
                     ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
+              ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
               profile: message.profile,
               profileDisplay,
               ...(message.attachState !== undefined && { attachState: message.attachState }),
@@ -1177,6 +1180,7 @@ function App() {
               ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),
               ...(ds.harness !== undefined && { harness: ds.harness }),
               ...(ds.harnessSessionId !== undefined && { harnessSessionId: ds.harnessSessionId }),
+              ...(ds.acceptsTypedChat !== undefined && { acceptsTypedChat: ds.acceptsTypedChat }),
             };
           })
           // Dedup: same session ID from daemon + transcript → keep daemon version.
@@ -1266,7 +1270,10 @@ function App() {
           }
           result.push(...discovered.map(session => {
             const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
-            return previous?.attachState ? { ...session, attachState: previous.attachState } : session;
+            // The ack's chat-writer flag (#1881 P2) survives a list entry that omits it (a relay row).
+            const kept = session.acceptsTypedChat === undefined && previous?.acceptsTypedChat !== undefined
+              ? { ...session, acceptsTypedChat: previous.acceptsTypedChat } : session;
+            return previous?.attachState ? { ...kept, attachState: previous.attachState } : kept;
           }));
           // Ensure the hello_ack session is always marked connected
           if (helloAckSessionId) {
@@ -3867,10 +3874,9 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
-      chatUnavailable={activeSession.harness === 'codex' && !activeConnection?.structuredChatEnabled &&
-        !activeConnection?.structuredChatSessions?.includes(activeSession.id)
-        ? 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.' : null}
-      onReconnectChat={activeSession.harness === 'codex' && activeConnection?.structuredChatNeedsReconnect
+      chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
+      onReconnectChat={activeSession.harness === 'codex' && activeSession.acceptsTypedChat !== false &&
+        activeConnection?.structuredChatNeedsReconnect
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}
       onAnswer={handleAnswer}
       onAuqAnswer={handleAuqAnswer}
