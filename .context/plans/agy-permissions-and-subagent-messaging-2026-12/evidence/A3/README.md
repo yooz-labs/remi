@@ -75,3 +75,10 @@ The first stopped at R1 because agy creates an empty `.gemini/config/projects/` 
 In the second, H3 was inconclusive: it denied the read, so the turn ended before agy could load hooks again; the script now allows the reads and counts an inconclusive H3 as a failure.
 The third matched this run.
 H2b failed in the second, the third and this run.
+
+## Provenance (A3b)
+
+This folder is the historical, blocked #1923 run, at commits `58a8ff9a` (script) and `8950cb4f` (evidence).
+It used the deprecated `REMI_A3_AGY_AUTH_FILE` setup, which copied an owner sign-in file into disposable homes; owner ruling Q2 (2026-12-15) prohibits that setup.
+Its blocked H2b result documents agy 1.5.31's per-prompt hook reload, which the owner accepted under Q1 as a brief time-of-check to time-of-use (TOCTOU) window.
+Fresh acceptance under Q2, against owner-provisioned signed-in homes only, lives in `evidence/A3b/`.
