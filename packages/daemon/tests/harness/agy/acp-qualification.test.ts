@@ -291,9 +291,9 @@ describe('the qualification receipt', () => {
       'settings allow permissions',
     ],
     [
-      'unparseable settings',
+      'unparsable settings',
       (h: string) => writeFileSync(join(h, AGY_SETTINGS_RELATIVE), '{"toolPermission":'),
-      'settings unparseable',
+      'settings unparsable',
     ],
     [
       'a new user-level hooks file',
@@ -578,7 +578,7 @@ describe('the receipt file', () => {
       'receipt environment keys are off the allowlist',
     ],
     [
-      'an unparseable qualifiedAt',
+      'an unparsable qualifiedAt',
       { ...sampleReceipt(), qualifiedAt: 'yesterday' },
       'receipt qualifiedAt is malformed',
     ],

@@ -371,7 +371,7 @@ export function verifyAcpReceipt(
   try {
     settings = JSON.parse(settingsBytes.toString('utf8'));
   } catch {
-    return { ok: false, reason: 'settings unparseable' };
+    return { ok: false, reason: 'settings unparsable' };
   }
   const policy = checkAcpSettingsPolicy(settings);
   if (policy) return { ok: false, reason: policy };
