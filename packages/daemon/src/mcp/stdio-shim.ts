@@ -189,6 +189,9 @@ export class McpShim {
     if (!isRequest) return; // notifications (initialized, cancelled) need no answer
     switch (method) {
       case 'initialize': {
+        // Claim the credential as soon as the harness starts this server, so no later process
+        // holding the same file can claim it first; a failure here is retried on the first call.
+        void this.hub().catch(() => undefined);
         const params = frame['params'] as Record<string, unknown> | undefined;
         const asked = params?.['protocolVersion'];
         this.respond(id, {
