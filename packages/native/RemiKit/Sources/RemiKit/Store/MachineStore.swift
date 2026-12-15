@@ -3765,6 +3765,7 @@ public final class MachineStore {
                 sessionId: acknowledgment.sessionId,
                 authorityKey: authority
             )
+            applyAckChatAcceptance(acknowledgment, machineIndex: index)
             if endpoint == parent {
                 routeDidConnect(endpoint, machineIndex: index)
                 machines[index].status = .connected
@@ -4285,12 +4286,29 @@ public final class MachineStore {
         routeBySession[key].flatMap { connections[$0] }
     }
 
+    /// Applies an admitted ack's `acceptsTypedChat` to the row of the session it names (#1881 P2).
+    /// The flag is static for a session's lifetime, so a reconnect's ack restores the composer state
+    /// before (or without) the list response that would otherwise carry it. A row not listed yet takes
+    /// the field from its own list entry.
+    private func applyAckChatAcceptance(_ acknowledgment: HelloAckMessage, machineIndex index: Int) {
+        guard let sessionID = acknowledgment.sessionId, let accepts = acknowledgment.acceptsTypedChat,
+              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }),
+              machines[index].sessions[row].acceptsTypedChat != accepts else { return }
+        machines[index].sessions[row].acceptsTypedChat = accepts
+    }
+
+    /// Merges a list response into the stored rows. An entry that omits `acceptsTypedChat` (a hub
+    /// listing a session another daemon hosts, or an older daemon) keeps the value a list entry or
+    /// ack already gave the same session (#1881 P2).
     private func mergeSessions(
         _ existing: [DiscoverableSession],
         with incoming: [DiscoverableSession]
     ) -> [DiscoverableSession] {
         var sessions = Dictionary(uniqueKeysWithValues: existing.map { ($0.sessionId, $0) })
-        for session in incoming {
+        for var session in incoming {
+            if session.acceptsTypedChat == nil {
+                session.acceptsTypedChat = sessions[session.sessionId]?.acceptsTypedChat
+            }
             sessions[session.sessionId] = session
         }
         return sessions.values.sorted { $0.projectPath < $1.projectPath }
