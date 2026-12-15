@@ -64,6 +64,20 @@ import { buildAgyPermissionCardContent, formatAgyAskQuestionCard } from './agy-t
 export const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_SETUP_TIMEOUT_MS = 60_000;
 const ANSWER_TEXT_MAX_BYTES = 4096;
+
+const UNCERTAIN_NOTICE =
+  'Antigravity chat is paused for this session: remi could not confirm what happened to the last input. Check the conversation; start a new session to chat again.';
+const POLICY_CHANGED_NOTICE =
+  'Antigravity chat is paused for this session: its qualified setup (binary, settings or user configuration) changed. Qualify it again, then start a new session.';
+export const ANSWER_REFUSED_BUSY =
+  'Antigravity is still finishing its turn; answer again in a moment.';
+export const ANSWER_REFUSED_HELD = "Answer Antigravity's permission card first.";
+export const ANSWER_REFUSED_HOOK =
+  'The workspace now has Antigravity hooks or plugins, so remi did not send this answer. Remove them, then answer again.';
+export const ANSWER_REFUSED_UNAVAILABLE =
+  'Antigravity is not taking answers in this session right now; nothing was sent.';
+export const ANSWER_REJECTED_DRIFT =
+  "Antigravity's qualified setup changed, so this permission was rejected, not approved.";
 const HISTORY_MAX = 2000;
 const CLOSED_MEMORY_MAX = 512;
 
@@ -227,6 +241,8 @@ export class AcpAgySession {
   private readonly questions = new Map<string, PendingQuestion>();
   private readonly questionIds = new Map<UUID, string>();
   private readonly questionArgs = new Map<string, Record<string, unknown>>();
+  /** Why the harness last refused or closed an answer, by card; read once. */
+  private readonly answerRefusals = new Map<UUID, string>();
   private readonly closedToolCalls = new Set<string>();
   private readonly closedQuestionIds = new Set<UUID>();
   private readonly history: TranscriptContentMessage[] = [];
@@ -364,10 +380,11 @@ export class AcpAgySession {
       }
       if (!this.transport.isUsable) throw new AcpSetupError('the Antigravity process ended');
       this.phase = 'ready';
-      this.setupCompleted = true;
       this.incarnationKey = `${this.transport.pid ?? 'x'}:${this.acpSessionId}:${generateId()}`;
       this.deps.onBound(this.acpSessionId);
       this.publishStatus('idle');
+      // Only now is the process's exit the session's end (a throw above is a setup failure).
+      this.setupCompleted = true;
     } catch (error) {
       this.phase = 'ended';
       await this.transport.close().catch(() => {});
@@ -429,14 +446,12 @@ export class AcpAgySession {
     }
   }
 
-  private fence(reason: string): void {
+  private fence(reason: string, notice: string = UNCERTAIN_NOTICE): void {
     if (this.fenceReason !== null) return;
     this.fenceReason = reason;
     this.deps.log(`[AgyAcp] the writer is fenced: ${reason}`);
     try {
-      this.deps.onSystemNotice(
-        'Antigravity chat is paused for this session: remi could not confirm what happened to the last input. Check the conversation; start a new session to chat again.',
-      );
+      this.deps.onSystemNotice(notice);
     } catch {
       // the notice is best effort
     }
@@ -488,7 +503,7 @@ export class AcpAgySession {
     if (this.acpSessionId === null || this.reservation !== null) return refuse('unavailable');
     const drift = this.deps.checkPolicy();
     if (drift !== null) {
-      this.fence(`the qualified policy changed: ${drift}`);
+      this.fence(`the qualified policy changed: ${drift}`, POLICY_CHANGED_NOTICE);
       return refuse('unavailable');
     }
     // Q1: the final workspace check, with no await between it and the write. agy reloads hooks
@@ -833,6 +848,12 @@ export class AcpAgySession {
     }
   }
 
+  /** Remember why this answer was refused (read once by the answer path), and refuse it. */
+  private refuseAnswer(questionId: UUID, message: string): 'refused' {
+    this.answerRefusals.set(questionId, message);
+    return 'refused';
+  }
+
   private answerQuestion(
     pending: PendingQuestion,
     answer: HeldAnswer,
@@ -873,13 +894,15 @@ export class AcpAgySession {
       if (
         this.questions.get(pending.toolCallId) !== pending ||
         pending.state !== 'open' ||
-        this.incarnation() === null ||
         this.incarnation() === null
       ) {
         return 'closed';
       }
       // Busy or a held permission: nothing written, the card stays for a later answer.
-      if (this.reservation !== null || this.holds.size > 0) return 'refused';
+      if (this.reservation !== null) {
+        return this.refuseAnswer(pending.questionId, ANSWER_REFUSED_BUSY);
+      }
+      if (this.holds.size > 0) return this.refuseAnswer(pending.questionId, ANSWER_REFUSED_HELD);
       const committed = applyAnswerCommit(() => {
         const start = this.writePrompt(answerText, 'answer', () => true);
         if (start.kind === 'sent') pending.state = 'answering';
@@ -890,7 +913,10 @@ export class AcpAgySession {
       // A writer refusal (a workspace hook, the policy drifted) wrote nothing; agy still waits,
       // so the card stays (a fenced writer is retired with the session at Stop).
       this.deps.log(`[AgyAcp] an answer was refused before any frame (${committed.value.code})`);
-      return 'refused';
+      return this.refuseAnswer(
+        pending.questionId,
+        committed.value.code === 'hook_present' ? ANSWER_REFUSED_HOOK : ANSWER_REFUSED_UNAVAILABLE,
+      );
     };
     const previous = this.reservation;
     if (previous === null) return write();
@@ -908,7 +934,13 @@ export class AcpAgySession {
         const pending = toolCallId === undefined ? undefined : this.questions.get(toolCallId);
         return pending?.state === 'open' ? { kind: 'current-prompt' } : { kind: 'closed' };
       },
+      answerRefusalMessage: (questionId) => {
+        const message = this.answerRefusals.get(questionId);
+        this.answerRefusals.delete(questionId);
+        return message;
+      },
       answerHeld: (questionId, answer, commit) => {
+        this.answerRefusals.delete(questionId);
         const hold = this.holds.get(questionId);
         if (hold !== undefined) return this.answerPermission(hold, answer, commit);
         const toolCallId = this.questionIds.get(questionId);
@@ -954,10 +986,14 @@ export class AcpAgySession {
     } else return 'refused';
     if (choice === 'allow') {
       const drift = this.fenceReason === null ? this.deps.checkPolicy() : null;
-      if (drift !== null) this.fence(`the qualified policy changed: ${drift}`);
+      if (drift !== null) {
+        this.fence(`the qualified policy changed: ${drift}`, POLICY_CHANGED_NOTICE);
+      }
       if (this.fenceReason !== null) {
-        // Never approve on a setup that is no longer the qualified one: reject instead.
-        this.settleHold(hold, 'reject', 'cancelled', 'harness');
+        // Never approve on a setup that is no longer the qualified one: reject instead. The
+        // answer path removes the card and reports it, once.
+        this.settleHold(hold, 'reject', null);
+        this.answerRefusals.set(hold.questionId, ANSWER_REJECTED_DRIFT);
         return 'closed';
       }
     }

@@ -21,7 +21,12 @@ import { join } from 'node:path';
 import type { Question, QuestionOption, TranscriptContentMessage, UUID } from '@remi/shared';
 
 import { buildAcpEnv } from '../../../src/harness/agy/acp-qualification.ts';
-import { AcpAgySession, type AcpSessionDeps } from '../../../src/harness/agy/acp-session.ts';
+import {
+  ANSWER_REFUSED_HOOK,
+  ANSWER_REJECTED_DRIFT,
+  AcpAgySession,
+  type AcpSessionDeps,
+} from '../../../src/harness/agy/acp-session.ts';
 import type { PromptSendStart } from '../../../src/harness/types.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'fake-agy-acp.ts');
@@ -406,6 +411,9 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     writeFileSync(join(workspace, '.agents', 'hooks.json'), '{}');
     const alpha = { kind: 'option' as const, option: option('Alpha', '1') };
     expect(await session.decisions.answerHeld(card.id, alpha, allow)).toBe('refused');
+    expect(session.decisions.answerRefusalMessage?.(card.id)).toBe(ANSWER_REFUSED_HOOK);
+    // Read once: a later generic refusal carries no stale reason.
+    expect(session.decisions.answerRefusalMessage?.(card.id)).toBeUndefined();
     expect(promptTexts()).toEqual(['ASK']);
     expect(hookFired()).toBe(false);
     expect(session.writer.readiness()).toBe('prompt_up');
@@ -435,6 +443,13 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     expect(existsSync(marker)).toBe(false);
     expect(session.isFenced).toBe(true);
     expect(session.writer.retired()).toBe(true);
+    // One broadcast only (the answer path's), with the honest reason; the notice names the cause.
+    expect(rec.resolved).toEqual([]);
+    expect(session.decisions.answerRefusalMessage?.((rec.cards[0] as Question).id)).toBe(
+      ANSWER_REJECTED_DRIFT,
+    );
+    expect(rec.notices).toHaveLength(1);
+    expect(rec.notices[0]).toContain('qualified setup');
   });
 
   test('cancel, an unknown option or a missing commit do not answer a question', async () => {

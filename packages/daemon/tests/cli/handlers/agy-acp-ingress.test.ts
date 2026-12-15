@@ -53,6 +53,7 @@ import {
   fileSha256,
   writeAcpReceipt,
 } from '../../../src/harness/agy/acp-qualification';
+import { ANSWER_REFUSED_HOOK } from '../../../src/harness/agy/acp-session';
 import { AgyAcpHarness } from '../../../src/harness/agy/agy';
 import { AgyLaunchRefusal } from '../../../src/harness/agy/agy-session';
 import type { RegisteredHarnessSession } from '../../../src/harness/types';
@@ -266,6 +267,7 @@ beforeAll(async () => {
     acpIngress: ingress,
     acceptsTypedChat: () => registered.acceptsTypedChat,
     retireQuestion: (_s, q) => registered.decisions.retireQuestion(q),
+    answerRefusalMessage: (_s, q) => registered.decisions.answerRefusalMessage?.(q),
     answerHeld: (_s, q, answer, commit) => registered.decisions.answerHeld(q, answer, commit),
     prepareAnswerCommit: (cid, sid, q) =>
       registered.decisions.requiresAnswerCommit?.(q) ? ingress.decisionCommit(cid, sid) : undefined,
@@ -319,6 +321,14 @@ describe('agy ACP daemon ingress (A3b)', () => {
     await ingress.submit(stranger, sessionId, 'from nowhere', routed);
     expect(sentFor(routed).map((m) => (m as { message?: string }).message)).toEqual([
       ACP_REFUSAL_MESSAGES.route,
+    ]);
+    expect(prompts().length).toBe(before);
+
+    // A signed direct connection asking about another session hears unavailable, not the route.
+    const elsewhere = generateId();
+    await ingress.submit(connectionId, generateId() as UUID, 'wrong session', elsewhere);
+    expect(sentFor(elsewhere).map((m) => (m as { message?: string }).message)).toEqual([
+      ACP_REFUSAL_MESSAGES.unavailable,
     ]);
     expect(prompts().length).toBe(before);
 
@@ -401,6 +411,32 @@ describe('agy ACP daemon ingress (A3b)', () => {
     await trust.addAuthorizedKey(devicePublicKey, 'new grant');
     expect(regranted?.(() => 'effect')).toEqual({ kind: 'refused' });
     expect(ingress.decisionCommit(connectionId, sessionId)).not.toBeNull();
+  });
+
+  test('an answer refused for a workspace hook tells the person why and keeps the card', async () => {
+    const asked = cards.length;
+    await chat('ASK');
+    await pollUntil(() => cards.length === asked + 1, 5000, 'question card');
+    const card = cards[asked] as { id: UUID };
+    const before = prompts().length;
+    mkdirSync(join(workspace, '.agents'));
+    writeFileSync(join(workspace, '.agents', 'hooks.json'), '{}');
+    const refusals: ProtocolMessage[] = [];
+    const replyStart = sent.length;
+    try {
+      await handlers.onAnswer(connectionId, sessionId, card.id, 'Alpha');
+      refusals.push(...sent.slice(replyStart));
+      expect(
+        refusals.map((m) => [(m as { code?: string }).code, (m as { message?: string }).message]),
+      ).toEqual([['STALE_ANSWER', ANSWER_REFUSED_HOOK]]);
+      expect(registry.getQuestion(sessionId, card.id)).not.toBeNull();
+      expect(prompts().length).toBe(before);
+    } finally {
+      rmSync(join(workspace, '.agents'), { recursive: true, force: true });
+    }
+    expect(await handlers.onAnswer(connectionId, sessionId, card.id, 'Beta')).toBe('delivered');
+    await pollUntil(() => registered.promptWriter?.readiness() === 'ready', 5000, 'answered');
+    expect(prompts().slice(before)).toEqual(['Beta']);
   });
 
   test('a workspace hook before the next send is refused with zero frames', async () => {

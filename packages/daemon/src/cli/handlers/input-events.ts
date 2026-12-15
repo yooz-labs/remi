@@ -87,6 +87,11 @@ export interface InputHandlerDeps {
     commit?: AnswerCommit,
   ) => HeldAnswerOutcome | Promise<HeldAnswerOutcome>;
   /** Undefined preserves older channels; null explicitly refuses a new async reply. */
+  /**
+   * A3b: why the harness itself refused or closed this answer (its decision channel's
+   * `answerRefusalMessage`), told to the person instead of a generic reason. Absent: none.
+   */
+  answerRefusalMessage?: (sessionId: UUID, questionId: UUID) => string | undefined;
   prepareAnswerCommit?: (
     connectionId: UUID,
     sessionId: UUID,
@@ -973,6 +978,10 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       }
       const closed = outcome === 'closed';
       const authorityRefused = outcome === 'authority-refused';
+      // A3b: the harness's own reason, when it refused or closed this answer itself.
+      const harnessRefusal = authorityRefused
+        ? undefined
+        : deps.answerRefusalMessage?.(session.sessionId, questionId);
       log(
         closed
           ? `[Answer] refusing ${questionId.slice(0, 8)}: its hold has ended, answer at the terminal; nothing typed`
@@ -988,15 +997,18 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         signal: 'STALE_ANSWER',
         callSite: 'input-events.handleAnswer:heldPrompt',
         detail: {
-          reason: closed
-            ? 'hold-closed'
-            : authorityRefused
-              ? 'authority-refused'
-              : active.terminalOnly === true
-                ? 'terminal-only'
-                : held.kind === 'ambiguous'
-                  ? 'ambiguous-option'
-                  : 'not-a-held-option',
+          reason:
+            harnessRefusal !== undefined
+              ? 'harness-refused'
+              : closed
+                ? 'hold-closed'
+                : authorityRefused
+                  ? 'authority-refused'
+                  : active.terminalOnly === true
+                    ? 'terminal-only'
+                    : held.kind === 'ambiguous'
+                      ? 'ambiguous-option'
+                      : 'not-a-held-option',
           source: active.source,
         },
       });
@@ -1014,19 +1026,21 @@ export function createInputHandlers(deps: InputHandlerDeps) {
           connectionId,
           createError(
             'STALE_ANSWER',
-            closed
-              ? 'This prompt is no longer waiting for the phone; answer it in the terminal'
-              : authorityRefused
-                ? 'This device or connection is no longer authorized to answer. Reconnect to this host.'
-                : active.terminalOnly === true
-                  ? TERMINAL_ONLY_MESSAGE
-                  : held.kind === 'ambiguous'
-                    ? named?.kind === 'ambiguous' && named.cause === 'value-label'
-                      ? AMBIGUOUS_VALUE_LABEL_MESSAGE
-                      : AMBIGUOUS_DISPLAY_LABEL_MESSAGE
-                    : selections !== undefined
-                      ? 'Answer every question: one choice, or your own text of up to 2000 characters, for each single-choice question, and at least one choice for each multiple-choice question'
-                      : 'This prompt takes one of its own options',
+            harnessRefusal !== undefined
+              ? harnessRefusal
+              : closed
+                ? 'This prompt is no longer waiting for the phone; answer it in the terminal'
+                : authorityRefused
+                  ? 'This device or connection is no longer authorized to answer. Reconnect to this host.'
+                  : active.terminalOnly === true
+                    ? TERMINAL_ONLY_MESSAGE
+                    : held.kind === 'ambiguous'
+                      ? named?.kind === 'ambiguous' && named.cause === 'value-label'
+                        ? AMBIGUOUS_VALUE_LABEL_MESSAGE
+                        : AMBIGUOUS_DISPLAY_LABEL_MESSAGE
+                      : selections !== undefined
+                        ? 'Answer every question: one choice, or your own text of up to 2000 characters, for each single-choice question, and at least one choice for each multiple-choice question'
+                        : 'This prompt takes one of its own options',
             {
               sessionId,
               // A refused answer leaves the card live, and a client drops the

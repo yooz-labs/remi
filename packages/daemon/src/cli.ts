@@ -2895,6 +2895,9 @@ const inputHandlers: InputHandlers = createInputHandlers({
   // prompt through its hook. One helper, shared with the tests, like
   // trackerScreenDeps below.
   ...gateAnswerDeps((sessionId) => harnessSessions.get(sessionId)?.decisions),
+  // A3b: a harness's own reason for refusing an answer (an ACP writer that is busy, say).
+  answerRefusalMessage: (sessionId, questionId) =>
+    harnessSessions.get(sessionId)?.decisions.answerRefusalMessage?.(questionId),
   prepareAnswerCommit: (connectionId, sessionId, questionId) =>
     harnessSessions.get(sessionId)?.decisions.requiresAnswerCommit?.(questionId)
       ? (structuredChatService?.decisionCommit(connectionId, sessionId) ??

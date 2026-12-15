@@ -109,6 +109,12 @@ export interface DecisionChannel {
   forceRelease(reason: string): { resolved: number };
   /** The rendered-screen reads, when the harness has a screen to read. */
   readonly screen?: DecisionScreen | undefined;
+  /**
+   * A3b: why the harness itself just refused or closed an answer to `questionId` (its writer was
+   * busy, a permission was held, the workspace gained a hook, the qualified setup changed), for
+   * the person; undefined when the answer was refused for a generic reason.
+   */
+  answerRefusalMessage?(questionId: UUID): string | undefined;
 }
 
 /**
