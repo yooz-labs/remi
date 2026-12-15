@@ -14,7 +14,7 @@
  * agy home; remi's secrets, `REMI_*` and `REMI_AGY_INSTANCE_ID` never reach it.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   constants,
   closeSync,
@@ -41,7 +41,6 @@ import {
   buildAcpEnv,
   checkAcpSettingsPolicy,
   checkAcpWorkspace,
-  fileSha256,
   readAcpReceipt,
   readUserConfig,
   validateOwnerAgyHome,
@@ -274,10 +273,13 @@ export function makeAcpPolicyCheck(receipt: AcpQualificationReceipt): () => stri
       }
       const settingsPath = join(receipt.home, AGY_SETTINGS_RELATIVE);
       if (lstatSync(settingsPath).isSymbolicLink()) return 'settings is a link';
+      // One read: the bytes parsed are the bytes hashed.
       const bytes = readFileSync(settingsPath);
       const policy = checkAcpSettingsPolicy(JSON.parse(bytes.toString('utf8')));
       if (policy !== null) return policy;
-      if (fileSha256(settingsPath) !== receipt.settings.sha256) return 'settings differ';
+      if (createHash('sha256').update(bytes).digest('hex') !== receipt.settings.sha256) {
+        return 'settings differ';
+      }
       const userConfig = readUserConfig(receipt.home);
       if ('refused' in userConfig) return String(userConfig.refused);
       const names = Object.keys(userConfig);

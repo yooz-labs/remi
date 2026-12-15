@@ -56,6 +56,10 @@ export const ACP_REFUSAL_MESSAGES: Readonly<Record<PromptWriterRefusal | 'route'
   route: 'Antigravity chat needs a signed, direct connection to this session; nothing was sent.',
 };
 
+/** What a sender hears when agy answered the prompt with an error. */
+export const ACP_REJECTED_MESSAGE =
+  'Antigravity answered this message with an error, so it is not confirmed; part of the turn may have run. Check the conversation before sending again.';
+
 export interface AcpIngressDeps {
   readonly identityStore: Pick<IdentityStore, 'withAuthorizationEpochNonblocking'>;
   readonly sessions: Pick<
@@ -172,6 +176,16 @@ export class AcpChatIngress {
     };
   }
 
+  /** Is this connection an eligible route at all (signed, direct, not proxied)? */
+  private eligibleRoute(connectionId: UUID): boolean {
+    const connection = this.deps.directConnection(connectionId);
+    return (
+      connection?.isConnected === true &&
+      !connection.structuredChatProxyAuthority &&
+      connectionDeviceKey(connection) !== null
+    );
+  }
+
   private capture(connectionId: UUID, sessionId: UUID): Authority | null {
     const connection = this.deps.directConnection(connectionId);
     const publicKey = connection ? connectionDeviceKey(connection) : null;
@@ -235,8 +249,11 @@ export class AcpChatIngress {
   ): Promise<void> {
     const original = this.capture(connectionId, sessionId);
     if (original === null) {
-      this.deps.log(`[AgyAcp] chat refused: no eligible authority (${content.length} chars)`);
-      this.refuse(connectionId, sessionId, messageId, 'route');
+      // A signed direct connection whose session or writer is not usable (still starting, fenced,
+      // ended, re-bound) is told so; only an ineligible route hears the route refusal.
+      const code = this.eligibleRoute(connectionId) ? 'unavailable' : 'route';
+      this.deps.log(`[AgyAcp] chat refused (${code}) before any frame (${content.length} chars)`);
+      this.refuse(connectionId, sessionId, messageId, code);
       return;
     }
     if (content.trim().length === 0 || Buffer.byteLength(content, 'utf8') > ACP_CHAT_MAX_BYTES) {
@@ -247,7 +264,9 @@ export class AcpChatIngress {
     if (key !== undefined) {
       const seen = this.remembered.get(key);
       if (seen !== undefined) {
-        // Never written twice. The same attachment hears the known acceptance again.
+        // Never written twice. The same attachment hears a known acceptance again; a repeat of
+        // a rejected, uncertain or still-running message, or one from another attachment, is
+        // dropped without a reply (its first send already has, or will get, its own).
         if (
           seen.attachment === original.attachment &&
           seen.settled?.kind === 'accepted' &&
@@ -271,8 +290,9 @@ export class AcpChatIngress {
       ? result.value
       : { kind: 'refused', code: 'unavailable' };
     if (start.kind === 'refused') {
+      // A lost hold (the attachment, grant or runtime changed since admission) is `unavailable`.
       this.deps.log(`[AgyAcp] chat refused (${start.code}), nothing written`);
-      this.refuse(connectionId, sessionId, messageId, result.held ? start.code : 'route');
+      this.refuse(connectionId, sessionId, messageId, start.code);
       return;
     }
     const remembered: Remembered | undefined =
@@ -282,10 +302,22 @@ export class AcpChatIngress {
     if (key !== undefined && remembered !== undefined) this.remember(key, remembered);
     const outcome = await start.settled;
     if (remembered !== undefined) remembered.settled = outcome;
-    if (outcome.kind === 'accepted' && messageId !== undefined) {
-      this.acknowledge(connectionId, sessionId, messageId);
-    } else if (outcome.kind !== 'accepted') {
-      this.deps.log(`[AgyAcp] chat ${outcome.kind}; not reported delivered`);
+    if (outcome.kind === 'accepted') {
+      if (messageId !== undefined) this.acknowledge(connectionId, sessionId, messageId);
+    } else if (outcome.kind === 'rejected') {
+      // agy answered with an error: say so, never "delivered" and never "not sent".
+      this.deps.log('[AgyAcp] chat rejected by agy; reported, not delivered');
+      this.deps.send(
+        connectionId,
+        createError(INPUT_NOT_DELIVERED_ERROR_CODE, ACP_REJECTED_MESSAGE, {
+          sessionId,
+          ...(messageId !== undefined && { messageId }),
+        }),
+      );
+    } else {
+      // Uncertain: nothing is said (the message stays unconfirmed); the session's own notice
+      // explains that chat is paused.
+      this.deps.log('[AgyAcp] chat uncertain; not reported delivered');
     }
   }
 

@@ -1571,8 +1571,11 @@ const harnessSessions: Map<UUID, RegisteredHarnessSession> = new Map();
 /** The session list's and hello_ack's `acceptsTypedChat` (#1881 P2): the static chat writer. */
 function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
   const session = harnessSessions.get(sessionId);
-  // A3b: an ACP writer takes chat only from signed connections, so not with authentication off.
-  if (session?.promptWriter !== undefined && !authEnabled) return false;
+  // A3b: an ACP writer takes chat only from signed connections, so not with authentication off,
+  // and never again once it is retired (fenced, or its session ended).
+  if (session?.promptWriter !== undefined && (!authEnabled || session.promptWriter.retired())) {
+    return false;
+  }
   return sessionHasChatWriter(session);
 }
 const usageRefreshClosers = new Map<UUID, () => void>();

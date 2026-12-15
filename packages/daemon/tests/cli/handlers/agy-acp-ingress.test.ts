@@ -38,7 +38,11 @@ import { WebSocketAdapter } from '../../../src/adapters/websocket-adapter';
 import { MessageAPI } from '../../../src/api/message-api';
 import { Authenticator } from '../../../src/auth/authenticator';
 import { IdentityStore } from '../../../src/auth/identity-store';
-import { AcpChatIngress } from '../../../src/cli/handlers/agy-acp-ingress';
+import {
+  ACP_REFUSAL_MESSAGES,
+  ACP_REJECTED_MESSAGE,
+  AcpChatIngress,
+} from '../../../src/cli/handlers/agy-acp-ingress';
 import { createInputHandlers } from '../../../src/cli/handlers/input-events';
 import { sessionHasChatWriter } from '../../../src/cli/handlers/session-list-entries';
 import { type AgyAcpOptions, checkAcpLaunch } from '../../../src/harness/agy/acp-launch';
@@ -308,6 +312,30 @@ describe('agy ACP daemon ingress (A3b)', () => {
     expect(sentFor(id).filter((m) => m.type === 'user_input_result')).toHaveLength(2);
   });
 
+  test('an ineligible route is refused with zero frames; agy errors are reported, never delivered', async () => {
+    const before = prompts().length;
+    const stranger = generateId();
+    const routed = generateId();
+    await ingress.submit(stranger, sessionId, 'from nowhere', routed);
+    expect(sentFor(routed).map((m) => (m as { message?: string }).message)).toEqual([
+      ACP_REFUSAL_MESSAGES.route,
+    ]);
+    expect(prompts().length).toBe(before);
+
+    const rejected = await chat('ERROR');
+    expect(
+      sentFor(rejected).map((m) => [
+        (m as { code?: string }).code,
+        (m as { message?: string }).message,
+      ]),
+    ).toEqual([['INPUT_NOT_DELIVERED', ACP_REJECTED_MESSAGE]]);
+    // A repeat of the rejected id is never written again, and gets no second reply.
+    await chat('ERROR', rejected);
+    expect(prompts().filter((p) => p === 'ERROR')).toHaveLength(1);
+    expect(sentFor(rejected)).toHaveLength(1);
+    expect(registered.promptWriter?.readiness()).toBe('ready');
+  });
+
   test('busy refuses with zero second frames; a bare Escape cancels, then a follow-up is delivered', async () => {
     const before = prompts().length;
     const slow = chat('SLOW');
@@ -396,7 +424,10 @@ describe('agy ACP daemon ingress (A3b)', () => {
     await registered.chat?.readHistory((m) => lines.push(`${m.role}:${m.content}`));
     expect(lines.slice(0, 2)).toEqual(['user:hello', 'assistant:ECHO: hello']);
     const pid = registered.runtime.childPid as number;
+    expect(registered.promptWriter?.retired()).toBe(false);
     await registered.runtime.close();
+    // A retired writer no longer advertises chat (cli.ts reads this for acceptsTypedChat).
+    expect(registered.promptWriter?.retired()).toBe(true);
     expect(registered.runtime.isRunning).toBe(false);
     expect(() => process.kill(pid, 0)).toThrow();
     // The process ended, so the session closed with it: nothing is left to write to.
