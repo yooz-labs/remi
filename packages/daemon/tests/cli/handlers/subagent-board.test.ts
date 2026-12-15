@@ -398,20 +398,35 @@ describe('remote takeover and hand-back', () => {
     expect(r.session.inbox?.isHumanActive).toBe(false);
   });
 
-  test('a repeated request id on the wire is acknowledged once and applied once', async () => {
+  test('a repeated request id on the wire reaches the service: joined once, a reused id refused', async () => {
     const r = await rig();
     const client = await r.connect();
     const id = generateId();
+    const results = () =>
+      client.seen.filter((m) => m.type === 'subagent_control_result' && m.requestId === id);
+    // Hold a write so the first control waits in the inbox while its repeat arrives.
+    const hold = r.holdWrites();
+    const write = r.send('w0', 'running');
+    await pollUntil(() => r.session.inbox?.pending === 1, 5000, 'write running');
     client.control('take_over', r.sessionId, id);
-    expect(await client.result(id)).toMatchObject({ outcome: 'applied', humanActive: true });
-    // The connection's own deduplication answers a repeat with its receipt only.
-    client.control('hand_back', r.sessionId, id);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(
-      client.seen.filter((m) => m.type === 'subagent_control_result' && m.requestId === id),
-    ).toHaveLength(1);
-    expect(r.session.inbox?.isHumanActive).toBe(true);
+    await pollUntil(() => r.session.inbox?.pending === 2, 5000, 'control queued');
+    client.control('take_over', r.sessionId, id);
+    hold.resolve();
+    await write;
+    // The identical repeat joined the first: two results, one effect.
+    await pollUntil(() => results().length === 2, 5000, 'both results');
+    expect(results()).toEqual([
+      expect.objectContaining({ outcome: 'applied', humanActive: true }),
+      expect.objectContaining({ outcome: 'applied', humanActive: true }),
+    ]);
     expect(r.states.filter((state) => state?.humanActive === true)).toHaveLength(1);
+
+    // The same id with another action is refused, not acknowledged with a receipt alone.
+    client.control('hand_back', r.sessionId, id);
+    await pollUntil(() => results().length === 3, 5000, 'the refusal');
+    expect(results()[2]).toMatchObject({ outcome: 'refused' });
+    expect((results()[2] as { humanActive?: boolean }).humanActive).toBeUndefined();
+    expect(r.session.inbox?.isHumanActive).toBe(true);
   });
 
   test('the host joins an identical request and refuses an id reused for another action', async () => {

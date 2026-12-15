@@ -429,8 +429,14 @@ export class Connection {
     // without depending on the client implementing pong replies correctly.
     this.missedPongs = 0;
 
-    // Check for duplicate
-    if (message.type !== 'native_answer' && this.messageTracker.checkAndMark(message.id)) {
+    // Check for duplicate. A `subagent_control_request` (M2) skips it: its id is the control's
+    // request id, and `SubagentControlService` owns repeats (it joins an identical request and
+    // refuses an id reused for another action), which a receipt-only answer here would bypass.
+    if (
+      message.type !== 'native_answer' &&
+      message.type !== 'subagent_control_request' &&
+      this.messageTracker.checkAndMark(message.id)
+    ) {
       if (message.type === 'answer') {
         void this.handleAnswer(message, true);
         return;
