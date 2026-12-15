@@ -40,6 +40,7 @@ import type { SessionRuntime, TerminalHandle } from '../../harness/types.ts';
 import type { ManagedSession, SessionBindingStore, SessionRegistry } from '../../session/index.ts';
 import { traceQuestionEvent } from '../../session/question-trace.ts';
 import { log, logError } from '../logger.ts';
+import type { AcpChatIngress } from './agy-acp-ingress.ts';
 import type { ChatAcceptanceTracker } from './chat-acceptance.ts';
 import type { PromptUp } from './prompt-up.ts';
 import { ResolvedAnswerCache, answerCacheKey } from './resolved-answer-cache.ts';
@@ -131,6 +132,11 @@ export interface InputHandlerDeps {
    * no confirmation is ever sent.
    */
   chatAcceptance?: Pick<ChatAcceptanceTracker, 'record' | 'sentTime'>;
+  /**
+   * A3b: a headless agy ACP session's chat goes through its idle-gated prompt writer, never a
+   * terminal; a bare Escape is its authorized cancel. Absent changes nothing.
+   */
+  acpIngress?: Pick<AcpChatIngress, 'handles' | 'submit' | 'cancel'> | undefined;
   /**
    * Cross-client question dismissal (#585, P7). Called after a question is
    * answered here so the daemon broadcasts `question_resolved` to every client and
@@ -621,6 +627,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     acceptsTypedChat,
     humanInput,
     chatAcceptance,
+    acpIngress,
     onQuestionResolved,
     isPromptCurrent,
     isPromptObservedOnPTY,
@@ -1604,6 +1611,14 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // Enter. Awaited (#795) so it queues onto the same per-session write
         // chain as submitInput() and a failure from a queued write is still
         // caught here.
+        // A3b: an ACP session has no terminal; a bare Escape is its authorized cancel.
+        if (session.terminal === undefined && acpIngress?.handles(session) === true) {
+          if (content !== ESC || !acpIngress.cancel(connectionId, session.sessionId)) {
+            log('[Input] raw input refused: an Antigravity ACP session takes only a cancel');
+            send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
+          }
+          return;
+        }
         // Raw keystrokes need a terminal (A3a); refused before any latch or write.
         if (session.terminal === undefined) {
           log('[PTY] raw write refused: the session has no terminal');
@@ -1655,6 +1670,12 @@ export function createInputHandlers(deps: InputHandlerDeps) {
           connectionId,
           createPromptWaitingError(session.sessionId, messageId, CHAT_NOT_ACCEPTED_MESSAGE),
         );
+        return;
+      }
+
+      // A3b: an ACP session's chat is a prompt through its one writer, before any terminal path.
+      if (acpIngress?.handles(session) === true) {
+        await acpIngress.submit(connectionId, session.sessionId, content, messageId);
         return;
       }
 

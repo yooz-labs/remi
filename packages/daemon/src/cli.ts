@@ -165,6 +165,7 @@ import { runReloadCommand } from './cli/cmd-reload.ts';
 import { runUnstickCommand } from './cli/cmd-unstick.ts';
 import { PID_FILE, PROFILE_REFUSED_EXIT_CODE, readPidFileLive } from './cli/daemon-manager.ts';
 import { DetachScanner } from './cli/detach-scanner.ts';
+import { AcpChatIngress } from './cli/handlers/agy-acp-ingress.ts';
 import { ChatAcceptanceTracker } from './cli/handlers/chat-acceptance.ts';
 import { createCompactEventHandlers } from './cli/handlers/compact-events.ts';
 import {
@@ -250,13 +251,14 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { AGY_ACP_RECEIPT_RELATIVE } from './harness/agy/acp-qualification.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
   agyResumeCommand,
 } from './harness/agy/agy-session.ts';
-import { AgyHarness } from './harness/agy/agy.ts';
+import { AgyAcpHarness, AgyHarness } from './harness/agy/agy.ts';
 import { validateClaudeRemoteArgs } from './harness/claude-args.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
@@ -272,7 +274,12 @@ import { shortThreadId } from './harness/codex/thread-id.ts';
 import { ClaudeHarness } from './harness/index.ts';
 import type { Harness } from './harness/index.ts';
 import { HarnessRegistry } from './harness/registry.ts';
-import type { RegisteredHarnessSession, TerminalHandle } from './harness/types.ts';
+import type {
+  HarnessSession,
+  HeadlessHarnessSession,
+  RegisteredHarnessSession,
+  TerminalHandle,
+} from './harness/types.ts';
 import { REMI_REGISTERED_HOOK_EVENTS } from './hooks/hook-types.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
@@ -356,7 +363,11 @@ import {
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import type { InboxWriter } from './session/session-inbox.ts';
-import { normalizeHarnessSession, pinnedLaunch } from './session/session-registry.ts';
+import {
+  normalizeHarnessSession,
+  normalizeHeadlessHarnessSession,
+  pinnedLaunch,
+} from './session/session-registry.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
 import type { TerminalIngress } from './terminal/ingress.ts';
@@ -1542,10 +1553,25 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // launch filled in separately; every session has an entry, a session with no
 // hook server just has nothing held. Each entry is the launch normalized once (A3a): its
 // `runtime` is the same instance the session registry holds, and its `terminal` the same PTY.
+/**
+ * A3b: the Antigravity backend, chosen once. `--backend` (before `--`) on a local launch; for a
+ * session the hub starts (a create request, a delegated launch), only the host's
+ * `[agy] hub_backend`. Absent both, the PTY backend.
+ */
+const agyBackend: 'pty' | 'acp' =
+  harnessId !== 'agy'
+    ? 'pty'
+    : (parsedArgs.agyBackend ??
+      (process.env['REMI_SPAWNED_CHILD'] === '1' || parsedArgs.internalDelegation
+        ? remiConfig.agy.hub_backend
+        : 'pty'));
 const harnessSessions: Map<UUID, RegisteredHarnessSession> = new Map();
 /** The session list's and hello_ack's `acceptsTypedChat` (#1881 P2): the static chat writer. */
 function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
-  return sessionHasChatWriter(harnessSessions.get(sessionId));
+  const session = harnessSessions.get(sessionId);
+  // A3b: an ACP writer takes chat only from signed connections, so not with authentication off.
+  if (session?.promptWriter !== undefined && !authEnabled) return false;
+  return sessionHasChatWriter(session);
 }
 const usageRefreshClosers = new Map<UUID, () => void>();
 function disposeUsageRefresh(sessionId: UUID): void {
@@ -1618,6 +1644,8 @@ const capabilitiesForConnection = (
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
+  // A3b: an agy ACP session reports agy's own settlement of each prompt a chat message sent.
+  ...(agyBackend === 'acp' && !serveMode && authEnabled ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
   // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
   ...(!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))
     ? [SESSION_COMPACTION_CAPABILITY]
@@ -2488,7 +2516,7 @@ async function createNewSession(
   reservedRows = 0,
   hostArgs?: readonly string[],
   observeOutput?: (text: string) => void,
-): Promise<TerminalHandle> {
+): Promise<TerminalHandle | undefined> {
   const runtime = securePushContexts.begin(sessionId);
   securePushRuntimes.set(sessionId, runtime);
   liveSessionsRegistry.setNotificationRuntime(sessionId, runtime.instance);
@@ -2558,13 +2586,19 @@ async function createNewSession(
       ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
       ...(observeOutput !== undefined && { observeOutput }),
     });
-    const session = normalizeHarnessSession(produced);
+    // A3b: a headless launch (agy ACP) keeps its own runtime and has no terminal.
+    const session =
+      produced.pty === undefined
+        ? normalizeHeadlessHarnessSession(produced as HeadlessHarnessSession)
+        : normalizeHarnessSession(produced as HarnessSession);
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
     startUsageRefreshTick(sessionId, session, runtime.instance);
     fileDownloadSessionHost?.bindSession(sessionId, session);
     try {
-      await terminalCaptureHost.prepare(sessionId, session.terminal);
+      if (session.terminal !== undefined) {
+        await terminalCaptureHost.prepare(sessionId, session.terminal);
+      }
     } catch {
       terminalViewService.current?.forgetSession(sessionId);
       terminalCaptureHost.retireSession(sessionId);
@@ -2811,7 +2845,35 @@ const chatAcceptance = new ChatAcceptanceTracker({
   },
 });
 
+// A3b: a qualified agy ACP session's chat goes through its prompt writer, signed direct
+// connections only, with the device's grant held through the frame write.
+const chatAcceptanceReceivable = (id: UUID): boolean => {
+  if (!capabilitiesForConnection(id).includes(CHAT_ACCEPTANCE_CAPABILITY)) return false;
+  return (
+    directConnectionFor(id)?.connectionClientCapabilities.includes(CHAT_ACCEPTANCE_CAPABILITY) ===
+    true
+  );
+};
+const acpChatIngress =
+  agyBackend === 'acp'
+    ? new AcpChatIngress({
+        identityStore: {
+          withAuthorizationEpochNonblocking: (publicKey, operation, migrate) =>
+            relayTrust.withAuthorizationEpochNonblocking(publicKey, operation, migrate),
+        },
+        sessions: sessionRegistry,
+        bindings: bindingStore,
+        harnessFor: (id) => harnessSessions.get(id),
+        directConnection: (id) => directConnectionFor(id),
+        send: sendToConnection,
+        canReceiveAcceptance: chatAcceptanceReceivable,
+        noteHuman: () => delegatedSession?.inbox?.noteHumanInput(),
+        log,
+      })
+    : undefined;
+
 const inputHandlers: InputHandlers = createInputHandlers({
+  acpIngress: acpChatIngress,
   sessionRegistry,
   bindingStore,
   send: sendToConnection,
@@ -2824,7 +2886,9 @@ const inputHandlers: InputHandlers = createInputHandlers({
   ...gateAnswerDeps((sessionId) => harnessSessions.get(sessionId)?.decisions),
   prepareAnswerCommit: (connectionId, sessionId, questionId) =>
     harnessSessions.get(sessionId)?.decisions.requiresAnswerCommit?.(questionId)
-      ? (structuredChatService?.decisionCommit(connectionId, sessionId) ?? null)
+      ? (structuredChatService?.decisionCommit(connectionId, sessionId) ??
+        acpChatIngress?.decisionCommit(connectionId, sessionId) ??
+        null)
       : undefined,
   // #1155: the chat guard reads the one "a prompt is up" signal Stop reads.
   ...promptUpWiring,
@@ -3303,7 +3367,7 @@ const codexHarness =
       })
     : undefined;
 const agyHarness =
-  harnessId === 'agy'
+  harnessId === 'agy' && agyBackend === 'pty'
     ? new AgyHarness({
         hooksDir: path.join(REMI_DIR, 'hooks'),
         sessionRegistry,
@@ -3337,7 +3401,33 @@ const agyHarness =
         log,
       })
     : undefined;
-const harness: Harness = codexHarness ?? agyHarness ?? claudeHarness;
+const agyAcpHarness =
+  harnessId === 'agy' && agyBackend === 'acp'
+    ? new AgyAcpHarness({
+        sessionRegistry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry,
+        currentPort: () => PORT,
+        cleanup,
+        turnEvents,
+        ...(profileMetadata && { profileMetadata }),
+        maxBulletLength: () => MAX_BULLET_LENGTH,
+        onQuestionResolved,
+        legacyWriters,
+        log,
+        acp: {
+          acpHome: remiConfig.agy.acp_home,
+          receiptPath: path.join(REMI_DIR, AGY_ACP_RECEIPT_RELATIVE),
+          ledgerPath: path.join(REMI_DIR, 'agy-acp', 'sessions.json'),
+          tmpRoot: path.join(REMI_DIR, 'agy-acp', 'tmp'),
+          everydayHome: os.homedir(),
+          env: () => launchEnvironment ?? process.env,
+          remiVersion: REMI_VERSION,
+        },
+      })
+    : undefined;
+const harness: Harness = codexHarness ?? agyAcpHarness ?? agyHarness ?? claudeHarness;
 
 /** What a remote requester is told when the older-daemon gate refuses a Codex session (G8): no pid, no file. */
 const LEGACY_WRITER_CLIENT_TEXT =
@@ -3519,6 +3609,28 @@ if (codexHarness) {
   await warnIfOlderRemiFound(olderRemiNotice);
 }
 let agyLaunchArgs: string[] = [];
+if (agyAcpHarness) {
+  // A3b: ACP runs without a terminal, so only as a daemon; every check before anything starts.
+  if (!cliDaemonMode) {
+    console.error(
+      'remi agy --backend acp runs without a terminal: add --daemon (or start it from the hub).',
+    );
+    process.exit(2);
+  }
+  const loose = looseArgs(parsedArgs);
+  if (loose.length > 0) {
+    console.error(
+      `remi agy --daemon takes its Antigravity arguments after \`--\`; not recognized: ${loose.join(' ')}`,
+    );
+    process.exit(2);
+  }
+  const preflight = agyAcpHarness.preflight(parsedArgs.explicitArgs, process.cwd());
+  if (!preflight.ok) {
+    console.error(preflight.message);
+    process.exit(preflight.exitCode);
+  }
+  agyLaunchArgs = [...parsedArgs.explicitArgs];
+}
 if (agyHarness) {
   const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
   if (loose.length > 0) {
@@ -5472,7 +5584,7 @@ if (cliDaemonMode) {
   // Create and start the primary PTY session
   let ptySession: PTYSession;
   try {
-    ptySession = await createNewSession(
+    const terminal = await createNewSession(
       sessionId,
       workingDirectory,
       ptyMessageFanout,
@@ -5480,6 +5592,9 @@ if (cliDaemonMode) {
       true, // pass-through mode
       reservedRows,
     );
+    // A wrapper always has a terminal; a headless backend is refused before it gets here.
+    if (terminal === undefined) throw new Error('the session has no terminal');
+    ptySession = terminal;
   } catch (err) {
     if (harnessId !== 'codex' && harnessId !== 'agy') throw err;
     // A Codex/Antigravity launch that fails after boot used to die as an unhandled rejection with its

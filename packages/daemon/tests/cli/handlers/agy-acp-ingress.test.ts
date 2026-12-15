@@ -1,0 +1,472 @@
+/**
+ * Card A3b: daemon ingress into an agy ACP session. Real signed WebSocket client, identity store,
+ * session registry, binding store, input handlers and `AgyAcpHarness`, launched through its real
+ * home, receipt and workspace checks. The "agy" binary is the ACP protocol fixture
+ * (`tests/harness/agy/fixtures/fake-agy-acp.ts`) behind a pinned wrapper; every assertion about
+ * what reached it reads the fixture's own frame log.
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  type ProtocolMessage,
+  type UUID,
+  createAuthResponse,
+  createHello,
+  createIdentity,
+  createPong,
+  deserialize,
+  fromBase64,
+  generateId,
+  serialize,
+  sign,
+  unlockIdentity,
+} from '@remi/shared';
+
+import { WebSocketAdapter } from '../../../src/adapters/websocket-adapter';
+import { MessageAPI } from '../../../src/api/message-api';
+import { Authenticator } from '../../../src/auth/authenticator';
+import { IdentityStore } from '../../../src/auth/identity-store';
+import { AcpChatIngress } from '../../../src/cli/handlers/agy-acp-ingress';
+import { createInputHandlers } from '../../../src/cli/handlers/input-events';
+import { sessionHasChatWriter } from '../../../src/cli/handlers/session-list-entries';
+import { type AgyAcpOptions, checkAcpLaunch } from '../../../src/harness/agy/acp-launch';
+import {
+  AGY_ACP_ARGS,
+  AGY_SETTINGS_RELATIVE,
+  buildAcpEnv,
+  fileSha256,
+  writeAcpReceipt,
+} from '../../../src/harness/agy/acp-qualification';
+import { AgyAcpHarness } from '../../../src/harness/agy/agy';
+import { AgyLaunchRefusal } from '../../../src/harness/agy/agy-session';
+import type { RegisteredHarnessSession } from '../../../src/harness/types';
+import { SessionBindingStore } from '../../../src/session/session-binding-store';
+import {
+  SessionRegistry,
+  normalizeHeadlessHarnessSession,
+} from '../../../src/session/session-registry';
+import { SessionRegistryFile } from '../../../src/session/session-registry-file';
+import { SessionStore } from '../../../src/session/session-store';
+import { findTestPort, pollUntil } from '../../integration/hub-test-utils';
+
+const FIXTURE = join(import.meta.dir, '..', '..', 'harness', 'agy', 'fixtures', 'fake-agy-acp.ts');
+const ESC = '\x1b';
+
+let root: string;
+let home: string;
+let workspace: string;
+let acp: AgyAcpOptions;
+let registry: SessionRegistry;
+let store: SessionStore;
+let bindings: SessionBindingStore;
+let trust: IdentityStore;
+let adapter: WebSocketAdapter;
+let socket: WebSocket;
+let connectionId: UUID;
+let sessionId: UUID;
+let registered: RegisteredHarnessSession;
+let ingress: AcpChatIngress;
+let handlers: ReturnType<typeof createInputHandlers>;
+let devicePublicKey: string;
+let deviceFingerprint: string;
+const sent: ProtocolMessage[] = [];
+const cards: { id: UUID; text: string }[] = [];
+
+function frames(): Record<string, unknown>[] {
+  const file = join(home, '.fake-agy', 'frames.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+function prompts(): string[] {
+  return frames()
+    .filter((f) => f['method'] === 'session/prompt')
+    .map((f) => (f['params'] as { prompt: { text: string }[] }).prompt.map((b) => b.text).join(''));
+}
+
+function sentFor(messageId: UUID): ProtocolMessage[] {
+  return sent.filter((m) => {
+    const record = m as unknown as Record<string, unknown>;
+    const details = record['details'] as Record<string, unknown> | undefined;
+    return record['messageId'] === messageId || details?.['messageId'] === messageId;
+  });
+}
+
+async function chat(content: string, messageId: UUID = generateId(), raw = false) {
+  await handlers.onUserInput(connectionId, sessionId, content, raw, undefined, messageId);
+  return messageId;
+}
+
+function makeAcpOptions(overrides: Partial<AgyAcpOptions> = {}): AgyAcpOptions {
+  return {
+    acpHome: home,
+    receiptPath: join(root, 'state', 'agy-acp', 'receipt.json'),
+    ledgerPath: join(root, 'state', 'agy-acp', 'sessions.json'),
+    tmpRoot: join(root, 'state', 'agy-acp', 'tmp'),
+    everydayHome: join(root, 'everyday'),
+    env: () => process.env,
+    ...overrides,
+  };
+}
+
+beforeAll(async () => {
+  root = realpathSync(mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'remi-a3b-ingress-')));
+  home = join(root, 'agy-home');
+  workspace = join(root, 'ws');
+  mkdirSync(join(root, 'everyday'));
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
+  chmodSync(home, 0o700);
+  writeFileSync(join(home, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"}\n');
+  mkdirSync(join(workspace, '.git'), { recursive: true });
+  mkdirSync(join(root, 'bin'));
+  const agy = join(root, 'bin', 'agy');
+  writeFileSync(agy, `#!/bin/sh\nexec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o700 });
+  acp = makeAcpOptions();
+  writeAcpReceipt(acp.receiptPath, {
+    schema: 1,
+    binary: { path: realpathSync(agy), sha256: fileSha256(agy), version: 'fixture' },
+    home,
+    settings: {
+      sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
+      json: { toolPermission: 'strict' },
+    },
+    userConfig: {},
+    args: [...AGY_ACP_ARGS],
+    envKeys: Object.keys(buildAcpEnv(process.env, home, '/t')).sort(),
+    qualifiedAt: new Date().toISOString(),
+  });
+
+  registry = new SessionRegistry();
+  store = new SessionStore(join(root, 'sessions.json'));
+  bindings = new SessionBindingStore(store);
+  trust = new IdentityStore(join(root, 'auth'));
+  sessionId = generateId();
+  const live = new SessionRegistryFile(join(root, 'live'));
+  mkdirSync(live.dirPath);
+  const api = new MessageAPI(
+    { sessionId },
+    {
+      onQuestion: (q) => {
+        registry.addQuestion(sessionId, q);
+        cards.push({ id: q.id, text: q.text });
+      },
+    },
+  );
+  const port = await findTestPort();
+  const harness = new AgyAcpHarness({
+    sessionRegistry: registry,
+    sessionStore: store,
+    bindingStore: bindings,
+    liveSessionsRegistry: live,
+    currentPort: () => port,
+    cleanup: async () => {},
+    exitProcess: () => {},
+    legacyWriters: () => [],
+    maxBulletLength: () => 0,
+    onQuestionResolved: () => {},
+    log: () => {},
+    acp,
+  });
+  const produced = harness.createSession({
+    sessionId,
+    workingDirectory: workspace,
+    extraArgs: [],
+    passThrough: false,
+    reservedRows: 0,
+    messageApi: api,
+    sendAndRecord: () => {},
+    sendMessage: () => {},
+  });
+  registered = normalizeHeadlessHarnessSession(produced);
+  registry.registerSession(sessionId, workspace, registered, api, true);
+  await registered.start();
+
+  await trust.generate();
+  const device = await createIdentity();
+  const unlocked = await unlockIdentity(device);
+  devicePublicKey = device.publicKey;
+  deviceFingerprint = device.fingerprint;
+  await trust.addAuthorizedKey(device.publicKey, 'a3b ingress');
+  const admitted = Promise.withResolvers<UUID>();
+  adapter = new WebSocketAdapter(
+    {
+      host: '127.0.0.1',
+      port,
+      authenticator: new Authenticator({ identity: await trust.unlock(), identityStore: trust }),
+    },
+    {
+      onConnect(id) {
+        registry.attachConnection(sessionId, id);
+        admitted.resolve(id);
+      },
+      onDisconnect(id) {
+        registry.detachConnection(id);
+      },
+    },
+  );
+  await adapter.start();
+  socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  socket.onmessage = async (event) => {
+    const message = deserialize(String(event.data));
+    if (message?.type === 'auth_challenge') {
+      socket.send(
+        serialize(
+          createAuthResponse(
+            device.publicKey,
+            await sign(unlocked.privateKey, fromBase64(message.challenge)),
+            device.fingerprint,
+          ),
+        ),
+      );
+    } else if (message?.type === 'auth_result') {
+      socket.send(serialize(createHello(generateId(), 'test')));
+    } else if (message?.type === 'ping') socket.send(serialize(createPong(message.id)));
+  };
+  connectionId = await admitted.promise;
+
+  ingress = new AcpChatIngress({
+    identityStore: trust,
+    sessions: registry,
+    bindings,
+    harnessFor: (id) => (id === sessionId ? registered : undefined),
+    directConnection: (id) => adapter.getDirectConnection(id),
+    send: (_id, message) => {
+      sent.push(message);
+      return true;
+    },
+    canReceiveAcceptance: () => true,
+    log: () => {},
+  });
+  handlers = createInputHandlers({
+    sessionRegistry: registry,
+    bindingStore: bindings,
+    send: (_id, message) => {
+      sent.push(message);
+      return true;
+    },
+    acpIngress: ingress,
+    acceptsTypedChat: () => registered.acceptsTypedChat,
+    retireQuestion: (_s, q) => registered.decisions.retireQuestion(q),
+    answerHeld: (_s, q, answer, commit) => registered.decisions.answerHeld(q, answer, commit),
+    prepareAnswerCommit: (cid, sid, q) =>
+      registered.decisions.requiresAnswerCommit?.(q) ? ingress.decisionCommit(cid, sid) : undefined,
+  });
+}, 30_000);
+
+afterAll(async () => {
+  socket?.close();
+  await adapter?.stop();
+  await registered?.runtime.close().catch(() => {});
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('agy ACP daemon ingress (A3b)', () => {
+  test('a qualified ACP session advertises chat; the binding is the ACP session id', () => {
+    expect(registered.acceptsTypedChat).toBe(true);
+    expect(registered.terminal).toBeUndefined();
+    expect(sessionHasChatWriter(registered)).toBe(true);
+    expect(registered.promptWriter?.readiness()).toBe('ready');
+    const identity = bindings.getIdentity(sessionId);
+    expect(identity?.harness).toBe('agy');
+    expect(identity?.harnessSessionId).toBeString();
+    const ledger = JSON.parse(readFileSync(acp.ledgerPath, 'utf8')) as { acpSessionId: string }[];
+    expect(ledger.map((e) => e.acpSessionId)).toEqual([
+      (identity?.harnessSessionId as string).toLowerCase(),
+    ]);
+  });
+
+  test('signed chat is one prompt per idle turn, accepted only after agy settled it', async () => {
+    const first = await chat('hello');
+    const second = await chat('again');
+    expect(prompts()).toEqual(['hello', 'again']);
+    for (const id of [first, second]) {
+      expect(sentFor(id).map((m) => `${m.type}:${(m as { outcome?: string }).outcome}`)).toEqual([
+        'user_input_result:accepted',
+      ]);
+    }
+  });
+
+  test('a duplicate message id is never written twice; the same attachment hears acceptance again', async () => {
+    const id = await chat('once');
+    await chat('once', id);
+    expect(prompts().filter((p) => p === 'once')).toHaveLength(1);
+    expect(sentFor(id).filter((m) => m.type === 'user_input_result')).toHaveLength(2);
+  });
+
+  test('busy refuses with zero second frames; a bare Escape cancels, then a follow-up is delivered', async () => {
+    const before = prompts().length;
+    const slow = chat('SLOW');
+    await pollUntil(() => prompts().slice(before).includes('SLOW'), 5000, 'the SLOW frame');
+    expect(registered.promptWriter?.readiness()).toBe('busy');
+    const refused = await chat('while busy');
+    expect(sentFor(refused).map((m) => (m as { code?: string }).code)).toEqual(['PROMPT_WAITING']);
+    expect(prompts().slice(before)).toEqual(['SLOW']);
+    await chat(ESC, generateId(), true);
+    await slow;
+    expect(frames().filter((f) => f['method'] === 'session/cancel')).toHaveLength(1);
+    const follow = await chat('after cancel');
+    expect(sentFor(follow).map((m) => m.type)).toEqual(['user_input_result']);
+    expect(prompts().slice(before)).toEqual(['SLOW', 'after cancel']);
+  });
+
+  test('raw keystrokes other than a cancel are refused; nothing reaches agy', async () => {
+    const before = frames().length;
+    const id = await chat('ls\r', generateId(), true);
+    expect(sentFor(id).map((m) => (m as { code?: string }).code)).toEqual(['INPUT_NOT_DELIVERED']);
+    expect(frames().length).toBe(before);
+  });
+
+  test('a pending question refuses chat; only the human card answer is written', async () => {
+    await chat('ASK');
+    await pollUntil(() => cards.length === 1, 5000, 'question card');
+    const card = cards[0] as { id: UUID };
+    const before = prompts().length;
+    const refused = await chat('not an answer');
+    expect(sentFor(refused).map((m) => (m as { code?: string }).code)).toEqual(['PROMPT_WAITING']);
+    expect(prompts().length).toBe(before);
+    const outcome = await handlers.onAnswer(connectionId, sessionId, card.id, 'Alpha');
+    expect(outcome).toBe('delivered');
+    await pollUntil(() => registered.promptWriter?.readiness() === 'ready', 5000, 'answered');
+    expect(prompts().slice(before)).toEqual(['Alpha']);
+    // A repeated answer cannot revive it.
+    await handlers.onAnswer(connectionId, sessionId, card.id, 'Beta');
+    expect(prompts().slice(before)).toEqual(['Alpha']);
+  });
+
+  test('a permission card answered No has zero effect; Yes has one', async () => {
+    const denied = join(root, 'deny-marker');
+    const allowed = join(root, 'allow-marker');
+    const deniedTurn = chat(`PERM ${denied}`);
+    await pollUntil(() => cards.length === 2, 5000, 'permission card');
+    await handlers.onAnswer(connectionId, sessionId, (cards[1] as { id: UUID }).id, 'No');
+    await deniedTurn;
+    expect(existsSync(denied)).toBe(false);
+    const allowedTurn = chat(`PERM ${allowed}`);
+    await pollUntil(() => cards.length === 3, 5000, 'permission card');
+    await handlers.onAnswer(connectionId, sessionId, (cards[2] as { id: UUID }).id, 'Yes');
+    await allowedTurn;
+    expect(existsSync(allowed)).toBe(true);
+  });
+
+  test('stale authority: a commit captured before a re-attach or a new grant is refused', async () => {
+    const detached = ingress.decisionCommit(connectionId, sessionId);
+    registry.detachConnection(connectionId);
+    registry.attachConnection(sessionId, connectionId);
+    expect(detached?.(() => 'effect')).toEqual({ kind: 'refused' });
+    const regranted = ingress.decisionCommit(connectionId, sessionId);
+    trust.removeAuthorizedKey(deviceFingerprint);
+    await trust.addAuthorizedKey(devicePublicKey, 'new grant');
+    expect(regranted?.(() => 'effect')).toEqual({ kind: 'refused' });
+    expect(ingress.decisionCommit(connectionId, sessionId)).not.toBeNull();
+  });
+
+  test('a workspace hook before the next send is refused with zero frames', async () => {
+    const before = prompts().length;
+    mkdirSync(join(workspace, '.agents'));
+    writeFileSync(join(workspace, '.agents', 'hooks.json'), '{}');
+    try {
+      const id = await chat('with a hook present');
+      expect(sentFor(id).map((m) => (m as { code?: string }).code)).toEqual([
+        'INPUT_NOT_DELIVERED',
+      ]);
+      expect(prompts().length).toBe(before);
+      expect(existsSync(join(home, '.fake-agy', 'hook-fired'))).toBe(false);
+    } finally {
+      rmSync(join(workspace, '.agents'), { recursive: true, force: true });
+    }
+  });
+
+  test('history is the session’s own, and Stop ends the process with no leaked worker', async () => {
+    const lines: string[] = [];
+    await registered.chat?.readHistory((m) => lines.push(`${m.role}:${m.content}`));
+    expect(lines.slice(0, 2)).toEqual(['user:hello', 'assistant:ECHO: hello']);
+    const pid = registered.runtime.childPid as number;
+    await registered.runtime.close();
+    expect(registered.runtime.isRunning).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+    // The process ended, so the session closed with it: nothing is left to write to.
+    expect(registry.getSession(sessionId)).toBeUndefined();
+    const id = await chat('after stop');
+    expect(sentFor(id).map((m) => (m as { code?: string }).code)).toEqual(['SESSION_NOT_FOUND']);
+    expect(prompts()).not.toContain('after stop');
+  });
+});
+
+describe('agy ACP launch checks (A3b)', () => {
+  test('missing, everyday, drifted or unqualified setups refuse before any process', () => {
+    expect(checkAcpLaunch(makeAcpOptions({ acpHome: undefined }), [], workspace)).toMatchObject({
+      ok: false,
+      exitCode: 2,
+    });
+    expect(checkAcpLaunch(makeAcpOptions({ everydayHome: home }), [], workspace)).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('everyday home'),
+    });
+    expect(
+      checkAcpLaunch(makeAcpOptions({ receiptPath: join(root, 'missing.json') }), [], workspace),
+    ).toMatchObject({ ok: false, message: expect.stringContaining('receipt') });
+    expect(checkAcpLaunch(acp, ['--model', 'x'], workspace)).toMatchObject({
+      ok: false,
+      exitCode: 2,
+    });
+    expect(checkAcpLaunch(acp, ['-r', generateId()], workspace)).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('not an Antigravity ACP session remi started'),
+    });
+    const settings = join(home, AGY_SETTINGS_RELATIVE);
+    const original = readFileSync(settings);
+    writeFileSync(settings, '{"toolPermission":"always-proceed"}\n');
+    try {
+      expect(checkAcpLaunch(acp, [], workspace)).toMatchObject({
+        ok: false,
+        message: expect.stringContaining('not strict'),
+      });
+    } finally {
+      writeFileSync(settings, original);
+    }
+    expect(checkAcpLaunch(acp, [], workspace)).toMatchObject({ ok: true });
+  });
+
+  test('a terminal launch is refused: ACP runs only headless', () => {
+    const harness = new AgyAcpHarness({
+      sessionRegistry: registry,
+      sessionStore: store,
+      bindingStore: bindings,
+      liveSessionsRegistry: new SessionRegistryFile(join(root, 'live')),
+      currentPort: () => 1,
+      cleanup: async () => {},
+      legacyWriters: () => [],
+      maxBulletLength: () => 0,
+      onQuestionResolved: () => {},
+      log: () => {},
+      acp,
+    });
+    expect(() =>
+      harness.createSession({
+        sessionId: generateId(),
+        workingDirectory: workspace,
+        extraArgs: [],
+        passThrough: true,
+        reservedRows: 0,
+        messageApi: new MessageAPI({ sessionId: generateId() }),
+        sendAndRecord: () => {},
+        sendMessage: () => {},
+      }),
+    ).toThrow(AgyLaunchRefusal);
+  });
+});
