@@ -1,0 +1,1043 @@
+/**
+ * One Antigravity ACP session (Card A3b): the `agy acp --stdio --process-per-session` process,
+ * its bound ACP session, and the three things remi asks of it, all through one state machine:
+ *
+ * - `writer` (`HarnessPromptWriter`): the single, strictly idle-gated `session/prompt` writer.
+ *   Human chat, a delegating parent's message and a question's answer all pass through
+ *   `reserve`, which checks readiness, the caller's authority guard, the qualified policy and the
+ *   workspace (Q1) and writes the frame in one synchronous step. The reservation is held until
+ *   agy settles that exact request id. agy 1.5.31 disrupts a running turn when a second prompt
+ *   arrives (S1), so a second prompt is never written while one is outstanding.
+ * - `decisions` (`DecisionChannel`): `session/request_permission` holds, answered only by a
+ *   human with the request's own `allow_once` / `reject_once` option ids, and `ask_question`
+ *   cards. agy reports `ask_question` as a `pending` tool call, ends the turn, and takes the next
+ *   `session/prompt` as the answer (S1), so a pending question refuses every normal prompt
+ *   (`prompt_up`) and only the card's human answer is written, after the previous prompt
+ *   settled.
+ * - `chat` (`HarnessChat`): the session's semantic history, from `session/load`'s replay and the
+ *   live turns. A replayed update never creates a card, a status change or an effect.
+ *
+ * Uncertainty is never retried. A prompt whose response is lost (timeout, process loss, a broken
+ * link) fences the writer for the rest of this runtime; only a new launch, verified again,
+ * writes again.
+ *
+ * Nothing here imports the daemon's handlers; `cli.ts` passes in what it needs. This file must
+ * not import `hooks/`, `auto-approve/` or `transcript/` (harness-boundary.test.ts).
+ */
+
+import { boundedEscape, createTranscriptContent, generateId, now } from '@remi/shared';
+import type {
+  AgentStatus,
+  Message,
+  Question,
+  QuestionOption,
+  ResolvedBy,
+  TranscriptContentMessage,
+  UUID,
+} from '@remi/shared';
+
+import { MessageAPI } from '../../api/message-api.ts';
+import type { SessionRegistry } from '../../session/session-registry.ts';
+import {
+  type AnswerCommit,
+  type AnswerValidity,
+  type HeldAnswer,
+  type HeldAnswerOutcome,
+  applyAnswerCommit,
+} from '../decision.ts';
+import type {
+  DecisionChannel,
+  HarnessChat,
+  HarnessPromptWriter,
+  PromptSendOutcome,
+  PromptSendStart,
+  PromptWriterReadiness,
+  PromptWriterRefusal,
+  PromptWriterSource,
+  SessionRuntime,
+} from '../types.ts';
+import { type AcpWorkspaceCheck, checkAcpWorkspace } from './acp-qualification.ts';
+import { type AcpId, type AcpResponse, AcpTransport } from './acp-transport.ts';
+import { buildAgyPermissionCardContent, formatAgyAskQuestionCard } from './agy-tool-summary.ts';
+
+/** The ACP protocol version remi speaks and agy 1.5.31 answered (S1). */
+export const ACP_PROTOCOL_VERSION = 1;
+const DEFAULT_SETUP_TIMEOUT_MS = 60_000;
+/** A turn longer than this is treated as lost: uncertain, and the writer is fenced. */
+const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
+const ANSWER_TEXT_MAX_BYTES = 4096;
+const HISTORY_MAX = 2000;
+const CLOSED_MEMORY_MAX = 512;
+
+/** One MCP server for `session/new` / `session/load` (ACP `McpServerStdio`). */
+export interface AcpMcpServer {
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: readonly { readonly name: string; readonly value: string }[];
+}
+
+export interface AcpLaunchSpec {
+  /** The pinned agy binary (the receipt's real path). */
+  readonly command: string;
+  readonly args: readonly string[];
+  /** The complete child environment. */
+  readonly env: Readonly<Record<string, string>>;
+}
+
+export interface AcpSessionDeps {
+  readonly sessionId: UUID;
+  readonly launch: AcpLaunchSpec;
+  /** The working directory as given; the guard walks it and its canonical form (Q1). */
+  readonly workingDirectory: string;
+  /** An ACP session id to `session/load`, already matched to this workspace and policy. */
+  readonly loadSessionId: string | null;
+  /** The MCP servers to enroll (M1's shim for a qualified parent; none otherwise). */
+  readonly mcpServers: readonly AcpMcpServer[];
+  /** The qualified policy, re-read; a reason when it drifted (the writer is then fenced). */
+  readonly checkPolicy: () => string | null;
+  readonly checkWorkspace?: (cwd: string) => AcpWorkspaceCheck;
+  readonly sessionRegistry: Pick<SessionRegistry, 'getQuestion' | 'removeQuestion'>;
+  readonly present: (
+    question: Question,
+    opts: { readonly held: boolean; readonly answerPath: 'structured' | 'none' },
+  ) => void;
+  readonly onQuestionResolved: (
+    sessionId: UUID,
+    questionId: UUID,
+    reason: 'answered' | 'cancelled',
+    resolvedBy?: ResolvedBy,
+  ) => void;
+  readonly onStatus: (status: AgentStatus) => void;
+  /** A live transcript message (never called for replayed history). */
+  readonly emitTranscript: (message: TranscriptContentMessage) => void;
+  readonly onSystemNotice: (text: string) => void;
+  /** The ACP session id once agy returned it (or the loaded one). */
+  readonly onBound: (acpSessionId: string) => void;
+  /** The process ended; called once. */
+  readonly onExit: (code: number | null) => void;
+  /** A prompt settled with a stop reason (a finished turn). */
+  readonly onTurnEnd?: (turn: {
+    readonly stopReason: string;
+    readonly lastAssistantMessage: string | undefined;
+  }) => void;
+  /** A prompt's response was lost or agy answered it with an error. */
+  readonly onTurnFailed?: (reason: string) => void;
+  readonly log: (message: string) => void;
+  readonly onFrame?: (direction: 'c2s' | 's2c', frame: unknown) => void;
+  readonly setupTimeoutMs?: number;
+  readonly promptTimeoutMs?: number;
+  readonly maxBulletLength?: number;
+  readonly clientVersion?: string;
+}
+
+/** Why setup refused or failed; the launch reports it and nothing else runs. */
+export class AcpSetupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AcpSetupError';
+  }
+}
+
+type Phase = 'new' | 'starting' | 'ready' | 'ended';
+
+interface Reservation {
+  readonly id: AcpId;
+  readonly source: PromptWriterSource | 'answer';
+  readonly settled: Promise<PromptSendOutcome>;
+}
+
+interface PermissionHold {
+  readonly questionId: UUID;
+  readonly requestId: AcpId;
+  readonly allowOptionId: string;
+  readonly rejectOptionId: string;
+  readonly toolCallId: string;
+  settled: boolean;
+}
+
+interface PendingQuestion {
+  readonly questionId: UUID;
+  readonly toolCallId: string;
+  readonly options: readonly QuestionOption[];
+  /** `answering` once its answer prompt was written; `uncertain` once that outcome was lost. */
+  state: 'open' | 'answering' | 'uncertain';
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** The questions array of an `ask_question` tool call, from `rawInput` or `args`. */
+function askQuestionArgs(update: Record<string, unknown>): Record<string, unknown> | null {
+  for (const key of ['rawInput', 'args']) {
+    const value = update[key];
+    if (isRecord(value) && Array.isArray(value['questions'])) return value;
+  }
+  return null;
+}
+
+function isAskQuestion(update: Record<string, unknown>): boolean {
+  return update['name'] === 'ask_question' && askQuestionArgs(update) !== null;
+}
+
+/** The options of a single single-select question, or none (free text only). */
+function askQuestionOptions(args: Record<string, unknown>): QuestionOption[] {
+  const questions = args['questions'];
+  if (!Array.isArray(questions) || questions.length !== 1) return [];
+  const only = questions[0];
+  if (!isRecord(only) || only['is_multi_select'] === true) return [];
+  const options = only['options'];
+  if (!Array.isArray(options)) return [];
+  const labels = options
+    .filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+    .slice(0, 12);
+  return labels.map((label, i) => ({
+    label: boundedEscape(label, 200),
+    value: String(i + 1),
+    isRecommended: false,
+    isYes: false,
+    isNo: false,
+  }));
+}
+
+/** A human's answer text is one bounded line with no control characters but newlines. */
+function answerTextRefusal(text: string): boolean {
+  if (text.trim().length === 0) return true;
+  if (Buffer.byteLength(text, 'utf8') > ANSWER_TEXT_MAX_BYTES) return true;
+  return /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(text);
+}
+
+export class AcpAgySession {
+  readonly runtime: SessionRuntime;
+  readonly writer: HarnessPromptWriter;
+  readonly decisions: DecisionChannel;
+  readonly chat: HarnessChat;
+
+  private readonly transport: AcpTransport;
+  private readonly structurer: MessageAPI;
+  private readonly checkWorkspace: (cwd: string) => AcpWorkspaceCheck;
+  private phase: Phase = 'new';
+  private acpSessionId: string | null = null;
+  /** Set once an outcome was lost or the policy drifted: nothing is written again. */
+  private fenceReason: string | null = null;
+  private reservation: Reservation | null = null;
+  private readonly holds = new Map<UUID, PermissionHold>();
+  private readonly questions = new Map<string, PendingQuestion>();
+  private readonly questionIds = new Map<UUID, string>();
+  private readonly closedToolCalls = new Set<string>();
+  private readonly closedQuestionIds = new Set<UUID>();
+  private readonly history: TranscriptContentMessage[] = [];
+  private loading = false;
+  /** An `ask_question` the replay left pending: the load is refused. */
+  private replayedPendingQuestion = false;
+  private readonly pendingReplayQuestions = new Set<string>();
+  private assistantBuffer = '';
+  private lastAssistant: string | undefined;
+  private incarnationKey: string;
+  private exitReported = false;
+  private reportedStatus: AgentStatus | null = null;
+
+  constructor(private readonly deps: AcpSessionDeps) {
+    this.incarnationKey = generateId();
+    this.checkWorkspace = deps.checkWorkspace ?? checkAcpWorkspace;
+    this.structurer = new MessageAPI({
+      sessionId: deps.sessionId,
+      ...(deps.maxBulletLength !== undefined ? { maxBulletLength: deps.maxBulletLength } : {}),
+    });
+    this.transport = new AcpTransport({
+      command: deps.launch.command,
+      args: deps.launch.args,
+      cwd: deps.workingDirectory,
+      env: deps.launch.env,
+      events: {
+        onNotification: (method, params) => this.onNotification(method, params),
+        onRequest: (id, method, params) => this.onRequest(id, method, params),
+        onFault: (reason) => this.fence(`the link failed: ${reason}`),
+        onExit: (code) => this.onProcessExit(code),
+        ...(deps.onFrame !== undefined && { onFrame: deps.onFrame }),
+      },
+    });
+    const transport = this.transport;
+    this.runtime = {
+      get isRunning() {
+        return transport.isRunning;
+      },
+      get childPid() {
+        return transport.pid;
+      },
+      close: () => this.close(),
+    };
+    this.writer = {
+      incarnation: () => this.incarnation(),
+      readiness: () => this.readiness(),
+      send: (text, source, guard) => this.reserve(text, source, guard),
+      cancel: () => this.cancel(),
+    };
+    this.decisions = this.buildDecisions();
+    this.chat = { readHistory: async (emit) => this.readHistory(emit) };
+  }
+
+  /** The bound ACP session id, once known. */
+  get boundSessionId(): string | null {
+    return this.acpSessionId;
+  }
+
+  get isFenced(): boolean {
+    return this.fenceReason !== null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Lifecycle
+
+  /**
+   * Spawn agy, check the protocol, then check the workspace and create or load the session.
+   * Rejects (after ending the process) when any step refuses; nothing is retried.
+   */
+  async start(): Promise<void> {
+    if (this.phase !== 'new') throw new AcpSetupError('the ACP session was already started');
+    this.phase = 'starting';
+    this.publishStatus('starting');
+    try {
+      this.transport.start();
+      const setupMs = this.deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS;
+      const init = await this.transport.request(
+        'initialize',
+        {
+          protocolVersion: ACP_PROTOCOL_VERSION,
+          clientCapabilities: {},
+          clientInfo: { name: 'remi', version: this.deps.clientVersion ?? '0' },
+        },
+        setupMs,
+      ).response;
+      const initResult = this.expectResult(init, 'initialize');
+      if (!isRecord(initResult) || initResult['protocolVersion'] !== ACP_PROTOCOL_VERSION) {
+        throw new AcpSetupError('Antigravity did not agree to ACP protocol version 1');
+      }
+      const loadId = this.deps.loadSessionId;
+      if (loadId !== null) {
+        const caps = initResult['agentCapabilities'];
+        if (!isRecord(caps) || caps['loadSession'] !== true) {
+          throw new AcpSetupError('Antigravity does not offer session/load');
+        }
+      }
+      // Q1: the workspace and its discovery roots, immediately before the session request.
+      const cwd = this.workspaceOrRefusal();
+      if (loadId === null) {
+        const created = await this.transport.request(
+          'session/new',
+          { cwd, mcpServers: this.deps.mcpServers },
+          setupMs,
+        ).response;
+        const result = this.expectResult(created, 'session/new');
+        const id = isRecord(result) ? result['sessionId'] : undefined;
+        if (typeof id !== 'string' || id.length === 0 || id.length > 256) {
+          throw new AcpSetupError('Antigravity returned no session id');
+        }
+        this.acpSessionId = id;
+      } else {
+        // Replayed updates for this id arrive before the response; they are history only.
+        this.acpSessionId = loadId;
+        this.loading = true;
+        let loaded: AcpResponse;
+        try {
+          loaded = await this.transport.request(
+            'session/load',
+            { sessionId: loadId, cwd, mcpServers: this.deps.mcpServers },
+            setupMs,
+          ).response;
+        } finally {
+          this.loading = false;
+        }
+        this.expectResult(loaded, 'session/load');
+        this.flushAssistant(false);
+        if (this.replayedPendingQuestion) {
+          throw new AcpSetupError(
+            'the stored Antigravity session ends with an unanswered question; it was not loaded',
+          );
+        }
+      }
+      if (!this.transport.isUsable) throw new AcpSetupError('the Antigravity process ended');
+      this.phase = 'ready';
+      this.incarnationKey = `${this.transport.pid ?? 'x'}:${this.acpSessionId}:${generateId()}`;
+      this.deps.onBound(this.acpSessionId);
+      this.publishStatus('idle');
+    } catch (error) {
+      this.phase = 'ended';
+      await this.transport.close().catch(() => {});
+      if (error instanceof AcpSetupError) throw error;
+      throw new AcpSetupError(`Antigravity ACP setup failed (${errorName(error)})`);
+    }
+  }
+
+  private expectResult(response: AcpResponse, method: string): unknown {
+    if (response.kind === 'result') return response.result;
+    if (response.kind === 'error') {
+      throw new AcpSetupError(
+        `Antigravity refused ${method}: ${boundedEscape(response.error.message, 200)}`,
+      );
+    }
+    throw new AcpSetupError(`Antigravity did not answer ${method} (${response.reason})`);
+  }
+
+  private workspaceOrRefusal(): string {
+    const check = this.checkWorkspace(this.deps.workingDirectory);
+    if (!check.ok) {
+      throw new AcpSetupError(
+        `the workspace has Antigravity customization remi does not allow (${check.reason}: ${boundedEscape(check.detail, 120)}); nothing was changed`,
+      );
+    }
+    return check.canonicalCwd;
+  }
+
+  /**
+   * End the session: every hold is answered with its reject option (never approved), every card
+   * is dismissed, a running prompt is cancelled, then the process group is ended.
+   */
+  async close(): Promise<void> {
+    this.releaseDecisions('stop');
+    if (this.reservation !== null && this.acpSessionId !== null) {
+      this.transport.notify('session/cancel', { sessionId: this.acpSessionId });
+    }
+    this.phase = 'ended';
+    await this.transport.close();
+  }
+
+  dispose(): void {
+    if (this.phase === 'ended' && !this.transport.isRunning) return;
+    void this.close().catch(() => {});
+  }
+
+  private onProcessExit(code: number | null): void {
+    this.phase = 'ended';
+    this.releaseDecisions('exit');
+    if (this.exitReported) return;
+    this.exitReported = true;
+    try {
+      this.deps.onExit(code);
+    } catch (error) {
+      this.deps.log(`[AgyAcp] exit bookkeeping failed (${errorName(error)})`);
+    }
+  }
+
+  private fence(reason: string): void {
+    if (this.fenceReason !== null) return;
+    this.fenceReason = reason;
+    this.deps.log(`[AgyAcp] the writer is fenced: ${reason}`);
+    try {
+      this.deps.onSystemNotice(
+        'Antigravity chat is paused for this session: remi could not confirm what happened to the last input. Check the conversation; start a new session to chat again.',
+      );
+    } catch {
+      // the notice is best effort
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // The writer
+
+  private incarnation(): string | null {
+    if (this.phase !== 'ready' || this.fenceReason !== null || !this.transport.isUsable) {
+      return null;
+    }
+    return this.incarnationKey;
+  }
+
+  private hasPendingDecision(): boolean {
+    return this.holds.size > 0 || this.questions.size > 0;
+  }
+
+  private readiness(): PromptWriterReadiness {
+    if (this.incarnation() === null) return 'unavailable';
+    if (this.reservation !== null) return 'busy';
+    if (this.hasPendingDecision()) return 'prompt_up';
+    return 'ready';
+  }
+
+  /**
+   * The one place a `session/prompt` is written. Synchronous from the readiness read to the
+   * frame write: no other prompt, answer or permission change can interleave.
+   */
+  private reserve(text: string, source: PromptWriterSource, guard: () => boolean): PromptSendStart {
+    const ready = this.readiness();
+    if (ready !== 'ready') return { kind: 'refused', code: ready };
+    return this.writePrompt(text, source, guard);
+  }
+
+  /** Readiness was checked by the caller (a normal prompt, or a matched answer). */
+  private writePrompt(
+    text: string,
+    source: PromptWriterSource | 'answer',
+    guard: () => boolean,
+  ): PromptSendStart {
+    const refuse = (code: PromptWriterRefusal): PromptSendStart => ({ kind: 'refused', code });
+    if (this.acpSessionId === null || this.reservation !== null) return refuse('unavailable');
+    let allowed: boolean;
+    try {
+      allowed = guard();
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) return refuse('unavailable');
+    const drift = this.deps.checkPolicy();
+    if (drift !== null) {
+      this.fence(`the qualified policy changed: ${drift}`);
+      return refuse('unavailable');
+    }
+    // Q1: the final workspace check, with no await between it and the write. agy reloads hooks
+    // at the start of the prompt, so a hook created after this line can still load (accepted).
+    const workspace = this.checkWorkspace(this.deps.workingDirectory);
+    if (!workspace.ok) {
+      this.deps.log(`[AgyAcp] prompt refused before any frame: workspace ${workspace.reason}`);
+      return refuse(
+        workspace.reason === 'customization_present' || workspace.reason === 'linked_root'
+          ? 'hook_present'
+          : 'unavailable',
+      );
+    }
+    const { id, response } = this.transport.request(
+      'session/prompt',
+      { sessionId: this.acpSessionId, prompt: [{ type: 'text', text }] },
+      this.deps.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+    );
+    const settled = response.then((r) => this.settlePrompt(id, r));
+    const reservation: Reservation = { id, source, settled };
+    this.reservation = reservation;
+    this.recordUserText(text, source);
+    this.assistantBuffer = '';
+    this.publishStatus('thinking');
+    return { kind: 'sent', settled };
+  }
+
+  private settlePrompt(id: AcpId, response: AcpResponse): PromptSendOutcome {
+    if (this.reservation?.id !== id) {
+      // Only the exact reservation's response may restore idle; anything else is a fault.
+      this.fence('a prompt settled that was not the outstanding one');
+      return { kind: 'uncertain' };
+    }
+    const source = this.reservation.source;
+    this.reservation = null;
+    let outcome: PromptSendOutcome;
+    if (response.kind === 'result') {
+      const stop = isRecord(response.result) ? response.result['stopReason'] : undefined;
+      if (typeof stop === 'string' && stop.length > 0) {
+        outcome = { kind: 'accepted', stopReason: boundedEscape(stop, 40) };
+      } else {
+        this.fence('a prompt settled without a stop reason');
+        outcome = { kind: 'uncertain' };
+      }
+    } else if (response.kind === 'error') {
+      outcome = { kind: 'rejected', reason: boundedEscape(response.error.message, 200) };
+    } else {
+      this.fence(`a prompt's response was lost (${response.reason})`);
+      outcome = { kind: 'uncertain' };
+    }
+    if (source === 'answer') this.settleAnswer(outcome);
+    this.endTurn(outcome);
+    return outcome;
+  }
+
+  private endTurn(outcome: PromptSendOutcome): void {
+    const last = this.flushAssistant(true);
+    if (outcome.kind === 'accepted') {
+      try {
+        this.deps.onTurnEnd?.({ stopReason: outcome.stopReason, lastAssistantMessage: last });
+      } catch (error) {
+        this.deps.log(`[AgyAcp] turn bookkeeping failed (${errorName(error)})`);
+      }
+    } else {
+      try {
+        this.deps.onTurnFailed?.(outcome.kind === 'rejected' ? outcome.reason : 'uncertain');
+      } catch (error) {
+        this.deps.log(`[AgyAcp] turn bookkeeping failed (${errorName(error)})`);
+      }
+    }
+    this.syncStatus();
+  }
+
+  /** An authorized cancel of the running prompt: `session/cancel`, which agy settles. */
+  private cancel(): boolean {
+    if (this.reservation === null || this.acpSessionId === null) return false;
+    // ACP: a cancelled turn's pending permission requests are answered `cancelled`.
+    for (const hold of [...this.holds.values()]) this.settleHold(hold, 'cancelled', 'cancelled');
+    return this.transport.notify('session/cancel', { sessionId: this.acpSessionId });
+  }
+
+  // -------------------------------------------------------------------------
+  // Incoming frames
+
+  private onNotification(method: string, params: unknown): void {
+    if (method !== 'session/update' || !isRecord(params)) return;
+    if (params['sessionId'] !== this.acpSessionId || this.acpSessionId === null) {
+      this.deps.log('[AgyAcp] ignored an update for another session');
+      return;
+    }
+    const update = params['update'];
+    if (!isRecord(update)) return;
+    const kind = update['sessionUpdate'];
+    if (this.loading) {
+      this.replayUpdate(kind, update);
+      return;
+    }
+    switch (kind) {
+      case 'agent_message_chunk': {
+        const content = update['content'];
+        if (
+          isRecord(content) &&
+          content['type'] === 'text' &&
+          typeof content['text'] === 'string'
+        ) {
+          this.assistantBuffer += content['text'];
+        }
+        return;
+      }
+      case 'tool_call':
+      case 'tool_call_update':
+        this.onToolCall(update);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private replayUpdate(kind: unknown, update: Record<string, unknown>): void {
+    const content = update['content'];
+    const text =
+      isRecord(content) && content['type'] === 'text' && typeof content['text'] === 'string'
+        ? content['text']
+        : null;
+    if (kind === 'user_message_chunk' && text !== null) {
+      this.flushAssistant(false);
+      this.pushHistory('user', text, false);
+    } else if (kind === 'agent_message_chunk' && text !== null) {
+      this.assistantBuffer += text;
+    } else if ((kind === 'tool_call' || kind === 'tool_call_update') && isAskQuestion(update)) {
+      const toolCallId = typeof update['toolCallId'] === 'string' ? update['toolCallId'] : '';
+      const status = update['status'];
+      if (status === 'pending' || status === 'in_progress') {
+        this.replayedPendingQuestion = true;
+        this.closedToolCalls.delete(toolCallId);
+        this.pendingReplayQuestions.add(toolCallId);
+      } else {
+        this.pendingReplayQuestions.delete(toolCallId);
+        this.replayedPendingQuestion = this.pendingReplayQuestions.size > 0;
+      }
+    }
+  }
+
+  private onToolCall(update: Record<string, unknown>): void {
+    const toolCallId = typeof update['toolCallId'] === 'string' ? update['toolCallId'] : '';
+    if (toolCallId === '') return;
+    this.flushAssistant(true);
+    const status = update['status'];
+    if (isAskQuestion(update)) {
+      if (status === 'pending') this.openQuestion(toolCallId, update);
+      else if (status === 'completed' || status === 'failed') this.closeQuestion(toolCallId);
+      this.syncStatus();
+      return;
+    }
+    if (status === 'in_progress' && this.reservation !== null && !this.hasPendingDecision()) {
+      this.publishStatus('executing');
+    }
+  }
+
+  private onRequest(id: AcpId, method: string, params: unknown): void {
+    if (method !== 'session/request_permission') {
+      this.transport.respondError(id, -32601, 'method not supported by this client');
+      return;
+    }
+    if (
+      this.loading ||
+      this.phase !== 'ready' ||
+      !isRecord(params) ||
+      params['sessionId'] !== this.acpSessionId
+    ) {
+      this.transport.respond(id, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
+    this.openPermission(id, params);
+  }
+
+  // -------------------------------------------------------------------------
+  // Decisions
+
+  private openPermission(requestId: AcpId, params: Record<string, unknown>): void {
+    const options = Array.isArray(params['options']) ? params['options'] : [];
+    const allow = options.filter((o) => isRecord(o) && o['kind'] === 'allow_once');
+    const reject = options.filter((o) => isRecord(o) && o['kind'] === 'reject_once');
+    const allowId = allow.length === 1 && isRecord(allow[0]) ? allow[0]['optionId'] : undefined;
+    const rejectId = reject.length === 1 && isRecord(reject[0]) ? reject[0]['optionId'] : undefined;
+    if (typeof allowId !== 'string' || typeof rejectId !== 'string' || allowId === rejectId) {
+      // Without exactly one verified allow-once and one reject-once choice there is nothing a
+      // card may offer; agy is told the request was cancelled (no approval).
+      this.deps.log('[AgyAcp] a permission request without verified once options was cancelled');
+      this.transport.respond(requestId, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
+    const toolCall = isRecord(params['toolCall']) ? params['toolCall'] : {};
+    const toolName = typeof toolCall['name'] === 'string' ? toolCall['name'] : 'unknown_tool';
+    const toolArgs = isRecord(toolCall['rawInput'])
+      ? toolCall['rawInput']
+      : isRecord(toolCall['args'])
+        ? toolCall['args']
+        : {};
+    const content = buildAgyPermissionCardContent(toolName, toolArgs);
+    const questionId = generateId();
+    const question: Question = {
+      id: questionId,
+      text: content.text,
+      ...(content.detail !== undefined ? { detail: content.detail } : {}),
+      options: [
+        { label: 'Yes', value: '1', isRecommended: true, isYes: true, isNo: false },
+        { label: 'No', value: '2', isRecommended: false, isYes: false, isNo: true },
+      ],
+      allowsFreeText: false,
+      isAnswered: false,
+      source: 'permission_request',
+      kind: 'permission',
+      pendingLabel: content.pendingLabel,
+    };
+    const hold: PermissionHold = {
+      questionId,
+      requestId,
+      allowOptionId: allowId,
+      rejectOptionId: rejectId,
+      toolCallId: typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : '',
+      settled: false,
+    };
+    this.holds.set(questionId, hold);
+    try {
+      this.deps.present(question, { held: true, answerPath: 'structured' });
+    } catch (error) {
+      this.deps.log(`[AgyAcp] could not present a permission card (${errorName(error)})`);
+      this.settleHold(hold, 'reject', null);
+      return;
+    }
+    this.syncStatus();
+  }
+
+  /** Answer agy once; `reject` and `cancelled` never approve. Returns whether it was written. */
+  private settleHold(
+    hold: PermissionHold,
+    choice: 'allow' | 'reject' | 'cancelled',
+    dismiss: 'answered' | 'cancelled' | null,
+    resolvedBy?: ResolvedBy,
+  ): boolean {
+    if (hold.settled) return false;
+    hold.settled = true;
+    this.holds.delete(hold.questionId);
+    this.rememberClosedQuestion(hold.questionId);
+    const result =
+      choice === 'cancelled'
+        ? { outcome: { outcome: 'cancelled' } }
+        : {
+            outcome: {
+              outcome: 'selected',
+              optionId: choice === 'allow' ? hold.allowOptionId : hold.rejectOptionId,
+            },
+          };
+    const written = this.transport.respond(hold.requestId, result);
+    if (dismiss !== null) this.dismissCard(hold.questionId, dismiss, resolvedBy);
+    this.syncStatus();
+    return written;
+  }
+
+  private openQuestion(toolCallId: string, update: Record<string, unknown>): void {
+    if (this.questions.has(toolCallId) || this.closedToolCalls.has(toolCallId)) return;
+    const args = askQuestionArgs(update) ?? {};
+    const formatted = formatAgyAskQuestionCard(args);
+    const options = askQuestionOptions(args);
+    const questionId = generateId();
+    const question: Question = {
+      id: questionId,
+      text: formatted.text,
+      options,
+      allowsFreeText: true,
+      isAnswered: false,
+      source: 'permission_request',
+      pendingLabel: formatted.pendingLabel,
+    };
+    const pending: PendingQuestion = { questionId, toolCallId, options, state: 'open' };
+    this.questions.set(toolCallId, pending);
+    this.questionIds.set(questionId, toolCallId);
+    try {
+      this.deps.present(question, { held: true, answerPath: 'structured' });
+    } catch (error) {
+      // The question stays pending in agy, so normal input stays refused; only Stop ends it.
+      this.deps.log(`[AgyAcp] could not present a question card (${errorName(error)})`);
+    }
+  }
+
+  private closeQuestion(toolCallId: string): void {
+    const pending = this.questions.get(toolCallId);
+    if (pending === undefined) return;
+    this.questions.delete(toolCallId);
+    this.questionIds.delete(pending.questionId);
+    this.closedToolCalls.add(toolCallId);
+    this.trimClosed();
+    this.rememberClosedQuestion(pending.questionId);
+    this.dismissCard(pending.questionId, 'answered', 'harness');
+  }
+
+  /** The answer prompt settled. Only a completed tool call closes the question. */
+  private settleAnswer(outcome: PromptSendOutcome): void {
+    for (const pending of this.questions.values()) {
+      if (pending.state !== 'answering') continue;
+      if (outcome.kind === 'uncertain' || outcome.kind === 'rejected') {
+        pending.state = 'uncertain';
+        this.fence('an answer to a question could not be confirmed');
+      } else {
+        // agy ended the answer's turn without completing the question: its state is unknown.
+        pending.state = 'uncertain';
+        this.fence('a question stayed open after its answer');
+      }
+    }
+  }
+
+  private answerQuestion(
+    pending: PendingQuestion,
+    answer: HeldAnswer,
+    commit: AnswerCommit | undefined,
+  ): Promise<HeldAnswerOutcome> | HeldAnswerOutcome {
+    let text: string | null = null;
+    switch (answer.kind) {
+      case 'option':
+        text = pending.options.some((o) => o.value === answer.option.value)
+          ? answer.option.label
+          : null;
+        break;
+      case 'text':
+        text = answer.text;
+        break;
+      case 'selections': {
+        // One question only: its chosen option labels, or its free text.
+        const only = answer.selections.length === 1 ? answer.selections[0] : undefined;
+        if (only === undefined || only.questionIndex !== 0) return 'refused';
+        if (only.text !== undefined) text = only.text;
+        else {
+          const labels = only.optionIndices.map((i) => pending.options[i]?.label);
+          text = labels.length === 1 && labels[0] !== undefined ? labels[0] : null;
+        }
+        break;
+      }
+      default:
+        // Cancel would leave the question pending in agy, so the next prompt would answer it;
+        // the card stays until it is answered or the session stops.
+        return 'refused';
+    }
+    if (text === null || answerTextRefusal(text)) return 'refused';
+    const answerText = text;
+    const write = (): HeldAnswerOutcome => {
+      // Revalidated under the commit: the same question, still open, on the same runtime.
+      if (
+        this.questions.get(pending.toolCallId) !== pending ||
+        pending.state !== 'open' ||
+        this.incarnation() === null ||
+        this.reservation !== null ||
+        this.holds.size > 0
+      ) {
+        return 'closed';
+      }
+      const committed = applyAnswerCommit(() => {
+        const start = this.writePrompt(answerText, 'answer', () => true);
+        if (start.kind === 'sent') pending.state = 'answering';
+        return start;
+      }, commit);
+      if (committed.kind === 'refused') return 'authority-refused';
+      return committed.value.kind === 'sent' ? 'resolved' : 'closed';
+    };
+    const previous = this.reservation;
+    if (previous === null) return write();
+    // The turn that asked has not settled yet: wait for it, then decide under the commit.
+    return previous.settled.then(() => write());
+  }
+
+  private buildDecisions(): DecisionChannel {
+    return {
+      answerValidity: (questionId: UUID): AnswerValidity => {
+        if (this.phase !== 'ready') return { kind: 'closed' };
+        const hold = this.holds.get(questionId);
+        if (hold !== undefined && !hold.settled) return { kind: 'current-prompt' };
+        const toolCallId = this.questionIds.get(questionId);
+        const pending = toolCallId === undefined ? undefined : this.questions.get(toolCallId);
+        return pending?.state === 'open' ? { kind: 'current-prompt' } : { kind: 'closed' };
+      },
+      answerHeld: (questionId, answer, commit) => {
+        const hold = this.holds.get(questionId);
+        if (hold !== undefined) return this.answerPermission(hold, answer, commit);
+        const toolCallId = this.questionIds.get(questionId);
+        const pending = toolCallId === undefined ? undefined : this.questions.get(toolCallId);
+        if (pending === undefined || pending.state !== 'open') return 'closed';
+        return this.answerQuestion(pending, answer, commit);
+      },
+      requiresAnswerCommit: (questionId) =>
+        this.holds.has(questionId) || this.questionIds.has(questionId),
+      retireQuestion: (questionId) => {
+        const hold = this.holds.get(questionId);
+        // Dismissed elsewhere: agy hears a rejection, never an approval.
+        if (hold !== undefined) this.settleHold(hold, 'reject', null);
+        // A question card dismissed elsewhere leaves agy's question pending; input stays refused.
+      },
+      isHeld: (questionId) =>
+        this.holds.has(questionId) ||
+        (this.questionIds.has(questionId) &&
+          this.questions.get(this.questionIds.get(questionId) as string)?.state === 'open'),
+      hasMainHold: () => this.hasPendingDecision(),
+      hasOpenHookPrompt: () => this.hasPendingDecision(),
+      noteTerminalEscape: () => {},
+      forceRelease: (reason) => ({ resolved: this.releaseDecisions(reason) }),
+    };
+  }
+
+  private answerPermission(
+    hold: PermissionHold,
+    answer: HeldAnswer,
+    commit: AnswerCommit | undefined,
+  ): HeldAnswerOutcome {
+    if (hold.settled || this.phase !== 'ready') return 'closed';
+    let choice: 'allow' | 'reject';
+    if (answer.kind === 'cancel') choice = 'reject';
+    else if (answer.kind === 'option' && answer.option.isYes && !answer.option.isNo)
+      choice = 'allow';
+    else if (answer.kind === 'option' && answer.option.isNo && !answer.option.isYes) {
+      choice = 'reject';
+    } else return 'refused';
+    const committed = applyAnswerCommit(() => {
+      if (hold.settled || !this.transport.isUsable) return false;
+      return this.settleHold(hold, choice, null);
+    }, commit);
+    if (committed.kind === 'refused') return 'authority-refused';
+    return committed.value ? 'resolved' : 'closed';
+  }
+
+  /** Stop, exit or force release: reject every hold, dismiss every card. Returns the count. */
+  private releaseDecisions(reason: string): number {
+    let count = 0;
+    for (const hold of [...this.holds.values()]) {
+      if (this.settleHold(hold, 'reject', 'cancelled', 'harness') || hold.settled) count += 1;
+      this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, hold.questionId, reason);
+    }
+    for (const pending of [...this.questions.values()]) {
+      this.questions.delete(pending.toolCallId);
+      this.questionIds.delete(pending.questionId);
+      this.rememberClosedQuestion(pending.questionId);
+      this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, pending.questionId, reason);
+      this.dismissCard(pending.questionId, 'cancelled', 'harness');
+      count += 1;
+    }
+    this.syncStatus();
+    return count;
+  }
+
+  private dismissCard(
+    questionId: UUID,
+    reason: 'answered' | 'cancelled',
+    resolvedBy?: ResolvedBy,
+  ): void {
+    try {
+      this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, questionId, `acp_${reason}`);
+      this.deps.onQuestionResolved(this.deps.sessionId, questionId, reason, resolvedBy);
+    } catch (error) {
+      this.deps.log(`[AgyAcp] card dismissal failed (${errorName(error)})`);
+    }
+  }
+
+  private rememberClosedQuestion(questionId: UUID): void {
+    this.closedQuestionIds.add(questionId);
+    if (this.closedQuestionIds.size > CLOSED_MEMORY_MAX) {
+      const oldest = this.closedQuestionIds.values().next().value;
+      if (oldest !== undefined) this.closedQuestionIds.delete(oldest);
+    }
+  }
+
+  private trimClosed(): void {
+    while (this.closedToolCalls.size > CLOSED_MEMORY_MAX) {
+      const oldest = this.closedToolCalls.values().next().value;
+      if (oldest === undefined) break;
+      this.closedToolCalls.delete(oldest);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Status and history
+
+  private syncStatus(): void {
+    if (this.phase !== 'ready') return;
+    if (this.hasPendingDecision()) this.publishStatus('waiting');
+    else if (this.reservation !== null) this.publishStatus('thinking');
+    else this.publishStatus('idle');
+  }
+
+  private publishStatus(status: AgentStatus): void {
+    if (status === this.reportedStatus) return;
+    this.reportedStatus = status;
+    try {
+      this.deps.onStatus(status);
+    } catch (error) {
+      this.deps.log(`[AgyAcp] could not report status (${errorName(error)})`);
+    }
+  }
+
+  private recordUserText(text: string, source: PromptWriterSource | 'answer'): void {
+    // The sender's own bubble shows a human's text; a parent's message and an answer are
+    // otherwise invisible to a person watching, so they are sent live.
+    this.pushHistory('user', text, source !== 'human');
+  }
+
+  /** Flush the buffered assistant text as one message. Returns it (for the turn summary). */
+  private flushAssistant(live: boolean): string | undefined {
+    const text = this.assistantBuffer;
+    this.assistantBuffer = '';
+    if (text.trim().length === 0) return live ? this.lastAssistant : undefined;
+    this.lastAssistant = text;
+    this.pushHistory('assistant', text, live);
+    return text;
+  }
+
+  private pushHistory(role: 'user' | 'assistant', text: string, live: boolean): void {
+    const message: Message = {
+      id: generateId(),
+      sessionId: this.deps.sessionId,
+      sender: role === 'user' ? 'user' : 'agent',
+      content: text,
+      createdAt: now(),
+      state: 'delivered',
+      stateChangedAt: now(),
+      isEditing: false,
+    };
+    let built: TranscriptContentMessage;
+    try {
+      this.structurer.handleMessage(message);
+      const structured = this.structurer.getMessage(message.id);
+      if (!structured) return;
+      built = createTranscriptContent(
+        this.deps.sessionId,
+        generateId(),
+        role,
+        text,
+        structured,
+        false,
+      );
+    } catch (error) {
+      this.deps.log(`[AgyAcp] could not structure a message (${errorName(error)})`);
+      return;
+    }
+    this.history.push(built);
+    if (this.history.length > HISTORY_MAX) this.history.shift();
+    if (!live) return;
+    try {
+      this.deps.emitTranscript(built);
+    } catch (error) {
+      this.deps.log(`[AgyAcp] could not send a message (${errorName(error)})`);
+    }
+  }
+
+  private readHistory(emit: (message: TranscriptContentMessage) => void): number {
+    const snapshot = [...this.history];
+    for (const message of snapshot) emit(message);
+    return snapshot.length;
+  }
+}
