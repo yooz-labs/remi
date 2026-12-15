@@ -121,4 +121,61 @@ struct ComposerAvailabilityTests {
             id: "x", machineName: "Studio", name: "X", harness: "claude", project: "p", status: .idle
         ).acceptsTypedChat)
     }
+
+    // MARK: store
+
+    /// A list whose agy row (renamed to the ack fixture's session) says `acceptsTypedChat`.
+    private func agyList(acceptsTypedChat: Bool?) throws -> SessionListResponse {
+        var payload = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("session_list_response_accepts_typed_chat")) as? [String: Any])
+        var sessions = try #require(payload["sessions"] as? [[String: Any]])
+        sessions[0]["sessionId"] = "fixture-session-id"
+        sessions[0]["acceptsTypedChat"] = acceptsTypedChat
+        payload["sessions"] = sessions
+        return try JSONDecoder().decode(SessionListResponse.self,
+            from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    @MainActor private func row(_ store: MachineStore) -> DiscoverableSession? {
+        store.machines.first?.sessions.first { $0.sessionId == "fixture-session-id" }
+    }
+
+    /// The reconnect's ack corrects a tile's composer state while its list response is withheld,
+    /// and a later list entry that omits the field keeps it.
+    @MainActor @Test func aReconnectAckAppliesTheFlagWithoutAListResponse() throws {
+        let endpoint = MachineEndpoint(host: "192.0.2.20", port: 28002)
+        let store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.start()
+        defer { store.stop() }
+        let first = try #require(store.connectionGenerations[endpoint])
+        let legacy = try decode(HelloAckMessage.self, "hello_ack_legacy")
+        store.ownedObserveParentHello(endpoint, key: nil)
+        store.receive(.hello(legacy), from: endpoint, generation: first)
+        // The first connection's list left a composer on the tile.
+        store.receive(.sessions(try agyList(acceptsTypedChat: true)), from: endpoint, generation: first)
+        #expect(try #require(row(store)).acceptsChat)
+
+        store.suspendForegroundConnections()
+        store.start()
+        let second = try #require(store.connectionGenerations[endpoint])
+        #expect(second != first)
+        #expect(row(store) != nil, "the tile outlives the reconnect")
+        let ack = try decode(HelloAckMessage.self, "hello_ack_accepts_typed_chat")
+        store.ownedObserveParentHello(endpoint, key: nil)
+        store.receive(.hello(ack), from: endpoint, generation: second)
+        // No list response yet: the ack alone makes the tile read-only.
+        #expect(try #require(row(store)).acceptsTypedChat == false)
+        #expect(!(try #require(row(store)).acceptsChat))
+
+        // A stale generation's ack changes nothing.
+        let stale = try decode(HelloAckMessage.self, "hello_ack_legacy")
+        store.receive(.hello(stale), from: endpoint, generation: first)
+        #expect(try #require(row(store)).acceptsTypedChat == false)
+
+        // A later entry without the field keeps the ack's value; an explicit one still wins.
+        store.receive(.sessions(try agyList(acceptsTypedChat: nil)), from: endpoint, generation: second)
+        #expect(try #require(row(store)).acceptsTypedChat == false)
+        store.receive(.sessions(try agyList(acceptsTypedChat: true)), from: endpoint, generation: second)
+        #expect(try #require(row(store)).acceptsTypedChat == true)
+    }
 }
