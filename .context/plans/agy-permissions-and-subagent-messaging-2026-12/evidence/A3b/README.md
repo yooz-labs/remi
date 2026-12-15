@@ -48,7 +48,10 @@ The policy script's `qualification.json` copies the receipt field by field (hash
 Its results are protocol evidence only.
 Stop (L8, and M1f for the parent and the worker) goes through `kill_session_request`, the request the web client's Stop sends;
 a signal is sent only as cleanup after the verdicts are recorded.
-Before takeover, M1c sends one parent-to-worker `send_message` and requires the parent's relayed `accepted` result and a completed turn, and also reads the worker's own history through the protocol for the input and the worker's reply.
+After the parent's model starts the worker (M1b), the parent's single shim is handed off to the real stdio MCP test client (`tests/mcp/stdio-mcp-client.ts`, shared with the M1 script): the script stops the one shim agy started on this hub's socket and starts the same invocation itself (M1h).
+The two sends then go through that client with distinct `request_id`s, and each check reads its own tool reply, not the parent model's account of it (ADV-A3b).
+M1c requires `accepted` with `method: "session/prompt"` and a completed worker turn matching the nonce, read from the worker's own history through the protocol (the input and a reply holding the nonce); a `busy` or `unavailable` refusal while the worker finishes its initial task is retried with the same `request_id`.
+M1d requires, after `remi subagents takeover`, `refused` with `code: "human_active"` and no new input in the worker's history.
 Signed Web client acceptance (S1) and signed Native client acceptance (S2) are not performed by the script and are always recorded `not_run`, so the script exits 3 (incomplete) even when every other check passes.
 The gate stays pending until that evidence comes from the signed apps.
 

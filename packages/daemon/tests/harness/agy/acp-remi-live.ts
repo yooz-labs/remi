@@ -26,10 +26,13 @@
  *   L7  the history keeps the turns (`transcript_load_request`)
  *   L8  Stop through the protocol (`kill_session_request`, what the web client's Stop sends)
  *       ends the session and the daemon, with no leaked agy process
- *   M1  through the hub: an enrolled agy ACP parent, a delegated agy ACP worker, a confirmed
- *       parent-to-worker `send_message` (accepted, and the worker's own history holds the input
- *       and its reply), takeover (`human_active` refuses the parent), revocation, and Stop of
- *       both sessions through the protocol with no leaked worker
+ *   M1  through the hub: an enrolled agy ACP parent starts a delegated agy ACP worker through
+ *       its own shim; then the parent's single shim is handed off to the real stdio MCP test
+ *       client, which sends twice with distinct `request_id`s: before takeover the reply is
+ *       `accepted` via `session/prompt` and the worker's own history holds the input and a reply
+ *       matching the nonce; after takeover it is `refused` with `human_active` and nothing is
+ *       written. Then revocation, and Stop of both sessions through the protocol with no leaked
+ *       worker
  *   S1, S2  signed Web and signed Native client acceptance: NOT performed here, always recorded
  *       `not_run`. The protocol client is protocol evidence only; nothing here is rendered or run
  *       in a signed app or on a device, so that evidence must come from the signed apps.
@@ -79,6 +82,7 @@ import {
   verifyAcpReceipt,
   writeAcpReceipt,
 } from '../../../src/harness/agy/acp-qualification.ts';
+import { Mcp, type McpToolReply } from '../../mcp/stdio-mcp-client.ts';
 
 if (process.env['REMI_A3_AGY_AUTH_FILE'] !== undefined) {
   console.error('REMI_A3_AGY_AUTH_FILE is prohibited under Q2; use owner-provisioned homes only.');
@@ -324,6 +328,52 @@ async function loadHistory(client: Client): Promise<{ role: string; content: str
 }
 
 /** agy processes whose environment names the strict home (ours), by pid. */
+/** A short, single-line form of a tool reply for the evidence. */
+function short(text: string): string {
+  return text.replace(/\s+/g, ' ').slice(0, 200);
+}
+
+/**
+ * The scratch parent's single-shim handoff (as in `tests/mcp/interactive-subagents-live.ts`).
+ * The parent's credential admits one shim at a time, and agy started the parent's shim from the
+ * descriptor the hub gave it. Find that one shim (by this scratch hub's socket), stop it so the
+ * credential is free, and start the same invocation here as the real stdio MCP client.
+ */
+async function handOffParentShim(
+  remiHome: string,
+  env: Record<string, string | undefined>,
+): Promise<{ mcp: Mcp | null; detail: string }> {
+  let socketPath: string;
+  try {
+    socketPath = readFileSync(join(remiHome, 'subagents', 'socket'), 'utf8').trim();
+  } catch {
+    return { mcp: null, detail: 'no hub socket pointer' };
+  }
+  const shims = (spawnSync('ps', ['-Aww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout ?? '')
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((t) => t.includes('--internal-mcp-stdio') && t.includes(socketPath));
+  if (shims.length !== 1) {
+    return { mcp: null, detail: `${shims.length} parent shims on this hub (expected one)` };
+  }
+  const [pid, command, ...args] = shims[0] as string[];
+  const credential = args[args.indexOf('--credential') + 1];
+  if (command === undefined || credential === undefined || !existsSync(credential)) {
+    return { mcp: null, detail: "the parent shim's invocation could not be read" };
+  }
+  process.kill(Number(pid), 'SIGTERM');
+  await Bun.sleep(1_000);
+  const mcp = new Mcp(command, args, env);
+  const list = (await mcp.rpc('tools/list', {}))['result'] as
+    | { tools?: Array<{ name: string }> }
+    | undefined;
+  const tools = (list?.tools ?? []).map((t) => t.name).join(',');
+  return {
+    mcp,
+    detail: `stopped the parent's one shim; the test client lists ${tools || 'no tools'}`,
+  };
+}
+
 function agyProcesses(): number[] {
   const out = spawnSync('pgrep', ['-f', 'acp --stdio --process-per-session'], {
     encoding: 'utf8',
@@ -596,6 +646,7 @@ async function m1(
     return { code: r.status, out: r.stdout ?? '', err: r.stderr ?? '' };
   };
   const opened: Client[] = [];
+  const mcps: Mcp[] = [];
   try {
     const enrolled = owner('enroll', '--harness', 'agy', '--dir', repo);
     let parent: { session_id: string; port: number } | null = null;
@@ -636,79 +687,91 @@ async function m1(
     let worker: Client | null = null;
     const workerEntry = child ? liveEntry(remiHome, child.session_id) : null;
     if (child) {
-      // M1c: a confirmed parent-to-worker send before any takeover. The parent's reply is what the
-      // model relays from send_message, wait_agent and read_messages; the worker's own history,
-      // read here through the protocol, is the confirmation that does not depend on the model.
-      const nonce = generateId().replace(/-/g, '').slice(0, 12);
-      const token = `WORKER_${nonce}`;
-      const sendMark = p.received.length;
-      const confirmTurn = chat(
-        p,
-        `Use the remi MCP tool send_message with agent_id "${child.agent_id}", request_id "a3b-m1-${nonce}" and message "Reply with exactly: ${token}". Then call the remi MCP tool wait_agent with that agent_id until it reports ready, then call read_messages with that agent_id. Reply with only the send_message result and the read_messages result, as JSON.`,
+      // The scratch parent's single-shim handoff: the sends go through the real stdio MCP client
+      // on the parent's own credential, not through the parent's model, so each reply is the
+      // tool's own result for its own request_id.
+      const handoff = await handOffParentShim(remiHome, { ...process.env, ...env });
+      record(
+        'M1h the parent shim is handed off to the stdio MCP test client',
+        handoff.mcp !== null ? 'pass' : 'fail',
+        handoff.detail,
       );
-      const confirmResult = await resultFor(p, confirmTurn);
-      const parentReply = (await loadHistory(p))
-        .filter((m) => m.role === 'assistant')
-        .map((m) => m.content)
-        .join('\n');
-      const liveReply = p.received
-        .slice(sendMark)
-        .filter((m) => m.type === 'transcript_content')
-        .map((m) => String((m as unknown as { content: string }).content))
-        .join('\n');
-      const relayed = `${parentReply}\n${liveReply}`;
-      let workerInput = false;
-      let workerAnswered = false;
+      if (handoff.mcp !== null) mcps.push(handoff.mcp);
       if (workerEntry) {
         worker = client('worker');
         opened.push(worker);
         await worker.connect(workerEntry.wsPort);
+      }
+      const workerHistory = async () => (worker === null ? [] : await loadHistory(worker));
+
+      // M1c: a confirmed parent-to-worker send before any takeover. `accepted` with
+      // `session/prompt` is the worker's own settlement of that exact prompt; the worker's
+      // history, read through the protocol, holds the input and a reply matching the nonce.
+      const nonce = generateId().replace(/-/g, '').slice(0, 12);
+      const token = `WORKER_${nonce}`;
+      const requestC = `a3b-m1c-${nonce}`;
+      // The worker may still be on its initial task: a `busy` or `unavailable` refusal wrote
+      // nothing, so the same request_id is tried again until the worker takes it.
+      let sendC: McpToolReply | null = null;
+      const sendUntil = Date.now() + TURN_MS;
+      while (handoff.mcp !== null && Date.now() < sendUntil) {
+        sendC = await handoff.mcp.call('send_message', {
+          agent_id: child.agent_id,
+          request_id: requestC,
+          message: `Reply with exactly: ${token}`,
+        });
+        const code = sendC.value['code'];
+        if (sendC.value['outcome'] !== 'refused' || (code !== 'busy' && code !== 'unavailable')) {
+          break;
+        }
+        await Bun.sleep(2_000);
+      }
+      const acceptedC =
+        sendC !== null &&
+        !sendC.isError &&
+        sendC.value['outcome'] === 'accepted' &&
+        sendC.value['method'] === 'session/prompt';
+      let workerInput = false;
+      let workerAnswered = false;
+      if (acceptedC && worker !== null) {
         const until = Date.now() + TURN_MS;
         while (Date.now() < until && !(workerInput && workerAnswered)) {
-          const history = await loadHistory(worker);
+          const history = await workerHistory();
           workerInput = history.some(
             (m) => m.role === 'user' && m.content.includes(`Reply with exactly: ${token}`),
           );
           workerAnswered = history.some((m) => m.role === 'assistant' && m.content.includes(token));
         }
       }
-      const accepted = /accepted/.test(relayed);
-      const relayedTurn = relayed.includes(token) && /completed/.test(relayed);
       record(
-        'M1c a parent-to-worker send_message is accepted, and the worker takes the input and finishes its turn',
-        confirmResult?.['type'] === 'user_input_result' &&
-          accepted &&
-          relayedTurn &&
-          workerInput &&
-          workerAnswered
-          ? 'pass'
-          : 'fail',
-        `parent turn ${String(confirmResult?.['type'])}; parent relays accepted ${accepted}, a completed turn with the reply ${relayedTurn}; worker history (protocol, ${workerEntry ? 'read' : 'no live-sessions entry'}): input ${workerInput}, reply ${workerAnswered}`,
+        'M1c send_message (its own request_id) is accepted via session/prompt, and the worker finishes a turn matching the nonce',
+        acceptedC && workerInput && workerAnswered ? 'pass' : 'fail',
+        `request_id ${requestC}: ${sendC === null ? 'not sent (no MCP client)' : short(sendC.text)}; worker history (protocol, ${workerEntry ? 'read' : 'no live-sessions entry'}): input ${workerInput}, reply ${workerAnswered}`,
       );
 
-      // M1d: takeover, then the parent's send is refused.
+      // M1d: takeover sets the worker's human_active latch; the parent's next send, with a
+      // distinct request_id, is refused human_active and writes nothing.
       const takeover = owner('takeover', child.session_id);
-      const takeoverMark = p.received.length;
-      const sendTurn = chat(
-        p,
-        `Use the remi MCP tool send_message with agent_id "${child.agent_id}" and message "Reply with exactly: AFTER_TAKEOVER". Reply with only the result it returned.`,
+      const requestD = `a3b-m1d-${nonce}`;
+      const sendD = handoff.mcp
+        ? await handoff.mcp.call('send_message', {
+            agent_id: child.agent_id,
+            request_id: requestD,
+            message: 'Reply with exactly: AFTER_TAKEOVER',
+          })
+        : null;
+      const refusedD =
+        sendD !== null &&
+        !sendD.isError &&
+        sendD.value['outcome'] === 'refused' &&
+        sendD.value['code'] === 'human_active';
+      const wroteD = (await workerHistory()).some(
+        (m) => m.role === 'user' && m.content.includes('AFTER_TAKEOVER'),
       );
-      const sendResult = await resultFor(p, sendTurn);
-      const sendReply = [
-        ...p.received
-          .slice(takeoverMark)
-          .filter((m) => m.type === 'transcript_content')
-          .map((m) => String((m as unknown as { content: string }).content)),
-        ...(await loadHistory(p)).filter((m) => m.role === 'assistant').map((m) => m.content),
-      ].join('\n');
       record(
-        'M1d takeover sets human_active; the parent is refused',
-        takeover.code === 0 &&
-          sendResult?.['type'] === 'user_input_result' &&
-          /human_active/.test(sendReply)
-          ? 'pass'
-          : 'fail',
-        `takeover exit ${String(takeover.code)}; parent reply mentions human_active ${/human_active/.test(sendReply)}`,
+        'M1d after takeover, send_message (a distinct request_id) is refused human_active and writes nothing',
+        takeover.code === 0 && refusedD && worker !== null && !wroteD ? 'pass' : 'fail',
+        `takeover exit ${String(takeover.code)}; request_id ${requestD}: ${sendD === null ? 'not sent (no MCP client)' : short(sendD.text)}; worker input after takeover ${wroteD}`,
       );
     }
     const revoked = owner('revoke', parent.session_id);
@@ -741,6 +804,7 @@ async function m1(
       `${stops.join('; ')}; new agy processes left ${leaked.length}`,
     );
   } finally {
+    for (const m of mcps) m.kill();
     for (const c of opened) c.close();
     // Cleanup only, after the verdicts: the hub and any session daemon still running.
     await cleanupStop(hub);
