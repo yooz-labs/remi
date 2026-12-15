@@ -7,9 +7,20 @@
 
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { HarnessId } from '@remi/shared';
-import { ChatView, chatUnavailableReason } from '../../src/components/chat/ChatView';
-import type { ConnectionId, UISession } from '../../src/types';
+import type { HarnessId, HelloAckMessage, SessionListResponseMessage } from '@remi/shared';
+import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
+import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
+import {
+  ChatView,
+  chatReconnectAvailable,
+  chatUnavailableReason,
+} from '../../src/components/chat/ChatView';
+import {
+  applyHelloAckSession,
+  discoveredSessions,
+  mergeSessionList,
+} from '../../src/lib/session-list-state';
+import type { ConnectionId, ConnectionState, UISession } from '../../src/types';
 
 const ID = '11111111-1111-4111-8111-111111111111' as UISession['id'];
 
@@ -92,5 +103,121 @@ describe('ChatView composer', () => {
   test('an omitted field leaves a Claude composer on', () => {
     expect(disabledTextarea(render(session(undefined)))).toBe(false);
     expect(disabledTextarea(render(session('claude')))).toBe(false);
+  });
+});
+
+/**
+ * The production state updates App.tsx applies (lib/session-list-state), fed with the golden
+ * hello_ack and session list, then the real ChatView with the reason and Reconnect rule App uses.
+ */
+describe('acks and lists through the production session state', () => {
+  const CONN = 'host:18765' as ConnectionId;
+  const SID = goldenAck.sessionId;
+
+  const ack = (overrides: Partial<HelloAckMessage> = {}): HelloAckMessage =>
+    ({ ...(goldenAck as unknown as HelloAckMessage), ...overrides }) as HelloAckMessage;
+
+  /** The golden list's first row, renamed to the acked session, with the field set or omitted. */
+  const list = (harness: HarnessId, acceptsTypedChat: boolean | undefined) => {
+    const base = goldenList as unknown as SessionListResponseMessage;
+    const { acceptsTypedChat: _omit, ...row } = base.sessions[0]!;
+    return [{
+      ...row,
+      sessionId: SID,
+      harness,
+      ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
+    }] as SessionListResponseMessage['sessions'];
+  };
+
+  const onAck = (prev: UISession[], message: HelloAckMessage): UISession[] =>
+    applyHelloAckSession(prev, {
+      connectionId: CONN,
+      sessionId: SID,
+      relayConnection: false,
+      claudeSessionId: undefined,
+      transcriptPath: undefined,
+      profileDisplay: undefined,
+      message,
+    });
+
+  const onList = (prev: UISession[], sessions: SessionListResponseMessage['sessions']): UISession[] =>
+    mergeSessionList(prev, {
+      connectionId: CONN,
+      discovered: discoveredSessions(sessions, {
+        connectionId: CONN, activeSessionId: SID, helloAckSessionId: SID, profileDisplay: undefined,
+      }),
+      evicted: new Set(),
+      helloAckSessionId: SID,
+    });
+
+  type Conn = Pick<ConnectionState,
+    'structuredChatEnabled' | 'structuredChatSessions' | 'structuredChatNeedsReconnect'>;
+
+  /** What App.tsx renders for the active session. */
+  const renderActive = (sessions: UISession[], connection: Conn): string => {
+    const active = sessions.find((s) => s.id === SID);
+    if (!active) throw new Error('acked session missing');
+    return renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        chatUnavailable={chatUnavailableReason(active, connection)}
+        onReconnectChat={chatReconnectAvailable(active, connection) ? () => {} : undefined}
+      />,
+    );
+  };
+
+  const reconnectButton = (html: string): boolean => />Reconnect<\/button>/.test(html);
+  const ready: Conn = { structuredChatEnabled: true, structuredChatSessions: [] };
+
+  test('initial ack, a list that omits the field, and a reconnect ack keep agy read-only', () => {
+    let sessions = onAck([], ack());
+    expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(false);
+    sessions = onList(sessions, list('agy', undefined));
+    expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(false);
+    sessions = onAck(sessions, ack());
+    const html = renderActive(sessions, ready);
+    expect(disabledTextarea(html)).toBe(true);
+    expect(html).toContain('This Antigravity session is read-only from Remi; reply in the terminal.');
+    expect(reconnectButton(html)).toBe(false);
+  });
+
+  test('a reconnect ack corrects a stale composer before any list response', () => {
+    let sessions = onAck([], ack({ acceptsTypedChat: true }));
+    sessions = onList(sessions, list('agy', true));
+    expect(disabledTextarea(renderActive(sessions, ready))).toBe(false);
+    sessions = onAck(sessions, ack());
+    expect(disabledTextarea(renderActive(sessions, ready))).toBe(true);
+    // An explicit list value still wins over the ack.
+    sessions = onList(sessions, list('agy', true));
+    expect(disabledTextarea(renderActive(sessions, ready))).toBe(false);
+  });
+
+  test('a Codex session that needs a fresh socket renders the Reconnect button', () => {
+    const codex = ack({ harness: 'codex', acceptsTypedChat: true });
+    let sessions = onAck([], codex);
+    sessions = onList(sessions, list('codex', undefined));
+    sessions = onAck(sessions, codex);
+    expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(true);
+    const waiting: Conn = {
+      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
+    };
+    const html = renderActive(sessions, waiting);
+    expect(html).toContain('Codex chat is waiting');
+    expect(reconnectButton(html)).toBe(true);
+    // Once the connection no longer needs a fresh socket, the button goes.
+    expect(reconnectButton(renderActive(sessions, { ...waiting, structuredChatNeedsReconnect: false })))
+      .toBe(false);
+  });
+
+  test('a read-only Codex session never offers Reconnect', () => {
+    const sessions = onAck([], ack({ harness: 'codex', acceptsTypedChat: false }));
+    const html = renderActive(sessions, {
+      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
+    });
+    expect(html).toContain('read-only from Remi');
+    expect(reconnectButton(html)).toBe(false);
   });
 });
