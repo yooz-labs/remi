@@ -8,13 +8,15 @@
  *     bun run packages/daemon/tests/harness/agy/acp-remi-live.ts [--evidence <dir>]
  *
  * Inputs (owner ruling Q2): the strict home is owner-provisioned, already signed in and
- * isolated; it is validated by inspection before any process starts, never written by this
- * script, and no sign-in file is imported or copied (`REMI_A3_AGY_AUTH_FILE` exits 2). The
- * receipt must be the one the policy qualification wrote for that home and the pinned binary.
- * Everything else (remi state, workspaces, the client identity) is disposable scratch under
- * `$TMPDIR/remi-a3b-live-*`, removed at the end.
+ * isolated; it is validated by inspection before any process starts (`validateOwnerAgyHome`,
+ * which also requires agy's sign-in token by metadata only, never opening it), never written by
+ * this script, and no sign-in file is imported or copied (`REMI_A3_AGY_AUTH_FILE` exits 2). The
+ * receipt must be the schema 2 one the policy qualification wrote for that home and the pinned
+ * binary. Everything else (remi state, workspaces, the client identity) is disposable scratch
+ * under `$TMPDIR/remi-a3b-live-*`, removed at the end.
  *
- * What it observes, as a signed client speaking the existing Web/Native protocol (no new wire):
+ * What it observes, through a protocol test client in this script that signs in with a device
+ * key and speaks the existing Web/Native wire (no new wire):
  *   L1  a PTY agy daemon reports `acceptsTypedChat: false`
  *   L2  the qualified ACP daemon reports `acceptsTypedChat: true` and lists `chat_acceptance`
  *   L3  two correlated turns, each `user_input_result: accepted` for its own message id
@@ -22,12 +24,19 @@
  *   L5  an `ask_question` card after `end_turn`: chat refused, only the human answer resolves it
  *   L6  a bare Escape cancels a running turn; a follow-up is delivered
  *   L7  the history keeps the turns (`transcript_load_request`)
- *   L8  Stop ends the daemon and agy's process group (no leaked worker)
- *   M1  through the hub: an enrolled agy ACP parent, a delegated agy ACP worker, takeover
- *       (`human_active`), and revocation with no leaked worker
- * Protocol evidence only: nothing here is rendered or run on a device.
+ *   L8  Stop through the protocol (`kill_session_request`, what the web client's Stop sends)
+ *       ends the session and the daemon, with no leaked agy process
+ *   M1  through the hub: an enrolled agy ACP parent, a delegated agy ACP worker, a confirmed
+ *       parent-to-worker `send_message` (accepted, and the worker's own history holds the input
+ *       and its reply), takeover (`human_active` refuses the parent), revocation, and Stop of
+ *       both sessions through the protocol with no leaked worker
+ *   S1, S2  signed Web and signed Native client acceptance: NOT performed here, always recorded
+ *       `not_run`. The protocol client is protocol evidence only; nothing here is rendered or run
+ *       in a signed app or on a device, so that evidence must come from the signed apps.
+ * A signal is sent to a daemon only as cleanup, after the verdicts that depend on it are recorded.
  *
- * Exit codes: 0 every check passed; 1 a check failed; 2 prohibited input; 3 missing inputs.
+ * Exit codes: 0 every check passed (unreachable while S1 and S2 are `not_run`); 1 a check failed;
+ * 2 prohibited input; 3 incomplete (missing inputs, or any check `not_run`, S1 and S2 included).
  */
 
 import { spawnSync } from 'node:child_process';
@@ -51,6 +60,7 @@ import {
   createAuthResponse,
   createHello,
   createIdentity,
+  createKillSessionRequest,
   createPong,
   createTranscriptLoadRequest,
   createUserInput,
@@ -248,11 +258,69 @@ async function startDaemon(
   throw new Error('daemon did not start');
 }
 
-async function stop(daemon: Daemon): Promise<number | null> {
+/** Cleanup only, never a verdict: signal a daemon the script started, if it is still running. */
+async function cleanupStop(daemon: Daemon): Promise<void> {
+  if (daemon.proc.exitCode !== null) return;
   daemon.proc.kill('SIGINT');
   const exited = await Promise.race([daemon.proc.exited, Bun.sleep(20_000).then(() => null)]);
   if (exited === null) daemon.proc.kill('SIGKILL');
-  return exited;
+}
+
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Stop a session the way the web client does: `kill_session_request` for the client's session,
+ * then wait for the `kill_session_response` that answers it.
+ */
+async function protocolStop(client: Client): Promise<{ success: boolean; detail: string }> {
+  const request = createKillSessionRequest(sessionOf(client));
+  const from = client.received.length;
+  client.send(request);
+  const reply = await client.next(
+    (m) => m['type'] === 'kill_session_response' && m['requestId'] === request.id,
+    30_000,
+    from,
+  );
+  if (reply === null) return { success: false, detail: 'no kill_session_response' };
+  return {
+    success: reply['success'] === true,
+    detail: `kill_session_response success ${String(reply['success'])}${reply['error'] ? ` (${String(reply['error'])})` : ''}`,
+  };
+}
+
+/** A session daemon's live-sessions entry (port and pid), read from the scratch remi home. */
+function liveEntry(remiHome: string, sessionId: string): { wsPort: number; pid: number } | null {
+  try {
+    const entry = JSON.parse(
+      readFileSync(join(remiHome, 'live-sessions', `${sessionId}.json`), 'utf8'),
+    ) as { wsPort?: unknown; pid?: unknown };
+    return typeof entry.wsPort === 'number' && typeof entry.pid === 'number'
+      ? { wsPort: entry.wsPort, pid: entry.pid }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Load a session's history through the protocol and return its entries (role and content). */
+async function loadHistory(client: Client): Promise<{ role: string; content: string }[]> {
+  const from = client.received.length;
+  client.send(createTranscriptLoadRequest(sessionOf(client)));
+  await Bun.sleep(3_000);
+  return client.received
+    .slice(from)
+    .filter((m) => m.type === 'transcript_content')
+    .map((m) => {
+      const entry = m as unknown as { role: string; content: string };
+      return { role: String(entry.role), content: String(entry.content) };
+    });
 }
 
 /** agy processes whose environment names the strict home (ours), by pid. */
@@ -355,7 +423,7 @@ async function main(): Promise<number> {
       );
     } finally {
       c.close();
-      await stop(daemon);
+      await cleanupStop(daemon);
     }
   }
 
@@ -473,30 +541,50 @@ async function main(): Promise<number> {
         : 'fail',
       `${history.length} messages`,
     );
+
+    // L8: Stop through the protocol, the request the web client's Stop sends; no signal.
+    const stopped = await protocolStop(c);
+    const exitCode = await Promise.race([daemon.proc.exited, Bun.sleep(20_000).then(() => null)]);
+    await Bun.sleep(2_000);
+    const leaked = agyProcesses().filter((p) => !before.has(p));
+    record(
+      'L8 Stop (kill_session_request) ends the session and the daemon, with no leaked agy process',
+      stopped.success && exitCode !== null && leaked.length === 0 ? 'pass' : 'fail',
+      `${stopped.detail}; daemon exit ${String(exitCode)}; new agy processes left ${leaked.length}`,
+    );
   } finally {
     c.close();
+    await cleanupStop(daemon);
   }
-  // L8: Stop.
-  const exitCode = await stop(daemon);
-  await Bun.sleep(2_000);
-  const leaked = agyProcesses().filter((p) => !before.has(p));
-  record(
-    'L8 Stop ends the daemon and agy, with no leaked worker',
-    exitCode !== null && leaked.length === 0 ? 'pass' : 'fail',
-    `daemon exit ${String(exitCode)}; new agy processes left ${leaked.length}`,
-  );
 
   await m1(env, workspace('repo-m1'), client, before);
-  return checks.some((x) => x.verdict === 'fail') ? 1 : 0;
+
+  // What this script cannot do: the signed apps. The gate stays pending until that evidence exists.
+  record(
+    'S1 signed Web client acceptance',
+    'not_run',
+    'not performed by this script (a protocol test client, protocol evidence only); the evidence must come from the signed Web app',
+  );
+  record(
+    'S2 signed Native client acceptance',
+    'not_run',
+    'not performed by this script (a protocol test client, protocol evidence only); the evidence must come from the signed Native app',
+  );
+  if (checks.some((x) => x.verdict === 'fail')) return 1;
+  return checks.some((x) => x.verdict === 'not_run') ? 3 : 0;
 }
 
-/** M1 through the hub: an agy ACP parent, an agy ACP worker, takeover and revocation. */
+/**
+ * M1 through the hub: an agy ACP parent, an agy ACP worker, a confirmed send, takeover,
+ * revocation and Stop through the protocol.
+ */
 async function m1(
   env: Record<string, string>,
   repo: string,
   client: (label: string) => Client,
   before: Set<number>,
 ): Promise<void> {
+  const remiHome = env['REMI_HOME'] as string;
   const hub = await startDaemon(['serve'], env, repo);
   const owner = (...words: string[]) => {
     const r = spawnSync('bun', [ENTRY, 'subagents', ...words], {
@@ -507,6 +595,7 @@ async function m1(
     });
     return { code: r.status, out: r.stdout ?? '', err: r.stderr ?? '' };
   };
+  const opened: Client[] = [];
   try {
     const enrolled = owner('enroll', '--harness', 'agy', '--dir', repo);
     let parent: { session_id: string; port: number } | null = null;
@@ -521,7 +610,9 @@ async function m1(
       `exit ${String(enrolled.code)} ${enrolled.err.trim().slice(0, 200)}`,
     );
     if (parent === null) return;
+    const parentEntry = liveEntry(remiHome, parent.session_id);
     const p = client('parent');
+    opened.push(p);
     await p.connect(parent.port);
     await waitIdle(p);
     const spawnTurn = chat(
@@ -542,19 +633,76 @@ async function m1(
       child !== undefined ? 'pass' : 'fail',
       `${children.length} workers listed`,
     );
+    let worker: Client | null = null;
+    const workerEntry = child ? liveEntry(remiHome, child.session_id) : null;
     if (child) {
-      const takeover = owner('takeover', child.session_id);
-      const sendTurn = chat(
+      // M1c: a confirmed parent-to-worker send before any takeover. The parent's reply is what the
+      // model relays from send_message, wait_agent and read_messages; the worker's own history,
+      // read here through the protocol, is the confirmation that does not depend on the model.
+      const nonce = generateId().replace(/-/g, '').slice(0, 12);
+      const token = `WORKER_${nonce}`;
+      const sendMark = p.received.length;
+      const confirmTurn = chat(
         p,
-        `Use the remi MCP tool send_message to agent ${child.agent_id} with text "Reply with exactly: AFTER_TAKEOVER". Reply with only the result it returned.`,
+        `Use the remi MCP tool send_message with agent_id "${child.agent_id}", request_id "a3b-m1-${nonce}" and message "Reply with exactly: ${token}". Then call the remi MCP tool wait_agent with that agent_id until it reports ready, then call read_messages with that agent_id. Reply with only the send_message result and the read_messages result, as JSON.`,
       );
-      const sendResult = await resultFor(p, sendTurn);
-      const sendReply = p.received
+      const confirmResult = await resultFor(p, confirmTurn);
+      const parentReply = (await loadHistory(p))
+        .filter((m) => m.role === 'assistant')
+        .map((m) => m.content)
+        .join('\n');
+      const liveReply = p.received
+        .slice(sendMark)
         .filter((m) => m.type === 'transcript_content')
         .map((m) => String((m as unknown as { content: string }).content))
         .join('\n');
+      const relayed = `${parentReply}\n${liveReply}`;
+      let workerInput = false;
+      let workerAnswered = false;
+      if (workerEntry) {
+        worker = client('worker');
+        opened.push(worker);
+        await worker.connect(workerEntry.wsPort);
+        const until = Date.now() + TURN_MS;
+        while (Date.now() < until && !(workerInput && workerAnswered)) {
+          const history = await loadHistory(worker);
+          workerInput = history.some(
+            (m) => m.role === 'user' && m.content.includes(`Reply with exactly: ${token}`),
+          );
+          workerAnswered = history.some((m) => m.role === 'assistant' && m.content.includes(token));
+        }
+      }
+      const accepted = /accepted/.test(relayed);
+      const relayedTurn = relayed.includes(token) && /completed/.test(relayed);
       record(
-        'M1c takeover sets human_active; the parent is refused',
+        'M1c a parent-to-worker send_message is accepted, and the worker takes the input and finishes its turn',
+        confirmResult?.['type'] === 'user_input_result' &&
+          accepted &&
+          relayedTurn &&
+          workerInput &&
+          workerAnswered
+          ? 'pass'
+          : 'fail',
+        `parent turn ${String(confirmResult?.['type'])}; parent relays accepted ${accepted}, a completed turn with the reply ${relayedTurn}; worker history (protocol, ${workerEntry ? 'read' : 'no live-sessions entry'}): input ${workerInput}, reply ${workerAnswered}`,
+      );
+
+      // M1d: takeover, then the parent's send is refused.
+      const takeover = owner('takeover', child.session_id);
+      const takeoverMark = p.received.length;
+      const sendTurn = chat(
+        p,
+        `Use the remi MCP tool send_message with agent_id "${child.agent_id}" and message "Reply with exactly: AFTER_TAKEOVER". Reply with only the result it returned.`,
+      );
+      const sendResult = await resultFor(p, sendTurn);
+      const sendReply = [
+        ...p.received
+          .slice(takeoverMark)
+          .filter((m) => m.type === 'transcript_content')
+          .map((m) => String((m as unknown as { content: string }).content)),
+        ...(await loadHistory(p)).filter((m) => m.role === 'assistant').map((m) => m.content),
+      ].join('\n');
+      record(
+        'M1d takeover sets human_active; the parent is refused',
         takeover.code === 0 &&
           sendResult?.['type'] === 'user_input_result' &&
           /human_active/.test(sendReply)
@@ -563,30 +711,51 @@ async function m1(
         `takeover exit ${String(takeover.code)}; parent reply mentions human_active ${/human_active/.test(sendReply)}`,
       );
     }
-    p.close();
     const revoked = owner('revoke', parent.session_id);
-    record('M1d revoke', revoked.code === 0 ? 'pass' : 'fail', `exit ${String(revoked.code)}`);
+    record('M1e revoke', revoked.code === 0 ? 'pass' : 'fail', `exit ${String(revoked.code)}`);
+
+    // M1f: Stop both sessions through the protocol (no signal), then look for leaked agy.
+    const stops: string[] = [];
+    let stoppedAll = true;
+    for (const [label, c, entry] of [
+      ['worker', worker, workerEntry],
+      ['parent', p, parentEntry],
+    ] as const) {
+      if (c === null || entry === null) {
+        stops.push(`${label}: not stopped (no client or live-sessions entry)`);
+        stoppedAll = false;
+        continue;
+      }
+      const stopped = await protocolStop(c);
+      const until = Date.now() + 20_000;
+      while (Date.now() < until && pidAlive(entry.pid)) await Bun.sleep(250);
+      const gone = !pidAlive(entry.pid);
+      stops.push(`${label}: ${stopped.detail}, daemon exited ${gone}`);
+      stoppedAll = stoppedAll && stopped.success && gone;
+    }
+    await Bun.sleep(2_000);
+    const leaked = agyProcesses().filter((x) => !before.has(x));
+    record(
+      'M1f Stop (kill_session_request) ends the parent and the worker, with no leaked agy worker',
+      stoppedAll && leaked.length === 0 ? 'pass' : 'fail',
+      `${stops.join('; ')}; new agy processes left ${leaked.length}`,
+    );
   } finally {
-    await stop(hub);
-    for (const entry of existsSync(join(env['REMI_HOME'] as string, 'live-sessions'))
-      ? readdirSync(join(env['REMI_HOME'] as string, 'live-sessions'))
+    for (const c of opened) c.close();
+    // Cleanup only, after the verdicts: the hub and any session daemon still running.
+    await cleanupStop(hub);
+    for (const entry of existsSync(join(remiHome, 'live-sessions'))
+      ? readdirSync(join(remiHome, 'live-sessions'))
       : []) {
       try {
         const { pid } = JSON.parse(
-          readFileSync(join(env['REMI_HOME'] as string, 'live-sessions', entry), 'utf8'),
+          readFileSync(join(remiHome, 'live-sessions', entry), 'utf8'),
         ) as { pid: number };
         process.kill(pid, 'SIGINT');
       } catch {
         // gone
       }
     }
-    await Bun.sleep(3_000);
-    const leaked = agyProcesses().filter((x) => !before.has(x));
-    record(
-      'M1e Stop leaves no agy worker',
-      leaked.length === 0 ? 'pass' : 'fail',
-      `new agy processes left ${leaked.length}`,
-    );
   }
 }
 
