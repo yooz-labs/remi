@@ -228,6 +228,7 @@ export class AcpAgySession {
   private readonly holds = new Map<UUID, PermissionHold>();
   private readonly questions = new Map<string, PendingQuestion>();
   private readonly questionIds = new Map<UUID, string>();
+  private readonly questionArgs = new Map<string, Record<string, unknown>>();
   private readonly closedToolCalls = new Set<string>();
   private readonly closedQuestionIds = new Set<UUID>();
   private readonly history: TranscriptContentMessage[] = [];
@@ -748,6 +749,7 @@ export class AcpAgySession {
   private openQuestion(toolCallId: string, update: Record<string, unknown>): void {
     if (this.questions.has(toolCallId) || this.closedToolCalls.has(toolCallId)) return;
     const args = askQuestionArgs(update) ?? {};
+    this.questionArgs.set(toolCallId, args);
     const formatted = formatAgyAskQuestionCard(args);
     const options = askQuestionOptions(args);
     const questionId = generateId();
@@ -771,11 +773,21 @@ export class AcpAgySession {
     }
   }
 
+  private representQuestion(previous: PendingQuestion): void {
+    if (this.phase !== 'ready') return;
+    this.questions.delete(previous.toolCallId);
+    this.questionIds.delete(previous.questionId);
+    this.rememberClosedQuestion(previous.questionId);
+    const args = this.questionArgs.get(previous.toolCallId) ?? {};
+    this.openQuestion(previous.toolCallId, { rawInput: args, name: 'ask_question' });
+  }
+
   private closeQuestion(toolCallId: string): void {
     const pending = this.questions.get(toolCallId);
     if (pending === undefined) return;
     this.questions.delete(toolCallId);
     this.questionIds.delete(pending.questionId);
+    this.questionArgs.delete(toolCallId);
     this.closedToolCalls.add(toolCallId);
     this.trimClosed();
     this.rememberClosedQuestion(pending.questionId);
@@ -829,6 +841,8 @@ export class AcpAgySession {
         return 'refused';
     }
     if (text === null || answerTextRefusal(text)) return 'refused';
+    // The answer is a prompt: it is written only under the caller's authority commit.
+    if (commit === undefined) return 'refused';
     const answerText = text;
     const write = (): HeldAnswerOutcome => {
       // Revalidated under the commit: the same question, still open, on the same runtime.
@@ -879,7 +893,11 @@ export class AcpAgySession {
         const hold = this.holds.get(questionId);
         // Dismissed elsewhere: agy hears a rejection, never an approval.
         if (hold !== undefined) this.settleHold(hold, 'reject', null);
-        // A question card dismissed elsewhere leaves agy's question pending; input stays refused.
+        // A question card dismissed elsewhere (its Cancel, a stale answer) leaves agy's question
+        // pending, and every normal prompt refused; a fresh card keeps it answerable.
+        const toolCallId = this.questionIds.get(questionId);
+        const pending = toolCallId === undefined ? undefined : this.questions.get(toolCallId);
+        if (pending !== undefined && pending.state === 'open') this.representQuestion(pending);
       },
       isHeld: (questionId) =>
         this.holds.has(questionId) ||
@@ -923,6 +941,7 @@ export class AcpAgySession {
     for (const pending of [...this.questions.values()]) {
       this.questions.delete(pending.toolCallId);
       this.questionIds.delete(pending.questionId);
+      this.questionArgs.delete(pending.toolCallId);
       this.rememberClosedQuestion(pending.questionId);
       this.deps.sessionRegistry.removeQuestion(this.deps.sessionId, pending.questionId, reason);
       this.dismissCard(pending.questionId, 'cancelled', 'harness');

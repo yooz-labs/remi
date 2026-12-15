@@ -371,11 +371,13 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     expect(session.isFenced).toBe(false);
   });
 
-  test('cancel and an unknown option do not answer a question', async () => {
+  test('cancel, an unknown option or a missing commit do not answer a question', async () => {
     const { session, rec } = makeSession();
     await session.start();
     await settle(session.writer.send('ASK', 'human', () => true));
     const card = rec.cards[0] as Question;
+    const alpha = { kind: 'option' as const, option: option('Alpha', '1') };
+    const beta = { kind: 'option' as const, option: option('Beta', '2') };
     expect(await session.decisions.answerHeld(card.id, { kind: 'cancel' }, allow)).toBe('refused');
     expect(
       await session.decisions.answerHeld(
@@ -384,8 +386,18 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
         allow,
       ),
     ).toBe('refused');
+    expect(await session.decisions.answerHeld(card.id, alpha)).toBe('refused');
     expect(promptTexts()).toEqual(['ASK']);
     expect(session.writer.readiness()).toBe('prompt_up');
+    // The card is dismissed elsewhere while agy still waits: a fresh card keeps it answerable.
+    session.decisions.retireQuestion(card.id);
+    expect(rec.cards).toHaveLength(2);
+    const fresh = rec.cards[1] as Question;
+    expect(fresh.id).not.toBe(card.id);
+    expect(await session.decisions.answerHeld(card.id, alpha, allow)).toBe('closed');
+    expect(await session.decisions.answerHeld(fresh.id, beta, allow)).toBe('resolved');
+    await waitFor(() => session.writer.readiness() === 'ready');
+    expect(promptTexts()).toEqual(['ASK', 'Beta']);
   });
 
   test('permission holds answer with the request option ids; deny has zero effect, allow once has one', async () => {
