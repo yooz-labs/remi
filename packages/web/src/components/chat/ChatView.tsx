@@ -57,6 +57,18 @@ export function chatUnavailableReason(
   return null;
 }
 
+/**
+ * Whether the composer offers Reconnect (#1881 P2): a Codex session with a chat writer whose
+ * structured-chat connection needs a fresh socket. A read-only session never offers it.
+ */
+export function chatReconnectAvailable(
+  session: Pick<UISession, 'harness' | 'acceptsTypedChat'>,
+  connection: Pick<ConnectionState, 'structuredChatNeedsReconnect'> | null | undefined,
+): boolean {
+  return session.harness === 'codex' && session.acceptsTypedChat !== false &&
+    connection?.structuredChatNeedsReconnect === true;
+}
+
 interface ChatViewProps {
   readonly session: UISession;
   readonly messages: readonly UIMessage[];

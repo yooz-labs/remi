@@ -21,6 +21,9 @@ import {
   runProfileCreateIfAllowed,
 } from '../../src/lib/profile-sheet-state';
 import type { ProfileSheetState } from '../../src/lib/profile-sheet-state';
+import { applyHelloAckSession, discoveredSessions } from '../../src/lib/session-list-state';
+import type { ConnectionId } from '../../src/types';
+import type { DiscoverableSession } from '@remi/shared/types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_SOURCE = readFileSync(join(HERE, '../../src/App.tsx'), 'utf-8');
@@ -62,8 +65,21 @@ function readyProfileState(): ProfileSheetState {
 
 describe('App profile wiring', () => {
   test('copies the profile from hello_ack and session_list_response', () => {
-    expect(caseBlock('hello_ack')).toContain('profile: message.profile');
-    expect(caseBlock('session_list_response')).toContain('profile: ds.profile');
+    // The handlers apply the shared updates, which copy the profile (lib/session-list-state).
+    expect(caseBlock('hello_ack')).toContain('applyHelloAckSession(prev, {');
+    expect(caseBlock('session_list_response')).toContain('discoveredSessions(message.sessions, {');
+    expect(caseBlock('session_list_response')).toContain('mergeSessionList(prev, {');
+    const profile = { id: 'work', label: 'Work' } as const;
+    const connectionId = 'host:19200' as ConnectionId;
+    const [acked] = applyHelloAckSession([], {
+      connectionId, sessionId: 's1', relayConnection: false, claudeSessionId: undefined,
+      transcriptPath: undefined, profileDisplay: 'card', message: { profile },
+    });
+    expect(acked?.profile).toEqual(profile);
+    const [listed] = discoveredSessions([{
+      sessionId: 's2', projectPath: '/p', status: 'idle', lastActivity: now(), source: 'daemon', profile,
+    } as DiscoverableSession], { connectionId, activeSessionId: null, helloAckSessionId: null, profileDisplay: 'card' });
+    expect(listed?.profile).toEqual(profile);
   });
 
   test('the hook routes both profile requests through the gated senders', () => {
