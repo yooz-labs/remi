@@ -53,6 +53,12 @@ export interface ConnectionHandlerDeps {
    */
   harnesses: () => readonly HarnessId[];
   /**
+   * Whether a session has a chat writer (#1881 P2; `sessionHasChatWriter`), named on every ack
+   * for that session so a direct client disables its composer before the session list arrives.
+   * Undefined (no getter, or no session behind the id) omits the field.
+   */
+  acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
+  /**
    * The capabilities named on every ack (#1237, ADR 0035): {@link DAEMON_CAPABILITIES} unless a
    * test gives another list to see it reach each ack.
    */
@@ -92,7 +98,12 @@ export type ConnectionHandlers = ReturnType<typeof createConnectionHandlers>;
 export function createConnectionHello(
   deps: Pick<
     ConnectionHandlerDeps,
-    'machine' | 'capabilities' | 'capabilitiesForConnection' | 'harnesses' | 'remiVersion'
+    | 'machine'
+    | 'capabilities'
+    | 'capabilitiesForConnection'
+    | 'harnesses'
+    | 'remiVersion'
+    | 'acceptsTypedChat'
   >,
   connectionId: UUID,
   sessionId: UUID | null,
@@ -102,8 +113,12 @@ export function createConnectionHello(
     deps.capabilitiesForConnection?.(connectionId) ?? deps.capabilities ?? DAEMON_CAPABILITIES;
   const descriptor = deps.machine?.();
   const machine = descriptor ? { ...descriptor, capabilities: selectedCapabilities } : undefined;
+  const acceptsTypedChat =
+    options.acceptsTypedChat ??
+    (sessionId === null ? undefined : deps.acceptsTypedChat?.(sessionId));
   return createHelloAck('1.0.0', sessionId, {
     ...options,
+    acceptsTypedChat,
     daemonVersion: deps.remiVersion,
     harnesses: machine?.harnesses ?? deps.harnesses(),
     capabilities: selectedCapabilities,

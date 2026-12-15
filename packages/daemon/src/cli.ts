@@ -196,6 +196,7 @@ import {
   broadcastWorkspaceChange,
   buildSessionList,
   visibleLivePorts as filterVisibleLivePorts,
+  sessionHasChatWriter,
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
 import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
@@ -1515,6 +1516,10 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // launch filled in separately; every session has an entry, a session with no
 // hook server just has nothing held.
 const harnessSessions: Map<UUID, HarnessSession> = new Map();
+/** The session list's and hello_ack's `acceptsTypedChat` (#1881 P2): the static chat writer. */
+function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
+  return sessionHasChatWriter(harnessSessions.get(sessionId));
+}
 const usageRefreshClosers = new Map<UUID, () => void>();
 function disposeUsageRefresh(sessionId: UUID): void {
   const close = usageRefreshClosers.get(sessionId);
@@ -1734,6 +1739,7 @@ const workspaceCache = new WorkspaceCache({
           sidecar: remotePolicy.sidecar,
           profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
           limitWait: currentProfileLimitWait,
+          acceptsTypedChat: sessionAcceptsChat,
           withholdTranscriptPaths: selectedProfile !== undefined,
           currentPort: () => PORT,
           getLivePorts: visibleLivePorts,
@@ -2241,6 +2247,7 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       sidecar: remotePolicy.sidecar,
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
       limitWait: currentProfileLimitWait,
+      acceptsTypedChat: sessionAcceptsChat,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
     true,
@@ -3365,6 +3372,7 @@ const sessionHandlers: SessionHandlers = createSessionHandlers({
   sidecar: remotePolicy.sidecar,
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
   limitWait: currentProfileLimitWait,
+  acceptsTypedChat: sessionAcceptsChat,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
   machine: machineDescriptor,
@@ -3636,6 +3644,7 @@ function publishSessionReadiness(
           capabilities,
           remiVersion: REMI_VERSION,
           harnesses: () => harnessRegistry.available(),
+          acceptsTypedChat: sessionAcceptsChat,
         },
         id,
         sessionId,
@@ -3680,6 +3689,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
   currentOwnedSession,
   harnessId,
   harnesses: () => harnessRegistry.available(),
+  acceptsTypedChat: sessionAcceptsChat,
   trackConnection: (id, adapterType) => registry.trackConnection(id, adapterType),
   untrackConnection: (id) => registry.untrackConnection(id),
   onConnectionAdded: () => updateRemiStatus({ connections: remiStatus.connections + 1 }),
