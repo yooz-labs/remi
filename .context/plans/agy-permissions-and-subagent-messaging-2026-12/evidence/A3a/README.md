@@ -47,6 +47,50 @@ Each guard removed in a scratch worktree at `2b0b1404` (R3 with the reworked tes
 | R5: Stop's `terminal === undefined` force-close | `session-events-harness.test.ts` "without a terminal" | 1 fail |
 | R6: the registry building its own runtime instead of the launch's | `session-registry.test.ts` "A3a" | 2 fail |
 
+## Review round 1 (RV-A3a-r1)
+
+Six findings (5 Important, 1 Minor) on `871aba11`, each fixed in its own commit with a regression test.
+
+| Finding | Fix | Commit |
+| --- | --- | --- |
+| Registry cleanup can affect the wrong launch | `closeSession` captures the session, fences a runtime that reports exit synchronously from inside `close()` (the nested exit does nothing; the outer call closes once under its reason), and rechecks ownership before clearing; `shutdown` captures the session and clears state and attachments only while it is still registered | `dedb7110` |
+| Overlapping runtime closes repeat PTY teardown | `ptySessionLaunch`'s runtime shares the close in flight; once settled, a later close reaches `PTYSession.close()`, which returns at once for an exited child | `dedb7110` |
+| Delegation identifies a launch by pid and binding | `bindDelegation` pins the harness runtime; the incarnation and the Claude and Codex writer reads resolve through `pinnedLaunch`, which requires both the per-session map and the registry to hold that runtime. Wire format and first-binding adoption unchanged | `e80966c1` |
+| Browser-link readiness can carry an old producer | The host captures the registered runtime when the producer goes ready (checked against the harness session's from `bindSession`); `contextFor` returns readiness only while the registry holds that runtime and the leased terminal, and a binding commit does not re-adopt a replacement | `4150f884` |
+| Headless guards run after terminal-dependent work | A typed answer is refused right after the held-answer path, before gate retirement and the screen checks (card kept); Stop reads the terminal before asking `promptUp`; the terminal view narrows before `runtimeFor` and the capture context | `fe50f1d2` |
+| Structured-send revert check exercises only `decisionCommit()` | A send through `StructuredChatService.handle()` and the real Codex writer, with the harness runtime replaced at the writer's final send boundary | `4dd5177f` |
+
+Tests added: `session-registry.test.ts` (reentrant exit, shutdown overlapping a new registration, one teardown counted on the real PTY, `pinnedLaunch` with a same-pid replacement in the map, the registry and both), `integration/browser-link-composition.test.ts` (same id, same running PTY, another runtime the host was never told of), `input-events.test.ts` and `session-events-harness.test.ts` (headless fixtures whose screen, prompt and retirement callbacks record every call; none runs), `terminal/view-service.test.ts` (signed WSS peer on a headless launch; neither `runtimeFor` nor `contextFor` is read), `structured-question-authority.test.ts` (no `turn/start` reaches the app-server; the result is refused).
+`tests/helpers/headless-launch.ts` gained `onClose` and `settle` hooks for the first two registry cases.
+
+Revert checks, each in a scratch worktree at `4dd5177f`: the named test fails with the fix removed and passes with it restored.
+
+| Removed | Test | Reverted | Restored |
+| --- | --- | --- | --- |
+| R7: `closeSession`'s reentrancy fence and ownership recheck | `session-registry` "reports its exit from inside close" | 1 fail | 1 pass |
+| R8: `shutdown`'s ownership check before clearing | `session-registry` "a shutdown still closing" | 1 fail | 1 pass |
+| R9: the shared in-flight close | `session-registry` "share one teardown" | 1 fail | 1 pass |
+| R10: `pinnedLaunch`'s runtime checks | `session-registry` "a pinned launch" | 1 fail | 1 pass |
+| R11: `contextFor`'s launch check | `browser-link-composition` "another runtime over the leased PTY" | 1 fail | 1 pass |
+| R12: the typed answer's early no-terminal refusal (back after the screen checks) | `input-events` "reads no screen" | 1 fail | 1 pass |
+| R13: Stop's terminal read before `promptUp` | `session-events-harness` "never asks the screen-backed" | 1 fail | 1 pass |
+| R14: the view's narrowing before `runtimeFor` and `contextFor` | `view-service` "before its capture context" | 1 fail | 1 pass |
+| R15: structured send's `harnessSession?.runtime !== session.runtime` | `structured-question-authority` (send path) | 1 fail | 1 pass |
+
+Gates on `4dd5177f`:
+
+| Command | Result |
+| --- | --- |
+| `bun run typecheck && bun run lint && typos` | exit 0; lint 0 errors, 52 warnings (pre-existing) |
+| `git diff --check` against the epic | exit 0 |
+| `git diff --name-only` against the epic | Scope files, tests, fixtures and this evidence only |
+| Gate test list | 4056 tests, 4043 pass, 1 skip, 12 fail (the same pre-existing Worker and APNs timeouts) |
+| Set 1 | 921 tests, 909 pass, 12 fail (the same 12) |
+| Set 2 | 214 tests, 214 pass, exit 0 |
+| `integration/browser-link-composition.test.ts` | 31 pass |
+
+The delegation fix is tested at `pinnedLaunch`; the `cli.ts` wiring around it (`bindDelegation`, `delegatedIncarnation`) is module-internal and covered by typecheck and the unchanged `mcp/delegated-session` tests, not by a test that constructs it.
+
 ## Deviations
 
 - `registerSession` also accepts a bare `PTYSession` and builds that PTY's launch itself.
