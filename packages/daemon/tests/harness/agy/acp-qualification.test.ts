@@ -1,6 +1,7 @@
 /**
- * Card A3: the ACP workspace guard, launch environment and qualification receipt, on real
- * directories (no agy process; the live behavior is `acp-policy-live.ts`).
+ * Cards A3 and A3b: the ACP workspace guard, launch environment, qualification receipt (its
+ * policy check and its file), and the owner-provisioned agy home check, on real directories,
+ * files, links and modes (no agy process; the live behavior is `acp-policy-live.ts`).
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -8,8 +9,11 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -18,14 +22,20 @@ import { join } from 'node:path';
 
 import {
   AGY_ACP_ARGS,
+  AGY_ACP_RECEIPT_RELATIVE,
   AGY_SETTINGS_RELATIVE,
   AGY_USER_CONFIG_RELATIVE,
   type AcpQualificationReceipt,
+  QUALIFIED_TOOL_PERMISSION,
   buildAcpEnv,
+  checkAcpSettingsPolicy,
   checkAcpWorkspace,
   fileSha256,
+  readAcpReceipt,
   readUserConfig,
+  validateOwnerAgyHome,
   verifyAcpReceipt,
+  writeAcpReceipt,
 } from '../../../src/harness/agy/acp-qualification.ts';
 
 let root: string;
@@ -260,10 +270,30 @@ describe('the qualification receipt', () => {
 
   test.each([
     [
-      'settings bytes',
+      'settings bytes (still strict, one byte changed)',
+      (h: string) =>
+        writeFileSync(join(h, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"} \n'),
+      'settings differ',
+    ],
+    [
+      'permissive settings (always-proceed)',
       (h: string) =>
         writeFileSync(join(h, AGY_SETTINGS_RELATIVE), '{"toolPermission":"always-proceed"}'),
-      'settings differ',
+      'settings toolPermission is not strict',
+    ],
+    [
+      'settings adding permissions.allow',
+      (h: string) =>
+        writeFileSync(
+          join(h, AGY_SETTINGS_RELATIVE),
+          '{"toolPermission":"strict","permissions":{"allow":["command(ls)"]}}',
+        ),
+      'settings allow permissions',
+    ],
+    [
+      'unparseable settings',
+      (h: string) => writeFileSync(join(h, AGY_SETTINGS_RELATIVE), '{"toolPermission":'),
+      'settings unparseable',
     ],
     [
       'a new user-level hooks file',
@@ -311,6 +341,31 @@ describe('the qualification receipt', () => {
     });
   });
 
+  test('refuses a receipt that pinned permissive bytes, though the hash matches', () => {
+    const { home, binary, receipt } = qualifiedHome();
+    writeFileSync(join(home, AGY_SETTINGS_RELATIVE), '{"toolPermission":"always-proceed"}\n');
+    const pinnedPermissive: AcpQualificationReceipt = {
+      ...receipt,
+      settings: {
+        sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
+        json: { toolPermission: 'always-proceed' },
+      },
+    };
+    expect(verifyAcpReceipt(pinnedPermissive, { binaryPath: binary, home })).toEqual({
+      ok: false,
+      reason: 'settings toolPermission is not strict',
+    });
+  });
+
+  test('refuses a receipt whose pinned settings hash was tampered with', () => {
+    const { home, binary, receipt } = qualifiedHome();
+    const tampered = { ...receipt, settings: { ...receipt.settings, sha256: '0'.repeat(64) } };
+    expect(verifyAcpReceipt(tampered, { binaryPath: binary, home })).toEqual({
+      ok: false,
+      reason: 'settings differ',
+    });
+  });
+
   test('retires when the settings file is gone', () => {
     const { home, binary, receipt } = qualifiedHome();
     rmSync(join(home, AGY_SETTINGS_RELATIVE));
@@ -318,5 +373,376 @@ describe('the qualification receipt', () => {
       ok: false,
       reason: 'settings missing',
     });
+  });
+});
+
+describe('checkAcpSettingsPolicy', () => {
+  test('admits the qualified strict policy, with or without ask and deny rules', () => {
+    expect(QUALIFIED_TOOL_PERMISSION).toBe('strict');
+    expect(checkAcpSettingsPolicy({ toolPermission: 'strict' })).toBeNull();
+    expect(
+      checkAcpSettingsPolicy({
+        toolPermission: 'strict',
+        permissions: { allow: [], ask: ['command(uname)'], deny: ['command(rm)'] },
+      }),
+    ).toBeNull();
+  });
+
+  test.each([
+    ['a non-object', ['strict'], 'settings are not an object'],
+    ['null', null, 'settings are not an object'],
+    ['no toolPermission', {}, 'settings toolPermission is not strict'],
+    [
+      'always-proceed',
+      { toolPermission: 'always-proceed' },
+      'settings toolPermission is not strict',
+    ],
+    [
+      'a differently cased value',
+      { toolPermission: 'Strict' },
+      'settings toolPermission is not strict',
+    ],
+    ['any agentMode', { toolPermission: 'strict', agentMode: 'default' }, 'settings set agentMode'],
+    [
+      'a non-empty allow list',
+      { toolPermission: 'strict', permissions: { allow: ['command(ls)'] } },
+      'settings allow permissions',
+    ],
+    [
+      'an allow value that is not a list',
+      { toolPermission: 'strict', permissions: { allow: 'command(ls)' } },
+      'settings allow permissions',
+    ],
+    [
+      'permissions that are not an object',
+      { toolPermission: 'strict', permissions: ['allow'] },
+      'settings permissions are not an object',
+    ],
+    [
+      'dangerouslySkipPermissions',
+      { toolPermission: 'strict', dangerouslySkipPermissions: false },
+      'settings key dangerouslySkipPermissions names a skip',
+    ],
+    [
+      'a nested key naming a skip, in any case',
+      { toolPermission: 'strict', ui: [{ SKIPConfirm: true }] },
+      'settings key ui[0].SKIPConfirm names a skip',
+    ],
+  ])('refuses %s', (_label, settings, expected) => {
+    expect(checkAcpSettingsPolicy(settings)).toBe(expected);
+  });
+});
+
+/** A fake, well-formed receipt for the receipt-file tests (no home or binary behind it). */
+function sampleReceipt(): AcpQualificationReceipt {
+  return {
+    schema: 1,
+    binary: { path: '/opt/agy/bin/agy', sha256: 'a'.repeat(64), version: '1.5.31' },
+    home: '/Volumes/agy-homes/strict',
+    settings: { sha256: 'b'.repeat(64), json: { toolPermission: 'strict' } },
+    userConfig: { 'config.json': 'c'.repeat(64) },
+    args: [...AGY_ACP_ARGS],
+    envKeys: ['HOME', 'LANG', 'PATH', 'TMPDIR'],
+    qualifiedAt: '2026-12-15T00:00:00.000Z',
+  };
+}
+
+describe('the receipt file', () => {
+  const receiptPath = (): string => join(root, 'state', AGY_ACP_RECEIPT_RELATIVE);
+
+  /** Write raw JSON as a private 0600 receipt, bypassing writeAcpReceipt's shape. */
+  function writeRaw(value: unknown): string {
+    const path = join(root, 'raw-receipt.json');
+    writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+    chmodSync(path, 0o600);
+    return path;
+  }
+
+  test('round-trips through writeAcpReceipt and readAcpReceipt with private modes', () => {
+    expect(AGY_ACP_RECEIPT_RELATIVE).toBe('agy-acp/receipt.json');
+    const path = receiptPath();
+    writeAcpReceipt(path, sampleReceipt());
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(statSync(join(root, 'state/agy-acp')).mode & 0o777).toBe(0o700);
+    expect(readAcpReceipt(path)).toEqual(sampleReceipt());
+  });
+
+  test('replaces an existing receipt and leaves no temporary file behind', () => {
+    const path = receiptPath();
+    writeAcpReceipt(path, sampleReceipt());
+    const second = { ...sampleReceipt(), qualifiedAt: '2026-12-16T00:00:00.000Z' };
+    writeAcpReceipt(path, second);
+    expect(readAcpReceipt(path)).toEqual(second);
+    expect(readdirSync(join(root, 'state/agy-acp'))).toEqual(['receipt.json']);
+  });
+
+  test('writeAcpReceipt refuses a relative path', () => {
+    expect(() => writeAcpReceipt('agy-acp/receipt.json', sampleReceipt())).toThrow();
+  });
+
+  test('refuses a relative path or a missing file', () => {
+    expect(readAcpReceipt('agy-acp/receipt.json')).toEqual({
+      refused: 'receipt path is not absolute',
+    });
+    expect(readAcpReceipt(join(root, 'missing.json'))).toEqual({
+      refused: 'receipt unreadable: ENOENT',
+    });
+  });
+
+  test('refuses a symlinked receipt, even one pointing at a valid receipt', () => {
+    const path = receiptPath();
+    writeAcpReceipt(path, sampleReceipt());
+    const link = join(root, 'linked-receipt.json');
+    symlinkSync(path, link);
+    expect(readAcpReceipt(link)).toEqual({ refused: 'receipt is a link' });
+  });
+
+  test('refuses a receipt that is a directory', () => {
+    mkdirSync(join(root, 'dir-receipt.json'));
+    expect(readAcpReceipt(join(root, 'dir-receipt.json'))).toEqual({
+      refused: 'receipt is not a regular file',
+    });
+  });
+
+  test.each([0o644, 0o640, 0o604, 0o660])('refuses a receipt with mode %o', (mode) => {
+    const path = receiptPath();
+    writeAcpReceipt(path, sampleReceipt());
+    chmodSync(path, mode);
+    expect(readAcpReceipt(path)).toEqual({ refused: 'receipt is readable by others' });
+  });
+
+  test('refuses a receipt that is not JSON', () => {
+    const path = join(root, 'garbage.json');
+    writeFileSync(path, '{not json', { mode: 0o600 });
+    expect(readAcpReceipt(path)).toEqual({ refused: 'receipt is not JSON' });
+  });
+
+  test.each([
+    [
+      'an unknown top-level key',
+      { ...sampleReceipt(), extra: true },
+      'receipt has unknown key extra',
+    ],
+    [
+      'a missing field',
+      (() => {
+        const { envKeys: _drop, ...rest } = sampleReceipt();
+        return rest;
+      })(),
+      'receipt lacks envKeys',
+    ],
+    ['another schema', { ...sampleReceipt(), schema: 2 }, 'unknown receipt schema'],
+    [
+      'an extra binary key',
+      { ...sampleReceipt(), binary: { ...sampleReceipt().binary, signer: 'x' } },
+      'receipt binary is malformed',
+    ],
+    [
+      'a relative binary path',
+      { ...sampleReceipt(), binary: { ...sampleReceipt().binary, path: 'bin/agy' } },
+      'receipt binary is malformed',
+    ],
+    [
+      'a short binary hash',
+      { ...sampleReceipt(), binary: { ...sampleReceipt().binary, sha256: 'abc' } },
+      'receipt binary is malformed',
+    ],
+    [
+      'a relative home',
+      { ...sampleReceipt(), home: 'homes/strict' },
+      'receipt home is not absolute',
+    ],
+    [
+      'a settings hash that is not hex',
+      { ...sampleReceipt(), settings: { sha256: 'Z'.repeat(64), json: {} } },
+      'receipt settings are malformed',
+    ],
+    [
+      'a user config value that is not a hash',
+      { ...sampleReceipt(), userConfig: { 'config.json': 1 } },
+      'receipt user config is malformed',
+    ],
+    [
+      'extra launch arguments',
+      { ...sampleReceipt(), args: [...AGY_ACP_ARGS, '--dangerously-skip-permissions'] },
+      'receipt args differ from the fixed launch arguments',
+    ],
+    [
+      'reordered launch arguments',
+      { ...sampleReceipt(), args: ['--stdio', 'acp', '--process-per-session'] },
+      'receipt args differ from the fixed launch arguments',
+    ],
+    [
+      'an environment key off the allowlist',
+      { ...sampleReceipt(), envKeys: ['HOME', 'REMI_AGY_INSTANCE_ID'] },
+      'receipt environment keys are off the allowlist',
+    ],
+    [
+      'an unparseable qualifiedAt',
+      { ...sampleReceipt(), qualifiedAt: 'yesterday' },
+      'receipt qualifiedAt is malformed',
+    ],
+  ])('refuses %s', (_label, value, expected) => {
+    expect(readAcpReceipt(writeRaw(value))).toEqual({ refused: expected });
+  });
+});
+
+describe('validateOwnerAgyHome', () => {
+  let everyday: string;
+
+  beforeEach(() => {
+    everyday = join(root, 'everyday');
+    mkdirSync(everyday, { mode: 0o700 });
+  });
+
+  /** A provisioned-looking agy home: settings and a user config, no sign-in file. */
+  function fakeHome(path: string): string {
+    mkdirSync(join(path, '.gemini/antigravity-cli'), { recursive: true });
+    mkdirSync(join(path, AGY_USER_CONFIG_RELATIVE, 'projects'), { recursive: true });
+    writeFileSync(join(path, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"}\n');
+    writeFileSync(join(path, AGY_USER_CONFIG_RELATIVE, 'config.json'), '{}');
+    chmodSync(path, 0o700);
+    return path;
+  }
+
+  const check = (home: string): string => {
+    const result = validateOwnerAgyHome(home, { everydayHome: everyday });
+    return result.ok ? 'ok' : result.reason;
+  };
+
+  /** Every path, type and mtime under a directory, to show the check wrote nothing. */
+  function snapshot(dir: string): string {
+    return (readdirSync(dir, { recursive: true }) as string[])
+      .sort()
+      .map((entry) => {
+        const st = statSync(join(dir, entry));
+        return `${entry}:${st.mode}:${st.mtimeMs}:${st.size}`;
+      })
+      .join('\n');
+  }
+
+  test('accepts a well-formed home, returns its canonical path and writes nothing', () => {
+    const home = fakeHome(join(root, 'agy-strict'));
+    const before = snapshot(home);
+    const beforeMode = statSync(home).mode;
+    expect(validateOwnerAgyHome(home, { everydayHome: everyday })).toEqual({ ok: true, home });
+    expect(snapshot(home)).toBe(before);
+    expect(statSync(home).mode).toBe(beforeMode);
+  });
+
+  test('refuses a relative or missing home', () => {
+    expect(check('agy-strict')).toBe('home is not an absolute path');
+    expect(check(join(root, 'missing'))).toBe('home unreadable: ENOENT');
+  });
+
+  test('refuses a home that is a file', () => {
+    writeFileSync(join(root, 'file-home'), '');
+    expect(check(join(root, 'file-home'))).toBe('home is not a directory');
+  });
+
+  test('refuses a symlinked home', () => {
+    const real = fakeHome(join(root, 'agy-real'));
+    symlinkSync(real, join(root, 'agy-link'));
+    expect(check(join(root, 'agy-link'))).toBe('home is a link');
+  });
+
+  test('refuses a home reached through a symlinked ancestor', () => {
+    const parent = join(root, 'real-parent');
+    mkdirSync(parent);
+    fakeHome(join(parent, 'agy'));
+    symlinkSync(parent, join(root, 'linked-parent'));
+    expect(check(join(root, 'linked-parent/agy'))).toBe('home has a linked ancestor');
+  });
+
+  test.each([0o770, 0o702, 0o720])('refuses a home with mode %o', (mode) => {
+    const home = fakeHome(join(root, 'agy-open'));
+    chmodSync(home, mode);
+    expect(check(home)).toBe('home is writable by others');
+  });
+
+  test('refuses the everyday home, a home inside it, and a home that contains it', () => {
+    fakeHome(everyday);
+    expect(check(everyday)).toBe('home is the everyday home');
+    const inside = fakeHome(join(everyday, 'agy'));
+    expect(check(inside)).toBe('home is inside the everyday home');
+    const outer = join(root, 'outer');
+    mkdirSync(outer);
+    fakeHome(outer);
+    const nestedEveryday = join(outer, 'me');
+    mkdirSync(nestedEveryday);
+    expect(validateOwnerAgyHome(outer, { everydayHome: nestedEveryday })).toEqual({
+      ok: false,
+      reason: 'home contains the everyday home',
+    });
+  });
+
+  test('refuses an everyday home given through a link to the candidate', () => {
+    const home = fakeHome(join(root, 'agy-strict'));
+    symlinkSync(home, join(root, 'everyday-alias'));
+    expect(validateOwnerAgyHome(home, { everydayHome: join(root, 'everyday-alias') })).toEqual({
+      ok: false,
+      reason: 'home is the everyday home',
+    });
+  });
+
+  test('admits a sibling whose name starts with the everyday home name', () => {
+    const home = fakeHome(join(root, 'everyday-agy'));
+    expect(check(home)).toBe('ok');
+  });
+
+  test('refuses a home with no agy settings (not provisioned)', () => {
+    const home = join(root, 'agy-empty');
+    mkdirSync(home, { mode: 0o700 });
+    expect(check(home)).toBe('home has no agy settings (not provisioned)');
+  });
+
+  test('refuses linked agy settings, or settings under a linked .gemini', () => {
+    const home = fakeHome(join(root, 'agy-linked-settings'));
+    const elsewhere = join(root, 'elsewhere.json');
+    writeFileSync(elsewhere, '{"toolPermission":"strict"}');
+    rmSync(join(home, AGY_SETTINGS_RELATIVE));
+    symlinkSync(elsewhere, join(home, AGY_SETTINGS_RELATIVE));
+    expect(check(home)).toBe('agy settings is a link');
+
+    const other = fakeHome(join(root, 'agy-linked-gemini'));
+    fakeHome(join(root, 'gemini-holder'));
+    rmSync(join(other, '.gemini'), { recursive: true });
+    symlinkSync(join(root, 'gemini-holder/.gemini'), join(other, '.gemini'));
+    expect(check(other)).toBe('agy settings has a linked ancestor');
+  });
+
+  test('refuses a linked entry in .gemini/config, and a linked .gemini/config root', () => {
+    const home = fakeHome(join(root, 'agy-linked-entry'));
+    const target = join(root, 'config-target.json');
+    writeFileSync(target, '{}');
+    rmSync(join(home, AGY_USER_CONFIG_RELATIVE, 'config.json'));
+    symlinkSync(target, join(home, AGY_USER_CONFIG_RELATIVE, 'config.json'));
+    expect(check(home)).toBe('user config entry config.json is not a file');
+
+    const other = fakeHome(join(root, 'agy-linked-root'));
+    const realConfig = join(root, 'real-config');
+    mkdirSync(realConfig);
+    rmSync(join(other, AGY_USER_CONFIG_RELATIVE), { recursive: true });
+    symlinkSync(realConfig, join(other, AGY_USER_CONFIG_RELATIVE));
+    expect(check(other)).toBe('user config root is a link');
+  });
+
+  test('refuses a home whose user config holds hooks', () => {
+    const home = fakeHome(join(root, 'agy-hooks'));
+    writeFileSync(join(home, AGY_USER_CONFIG_RELATIVE, 'hooks.json'), '{}');
+    expect(check(home)).toBe('user config entry hooks.json');
+  });
+
+  test('never reads a sign-in file (an unreadable one does not matter)', () => {
+    const home = fakeHome(join(root, 'agy-signed-in'));
+    const token = join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
+    writeFileSync(token, 'not-a-real-token');
+    chmodSync(token, 0o000);
+    try {
+      expect(check(home)).toBe('ok');
+    } finally {
+      chmodSync(token, 0o600);
+    }
+    expect(readFileSync(token, 'utf8')).toBe('not-a-real-token');
   });
 });

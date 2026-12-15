@@ -1,26 +1,46 @@
 /**
- * Antigravity ACP admission checks (Card A3): the workspace customization guard, the launch
- * environment and the host-local policy qualification receipt.
+ * Antigravity ACP admission checks (Cards A3 and A3b): the workspace customization guard, the
+ * launch environment, the owner-provisioned agy home check and the host-local policy
+ * qualification receipt.
  *
- * Nothing in the daemon launches `agy acp` yet. Card A3's lifecycle migration (the
- * `SessionRuntime` / optional terminal split) was stopped at the R4 audit, so these checks exist
- * for the live qualification script (`tests/harness/agy/acp-policy-live.ts`) and for the launch
- * path that the R4 prerequisite unblocks. They are written to fail closed: anything they do not
- * recognize is a refusal, never a pass.
+ * The daemon launches `agy acp` for opt-in remote chat (card A3b) only through these checks: a
+ * receipt read from `<remi state dir>/agy-acp/receipt.json` (`readAcpReceipt`), verified against
+ * the binary and home it pinned (`verifyAcpReceipt`), and a workspace with no non-inert
+ * customization (`checkAcpWorkspace`). The live qualification script
+ * (`tests/harness/agy/acp-policy-live.ts`) produces the receipt. Every check fails closed:
+ * anything it does not recognize is a refusal, never a pass.
  *
  * Why each check exists, all observed on agy 1.5.31 (S1 Probe A and the A3 live run):
  * - ACP has no `--settings` flag, so the effective tool policy is whatever the agy home's
  *   `settings.json` says. The receipt pins the bytes that were qualified against live side
- *   effects; a launch whose home has drifted is refused.
+ *   effects, and the current file must also still parse to the qualified `strict` policy; a
+ *   launch whose home has drifted is refused.
  * - ACP runs workspace hooks (`.agents/hooks.json` and the alternate roots) in untrusted
  *   folders, so a workspace with any non-inert customization is refused before `session/new`.
  * - Hook subprocesses inherit the agy process environment, including P1's per-instance
  *   `REMI_AGY_INSTANCE_ID`, so the ACP environment is an allowlist, not a denylist.
+ * - Owner ruling Q2 (2026-12-15): ACP runs only in an owner-provisioned, already signed-in,
+ *   isolated agy home. Nothing here imports, copies or reads a sign-in file, and nothing writes
+ *   inside an agy home (`validateOwnerAgyHome` only inspects it).
  */
 
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  constants,
+  closeSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 /** The customization roots agy discovers in a workspace and its ancestors (agy 1.5.31 docs). */
 export const AGY_CUSTOMIZATION_ROOTS: readonly string[] = [
@@ -199,6 +219,12 @@ export const AGY_USER_CONFIG_ALLOWED: readonly string[] = [
 /** agy creates this directory on `session/new` (empty on 1.5.31); its files are pinned too. */
 export const AGY_USER_CONFIG_PROJECTS = 'projects';
 
+/** The only `toolPermission` value that was qualified as an enforcing human-approval policy. */
+export const QUALIFIED_TOOL_PERMISSION = 'strict';
+
+/** Where the daemon reads the receipt, relative to the remi state directory. */
+export const AGY_ACP_RECEIPT_RELATIVE = 'agy-acp/receipt.json';
+
 export interface AcpQualificationReceipt {
   readonly schema: 1;
   readonly binary: { readonly path: string; readonly sha256: string; readonly version: string };
@@ -221,12 +247,69 @@ export function fileSha256(path: string): string {
   return sha256(readFileSync(path));
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** The first key, at any depth, whose name contains `skip` (case-insensitive), or null. */
+function findSkipKey(value: unknown, path: string): string | null {
+  if (Array.isArray(value)) {
+    for (const [i, item] of value.entries()) {
+      const found = findSkipKey(item, `${path}[${i}]`);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  for (const key of Object.keys(value)) {
+    const keyPath = path ? `${path}.${key}` : key;
+    if (key.toLowerCase().includes('skip')) return keyPath;
+    const found = findSkipKey(value[key], keyPath);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Does a parsed agy `settings.json` still say the qualified policy? Returns the refusal reason,
+ * or null. `toolPermission` must be exactly `strict`; any `agentMode` key, a non-empty
+ * `permissions.allow`, and any key naming a skip (such as `dangerouslySkipPermissions`) refuse.
+ * The receipt's byte hash already catches drift; this check names the reason and also refuses
+ * a receipt that pinned permissive bytes.
+ */
+export function checkAcpSettingsPolicy(settings: unknown): string | null {
+  if (!isRecord(settings)) return 'settings are not an object';
+  if (settings['toolPermission'] !== QUALIFIED_TOOL_PERMISSION) {
+    return 'settings toolPermission is not strict';
+  }
+  if (Object.hasOwn(settings, 'agentMode')) return 'settings set agentMode';
+  if (Object.hasOwn(settings, 'permissions')) {
+    const permissions = settings['permissions'];
+    if (!isRecord(permissions)) return 'settings permissions are not an object';
+    if (Object.hasOwn(permissions, 'allow')) {
+      const allow = permissions['allow'];
+      if (!Array.isArray(allow) || allow.length > 0) return 'settings allow permissions';
+    }
+  }
+  const skip = findSkipKey(settings, '');
+  if (skip) return `settings key ${skip} names a skip`;
+  return null;
+}
+
 /**
  * Hash every entry of the home's user-level config root (and its `projects/` files); any other
- * entry, a link, or an unreadable entry is a refusal.
+ * entry, a link (the root itself included), or an unreadable entry is a refusal.
  */
 export function readUserConfig(home: string): Record<string, string> | { refused: string } {
   const root = join(home, AGY_USER_CONFIG_RELATIVE);
+  try {
+    const rootStat = lstatSync(root);
+    if (rootStat.isSymbolicLink()) return { refused: 'user config root is a link' };
+    if (!rootStat.isDirectory()) return { refused: 'user config root is not a directory' };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return {};
+    return { refused: `user config unreadable: ${code}` };
+  }
   const out: Record<string, string> = {};
   const scan = (dir: string, prefix: string, allowDir: boolean): string | null => {
     let entries: string[];
@@ -234,7 +317,7 @@ export function readUserConfig(home: string): Record<string, string> | { refused
       entries = readdirSync(dir);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      return prefix === '' && code === 'ENOENT' ? null : `user config unreadable: ${code}`;
+      return `user config unreadable: ${code}`;
     }
     for (const entry of entries.sort()) {
       const path = join(dir, entry);
@@ -258,7 +341,8 @@ export function readUserConfig(home: string): Record<string, string> | { refused
 
 /**
  * Is the agy home and binary still the one that was qualified? Any difference (binary bytes,
- * settings bytes, a new or changed user-level config entry, a different home) retires ACP.
+ * settings bytes, settings that no longer parse to the strict policy, a new or changed
+ * user-level config entry, a different home) retires ACP.
  */
 export function verifyAcpReceipt(
   receipt: AcpQualificationReceipt,
@@ -276,13 +360,24 @@ export function verifyAcpReceipt(
   if (fileSha256(binaryPath) !== receipt.binary.sha256) {
     return { ok: false, reason: 'binary bytes differ' };
   }
-  let settingsSha: string;
+  let settingsBytes: Buffer;
   try {
-    settingsSha = fileSha256(join(receipt.home, AGY_SETTINGS_RELATIVE));
+    settingsBytes = readFileSync(join(receipt.home, AGY_SETTINGS_RELATIVE));
   } catch {
     return { ok: false, reason: 'settings missing' };
   }
-  if (settingsSha !== receipt.settings.sha256) return { ok: false, reason: 'settings differ' };
+  // The same bytes are parsed and hashed, so the two checks cannot see different files.
+  let settings: unknown;
+  try {
+    settings = JSON.parse(settingsBytes.toString('utf8'));
+  } catch {
+    return { ok: false, reason: 'settings unparseable' };
+  }
+  const policy = checkAcpSettingsPolicy(settings);
+  if (policy) return { ok: false, reason: policy };
+  if (sha256(settingsBytes) !== receipt.settings.sha256) {
+    return { ok: false, reason: 'settings differ' };
+  }
   const userConfig = readUserConfig(receipt.home);
   if ('refused' in userConfig) return { ok: false, reason: String(userConfig.refused) };
   const names = Object.keys(userConfig);
@@ -294,4 +389,227 @@ export function verifyAcpReceipt(
     return { ok: false, reason: 'user config differs' };
   }
   return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// The receipt file
+
+const RECEIPT_KEYS = [
+  'schema',
+  'binary',
+  'home',
+  'settings',
+  'userConfig',
+  'args',
+  'envKeys',
+  'qualifiedAt',
+] as const;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+const exactKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
+  const own = Object.keys(value);
+  return own.length === keys.length && own.every((k) => keys.includes(k));
+};
+
+/** Type-check a parsed receipt field by field; returns the refusal reason, or null. */
+function receiptShapeRefusal(value: unknown): string | null {
+  if (!isRecord(value)) return 'receipt is not an object';
+  for (const key of Object.keys(value)) {
+    if (!(RECEIPT_KEYS as readonly string[]).includes(key)) return `receipt has unknown key ${key}`;
+  }
+  for (const key of RECEIPT_KEYS) {
+    if (!Object.hasOwn(value, key)) return `receipt lacks ${key}`;
+  }
+  if (value['schema'] !== 1) return 'unknown receipt schema';
+  const binary = value['binary'];
+  if (
+    !isRecord(binary) ||
+    !exactKeys(binary, ['path', 'sha256', 'version']) ||
+    typeof binary['path'] !== 'string' ||
+    !isAbsolute(binary['path']) ||
+    typeof binary['sha256'] !== 'string' ||
+    !SHA256_HEX.test(binary['sha256']) ||
+    typeof binary['version'] !== 'string'
+  ) {
+    return 'receipt binary is malformed';
+  }
+  if (typeof value['home'] !== 'string' || !isAbsolute(value['home'])) {
+    return 'receipt home is not absolute';
+  }
+  const settings = value['settings'];
+  if (
+    !isRecord(settings) ||
+    !exactKeys(settings, ['sha256', 'json']) ||
+    typeof settings['sha256'] !== 'string' ||
+    !SHA256_HEX.test(settings['sha256'])
+  ) {
+    return 'receipt settings are malformed';
+  }
+  const userConfig = value['userConfig'];
+  if (
+    !isRecord(userConfig) ||
+    Object.values(userConfig).some((v) => typeof v !== 'string' || !SHA256_HEX.test(v))
+  ) {
+    return 'receipt user config is malformed';
+  }
+  const args = value['args'];
+  if (
+    !Array.isArray(args) ||
+    args.length !== AGY_ACP_ARGS.length ||
+    args.some((a, i) => a !== AGY_ACP_ARGS[i])
+  ) {
+    return 'receipt args differ from the fixed launch arguments';
+  }
+  const allowedEnv = ['HOME', 'TMPDIR', ...AGY_ACP_ENV_ALLOW];
+  const envKeys = value['envKeys'];
+  if (
+    !Array.isArray(envKeys) ||
+    envKeys.some((k) => typeof k !== 'string' || !allowedEnv.includes(k))
+  ) {
+    return 'receipt environment keys are off the allowlist';
+  }
+  const qualifiedAt = value['qualifiedAt'];
+  if (typeof qualifiedAt !== 'string' || Number.isNaN(Date.parse(qualifiedAt))) {
+    return 'receipt qualifiedAt is malformed';
+  }
+  return null;
+}
+
+/**
+ * Read the receipt the daemon trusts. Fails closed: the path must be absolute and name a regular
+ * file (never a link) owned by this user with no group or other permission bits, and its JSON
+ * must match the receipt schema exactly.
+ */
+export function readAcpReceipt(path: string): AcpQualificationReceipt | { refused: string } {
+  if (!isAbsolute(path)) return { refused: 'receipt path is not absolute' };
+  const uid = process.getuid?.();
+  if (uid === undefined) return { refused: 'no user id on this platform' };
+  let linkStat: ReturnType<typeof lstatSync>;
+  try {
+    linkStat = lstatSync(path);
+  } catch (err) {
+    return { refused: `receipt unreadable: ${(err as NodeJS.ErrnoException).code}` };
+  }
+  if (linkStat.isSymbolicLink()) return { refused: 'receipt is a link' };
+  if (!linkStat.isFile()) return { refused: 'receipt is not a regular file' };
+  let text: string;
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    return { refused: `receipt unreadable: ${(err as NodeJS.ErrnoException).code}` };
+  }
+  try {
+    // The descriptor is what is read, so the checks below apply to the bytes read.
+    const st = fstatSync(fd);
+    if (st.ino !== linkStat.ino || st.dev !== linkStat.dev) return { refused: 'receipt changed' };
+    if (!st.isFile()) return { refused: 'receipt is not a regular file' };
+    if ((st.mode & 0o077) !== 0) return { refused: 'receipt is readable by others' };
+    if (st.uid !== uid) return { refused: 'receipt is owned by another user' };
+    text = readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { refused: 'receipt is not JSON' };
+  }
+  const refusal = receiptShapeRefusal(parsed);
+  if (refusal) return { refused: refusal };
+  return parsed as AcpQualificationReceipt;
+}
+
+/**
+ * Write a receipt atomically: the parent directory is created 0700 when missing, the receipt is
+ * written 0600 to a fresh temporary file in the same directory and renamed over the target.
+ */
+export function writeAcpReceipt(path: string, receipt: AcpQualificationReceipt): void {
+  if (!isAbsolute(path)) throw new Error('receipt path is not absolute');
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // The temporary file was never created or is already gone.
+    }
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Owner-provisioned agy homes (Q2)
+
+export type OwnerAgyHomeCheck =
+  | { readonly ok: true; readonly home: string }
+  | { readonly ok: false; readonly reason: string };
+
+/** Is `inner` equal to or inside `outer`? Both are canonical absolute paths. */
+function isWithin(inner: string, outer: string): boolean {
+  const rel = relative(outer, inner);
+  return rel === '' || !(rel === '..' || rel.startsWith('../') || isAbsolute(rel));
+}
+
+/**
+ * Is `home` an owner-provisioned, isolated agy home (Q2)? Only inspects: it never writes,
+ * changes modes or deletes anything inside the home, and it never opens a sign-in file. A home
+ * looks signed in by holding agy's settings directory; the credentials themselves are not read.
+ */
+export function validateOwnerAgyHome(
+  home: string,
+  opts: { readonly everydayHome: string },
+): OwnerAgyHomeCheck {
+  if (!isAbsolute(home)) return { ok: false, reason: 'home is not an absolute path' };
+  const uid = process.getuid?.();
+  if (uid === undefined) return { ok: false, reason: 'no user id on this platform' };
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(home);
+  } catch (err) {
+    return { ok: false, reason: `home unreadable: ${(err as NodeJS.ErrnoException).code}` };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: 'home is a link' };
+  if (!st.isDirectory()) return { ok: false, reason: 'home is not a directory' };
+  const given = resolve(home);
+  let canonical: string;
+  try {
+    canonical = realpathSync(home);
+  } catch (err) {
+    return { ok: false, reason: `home unreadable: ${(err as NodeJS.ErrnoException).code}` };
+  }
+  if (canonical !== given) return { ok: false, reason: 'home has a linked ancestor' };
+  if (st.uid !== uid) return { ok: false, reason: 'home is owned by another user' };
+  if ((st.mode & 0o022) !== 0) return { ok: false, reason: 'home is writable by others' };
+  let everyday: string;
+  try {
+    everyday = realpathSync(opts.everydayHome);
+  } catch {
+    return { ok: false, reason: 'everyday home unresolvable' };
+  }
+  if (canonical === everyday) return { ok: false, reason: 'home is the everyday home' };
+  if (isWithin(canonical, everyday))
+    return { ok: false, reason: 'home is inside the everyday home' };
+  if (isWithin(everyday, canonical)) {
+    return { ok: false, reason: 'home contains the everyday home' };
+  }
+  const settingsPath = join(canonical, AGY_SETTINGS_RELATIVE);
+  try {
+    const settingsStat = lstatSync(settingsPath);
+    if (settingsStat.isSymbolicLink()) return { ok: false, reason: 'agy settings is a link' };
+    if (!settingsStat.isFile()) return { ok: false, reason: 'agy settings is not a file' };
+    if (realpathSync(settingsPath) !== settingsPath) {
+      return { ok: false, reason: 'agy settings has a linked ancestor' };
+    }
+  } catch {
+    return { ok: false, reason: 'home has no agy settings (not provisioned)' };
+  }
+  const userConfig = readUserConfig(canonical);
+  if ('refused' in userConfig) return { ok: false, reason: String(userConfig.refused) };
+  return { ok: true, home: canonical };
 }
