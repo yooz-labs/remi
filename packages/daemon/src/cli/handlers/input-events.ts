@@ -1351,18 +1351,30 @@ export function createInputHandlers(deps: InputHandlerDeps) {
   }
 
   /**
-   * The runtime a chat message was admitted against: the host's binding and the PTY, captured
-   * before the message waits for its turn (a delegated worker's inbox, M1), so a rotation or a new
-   * PTY while it waits refuses it rather than typing into the new runtime.
+   * The runtime a chat message was admitted against: the host's binding, the PTY and the
+   * connection's attachment identity, captured before the message waits for its turn (a
+   * delegated worker's inbox, M1), so a rotation, a new PTY, or a detach and re-attach of the
+   * same connection id while it waits refuses it rather than typing for someone no longer
+   * attached (ADV-M1).
    */
-  type ChatSnapshot = { readonly binding: string | undefined; readonly pty: ManagedSession['pty'] };
+  type ChatSnapshot = {
+    readonly binding: string | undefined;
+    readonly pty: ManagedSession['pty'];
+    readonly attachment: object;
+  };
 
-  /** Capture the host's binding even for a legacy sender with none (#1488); null when unreadable. */
-  const chatSnapshot = (session: ManagedSession): ChatSnapshot | null => {
+  /**
+   * Capture the host's binding even for a legacy sender with none (#1488), and the connection's
+   * present attachment token; null when either cannot be read.
+   */
+  const chatSnapshot = (session: ManagedSession, connectionId: UUID): ChatSnapshot | null => {
     try {
+      const attachment = sessionRegistry.getAttachmentToken(connectionId);
+      if (attachment === undefined) return null;
       return {
         binding: bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined,
         pty: session.pty,
+        attachment,
       };
     } catch {
       return null;
@@ -1445,9 +1457,12 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     };
     try {
       await pty.submitInput(content, (phase) => {
+        // The same attachment at both writes: a refusal after the text keeps its partial-input
+        // result (`inputMayBePartial` is already set then).
         if (
           session.sessionId !== sessionId ||
           sessionRegistry.getSessionForConnection(connectionId) !== session ||
+          sessionRegistry.getAttachmentToken(connectionId) !== snapshot.attachment ||
           sessionRegistry.getSession(session.sessionId) !== session ||
           session.pty !== pty
         ) {
@@ -1617,7 +1632,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       }
 
       // A failed read cannot establish a context safe to type into.
-      const snapshot = chatSnapshot(session);
+      const snapshot = chatSnapshot(session, connectionId);
       if (snapshot === null) {
         send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
         return;
