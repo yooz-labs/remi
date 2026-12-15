@@ -1681,8 +1681,30 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
 
       const transcriptA = path.join(fakeA, 'transcript_full.jsonl');
       const foreignTranscript = path.join(fakeB, 'foreign_transcript_full.jsonl');
-      fs.writeFileSync(transcriptA, '');
-      fs.writeFileSync(foreignTranscript, '');
+      // Seed both transcripts with distinct messages before any foreign hook fires so
+      // session.chat.readHistory() deterministically proves which transcript is bound.
+      fs.writeFileSync(
+        transcriptA,
+        `${JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-14T00:00:00Z',
+          content: 'SESSION A ORIGINAL REPLY',
+        })}\n`,
+      );
+      fs.writeFileSync(
+        foreignTranscript,
+        `${JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-14T00:00:00Z',
+          content: 'FOREIGN SECRET REPLY',
+        })}\n`,
+      );
 
       // SessionStart fired from A hits A and skips B cleanly
       const startAOnA = await runHookAs(
@@ -1742,44 +1764,108 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       const cardA = mustItem(a.presented[0], 'Session A card');
       expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
 
-      // Defense-in-depth: even a direct HTTP hook to Session A with a foreign conversationId
-      // must NOT rotate boundConversationId, overwrite SessionStore, rebind transcript, or
-      // force-release Session A's open hold.
-      const foreignResp = await fetch(cfgA.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-remi-bridge-nonce': cfgA.nonce,
-        },
-        body: JSON.stringify({
-          event: 'SessionStart',
-          payload: {
-            hookEventName: 'SessionStart',
-            conversationId: CHILD_CONV_ID,
-            rootConversationId: CHILD_CONV_ID,
-            transcriptPath: foreignTranscript,
+      // Defense-in-depth: even direct HTTP hooks to Session A with a foreign main
+      // conversationId (SessionStart, Stop, PreToolUse) must be rejected before dispatch:
+      // they must NOT rotate boundConversationId, overwrite SessionStore, rebind transcript,
+      // create cards, or release Session A's open hold.
+      const postDirectA = (event: string, payload: Record<string, unknown>) =>
+        fetch(cfgA.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-remi-bridge-nonce': cfgA.nonce,
           },
-        }),
-      });
-      expect(foreignResp.status).toBe(200);
-      expect(a.store.findByRemiSessionId(a.sid)?.harnessSessionId).toBe(CONV_ID);
-      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
-      expect(
-        a.logs.some((l) => l.includes('ignoring hook metadata for foreign conversation')),
-      ).toBe(true);
+          body: JSON.stringify({ event, payload }),
+        });
 
-      // Foreign transcript writes must NOT stream into Session A
-      fs.appendFileSync(
-        foreignTranscript,
-        `${JSON.stringify({
-          step_index: 1,
-          source: 'MODEL',
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          created_at: '2026-12-14T00:00:00Z',
-          content: 'FOREIGN SECRET REPLY',
-        })}\n`,
+      const foreignStartResp = await postDirectA('SessionStart', {
+        hookEventName: 'SessionStart',
+        conversationId: CHILD_CONV_ID,
+        rootConversationId: CHILD_CONV_ID,
+        transcriptPath: foreignTranscript,
+      });
+      expect(foreignStartResp.status).toBe(200);
+      expect(await foreignStartResp.json()).toEqual({});
+
+      const foreignStopResp = await postDirectA('Stop', {
+        hookEventName: 'Stop',
+        conversationId: CHILD_CONV_ID,
+        rootConversationId: CHILD_CONV_ID,
+        transcriptPath: foreignTranscript,
+        executionNum: 0,
+        terminationReason: 'NONE',
+      });
+      expect(foreignStopResp.status).toBe(200);
+      expect(await foreignStopResp.json()).toEqual({});
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      const foreignPreResp = await postDirectA('PreToolUse', {
+        hookEventName: 'PreToolUse',
+        conversationId: CHILD_CONV_ID,
+        rootConversationId: CHILD_CONV_ID,
+        toolCall: {
+          id: 'tc-foreign-main',
+          name: 'run_command',
+          args: { CommandLine: 'echo foreign' },
+        },
+      });
+      expect(foreignPreResp.status).toBe(200);
+      expect(await foreignPreResp.json()).toEqual({});
+      expect(a.presented).toHaveLength(1);
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      // Through the versioned bridge script, a foreign main PreToolUse fails open (exit 1) with no card.
+      const foreignPreViaScript = await runHookAs(
+        preCmdA,
+        {
+          hookEventName: 'PreToolUse',
+          conversationId: CHILD_CONV_ID,
+          rootConversationId: CHILD_CONV_ID,
+          toolCall: {
+            id: 'tc-foreign-script',
+            name: 'run_command',
+            args: { CommandLine: 'echo foreign-script' },
+          },
+        },
+        cfgA.instanceId,
       );
+      expect(foreignPreViaScript.code).toBe(1);
+      expect(foreignPreViaScript.stdout).toBe('');
+      expect(a.presented).toHaveLength(1);
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      // Subagent pass-through for Session A still works while cardA is held.
+      const subPassA = await runHookAs(
+        preCmdA,
+        {
+          hookEventName: 'PreToolUse',
+          conversationId: SUB_CONV_ID,
+          rootConversationId: CONV_ID,
+          toolCall: {
+            id: 'tc-sub-a',
+            name: 'run_command',
+            args: { CommandLine: 'echo sub-a' },
+          },
+        },
+        cfgA.instanceId,
+      );
+      expect(subPassA.code).toBe(0);
+      expect(JSON.parse(subPassA.stdout)).toEqual({ decision: 'ask' });
+      expect(a.presented).toHaveLength(1);
+      expect(a.sess.decisions.isHeld(cardA.id)).toBe(true);
+
+      expect(a.store.findByRemiSessionId(a.sid)?.harnessSessionId).toBe(CONV_ID);
+      expect(a.logs.some((l) => l.includes('ignoring Stop for foreign conversation'))).toBe(true);
+      expect(a.logs.some((l) => l.includes('ignoring PreToolUse for foreign conversation'))).toBe(
+        true,
+      );
+
+      // Synchronized transcript check: readHistory() reads the bound transcript directly
+      // and proves Session A is still bound to transcriptA rather than foreignTranscript.
+      const historyA: TranscriptContentMessage[] = [];
+      await mustItem(a.sess.chat, 'session A chat').readHistory((m) => historyA.push(m));
+      expect(historyA.map((m) => m.content)).toEqual(['SESSION A ORIGINAL REPLY']);
+
       // Answer Session A's open hold and verify it still resolves cleanly
       const yesA = mustItem(
         cardA.options.find((o) => o.isYes),

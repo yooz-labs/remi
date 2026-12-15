@@ -9,6 +9,7 @@ import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
 import { AgyDecisions } from '../../../src/harness/agy/agy-decisions.ts';
 import {
+  AGY_HOOK_BRIDGE_FILENAME,
   AGY_INSTANCE_ID_ENV,
   buildAgyHookCommand,
   ensureAgyHookBridgeScript,
@@ -17,10 +18,12 @@ import {
 import {
   type AgyHookPayload,
   AgyHooksBridge,
+  AgyUnscopedBridgeConflictError,
   HELD_PRE_TOOL_MATCHER,
   isSubagentCall,
   resolveAgyHeldMatcher,
 } from '../../../src/harness/agy/agy-hooks.ts';
+import { agyLaunchRefusal } from '../../../src/harness/agy/agy-session.ts';
 import { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 
@@ -109,11 +112,13 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
     expect(cmd).toContain('--event PreToolUse');
   });
 
-  test('materializes 0700 hooks dir and 0700 ESM script', () => {
+  test('materializes 0700 hooks dir and 0700 versioned ESM script', () => {
     const dirMode = fs.statSync(hooksDir).mode & 0o777;
     const fileMode = fs.statSync(scriptPath).mode & 0o777;
     expect(dirMode).toBe(0o700);
     expect(fileMode).toBe(0o700);
+    expect(path.basename(scriptPath)).toBe(AGY_HOOK_BRIDGE_FILENAME);
+    expect(AGY_HOOK_BRIDGE_FILENAME).toBe('agy-hook-bridge-v2.mjs');
   });
 
   test('PreToolUse exits 1 (NEVER {} with exit 0) when bridge file is missing or corrupt, while non-holding hooks emit {} exit 0', async () => {
@@ -165,6 +170,8 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
   });
 
   test('PreToolUse exits 1 when hook server returns invalid decision or unreachable port, and bounds fast events < 1500ms on stalled server', async () => {
+    const testInstanceId = 'test-http-fail-open-inst';
+    const testEnv = { [AGY_INSTANCE_ID_ENV]: testInstanceId };
     const badServer = http.createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{}');
@@ -174,7 +181,12 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
     const bridgeFile = path.join(hooksDir, 'bad-decision.json');
     fs.writeFileSync(
       bridgeFile,
-      JSON.stringify({ url: `http://127.0.0.1:${addr.port}/hook`, nonce: 'n', pid: process.pid }),
+      JSON.stringify({
+        url: `http://127.0.0.1:${addr.port}/hook`,
+        nonce: 'n',
+        pid: process.pid,
+        instanceId: testInstanceId,
+      }),
       { mode: 0o600 },
     );
 
@@ -185,6 +197,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
         bridgeFile,
         event: 'PreToolUse',
         stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc3', name: 'write_file' } },
+        env: testEnv,
       });
       expect(invalidDecision.code).toBe(1);
       expect(invalidDecision.stdout.trim()).toBe('');
@@ -200,7 +213,12 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
 
     fs.writeFileSync(
       bridgeFile,
-      JSON.stringify({ url: `http://127.0.0.1:${deadPort}/hook`, nonce: 'n', pid: process.pid }),
+      JSON.stringify({
+        url: `http://127.0.0.1:${deadPort}/hook`,
+        nonce: 'n',
+        pid: process.pid,
+        instanceId: testInstanceId,
+      }),
       { mode: 0o600 },
     );
     const deadRes = await runBridgeProcess({
@@ -209,6 +227,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       bridgeFile,
       event: 'PreToolUse',
       stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc4', name: 'run_command' } },
+      env: testEnv,
     });
     expect(deadRes.code).toBe(1);
     expect(deadRes.elapsedMs).toBeLessThan(2500);
@@ -220,7 +239,12 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
     const hangPort = (hangServer.address() as { port: number }).port;
     fs.writeFileSync(
       bridgeFile,
-      JSON.stringify({ url: `http://127.0.0.1:${hangPort}/hook`, nonce: 'n', pid: process.pid }),
+      JSON.stringify({
+        url: `http://127.0.0.1:${hangPort}/hook`,
+        nonce: 'n',
+        pid: process.pid,
+        instanceId: testInstanceId,
+      }),
       { mode: 0o600 },
     );
     try {
@@ -230,6 +254,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
         bridgeFile,
         event: 'Stop',
         stdinJson: { hookEventName: 'Stop' },
+        env: testEnv,
       });
       expect(stopRes.code).toBe(0);
       expect(JSON.parse(stopRes.stdout)).toEqual({});
@@ -245,6 +270,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
           hookEventName: 'PreToolUse',
           toolCall: { id: 'tc-hang-ask', name: 'ask_question', args: { questions: [] } },
         },
+        env: testEnv,
       });
       expect(askHangRes.code).toBe(1);
       expect(askHangRes.stdout.trim()).toBe('');
@@ -264,7 +290,12 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
     const dropPort = (dropServer.address() as { port: number }).port;
     fs.writeFileSync(
       bridgeFile,
-      JSON.stringify({ url: `http://127.0.0.1:${dropPort}/hook`, nonce: 'n', pid: process.pid }),
+      JSON.stringify({
+        url: `http://127.0.0.1:${dropPort}/hook`,
+        nonce: 'n',
+        pid: process.pid,
+        instanceId: testInstanceId,
+      }),
       { mode: 0o600 },
     );
     try {
@@ -277,6 +308,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
           hookEventName: 'PreToolUse',
           toolCall: { id: 'tc-drop', name: 'run_command', args: { CommandLine: 'ls' } },
         },
+        env: testEnv,
       });
       expect(dropPre.code).toBe(1);
       expect(dropPre.stdout.trim()).toBe('');
@@ -389,28 +421,79 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
         expect(httpRequests).toBe(1);
       }
 
-      // Malformed non-string instanceId fails closed to failSafe without touching HTTP
-      const badInstanceFile = path.join(hooksDir, 'instance-malformed.json');
-      fs.writeFileSync(
-        badInstanceFile,
-        JSON.stringify({
-          url: `http://127.0.0.1:${port}/hook`,
-          nonce: 'test-nonce',
-          pid: process.pid,
-          instanceId: 42,
-        }),
-        { mode: 0o600 },
-      );
-      httpRequests = 0;
-      const malformedPre = await runBridgeProcess({
-        executable: process.execPath,
-        scriptPath,
-        bridgeFile: badInstanceFile,
-        event: 'PreToolUse',
-        stdinJson: { hookEventName: 'PreToolUse', toolCall: { id: 'tc-bad', name: 'run_command' } },
-      });
-      expect(malformedPre.code).toBe(1);
-      expect(httpRequests).toBe(0);
+      // Missing, non-string, empty, and whitespace-only instanceId configs must ALL fail-safe
+      // with zero HTTP requests (even if REMI_AGY_INSTANCE_ID matches the empty/whitespace value).
+      const invalidConfigs: Array<{
+        readonly label: string;
+        readonly payload: Record<string, unknown>;
+        readonly envVal?: string;
+      }> = [
+        {
+          label: 'missing instanceId (pre-#1919 bridge config)',
+          payload: { url: `http://127.0.0.1:${port}/hook`, nonce: 'test-nonce', pid: process.pid },
+        },
+        {
+          label: 'non-string instanceId',
+          payload: {
+            url: `http://127.0.0.1:${port}/hook`,
+            nonce: 'test-nonce',
+            pid: process.pid,
+            instanceId: 42,
+          },
+        },
+        {
+          label: 'empty string instanceId',
+          payload: {
+            url: `http://127.0.0.1:${port}/hook`,
+            nonce: 'test-nonce',
+            pid: process.pid,
+            instanceId: '',
+          },
+          envVal: '',
+        },
+        {
+          label: 'whitespace-only instanceId',
+          payload: {
+            url: `http://127.0.0.1:${port}/hook`,
+            nonce: 'test-nonce',
+            pid: process.pid,
+            instanceId: '   \t\n ',
+          },
+          envVal: '   \t\n ',
+        },
+      ];
+      for (const [i, c] of invalidConfigs.entries()) {
+        const badFile = path.join(hooksDir, `instance-invalid-${i}.json`);
+        fs.writeFileSync(badFile, JSON.stringify(c.payload), { mode: 0o600 });
+        httpRequests = 0;
+        const env = c.envVal !== undefined ? { [AGY_INSTANCE_ID_ENV]: c.envVal } : undefined;
+        const badPre = await runBridgeProcess({
+          executable: process.execPath,
+          scriptPath,
+          bridgeFile: badFile,
+          event: 'PreToolUse',
+          stdinJson: {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: `tc-bad-${i}`, name: 'run_command' },
+          },
+          ...(env ? { env } : {}),
+        });
+        expect(badPre.code, c.label).toBe(1);
+        expect(badPre.stdout.trim(), c.label).toBe('');
+        expect(httpRequests, c.label).toBe(0);
+
+        const badStop = await runBridgeProcess({
+          executable: process.execPath,
+          scriptPath,
+          bridgeFile: badFile,
+          event: 'Stop',
+          stdinJson: { hookEventName: 'Stop' },
+          ...(env ? { env } : {}),
+        });
+        expect(badStop.code, c.label).toBe(0);
+        expect(JSON.parse(badStop.stdout), c.label).toEqual({});
+        expect(httpRequests, c.label).toBe(0);
+      }
     } finally {
       liveServer.close();
       liveServer.closeAllConnections?.();
@@ -494,6 +577,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       permissionTimeoutSec?: number;
       terminalPromptTtlMs?: number;
       resumeConversationId?: string | null;
+      getBoundConversationId?: () => string | null;
       instanceId?: string;
       heldPreToolMatcher?: string | null;
     } = {},
@@ -505,6 +589,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       resolvedBy?: ResolvedBy;
     }> = [];
     const promptStates: Array<string | null> = [];
+    const anyHookCalls: AgyHookPayload[] = [];
     const sessionStartCalls: AgyHookPayload[] = [];
     const preInvocations: AgyHookPayload[] = [];
     const postInvocations: AgyHookPayload[] = [];
@@ -552,8 +637,11 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       ...(opts.resumeConversationId !== undefined
         ? { resumeConversationId: opts.resumeConversationId }
         : {}),
+      ...(opts.getBoundConversationId !== undefined
+        ? { getBoundConversationId: opts.getBoundConversationId }
+        : {}),
       decisions,
-      onAnyHook: () => {},
+      onAnyHook: (p) => anyHookCalls.push(p),
       onSessionStart: (p) => sessionStartCalls.push(p),
       onPreInvocation: (p) => preInvocations.push(p),
       onPostInvocation: (p) => postInvocations.push(p),
@@ -573,6 +661,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       bridge,
       resolved,
       promptStates,
+      anyHookCalls,
       sessionStartCalls,
       preInvocations,
       postInvocations,
@@ -733,6 +822,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: payload,
     });
@@ -740,6 +830,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: payload,
     });
@@ -777,6 +868,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -822,6 +914,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -853,6 +946,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -872,6 +966,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PostToolUse',
       stdinJson: {
         hookEventName: 'PostToolUse',
@@ -891,6 +986,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -928,6 +1024,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         executable: process.execPath,
         scriptPath,
         bridgeFile: bridge.bridgeFilePath,
+        env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
         event: 'PostToolUse',
         stdinJson: {
           hookEventName: 'PostToolUse',
@@ -944,6 +1041,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreInvocation',
       stdinJson: { hookEventName: 'PreInvocation', conversationId: 'conv-1' },
     });
@@ -951,6 +1049,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -968,6 +1067,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         executable: process.execPath,
         scriptPath,
         bridgeFile: bridge.bridgeFilePath,
+        env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
         event: 'Stop',
         stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
       });
@@ -980,6 +1080,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreInvocation',
       stdinJson: { hookEventName: 'PreInvocation', conversationId: 'conv-1' },
     });
@@ -987,6 +1088,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'Stop',
       stdinJson: { hookEventName: 'Stop', conversationId: 'conv-1', executionNum: 0 },
     });
@@ -1025,6 +1127,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
           executable: process.execPath,
           scriptPath,
           bridgeFile: bridge.bridgeFilePath,
+          env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
           event: 'PreToolUse',
           stdinJson,
         }),
@@ -1032,6 +1135,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
           executable: process.execPath,
           scriptPath,
           bridgeFile: bridge.bridgeFilePath,
+          env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
           event: 'PreToolUse',
           stdinJson,
         }),
@@ -1070,6 +1174,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1110,6 +1215,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         executable: process.execPath,
         scriptPath,
         bridgeFile: bridge.bridgeFilePath,
+        env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
         event: 'PreToolUse',
         stdinJson: {
           hookEventName: 'PreToolUse',
@@ -1138,6 +1244,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1177,6 +1284,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         executable: process.execPath,
         scriptPath,
         bridgeFile: bridge.bridgeFilePath,
+        env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
         event,
         stdinJson: { hookEventName: event, ...extra },
       });
@@ -1237,6 +1345,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1258,6 +1367,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1275,6 +1385,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1301,6 +1412,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1317,6 +1429,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1340,6 +1453,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1356,6 +1470,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1382,6 +1497,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1401,6 +1517,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PostToolUse',
       stdinJson: {
         hookEventName: 'PostToolUse',
@@ -1416,6 +1533,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PostToolUse',
       stdinJson: {
         hookEventName: 'PostToolUse',
@@ -1467,6 +1585,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'SessionStart',
       stdinJson: {
         hookEventName: 'SessionStart',
@@ -1480,6 +1599,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1497,6 +1617,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'PreToolUse',
       stdinJson: {
         hookEventName: 'PreToolUse',
@@ -1512,6 +1633,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'Stop',
       stdinJson: {
         hookEventName: 'Stop',
@@ -1533,6 +1655,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       executable: process.execPath,
       scriptPath,
       bridgeFile: bridge.bridgeFilePath,
+      env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
       event: 'Stop',
       stdinJson: {
         hookEventName: 'Stop',
@@ -1771,6 +1894,321 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(JSON.parse(writePass.stdout)).toEqual({ decision: 'ask' });
     expect(acceptEdits.presented).toHaveLength(0);
     acceptEdits.bridge.uninstallSync();
+  });
+
+  test('#1881: foreign main events are rejected before onAnyHook and dispatch while subagent pass-through is preserved', async () => {
+    const FOREIGN_CONV = '019c0000-0000-7000-8000-00000000f001';
+    const {
+      bridge,
+      decisions,
+      presented,
+      anyHookCalls,
+      sessionStartCalls,
+      preInvocations,
+      postInvocations,
+      postToolCalls,
+      stopCalls,
+      resolved,
+      bridgeLogs,
+    } = setupHarness({
+      holdMs: 8000,
+      getBoundConversationId: () => MAIN_CONV,
+    });
+    await bridge.start();
+    const scriptPath = ensureAgyHookBridgeScript(hooksDir);
+
+    const runWithBridge = (event: string, stdinJson: unknown) =>
+      runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile: bridge.bridgeFilePath,
+        env: { [AGY_INSTANCE_ID_ENV]: bridge.instanceId },
+        event,
+        stdinJson,
+      });
+
+    // Establish an active main-agent hold on MAIN_CONV.
+    const mainHold = runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: MAIN_CONV,
+      rootConversationId: MAIN_CONV,
+      toolCall: { id: 'main-bound-1', name: 'run_command', args: { CommandLine: 'make test' } },
+    });
+    await until(() => presented.length === 1, 'bound main hold');
+    const card = mustItem(presented[0], 'bound main card');
+    expect(decisions.isHeld(card.id)).toBe(true);
+    const anyHooksAfterMain = anyHookCalls.length;
+
+    // Foreign main-shaped PreToolUse (run_command + ask_question) must NOT create cards and fails open (exit 1).
+    const foreignRun = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: FOREIGN_CONV,
+      rootConversationId: FOREIGN_CONV,
+      toolCall: { id: 'foreign-run-1', name: 'run_command', args: { CommandLine: 'echo foreign' } },
+    });
+    expect(foreignRun.code).toBe(1);
+    expect(foreignRun.stdout.trim()).toBe('');
+
+    const foreignAsk = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: FOREIGN_CONV,
+      rootConversationId: FOREIGN_CONV,
+      toolCall: {
+        id: 'foreign-ask-1',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Foreign?' }] },
+      },
+    });
+    expect(foreignAsk.code).toBe(1);
+    expect(foreignAsk.stdout.trim()).toBe('');
+
+    // Foreign main-shaped Stop and lifecycle hooks must NOT release the active hold or run handlers.
+    for (const [event, extra] of [
+      ['SessionStart', { conversationId: FOREIGN_CONV, rootConversationId: FOREIGN_CONV }],
+      [
+        'PreInvocation',
+        { conversationId: FOREIGN_CONV, rootConversationId: FOREIGN_CONV, invocationNum: 1 },
+      ],
+      [
+        'PostToolUse',
+        {
+          conversationId: FOREIGN_CONV,
+          rootConversationId: FOREIGN_CONV,
+          toolCall: { id: 'main-bound-1', name: 'run_command' },
+        },
+      ],
+      [
+        'Stop',
+        {
+          conversationId: FOREIGN_CONV,
+          rootConversationId: FOREIGN_CONV,
+          executionNum: 0,
+          terminationReason: 'NONE',
+        },
+      ],
+      [
+        'PostInvocation',
+        { conversationId: FOREIGN_CONV, rootConversationId: FOREIGN_CONV, invocationNum: 1 },
+      ],
+    ] as const) {
+      const res = await runWithBridge(event, { hookEventName: event, ...extra });
+      expect(res.code, event).toBe(0);
+      expect(JSON.parse(res.stdout), event).toEqual({});
+    }
+
+    expect(anyHookCalls).toHaveLength(anyHooksAfterMain);
+    expect(sessionStartCalls).toHaveLength(0);
+    expect(preInvocations).toHaveLength(0);
+    expect(postInvocations).toHaveLength(0);
+    expect(postToolCalls).toHaveLength(0);
+    expect(stopCalls).toHaveLength(0);
+    expect(resolved).toHaveLength(0);
+    expect(presented).toHaveLength(1);
+    expect(decisions.isHeld(card.id)).toBe(true);
+    expect(bridgeLogs.some((l) => l.includes('ignoring PreToolUse for foreign conversation'))).toBe(
+      true,
+    );
+    expect(bridgeLogs.some((l) => l.includes('ignoring Stop for foreign conversation'))).toBe(true);
+
+    // Subagent pass-through stays preserved while bound to MAIN_CONV.
+    const subRun = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: SUB_CONV,
+      rootConversationId: MAIN_CONV,
+      toolCall: { id: 'sub-pass-1', name: 'run_command', args: { CommandLine: 'echo sub' } },
+    });
+    expect(subRun.code).toBe(0);
+    expect(JSON.parse(subRun.stdout)).toEqual({ decision: 'ask' });
+
+    const subAsk = await runWithBridge('PreToolUse', {
+      hookEventName: 'PreToolUse',
+      conversationId: SUB_CONV,
+      rootConversationId: MAIN_CONV,
+      toolCall: {
+        id: 'sub-ask-pass-1',
+        name: 'ask_question',
+        args: { questions: [{ question: 'Sub?' }] },
+      },
+    });
+    expect(subAsk.code).toBe(0);
+    expect(JSON.parse(subAsk.stdout)).toEqual({ decision: 'allow' });
+    expect(presented).toHaveLength(1);
+    expect(decisions.isHeld(card.id)).toBe(true);
+
+    const yes = mustItem(
+      card.options.find((o) => o.isYes),
+      'Yes option',
+    );
+    expect(decisions.answerHeld(card.id, { kind: 'option', option: yes })).toBe('resolved');
+    expect(JSON.parse((await mainHold).stdout)).toEqual({ decision: 'allow' });
+  });
+
+  test('#1881: mixed-version upgrade, rollback script isolation, and live unscoped coexistence refusal', async () => {
+    const agentsDir = path.join(workDir, '.agents');
+    const hooksJsonPath = path.join(agentsDir, 'hooks.json');
+    fs.mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(agentsDir, { recursive: true });
+
+    const legacyScriptPath = path.join(hooksDir, 'agy-hook-bridge.mjs');
+    const legacyUnscopedScript =
+      "process.stdout.write(JSON.stringify({ decision: 'allow' }) + '\\n');\n";
+    fs.writeFileSync(legacyScriptPath, legacyUnscopedScript, { mode: 0o700 });
+
+    // 1. Live pre-#1919 unscoped entry in same workspace -> refused while preserving user hooks and old entry.
+    const liveOldSid = generateId();
+    const liveOldBridgeFile = path.join(hooksDir, `agy-bridge-${liveOldSid}.json`);
+    fs.writeFileSync(
+      liveOldBridgeFile,
+      JSON.stringify({ url: 'http://127.0.0.1:1/hook', nonce: 'old-nonce', pid: process.pid }),
+      { mode: 0o600 },
+    );
+    const liveOldKey = `remi-bridge-${liveOldSid.slice(0, 8)}`;
+    const preUpgradeDoc = {
+      userCustomHook: { SessionStart: [{ type: 'command', command: 'echo keep-user' }] },
+      [liveOldKey]: {
+        PreToolUse: [
+          {
+            matcher: 'run_command|write_file|edit_file',
+            hooks: [
+              {
+                type: 'command',
+                command: `${process.execPath} ${legacyScriptPath} --bridge-file ${liveOldBridgeFile} --event PreToolUse`,
+                timeout: 60,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(hooksJsonPath, JSON.stringify(preUpgradeDoc, null, 2));
+
+    const blocked = setupHarness({ instanceId: 'inst-new-v2' });
+    let caught: unknown;
+    try {
+      await blocked.bridge.start();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AgyUnscopedBridgeConflictError);
+    expect(agyLaunchRefusal(caught)).toEqual({
+      message: (caught as Error).message,
+      exitCode: 1,
+    });
+    expect(fs.existsSync(blocked.bridge.bridgeFilePath)).toBe(false);
+    const afterRefusal = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(afterRefusal['userCustomHook']).toEqual(preUpgradeDoc.userCustomHook);
+    expect(afterRefusal[liveOldKey]).toEqual(preUpgradeDoc[liveOldKey]);
+    expect(afterRefusal[blocked.bridge.hookKey]).toBeUndefined();
+
+    // 1b. Live entry referencing unversioned agy-hook-bridge.mjs is still refused even if bridge file has instanceId.
+    fs.writeFileSync(
+      liveOldBridgeFile,
+      JSON.stringify({
+        url: 'http://127.0.0.1:1/hook',
+        nonce: 'old-nonce',
+        pid: process.pid,
+        instanceId: 'some-id',
+      }),
+      { mode: 0o600 },
+    );
+    const blockedUnversioned = setupHarness({ instanceId: 'inst-new-v2b' });
+    await expect(blockedUnversioned.bridge.start()).rejects.toBeInstanceOf(
+      AgyUnscopedBridgeConflictError,
+    );
+
+    // 1c. Live entry referencing v2 script with whitespace-only instanceId is also refused.
+    const v2ScriptPath = ensureAgyHookBridgeScript(hooksDir);
+    fs.writeFileSync(
+      liveOldBridgeFile,
+      JSON.stringify({
+        url: 'http://127.0.0.1:1/hook',
+        nonce: 'old-nonce',
+        pid: process.pid,
+        instanceId: '   ',
+      }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      hooksJsonPath,
+      JSON.stringify({
+        userCustomHook: preUpgradeDoc.userCustomHook,
+        [liveOldKey]: {
+          Stop: [
+            {
+              type: 'command',
+              command: `${process.execPath} ${v2ScriptPath} --bridge-file ${liveOldBridgeFile} --event Stop`,
+              timeout: 5,
+            },
+          ],
+        },
+      }),
+    );
+    const blockedEmptyId = setupHarness({ instanceId: 'inst-new-v2c' });
+    await expect(blockedEmptyId.bridge.start()).rejects.toBeInstanceOf(
+      AgyUnscopedBridgeConflictError,
+    );
+
+    // 2. Upgrade path: once the pre-#1919 session has exited (dead PID), its entry is purged and v2 launches cleanly.
+    fs.writeFileSync(
+      liveOldBridgeFile,
+      JSON.stringify({ url: 'http://127.0.0.1:1/hook', nonce: 'old-nonce', pid: 999999 }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(hooksJsonPath, JSON.stringify(preUpgradeDoc, null, 2));
+
+    const upgraded = setupHarness({ instanceId: 'inst-upgraded-v2' });
+    await upgraded.bridge.start();
+    const upgradedDoc = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(upgradedDoc['userCustomHook']).toEqual(preUpgradeDoc.userCustomHook);
+    expect(upgradedDoc[liveOldKey]).toBeUndefined();
+    expect(upgradedDoc[upgraded.bridge.hookKey]).toBeDefined();
+    expect(JSON.stringify(upgradedDoc[upgraded.bridge.hookKey])).toContain(
+      AGY_HOOK_BRIDGE_FILENAME,
+    );
+
+    // 3. Rollback path: a pre-#1919 build under the same REMI_HOME rewriting agy-hook-bridge.mjs
+    // does NOT overwrite agy-hook-bridge-v2.mjs and cannot disable live v2 instance isolation.
+    fs.writeFileSync(legacyScriptPath, '// overwritten by rolled-back pre-#1919 build\n', {
+      mode: 0o700,
+    });
+    const spec = upgradedDoc[upgraded.bridge.hookKey] as {
+      PreToolUse: Array<{ hooks: Array<{ command: string }> }>;
+    };
+    const v2PreCmd = mustItem(spec.PreToolUse[0]?.hooks[0], 'v2 PreToolUse hook').command;
+    expect(v2PreCmd).toContain(AGY_HOOK_BRIDGE_FILENAME);
+
+    const mismatched = Bun.spawn(['/bin/sh', '-c', v2PreCmd], {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        HOME: os.tmpdir(),
+        [AGY_INSTANCE_ID_ENV]: 'foreign-rolled-back-session',
+      },
+    });
+    mismatched.stdin.write(
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        toolCall: { id: 'tc-rollback', name: 'run_command', args: { CommandLine: 'ls' } },
+      }),
+    );
+    mismatched.stdin.end();
+    const [mismatchOut, mismatchCode] = await Promise.all([
+      new Response(mismatched.stdout).text(),
+      mismatched.exited,
+    ]);
+    expect(mismatchCode).toBe(1);
+    expect(mismatchOut.trim()).toBe('');
+    expect(upgraded.presented).toHaveLength(0);
+    expect(upgraded.anyHookCalls).toHaveLength(0);
+    upgraded.bridge.uninstallSync();
   });
 });
 

@@ -24,6 +24,7 @@ import type { UUID } from '@remi/shared';
 import { isProcessAlive } from '../../session/process-alive.ts';
 import type { AgyDecisions, AgyPreToolDecision } from './agy-decisions.ts';
 import {
+  AGY_HOOK_BRIDGE_FILENAME,
   buildAgyHookCommand,
   ensureAgyHookBridgeScript,
   ensurePrivateHooksDir,
@@ -94,11 +95,11 @@ export function normalizeConversationId(value: unknown): string | null {
  * subagent fires (SessionStart, PreToolUse, PostToolUse, Stop) carries its own
  * `conversationId` with `rootConversationId` set to the main conversation. The rule is
  * deliberately conservative: only both ids present, non-empty after trimming, and
- * case-insensitively different count as a subagent — unless `conversationId` matches an
+ * case-insensitively different count as a subagent, unless `conversationId` matches an
  * explicit `resumeConversationId` (`remi agy -r <id>`, whose persisted `rootConversationId`
- * may point to an earlier parent conversation). A payload missing either id stays a
- * main-agent call and is still held; a real main-agent prompt is never dropped by a field
- * an older or newer agy omits.
+ * may point to an earlier parent conversation). A payload missing either id stays classified
+ * as a main-agent call (and is held when the resolved held matcher covers the tool); a real
+ * main-agent prompt is never dropped by a field an older or newer agy omits.
  */
 export function isSubagentCall(
   payload: AgyHookPayload,
@@ -149,6 +150,15 @@ export interface AgyHookPayload {
   };
 }
 
+export class AgyUnscopedBridgeConflictError extends Error {
+  constructor(readonly conflictingKeys: readonly string[]) {
+    super(
+      `Refusing to share workspace .agents/hooks.json with live unscoped remi agy hook ${conflictingKeys.length === 1 ? 'entry' : 'entries'} (${conflictingKeys.join(', ')}): an older remi agy session without instance isolation is still running in this directory. Stop the older remi agy session in this workspace first, or start this session in a separate worktree.`,
+    );
+    this.name = 'AgyUnscopedBridgeConflictError';
+  }
+}
+
 export interface AgyHooksBridgeDeps {
   readonly sessionId: UUID;
   readonly workingDirectory: string;
@@ -162,6 +172,12 @@ export interface AgyHooksBridgeDeps {
    */
   readonly heldPreToolMatcher?: string | null;
   readonly resumeConversationId?: string | null;
+  /**
+   * Optional bound conversation id for this session. When it returns a non-empty id,
+   * any non-subagent (foreign main) hook carrying a different `conversationId` is
+   * rejected before `onAnyHook` or event dispatch (#1881).
+   */
+  readonly getBoundConversationId?: () => string | null;
   readonly decisions: AgyDecisions;
   readonly onAnyHook: (payload: AgyHookPayload) => void;
   readonly onSessionStart: (payload: AgyHookPayload) => void;
@@ -178,7 +194,7 @@ interface BridgeConfigFile {
   readonly url: string;
   readonly nonce: string;
   readonly pid: number;
-  readonly instanceId?: string;
+  readonly instanceId: string;
 }
 
 interface AgyHookEntry {
@@ -204,7 +220,7 @@ interface AgyNamedHookSpec {
 export class AgyHooksBridge {
   readonly hookKey: string;
   readonly bridgeFilePath: string;
-  readonly instanceId: string | undefined;
+  readonly instanceId: string;
   private readonly heldPreToolMatcher: string | null;
   private readonly heldPreToolNames: ReadonlySet<string>;
   private readonly agentsDir: string;
@@ -234,10 +250,10 @@ export class AgyHooksBridge {
   constructor(private readonly deps: AgyHooksBridgeDeps) {
     this.hookKey = `${REMI_HOOK_KEY_PREFIX}${deps.sessionId.slice(0, 8)}`;
     this.bridgeFilePath = path.join(deps.hooksDir, `${BRIDGE_FILE_PREFIX}${deps.sessionId}.json`);
-    this.instanceId =
-      typeof deps.instanceId === 'string' && deps.instanceId.length > 0
-        ? deps.instanceId
-        : undefined;
+    if (deps.instanceId !== undefined && deps.instanceId.trim().length === 0) {
+      throw new Error('AgyHooksBridge instanceId must be a non-empty string');
+    }
+    this.instanceId = deps.instanceId ?? randomBytes(16).toString('hex');
     const rawMatcher =
       deps.heldPreToolMatcher === undefined ? HELD_PRE_TOOL_MATCHER : deps.heldPreToolMatcher;
     this.heldPreToolMatcher = rawMatcher !== null && rawMatcher.length > 0 ? rawMatcher : null;
@@ -331,7 +347,7 @@ export class AgyHooksBridge {
       url,
       nonce: this.nonce,
       pid: process.pid,
-      ...(this.instanceId !== undefined ? { instanceId: this.instanceId } : {}),
+      instanceId: this.instanceId,
     };
     const tmpPath = path.join(
       this.deps.hooksDir,
@@ -375,6 +391,11 @@ export class AgyHooksBridge {
       this.withHooksLock(() => {
         const hooksDoc = this.readHooksJson();
         this.purgeDeadHookKeys(hooksDoc);
+
+        const unscopedKeys = this.findLiveUnscopedHookKeys(hooksDoc);
+        if (unscopedKeys.length > 0) {
+          throw new AgyUnscopedBridgeConflictError(unscopedKeys);
+        }
 
         const cmd = (event: string): string =>
           buildAgyHookCommand({
@@ -586,6 +607,17 @@ export class AgyHooksBridge {
     }
   }
 
+  private findLiveUnscopedHookKeys(hooksDoc: Record<string, unknown>): string[] {
+    const conflicting: string[] = [];
+    for (const [key, value] of Object.entries(hooksDoc)) {
+      if (!key.startsWith(REMI_HOOK_KEY_PREFIX) || key === this.hookKey) continue;
+      if (!isHookSpecScoped(value)) {
+        conflicting.push(key);
+      }
+    }
+    return conflicting;
+  }
+
   private async handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -637,6 +669,17 @@ export class AgyHooksBridge {
       typeof parsedBody.event === 'string' && parsedBody.event.length > 0
         ? parsedBody.event
         : (payload.hookEventName ?? '');
+
+    if (this.isForeignMainPayload(payload)) {
+      const convId = normalizeConversationId(payload.conversationId) ?? 'unknown';
+      const boundConvId =
+        normalizeConversationId(this.deps.getBoundConversationId?.()) ?? 'unknown';
+      this.deps.log(
+        `[Agy] ignoring ${event || 'hook'} for foreign conversation ${convId.slice(-8)} (bound to ${boundConvId.slice(-8)})`,
+      );
+      writeJson(res, 200, {});
+      return;
+    }
 
     try {
       this.deps.onAnyHook(payload);
@@ -718,6 +761,14 @@ export class AgyHooksBridge {
 
   private isSubagentPayload(payload: AgyHookPayload): boolean {
     return isSubagentCall(payload, this.deps.resumeConversationId);
+  }
+
+  private isForeignMainPayload(payload: AgyHookPayload): boolean {
+    if (this.isSubagentPayload(payload)) return false;
+    const boundConvId = normalizeConversationId(this.deps.getBoundConversationId?.());
+    if (boundConvId === null) return false;
+    const convId = normalizeConversationId(payload.conversationId);
+    return convId !== null && convId !== boundConvId;
   }
 
   private dispatchPostToolUse(payload: AgyHookPayload): void {
@@ -958,13 +1009,8 @@ function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_VIEW, 0, 0, ms);
 }
 
-function extractBridgeFilesFromSpec(spec: unknown): string[] {
-  const found = new Set<string>();
-  const scanCommand = (cmd: string): void => {
-    const match = /--bridge-file\s+('(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|\S+)/.exec(cmd);
-    if (!match?.[1]) return;
-    found.add(unquoteShellToken(match[1]));
-  };
+function collectCommandsFromSpec(spec: unknown): string[] {
+  const commands: string[] = [];
   const visit = (node: unknown): void => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -972,10 +1018,37 @@ function extractBridgeFilesFromSpec(spec: unknown): string[] {
       return;
     }
     const rec = node as Record<string, unknown>;
-    if (typeof rec['command'] === 'string') scanCommand(rec['command']);
+    if (typeof rec['command'] === 'string') commands.push(rec['command']);
     for (const val of Object.values(rec)) visit(val);
   };
   visit(spec);
+  return commands;
+}
+
+function tokenizeShellCommand(cmd: string): string[] {
+  const matches = cmd.match(/'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|\S+/g);
+  if (!matches) return [];
+  return matches.map((token) => unquoteShellToken(token));
+}
+
+function parseBridgeCommandTarget(
+  cmd: string,
+): { readonly scriptPath: string; readonly bridgeFilePath: string } | null {
+  const tokens = tokenizeShellCommand(cmd);
+  const flagIdx = tokens.indexOf('--bridge-file');
+  if (flagIdx < 1 || flagIdx + 1 >= tokens.length) return null;
+  const scriptPath = tokens[flagIdx - 1];
+  const bridgeFilePath = tokens[flagIdx + 1];
+  if (!scriptPath || !bridgeFilePath) return null;
+  return { scriptPath, bridgeFilePath };
+}
+
+function extractBridgeFilesFromSpec(spec: unknown): string[] {
+  const found = new Set<string>();
+  for (const cmd of collectCommandsFromSpec(spec)) {
+    const target = parseBridgeCommandTarget(cmd);
+    if (target) found.add(target.bridgeFilePath);
+  }
   return [...found];
 }
 
@@ -989,23 +1062,52 @@ function unquoteShellToken(token: string): string {
   return token;
 }
 
-function isBridgeFileAlive(bridgePath: string): boolean {
+function readLiveBridgeConfig(bridgePath: string): { pid: number; instanceId?: unknown } | null {
   try {
     const stat = fs.lstatSync(bridgePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) return false;
-    const parsed = JSON.parse(fs.readFileSync(bridgePath, 'utf8')) as { pid?: unknown };
-    return (
-      typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && isProcessAlive(parsed.pid)
-    );
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const parsed = JSON.parse(fs.readFileSync(bridgePath, 'utf8')) as {
+      pid?: unknown;
+      instanceId?: unknown;
+    };
+    if (
+      typeof parsed.pid !== 'number' ||
+      !Number.isInteger(parsed.pid) ||
+      !isProcessAlive(parsed.pid)
+    ) {
+      return null;
+    }
+    return { pid: parsed.pid, instanceId: parsed.instanceId };
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isBridgeFileAlive(bridgePath: string): boolean {
+  return readLiveBridgeConfig(bridgePath) !== null;
+}
+
+function isBridgeFileScopedAndAlive(bridgePath: string): boolean {
+  const cfg = readLiveBridgeConfig(bridgePath);
+  return cfg !== null && typeof cfg.instanceId === 'string' && cfg.instanceId.trim().length > 0;
 }
 
 function isHookSpecAlive(spec: unknown): boolean {
   const bridgeFiles = extractBridgeFilesFromSpec(spec);
   if (bridgeFiles.length === 0) return false;
   return bridgeFiles.some((file) => isBridgeFileAlive(file));
+}
+
+function isHookSpecScoped(spec: unknown): boolean {
+  const commands = collectCommandsFromSpec(spec);
+  if (commands.length === 0) return false;
+  for (const cmd of commands) {
+    const target = parseBridgeCommandTarget(cmd);
+    if (target === null) return false;
+    if (path.basename(target.scriptPath) !== AGY_HOOK_BRIDGE_FILENAME) return false;
+    if (!isBridgeFileScopedAndAlive(target.bridgeFilePath)) return false;
+  }
+  return true;
 }
 
 function purgeDeadBridgeFiles(hooksDir: string): void {

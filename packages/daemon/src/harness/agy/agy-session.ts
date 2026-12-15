@@ -40,6 +40,7 @@ import {
   type AgyHookPayload,
   AgyHooksBridge,
   type AgyPermissionCardsSetting,
+  AgyUnscopedBridgeConflictError,
   isSubagentCall,
   normalizeConversationId,
   resolveAgyHeldMatcher,
@@ -108,6 +109,9 @@ export type AgyPreflight =
 export function agyLaunchRefusal(error: unknown): { message: string; exitCode: 1 | 2 } | null {
   if (error instanceof AgyLaunchRefusal) {
     return { message: error.message, exitCode: error.exitCode };
+  }
+  if (error instanceof AgyUnscopedBridgeConflictError) {
+    return { message: error.message, exitCode: 1 };
   }
   if (error instanceof AmbiguousSessionIdentityError) {
     return { message: error.message, exitCode: 1 };
@@ -354,6 +358,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     instanceId,
     heldPreToolMatcher: matcherPolicy.heldMatcher,
     resumeConversationId: checked.resumeConversationId,
+    getBoundConversationId: () => boundConversationId,
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
@@ -513,8 +518,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     chat: transcript,
     acceptsTypedChat: false,
     start: async () => {
-      await hooksBridge.start();
       try {
+        await hooksBridge.start();
         await pty.start();
       } catch (error) {
         dispose();
