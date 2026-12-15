@@ -110,6 +110,17 @@ export interface ConnectionState {
    * Taking over a delegated worker needs it; a relay or an unauthenticated socket is refused.
    */
   readonly signedDirect?: boolean;
+  /**
+   * The current direct attachment (M2): set by an attaching hello_ack, kept across a readiness
+   * refresh of the same attachment, null after a detach, the session's end or a socket drop.
+   * Takeover controls need it.
+   */
+  readonly boardAttachment?: object | null;
+  /**
+   * The identity of the open, authenticated WebSocket (M2): it changes only when a new socket
+   * opens, never on another hello_ack on the same socket. Null while not connected.
+   */
+  readonly socket?: object | null;
 }
 
 /** Message sender type */

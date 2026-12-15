@@ -115,14 +115,42 @@ export function delegationBadge(
   return `Delegated by ${branch ? `${project}/${branch}` : project}`;
 }
 
-/** The connection attached to a worker: the one whose `hello_ack` named it. */
+/**
+ * A direct socket's Board attachment after a `hello_ack` (M2). The ack attaches when it names a
+ * session with `attachState: 'attached'`; a further attached ack for the session this socket is
+ * already attached to (a readiness refresh) keeps the same attachment, and any other attached ack
+ * starts a new one. A query, queued or failed attach ends it.
+ */
+export function nextBoardAttachment(
+  current: { readonly attachment: object | undefined; readonly sessionId: string | null; readonly attachState: string | undefined },
+  ack: { readonly sessionId: string | null; readonly attachState?: string | undefined },
+): object | undefined {
+  if (!ack.sessionId || ack.attachState !== 'attached') return undefined;
+  const refresh =
+    current.attachment !== undefined &&
+    current.sessionId === ack.sessionId &&
+    current.attachState === 'attached';
+  return refresh ? current.attachment : {};
+}
+
+/**
+ * The connection currently attached to a worker: one whose latest `hello_ack` named it with
+ * `attachState: 'attached'` and whose attachment was not ended since (detach, the session's end,
+ * a stop, a socket drop). A query ack, a queued or failed attach, and a route that now names
+ * another session are not attachments.
+ */
 export function workerConnection(
   session: Pick<UISession, 'id' | 'connectionId'>,
   connections: readonly ConnectionState[],
 ): ConnectionState | undefined {
+  const attached = (c: ConnectionState): boolean =>
+    c.sessionId === session.id &&
+    c.attachState === 'attached' &&
+    c.boardAttachment !== undefined &&
+    c.boardAttachment !== null;
   return (
-    connections.find((c) => c.sessionId === session.id && c.connectionId === session.connectionId) ??
-    connections.find((c) => c.sessionId === session.id)
+    connections.find((c) => attached(c) && c.connectionId === session.connectionId) ??
+    connections.find(attached)
   );
 }
 
@@ -139,6 +167,8 @@ export type SubagentControlView =
       readonly action: SubagentControlAction;
       readonly label: string;
       readonly connectionId: ConnectionId;
+      /** The socket the request goes out on (see {@link ConnectionState.socket}). */
+      readonly socket: object | null;
       readonly pending: boolean;
     };
 
@@ -149,8 +179,9 @@ const CONTROL_LABEL: Record<SubagentControlAction, string> = {
 
 /**
  * Whether a worker can be taken over or handed back from here, and on which connection. A route
- * the daemon would refuse (no attached connection, offline, relay, no `subagent_board` in the
- * ack, unsigned) is read-only with the reason, rather than a button that always fails.
+ * the daemon would refuse (no current attachment to this worker, offline, relay, no
+ * `subagent_board` in the ack, unsigned) is read-only with the reason, rather than a button that
+ * always fails.
  */
 export function subagentControlView(
   session: Pick<UISession, 'id' | 'connectionId' | 'delegation' | 'isSubagent'>,
@@ -162,9 +193,15 @@ export function subagentControlView(
     session.delegation.humanActive === true ? 'hand_back' : 'take_over';
   const label = CONTROL_LABEL[action];
   const readOnly = (reason: string): SubagentControlView => ({ kind: 'read_only', label, reason });
+  const named =
+    connections.find((c) => c.sessionId === session.id && c.connectionId === session.connectionId) ??
+    connections.find((c) => c.sessionId === session.id);
+  if (named?.mode === 'relay') {
+    return readOnly('Taking over a worker needs a direct connection; this relay route is read-only.');
+  }
   const connection = workerConnection(session, connections);
   if (connection === undefined) {
-    return readOnly('Connect to this worker directly to take it over.');
+    return readOnly('Attach to this worker on a direct connection to take it over.');
   }
   if (connection.mode === 'relay') {
     return readOnly('Taking over a worker needs a direct connection; this relay route is read-only.');
@@ -181,7 +218,14 @@ export function subagentControlView(
   if (connection.signedDirect !== true) {
     return readOnly('Taking over a worker needs a signed direct connection.');
   }
-  return { kind: 'ready', action, label, connectionId: connection.connectionId, pending };
+  return {
+    kind: 'ready',
+    action,
+    label,
+    connectionId: connection.connectionId,
+    socket: connection.socket ?? null,
+    pending,
+  };
 }
 
 /** One take-over or hand-back in flight. */
@@ -189,6 +233,8 @@ interface PendingControl {
   readonly requestId: string;
   readonly sessionId: string;
   readonly connectionId: ConnectionId;
+  /** The socket it was sent on; only that socket's closing or replacement loses it. */
+  readonly socket: object | null;
   readonly action: SubagentControlAction;
   /** The session's state version when the request was sent. */
   readonly stateVersion: number;
@@ -262,12 +308,14 @@ export class SubagentBoard {
     sessionId: string,
     connectionId: ConnectionId,
     action: SubagentControlAction,
+    socket: object | null = null,
   ): boolean {
     if (this.isPending(sessionId)) return false;
     this.pending.set(requestId, {
       requestId,
       sessionId,
       connectionId,
+      socket,
       action,
       stateVersion: this.versions.get(sessionId) ?? 0,
     });
@@ -329,18 +377,27 @@ export class SubagentBoard {
   }
 
   /**
-   * The connection's socket closed or was replaced: its requests are settled as lost, so a result
-   * from the old socket is ignored. Each returns a fresh read for when the connection is back.
+   * Settle as lost every request whose socket is gone: its connection is missing or not
+   * connected, or a different socket now serves it (a genuine reconnect). Another `hello_ack` on
+   * the same socket (a readiness refresh) changes nothing, so a request still queued at the
+   * daemon keeps waiting for its result.
    */
-  connectionLost(connectionId: ConnectionId): SubagentControlSettlement[] {
-    const lost = [...this.pending.values()].filter((p) => p.connectionId === connectionId);
-    if (lost.length === 0) return [];
-    for (const p of lost) {
-      this.pending.delete(p.requestId);
-      this.notices.set(p.sessionId, CONTROL_NOTICES.lost);
+  reconcileSockets(connections: readonly ConnectionState[]): SubagentControlSettlement[] {
+    const settlements: SubagentControlSettlement[] = [];
+    for (const connectionId of this.pendingConnectionIds()) {
+      const connection = connections.find((c) => c.connectionId === connectionId);
+      const socket = connection?.status === 'connected' ? (connection.socket ?? null) : null;
+      const gone = [...this.pending.values()].filter(
+        (p) => p.connectionId === connectionId && (socket === null || p.socket !== socket),
+      );
+      for (const p of gone) {
+        this.pending.delete(p.requestId);
+        this.notices.set(p.sessionId, CONTROL_NOTICES.lost);
+        settlements.push({ kind: 'reread', sessionId: p.sessionId, connectionId });
+      }
     }
-    this.changed();
-    return lost.map((p) => ({ kind: 'reread', sessionId: p.sessionId, connectionId }));
+    if (settlements.length > 0) this.changed();
+    return settlements;
   }
 
   /** The short message a worker shows after its last request, if any. */

@@ -35,6 +35,7 @@ import {
   applySubagentSessionState,
   attentionLabel,
   delegationBadge,
+  nextBoardAttachment,
   setWorkerHumanActive,
   subagentControlView,
 } from '../../src/lib/subagent-board';
@@ -63,6 +64,10 @@ const row = (id: string, overrides: Partial<UISession> = {}): UISession => ({
   ...overrides,
 });
 
+/** One attachment and one socket of the worker's connection, as the connection manager sets them. */
+const ATTACHMENT = Object.freeze({});
+const SOCKET = Object.freeze({});
+
 const connection = (overrides: Partial<ConnectionState> = {}): ConnectionState => ({
   connectionId: WORKER_CONN,
   url: 'ws://fixture-host:19924/ws',
@@ -76,6 +81,8 @@ const connection = (overrides: Partial<ConnectionState> = {}): ConnectionState =
   capabilities: ['subagent_board'],
   protocolVersion: 1,
   signedDirect: true,
+  boardAttachment: ATTACHMENT,
+  socket: SOCKET,
   imageUploadState: { phase: 'idle' },
   imageUploadEnabled: false,
   ...overrides,
@@ -225,6 +232,7 @@ describe('subagentControlView', () => {
       action: 'take_over',
       label: 'Take over',
       connectionId: WORKER_CONN,
+      socket: SOCKET,
       pending: false,
     });
     const taken = row('fixture-session-id', { delegation: { humanActive: true } });
@@ -239,6 +247,13 @@ describe('subagentControlView', () => {
       ['offline', [connection({ status: 'reconnecting' })]],
       ['no capability', [connection({ capabilities: ['structured_chat'] })]],
       ['unsigned', [connection({ signedDirect: false })]],
+      // A hello that names the worker without attaching it: a query, a queued or failed attach.
+      ['query ack', [connection({ attachState: null, boardAttachment: null })]],
+      ['queued attach', [connection({ attachState: 'queued', boardAttachment: null })]],
+      // The attachment ended: detach, the session's end, a stop or a socket drop.
+      ['detached', [connection({ boardAttachment: null })]],
+      // The route now names another session.
+      ['route replaced', [connection({ sessionId: 'another-session' })]],
     ];
     for (const [, conns] of cases) {
       const view = subagentControlView(worker, conns, false);
@@ -305,16 +320,47 @@ describe('SubagentBoard take-over requests', () => {
     expect(board.timeout('r1')).toEqual({ kind: 'ignore' });
   });
 
-  test('a result from an older socket, or another connection, is ignored', () => {
+  test('a result from another connection is ignored; a closed socket loses the request', () => {
     const board = new SubagentBoard();
-    board.begin('r1', 'fixture-session-id', WORKER_CONN, 'take_over');
+    board.begin('r1', 'fixture-session-id', WORKER_CONN, 'take_over', SOCKET);
     expect(board.result(result(goldenResult, 'r1'), HOST)).toEqual({ kind: 'ignore' });
-    expect(board.connectionLost(WORKER_CONN)).toEqual([
+    expect(board.reconcileSockets([connection({ status: 'reconnecting', socket: null })])).toEqual([
       { kind: 'reread', sessionId: 'fixture-session-id', connectionId: WORKER_CONN },
     ]);
     expect(board.notice('fixture-session-id')).toBe(CONTROL_NOTICES.lost);
     expect(board.result(result(goldenResult, 'r1'), WORKER_CONN)).toEqual({ kind: 'ignore' });
-    expect(board.connectionLost(WORKER_CONN)).toEqual([]);
+    expect(board.reconcileSockets([])).toEqual([]);
+  });
+
+  test('a readiness refresh (another hello_ack on the same socket) keeps the request in flight', () => {
+    const board = new SubagentBoard();
+    board.begin('r1', 'fixture-session-id', WORKER_CONN, 'take_over', SOCKET);
+    // The refreshed ack re-derives the connection state; its socket is the same one.
+    const refreshed = connection({ capabilities: ['subagent_board', 'structured_chat'] });
+    expect(board.reconcileSockets([refreshed])).toEqual([]);
+    expect(board.isPending('fixture-session-id')).toBe(true);
+    // The control stays disabled while the first action is still queued at the daemon.
+    const worker = row('fixture-session-id', { delegation: { humanActive: false } });
+    expect(
+      subagentControlView(worker, [refreshed], board.isPending('fixture-session-id')),
+    ).toMatchObject({ kind: 'ready', pending: true });
+    // Its valid result then applies.
+    expect(board.result(result(goldenResult, 'r1'), WORKER_CONN)).toEqual({
+      kind: 'applied',
+      sessionId: 'fixture-session-id',
+      humanActive: true,
+    });
+  });
+
+  test('a genuine reconnect (a new socket on the same connection id) loses the request', () => {
+    const board = new SubagentBoard();
+    board.begin('r1', 'fixture-session-id', WORKER_CONN, 'take_over', SOCKET);
+    const reconnected = connection({ socket: Object.freeze({}) });
+    expect(board.reconcileSockets([reconnected])).toEqual([
+      { kind: 'reread', sessionId: 'fixture-session-id', connectionId: WORKER_CONN },
+    ]);
+    expect(board.isPending('fixture-session-id')).toBe(false);
+    expect(board.result(result(goldenResult, 'r1'), WORKER_CONN)).toEqual({ kind: 'ignore' });
   });
 
   test('a late applied result never overwrites a newer subagent_session_state', () => {
@@ -379,5 +425,42 @@ describe('SubagentBoard attention', () => {
     // The oldest ids aged out of the dedupe set, the newest are still deduped.
     expect(board.attend({ ...attention, eventId: 'e299' }, true)).toBe(false);
     expect(board.attend({ ...attention, eventId: 'e0' }, true)).toBe(true);
+  });
+});
+
+describe('nextBoardAttachment', () => {
+  const none = { attachment: undefined, sessionId: null, attachState: undefined };
+
+  test('an attached ack starts an attachment; a refresh of the same one keeps it', () => {
+    const first = nextBoardAttachment(none, { sessionId: 'w', attachState: 'attached' });
+    expect(first).toBeDefined();
+    const refreshed = nextBoardAttachment(
+      { attachment: first, sessionId: 'w', attachState: 'attached' },
+      { sessionId: 'w', attachState: 'attached' },
+    );
+    expect(refreshed).toBe(first as object);
+  });
+
+  test('another session, or an attach after a queued one, is a new attachment', () => {
+    const first = nextBoardAttachment(none, { sessionId: 'w', attachState: 'attached' });
+    const other = nextBoardAttachment(
+      { attachment: first, sessionId: 'w', attachState: 'attached' },
+      { sessionId: 'x', attachState: 'attached' },
+    );
+    expect(other).toBeDefined();
+    expect(other).not.toBe(first as object);
+    const afterQueued = nextBoardAttachment(
+      { attachment: first, sessionId: 'w', attachState: 'queued' },
+      { sessionId: 'w', attachState: 'attached' },
+    );
+    expect(afterQueued).not.toBe(first as object);
+  });
+
+  test('a query, queued or sessionless ack is no attachment', () => {
+    const first = nextBoardAttachment(none, { sessionId: 'w', attachState: 'attached' });
+    const current = { attachment: first, sessionId: 'w', attachState: 'attached' };
+    expect(nextBoardAttachment(current, { sessionId: 'w' })).toBeUndefined();
+    expect(nextBoardAttachment(current, { sessionId: 'w', attachState: 'queued' })).toBeUndefined();
+    expect(nextBoardAttachment(current, { sessionId: null, attachState: 'attached' })).toBeUndefined();
   });
 });

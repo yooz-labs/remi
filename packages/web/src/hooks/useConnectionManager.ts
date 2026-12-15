@@ -54,7 +54,7 @@ import {
 import { childDaemonUrl, parseConnectionId } from '@/lib/connection-id';
 import { resolveDaemonPort } from '@/lib/port-discovery';
 import { sendNewSessionRequest, sendSessionProfilesRequest } from '@/lib/profile-requests';
-import { WEB_CLIENT_CAPABILITIES } from '@/lib/subagent-board';
+import { WEB_CLIENT_CAPABILITIES, nextBoardAttachment } from '@/lib/subagent-board';
 export { parseConnectionId } from '@/lib/connection-id';
 import { createAuthResponse, fingerprint, fromBase64, importPublicKey, isEncrypted, isSmallOrderPublicKey, toBase64, verify } from '@remi/shared';
 import type { AnswerSelection, HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
@@ -209,6 +209,12 @@ interface ManagedConnection {
   fileDownloadSessionId?: UUID | null;
   fileDownloadSaveMessage?: string | null;
   browserAttachment?: object;
+  /**
+   * M2: the current direct attachment, for Board takeover controls. A new object when a hello_ack
+   * attaches a session this socket was not already attached to; kept across a readiness refresh
+   * of the same attachment; cleared on detach, session end, a stop, and a socket drop.
+   */
+  boardAttachment?: object;
   browserStopRequests?: Map<string, { readonly sessionId: string; readonly attachment: object }>;
   browserStopSaturatedSession?: string;
   browserIdentity?: { readonly revision: number; readonly key: string };
@@ -432,6 +438,8 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     capabilities: mc.capabilities,
     protocolVersion: mc.protocolVersion,
     signedDirect: mc.mode === 'direct' && mc.imageUploadAuthenticated,
+    boardAttachment: mc.mode === 'direct' ? (mc.boardAttachment ?? null) : null,
+    socket: mc.client instanceof WebSocketClient ? mc.client.imageUploadGeneration : null,
     harness: mc.harness,
     harnessSessionId: mc.harnessSessionId,
     browserLinks: mc.browserLinkController?.state,
@@ -866,6 +874,10 @@ export function useConnectionManager(
             ) {
               mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
             }
+            mc.boardAttachment = nextBoardAttachment(
+              { attachment: mc.boardAttachment, sessionId: mc.sessionId, attachState: mc.attachState },
+              message,
+            );
             mc.sessionId = message.sessionId;
             mc.attachState = message.attachState;
             mc.harness = nextHarness;
@@ -900,6 +912,7 @@ export function useConnectionManager(
           (message.type === 'error' && message.code === 'SESSION_ENDED' && mc.sessionId) ||
           (message.type === 'kill_session_response' && message.success && browserStop?.sessionId === mc.sessionId)) {
           mc.browserAttachment = undefined;
+          mc.boardAttachment = undefined;
           mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
           if (message.type !== 'detach_session_ack') mc.browserStopRequests?.clear();
           syncState();
@@ -1134,6 +1147,7 @@ export function useConnectionManager(
             mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
             mc.sessionId = null;
             mc.attachState = undefined;
+            mc.boardAttachment = undefined;
             mc.harness = undefined;
             mc.harnessSessionId = undefined;
             clearConnectionCapabilities(mc);

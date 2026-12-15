@@ -473,14 +473,6 @@ function App() {
   );
   const settleSubagentControlRef = useRef(settleSubagentControl);
   settleSubagentControlRef.current = settleSubagentControl;
-  /** Every request on this connection's previous socket is lost; its late result is ignored. */
-  const subagentConnectionLost = useCallback((connectionId: ConnectionId) => {
-    // A lost request's deadline timer, when it fires, finds nothing in flight and does nothing.
-    for (const settlement of subagentBoardRef.current.connectionLost(connectionId)) {
-      settleSubagentControlRef.current(settlement);
-    }
-  }, []);
-
   // Multi-daemon message handler. Empty deps intentional: state via functional updaters and refs.
   // `inReplay` (#798, mirrors the terminal client's #753 fix) is true only for
   // messages recursively dispatched from the `replay_batch` case below; every
@@ -622,9 +614,6 @@ function App() {
 
     switch (message.type) {
       case 'hello_ack': {
-        // A new ack means a new socket: a take-over sent on the previous one is settled as lost,
-        // so its late result is ignored and the worker is read again (M2).
-        subagentConnectionLost(connectionId);
         // A relay child hello shares its hub's connection id and is not a new machine channel.
         if (shouldTrackProfileStatusHello(connectionModeRef.current?.(connectionId), message)) {
           connectionProtocolVersionsRef.current.set(connectionId, message.protocolVersion);
@@ -2147,14 +2136,13 @@ function App() {
   requestTranscriptLoadRef.current = requestTranscriptLoad;
   connectionsRef.current = connections;
 
-  // M2: a take-over whose connection closed or went away is settled as lost (fresh read when it
-  // is back, no retry), so a result from that socket can never apply later.
+  // M2: a take-over whose socket closed or was replaced (a genuine reconnect, not another
+  // hello_ack on the same socket) is settled as lost: a fresh read when it is back, no retry.
   useEffect(() => {
-    for (const connectionId of subagentBoardRef.current.pendingConnectionIds()) {
-      const connection = connections.find((c) => c.connectionId === connectionId);
-      if (connection?.status !== 'connected') subagentConnectionLost(connectionId);
+    for (const settlement of subagentBoardRef.current.reconcileSockets(connections)) {
+      settleSubagentControlRef.current(settlement);
     }
-  }, [connections, subagentConnectionLost]);
+  }, [connections]);
 
   // M2: opening a parent or one of its workers clears the parent's attention indication.
   useEffect(() => {
@@ -2175,7 +2163,7 @@ function App() {
         subagentBoardChanged();
         return;
       }
-      if (!board.begin(request.id, session.id, view.connectionId, action)) return;
+      if (!board.begin(request.id, session.id, view.connectionId, action, view.socket)) return;
       subagentTimersRef.current.set(
         request.id,
         setTimeout(() => {

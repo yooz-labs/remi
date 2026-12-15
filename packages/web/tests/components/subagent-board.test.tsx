@@ -60,6 +60,8 @@ const connection = (overrides: Partial<ConnectionState> = {}): ConnectionState =
   capabilities: ['subagent_board'],
   protocolVersion: 1,
   signedDirect: true,
+  boardAttachment: {},
+  socket: {},
   imageUploadState: { phase: 'idle' },
   imageUploadEnabled: false,
   ...overrides,
