@@ -44,6 +44,18 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// static property of the session; `false` (an `agy` PTY session) means remote chat is refused
     /// for its lifetime. Absent from an older daemon; read it through `acceptsChat`.
     public var acceptsTypedChat: Bool?
+    /// The delegating parent of a live hub-delegated worker (M2, `subagent_board`). Sent by the
+    /// worker's own daemon only while the delegation lasts and the parent is visible to this
+    /// device; absent for an ordinary session, a hidden parent, an ended delegation and an older
+    /// daemon.
+    public var parentSessionId: String?
+    /// The worker's `human_active` latch (M2): true while a person has taken it over. Present only
+    /// while the session is a live delegated worker, so its presence alone marks a worker whose
+    /// parent is hidden.
+    public var humanActive: Bool?
+
+    /// Whether this row is a live delegated worker (M2): either delegation field is present.
+    public var isDelegatedWorker: Bool { parentSessionId != nil || humanActive != nil }
 
     /// Whether the app offers a composer for this session (#1881 P2). The daemon's
     /// `acceptsTypedChat` decides. An older daemon omits it: Claude (or no harness) and Codex keep

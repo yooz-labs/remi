@@ -50,6 +50,8 @@ public struct RemiTranscriptEntryView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             case .agent(_, let text): TranscriptMessage(text: text, role: .agent, forceExpanded: isSearchMatch)
+            case .delegated(_, let text, let attribution):
+                TranscriptMessage(text: text, role: .user, forceExpanded: isSearchMatch, attribution: attribution)
             case .tool(_, let name, let summary): TranscriptToolEntry(name: name, summary: summary)
             case .error(_, let text): TranscriptErrorEntry(text: text)
             }
@@ -111,13 +113,19 @@ private struct TranscriptMessage: View {
     let forceExpanded: Bool
     /// Set for a message you sent that the conversation does not show yet.
     let pending: RemiOutgoingState?
+    /// Set for a row the delegating agent sent (M2): labeled, and never read as "Your message".
+    let attribution: RemiInputAttribution?
     private let collapse: RemiMessageCollapse
 
-    init(text: String, role: Role, forceExpanded: Bool = false, pending: RemiOutgoingState? = nil) {
+    init(
+        text: String, role: Role, forceExpanded: Bool = false, pending: RemiOutgoingState? = nil,
+        attribution: RemiInputAttribution? = nil
+    ) {
         self.text = text
         self.role = role
         self.forceExpanded = forceExpanded
         self.pending = pending
+        self.attribution = attribution
         collapse = RemiMessageCollapse(text: text)
     }
 
@@ -129,6 +137,9 @@ private struct TranscriptMessage: View {
                 Label("Agent", systemImage: "sparkles")
                     .font(RemiTheme.Typography.eyebrow)
                     .foregroundStyle(.secondary)
+            }
+            if let attribution {
+                RemiInputAttributionLabel(attribution: attribution)
             }
             Text(RemiTranscriptMarkup.attributed(showsFullText ? text : collapse.preview + "…"))
                 .font(.body)
@@ -175,8 +186,14 @@ private struct TranscriptMessage: View {
         }
         .frame(maxWidth: .infinity, alignment: role == .user ? .trailing : .leading)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(role == .user ? (pending == nil ? "Your message" : "Your message, not confirmed yet") : "Agent response")
+        .accessibilityLabel(accessibilityText)
         .modifier(PendingDeliveryValue(pending: pending))
+    }
+
+    private var accessibilityText: String {
+        if let attribution { return attribution.accessibilityLabel }
+        guard role == .user else { return "Agent response" }
+        return pending == nil ? "Your message" : "Your message, not confirmed yet"
     }
 
     private var expandButton: some View {

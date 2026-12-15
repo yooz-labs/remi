@@ -109,6 +109,10 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry;
     /// absent on a session-less ack and from an older daemon.
     public let acceptsTypedChat: Bool?
+    /// The ack's session's visible delegating parent and `human_active` latch (M2), as on its
+    /// session-list entry; absent for an ordinary session, a session-less ack and an older daemon.
+    public let parentSessionId: String?
+    public let humanActive: Bool?
     public let transcriptPath: String?
     public let isResume: Bool?
     public let replayCount: Int?
@@ -329,6 +333,13 @@ public struct TranscriptContentMessage: Decodable, Sendable, Equatable {
     public let message: StructuredMessage
     public let isUpdate: Bool
     public let contentBlocks: [TranscriptContentBlock]?
+    /// Who submitted a `user` entry (M2): `agent` for input the delegating parent sent through the
+    /// worker's inbox, `human` for a person's; absent (unknown or historical) renders as before.
+    /// Only a connection that listed `subagent_board` receives it.
+    public let sender: String?
+
+    /// A `user` entry the delegating parent agent sent (M2).
+    public var isFromDelegatingAgent: Bool { role == "user" && sender == "agent" }
 }
 
 public struct TranscriptLoadRequestMessage: Codable, Sendable, Equatable {

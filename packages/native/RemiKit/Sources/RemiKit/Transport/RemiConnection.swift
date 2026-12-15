@@ -194,6 +194,13 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case terminalView(TerminalViewMessage)
     /// A strictly decoded `file_fetch_*` answer (ADR 0045). File UI and outgoing requests stay disabled.
     case fileFetch(FileFetchMessage)
+    /// A delegated worker's Board state (M2), from a connection that opted into `subagent_board`.
+    case subagentSessionState(SubagentSessionStateMessage)
+    /// The outcome of a take-over or hand-back request (M2). `chatOrigin` is the authenticated
+    /// socket that received it, so only the socket that sent the request can settle it.
+    case subagentControlResult(SubagentControlResultMessage, chatOrigin: UUID? = nil)
+    /// One of a parent's delegated workers needs a look (M2).
+    case subagentAttention(SubagentAttentionMessage)
     case unsupported(type: String)
 }
 
@@ -666,6 +673,19 @@ public actor RemiConnection {
         guard let socket = chatOrigin() else { return nil }
         return (socket, relayChatAcceptanceSessions.contains(Data(sessionID.utf8)))
     }
+
+    /// Sends a take-over or hand-back request (M2) on the socket `origin` names, and only on a
+    /// signed direct route: the daemon refuses relay and unauthenticated requests, so the app never
+    /// sends one there. Throws without writing when the socket was replaced since `origin` was read.
+    func sendSubagentControl(_ request: SubagentControlRequestMessage, origin: UUID) async throws {
+        guard configuration.relayPin == nil, chatSocketAuthenticated, chatOrigin() == origin else {
+            throw RelayFailure.closed
+        }
+        try await send(request)
+    }
+
+    /// The authenticated socket currently admitted, nil when none is or the socket is unsigned.
+    func signedChatOrigin() -> UUID? { chatSocketAuthenticated ? chatOrigin() : nil }
 
     func sendKillSession(_ request: KillSessionRequestMessage) async throws {
         guard configuration.relayPin != nil else {
@@ -1624,6 +1644,18 @@ public actor RemiConnection {
             } else {
                 eventHandler(.unsupported(type: envelope.type))
             }
+        case "subagent_session_state":
+            let message = try decoder.decode(SubagentSessionStateMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentSessionState(message))
+        case "subagent_control_result":
+            let message = try decoder.decode(SubagentControlResultMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentControlResult(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
+        case "subagent_attention":
+            let message = try decoder.decode(SubagentAttentionMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentAttention(message))
         case "answer_result":
             let result = try decoder.decode(AnswerResultMessage.self, from: data)
             guard AnswerResultWireOutcome(rawValue: result.outcome) != nil else { throw RelayFailure.malformed }
@@ -1708,17 +1740,23 @@ public actor RemiConnection {
         }
     }
 
+    /// What every Hello asks for: `chat_acceptance` (#1818) and `subagent_board` (M2, the Board's
+    /// delegated-worker messages and attributed transcript rows, on every route; a takeover itself
+    /// still needs a signed direct route), plus `native_image_ingress` (#1313) on signed WSS.
+    static func helloCapabilities(advertiseNativeImages: Bool) -> [String] {
+        var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
+        if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
+        return capabilities
+    }
+
     private func sendHello(on task: URLSessionWebSocketTask) async throws {
-        var clientCapabilities = [HubCapability.chatAcceptance.rawValue]
         var advertiseNativeImages = configuration.relayPin == nil
             && configuration.secureTransport
             && imageTransportPolicy.directClaudeImages
         #if DEBUG
         advertiseNativeImages = advertiseNativeImages || ownedImageFixture
         #endif
-        if advertiseNativeImages {
-            clientCapabilities.append(PaneTransportPolicy.nativeImageIngressCapability)
-        }
+        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertiseNativeImages)
         let message = HelloMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),

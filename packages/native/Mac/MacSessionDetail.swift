@@ -22,6 +22,8 @@ struct MacSessionDetail: View {
     let onDraftChange: (String) -> Void
     let panes: MacSessionPanes
     let imageAttachment: MacSessionImageAttachment?
+    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
+    let onSubagentControl: ((SubagentControlAction) -> Void)?
 
     @State private var draft: String
     @State private var selectedViewID = ""
@@ -67,8 +69,10 @@ struct MacSessionDetail: View {
         initialDraft: String = "",
         onDraftChange: @escaping (String) -> Void = { _ in },
         panes: MacSessionPanes = .chatOnly,
-        imageAttachment: MacSessionImageAttachment? = nil
+        imageAttachment: MacSessionImageAttachment? = nil,
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
+        self.onSubagentControl = onSubagentControl
         _draft = State(initialValue: initialDraft)
         self.onDraftChange = onDraftChange
         self.panes = panes
@@ -93,6 +97,22 @@ struct MacSessionDetail: View {
         self.onTerminate = onTerminate
     }
 
+    /// A delegated worker's badge and Take over control, and a parent's worker update (M2).
+    @ViewBuilder private var subagentHeader: some View {
+        if session.subagent != nil || session.subagentAttention != nil {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                if let subagent = session.subagent {
+                    RemiSubagentBar(subagent, onControl: onSubagentControl)
+                }
+                if let attention = session.subagentAttention {
+                    RemiSubagentAttentionLabel(attention)
+                }
+            }
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            .padding(.vertical, RemiTheme.Spacing.xxs)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             MacSessionToolbarHeader(
@@ -108,6 +128,7 @@ struct MacSessionDetail: View {
                 onJumpToFirst: jumpToFirstActivity,
                 onJumpToLatest: jumpToLatestActivity
             )
+            subagentHeader
             if sessionCoordinator.selectedPane == .chat && !views.isEmpty {
                 MacConversationPicker(views: views, selectedViewID: $selectedViewID)
                     .padding(.horizontal, RemiTheme.Spacing.m)
