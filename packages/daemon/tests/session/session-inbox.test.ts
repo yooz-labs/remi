@@ -179,6 +179,14 @@ describe('Claude worker through the guarded PTY path', () => {
     });
     view.note('\u276f \r\n\u001b[2m\u23f8 manual mode on \u00b7 \u2190 for agents\u001b[0m');
     expect(view.ready()).toBe(false); // not quiet yet
+    // A dialog drawn after the footer (an import or MCP prompt over the input view) is not ready.
+    const late = new ClaudeInputView();
+    late.note('\u23f8 manual mode on \u00b7 ? for shortcuts', quiet);
+    late.note(
+      'Allow external CLAUDE.md file imports?\r\n\u276f No\r\nEnter to confirm \u00b7 Esc to disable',
+      quiet,
+    );
+    expect(late.ready()).toBe(false);
     view.note('', quiet);
     expect(view.ready()).toBe(true);
     expect(await rig.inbox.sendAgent('v2', 'parent', 'first')).toEqual(accepted());
