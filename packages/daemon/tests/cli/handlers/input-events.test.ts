@@ -2861,4 +2861,159 @@ describe('createInputHandlers', () => {
       expect(sessionRegistry.getSession(sessionId)?.currentQuestions.size).toBe(0);
     });
   });
+
+  describe("a delegated worker's human chat (M1)", () => {
+    test('the binding is captured before the message waits for its turn; a rotation meanwhile refuses it', async () => {
+      const typed: string[] = [];
+      // The PTY's own guard phases, as `submitInput` calls them.
+      const pty = {
+        id: generateId(),
+        write: () => {},
+        submitInput: async (
+          content: string,
+          guard?: (phase: 'text' | 'enter') => boolean,
+        ): Promise<void> => {
+          if (guard && !guard('text')) return;
+          typed.push(content);
+          if (guard && !guard('enter')) return;
+          typed.push('<enter>');
+        },
+        close: async () => {},
+      } as unknown as PTYSession;
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(sessionId, '/test/dir', pty, fakeMessageAPI(new Map()));
+      sessionRegistry.attachConnection(sessionId, CID);
+      const record = (claudeSessionId: string) =>
+        sessionStore.save({
+          remiSessionId: sessionId,
+          claudeSessionId,
+          projectPath: '/test/dir',
+          port: 0,
+          pid: 0,
+          startedAt: new Date().toISOString(),
+          exitedAt: null,
+          exitCode: null,
+        });
+      record('11111111-2222-3333-4444-555555555555');
+      // The inbox's turn order: the effect runs only once the gate opens.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        humanInput: {
+          serialize: async (_id, effect) => {
+            await gate;
+            await effect();
+            return 'ran';
+          },
+          noteRaw: () => {},
+        },
+      });
+      const pending = handlers.onUserInput(CID, sessionId, 'for the old runtime', false);
+      await new Promise((r) => setTimeout(r, 20));
+      // Claude rotated while the message waited.
+      record('99999999-2222-3333-4444-555555555555');
+      release();
+      await pending;
+      expect(typed).toEqual([]);
+      const errors = sendCalls
+        .map((c) => c.message)
+        .filter((m): m is Extract<ProtocolMessage, { type: 'error' }> => m.type === 'error');
+      expect(errors.map((e) => e.code)).toEqual(['STALE_BINDING']);
+    });
+
+    /** A PTY whose `submitInput` runs the guard phases, with a hook between text and Enter. */
+    function phasedPty(typed: string[], between: () => void = () => {}): PTYSession {
+      return {
+        id: generateId(),
+        write: () => {},
+        submitInput: async (
+          content: string,
+          guard?: (phase: 'text' | 'enter') => boolean,
+        ): Promise<void> => {
+          if (guard && !guard('text')) return;
+          typed.push(content);
+          between();
+          if (guard && !guard('enter')) return;
+          typed.push('<enter>');
+        },
+        close: async () => {},
+      } as unknown as PTYSession;
+    }
+
+    const errorsSent = () =>
+      sendCalls
+        .map((c) => c.message)
+        .filter((m): m is Extract<ProtocolMessage, { type: 'error' }> => m.type === 'error');
+
+    test('the attachment is captured before the message waits; a re-attach of the same id refuses it', async () => {
+      const typed: string[] = [];
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(
+        sessionId,
+        '/test/dir',
+        phasedPty(typed),
+        fakeMessageAPI(new Map()),
+      );
+      sessionRegistry.attachConnection(sessionId, CID);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+        humanInput: {
+          serialize: async (_id, effect) => {
+            await gate;
+            await effect();
+            return 'ran';
+          },
+          noteRaw: () => {},
+        },
+      });
+      const pending = handlers.onUserInput(CID, sessionId, 'from the first attachment', false);
+      await new Promise((r) => setTimeout(r, 20));
+      // The connection id detaches and attaches again while the message waits: a new attachment.
+      sessionRegistry.detachConnection(CID);
+      sessionRegistry.attachConnection(sessionId, CID);
+      release();
+      await pending;
+      expect(typed).toEqual([]);
+      expect(errorsSent().map((e) => e.code)).toEqual(['SESSION_NOT_FOUND']);
+    });
+
+    test('an attachment that changes after the text refuses the Enter and reports partial input', async () => {
+      const typed: string[] = [];
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(
+        sessionId,
+        '/test/dir',
+        phasedPty(typed, () => {
+          sessionRegistry.detachConnection(CID);
+          sessionRegistry.attachConnection(sessionId, CID);
+        }),
+        fakeMessageAPI(new Map()),
+      );
+      sessionRegistry.attachConnection(sessionId, CID);
+      const handlers = createInputHandlers({
+        sessionRegistry,
+        bindingStore,
+        send,
+        ...PROMPT_ON_SCREEN,
+      });
+      await handlers.onUserInput(CID, sessionId, 'half a message', false);
+      expect(typed).toEqual(['half a message']);
+      const errors = errorsSent();
+      expect(errors.map((e) => e.code)).toEqual(['SESSION_NOT_FOUND']);
+      expect(errors[0]).toMatchObject({ details: { inputMayBePartial: true } });
+    });
+  });
 });

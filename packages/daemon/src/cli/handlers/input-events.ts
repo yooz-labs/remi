@@ -118,6 +118,12 @@ export interface InputHandlerDeps {
    */
   acceptsTypedChat?: (sessionId: UUID) => boolean | undefined;
   /**
+   * A delegated worker's inbox (M1). Human chat is serialized with the parent agent's sends and
+   * sets the worker's `human_active` latch before its effect; a raw keystroke sets the latch
+   * before it is written. Absent (every session that is not a delegated worker) changes nothing.
+   */
+  humanInput?: HumanInputGate | undefined;
+  /**
    * Remembers a chat message once its text and Enter are typed, so Claude's own
    * hook or queued transcript attachment can confirm it to the sender (#1818,
    * #1838). Absent (no acceptance tracker server, another harness, tests) means
@@ -278,6 +284,14 @@ function guardBinding(
  *                       card takes, or a typed answer the screen refutes).
  */
 export type AnswerOutcome = 'delivered' | 'session-not-found' | 'stale-binding' | 'stale';
+
+/** How human input reaches a delegated worker's inbox (M1). */
+export interface HumanInputGate {
+  /** Set the latch, then run `effect` in the inbox's turn order; null when the inbox is full. */
+  serialize(sessionId: UUID, effect: () => Promise<void>): Promise<'ran' | 'full'>;
+  /** Set the latch now, synchronously, before a raw write. */
+  noteRaw(sessionId: UUID): void;
+}
 
 export type InputHandlers = ReturnType<typeof createInputHandlers>;
 
@@ -604,6 +618,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     onTerminalEscape,
     promptUp,
     acceptsTypedChat,
+    humanInput,
     chatAcceptance,
     onQuestionResolved,
     isPromptCurrent,
@@ -1335,6 +1350,172 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     return 'delivered';
   }
 
+  /**
+   * The runtime a chat message was admitted against: the host's binding, the PTY and the
+   * connection's attachment identity, captured before the message waits for its turn (a
+   * delegated worker's inbox, M1), so a rotation, a new PTY, or a detach and re-attach of the
+   * same connection id while it waits refuses it rather than typing for someone no longer
+   * attached (ADV-M1).
+   */
+  type ChatSnapshot = {
+    readonly binding: string | undefined;
+    readonly pty: ManagedSession['pty'];
+    readonly attachment: object;
+  };
+
+  /**
+   * Capture the host's binding even for a legacy sender with none (#1488), and the connection's
+   * present attachment token; null when either cannot be read.
+   */
+  const chatSnapshot = (session: ManagedSession, connectionId: UUID): ChatSnapshot | null => {
+    try {
+      const attachment = sessionRegistry.getAttachmentToken(connectionId);
+      if (attachment === undefined) return null;
+      return {
+        binding: bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined,
+        pty: session.pty,
+        attachment,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  /** The guarded chat path: refuse while a prompt is up, then type the text and its Enter. */
+  const submitChat = async (
+    connectionId: UUID,
+    sessionId: UUID,
+    session: ManagedSession,
+    content: string,
+    messageId: UUID | undefined,
+    snapshot: ChatSnapshot,
+  ): Promise<void> => {
+    // #1140: structured input is typed followed by Enter. While Claude
+    // shows a dialog (a permission prompt, or a hook-less one) it ignores
+    // the text and the Enter confirms the highlighted option, usually
+    // "1. Yes", so a chat message or a Telegram text reply sent while a
+    // prompt waits would approve the pending action. Refuse it and say
+    // why. Raw input (above) stays unguarded: it is a person's keystrokes
+    // at the terminal, which is how the dialog gets answered.
+    //
+    // `promptUp` is the one "a prompt is up" signal Stop reads too
+    // (#1155, `prompt-up.ts`): a held main prompt (its dialog renders
+    // during the hold, #1126), a hook-backed prompt waiting in the
+    // terminal (released at its deadline, or a background agent's dialog
+    // in a terminal session), or a NUMBERED selection box the tracker
+    // observes (a subprocess `(y/n)` prompt is observed too, with options
+    // "y"/"n", and it takes typed text, so it does not count). Null:
+    // nothing is known to be up, so the text is typed as before.
+    const up = promptUp?.(session.sessionId) ?? null;
+    if (up !== null) {
+      const screenValues = (observedPromptOptions?.(session.sessionId) ?? []).map((o) => o.value);
+      log(
+        `[Input] refusing ${content.length} chars of chat text for session ${session.sessionId.slice(0, 8)}: ${PROMPT_UP_LOG[up]} (screen options: ${screenValues.length})`,
+      );
+      traceQuestionEvent({
+        action: 'input_refused',
+        sessionId: session.sessionId,
+        signal: PROMPT_WAITING_ERROR_CODE,
+        callSite: 'input-events.onUserInput:chatIntoMenuGuard',
+        // Only the length of what the user typed is recorded, never the text.
+        detail: {
+          reason: PROMPT_UP_TRACE_REASON[up],
+          textLength: content.length,
+          screenOptionCount: screenValues.length,
+        },
+      });
+      send(
+        connectionId,
+        createPromptWaitingError(session.sessionId, messageId, PROMPT_UP_MESSAGE[up]),
+      );
+      return;
+    }
+
+    const capturedBinding = snapshot.binding;
+    const pty = snapshot.pty;
+    let inputMayBePartial = false;
+    let refused = false;
+    let sentAt: number | undefined;
+    const refuse = (code: string, reason: string, bound?: string): false => {
+      refused = true;
+      send(
+        connectionId,
+        createError(
+          code,
+          inputMayBePartial
+            ? 'Message was not submitted. Some text may remain in the terminal; check it before sending again.'
+            : reason,
+          {
+            sessionId: session.sessionId,
+            ...(messageId !== undefined && { messageId }),
+            ...(inputMayBePartial && { inputMayBePartial: true }),
+            ...(bound !== undefined && { boundClaudeSessionId: bound }),
+          },
+        ),
+      );
+      return false;
+    };
+    try {
+      await pty.submitInput(content, (phase) => {
+        // The same attachment at both writes: a refusal after the text keeps its partial-input
+        // result (`inputMayBePartial` is already set then).
+        if (
+          session.sessionId !== sessionId ||
+          sessionRegistry.getSessionForConnection(connectionId) !== session ||
+          sessionRegistry.getAttachmentToken(connectionId) !== snapshot.attachment ||
+          sessionRegistry.getSession(session.sessionId) !== session ||
+          session.pty !== pty
+        ) {
+          return refuse(
+            'SESSION_NOT_FOUND',
+            'This connection is no longer attached; input was not submitted.',
+          );
+        }
+        let currentBinding: string | undefined;
+        try {
+          currentBinding = bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined;
+        } catch {
+          return refuse(
+            'INPUT_NOT_DELIVERED',
+            'The session binding could not be checked; input was not submitted.',
+          );
+        }
+        if (currentBinding !== capturedBinding) {
+          return refuse(
+            'STALE_BINDING',
+            'The session changed; input was not submitted.',
+            currentBinding,
+          );
+        }
+        if (acceptsTypedChat?.(session.sessionId) === false) {
+          return refuse(PROMPT_WAITING_ERROR_CODE, CHAT_NOT_ACCEPTED_MESSAGE);
+        }
+        const currentPrompt = promptUp?.(session.sessionId) ?? null;
+        if (currentPrompt !== null) {
+          return refuse(PROMPT_WAITING_ERROR_CODE, PROMPT_UP_MESSAGE[currentPrompt]);
+        }
+        // From this synchronous boundary onward, a failed write may have typed text.
+        inputMayBePartial = true;
+        if (phase === 'text' && messageId !== undefined) sentAt = chatAcceptance?.sentTime();
+        return true;
+      });
+      // The text and its Enter were written (a refused guard writes nothing more and has
+      // already told the sender). Claude's acceptance signal can only arrive after this
+      // point: it needs the Enter just written, and an I/O event cannot run before this
+      // microtask continues (#1818).
+      if (!refused && messageId !== undefined && sentAt !== undefined) {
+        try {
+          chatAcceptance?.record(session.sessionId, messageId, content, connectionId, sentAt);
+        } catch (err) {
+          logError(`[Input] chat acceptance bookkeeping failed: ${errorToString(err)}`);
+        }
+      }
+    } catch (err) {
+      log(`[PTY] structured write failed: ${errorToString(err)}`);
+      refuse('INPUT_NOT_DELIVERED', 'Input was not submitted because the terminal write failed.');
+    }
+  };
+
   return {
     /** Exact-session answer after native proof verification; the ledger owns replay (#1201). */
     guardedAnswer: (
@@ -1403,6 +1584,8 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // chain as submitInput() and a failure from a queued write is still
         // caught here.
         try {
+          // A delegated worker's latch is set before the keystroke can reach it (M1).
+          humanInput?.noteRaw(session.sessionId);
           await session.pty.write(content);
         } catch (err) {
           log(`[PTY] raw write failed: ${errorToString(err)}`);
@@ -1448,135 +1631,23 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         return;
       }
 
-      // #1140: structured input is typed followed by Enter. While Claude
-      // shows a dialog (a permission prompt, or a hook-less one) it ignores
-      // the text and the Enter confirms the highlighted option, usually
-      // "1. Yes", so a chat message or a Telegram text reply sent while a
-      // prompt waits would approve the pending action. Refuse it and say
-      // why. Raw input (above) stays unguarded: it is a person's keystrokes
-      // at the terminal, which is how the dialog gets answered.
-      //
-      // `promptUp` is the one "a prompt is up" signal Stop reads too
-      // (#1155, `prompt-up.ts`): a held main prompt (its dialog renders
-      // during the hold, #1126), a hook-backed prompt waiting in the
-      // terminal (released at its deadline, or a background agent's dialog
-      // in a terminal session), or a NUMBERED selection box the tracker
-      // observes (a subprocess `(y/n)` prompt is observed too, with options
-      // "y"/"n", and it takes typed text, so it does not count). Null:
-      // nothing is known to be up, so the text is typed as before.
-      const up = promptUp?.(session.sessionId) ?? null;
-      if (up !== null) {
-        const screenValues = (observedPromptOptions?.(session.sessionId) ?? []).map((o) => o.value);
-        log(
-          `[Input] refusing ${content.length} chars of chat text for session ${session.sessionId.slice(0, 8)}: ${PROMPT_UP_LOG[up]} (screen options: ${screenValues.length})`,
-        );
-        traceQuestionEvent({
-          action: 'input_refused',
-          sessionId: session.sessionId,
-          signal: PROMPT_WAITING_ERROR_CODE,
-          callSite: 'input-events.onUserInput:chatIntoMenuGuard',
-          // Only the length of what the user typed is recorded, never the text.
-          detail: {
-            reason: PROMPT_UP_TRACE_REASON[up],
-            textLength: content.length,
-            screenOptionCount: screenValues.length,
-          },
-        });
-        send(
-          connectionId,
-          createPromptWaitingError(session.sessionId, messageId, PROMPT_UP_MESSAGE[up]),
-        );
-        return;
-      }
-
-      // Capture the host's binding even for a legacy sender with none (#1488).
       // A failed read cannot establish a context safe to type into.
-      let capturedBinding: string | undefined;
-      try {
-        capturedBinding = bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined;
-      } catch {
+      const snapshot = chatSnapshot(session, connectionId);
+      if (snapshot === null) {
         send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
         return;
       }
-      const pty = session.pty;
-      let inputMayBePartial = false;
-      let refused = false;
-      let sentAt: number | undefined;
-      const refuse = (code: string, reason: string, bound?: string): false => {
-        refused = true;
-        send(
-          connectionId,
-          createError(
-            code,
-            inputMayBePartial
-              ? 'Message was not submitted. Some text may remain in the terminal; check it before sending again.'
-              : reason,
-            {
-              sessionId: session.sessionId,
-              ...(messageId !== undefined && { messageId }),
-              ...(inputMayBePartial && { inputMayBePartial: true }),
-              ...(bound !== undefined && { boundClaudeSessionId: bound }),
-            },
-          ),
+      if (humanInput !== undefined) {
+        // M1: a delegated worker takes human chat in its inbox's turn order, latch first.
+        const ran = await humanInput.serialize(session.sessionId, () =>
+          submitChat(connectionId, sessionId, session, content, messageId, snapshot),
         );
-        return false;
-      };
-      try {
-        await pty.submitInput(content, (phase) => {
-          if (
-            session.sessionId !== sessionId ||
-            sessionRegistry.getSessionForConnection(connectionId) !== session ||
-            sessionRegistry.getSession(session.sessionId) !== session ||
-            session.pty !== pty
-          ) {
-            return refuse(
-              'SESSION_NOT_FOUND',
-              'This connection is no longer attached; input was not submitted.',
-            );
-          }
-          let currentBinding: string | undefined;
-          try {
-            currentBinding = bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined;
-          } catch {
-            return refuse(
-              'INPUT_NOT_DELIVERED',
-              'The session binding could not be checked; input was not submitted.',
-            );
-          }
-          if (currentBinding !== capturedBinding) {
-            return refuse(
-              'STALE_BINDING',
-              'The session changed; input was not submitted.',
-              currentBinding,
-            );
-          }
-          if (acceptsTypedChat?.(session.sessionId) === false) {
-            return refuse(PROMPT_WAITING_ERROR_CODE, CHAT_NOT_ACCEPTED_MESSAGE);
-          }
-          const currentPrompt = promptUp?.(session.sessionId) ?? null;
-          if (currentPrompt !== null) {
-            return refuse(PROMPT_WAITING_ERROR_CODE, PROMPT_UP_MESSAGE[currentPrompt]);
-          }
-          // From this synchronous boundary onward, a failed write may have typed text.
-          inputMayBePartial = true;
-          if (phase === 'text' && messageId !== undefined) sentAt = chatAcceptance?.sentTime();
-          return true;
-        });
-        // The text and its Enter were written (a refused guard writes nothing more and has
-        // already told the sender). Claude's acceptance signal can only arrive after this
-        // point: it needs the Enter just written, and an I/O event cannot run before this
-        // microtask continues (#1818).
-        if (!refused && messageId !== undefined && sentAt !== undefined) {
-          try {
-            chatAcceptance?.record(session.sessionId, messageId, content, connectionId, sentAt);
-          } catch (err) {
-            logError(`[Input] chat acceptance bookkeeping failed: ${errorToString(err)}`);
-          }
+        if (ran === 'full') {
+          send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
         }
-      } catch (err) {
-        log(`[PTY] structured write failed: ${errorToString(err)}`);
-        refuse('INPUT_NOT_DELIVERED', 'Input was not submitted because the terminal write failed.');
+        return;
       }
+      await submitChat(connectionId, sessionId, session, content, messageId, snapshot);
     },
 
     // The WebSocket path: route the answer and reply over the connection on

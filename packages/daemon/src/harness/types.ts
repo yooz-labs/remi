@@ -54,6 +54,14 @@ export interface HarnessLaunchContext {
   readonly sendMessage: (sessionId: UUID, message: ProtocolMessage) => void;
   /** Wrapper teardown hook run on local terminal write failure (#1885). */
   readonly onLocalWriteDetach?: () => void;
+  /**
+   * Harness arguments the HOST adds after the caller's arguments were validated (M1: a delegated
+   * parent's MCP wiring and posture flags, a delegated worker's posture flags). They arrive over
+   * the hub's private launch channel, never from a client request.
+   */
+  readonly hostArgs?: readonly string[] | undefined;
+  /** The harness's decoded terminal output, for a delegated worker's readiness read (M1). */
+  readonly observeOutput?: ((text: string) => void) | undefined;
 }
 
 /**
@@ -193,6 +201,11 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
+   * on an idle thread and refuses `busy` while one runs, never steering it.
+   */
+  readonly agentChat?: HarnessStructuredChat | undefined;
   readonly compact?:
     | ((
         request: CompactionRequest,

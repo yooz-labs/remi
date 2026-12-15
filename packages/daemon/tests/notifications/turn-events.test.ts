@@ -457,6 +457,44 @@ describe('createTurnEventSink', () => {
 
       expect(sent.filter((s) => s.opts.kind === 'dismiss')).toEqual([]);
     });
+
+    describe('a delegated worker (M1)', () => {
+      const sealedSink = (sealed: unknown[]) => ({
+        hasRecipients: () => true,
+        send: (event: unknown) => {
+          sealed.push(event);
+          return Promise.resolve('accepted' as const);
+        },
+      });
+
+      test('sends no turn_complete on the legacy or the sealed path; other sessions still do', async () => {
+        deviceTokens.set('a', device('a'));
+        const sealed: unknown[] = [];
+        const sink = make({
+          suppressTurnCompleted: (id) => id === SID,
+          securePush: () => sealedSink(sealed) as never,
+        });
+        sink.turnCompleted(finished());
+        await flush();
+        expect(sent).toEqual([]);
+        expect(sealed).toEqual([]);
+        sink.turnCompleted(finished({ sessionId: OTHER_SID }));
+        await flush();
+        expect(sent.map((s) => s.opts.kind)).toEqual(['turn_complete']);
+        expect(sealed).toHaveLength(1);
+      });
+
+      test('keeps its failure notice and the dismissal of that notice', async () => {
+        register(SID);
+        deviceTokens.set('a', device('a'));
+        const sink = make({ suppressTurnCompleted: () => true });
+        sink.turnFailed(failedTurn());
+        await flush();
+        sink.turnSucceeded(SID);
+        await flush();
+        expect(sent.map((s) => s.opts.kind)).toEqual(['turn_failed', 'dismiss']);
+      });
+    });
   });
 });
 
