@@ -1,0 +1,161 @@
+{
+  "probe": "C",
+  "target": "claude 2.1.347 (-p --input-format stream-json --output-format stream-json --verbose)",
+  "c1_hooks_multiturn": {
+    "exit_code": 0,
+    "hooks_fired": [
+      {
+        "event": "Stop",
+        "hook_event_name": "Stop",
+        "tool_name": null,
+        "tool_input_keys": []
+      },
+      {
+        "event": "Stop",
+        "hook_event_name": "Stop",
+        "tool_name": null,
+        "tool_input_keys": []
+      },
+      {
+        "event": "Stop",
+        "hook_event_name": "Stop",
+        "tool_name": null,
+        "tool_input_keys": []
+      }
+    ],
+    "turns": [
+      {
+        "turn": 0,
+        "result_text": "C1_T1_OK 2",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": [],
+        "note": null
+      },
+      {
+        "turn": 1,
+        "result_text": "CLAUDE_HOOK_PERM_OK",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": [],
+        "note": null
+      },
+      {
+        "turn": 2,
+        "result_text": "I couldn't ask the question because the AskUserQuestion tool isn't available in this session. It isn't in my tool list, and a ToolSearch for it returned no match. I got no answer, so I won't guess one.\n\nThe only server that failed to connect is serena, and that isn't what provides this tool. If you want the question asked, enable AskUserQuestion in this session. Or tell me your pick between Alpha (a) and Beta (b) here.",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": [],
+        "note": null
+      }
+    ]
+  },
+  "c1b_write_hook_only": {
+    "exit_code": 0,
+    "file_created": true,
+    "hooks_fired": [
+      {
+        "event": "PreToolUse",
+        "tool_name": "Write"
+      },
+      {
+        "event": "PermissionRequest",
+        "tool_name": "Write"
+      },
+      {
+        "event": "Stop",
+        "tool_name": null
+      }
+    ],
+    "turns": [
+      {
+        "turn": 0,
+        "result_text": "The Write call succeeded. It created `/WORK_TMP/s1-probe-c1b/perm_test.txt` containing `hello`, and nothing was denied.",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": [],
+        "note": null
+      }
+    ]
+  },
+  "c2_perm_prompt_stdio": {
+    "exit_code": 0,
+    "turns": [
+      {
+        "turn": 0,
+        "result_text": "CLAUDE_STDIO_PERM_OK",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": [],
+        "note": null
+      },
+      {
+        "turn": 1,
+        "result_text": "The answer I received was **Red**.",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": ["AskUserQuestion"],
+        "note": null
+      }
+    ]
+  },
+  "c2b_write_stdio_and_hooks": {
+    "exit_code": 0,
+    "file_created": true,
+    "hooks_fired": [
+      {
+        "event": "PreToolUse",
+        "tool_name": "Write"
+      },
+      {
+        "event": "PermissionRequest",
+        "tool_name": "Write"
+      },
+      {
+        "event": "Stop",
+        "tool_name": null
+      }
+    ],
+    "turns": [
+      {
+        "turn": 0,
+        "result_text": "I created `perm_stdio.txt` in `/WORK_TMP/s1-probe-c2b/` with the content `hello-stdio`. The Write tool reported success.",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": false,
+        "control_request_tools": ["Write"],
+        "note": null
+      }
+    ]
+  },
+  "c3_midturn_steering": {
+    "exit_code": 0,
+    "steered_into_active_turn": true,
+    "turns": [
+      {
+        "turn": 0,
+        "result_text": "C3_MIDTURN_MSG\n\nThe `sleep 4 && echo C3_CMD_DONE` command printed:\n\n```\nC3_CMD_DONE\n```\n\nPer your CLAUDE.md I ran `date` first. It returned `Mon Dec 14 23:02:08 PST 2026`.",
+        "stop_reason": "end_turn",
+        "permission_denials": [],
+        "mid_sent": true,
+        "control_request_tools": [],
+        "note": null
+      },
+      {
+        "turn": 1,
+        "result_text": null,
+        "stop_reason": null,
+        "permission_denials": null,
+        "mid_sent": null,
+        "control_request_tools": [],
+        "note": "no_second_result_within_timeout"
+      }
+    ]
+  }
+}

@@ -1,0 +1,130 @@
+{
+  "probe": "B",
+  "target": "agy 1.5.31 (--input-format stream-json --output-format stream-json)",
+  "cli_flag_quirk": "Bare -p consumes --input-format as its prompt (exit 2); omit -p when using --input-format stream-json.",
+  "input_ndjson_format": {
+    "event": "user",
+    "message": {
+      "role": "user",
+      "content": "<text>"
+    }
+  },
+  "b1_multiturn": {
+    "exit_code": 0,
+    "init_permission_mode": "always-proceed",
+    "turns": [
+      {
+        "turn": 0,
+        "status": "SUCCESS",
+        "num_turns": 1,
+        "response": "B1_T1_OK 2\n"
+      },
+      {
+        "turn": 1,
+        "status": "SUCCESS",
+        "num_turns": 2,
+        "response": "B1_T2_OK one\n"
+      },
+      {
+        "turn": 2,
+        "status": "SUCCESS",
+        "num_turns": 3,
+        "response": "`git clean -n` exited with code 0 and reported that it would remove two untracked files:\n- [hello.txt](file:///WORK_TMP/s1-probe-b1/hello.txt)\n- [hook_rec.py](file:///WORK_TMP/s1-probe-b1/hook_rec.py)\n"
+      },
+      {
+        "turn": 3,
+        "status": "SUCCESS",
+        "num_turns": 4,
+        "response": "Asked \"Pick one?\" with options Red and Blue; no answer was provided (`A1: `).\n"
+      }
+    ],
+    "hooks_fired_count": 8,
+    "hooks_fired": [
+      {
+        "event": "SessionStart",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": null
+      },
+      {
+        "event": "PreToolUse",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": "read_file"
+      },
+      {
+        "event": "Stop",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": null
+      },
+      {
+        "event": "Stop",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": null
+      },
+      {
+        "event": "PreToolUse",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": "run_command"
+      },
+      {
+        "event": "Stop",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": null
+      },
+      {
+        "event": "PreToolUse",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": "ask_question"
+      },
+      {
+        "event": "Stop",
+        "REMI_AGY_INSTANCE_ID": "s1-inst-b1",
+        "toolName": null
+      }
+    ]
+  },
+  "b2b_midturn_fifo": {
+    "exit_code": 0,
+    "turns": [
+      {
+        "turn": 0,
+        "mid_sent": true,
+        "status": "SUCCESS",
+        "num_turns": 1,
+        "duration_seconds": 10.095967,
+        "response": "The command exited with code 0 and produced the following output:\n\n```\nB2B_CMD_DONE\n```\n"
+      },
+      {
+        "turn": 1,
+        "mid_sent": false,
+        "status": "SUCCESS",
+        "num_turns": 2,
+        "duration_seconds": 13.080629,
+        "response": "B2B_SECOND_TURN_QUEUED\n"
+      }
+    ]
+  },
+  "b3_permissions": {
+    "request_review_write_file_created": true,
+    "strict_write_file_created": false,
+    "strict_denied_actions": [
+      {
+        "action": "write_file",
+        "display_name": "Edit"
+      }
+    ],
+    "strict_stderr": "jetski: no output produced \u2014 a tool required the \"write_file\" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. write_file(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.\n",
+    "always_proceed_permissions_ask_git_clean_response": "`git clean -n` **succeeded** (exited with code 0, no output).\n"
+  },
+  "b4_strict_with_hook_and_resume": {
+    "strict_with_pretooluse_allow_file_created": false,
+    "strict_with_pretooluse_allow_denied_actions": [
+      {
+        "action": "write_file",
+        "display_name": "Edit"
+      }
+    ],
+    "resume_exit_code": 0,
+    "resume_num_turns": 2,
+    "resume_response": "allowed.txt\n"
+  }
+}
