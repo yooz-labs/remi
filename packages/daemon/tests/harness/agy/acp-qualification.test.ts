@@ -21,18 +21,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  ACP_QUALIFICATION_PROVENANCE,
   AGY_ACP_ARGS,
   AGY_ACP_RECEIPT_RELATIVE,
   AGY_SETTINGS_RELATIVE,
+  AGY_SIGN_IN_TOKEN_RELATIVE,
   AGY_USER_CONFIG_RELATIVE,
   type AcpQualificationReceipt,
   QUALIFIED_TOOL_PERMISSION,
   buildAcpEnv,
+  buildAcpReceipt,
   checkAcpSettingsPolicy,
   checkAcpWorkspace,
   fileSha256,
   readAcpReceipt,
   readUserConfig,
+  summarizeAcpSettingsPolicy,
   validateOwnerAgyHome,
   verifyAcpReceipt,
   writeAcpReceipt,
@@ -245,19 +249,15 @@ describe('the qualification receipt', () => {
     writeFileSync(binary, 'binary-v1');
     const userConfig = readUserConfig(home);
     if ('refused' in userConfig) throw new Error(userConfig.refused);
-    const receipt: AcpQualificationReceipt = {
-      schema: 1,
+    const receipt = buildAcpReceipt({
       binary: { path: binary, sha256: fileSha256(binary), version: '1.5.31' },
       home,
-      settings: {
-        sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
-        json: { toolPermission: 'strict' },
-      },
+      settingsSha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
+      settings: { toolPermission: 'strict' },
       userConfig,
-      args: [...AGY_ACP_ARGS],
       envKeys: ['HOME', 'PATH', 'TMPDIR'],
       qualifiedAt: '2026-12-15T00:00:00.000Z',
-    };
+    });
     return { home, binary, receipt };
   }
 
@@ -344,17 +344,50 @@ describe('the qualification receipt', () => {
   test('refuses a receipt that pinned permissive bytes, though the hash matches', () => {
     const { home, binary, receipt } = qualifiedHome();
     writeFileSync(join(home, AGY_SETTINGS_RELATIVE), '{"toolPermission":"always-proceed"}\n');
+    // A forged receipt: the hash of the permissive bytes under a strict-looking summary.
     const pinnedPermissive: AcpQualificationReceipt = {
       ...receipt,
-      settings: {
-        sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
-        json: { toolPermission: 'always-proceed' },
-      },
+      settings: { ...receipt.settings, sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)) },
     };
     expect(verifyAcpReceipt(pinnedPermissive, { binaryPath: binary, home })).toEqual({
       ok: false,
       reason: 'settings toolPermission is not strict',
     });
+  });
+
+  test('refuses a receipt whose policy summary is not the qualified strict policy', () => {
+    const { home, binary, receipt } = qualifiedHome();
+    const permissiveSummary: AcpQualificationReceipt = {
+      ...receipt,
+      settings: {
+        ...receipt.settings,
+        policy: summarizeAcpSettingsPolicy({ toolPermission: 'always-proceed' }),
+      },
+    };
+    expect(verifyAcpReceipt(permissiveSummary, { binaryPath: binary, home })).toEqual({
+      ok: false,
+      reason: 'receipt settings policy is not strict',
+    });
+  });
+
+  test('verifies only schema 2: a schema 1 receipt is refused before any file is read', () => {
+    const { home, binary, receipt } = qualifiedHome();
+    const { qualification: _drop, ...rest } = receipt;
+    const historical = {
+      ...rest,
+      schema: 1,
+      settings: { sha256: receipt.settings.sha256, json: { toolPermission: 'strict' } },
+    } as unknown as AcpQualificationReceipt;
+    expect(verifyAcpReceipt(historical, { binaryPath: binary, home })).toEqual({
+      ok: false,
+      reason: 'receipt predates Q2 qualification (schema 1); qualify again',
+    });
+    expect(
+      verifyAcpReceipt({ ...receipt, schema: 3 } as unknown as AcpQualificationReceipt, {
+        binaryPath: binary,
+        home,
+      }),
+    ).toEqual({ ok: false, reason: 'unknown receipt schema' });
   });
 
   test('refuses a receipt whose pinned settings hash was tampered with', () => {
@@ -433,17 +466,94 @@ describe('checkAcpSettingsPolicy', () => {
   });
 });
 
+describe('summarizeAcpSettingsPolicy', () => {
+  test('keeps the tool permission, the rule counts and the top-level key names only', () => {
+    expect(
+      summarizeAcpSettingsPolicy({
+        toolPermission: 'strict',
+        permissions: { ask: ['command(uname)', 'command(ls)'], deny: ['command(rm)'] },
+        theme: 'dark',
+      }),
+    ).toEqual({
+      toolPermission: 'strict',
+      permissionsAllowCount: 0,
+      permissionsAskCount: 2,
+      permissionsDenyCount: 1,
+      topLevelKeys: ['permissions', 'theme', 'toolPermission'],
+    });
+  });
+
+  test('summarizes anything that is not settings as empty', () => {
+    const empty = {
+      toolPermission: null,
+      permissionsAllowCount: 0,
+      permissionsAskCount: 0,
+      permissionsDenyCount: 0,
+      topLevelKeys: [],
+    };
+    expect(summarizeAcpSettingsPolicy(null)).toEqual(empty);
+    expect(summarizeAcpSettingsPolicy(['strict'])).toEqual(empty);
+    expect(summarizeAcpSettingsPolicy({ toolPermission: 1, permissions: { allow: 'x' } })).toEqual({
+      ...empty,
+      topLevelKeys: ['permissions', 'toolPermission'],
+    });
+  });
+
+  test('a secret in the settings never reaches the built, written or read receipt', () => {
+    const canary = 'sk-canary-123';
+    const receipt = buildAcpReceipt({
+      binary: { path: '/opt/agy/bin/agy', sha256: 'a'.repeat(64), version: '1.5.31' },
+      home: '/Volumes/agy-homes/strict',
+      settingsSha256: 'b'.repeat(64),
+      settings: {
+        toolPermission: 'strict',
+        apiKey: canary,
+        nested: { token: canary, list: [canary] },
+        permissions: { ask: [`command(echo ${canary})`] },
+      },
+      userConfig: {},
+      envKeys: ['HOME', 'PATH', 'TMPDIR'],
+      qualifiedAt: '2026-12-15T00:00:00.000Z',
+    });
+    expect(JSON.stringify(receipt)).not.toContain(canary);
+    expect(receipt.settings.policy.topLevelKeys).toEqual([
+      'apiKey',
+      'nested',
+      'permissions',
+      'toolPermission',
+    ]);
+    const path = join(root, 'state', AGY_ACP_RECEIPT_RELATIVE);
+    writeAcpReceipt(path, receipt);
+    expect(readFileSync(path, 'utf8')).not.toContain(canary);
+    expect(JSON.stringify(readAcpReceipt(path))).not.toContain(canary);
+  });
+});
+
 /** A fake, well-formed receipt for the receipt-file tests (no home or binary behind it). */
 function sampleReceipt(): AcpQualificationReceipt {
   return {
-    schema: 1,
+    schema: 2,
+    qualification: { ...ACP_QUALIFICATION_PROVENANCE },
     binary: { path: '/opt/agy/bin/agy', sha256: 'a'.repeat(64), version: '1.5.31' },
     home: '/Volumes/agy-homes/strict',
-    settings: { sha256: 'b'.repeat(64), json: { toolPermission: 'strict' } },
+    settings: {
+      sha256: 'b'.repeat(64),
+      policy: summarizeAcpSettingsPolicy({ toolPermission: 'strict' }),
+    },
     userConfig: { 'config.json': 'c'.repeat(64) },
     args: [...AGY_ACP_ARGS],
     envKeys: ['HOME', 'LANG', 'PATH', 'TMPDIR'],
     qualifiedAt: '2026-12-15T00:00:00.000Z',
+  };
+}
+
+/** The historical schema 1 shape (raw settings, no provenance), as #1923 wrote it. */
+function schemaOneReceipt(): Record<string, unknown> {
+  const { qualification: _drop, ...rest } = sampleReceipt();
+  return {
+    ...rest,
+    schema: 1,
+    settings: { sha256: 'b'.repeat(64), json: { toolPermission: 'strict' } },
   };
 }
 
@@ -458,13 +568,25 @@ describe('the receipt file', () => {
     return path;
   }
 
-  test('round-trips through writeAcpReceipt and readAcpReceipt with private modes', () => {
+  test('round-trips a schema 2 receipt through writeAcpReceipt and readAcpReceipt', () => {
     expect(AGY_ACP_RECEIPT_RELATIVE).toBe('agy-acp/receipt.json');
     const path = receiptPath();
     writeAcpReceipt(path, sampleReceipt());
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(join(root, 'state/agy-acp')).mode & 0o777).toBe(0o700);
     expect(readAcpReceipt(path)).toEqual(sampleReceipt());
+    expect(sampleReceipt().qualification).toEqual({
+      ruling: 'Q2',
+      homes: 'owner-provisioned',
+      signInImported: false,
+      script: 'packages/daemon/tests/harness/agy/acp-policy-live.ts',
+    });
+  });
+
+  test('refuses a schema 1 receipt with a reason that says to qualify again', () => {
+    expect(readAcpReceipt(writeRaw(schemaOneReceipt()))).toEqual({
+      refused: 'receipt predates Q2 qualification (schema 1); qualify again',
+    });
   });
 
   test('replaces an existing receipt and leaves no temporary file behind', () => {
@@ -531,7 +653,91 @@ describe('the receipt file', () => {
       })(),
       'receipt lacks envKeys',
     ],
-    ['another schema', { ...sampleReceipt(), schema: 2 }, 'unknown receipt schema'],
+    ['another schema', { ...sampleReceipt(), schema: 3 }, 'unknown receipt schema'],
+    ['a string schema', { ...sampleReceipt(), schema: '2' }, 'unknown receipt schema'],
+    [
+      'no provenance',
+      (() => {
+        const { qualification: _drop, ...rest } = sampleReceipt();
+        return rest;
+      })(),
+      'receipt lacks qualification',
+    ],
+    [
+      'a provenance missing a key',
+      (() => {
+        const { signInImported: _drop, ...rest } = ACP_QUALIFICATION_PROVENANCE;
+        return { ...sampleReceipt(), qualification: rest };
+      })(),
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'a provenance with an extra key',
+      {
+        ...sampleReceipt(),
+        qualification: { ...ACP_QUALIFICATION_PROVENANCE, authFile: 'copied' },
+      },
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'a provenance saying a sign-in was imported',
+      {
+        ...sampleReceipt(),
+        qualification: { ...ACP_QUALIFICATION_PROVENANCE, signInImported: true },
+      },
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'a provenance with another ruling',
+      { ...sampleReceipt(), qualification: { ...ACP_QUALIFICATION_PROVENANCE, ruling: 'Q1' } },
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'a provenance naming another script',
+      {
+        ...sampleReceipt(),
+        qualification: { ...ACP_QUALIFICATION_PROVENANCE, script: 'elsewhere.ts' },
+      },
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'a provenance with homes not owner-provisioned',
+      {
+        ...sampleReceipt(),
+        qualification: { ...ACP_QUALIFICATION_PROVENANCE, homes: 'disposable' },
+      },
+      'receipt lacks the Q2 qualification provenance',
+    ],
+    [
+      'raw settings values in a schema 2 receipt',
+      {
+        ...sampleReceipt(),
+        settings: { ...sampleReceipt().settings, json: { toolPermission: 'strict' } },
+      },
+      'receipt settings are malformed',
+    ],
+    [
+      'a policy summary with an extra key',
+      {
+        ...sampleReceipt(),
+        settings: {
+          ...sampleReceipt().settings,
+          policy: { ...sampleReceipt().settings.policy, apiKey: 'x' },
+        },
+      },
+      'receipt settings are malformed',
+    ],
+    [
+      'a policy summary that allows commands',
+      {
+        ...sampleReceipt(),
+        settings: {
+          ...sampleReceipt().settings,
+          policy: { ...sampleReceipt().settings.policy, permissionsAllowCount: 1 },
+        },
+      },
+      'receipt settings policy allows commands',
+    ],
     [
       'an extra binary key',
       { ...sampleReceipt(), binary: { ...sampleReceipt().binary, signer: 'x' } },
@@ -554,7 +760,7 @@ describe('the receipt file', () => {
     ],
     [
       'a settings hash that is not hex',
-      { ...sampleReceipt(), settings: { sha256: 'Z'.repeat(64), json: {} } },
+      { ...sampleReceipt(), settings: { ...sampleReceipt().settings, sha256: 'Z'.repeat(64) } },
       'receipt settings are malformed',
     ],
     [
@@ -595,12 +801,17 @@ describe('validateOwnerAgyHome', () => {
     mkdirSync(everyday, { mode: 0o700 });
   });
 
-  /** A provisioned-looking agy home: settings and a user config, no sign-in file. */
+  /**
+   * A provisioned-looking agy home: settings, a user config, and a fake sign-in token (0600, not
+   * empty; its content is no real credential).
+   */
   function fakeHome(path: string): string {
     mkdirSync(join(path, '.gemini/antigravity-cli'), { recursive: true });
     mkdirSync(join(path, AGY_USER_CONFIG_RELATIVE, 'projects'), { recursive: true });
     writeFileSync(join(path, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"}\n');
     writeFileSync(join(path, AGY_USER_CONFIG_RELATIVE, 'config.json'), '{}');
+    writeFileSync(join(path, AGY_SIGN_IN_TOKEN_RELATIVE), 'fake-token', { mode: 0o600 });
+    chmodSync(join(path, AGY_SIGN_IN_TOKEN_RELATIVE), 0o600);
     chmodSync(path, 0o700);
     return path;
   }
@@ -733,13 +944,54 @@ describe('validateOwnerAgyHome', () => {
     expect(check(home)).toBe('user config entry hooks.json');
   });
 
-  test('never reads a sign-in file (an unreadable one does not matter)', () => {
+  test('the sign-in token is the file the #1923 setup copied', () => {
+    expect(AGY_SIGN_IN_TOKEN_RELATIVE).toBe('.gemini/antigravity-cli/antigravity-oauth-token');
+  });
+
+  test('refuses a home with settings but no sign-in token (not signed in)', () => {
+    const home = fakeHome(join(root, 'agy-settings-only'));
+    rmSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE));
+    expect(check(home)).toBe('home is not signed in (no agy sign-in token)');
+  });
+
+  test('refuses a linked sign-in token, even one pointing at a valid token', () => {
+    const home = fakeHome(join(root, 'agy-linked-token'));
+    const elsewhere = join(root, 'elsewhere-token');
+    writeFileSync(elsewhere, 'fake-token', { mode: 0o600 });
+    rmSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE));
+    symlinkSync(elsewhere, join(home, AGY_SIGN_IN_TOKEN_RELATIVE));
+    expect(check(home)).toBe('agy sign-in token is a link');
+  });
+
+  test('refuses a sign-in token that is a directory', () => {
+    const home = fakeHome(join(root, 'agy-dir-token'));
+    rmSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE));
+    mkdirSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE), { mode: 0o700 });
+    expect(check(home)).toBe('agy sign-in token is not a regular file');
+  });
+
+  test.each([0o640, 0o604, 0o660, 0o644, 0o610])('refuses a sign-in token with mode %o', (mode) => {
+    const home = fakeHome(join(root, 'agy-open-token'));
+    chmodSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE), mode);
+    expect(check(home)).toBe('agy sign-in token is open to group or others');
+  });
+
+  test('refuses an empty sign-in token', () => {
+    const home = fakeHome(join(root, 'agy-empty-token'));
+    writeFileSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE), '');
+    expect(check(home)).toBe('agy sign-in token is empty');
+  });
+
+  test('never opens the sign-in token: a mode 0000 token still passes', () => {
     const home = fakeHome(join(root, 'agy-signed-in'));
-    const token = join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
+    const token = join(home, AGY_SIGN_IN_TOKEN_RELATIVE);
     writeFileSync(token, 'not-a-real-token');
     chmodSync(token, 0o000);
     try {
+      // This user cannot open a 0000 file, so a pass shows the check never opened it.
+      expect(() => readFileSync(token)).toThrow();
       expect(check(home)).toBe('ok');
+      expect(statSync(token).mode & 0o777).toBe(0);
     } finally {
       chmodSync(token, 0o600);
     }

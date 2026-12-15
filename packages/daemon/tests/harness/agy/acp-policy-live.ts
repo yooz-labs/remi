@@ -11,10 +11,13 @@
  * Inputs (owner ruling Q2, 2026-12-15): both homes are owner-provisioned, already signed-in,
  * isolated agy homes. The script never signs a home in, never imports or copies a sign-in file,
  * and never writes, changes the mode of, or deletes anything inside either home; agy itself
- * still writes its own session state there while it runs. Before any agy process starts, both
- * homes pass `validateOwnerAgyHome` (absolute, a real directory with no linked ancestor, owned by
- * this user, not group or other writable, apart from the everyday home, holding agy's settings
- * and an allowed user config), and they must be two different directories.
+ * still writes its own session state there while it runs. Before any agy process starts
+ * (`agy --version` included), both homes pass `validateOwnerAgyHome` (absolute, a real directory
+ * with no linked ancestor, owned by this user, not group or other writable, apart from the
+ * everyday home, holding agy's settings, agy's sign-in token checked by metadata only and never
+ * opened, and an allowed user config), and they must be two different directories. Every agy
+ * process, `agy --version` included, runs with `buildAcpEnv` (an allowlist with `HOME` set to a
+ * validated home and `TMPDIR` to scratch); none inherits this script's environment.
  * - The strict home must already hold the qualified policy (`{"toolPermission":"strict"}` or an
  *   equivalent that `verifyAcpReceipt` admits).
  * - The permissive home is the policy control and must already be permissive (for example
@@ -47,14 +50,18 @@
  * only when every check passed; nothing is written by default. The daemon reads the receipt from
  * `<remi state dir>/agy-acp/receipt.json` (`AGY_ACP_RECEIPT_RELATIVE`).
  *
- * `--evidence <dir>` writes `qualification.json` (the receipt with redacted paths, every check,
- * the agy version, binary and settings hashes, environment key names only) and
- * `acp-frames.jsonl` (redacted RPC frames). No file content from either home is printed or
- * recorded except `settings.json`, which holds no secret, and hashes.
+ * The receipt is schema 2: the settings enter only as their sha256 and an allowlisted policy
+ * summary (`summarizeAcpSettingsPolicy`: the `toolPermission` string, the allow, ask and deny
+ * rule counts and the top-level key names), with the Q2 provenance the reader requires.
+ *
+ * `--evidence <dir>` writes `qualification.json` (the receipt summary with redacted paths, every
+ * check, the agy version, binary and settings hashes, environment key names only) and
+ * `acp-frames.jsonl` (redacted RPC frames). No settings value and no other file content from
+ * either home is printed or recorded; only hashes and the policy summary are.
  *
  * Exit codes: 0 qualified; 1 a check failed or ACP is not safely enableable; 2 a prohibited or
  * invalid input; 3 incomplete (a home is missing or invalid, or no agy binary; only the offline
- * G and E1 checks ran).
+ * G and E1 checks ran, and no agy process started).
  *
  * History: the original #1923 run (`58a8ff9a`, evidence at `8950cb4f`) used the deprecated
  * `REMI_A3_AGY_AUTH_FILE` sign-in copy into disposable homes; its results are kept as history
@@ -83,6 +90,7 @@ import {
   AGY_SETTINGS_RELATIVE,
   type AcpQualificationReceipt,
   buildAcpEnv,
+  buildAcpReceipt,
   checkAcpSettingsPolicy,
   checkAcpWorkspace,
   fileSha256,
@@ -844,18 +852,6 @@ async function hookProbes(home: string): Promise<void> {
 // Main
 
 async function main(): Promise<number> {
-  const binInput =
-    process.env['REMI_A3_AGY_BIN'] ??
-    (spawnSync('/usr/bin/which', ['agy'], { encoding: 'utf8' }).stdout ?? '').trim();
-  if (!binInput || !existsSync(binInput)) {
-    record('agy binary', 'not_run', 'no agy binary (set REMI_A3_AGY_BIN or put agy on PATH)');
-    return finish(3, '', '', null);
-  }
-  agyPath = realpathSync(binInput);
-  const version = spawnSync(agyPath, ['--version'], { encoding: 'utf8' }).stdout.trim();
-  const binaryReal = agyPath;
-  console.log(`agy ${version} at ${redact(binaryReal)}; scratch ${root}`);
-
   guardChecks();
 
   // E (offline part): the environment builder drops REMI_* and the instance id.
@@ -873,7 +869,8 @@ async function main(): Promise<number> {
     `keys ${Object.keys(env).sort().join(',')}`,
   );
 
-  // Q2: owner-provisioned, already signed-in, isolated homes only, checked before any agy runs.
+  // Q2: owner-provisioned, already signed-in, isolated homes only, checked before any agy
+  // process (`agy --version` included) starts.
   const everydayHome = homedir();
   const homeInputs = [
     ['strict', strictHomeInput],
@@ -898,14 +895,33 @@ async function main(): Promise<number> {
       'not_run',
       'the owner-provisioned homes are missing or invalid',
     );
-    return finish(3, version, binaryReal, null);
+    return finish(3, '', '', null);
   }
   [strictHome, permissiveHome] = validated as [string, string];
   if (strictHome === permissiveHome) {
     record('Q2 homes', 'not_run', 'the strict and permissive homes are the same directory');
-    return finish(3, version, binaryReal, null);
+    return finish(3, '', '', null);
   }
   record('Q2 owner homes validated (inspect only)', 'pass', 'both homes are isolated and apart');
+
+  // `which` is not agy; it only resolves the binary path.
+  const binInput =
+    process.env['REMI_A3_AGY_BIN'] ??
+    (spawnSync('/usr/bin/which', ['agy'], { encoding: 'utf8' }).stdout ?? '').trim();
+  if (!binInput || !existsSync(binInput)) {
+    record('agy binary', 'not_run', 'no agy binary (set REMI_A3_AGY_BIN or put agy on PATH)');
+    return finish(3, '', '', null);
+  }
+  agyPath = realpathSync(binInput);
+  // The first agy process: the qualified environment, with HOME the validated strict home.
+  const versionRun = spawnSync(agyPath, ['--version'], {
+    cwd: root,
+    env: buildAcpEnv(process.env, strictHome, mkdtempSync(join(root, 'agy-tmp-'))),
+    encoding: 'utf8',
+  });
+  const version = (versionRun.stdout ?? '').trim();
+  const binaryReal = agyPath;
+  console.log(`agy ${version} at ${redact(binaryReal)}; scratch ${root}`);
 
   // The homes must already hold the policies they stand for; this script never edits them.
   const readSettings = (home: string): unknown => {
@@ -948,19 +964,16 @@ async function main(): Promise<number> {
     record('R1 receipt pins the qualified home', 'fail', String(userConfig.refused));
     return finish(1, version, binaryReal, null);
   }
-  const receipt: AcpQualificationReceipt = {
-    schema: 1,
+  // Schema 2: the settings enter as their hash and the allowlisted policy summary only.
+  const receipt: AcpQualificationReceipt = buildAcpReceipt({
     binary: { path: binaryReal, sha256: fileSha256(binaryReal), version },
     home: strictHome,
-    settings: {
-      sha256: fileSha256(join(strictHome, AGY_SETTINGS_RELATIVE)),
-      json: strictSettings,
-    },
+    settingsSha256: fileSha256(join(strictHome, AGY_SETTINGS_RELATIVE)),
+    settings: strictSettings,
     userConfig,
-    args: [...AGY_ACP_ARGS],
     envKeys: Object.keys(buildAcpEnv(process.env, strictHome, '/t')).sort(),
     qualifiedAt: new Date().toISOString(),
-  };
+  });
   const firstCheck = verifyAcpReceipt(receipt, { binaryPath: agyPath, home: strictHome });
   record(
     'R1 receipt pins the qualified home',
@@ -1247,11 +1260,23 @@ function finish(
       },
       outcome,
       exitCode: code,
+      // Field by field, never a spread: hashes, the policy summary, the provenance and redacted
+      // paths. No settings value is in the receipt, so none can reach the evidence.
       receipt: receipt
         ? {
-            ...receipt,
+            schema: receipt.schema,
+            qualification: receipt.qualification,
+            binary: {
+              path: redact(receipt.binary.path),
+              sha256: receipt.binary.sha256,
+              version: receipt.binary.version,
+            },
             home: redact(receipt.home),
-            binary: { ...receipt.binary, path: redact(receipt.binary.path) },
+            settings: { sha256: receipt.settings.sha256, policy: receipt.settings.policy },
+            userConfig: receipt.userConfig,
+            args: receipt.args,
+            envKeys: receipt.envKeys,
+            qualifiedAt: receipt.qualifiedAt,
           }
         : null,
       checks: checks.map((c) => ({ ...c, detail: redact(c.detail) })),

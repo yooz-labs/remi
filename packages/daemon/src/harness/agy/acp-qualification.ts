@@ -20,8 +20,11 @@
  * - Hook subprocesses inherit the agy process environment, including P1's per-instance
  *   `REMI_AGY_INSTANCE_ID`, so the ACP environment is an allowlist, not a denylist.
  * - Owner ruling Q2 (2026-12-15): ACP runs only in an owner-provisioned, already signed-in,
- *   isolated agy home. Nothing here imports, copies or reads a sign-in file, and nothing writes
- *   inside an agy home (`validateOwnerAgyHome` only inspects it).
+ *   isolated agy home. Nothing here imports, copies, opens or reads a sign-in file (the home
+ *   check looks at the sign-in token's metadata only), and nothing writes inside an agy home
+ *   (`validateOwnerAgyHome` only inspects it).
+ * - The receipt (schema 2) records the settings' hash and an allowlisted policy summary, never
+ *   the settings values, plus the Q2 provenance its reader requires.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -208,6 +211,11 @@ export function buildAcpEnv(
 
 /** The settings file ACP reads in an agy home (S1 and the A3 lookup probe, agy 1.5.31). */
 export const AGY_SETTINGS_RELATIVE = '.gemini/antigravity-cli/settings.json';
+/**
+ * agy's sign-in token inside an agy home (the file the deprecated #1923 setup copied). The home
+ * check reads its metadata only (`lstat`); nothing in remi opens or reads it.
+ */
+export const AGY_SIGN_IN_TOKEN_RELATIVE = '.gemini/antigravity-cli/antigravity-oauth-token';
 /** The user-level customization root inside an agy home. */
 export const AGY_USER_CONFIG_RELATIVE = '.gemini/config';
 /** The only files the qualified user-level root may hold; none of them carries hooks. */
@@ -225,11 +233,40 @@ export const QUALIFIED_TOOL_PERMISSION = 'strict';
 /** Where the daemon reads the receipt, relative to the remi state directory. */
 export const AGY_ACP_RECEIPT_RELATIVE = 'agy-acp/receipt.json';
 
+/**
+ * Where the receipt came from (owner ruling Q2). The reader requires these exact values: a receipt
+ * from the deprecated #1923 setup, which copied a sign-in file into disposable homes, has none.
+ */
+export const ACP_QUALIFICATION_PROVENANCE = {
+  ruling: 'Q2',
+  homes: 'owner-provisioned',
+  signInImported: false,
+  script: 'packages/daemon/tests/harness/agy/acp-policy-live.ts',
+} as const;
+
+export type AcpQualificationProvenance = typeof ACP_QUALIFICATION_PROVENANCE;
+
+/**
+ * An allowlisted summary of a settings object: the `toolPermission` string, how many
+ * `permissions.allow`, `ask` and `deny` rules it holds, and its top-level key names. No other
+ * value is copied, so a secret in the settings never reaches a receipt or evidence.
+ */
+export interface AcpSettingsPolicySummary {
+  /** The `toolPermission` value when it is a string, else null. */
+  readonly toolPermission: string | null;
+  readonly permissionsAllowCount: number;
+  readonly permissionsAskCount: number;
+  readonly permissionsDenyCount: number;
+  /** The top-level key names, sorted; never their values. */
+  readonly topLevelKeys: readonly string[];
+}
+
 export interface AcpQualificationReceipt {
-  readonly schema: 1;
+  readonly schema: 2;
+  readonly qualification: AcpQualificationProvenance;
   readonly binary: { readonly path: string; readonly sha256: string; readonly version: string };
   readonly home: string;
-  readonly settings: { readonly sha256: string; readonly json: unknown };
+  readonly settings: { readonly sha256: string; readonly policy: AcpSettingsPolicySummary };
   /** sha256 of each user-level config entry, by name. */
   readonly userConfig: Readonly<Record<string, string>>;
   readonly args: readonly string[];
@@ -295,6 +332,55 @@ export function checkAcpSettingsPolicy(settings: unknown): string | null {
   return null;
 }
 
+const ruleCount = (permissions: unknown, name: string): number => {
+  if (!isRecord(permissions)) return 0;
+  const rules = permissions[name];
+  return Array.isArray(rules) ? rules.length : 0;
+};
+
+/**
+ * The allowlisted policy summary of a parsed agy `settings.json` (see
+ * {@link AcpSettingsPolicySummary}). Counts are 0 when a list is absent or not a list.
+ */
+export function summarizeAcpSettingsPolicy(settings: unknown): AcpSettingsPolicySummary {
+  const record = isRecord(settings) ? settings : {};
+  const toolPermission = record['toolPermission'];
+  const permissions = record['permissions'];
+  return {
+    toolPermission: typeof toolPermission === 'string' ? toolPermission : null,
+    permissionsAllowCount: ruleCount(permissions, 'allow'),
+    permissionsAskCount: ruleCount(permissions, 'ask'),
+    permissionsDenyCount: ruleCount(permissions, 'deny'),
+    topLevelKeys: Object.keys(record).sort(),
+  };
+}
+
+/**
+ * Build a schema 2 receipt. The settings enter only as their hash and their allowlisted summary;
+ * the provenance is always the Q2 one.
+ */
+export function buildAcpReceipt(input: {
+  readonly binary: { readonly path: string; readonly sha256: string; readonly version: string };
+  readonly home: string;
+  readonly settingsSha256: string;
+  readonly settings: unknown;
+  readonly userConfig: Readonly<Record<string, string>>;
+  readonly envKeys: readonly string[];
+  readonly qualifiedAt: string;
+}): AcpQualificationReceipt {
+  return {
+    schema: 2,
+    qualification: { ...ACP_QUALIFICATION_PROVENANCE },
+    binary: { path: input.binary.path, sha256: input.binary.sha256, version: input.binary.version },
+    home: input.home,
+    settings: { sha256: input.settingsSha256, policy: summarizeAcpSettingsPolicy(input.settings) },
+    userConfig: { ...input.userConfig },
+    args: [...AGY_ACP_ARGS],
+    envKeys: [...input.envKeys],
+    qualifiedAt: input.qualifiedAt,
+  };
+}
+
 /**
  * Hash every entry of the home's user-level config root (and its `projects/` files); any other
  * entry, a link (the root itself included), or an unreadable entry is a refusal.
@@ -348,7 +434,9 @@ export function verifyAcpReceipt(
   receipt: AcpQualificationReceipt,
   current: { readonly binaryPath: string; readonly home: string },
 ): AcpReceiptCheck {
-  if (receipt.schema !== 1) return { ok: false, reason: 'unknown receipt schema' };
+  // The same shape check the reader applies: only schema 2 with the Q2 provenance verifies.
+  const shape = receiptShapeRefusal(receipt);
+  if (shape) return { ok: false, reason: shape };
   if (resolve(current.home) !== receipt.home) return { ok: false, reason: 'home differs' };
   let binaryPath: string;
   try {
@@ -396,6 +484,7 @@ export function verifyAcpReceipt(
 
 const RECEIPT_KEYS = [
   'schema',
+  'qualification',
   'binary',
   'home',
   'settings',
@@ -411,16 +500,57 @@ const exactKeys = (value: Record<string, unknown>, keys: readonly string[]): boo
   return own.length === keys.length && own.every((k) => keys.includes(k));
 };
 
-/** Type-check a parsed receipt field by field; returns the refusal reason, or null. */
+const POLICY_KEYS = [
+  'toolPermission',
+  'permissionsAllowCount',
+  'permissionsAskCount',
+  'permissionsDenyCount',
+  'topLevelKeys',
+] as const;
+
+const isCount = (value: unknown): boolean =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+/** The receipt's settings policy summary: exact keys, and the qualified strict values. */
+function policySummaryRefusal(policy: unknown): string | null {
+  if (!isRecord(policy) || !exactKeys(policy, POLICY_KEYS)) return 'receipt settings are malformed';
+  const keys = policy['topLevelKeys'];
+  if (
+    !isCount(policy['permissionsAllowCount']) ||
+    !isCount(policy['permissionsAskCount']) ||
+    !isCount(policy['permissionsDenyCount']) ||
+    !Array.isArray(keys) ||
+    keys.some((k) => typeof k !== 'string')
+  ) {
+    return 'receipt settings are malformed';
+  }
+  if (policy['toolPermission'] !== QUALIFIED_TOOL_PERMISSION) {
+    return 'receipt settings policy is not strict';
+  }
+  if (policy['permissionsAllowCount'] !== 0) return 'receipt settings policy allows commands';
+  return null;
+}
+
+/** Type-check a receipt field by field; returns the refusal reason, or null. */
 function receiptShapeRefusal(value: unknown): string | null {
   if (!isRecord(value)) return 'receipt is not an object';
+  // Schema first, so a historical receipt gets a reason that says what to do.
+  if (value['schema'] === 1) return 'receipt predates Q2 qualification (schema 1); qualify again';
+  if (value['schema'] !== 2) return 'unknown receipt schema';
   for (const key of Object.keys(value)) {
     if (!(RECEIPT_KEYS as readonly string[]).includes(key)) return `receipt has unknown key ${key}`;
   }
   for (const key of RECEIPT_KEYS) {
     if (!Object.hasOwn(value, key)) return `receipt lacks ${key}`;
   }
-  if (value['schema'] !== 1) return 'unknown receipt schema';
+  const qualification = value['qualification'];
+  if (
+    !isRecord(qualification) ||
+    !exactKeys(qualification, Object.keys(ACP_QUALIFICATION_PROVENANCE)) ||
+    Object.entries(ACP_QUALIFICATION_PROVENANCE).some(([k, v]) => qualification[k] !== v)
+  ) {
+    return 'receipt lacks the Q2 qualification provenance';
+  }
   const binary = value['binary'];
   if (
     !isRecord(binary) ||
@@ -439,12 +569,14 @@ function receiptShapeRefusal(value: unknown): string | null {
   const settings = value['settings'];
   if (
     !isRecord(settings) ||
-    !exactKeys(settings, ['sha256', 'json']) ||
+    !exactKeys(settings, ['sha256', 'policy']) ||
     typeof settings['sha256'] !== 'string' ||
     !SHA256_HEX.test(settings['sha256'])
   ) {
     return 'receipt settings are malformed';
   }
+  const policyRefusal = policySummaryRefusal(settings['policy']);
+  if (policyRefusal) return policyRefusal;
   const userConfig = value['userConfig'];
   if (
     !isRecord(userConfig) ||
@@ -557,9 +689,12 @@ function isWithin(inner: string, outer: string): boolean {
 }
 
 /**
- * Is `home` an owner-provisioned, isolated agy home (Q2)? Only inspects: it never writes,
- * changes modes or deletes anything inside the home, and it never opens a sign-in file. A home
- * looks signed in by holding agy's settings directory; the credentials themselves are not read.
+ * Is `home` an owner-provisioned, signed-in, isolated agy home (Q2)? Only inspects: it never
+ * writes, changes modes or deletes anything inside the home. The home must hold agy's settings
+ * file and agy's sign-in token (named by the sign-in token constant above). The token is checked
+ * by metadata only, never opened or read: a regular file (not a link, no linked ancestor) owned
+ * by this user, with no group or other permission bits, and not empty. A present token says the
+ * owner signed the home in; whether the sign-in is still valid is learned only when agy runs.
  */
 export function validateOwnerAgyHome(
   home: string,
@@ -609,7 +744,37 @@ export function validateOwnerAgyHome(
   } catch {
     return { ok: false, reason: 'home has no agy settings (not provisioned)' };
   }
+  const tokenRefusal = signInTokenRefusal(canonical, uid);
+  if (tokenRefusal) return { ok: false, reason: tokenRefusal };
   const userConfig = readUserConfig(canonical);
   if ('refused' in userConfig) return { ok: false, reason: String(userConfig.refused) };
   return { ok: true, home: canonical };
+}
+
+/**
+ * The sign-in token check, by metadata only: `lstat` on the token and `realpath` on its parent
+ * directory. The token itself is never opened, so even a mode 0000 token passes.
+ */
+function signInTokenRefusal(canonicalHome: string, uid: number): string | null {
+  const tokenPath = join(canonicalHome, AGY_SIGN_IN_TOKEN_RELATIVE);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(tokenPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return 'home is not signed in (no agy sign-in token)';
+    return `agy sign-in token unreadable: ${code}`;
+  }
+  if (st.isSymbolicLink()) return 'agy sign-in token is a link';
+  if (!st.isFile()) return 'agy sign-in token is not a regular file';
+  const parent = dirname(tokenPath);
+  try {
+    if (realpathSync(parent) !== parent) return 'agy sign-in token has a linked ancestor';
+  } catch (err) {
+    return `agy sign-in token unreadable: ${(err as NodeJS.ErrnoException).code}`;
+  }
+  if (st.uid !== uid) return 'agy sign-in token is owned by another user';
+  if ((st.mode & 0o077) !== 0) return 'agy sign-in token is open to group or others';
+  if (st.size <= 0) return 'agy sign-in token is empty';
+  return null;
 }

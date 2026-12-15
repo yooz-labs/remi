@@ -47,9 +47,10 @@ import { createInputHandlers } from '../../../src/cli/handlers/input-events';
 import { sessionHasChatWriter } from '../../../src/cli/handlers/session-list-entries';
 import { type AgyAcpOptions, checkAcpLaunch } from '../../../src/harness/agy/acp-launch';
 import {
-  AGY_ACP_ARGS,
   AGY_SETTINGS_RELATIVE,
+  AGY_SIGN_IN_TOKEN_RELATIVE,
   buildAcpEnv,
+  buildAcpReceipt,
   fileSha256,
   writeAcpReceipt,
 } from '../../../src/harness/agy/acp-qualification';
@@ -137,24 +138,25 @@ beforeAll(async () => {
   mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
   chmodSync(home, 0o700);
   writeFileSync(join(home, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"}\n');
+  // A fake sign-in token (0600, not empty): the home check needs one, and never opens it.
+  writeFileSync(join(home, AGY_SIGN_IN_TOKEN_RELATIVE), 'fake-token', { mode: 0o600 });
   mkdirSync(join(workspace, '.git'), { recursive: true });
   mkdirSync(join(root, 'bin'));
   const agy = join(root, 'bin', 'agy');
   writeFileSync(agy, `#!/bin/sh\nexec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o700 });
   acp = makeAcpOptions();
-  writeAcpReceipt(acp.receiptPath, {
-    schema: 1,
-    binary: { path: realpathSync(agy), sha256: fileSha256(agy), version: 'fixture' },
-    home,
-    settings: {
-      sha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
-      json: { toolPermission: 'strict' },
-    },
-    userConfig: {},
-    args: [...AGY_ACP_ARGS],
-    envKeys: Object.keys(buildAcpEnv(process.env, home, '/t')).sort(),
-    qualifiedAt: new Date().toISOString(),
-  });
+  writeAcpReceipt(
+    acp.receiptPath,
+    buildAcpReceipt({
+      binary: { path: realpathSync(agy), sha256: fileSha256(agy), version: 'fixture' },
+      home,
+      settingsSha256: fileSha256(join(home, AGY_SETTINGS_RELATIVE)),
+      settings: { toolPermission: 'strict' },
+      userConfig: {},
+      envKeys: Object.keys(buildAcpEnv(process.env, home, '/t')).sort(),
+      qualifiedAt: new Date().toISOString(),
+    }),
+  );
 
   registry = new SessionRegistry();
   store = new SessionStore(join(root, 'sessions.json'));
