@@ -476,13 +476,6 @@ export class AcpAgySession {
   ): PromptSendStart {
     const refuse = (code: PromptWriterRefusal): PromptSendStart => ({ kind: 'refused', code });
     if (this.acpSessionId === null || this.reservation !== null) return refuse('unavailable');
-    let allowed: boolean;
-    try {
-      allowed = guard();
-    } catch {
-      allowed = false;
-    }
-    if (!allowed) return refuse('unavailable');
     const drift = this.deps.checkPolicy();
     if (drift !== null) {
       this.fence(`the qualified policy changed: ${drift}`);
@@ -499,6 +492,14 @@ export class AcpAgySession {
           : 'unavailable',
       );
     }
+    // The caller's authority last, immediately before the frame (it may claim the turn).
+    let allowed: boolean;
+    try {
+      allowed = guard();
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) return refuse('unavailable');
     const { id, response } = this.transport.request(
       'session/prompt',
       { sessionId: this.acpSessionId, prompt: [{ type: 'text', text }] },
@@ -563,7 +564,9 @@ export class AcpAgySession {
   private cancel(): boolean {
     if (this.reservation === null || this.acpSessionId === null) return false;
     // ACP: a cancelled turn's pending permission requests are answered `cancelled`.
-    for (const hold of [...this.holds.values()]) this.settleHold(hold, 'cancelled', 'cancelled');
+    for (const hold of [...this.holds.values()]) {
+      this.settleHold(hold, 'cancelled', 'cancelled', 'harness');
+    }
     return this.transport.notify('session/cancel', { sessionId: this.acpSessionId });
   }
 

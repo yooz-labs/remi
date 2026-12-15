@@ -443,6 +443,20 @@ describe('agy ACP session: ask_question and permissions (human only)', () => {
     ).toEqual(['deny', 'allow']);
   });
 
+  test('an authorized cancel answers a held permission cancelled and dismisses its card', async () => {
+    const { session, rec } = makeSession();
+    await session.start();
+    const marker = join(root, 'cancel-marker');
+    const turn = session.writer.send(`PERM ${marker}`, 'human', () => true);
+    await waitFor(() => rec.cards.length === 1);
+    expect(session.writer.cancel()).toBe(true);
+    expect(await settle(turn)).toEqual({ kind: 'accepted', stopReason: 'cancelled' });
+    expect(existsSync(marker)).toBe(false);
+    expect(rec.resolved.map((r) => r.reason)).toEqual(['cancelled']);
+    expect(session.decisions.hasOpenHookPrompt()).toBe(false);
+    expect(session.writer.readiness()).toBe('ready');
+  });
+
   test('Stop rejects a held permission and dismisses its card; nothing is approved', async () => {
     const written: Record<string, unknown>[] = [];
     const { session, rec } = makeSession({
