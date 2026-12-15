@@ -95,6 +95,7 @@ function inboxWriter(
 
 async function startSession(mcpServers: readonly AcpMcpServer[] = []) {
   const cards: Question[] = [];
+  let bound: string | null = null;
   const session = new AcpAgySession({
     sessionId: crypto.randomUUID() as UUID,
     launch: {
@@ -112,7 +113,10 @@ async function startSession(mcpServers: readonly AcpMcpServer[] = []) {
     onStatus: () => {},
     emitTranscript: () => {},
     onSystemNotice: () => {},
-    onBound: () => {},
+    onBound: (id) => {
+      bound = id;
+    },
+    readBinding: () => (bound === null ? null : { harness: 'agy', harnessSessionId: bound }),
     onExit: () => {},
     log: () => {},
   });

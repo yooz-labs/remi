@@ -33,6 +33,7 @@ import type {
   Question,
   QuestionOption,
   ResolvedBy,
+  SessionIdentity,
   TranscriptContentMessage,
   UUID,
 } from '@remi/shared';
@@ -112,6 +113,12 @@ export interface AcpSessionDeps {
   readonly mcpServers: readonly AcpMcpServer[];
   /** The qualified policy, re-read; a reason when it drifted (the writer is then fenced). */
   readonly checkPolicy: () => string | null;
+  /**
+   * The session's durable harness identity, read fresh before every prompt write (the binding
+   * store on disk). A prompt is written only when it is `agy` and names this writer's ACP
+   * session; a missing, unreadable or different binding refuses the write before any frame.
+   */
+  readonly readBinding: () => SessionIdentity | null;
   readonly checkWorkspace?: (cwd: string) => AcpWorkspaceCheck;
   readonly sessionRegistry: Pick<SessionRegistry, 'getQuestion' | 'removeQuestion'>;
   readonly present: (
@@ -524,6 +531,13 @@ export class AcpAgySession {
           : 'unavailable',
       );
     }
+    // The durable binding, read fresh: it must be agy's and name the very session this writer
+    // sends to, before the caller's guard can claim the write (an answer's commit included).
+    const binding = this.bindingRefusal(this.acpSessionId);
+    if (binding !== null) {
+      this.deps.log(`[AgyAcp] prompt refused before any frame: binding ${binding}`);
+      return refuse('unavailable');
+    }
     // The caller's authority last, immediately before the frame (it may claim the turn).
     let allowed: boolean;
     try {
@@ -546,6 +560,20 @@ export class AcpAgySession {
     this.assistantBuffer = '';
     this.publishStatus('thinking');
     return { kind: 'sent', settled };
+  }
+
+  /** Why the durable binding does not name `acpSessionId` as agy's session; null when it does. */
+  private bindingRefusal(acpSessionId: string): string | null {
+    let identity: SessionIdentity | null;
+    try {
+      identity = this.deps.readBinding();
+    } catch {
+      return 'unreadable';
+    }
+    if (identity === null) return 'missing';
+    if (identity.harness !== 'agy') return 'of another harness';
+    if (identity.harnessSessionId !== acpSessionId) return 'names another session';
+    return null;
   }
 
   private settlePrompt(id: AcpId, response: AcpResponse): PromptSendOutcome {

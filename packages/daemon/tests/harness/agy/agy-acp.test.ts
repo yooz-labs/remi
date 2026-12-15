@@ -18,11 +18,18 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Question, QuestionOption, TranscriptContentMessage, UUID } from '@remi/shared';
+import type {
+  Question,
+  QuestionOption,
+  SessionIdentity,
+  TranscriptContentMessage,
+  UUID,
+} from '@remi/shared';
 
 import { buildAcpEnv } from '../../../src/harness/agy/acp-qualification.ts';
 import {
   ANSWER_REFUSED_HOOK,
+  ANSWER_REFUSED_UNAVAILABLE,
   ANSWER_REJECTED_DRIFT,
   AcpAgySession,
   type AcpSessionDeps,
@@ -85,6 +92,8 @@ function makeSession(overrides: Partial<AcpSessionDeps> = {}): {
   };
   const tmp = join(root, 'agy-tmp');
   mkdirSync(tmp, { recursive: true });
+  // The durable binding as the launch keeps it: written when agy returns the session id.
+  let bound: string | null = null;
   const session = new AcpAgySession({
     sessionId: SESSION_ID,
     launch: {
@@ -102,12 +111,16 @@ function makeSession(overrides: Partial<AcpSessionDeps> = {}): {
     onStatus: (s) => rec.statuses.push(s),
     emitTranscript: (m) => rec.transcript.push(m),
     onSystemNotice: (t) => rec.notices.push(t),
-    onBound: () => {},
+    readBinding: () => (bound === null ? null : { harness: 'agy', harnessSessionId: bound }),
     onExit: (code) => rec.exits.push(code),
     onTurnEnd: (t) => rec.turns.push(t.stopReason),
     log: () => {},
     setupTimeoutMs: 10_000,
     ...overrides,
+    onBound: (id) => {
+      bound = id;
+      overrides.onBound?.(id);
+    },
   });
   live.push(session);
   return { session, rec };
@@ -298,6 +311,66 @@ describe('agy ACP session: idle-gated writer (A3b)', () => {
     expect(session.isFenced).toBe(true);
     expect(promptTexts()).toEqual([]);
   });
+});
+
+describe('agy ACP session: the durable binding (ADV-A3b)', () => {
+  const wrongBindings: [string, (acpSessionId: string) => SessionIdentity | null][] = [
+    ['missing', () => null],
+    [
+      'unreadable',
+      () => {
+        throw new Error('the binding store could not be read');
+      },
+    ],
+    ['of another harness', (id) => ({ harness: 'codex', harnessSessionId: id })],
+    ['naming another session', () => ({ harness: 'agy', harnessSessionId: 'another-acp-session' })],
+  ];
+  for (const [label, wrong] of wrongBindings) {
+    test(`a binding ${label} refuses a prompt and a native answer before the guard, with zero prompt frames`, async () => {
+      let tampered = false;
+      const { session, rec } = makeSession({
+        readBinding: () => {
+          const id = session.writer.boundSessionId() as string;
+          return tampered ? wrong(id) : { harness: 'agy', harnessSessionId: id };
+        },
+      });
+      await session.start();
+      tampered = true;
+      let guardRan = false;
+      const claim = () => {
+        guardRan = true;
+        return true;
+      };
+      expect(session.writer.send('hello', 'human', claim)).toEqual({
+        kind: 'refused',
+        code: 'unavailable',
+      });
+      expect(guardRan).toBe(false);
+      expect(promptTexts()).toEqual([]);
+      tampered = false;
+      await settle(session.writer.send('ASK', 'human', () => true));
+      const card = rec.cards[0] as Question;
+      tampered = true;
+      // The native answer path: the commit holds (the caller's authority is fine), but the
+      // durable binding does not name this ACP session, so nothing is written.
+      let committed = 0;
+      const commit = <T>(effect: () => T) => {
+        committed += 1;
+        return allow(effect);
+      };
+      const alpha = { kind: 'option' as const, option: option('Alpha', '1') };
+      expect(await session.decisions.answerHeld(card.id, alpha, commit)).toBe('refused');
+      expect(committed).toBe(1);
+      expect(session.decisions.answerRefusalMessage?.(card.id)).toBe(ANSWER_REFUSED_UNAVAILABLE);
+      expect(promptTexts()).toEqual(['ASK']);
+      expect(session.decisions.answerValidity(card.id)).toEqual({ kind: 'current-prompt' });
+      expect(session.isFenced).toBe(false);
+      // The exact binding again: the same card is answerable.
+      tampered = false;
+      expect(await session.decisions.answerHeld(card.id, alpha, commit)).toBe('resolved');
+      expect(promptTexts()).toEqual(['ASK', 'Alpha']);
+    });
+  }
 });
 
 describe('agy ACP session: the workspace guard (Q1)', () => {

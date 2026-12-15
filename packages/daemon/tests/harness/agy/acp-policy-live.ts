@@ -1133,6 +1133,7 @@ async function writerGuardChecks(home: string): Promise<void> {
     const written: { dir: 'c2s' | 's2c'; msg: unknown }[] = [];
     if (plantBeforeStart) plantBeforeStart(ws);
     const tmp = mkdtempSync(join(root, 'agy-tmp-'));
+    let bound: string | null = null;
     const session = new AcpAgySession({
       sessionId: crypto.randomUUID() as UUID,
       launch: { command: agyPath, args: AGY_ACP_ARGS, env: buildAcpEnv(process.env, home, tmp) },
@@ -1146,7 +1147,10 @@ async function writerGuardChecks(home: string): Promise<void> {
       onStatus: () => {},
       emitTranscript: () => {},
       onSystemNotice: () => {},
-      onBound: () => {},
+      onBound: (id) => {
+        bound = id;
+      },
+      readBinding: () => (bound === null ? null : { harness: 'agy', harnessSessionId: bound }),
       onExit: () => {},
       log: () => {},
       onFrame: (dir, msg) => written.push({ dir, msg }),

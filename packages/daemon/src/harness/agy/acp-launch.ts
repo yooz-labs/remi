@@ -396,6 +396,7 @@ export function createAgyAcpSession(
     loadSessionId: checked.loadSessionId,
     mcpServers: deps.mcpServers?.(ctx) ?? [],
     checkPolicy: makeAcpPolicyCheck(checked.receipt),
+    readBinding: () => deps.bindingStore.getIdentity(sessionId),
     sessionRegistry: deps.sessionRegistry,
     present: (question, opts) => messageApi.handleQuestion(question, opts),
     onQuestionResolved: (sid: UUID, qid: UUID, reason, resolvedBy?: ResolvedBy) =>
