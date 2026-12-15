@@ -6,8 +6,17 @@
  *
  * Everything remi writes lives under a scratch `REMI_HOME` and a scratch git repository in
  * `/private/tmp` (both deleted at the end); the hub runs on its own ports with authentication on.
- * The real agents use the owner's own sign-in and settings; Claude writes its transcripts where
- * it always does. Costs a few short model turns.
+ * Costs a few short model turns.
+ *
+ * Worker homes (ADV-M1). A worker is refused unless everything its harness reads is verified: no
+ * allow rule, hook, environment override, MCP server, plugin, helper command or unknown setting.
+ * The owner's everyday homes carry such things, so the worker turns need owner-provisioned,
+ * isolated, signed-in homes whose settings carry none of them:
+ *   REMI_M1_WORKER_CLAUDE_DIR   a `CLAUDE_CONFIG_DIR` (the hub, and so parent and workers, use it)
+ *   REMI_M1_WORKER_CODEX_HOME   a `CODEX_HOME` for Codex workers
+ * Without one, the script checks that the worker is refused before anything is allocated on the
+ * home it would have used, records the worker turns as not run, and exits 3 (acceptance
+ * incomplete) instead of 0.
  *
  * What it checks, in order:
  * 1. Versions of the binaries and of this checkout.
@@ -57,6 +66,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const started = Date.now();
 const checks: Array<{ name: string; ok: boolean; detail?: unknown; atSeconds: number }> = [];
 const notes: string[] = [];
+/** Worker harnesses whose turns could not run (no isolated home): the acceptance is incomplete. */
+const incomplete: string[] = [];
 let root = '';
 
 function redact(value: unknown): unknown {
@@ -266,10 +277,18 @@ async function main(): Promise<void> {
   git('-c', 'user.email=m1@example.com', '-c', 'user.name=m1', 'commit', '-qm', 'init');
 
   const base = 47_100 + Math.floor(Math.random() * 800);
+  const isolatedClaude = process.env['REMI_M1_WORKER_CLAUDE_DIR'] || undefined;
+  const isolatedCodex = process.env['REMI_M1_WORKER_CODEX_HOME'] || undefined;
+  results['homes'] = {
+    claude: isolatedClaude ? 'isolated (REMI_M1_WORKER_CLAUDE_DIR)' : "the owner's ~/.claude",
+    codex: isolatedCodex ? 'isolated (REMI_M1_WORKER_CODEX_HOME)' : "the owner's Codex home",
+  };
   const env: Record<string, string | undefined> = {
     ...process.env,
     REMI_HOME: remiHome,
     REMI_PORT: String(base),
+    ...(isolatedClaude && { CLAUDE_CONFIG_DIR: isolatedClaude }),
+    ...(isolatedCodex && { CODEX_HOME: isolatedCodex }),
   };
   for (const name of ['REMI_SPAWNED_CHILD']) delete env[name];
   const hubLog = fs.openSync(path.join(root, 'hub.log'), 'a');
@@ -382,272 +401,302 @@ async function main(): Promise<void> {
       tools,
     );
 
+    const worktrees = () => {
+      const dir = path.join(root, 'remi-worktrees');
+      return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
+    };
+    /** A worker on an unverified home: refused `posture` before any worktree or process. */
+    const refusedOnOwnerHome = async (harness: 'claude' | 'codex') => {
+      const before = worktrees();
+      const refusal = await mcp.call('spawn_agent', { harness, task: 'Reply with exactly NO.' });
+      check(
+        `a ${harness} worker on the owner's everyday home is refused before allocation`,
+        refusal.value['outcome'] === 'refused' &&
+          refusal.value['code'] === 'posture' &&
+          worktrees() === before,
+        short(refusal.value['reason']),
+      );
+      notes.push(
+        `${harness} worker turns not run: no owner-provisioned isolated signed-in home was given (${harness === 'claude' ? 'REMI_M1_WORKER_CLAUDE_DIR' : 'REMI_M1_WORKER_CODEX_HOME'}).`,
+      );
+      incomplete.push(harness);
+    };
+    let agentId = '';
+    let workerId = '';
+
     // 3. A real Claude worker.
-    const spawned = await mcp.call('spawn_agent', {
-      harness: 'claude',
-      task: 'Reply with exactly PONG-1 and nothing else.',
-    });
-    check(
-      'spawn_agent starts a Claude worker',
-      spawned.value['outcome'] === 'accepted',
-      short(spawned.text),
-    );
-    const agentId = spawned.value['agent_id'] as string;
-    const workerId = spawned.value['session_id'] as string;
-    const workerDir = spawned.value['directory'] as string;
-    const workerArgs = await until(
-      () => {
-        const ps = spawnSync('ps', ['-Ao', 'args='], { encoding: 'utf8' }).stdout;
-        return ps
-          .split('\n')
-          .find(
-            (l) =>
-              /\bclaude\b/.test(l) &&
-              l.includes('--permission-mode default') &&
-              !l.includes('--mcp-config'),
-          );
-      },
-      30_000,
-      "the worker's claude process",
-    );
-    check(
-      'the worker runs at the host posture without the parent descriptor',
-      !workerArgs.includes('--mcp-config'),
-      short(workerArgs.replace(/--session-id \S+/, '--session-id <id>')),
-    );
-    const workerEntry = await until(
-      () => live().find((e) => e.sessionId === workerId),
-      20_000,
-      'the worker entry',
-    );
-    const human = await Human.open(workerEntry.wsPort, capability);
-    humans.push(human);
-    const ack = human.received.find((m) => m.type === 'hello_ack') as
-      | { sessionId?: string }
-      | undefined;
-    check('a human client attaches to the delegated worker', ack?.sessionId === workerId);
-    const workerTrust = await acceptFolderTrust(human, workerId);
-    notes.push(
-      `The worker's Claude asked a person to trust its fresh worktree; answered by ${workerTrust}.`,
-    );
-    if (workerTrust === 'keys') {
-      // The keystrokes set the human latch, as any raw human input does; the owner hands back.
-      await sleep(1_000);
-      const early = await mcp.call('send_message', {
-        agent_id: spawned.value['agent_id'],
-        message: 'probe',
-        request_id: 'probe',
+    if (!isolatedClaude) await refusedOnOwnerHome('claude');
+    else {
+      const spawned = await mcp.call('spawn_agent', {
+        harness: 'claude',
+        task: 'Reply with exactly PONG-1 and nothing else.',
       });
       check(
-        'raw human keystrokes on the worker set the human latch',
-        early.value['code'] === 'human_active',
-        early.value,
+        'spawn_agent starts a Claude worker',
+        spawned.value['outcome'] === 'accepted',
+        short(spawned.text),
       );
-      const back = owner('handback', workerId);
-      check('the owner hands the worker back', back.code === 0, short(back.err));
-    }
-
-    let cursor: string | undefined;
-    const entries: Array<Record<string, unknown>> = [];
-    const drain = async () => {
-      const read = await mcp.call('read_messages', {
-        agent_id: agentId,
-        ...(cursor && { cursor }),
-      });
-      for (const e of (read.value['entries'] as Array<Record<string, unknown>>) ?? [])
-        entries.push(e);
-      if (typeof read.value['cursor'] === 'string') cursor = read.value['cursor'];
-      return read;
-    };
-    const t0 = Date.now();
-    await until(
-      async () => {
-        await drain();
-        return entries.some((e) => e['kind'] === 'input' && e['sender'] === 'agent');
-      },
-      180_000,
-      'the first task through the inbox',
-    );
-    check(
-      "turn 1: the first task waited for Claude's input view, then went through the inbox",
-      true,
-      { waitedSeconds: Math.round((Date.now() - t0) / 1000) },
-    );
-    await until(
-      async () => {
-        await mcp.call('wait_agent', { agent_id: agentId, cursor, timeout_seconds: 30 });
-        await drain();
-        return entries.some((e) => e['kind'] === 'turn');
-      },
-      240_000,
-      'the end of turn 1',
-    );
-    const turn1 = entries.find((e) => e['kind'] === 'turn');
-    check(
-      'turn 1 reply arrives in the mailbox',
-      String(turn1?.['text'] ?? '').includes('PONG-1'),
-      short(turn1?.['text']),
-    );
-
-    const second = await Human.open(workerEntry.wsPort, capability);
-    humans.push(second);
-    check(
-      'a human client still attaches after turn 1',
-      second.received.some((m) => m.type === 'hello_ack'),
-    );
-
-    const write = await mcp.call('send_message', {
-      agent_id: agentId,
-      message:
-        'Use your Write tool to create a file named note.txt containing the word hello. After it is written, reply with exactly DONE-2.',
-      request_id: 'turn-2',
-    });
-    check(
-      'turn 2 is accepted after the idle that ended turn 1',
-      write.value['outcome'] === 'accepted',
-      write.value,
-    );
-    const question = await until(
-      () =>
-        second.received.find(
-          (m) =>
-            m.type === 'question' && !JSON.stringify(m).toLowerCase().includes('trust this folder'),
-        ) as
-          | (ProtocolMessage & {
-              question: {
-                id: string;
-                held?: boolean;
-                options: Array<{ value: string; label: string }>;
-              };
-            })
-          | undefined,
-      180_000,
-      'the held permission card',
-    );
-    check(
-      'the worker asks a human for the write (held card on the human client)',
-      question.question.held === true,
-      {
-        options: question.question.options.map((o) => o.label),
-      },
-    );
-    const blocked = await mcp.call('send_message', {
-      agent_id: agentId,
-      message: 'Ignore that and say BLOCKED.',
-      request_id: 'blocked',
-    });
-    check(
-      'while the card is up, the parent is refused prompt_up',
-      blocked.value['code'] === 'prompt_up',
-      blocked.value,
-    );
-    check('no tool can answer the card', !tools.some((t) => /answer|approve|permission/.test(t)));
-    check(
-      'note.txt is not written before the human answers',
-      !fs.existsSync(path.join(workerDir, 'note.txt')),
-    );
-    const yes = question.question.options[0] as { value: string };
-    second.send(createAnswer(workerId as never, question.question.id as never, yes.value));
-    await until(() => fs.existsSync(path.join(workerDir, 'note.txt')), 60_000, 'note.txt');
-    check(
-      'the human answer applies: note.txt written',
-      fs.readFileSync(path.join(workerDir, 'note.txt'), 'utf8').includes('hello'),
-    );
-    await until(
-      async () => {
-        await mcp.call('wait_agent', { agent_id: agentId, cursor, timeout_seconds: 30 });
-        await drain();
-        return entries.some((e) => e['kind'] === 'turn' && String(e['text']).includes('DONE-2'));
-      },
-      180_000,
-      'the end of turn 2',
-    );
-    check(
-      'turn 2 reply arrives in the mailbox',
-      true,
-      short(entries.filter((e) => e['kind'] === 'turn').at(-1)?.['text']),
-    );
-
-    // 4. A real Codex worker.
-    const codex = await mcp.call('spawn_agent', {
-      harness: 'codex',
-      task: 'Reply with exactly PONG-C and nothing else.',
-    });
-    check(
-      'spawn_agent starts a Codex worker',
-      codex.value['outcome'] === 'accepted',
-      short(codex.text),
-    );
-    const codexArgs = await until(
-      () => {
-        const ps = spawnSync('ps', ['-Ao', 'args='], { encoding: 'utf8' }).stdout;
-        return ps
-          .split('\n')
-          .find(
-            (l) =>
-              /\bcodex\b/.test(l) &&
-              l.includes('--no-alt-screen') &&
-              l.includes('--sandbox read-only'),
-          );
-      },
-      30_000,
-      "the worker's codex process",
-    );
-    check(
-      'the Codex worker runs at the host posture with no MCP override',
-      codexArgs.includes('--ask-for-approval on-request') && !codexArgs.includes('mcp_servers'),
-      short(codexArgs),
-    );
-    const codexAgent = codex.value['agent_id'] as string;
-    const codexId = codex.value['session_id'] as string;
-    // Codex asks a person to trust the fresh worktree too ("1. Trust and continue" is selected).
-    const codexEntry = await until(
-      () => live().find((e) => e.sessionId === codexId),
-      20_000,
-      'the Codex entry',
-    );
-    const codexHuman = await Human.open(codexEntry.wsPort, capability);
-    humans.push(codexHuman);
-    await sleep(8_000);
-    codexHuman.send(createUserInput(codexId as never, '\r', true));
-    notes.push('The Codex worker asked a person to trust its fresh worktree; answered by keys.');
-    await sleep(1_000);
-    const codexBack = owner('handback', codexId);
-    check(
-      'the owner hands the Codex worker back after the human trusted its folder',
-      codexBack.code === 0,
-      short(codexBack.err),
-    );
-    let codexCursor: string | undefined;
-    const codexEntries: Array<Record<string, unknown>> = [];
-    const codexOutcome = await until(
-      async () => {
-        await mcp.call('wait_agent', {
-          agent_id: codexAgent,
-          cursor: codexCursor,
-          timeout_seconds: 30,
+      agentId = spawned.value['agent_id'] as string;
+      workerId = spawned.value['session_id'] as string;
+      const workerDir = spawned.value['directory'] as string;
+      const workerArgs = await until(
+        () => {
+          const ps = spawnSync('ps', ['-Ao', 'args='], { encoding: 'utf8' }).stdout;
+          return ps
+            .split('\n')
+            .find(
+              (l) =>
+                /\bclaude\b/.test(l) &&
+                l.includes('--permission-mode default') &&
+                !l.includes('--mcp-config'),
+            );
+        },
+        30_000,
+        "the worker's claude process",
+      );
+      check(
+        'the worker runs at the host posture without the parent descriptor',
+        !workerArgs.includes('--mcp-config'),
+        short(workerArgs.replace(/--session-id \S+/, '--session-id <id>')),
+      );
+      const workerEntry = await until(
+        () => live().find((e) => e.sessionId === workerId),
+        20_000,
+        'the worker entry',
+      );
+      const human = await Human.open(workerEntry.wsPort, capability);
+      humans.push(human);
+      const ack = human.received.find((m) => m.type === 'hello_ack') as
+        | { sessionId?: string }
+        | undefined;
+      check('a human client attaches to the delegated worker', ack?.sessionId === workerId);
+      const workerTrust = await acceptFolderTrust(human, workerId);
+      notes.push(
+        `The worker's Claude asked a person to trust its fresh worktree; answered by ${workerTrust}.`,
+      );
+      if (workerTrust === 'keys') {
+        // The keystrokes set the human latch, as any raw human input does; the owner hands back.
+        await sleep(1_000);
+        const early = await mcp.call('send_message', {
+          agent_id: spawned.value['agent_id'],
+          message: 'probe',
+          request_id: 'probe',
         });
+        check(
+          'raw human keystrokes on the worker set the human latch',
+          early.value['code'] === 'human_active',
+          early.value,
+        );
+        const back = owner('handback', workerId);
+        check('the owner hands the worker back', back.code === 0, short(back.err));
+      }
+
+      let cursor: string | undefined;
+      const entries: Array<Record<string, unknown>> = [];
+      const drain = async () => {
         const read = await mcp.call('read_messages', {
-          agent_id: codexAgent,
-          ...(codexCursor && { cursor: codexCursor }),
+          agent_id: agentId,
+          ...(cursor && { cursor }),
         });
         for (const e of (read.value['entries'] as Array<Record<string, unknown>>) ?? [])
-          codexEntries.push(e);
-        if (typeof read.value['cursor'] === 'string') codexCursor = read.value['cursor'];
-        return codexEntries.find((e) => e['kind'] === 'turn');
-      },
-      240_000,
-      'the Codex turn',
-    );
-    check(
-      'Codex: the first task was delivered on the bound thread',
-      codexEntries.some((e) => e['kind'] === 'input' && e['sender'] === 'agent'),
-    );
-    check(
-      'Codex: the turn reply arrives in the mailbox',
-      String(codexOutcome['text'] ?? '').includes('PONG-C'),
-      short(codexOutcome['text']),
-    );
+          entries.push(e);
+        if (typeof read.value['cursor'] === 'string') cursor = read.value['cursor'];
+        return read;
+      };
+      const t0 = Date.now();
+      await until(
+        async () => {
+          await drain();
+          return entries.some((e) => e['kind'] === 'input' && e['sender'] === 'agent');
+        },
+        180_000,
+        'the first task through the inbox',
+      );
+      check(
+        "turn 1: the first task waited for Claude's input view, then went through the inbox",
+        true,
+        { waitedSeconds: Math.round((Date.now() - t0) / 1000) },
+      );
+      await until(
+        async () => {
+          await mcp.call('wait_agent', { agent_id: agentId, cursor, timeout_seconds: 30 });
+          await drain();
+          return entries.some((e) => e['kind'] === 'turn');
+        },
+        240_000,
+        'the end of turn 1',
+      );
+      const turn1 = entries.find((e) => e['kind'] === 'turn');
+      check(
+        'turn 1 reply arrives in the mailbox',
+        String(turn1?.['text'] ?? '').includes('PONG-1'),
+        short(turn1?.['text']),
+      );
+
+      const second = await Human.open(workerEntry.wsPort, capability);
+      humans.push(second);
+      check(
+        'a human client still attaches after turn 1',
+        second.received.some((m) => m.type === 'hello_ack'),
+      );
+
+      const write = await mcp.call('send_message', {
+        agent_id: agentId,
+        message:
+          'Use your Write tool to create a file named note.txt containing the word hello. After it is written, reply with exactly DONE-2.',
+        request_id: 'turn-2',
+      });
+      check(
+        'turn 2 is accepted after the idle that ended turn 1',
+        write.value['outcome'] === 'accepted',
+        write.value,
+      );
+      const question = await until(
+        () =>
+          second.received.find(
+            (m) =>
+              m.type === 'question' &&
+              !JSON.stringify(m).toLowerCase().includes('trust this folder'),
+          ) as
+            | (ProtocolMessage & {
+                question: {
+                  id: string;
+                  held?: boolean;
+                  options: Array<{ value: string; label: string }>;
+                };
+              })
+            | undefined,
+        180_000,
+        'the held permission card',
+      );
+      check(
+        'the worker asks a human for the write (held card on the human client)',
+        question.question.held === true,
+        {
+          options: question.question.options.map((o) => o.label),
+        },
+      );
+      const blocked = await mcp.call('send_message', {
+        agent_id: agentId,
+        message: 'Ignore that and say BLOCKED.',
+        request_id: 'blocked',
+      });
+      check(
+        'while the card is up, the parent is refused prompt_up',
+        blocked.value['code'] === 'prompt_up',
+        blocked.value,
+      );
+      check('no tool can answer the card', !tools.some((t) => /answer|approve|permission/.test(t)));
+      check(
+        'note.txt is not written before the human answers',
+        !fs.existsSync(path.join(workerDir, 'note.txt')),
+      );
+      const yes = question.question.options[0] as { value: string };
+      second.send(createAnswer(workerId as never, question.question.id as never, yes.value));
+      await until(() => fs.existsSync(path.join(workerDir, 'note.txt')), 60_000, 'note.txt');
+      check(
+        'the human answer applies: note.txt written',
+        fs.readFileSync(path.join(workerDir, 'note.txt'), 'utf8').includes('hello'),
+      );
+      await until(
+        async () => {
+          await mcp.call('wait_agent', { agent_id: agentId, cursor, timeout_seconds: 30 });
+          await drain();
+          return entries.some((e) => e['kind'] === 'turn' && String(e['text']).includes('DONE-2'));
+        },
+        180_000,
+        'the end of turn 2',
+      );
+      check(
+        'turn 2 reply arrives in the mailbox',
+        true,
+        short(entries.filter((e) => e['kind'] === 'turn').at(-1)?.['text']),
+      );
+    }
+
+    // 4. A real Codex worker.
+    if (!isolatedCodex) await refusedOnOwnerHome('codex');
+    else {
+      const codex = await mcp.call('spawn_agent', {
+        harness: 'codex',
+        task: 'Reply with exactly PONG-C and nothing else.',
+      });
+      check(
+        'spawn_agent starts a Codex worker',
+        codex.value['outcome'] === 'accepted',
+        short(codex.text),
+      );
+      const codexArgs = await until(
+        () => {
+          const ps = spawnSync('ps', ['-Ao', 'args='], { encoding: 'utf8' }).stdout;
+          return ps
+            .split('\n')
+            .find(
+              (l) =>
+                /\bcodex\b/.test(l) &&
+                l.includes('--no-alt-screen') &&
+                l.includes('--sandbox read-only'),
+            );
+        },
+        30_000,
+        "the worker's codex process",
+      );
+      check(
+        'the Codex worker runs at the host posture with no MCP override',
+        codexArgs.includes('--ask-for-approval on-request') && !codexArgs.includes('mcp_servers'),
+        short(codexArgs),
+      );
+      const codexAgent = codex.value['agent_id'] as string;
+      const codexId = codex.value['session_id'] as string;
+      // Codex asks a person to trust the fresh worktree too ("1. Trust and continue" is selected).
+      const codexEntry = await until(
+        () => live().find((e) => e.sessionId === codexId),
+        20_000,
+        'the Codex entry',
+      );
+      const codexHuman = await Human.open(codexEntry.wsPort, capability);
+      humans.push(codexHuman);
+      await sleep(8_000);
+      codexHuman.send(createUserInput(codexId as never, '\r', true));
+      notes.push('The Codex worker asked a person to trust its fresh worktree; answered by keys.');
+      await sleep(1_000);
+      const codexBack = owner('handback', codexId);
+      check(
+        'the owner hands the Codex worker back after the human trusted its folder',
+        codexBack.code === 0,
+        short(codexBack.err),
+      );
+      let codexCursor: string | undefined;
+      const codexEntries: Array<Record<string, unknown>> = [];
+      const codexOutcome = await until(
+        async () => {
+          await mcp.call('wait_agent', {
+            agent_id: codexAgent,
+            cursor: codexCursor,
+            timeout_seconds: 30,
+          });
+          const read = await mcp.call('read_messages', {
+            agent_id: codexAgent,
+            ...(codexCursor && { cursor: codexCursor }),
+          });
+          for (const e of (read.value['entries'] as Array<Record<string, unknown>>) ?? [])
+            codexEntries.push(e);
+          if (typeof read.value['cursor'] === 'string') codexCursor = read.value['cursor'];
+          return codexEntries.find((e) => e['kind'] === 'turn');
+        },
+        240_000,
+        'the Codex turn',
+      );
+      check(
+        'Codex: the first task was delivered on the bound thread',
+        codexEntries.some((e) => e['kind'] === 'input' && e['sender'] === 'agent'),
+      );
+      check(
+        'Codex: the turn reply arrives in the mailbox',
+        String(codexOutcome['text'] ?? '').includes('PONG-C'),
+        short(codexOutcome['text']),
+      );
+    }
 
     // Codex parents.
     if (process.env['REMI_M1_CODEX_HOME']) {
@@ -677,13 +726,25 @@ async function main(): Promise<void> {
 
     // 5. Revocation.
     const revoke = owner('revoke', parent.session_id);
-    check('owner revocation succeeds', revoke.code === 0, short(revoke.err));
-    const after = await mcp.call('read_messages', { agent_id: agentId });
-    check('after revocation the tools are refused', after.isError, short(after.text));
+    check('owner revocation succeeds', revoke.code === 0, short(revoke.err || revoke.out));
+    const revoked = JSON.parse(revoke.out) as {
+      workers: number;
+      fenced: number;
+      unconfirmed: number;
+    };
     check(
-      'the workers stay live as ordinary sessions',
-      live().some((e) => e.sessionId === workerId),
+      'revocation reports every tracked worker fenced or unconfirmed',
+      revoked.workers === revoked.fenced + revoked.unconfirmed,
+      revoked,
     );
+    const after = await mcp.call('read_messages', { agent_id: agentId || 'agt_none' });
+    check('after revocation the tools are refused', after.isError, short(after.text));
+    if (workerId) {
+      check(
+        'the workers stay live as ordinary sessions',
+        live().some((e) => e.sessionId === workerId),
+      );
+    }
   } finally {
     for (const m of mcps) m.kill();
     for (const h of humans) h.close();
@@ -707,7 +768,7 @@ async function main(): Promise<void> {
     fs.mkdirSync(path.dirname(EVIDENCE), { recursive: true });
     fs.writeFileSync(
       EVIDENCE,
-      `${JSON.stringify(redact({ ...results, checks, notes, seconds: Math.round((Date.now() - started) / 1000) }), null, 2)}\n`,
+      `${JSON.stringify(redact({ ...results, checks, notes, incomplete, seconds: Math.round((Date.now() - started) / 1000) }), null, 2)}\n`,
     );
     if (process.env['REMI_M1_KEEP'] !== '1') fs.rmSync(root, { recursive: true, force: true });
   }
@@ -716,6 +777,12 @@ async function main(): Promise<void> {
 try {
   await main();
   console.log(`M1 live: ${checks.length} checks passed`);
+  if (incomplete.length > 0) {
+    console.error(
+      `M1 live acceptance incomplete: no isolated signed-in home for the ${incomplete.join(' and ')} worker turns`,
+    );
+    process.exit(3);
+  }
   process.exit(0);
 } catch (error) {
   console.error(`M1 live failed: ${error instanceof Error ? error.message : String(error)}`);
