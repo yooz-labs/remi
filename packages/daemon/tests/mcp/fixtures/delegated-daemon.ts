@@ -1,0 +1,45 @@
+/**
+ * A session daemon's delegation side, alone: the real `awaitLaunchFrame` and `DelegatedSession`
+ * over this process's real IPC channel, with the runtime incarnation read from a file the test
+ * writes. `mode` makes it misbehave the ways a binding must refuse.
+ *
+ *   bun delegated-daemon.ts <sessionId> <incarnationFile> [normal|wrong-pid|wrong-nonce|silent]
+ */
+import * as fs from 'node:fs';
+import {
+  DelegatedSession,
+  type IpcPort,
+  awaitLaunchFrame,
+} from '../../../src/mcp/delegated-session.ts';
+
+const [sessionId = '', incarnationFile = '', mode = 'normal'] = process.argv.slice(2);
+const port = process as unknown as IpcPort;
+
+if (mode === 'silent') {
+  // Never says it is listening.
+  setInterval(() => {}, 1000);
+} else {
+  const launch = await awaitLaunchFrame(port, 5_000);
+  if (!launch) process.exit(3);
+  if (mode === 'wrong-pid' || mode === 'wrong-nonce') {
+    process.send?.({
+      t: 'bound',
+      nonce: mode === 'wrong-nonce' ? 'not-the-nonce' : launch.nonce,
+      pid: mode === 'wrong-pid' ? process.pid + 1 : process.pid,
+      sessionId,
+      incarnation: 'p|r',
+    });
+    setInterval(() => {}, 1000);
+  } else {
+    const session = new DelegatedSession({
+      port,
+      launch,
+      sessionId,
+      incarnation: () => fs.readFileSync(incarnationFile, 'utf8').trim() || null,
+      log: () => {},
+    });
+    if (!(await session.bind())) process.exit(4);
+    fs.writeFileSync(`${incarnationFile}.hostArgs`, JSON.stringify(launch.hostArgs));
+    setInterval(() => session.noteIncarnation(), 50);
+  }
+}
