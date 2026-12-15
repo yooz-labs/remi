@@ -44,6 +44,7 @@ import { PTYSession } from '../../../src/pty/index.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry, ptySessionLaunch } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { headlessLaunch } from '../../helpers/headless-launch.ts';
 import { reserveRange } from '../../session/port-test-helpers.ts';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -612,26 +613,39 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
   });
 
   test('refuses unavailable for a session without a terminal and invokes no compaction (A3a)', async () => {
+    // The real registry holding a launch with no terminal, and the harness session sharing it.
+    const launch = headlessLaunch(4242);
+    const headlessRegistry = new SessionRegistry();
+    headlessRegistry.registerSession(sessionId, tmpDir, launch, new MessageAPI({ sessionId }, {}));
+    headlessRegistry.updateStatus(sessionId, 'idle');
+    headlessRegistry.attachConnection(sessionId, connId);
     const sent: ProtocolMessage[] = [];
     let invoked = false;
-    const { terminal: _terminal, ...headless } = makeHarnessSession({
+    const headless: RegisteredHarnessSession = {
+      ...launch,
+      decisions: idleDecisions(),
       compact: async () => {
         invoked = true;
         return { outcome: 'completed' };
       },
-    });
+      start: async () => {},
+      dispose: () => {},
+    };
     const handlers = createCompactEventHandlers({
-      sessionRegistry: registry,
+      sessionRegistry: headlessRegistry,
       bindingStore,
       harnessSessionFor: () => headless,
       send: (_connectionId, message) => sent.push(message),
     });
 
-    await handlers.onCompactRequest(connId, sessionId, generateId());
-    expect(sent[0]).toMatchObject({ outcome: 'refused', code: 'unavailable' });
-    expect(invoked).toBe(false);
-    await sleep(50);
-    expect(fs.readFileSync(stdinLogPath, 'utf8')).toBe('');
+    try {
+      await handlers.onCompactRequest(connId, sessionId, generateId());
+      expect(sent[0]).toMatchObject({ outcome: 'refused', code: 'unavailable' });
+      expect(invoked).toBe(false);
+      expect(launch.runtime.closeCalls).toBe(0);
+    } finally {
+      await headlessRegistry.shutdown();
+    }
   });
 
   test('connection.ts routes query, hub, and unauthenticated sockets correctly', async () => {
