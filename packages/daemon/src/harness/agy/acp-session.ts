@@ -863,15 +863,10 @@ export class AcpAgySession {
     this.closedToolCalls.add(toolCallId);
     this.trimClosed();
     this.rememberClosedQuestion(pending.questionId);
-    if (pending.state === 'answering') {
-      this.deps.sessionRegistry.removeQuestion(
-        this.deps.sessionId,
-        pending.questionId,
-        'acp_answered',
-      );
-    } else {
-      this.dismissCard(pending.questionId, 'answered', 'harness');
-    }
+    // An answer in flight only records the tool outcome here: its card stays registered until
+    // the answer's own prompt settles, and the answer path removes it then (delivered or
+    // uncertain). Removing it now would drop the card while that prompt is still pending.
+    if (pending.state !== 'answering') this.dismissCard(pending.questionId, 'answered', 'harness');
   }
 
   /** The answer prompt settled. Only a completed tool call closes the question. */

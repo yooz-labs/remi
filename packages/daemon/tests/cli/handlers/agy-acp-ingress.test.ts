@@ -476,10 +476,16 @@ describe('agy ACP daemon ingress (A3b)', () => {
     });
     await pollUntil(() => prompts().length === before + 1, 5000, 'the answer frame');
     // agy completed the question at once; its prompt settles 300 ms later.
+    // The question's tool call completed: no decision is pending in the writer any more.
+    await pollUntil(() => registered.decisions.hasMainHold() === false, 5000, 'tool completion');
     await Bun.sleep(150);
     expect(delivered).toBeNull();
     expect(registered.promptWriter?.readiness()).toBe('busy');
+    // The tool completed, but the answer's RPC is still pending: the card stays registered.
+    expect(registry.getQuestion(sessionId, card.id)).not.toBeNull();
     expect(await answer).toBe('delivered');
+    // The answer path removes it once the prompt settled.
+    expect(registry.getQuestion(sessionId, card.id)).toBeNull();
     expect(registered.promptWriter?.readiness()).toBe('ready');
     expect(prompts().slice(before)).toEqual(['ANSWER_SLOW']);
   });
