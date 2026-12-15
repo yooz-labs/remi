@@ -56,6 +56,17 @@ export interface SessionListDeps {
    * as `acceptsTypedChat`. Undefined (no getter, or no session behind the id) omits the field.
    */
   readonly acceptsTypedChat?: ((id: UUID) => boolean | undefined) | undefined;
+  /**
+   * M2: a hosted delegated worker's Board state (`parentSessionId` only when the parent is
+   * visible, and `humanActive`), set on its entry. Undefined for every other session.
+   */
+  readonly subagentBoard?: ((id: UUID) => SubagentBoardFields | undefined) | undefined;
+}
+
+/** M2: the optional Board fields of a delegated worker's entry and session-bearing ack. */
+export interface SubagentBoardFields {
+  readonly parentSessionId?: UUID | undefined;
+  readonly humanActive?: boolean | undefined;
 }
 
 /**
@@ -141,10 +152,13 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
     if (owner.owner === 'hidden') return [];
     const ref = sessionProfileRef(owner, record?.profileSnapshot, profiles);
     const chat = deps.acceptsTypedChat?.(s.sessionId as UUID);
+    const board = deps.subagentBoard?.(s.sessionId as UUID);
     const decorated: DiscoverableSession = {
       ...s,
       ...(ref && { profile: ref }),
       ...(chat !== undefined && { acceptsTypedChat: chat }),
+      ...(board?.parentSessionId !== undefined && { parentSessionId: board.parentSessionId }),
+      ...(board?.humanActive !== undefined && { humanActive: board.humanActive }),
     };
     try {
       // Null: no record, or a harness this build does not know. Neither is guessed at.

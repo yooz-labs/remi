@@ -752,6 +752,8 @@ export class SubagentHub {
               { role: 'child', hostArgs: actual.args, expect },
               {},
               (sessionId, p) => this.deps.liveSession(sessionId)?.pid === p,
+              // M2: the worker learns its parent at bind, over its own launch channel.
+              { parentSessionId: parent.sessionId ?? undefined },
             );
           },
         },
@@ -805,6 +807,9 @@ export class SubagentHub {
           this.later(() => this.dropChild(child));
         }
       };
+      // M2: a worker's attention goes to its current parent only, while both hold.
+      opened.events.onAttention = (reason, eventId) =>
+        this.forwardAttention(child, reason, eventId);
       // The parent may have lost its authority while the worker started.
       const lost = this.authority(parent);
       if (lost !== null) {
@@ -1096,6 +1101,21 @@ export class SubagentHub {
       default:
         throw new ToolError('unknown owner command');
     }
+  }
+
+  /**
+   * M2: tell a worker's current parent daemon that the worker needs a look. Dropped when the
+   * worker's delegation ended, the parent was revoked or replaced, or its channel is not bound.
+   */
+  private forwardAttention(
+    child: ChildRecord,
+    reason: 'completed' | 'permission',
+    eventId: string,
+  ): void {
+    const parent = child.parent;
+    if (child.closed !== null || this.children.get(child.handle) !== child) return;
+    if (this.authority(parent) !== null || parent.channel === null) return;
+    parent.channel.notify({ kind: 'attention', sessionId: child.sessionId, reason, eventId });
   }
 
   private parentBySession(sessionId: unknown): ParentRecord | undefined {

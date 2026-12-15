@@ -17,7 +17,7 @@
 
 import * as fs from 'node:fs';
 import { createError, createTranscriptLoadComplete, errorToString } from '@remi/shared';
-import type { StaleSessionErrorDetails, UUID } from '@remi/shared';
+import type { StaleSessionErrorDetails, TranscriptContentMessage, UUID } from '@remi/shared';
 
 import { MessageAPI } from '../../api/message-api.ts';
 import type { SubagentViewRegistry } from '../../api/subagent-view-registry.ts';
@@ -63,6 +63,12 @@ export interface TranscriptHandlerDeps {
    * handler built without it behaves as it always did.
    */
   chatFor?: (remiSessionId: UUID) => HarnessChat | undefined;
+  /**
+   * M2: rows remi itself keeps for a session (a delegated worker's agent submission rows), sent
+   * after the history and counted with it, for a requester that asked for them. Same entry ids as
+   * when they were first sent, so a client shows each once.
+   */
+  extraRows?: (connectionId: UUID, sessionId: string) => readonly TranscriptContentMessage[];
   send: SendToConnection;
 }
 
@@ -90,6 +96,15 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
     chatFor,
     send,
   } = deps;
+
+  /** Send the kept extra rows for this load; returns how many went. */
+  function sendExtraRows(connectionId: UUID, sessionId: string): number {
+    let sent = 0;
+    for (const row of deps.extraRows?.(connectionId, sessionId) ?? []) {
+      if (send(connectionId, row)) sent++;
+    }
+    return sent;
+  }
 
   function notFound(connectionId: UUID, sessionId: string): void {
     const current = currentOwnedSession();
@@ -123,8 +138,9 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
         // so no page more is asked for on its behalf.
         if (!send(connectionId, message)) throw new RequesterGone();
       });
+      const extra = sendExtraRows(connectionId, sessionId);
       log(`Chat history load complete for ${sessionId}: ${count} messages`);
-      send(connectionId, createTranscriptLoadComplete(sessionId, count, requestId));
+      send(connectionId, createTranscriptLoadComplete(sessionId, count + extra, requestId));
     })().catch((error: unknown) => {
       if (error instanceof RequesterGone) {
         log(`Chat history load for ${sessionId} stopped: the requester went away`);
@@ -304,6 +320,7 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
         .then(() => {
           // Stop immediately since we only wanted existing entries.
           watcher.stop();
+          messageCount += sendExtraRows(connectionId, sessionId);
           log(`Transcript load complete for ${sessionId}: ${messageCount} messages`);
           send(connectionId, createTranscriptLoadComplete(sessionId, messageCount, requestId));
         })

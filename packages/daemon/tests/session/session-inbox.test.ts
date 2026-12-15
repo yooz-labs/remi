@@ -754,3 +754,76 @@ describe('Codex worker through the structured writer', () => {
     expect(rig.sent('turn/start')).toBe(1);
   });
 });
+
+describe('owner control with an effect-time commit (M2)', () => {
+  test('the commit runs at the control turn, not at admission, and gates the latch', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    let authorized = true;
+    const order: string[] = [];
+    const agent = rig.inbox.sendAgent('c1', 'parent', 'queued first');
+    const take = rig.inbox.takeOver((effect) => {
+      order.push('commit');
+      if (!authorized) return false;
+      effect();
+      return true;
+    });
+    // The authority ends while the control waits behind the agent write.
+    authorized = false;
+    expect(await agent).toEqual(accepted());
+    expect(await take).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(order).toEqual(['commit']);
+    expect(rig.inbox.isHumanActive).toBe(false);
+  });
+
+  test('a commit that holds runs the latch change inside it, for both actions', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    const seen: boolean[] = [];
+    const commit = (effect: () => void): boolean => {
+      seen.push(rig.inbox.isHumanActive);
+      effect();
+      seen.push(rig.inbox.isHumanActive);
+      return true;
+    };
+    expect(await rig.inbox.takeOver(commit)).toEqual({ outcome: 'accepted' });
+    expect(await rig.inbox.sendAgent('c2', 'parent', 'during')).toEqual({
+      outcome: 'refused',
+      code: 'human_active',
+    });
+    expect(await rig.inbox.handBack(commit)).toEqual({ outcome: 'accepted' });
+    expect(seen).toEqual([false, true, true, false]);
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('c3', 'parent', 'after')).toEqual(accepted());
+  });
+
+  test('a throwing commit that ran the effect reports what happened; one that did not refuses', async () => {
+    const rig = await claudeRig();
+    expect(
+      await rig.inbox.takeOver((effect) => {
+        effect();
+        throw new Error('lost after the effect');
+      }),
+    ).toEqual({ outcome: 'accepted' });
+    expect(rig.inbox.isHumanActive).toBe(true);
+    expect(
+      await rig.inbox.handBack(() => {
+        throw new Error('lost before the effect');
+      }),
+    ).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(rig.inbox.isHumanActive).toBe(true);
+  });
+
+  test('a closed inbox refuses without calling the commit', async () => {
+    const rig = await claudeRig();
+    await rig.inbox.close();
+    let called = false;
+    expect(
+      await rig.inbox.takeOver(() => {
+        called = true;
+        return true;
+      }),
+    ).toEqual({ outcome: 'refused', code: 'unavailable' });
+    expect(called).toBe(false);
+  });
+});
