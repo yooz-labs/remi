@@ -18,28 +18,34 @@ describe('validateAgyArgs', () => {
       ok: true,
       args: [],
       resumeConversationId: null,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
   });
 
   test.each([
-    ['--model', 'claude-opus-4'],
-    ['--effort', 'high'],
-    ['--mode', 'accept-edits'],
-    ['--agent', 'research'],
-    ['--add-dir', '/tmp/extra'],
-    ['--project', '/tmp/proj'],
-    ['--prompt-interactive', 'start work'],
-    ['--log-file', '/tmp/agy.log'],
-  ])('allows valued long flag %s in split and joined forms', (flag, value) => {
+    ['--model', 'claude-opus-4', null],
+    ['--effort', 'high', null],
+    ['--mode', 'accept-edits', 'accept-edits'],
+    ['--agent', 'research', null],
+    ['--add-dir', '/tmp/extra', null],
+    ['--project', '/tmp/proj', null],
+    ['--prompt-interactive', 'start work', null],
+    ['--log-file', '/tmp/agy.log', null],
+  ])('allows valued long flag %s in split and joined forms', (flag, value, expectedMode) => {
     expect(validateAgyArgs([flag, value])).toEqual({
       ok: true,
       args: [flag, value],
       resumeConversationId: null,
+      mode: expectedMode,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs([`${flag}=${value}`])).toEqual({
       ok: true,
       args: [`${flag}=${value}`],
       resumeConversationId: null,
+      mode: expectedMode,
+      dangerouslySkipPermissions: false,
     });
   });
 
@@ -57,7 +63,55 @@ describe('validateAgyArgs', () => {
       ok: true,
       args: [flag],
       resumeConversationId: null,
+      mode: null,
+      dangerouslySkipPermissions: flag === '--dangerously-skip-permissions',
     });
+  });
+
+  test('extracts normalized launch-mode hints with last-wins semantics for repeated --mode (#1881)', () => {
+    expect(validateAgyArgs(['--mode', 'auto'])).toEqual({
+      ok: true,
+      args: ['--mode', 'auto'],
+      resumeConversationId: null,
+      mode: 'auto',
+      dangerouslySkipPermissions: false,
+    });
+    expect(validateAgyArgs(['--mode=AUTO'])).toEqual({
+      ok: true,
+      args: ['--mode=AUTO'],
+      resumeConversationId: null,
+      mode: 'auto',
+      dangerouslySkipPermissions: false,
+    });
+    expect(validateAgyArgs(['--mode', 'auto', '--mode', 'plan'])).toEqual({
+      ok: true,
+      args: ['--mode', 'auto', '--mode', 'plan'],
+      resumeConversationId: null,
+      mode: 'plan',
+      dangerouslySkipPermissions: false,
+    });
+    expect(validateAgyArgs(['--mode=plan', '--mode=auto'])).toEqual({
+      ok: true,
+      args: ['--mode=plan', '--mode=auto'],
+      resumeConversationId: null,
+      mode: 'auto',
+      dangerouslySkipPermissions: false,
+    });
+    expect(validateAgyArgs(['--mode', 'auto', '--mode=accept-edits'])).toEqual({
+      ok: true,
+      args: ['--mode', 'auto', '--mode=accept-edits'],
+      resumeConversationId: null,
+      mode: 'accept-edits',
+      dangerouslySkipPermissions: false,
+    });
+    expect(validateAgyArgs(['--mode', 'plan', '--dangerously-skip-permissions'])).toEqual({
+      ok: true,
+      args: ['--mode', 'plan', '--dangerously-skip-permissions'],
+      resumeConversationId: null,
+      mode: 'plan',
+      dangerouslySkipPermissions: true,
+    });
+    expect(validateAgyArgs(['--mode=   ']).ok).toBe(false);
   });
 
   test('allows -i prompt-interactive in split, attached, and = forms', () => {
@@ -65,16 +119,22 @@ describe('validateAgyArgs', () => {
       ok: true,
       args: ['-i', 'hello world'],
       resumeConversationId: null,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs(['-i=hello'])).toEqual({
       ok: true,
       args: ['-i=hello'],
       resumeConversationId: null,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs(['-ihello'])).toEqual({
       ok: true,
       args: ['-ihello'],
       resumeConversationId: null,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
   });
 
@@ -86,21 +146,29 @@ describe('validateAgyArgs', () => {
       ok: true,
       args: ['--conversation', lower],
       resumeConversationId: lower,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs([`--resume=${SAMPLE_UUID}`])).toEqual({
       ok: true,
       args: [`--resume=${lower}`],
       resumeConversationId: lower,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs(['-r', SAMPLE_UUID])).toEqual({
       ok: true,
       args: ['-r', lower],
       resumeConversationId: lower,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
     expect(validateAgyArgs([`-r${SAMPLE_UUID}`])).toEqual({
       ok: true,
       args: [`-r${lower}`],
       resumeConversationId: lower,
+      mode: null,
+      dangerouslySkipPermissions: false,
     });
   });
 
