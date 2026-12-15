@@ -5,7 +5,7 @@ import type { HarnessId, UUID } from '@remi/shared';
 import type { WebSocketAdapter } from '../adapters/websocket-adapter';
 import type { IdentityStore } from '../auth/identity-store';
 import { log } from '../cli/logger.ts';
-import type { HarnessSession } from '../harness/types';
+import type { RegisteredHarnessSession } from '../harness/types';
 import type { SecurePushStore } from '../notifications/secure-push-store';
 import type { Profiles } from '../profiles/profile-config.ts';
 import type { SessionBindingStore } from '../session/session-binding-store';
@@ -114,7 +114,7 @@ interface SessionRecord {
   readonly finishStartup: () => void;
   readonly pending: Set<Promise<void>>;
   readonly attachments: Map<UUID, object>;
-  runtime: HarnessSession | null;
+  runtime: RegisteredHarnessSession | null;
   managed: ManagedSession | null;
   committed: { readonly harness: HarnessId; readonly id: string; readonly project: string } | null;
   started: boolean;
@@ -144,7 +144,7 @@ export class FileDownloadSessionHost {
       readonly home: string;
       readonly sessions: SessionRegistry;
       readonly bindings: SessionBindingStore;
-      readonly runtimeFor: (id: UUID) => HarnessSession | undefined;
+      readonly runtimeFor: (id: UUID) => RegisteredHarnessSession | undefined;
       readonly directAdapter: () => WebSocketAdapter | undefined;
       readonly rootsFor: (workingDirectory: string) => readonly DownloadProtectedRoot[];
       readonly onReady: (id: UUID) => void;
@@ -215,7 +215,7 @@ export class FileDownloadSessionHost {
     });
   }
 
-  bindSession(id: UUID, runtime: HarnessSession): void {
+  bindSession(id: UUID, runtime: RegisteredHarnessSession): void {
     const record = this.records.get(id);
     if (!record || record.retired || this.stopped)
       throw new Error('File download session unavailable');
@@ -407,8 +407,12 @@ export class FileDownloadSessionHost {
         this.host.runtimeFor(id) !== record.runtime ||
         !session ||
         session !== record.managed ||
-        session.pty !== record.runtime.pty ||
-        !session.pty.isRunning ||
+        // One launch (A3a): the registry's runtime and terminal are the bound session's, and the
+        // tunnel needs a live terminal.
+        session.runtime !== record.runtime.runtime ||
+        session.terminal === undefined ||
+        session.terminal !== record.runtime.terminal ||
+        !session.runtime.isRunning ||
         !committed ||
         identity?.harness !== committed.harness ||
         identity.harnessSessionId !== committed.id ||

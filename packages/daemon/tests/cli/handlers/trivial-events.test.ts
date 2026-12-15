@@ -10,6 +10,7 @@ import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { headlessLaunch } from '../../helpers/headless-launch.ts';
 import { emptySidecar } from '../../helpers/no-profiles-policy.ts';
 
 const CID = 'conn0000-0000-0000-0000-000000000000' as UUID;
@@ -226,6 +227,33 @@ describe('createTrivialHandlers', () => {
       { cols: 120, rows: 40 },
       { cols: 100, rows: 30 },
     ]);
+  });
+
+  test('onTerminalResize does nothing for a session without a terminal (A3a)', () => {
+    const logs: string[] = [];
+    const launch = headlessLaunch();
+    const sessionId = sessionRegistry.createSessionId();
+    sessionRegistry.registerSession(sessionId, '/test/dir', launch, {
+      bulletCount: 0,
+    } as unknown as MessageAPI);
+    sessionRegistry.attachConnection(sessionId, CID);
+    const { send } = makeSend();
+    const handlers = createTrivialHandlers({
+      sidecar: emptySidecar,
+      profiles: () => ({ entries: {}, notices: [] }),
+      registerDeviceToken: () => {},
+      unregisterDeviceToken: () => {},
+      sessionStore,
+      sessionRegistry,
+      send,
+    });
+    configureLogger({ writeLog: (msg) => logs.push(msg) });
+
+    handlers.onTerminalResize(CID, 80, 24);
+
+    expect(logs.some((m) => m.includes('has no terminal'))).toBe(true);
+    expect(logs.some((m) => m.includes('Failed to resize'))).toBe(false);
+    expect(launch.runtime.isRunning).toBe(true);
   });
 
   test('onError writes [error]-prefixed log in wrapper mode', () => {

@@ -29,7 +29,7 @@ import type { HarnessSession } from '../../../src/harness/types.ts';
 import { UsageStore } from '../../../src/profiles/usage-store.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 import {
   commandApprovalRequest,
@@ -175,7 +175,9 @@ describe('Codex session compaction (#1751)', () => {
       },
     );
     launched.push(session);
-    registry.registerSession(sessionId, workDir, session.pty, messageApi);
+    // Normalized once, as cli.ts does (A3a): the registry and the handler share one runtime.
+    const registered = normalizeHarnessSession(session);
+    registry.registerSession(sessionId, workDir, registered, messageApi);
     registry.attachConnection(sessionId, connId);
     await session.start();
     await until(() => server.clientIds().length === 1, 'app-server client connect');
@@ -221,7 +223,7 @@ describe('Codex session compaction (#1751)', () => {
     const handlers = createCompactEventHandlers({
       sessionRegistry: registry,
       bindingStore,
-      harnessSessionFor: (id) => (id === sessionId ? session : undefined),
+      harnessSessionFor: (id) => (id === sessionId ? registered : undefined),
       ...promptUpDeps(
         (id) => (id === sessionId ? session.decisions : undefined),
         () => undefined,

@@ -270,8 +270,9 @@ import {
 import { CodexHarness } from './harness/codex/codex.ts';
 import { shortThreadId } from './harness/codex/thread-id.ts';
 import { ClaudeHarness } from './harness/index.ts';
-import type { Harness, HarnessSession } from './harness/index.ts';
+import type { Harness } from './harness/index.ts';
 import { HarnessRegistry } from './harness/registry.ts';
+import type { RegisteredHarnessSession, TerminalHandle } from './harness/types.ts';
 import { REMI_REGISTERED_HOOK_EVENTS } from './hooks/hook-types.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
@@ -355,6 +356,7 @@ import {
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import type { InboxWriter } from './session/session-inbox.ts';
+import { normalizeHarnessSession, pinnedLaunch } from './session/session-registry.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
 import type { TerminalIngress } from './terminal/ingress.ts';
@@ -1538,8 +1540,9 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // transcriptFallbackTimers cleanup below cannot reach, #453). It replaced the
 // `sessionGateHandles`, `sessionTrackers` and `binderClosers` maps, which the
 // launch filled in separately; every session has an entry, a session with no
-// hook server just has nothing held.
-const harnessSessions: Map<UUID, HarnessSession> = new Map();
+// hook server just has nothing held. Each entry is the launch normalized once (A3a): its
+// `runtime` is the same instance the session registry holds, and its `terminal` the same PTY.
+const harnessSessions: Map<UUID, RegisteredHarnessSession> = new Map();
 /** The session list's and hello_ack's `acceptsTypedChat` (#1881 P2): the static chat writer. */
 function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
   return sessionHasChatWriter(harnessSessions.get(sessionId));
@@ -2391,32 +2394,47 @@ function delegatedMessageFanout(sessionId: UUID, message: ProtocolMessage): void
   ptyMessageFanout(sessionId, message);
 }
 
-/** The runtime incarnation: the harness process and its bound session or thread id. */
-function delegatedIncarnation(sessionId: UUID): string | null {
-  const pty = harnessSessions.get(sessionId)?.pty;
-  if (!pty?.isRunning || pty.childPid === null) return null;
-  let runtime: string | null | undefined;
+/**
+ * The runtime incarnation: the harness process and its bound session or thread id. Read through
+ * the launch pinned at bind (A3a review), so a replacement launch is no incarnation at all, even
+ * with the same pid and binding; the wire format is unchanged.
+ */
+function delegatedIncarnation(
+  sessionId: UUID,
+  current: () => RegisteredHarnessSession | undefined,
+): string | null {
+  const runtime = current()?.runtime;
+  if (!runtime?.isRunning || runtime.childPid === null) return null;
+  let bound: string | null | undefined;
   try {
     const identity = bindingStore.getIdentity(sessionId);
-    runtime =
+    bound =
       harnessId === 'claude'
         ? bindingStore.get(sessionId)?.claudeSessionId
         : identity?.harnessSessionId;
   } catch {
     return null;
   }
-  return `${pty.childPid}|${runtime ?? ''}`;
+  return `${runtime.childPid}|${bound ?? ''}`;
 }
 
 /** Bind this daemon's delegation over the hub's channel; false leaves an ordinary session. */
 async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boolean> {
+  // The launch this delegation belongs to, pinned now (A3a review): the incarnation and the
+  // writer reads resolve through it, and refuse once the per-session map or the registry holds
+  // another runtime. A missing launch leaves nothing pinned, so the bind fails as before.
+  const pinned = harnessSessions.get(sessionId)?.runtime;
+  const current = (): RegisteredHarnessSession | undefined =>
+    pinned === undefined
+      ? undefined
+      : pinnedLaunch(harnessSessions, sessionRegistry, sessionId, pinned);
   let writer: InboxWriter | undefined;
   if (launch.role === 'child') {
     if (harnessId === 'claude') {
       delegatedClaudeWriter = new ClaudeInboxWriter({
         sessionId,
-        pty: () => harnessSessions.get(sessionId)?.pty,
-        decisions: () => harnessSessions.get(sessionId)?.decisions,
+        pty: () => current()?.terminal,
+        decisions: () => current()?.decisions,
         promptUp: () => promptUpWiring.promptUp?.(sessionId) ?? null,
         binding: () => bindingStore.get(sessionId)?.claudeSessionId ?? undefined,
         inputView: delegatedInputView ?? undefined,
@@ -2425,9 +2443,9 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     } else if (harnessId === 'codex') {
       writer = new CodexInboxWriter({
         sessionId,
-        writer: () => harnessSessions.get(sessionId)?.agentChat,
+        writer: () => current()?.agentChat,
         threadId: () => bindingStore.getIdentity(sessionId)?.harnessSessionId ?? undefined,
-        running: () => harnessSessions.get(sessionId)?.pty.isRunning === true,
+        running: () => current()?.runtime.isRunning === true,
       });
     } else {
       return false;
@@ -2437,7 +2455,7 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     port: process as unknown as IpcPort,
     launch,
     sessionId,
-    incarnation: () => delegatedIncarnation(sessionId),
+    incarnation: () => delegatedIncarnation(sessionId, current),
     writer,
     log,
   });
@@ -2470,7 +2488,7 @@ async function createNewSession(
   reservedRows = 0,
   hostArgs?: readonly string[],
   observeOutput?: (text: string) => void,
-): Promise<PTYSession> {
+): Promise<TerminalHandle> {
   const runtime = securePushContexts.begin(sessionId);
   securePushRuntimes.set(sessionId, runtime);
   liveSessionsRegistry.setNotificationRuntime(sessionId, runtime.instance);
@@ -2526,7 +2544,8 @@ async function createNewSession(
     // Everything Claude-specific (the question tracker, the PTY output parser,
     // the pre-spawn session binding, the hook bridge and the unstarted PTY) is
     // built behind the harness seam, in `harness/claude-session.ts`.
-    const session = await harness.createSession({
+    // Normalized once (A3a): the map and the registry below get one runtime and one terminal.
+    const produced = await harness.createSession({
       sessionId,
       workingDirectory,
       extraArgs,
@@ -2539,13 +2558,13 @@ async function createNewSession(
       ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
       ...(observeOutput !== undefined && { observeOutput }),
     });
+    const session = normalizeHarnessSession(produced);
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
     startUsageRefreshTick(sessionId, session, runtime.instance);
     fileDownloadSessionHost?.bindSession(sessionId, session);
-    const ptySession = session.pty;
     try {
-      await terminalCaptureHost.prepare(sessionId, ptySession);
+      await terminalCaptureHost.prepare(sessionId, session.terminal);
     } catch {
       terminalViewService.current?.forgetSession(sessionId);
       terminalCaptureHost.retireSession(sessionId);
@@ -2561,7 +2580,7 @@ async function createNewSession(
     sessionRegistry.registerSession(
       sessionId,
       workingDirectory,
-      ptySession,
+      session,
       messageApi,
       locallyOwned,
       persistent,
@@ -2601,7 +2620,7 @@ async function createNewSession(
     // PTY is up. Co-located daemons use it to tell a live sibling from a zombie
     // (daemon process alive, its Claude long dead) so a leftover daemon can no
     // longer permanently wedge our rotation handling (#451).
-    const claudeChildPid = ptySession.childPid;
+    const claudeChildPid = session.runtime.childPid;
     if (claudeChildPid !== null) {
       liveSessionsRegistry.setClaudeChildPid(sessionId, claudeChildPid);
     } else {
@@ -2617,7 +2636,7 @@ async function createNewSession(
     // startTranscriptFallback again here would double-arm the same fallback timer.
 
     browserSessionHost?.finishStartup(true);
-    return ptySession;
+    return session.terminal;
   } catch (error) {
     fileDownloadSessionHost?.retireSession(sessionId);
     terminalViewService.current?.forgetSession(sessionId);
@@ -2913,7 +2932,7 @@ function usageCandidateGroups(
 
 const refreshDiscoveryPolicy = createRefreshDiscoveryPolicy(CONFIG_PATH, currentProfilesStrict);
 
-function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: string): void {
+function startUsageRefreshTick(id: UUID, session: RegisteredHarnessSession, runtime: string): void {
   let published: RefreshOwner | undefined;
   let publishedContext: object | undefined;
   const profile = profileMetadata?.profile ?? 'default';
@@ -2938,7 +2957,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
       if (
         !context ||
         !managed ||
-        !session.pty.isRunning ||
+        !session.runtime.isRunning ||
         (kind !== 'codex' && kind !== 'claude') ||
         !binding?.harnessSessionId
       ) {
@@ -2967,7 +2986,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
         if (
           published !== owner ||
           harnessSessions.get(id) !== session ||
-          !session.pty.isRunning ||
+          !session.runtime.isRunning ||
           securePushRuntimes.get(id)?.instance !== runtime ||
           (kind === 'codex' && session.usage?.billing?.() !== context)
         )
@@ -3013,7 +3032,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
 }
 
 function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
-  if (!harnessSessions.get(id)?.pty.isRunning) return;
+  if (!harnessSessions.get(id)?.runtime.isRunning) return;
   try {
     return readProfileLimitWait(REMI_DIR, id, profile, binding);
   } catch {
@@ -3053,7 +3072,7 @@ function createClaudeUsage(sessionId: UUID) {
   const current = () =>
     ownsRuntime() &&
     harnessId === 'claude' &&
-    harnessSessions.get(sessionId)?.pty.isRunning === true;
+    harnessSessions.get(sessionId)?.runtime.isRunning === true;
   const observeWait = () => {
     if (!current()) return;
     const context = terminalCaptureHost.contextFor(sessionId);

@@ -379,7 +379,7 @@ export async function browserFixture(
     }
     async function switchSession(nextId: string = randomUUID()) {
       const current = registry.getSession(sessionId);
-      if (current) await current.pty.close();
+      if (current) await current.runtime.close();
       registry.handlePTYExit(sessionId);
       service.invalidateSession(sessionId);
       sessionId = nextId;

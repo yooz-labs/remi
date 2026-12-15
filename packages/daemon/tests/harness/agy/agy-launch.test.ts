@@ -31,7 +31,7 @@ import { createTurnEventSink } from '../../../src/notifications/turn-events.ts';
 import { IDENTITY_SHIM_MIN_VERSION } from '../../../src/session/legacy-writers.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 
 const CONV_ID = '019abcde-1111-7222-8333-444455556666';
@@ -736,9 +736,18 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     expect(session.acceptsTypedChat).toBe(false);
     expect(session.chat).toBeDefined();
 
-    registry.registerSession(sessionId, workDir, session.pty, messageApi, true, false);
+    // Normalized once and registered before start(), as cli.ts does (A3a).
+    const registered = normalizeHarnessSession(session);
+    registry.registerSession(sessionId, workDir, registered, messageApi, true, false);
+    expect(registry.getSession(sessionId)?.runtime).toBe(registered.runtime);
+    expect(registry.getSession(sessionId)?.terminal).toBe(session.pty);
+    expect(registered.acceptsTypedChat).toBe(false);
+    expect(registered.chat).toBe(session.chat);
+    expect(registered.runtime.childPid).toBeNull();
 
-    await session.start();
+    await registered.start();
+    expect(registered.runtime.childPid).not.toBeNull();
+    expect(registered.runtime.childPid).toBe(session.pty.childPid);
 
     const currentQuestions = (): Question[] =>
       [...(registry.activeSession?.currentQuestions.values() ?? [])].filter((q) => !q.isAnswered);
@@ -758,8 +767,10 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
       () => fs.existsSync(path.join(fakeDir, 'lifecycle-done')),
       'fake agy lifecycle completion',
     );
-    await until(() => !session.pty.isRunning, 'fake agy exit');
+    await until(() => !registered.runtime.isRunning, 'fake agy exit');
     session.dispose();
+    await Promise.all([registered.runtime.close(), registered.runtime.close()]);
+    expect(registered.runtime.isRunning).toBe(false);
 
     const childEnv = JSON.parse(fs.readFileSync(path.join(fakeDir, 'env.json'), 'utf8')) as {
       REMI_PASSPHRASE: string | null;

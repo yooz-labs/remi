@@ -58,7 +58,7 @@ import { parseQuestion } from '../../src/parser/question-parser.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/index.ts';
 import type { TranscriptWatcher } from '../../src/transcript/index.ts';
@@ -1532,6 +1532,48 @@ describe('ClaudeHarness.createSession', () => {
     expect(fs.readFileSync(path.join(tmpDir, 'terminal.out'), 'utf8')).toContain(
       'hello-from-fake-claude',
     );
+  });
+
+  test('one runtime per launch: registered before start, its pid published after it, and closed safely twice (A3a)', async () => {
+    const fakeDir = path.join(tmpDir, 'fake');
+    const fakeBin = path.join(tmpDir, 'fake-bin');
+    fs.mkdirSync(fakeDir);
+    fs.mkdirSync(fakeBin);
+    fs.writeFileSync(path.join(fakeBin, 'claude'), FAKE_CLAUDE);
+    fs.chmodSync(path.join(fakeBin, 'claude'), 0o755);
+    for (const [name, value] of [
+      ['PATH', `${fakeBin}:/usr/bin:/bin`],
+      ['FAKE_CLAUDE_DIR', fakeDir],
+    ] as const) {
+      const previous = process.env[name];
+      process.env[name] = value;
+      restoreEnv.push(() => {
+        if (previous === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = previous;
+      });
+    }
+    const { session, sessionId, messageApi } = await launch(newHarness());
+    // cli.ts normalizes once and registers the result before start().
+    const registered = normalizeHarnessSession(session);
+    sessionRegistry.registerSession(sessionId, tmpDir, registered, messageApi);
+    const managed = sessionRegistry.getSession(sessionId);
+    expect(managed?.runtime).toBe(registered.runtime);
+    expect(managed?.terminal).toBe(session.pty);
+    expect('pty' in registered).toBe(false);
+    expect(registered.decisions).toBe(session.decisions);
+    expect(registered.runtime.isRunning).toBe(false);
+    expect(registered.runtime.childPid).toBeNull();
+
+    await registered.start();
+    expect(registered.runtime.isRunning).toBe(true);
+    expect(registered.runtime.childPid).not.toBeNull();
+    expect(registered.runtime.childPid).toBe(session.pty.childPid);
+    expect(sessionRegistry.getSession(sessionId)?.runtime).toBe(registered.runtime);
+
+    sessionRegistry.closeSession(sessionId, 'forced');
+    await until(() => !registered.runtime.isRunning, 'the forced close to end the launch');
+    await Promise.all([registered.runtime.close(), registered.runtime.close()]);
+    expect(registered.runtime.isRunning).toBe(false);
   });
 
   test('the hold deadline follows passThrough: a wrapper session hands a prompt back after hold_seconds, a daemon session keeps it', async () => {

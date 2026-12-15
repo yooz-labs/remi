@@ -175,10 +175,40 @@ export interface CompactionOutcome {
 }
 
 /**
- * One launched session: the PTY (built, not yet started), how its pending
- * decisions are answered, and how to start and end it. `cli.ts` registers the
- * PTY with the session registry between construction and `start()`, which is
- * why they are separate.
+ * The lifecycle and identity of one launch (A3a), apart from whether it has a terminal. The
+ * instance itself is the identity: one per launch, created once at registration and never
+ * replaced, so an authority check captures it and compares it by reference later. `isRunning`
+ * and `childPid` are live reads; `close()` ends the launch, and once it has ended a further
+ * `close()` does nothing.
+ */
+export interface SessionRuntime {
+  readonly isRunning: boolean;
+  readonly childPid: number | null;
+  close(): Promise<void>;
+}
+
+/**
+ * The real terminal behind a session, for the operations only a terminal has: raw input,
+ * resize, attach, capture and view, the PTY transcript and compaction, image insertion and the
+ * browser and file tunnels' leases. Today every launch has one, the session's PTY.
+ */
+export type TerminalHandle = PTYSession;
+
+/**
+ * What the session registry holds for one launch: its runtime, and its terminal when it has one.
+ * Absent `terminal` means no terminal operation reaches the session; each one refuses or does
+ * nothing before it would touch a PTY.
+ */
+export interface SessionLaunch {
+  readonly runtime: SessionRuntime;
+  readonly terminal?: TerminalHandle | undefined;
+}
+
+/**
+ * One launched session as a harness builds it: the PTY (built, not yet started), how its pending
+ * decisions are answered, and how to start and end it. `cli.ts` normalizes it once into a
+ * `RegisteredHarnessSession` and registers that with the session registry between construction
+ * and `start()`, which is why they are separate.
  */
 export interface HarnessSession {
   readonly pty: PTYSession;
@@ -261,3 +291,11 @@ export interface Harness {
   /** Rejected asynchronous construction owns and joins its not-yet-returned resources. */
   createSession(ctx: HarnessLaunchContext): HarnessSession | Promise<HarnessSession>;
 }
+
+/**
+ * A harness session after `cli.ts` normalized it (A3a): the same object reaches the per-session
+ * map and, as its `SessionLaunch`, the session registry, so both see one runtime and one
+ * terminal. The producer's `pty` is not carried over; lifecycle reads go through `runtime` and
+ * terminal operations through `terminal`.
+ */
+export interface RegisteredHarnessSession extends Omit<HarnessSession, 'pty'>, SessionLaunch {}

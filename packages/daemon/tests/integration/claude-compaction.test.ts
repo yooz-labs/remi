@@ -30,11 +30,11 @@ import { SubagentAlerter } from '../../src/auto-approve/index.ts';
 import { createCompactEventHandlers } from '../../src/cli/handlers/compact-events.ts';
 import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
 import { createClaudeSession } from '../../src/harness/claude-session.ts';
-import type { HarnessSession } from '../../src/harness/types.ts';
+import type { HarnessSession, RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { ForeignSessionEscalator, HookServer } from '../../src/hooks/index.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/transcript-discovery.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
@@ -105,7 +105,7 @@ describe('Claude session compaction integration (#1751)', () => {
     const sessionId = generateId();
     const replayLog: ProtocolMessage[] = [];
     const messageApi = new MessageAPI({ sessionId }, {});
-    const harnessSessions = new Map<UUID, HarnessSession>();
+    const harnessSessions = new Map<UUID, RegisteredHarnessSession>();
     const admitsBySession = new Map<UUID, (input: never) => boolean>();
 
     session = await createClaudeSession(
@@ -158,8 +158,10 @@ describe('Claude session compaction integration (#1751)', () => {
       admitsBySession as never,
     );
 
-    harnessSessions.set(sessionId, session);
-    registry.registerSession(sessionId, workDir, session.pty, messageApi);
+    // Normalized once, as cli.ts does (A3a): the map and the registry share one runtime.
+    const registered = normalizeHarnessSession(session);
+    harnessSessions.set(sessionId, registered);
+    registry.registerSession(sessionId, workDir, registered, messageApi);
     registry.updateStatus(sessionId, 'idle');
     await session.start();
 

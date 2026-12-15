@@ -25,6 +25,13 @@ import type {
 } from '@remi/shared';
 import { generateId, now } from '@remi/shared';
 import type { MessageAPI } from '../api/message-api.ts';
+import type {
+  HarnessSession,
+  RegisteredHarnessSession,
+  SessionLaunch,
+  SessionRuntime,
+  TerminalHandle,
+} from '../harness/types.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
 import { QuestionStore } from './question-store.ts';
 import { generateSessionName } from './session-name.ts';
@@ -146,8 +153,17 @@ export interface ManagedSession {
   /** Working directory for Claude Code */
   readonly workingDirectory: string;
 
-  /** PTY session running Claude Code */
-  pty: PTYSession;
+  /**
+   * The launch's lifecycle and identity (A3a): liveness, the child pid and closing. The same
+   * instance for the session's whole life, so an authority check compares it by reference.
+   */
+  readonly runtime: SessionRuntime;
+  /**
+   * The launch's terminal, for terminal operations only (raw input, resize, attach, capture,
+   * leases). Absent for a launch without one; every terminal operation then refuses or does
+   * nothing.
+   */
+  readonly terminal?: TerminalHandle | undefined;
   /** Message API for structured messages */
   messageApi: MessageAPI;
 
@@ -216,6 +232,8 @@ export interface ManagedSession {
  */
 export class SessionRegistry {
   private session: ManagedSession | null = null;
+  /** The session `closeSession` is closing the runtime of, while that close() call runs. */
+  private closing: ManagedSession | null = null;
   /** Process-local attachment incarnations; detach/re-attach must not revive a captured effect. */
   private readonly attachmentTokens = new Map<UUID, object>();
   /** Per-session "never evict this question" reads (#1126), see
@@ -244,13 +262,18 @@ export class SessionRegistry {
   }
 
   /**
-   * Register a new session with its PTY and message API.
+   * Register a new session with its launch (runtime and optional terminal) and message API.
    * Only one session is allowed per daemon; throws if a session already exists.
+   *
+   * `cli.ts` passes the normalized harness session, so the registry holds the very runtime the
+   * per-session map holds. A bare PTY (a proof script or a test that has only a PTY) gets a
+   * runtime of its own through `ptySessionLaunch`; a caller that also keeps the launch elsewhere
+   * must pass the launch, or the two would hold different runtimes.
    */
   registerSession(
     sessionId: UUID,
     workingDirectory: string,
-    pty: PTYSession,
+    launch: SessionLaunch | PTYSession,
     messageApi: MessageAPI,
     locallyOwned = false,
     persistent = false,
@@ -259,6 +282,7 @@ export class SessionRegistry {
       throw new Error('Session already registered. Only one session per daemon is allowed.');
     }
 
+    const { runtime, terminal } = 'runtime' in launch ? launch : ptySessionLaunch(launch);
     const name = generateSessionName(workingDirectory);
     // Start the workspace read now (#1236 phase B), so the first list usually has it.
     this.workspaceOf(workingDirectory);
@@ -285,7 +309,8 @@ export class SessionRegistry {
       name,
       createdAt,
       workingDirectory,
-      pty,
+      runtime,
+      terminal,
       messageApi,
       lastActivityAt: createdAt,
       attachedConnections: new Set<UUID>(),
@@ -609,24 +634,43 @@ export class SessionRegistry {
    * Close the session, cleaning up all resources.
    */
   closeSession(sessionId: UUID, reason: 'timeout' | 'pty_exit' | 'forced'): void {
-    if (this.session === null || this.session.sessionId !== sessionId) {
+    // Captured once (A3a review): everything below acts on this session, never on whatever
+    // `this.session` holds after the runtime's close() has run.
+    const session = this.session;
+    if (session === null || session.sessionId !== sessionId) {
+      return;
+    }
+    // A runtime may report its exit synchronously from inside close(), which re-enters here
+    // through the exit handler. The outer call is already closing this session and finishes it
+    // under its own reason, so the nested one does nothing.
+    if (this.closing === session) {
       return;
     }
 
     // Clear timeout if any
-    if (this.session.orphanTimeoutId !== null) {
-      clearTimeout(this.session.orphanTimeoutId);
+    if (session.orphanTimeoutId !== null) {
+      clearTimeout(session.orphanTimeoutId);
     }
 
-    // Close PTY unless the closure was triggered by PTY exit
+    // Close the runtime unless the closure was triggered by its own exit
     if (reason !== 'pty_exit') {
-      this.session.pty.close().catch((err) => {
+      this.closing = session;
+      try {
+        session.runtime.close().catch((err) => {
+          console.error(`Failed to close PTY for session ${sessionId}:`, err);
+        });
+      } catch (err) {
         console.error(`Failed to close PTY for session ${sessionId}:`, err);
-      });
+      } finally {
+        this.closing = null;
+      }
+    }
+    if (this.session !== session) {
+      return;
     }
 
     // The cards it still holds, before they go with it (#1223).
-    const pendingQuestionIds = [...this.session.questionStore.questions.keys()];
+    const pendingQuestionIds = [...session.questionStore.questions.keys()];
 
     // Clear the session
     this.session = null;
@@ -772,17 +816,87 @@ export class SessionRegistry {
    * Call this on daemon shutdown.
    */
   async shutdown(): Promise<void> {
-    if (this.session !== null) {
-      if (this.session.orphanTimeoutId !== null) {
-        clearTimeout(this.session.orphanTimeoutId);
-      }
-      try {
-        await this.session.pty.close();
-      } catch (err) {
-        console.error('Failed to close PTY during shutdown:', err);
-      }
+    // Captured before the await (A3a review): the session can exit and a new one register while
+    // its runtime closes, and that new session and its attachments are not this shutdown's.
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    if (session.orphanTimeoutId !== null) {
+      clearTimeout(session.orphanTimeoutId);
+    }
+    try {
+      await session.runtime.close();
+    } catch (err) {
+      console.error('Failed to close PTY during shutdown:', err);
+    }
+    if (this.session === session) {
       this.session = null;
       this.attachmentTokens.clear();
     }
   }
+}
+
+/**
+ * The launch of a PTY-backed session (A3a): a runtime whose reads and `close()` are the PTY's,
+ * and the PTY itself as the terminal. `cli.ts` calls it once per launch, so the registry and the
+ * per-session map share the one runtime. Overlapping `close()` calls share one teardown, and
+ * `PTYSession.close()` returns at once after the child has exited, which makes a repeated
+ * `close()` safe.
+ */
+export function ptySessionLaunch(pty: PTYSession): SessionLaunch & {
+  readonly terminal: TerminalHandle;
+} {
+  // One teardown at a time (A3a review): overlapping closes (Stop's force-close, the orphan
+  // timeout, shutdown) share the close in flight rather than each signalling the child and
+  // closing its terminal. Once it settles, a later close() reaches `PTYSession.close()` again,
+  // which returns at once for an exited child.
+  let inFlight: Promise<void> | null = null;
+  const runtime: SessionRuntime = {
+    get isRunning() {
+      return pty.isRunning;
+    },
+    get childPid() {
+      return pty.childPid;
+    },
+    close: () => {
+      inFlight ??= pty.close().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    },
+  };
+  return { runtime, terminal: pty };
+}
+
+/**
+ * Normalize a harness's session once, at launch (A3a): its PTY becomes the launch's runtime and
+ * terminal, and every other member is carried over as the harness built it. The result is what
+ * `cli.ts` keeps per session and registers, so both hold one runtime and one terminal.
+ */
+export function normalizeHarnessSession(
+  produced: HarnessSession,
+): RegisteredHarnessSession & { readonly terminal: TerminalHandle } {
+  const { pty, ...rest } = produced;
+  return { ...rest, ...ptySessionLaunch(pty) };
+}
+
+/**
+ * The launch a delegation was bound to (A3a review), read fresh at each use: the per-session map's
+ * entry, only while both that map and the registry still hold the runtime pinned at bind. A launch
+ * that replaced it is never the delegation's, even with the same child pid and binding, so the
+ * incarnation and every writer read refuse it rather than delivering into it.
+ */
+export function pinnedLaunch<T extends SessionLaunch>(
+  launches: ReadonlyMap<UUID, T>,
+  registry: SessionRegistry,
+  sessionId: UUID,
+  pinned: SessionRuntime,
+): T | undefined {
+  const launch = launches.get(sessionId);
+  return launch !== undefined &&
+    launch.runtime === pinned &&
+    registry.getSession(sessionId)?.runtime === pinned
+    ? launch
+    : undefined;
 }

@@ -36,6 +36,7 @@ import {
   type HeldAnswerOutcome,
   applyAnswerCommit,
 } from '../../harness/decision.ts';
+import type { SessionRuntime, TerminalHandle } from '../../harness/types.ts';
 import type { ManagedSession, SessionBindingStore, SessionRegistry } from '../../session/index.ts';
 import { traceQuestionEvent } from '../../session/question-trace.ts';
 import { log, logError } from '../logger.ts';
@@ -729,10 +730,15 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         log(
           `[Answer] cancel: ${questionId.slice(0, 8)} is no longer held; clearing the card, nothing typed`,
         );
+      } else if (session.terminal === undefined) {
+        // Nothing to type an Esc into (A3a): the card is only cleared.
+        log(
+          `[Answer] cancel: session ${session.sessionId.slice(0, 8)} has no terminal; skipping Esc, clearing card`,
+        );
       } else if (canEscape()) {
         try {
           let wrote = false;
-          await session.pty.write(ESC, () => {
+          await session.terminal.write(ESC, () => {
             if (!canEscape()) return false;
             wrote = true;
             return true;
@@ -1086,6 +1092,17 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       pendingHeldOutcome instanceof Promise ? await pendingHeldOutcome : pendingHeldOutcome;
     if (heldOutcome !== null) return heldOutcome;
 
+    // Everything below types into the terminal, behind checks that read its screen. A session
+    // without one (A3a) is refused here, before any of those reads and before the card is
+    // retired or consumed: the card is kept, nothing is typed. Held answers above still apply.
+    const terminal = session.terminal;
+    if (terminal === undefined) {
+      log(
+        `[Answer] refusing PTY submit for ${questionId.slice(0, 8)}: the session has no terminal`,
+      );
+      return 'stale';
+    }
+
     // Submit the answer to the PTY, where Claude's native prompt is waiting.
     // Only prompts no held hook stands behind reach this point: hook-less
     // prompts (sandbox, trust, agent-team dialogs) and the cards pushed by id
@@ -1296,7 +1313,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
 
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
-      const submitted = applyAnswerCommit(() => session.pty.submitInput(ptyInput), commit);
+      const submitted = applyAnswerCommit(() => terminal.submitInput(ptyInput), commit);
       if (submitted.kind === 'refused') {
         preserveQuestion = true;
         return 'stale';
@@ -1351,29 +1368,32 @@ export function createInputHandlers(deps: InputHandlerDeps) {
   }
 
   /**
-   * The runtime a chat message was admitted against: the host's binding, the PTY and the
-   * connection's attachment identity, captured before the message waits for its turn (a
-   * delegated worker's inbox, M1), so a rotation, a new PTY, or a detach and re-attach of the
-   * same connection id while it waits refuses it rather than typing for someone no longer
-   * attached (ADV-M1).
+   * The runtime a chat message was admitted against: the host's binding, the launch's runtime
+   * and terminal (A3a) and the connection's attachment identity, captured before the message
+   * waits for its turn (a delegated worker's inbox, M1), so a rotation, a new launch, or a detach
+   * and re-attach of the same connection id while it waits refuses it rather than typing for
+   * someone no longer attached (ADV-M1).
    */
   type ChatSnapshot = {
     readonly binding: string | undefined;
-    readonly pty: ManagedSession['pty'];
+    readonly runtime: SessionRuntime;
+    readonly terminal: TerminalHandle;
     readonly attachment: object;
   };
 
   /**
    * Capture the host's binding even for a legacy sender with none (#1488), and the connection's
-   * present attachment token; null when either cannot be read.
+   * present attachment token; null when either cannot be read, or when the session has no
+   * terminal to type into (A3a).
    */
   const chatSnapshot = (session: ManagedSession, connectionId: UUID): ChatSnapshot | null => {
     try {
       const attachment = sessionRegistry.getAttachmentToken(connectionId);
-      if (attachment === undefined) return null;
+      if (attachment === undefined || session.terminal === undefined) return null;
       return {
         binding: bindingStore.get(session.sessionId)?.claudeSessionId ?? undefined,
-        pty: session.pty,
+        runtime: session.runtime,
+        terminal: session.terminal,
         attachment,
       };
     } catch {
@@ -1432,7 +1452,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     }
 
     const capturedBinding = snapshot.binding;
-    const pty = snapshot.pty;
+    const terminal = snapshot.terminal;
     let inputMayBePartial = false;
     let refused = false;
     let sentAt: number | undefined;
@@ -1456,7 +1476,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       return false;
     };
     try {
-      await pty.submitInput(content, (phase) => {
+      await terminal.submitInput(content, (phase) => {
         // The same attachment at both writes: a refusal after the text keeps its partial-input
         // result (`inputMayBePartial` is already set then).
         if (
@@ -1464,7 +1484,8 @@ export function createInputHandlers(deps: InputHandlerDeps) {
           sessionRegistry.getSessionForConnection(connectionId) !== session ||
           sessionRegistry.getAttachmentToken(connectionId) !== snapshot.attachment ||
           sessionRegistry.getSession(session.sessionId) !== session ||
-          session.pty !== pty
+          session.runtime !== snapshot.runtime ||
+          session.terminal !== terminal
         ) {
           return refuse(
             'SESSION_NOT_FOUND',
@@ -1583,10 +1604,16 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // Enter. Awaited (#795) so it queues onto the same per-session write
         // chain as submitInput() and a failure from a queued write is still
         // caught here.
+        // Raw keystrokes need a terminal (A3a); refused before any latch or write.
+        if (session.terminal === undefined) {
+          log('[PTY] raw write refused: the session has no terminal');
+          send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
+          return;
+        }
         try {
           // A delegated worker's latch is set before the keystroke can reach it (M1).
           humanInput?.noteRaw(session.sessionId);
-          await session.pty.write(content);
+          await session.terminal.write(content);
         } catch (err) {
           log(`[PTY] raw write failed: ${errorToString(err)}`);
           // Tell the sender (#1140 review). It used to be a log line only, so
