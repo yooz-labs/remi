@@ -972,18 +972,25 @@ public final class MachineStore {
     /// The automatic refresh passes `waitForInFlight: false` and skips a machine whose
     /// registration is in flight; an explicit Enable, Retry or Continue waits for it and
     /// then runs, so its `continue` is never dropped or raced.
+    ///
+    /// Returns the token-and-preferences generation (`notificationInputsGeneration`) this request
+    /// registered with, read when it started after any wait, or nil when it did not run.
+    @discardableResult
     public func ensurePushSubscription(for endpoint: MachineEndpoint, continueAfterInactivity: Bool = false,
-                                       waitForInFlight: Bool = false) async {
+                                       waitForInFlight: Bool = false) async -> Int? {
         await subscribe(endpoint, continueAfterInactivity: continueAfterInactivity,
                         waitForInFlight: waitForInFlight, announce: false)
     }
 
+    @discardableResult
     private func subscribe(_ endpoint: MachineEndpoint, continueAfterInactivity: Bool,
-                           waitForInFlight: Bool, announce: Bool, intent: NotificationEnableIntent? = nil) async {
-        guard let intent = intent ?? notificationEnableIntent(for: endpoint) else { return }
+                           waitForInFlight: Bool, announce: Bool, intent: NotificationEnableIntent? = nil) async -> Int? {
+        guard let intent = intent ?? notificationEnableIntent(for: endpoint) else { return nil }
         if waitForInFlight { await waitForNotificationAttempt(host: intent.host) }
         // A Revoke or Forget that ran while this request waited supersedes it.
-        guard notificationEnableIntentHolds(intent, for: endpoint) else { return }
+        guard notificationEnableIntentHolds(intent, for: endpoint) else { return nil }
+        // Read after the wait: inputs that changed while it queued are the ones it carries.
+        let inputs = notificationInputsGeneration
         let fence: @MainActor () -> Bool = { [weak self] in
             self?.notificationEnableIntentHolds(intent, for: endpoint) == true
         }
@@ -994,6 +1001,7 @@ public final class MachineStore {
             await registerRelaySubscription(on: endpoint, continueAfterInactivity: continueAfterInactivity,
                                             announce: announce, enableFence: fence)
         }
+        return inputs
     }
 
     /// A subscription request's machine, pairing and Enable epoch, captured when it is made.

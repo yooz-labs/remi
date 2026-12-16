@@ -702,6 +702,52 @@ struct PairedNotificationTests {
         }
     }
 
+    /// An explicit Enable that queued behind a registration in flight registers with the inputs
+    /// current when it starts. A preference change during the wait does not make that
+    /// registration's real failure stale: it is announced and enters the backoff (CP-FINAL).
+    @MainActor @Test func aQueuedEnableJudgesItsFailureByTheInputsItStartedWith() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28_942)
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            let store = try #require(coordinator.store)
+            store.ownedSuppressConnectionStart = true
+            coordinator.activate()
+            let probe = RelayRegisterProbe()
+            defer { probe.released = true; store.ownedBeforePairedNotificationExchange = nil; coordinator.background() }
+            var attempts = 0
+            store.ownedBeforePairedNotificationExchange = {
+                attempts += 1
+                if attempts == 1 { while !probe.released { try? await Task.sleep(for: .milliseconds(10)) } }
+            }
+            let generation = try #require(store.connectionGenerations[endpoint])
+            let hello = try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited(
+                "hello_ack_profile", ["profile": nil, "sessionId": nil, "capabilities": ["notifications"]]))
+            store.receive(.hello(hello, authorityPublicKey: nil), from: endpoint, generation: generation)
+            #expect(coordinator.installPushToken(Data(repeating: 0xab, count: 32), environment: "sandbox", on: store))
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            let inFlight = Task { await store.ensurePushSubscription(for: endpoint) }
+            try await Self.wait("a registration in flight") { attempts == 1 }
+
+            coordinator.enable(on: endpoint)
+            try await Task.sleep(for: .milliseconds(50))
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(attempts == 1, "The Enable did not queue behind the registration in flight")
+            #expect(store.updateNotificationPreferences(NativeNotificationPreferences(questions: false, turnComplete: true)))
+            probe.released = true
+            _ = await inFlight.value
+            try await Self.wait("the queued Enable to finish") { !coordinator.enabling }
+            #expect(attempts == 2)
+            #expect(store.pairedNotificationState(for: endpoint) == .failed)
+            #expect(coordinator.notice != nil, "The queued registration's own failure was suppressed as stale")
+            #expect(!coordinator.ownedAutomaticAttemptAllowed(for: endpoint), "The failure did not enter the backoff")
+        }
+    }
+
     private static func hostRefusal(_ error: String) -> Data {
         Data("""
         {"type":"notification_host_response","id":"r1","timestamp":"2026-12-16T00:00:00Z",\

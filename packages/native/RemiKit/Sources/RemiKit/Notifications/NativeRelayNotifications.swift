@@ -772,7 +772,7 @@ public final class NativeRelayNotifications {
             self.installPushToken(token, environment: environment, on: current)
             // The token and preferences this Enable registers with. A change while it runs
             // resets the backoff for the new inputs; this attempt's result is then stale.
-            let inputs = current.notificationInputsGeneration
+            var inputs = current.notificationInputsGeneration
             let connected = current.machines.contains { $0.endpoint == endpoint && $0.status == .connected }
             let admission = current.notificationAdmissionEpoch(for: endpoint)
             let reconnecting = endpoint.relayPin != nil && !connected
@@ -783,9 +783,11 @@ public final class NativeRelayNotifications {
             } else {
                 // An explicit Enable waits for an automatic registration in flight
                 // instead of racing it or being dropped.
-                await current.ensurePushSubscription(for: endpoint,
+                // Its inputs are those read when the queued registration started, so a change
+                // while it waited does not make a real failure of that registration stale.
+                if let started = await current.ensurePushSubscription(for: endpoint,
                     continueAfterInactivity: current.pairedNotificationState(for: endpoint) == .renewalRequired,
-                    waitForInFlight: true)
+                    waitForInFlight: true) { inputs = started }
             }
             guard self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else { return }
             let state = current.pairedNotificationState(for: endpoint)
