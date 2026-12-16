@@ -619,7 +619,8 @@ struct PhoneLiveRootView: View {
                 store.dismissOutgoing(groupID: key, messageID: id)
             }
         case .preferences:
-            PhonePreferencesSheet(publicIdentity: store.publicIdentity)
+            PhonePreferencesSheet(publicIdentity: store.publicIdentity, store: store,
+                relayNotifications: relayNotifications)
         case .relayNotification:
             RelayNotificationPanel(store: store, onClose: relayNotifications.closeNotification) { destination in
                 guard store.notificationSessionDestination == destination else { return }

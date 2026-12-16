@@ -110,7 +110,7 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var tokenEnvironment: String?
     @ObservationIgnored private var disabledHosts: Set<String> = []
     @ObservationIgnored private var pendingRevocations: Set<String> = []
-    @ObservationIgnored private var lastRegistrations: [String: Date] = [:]
+    @ObservationIgnored private var retryPolicy = PairedNotificationRetryPolicy()
     @ObservationIgnored private var permissionRevokedHosts: Set<String> = []
     @ObservationIgnored private var lastRevocations: [String: Date] = [:]
     @ObservationIgnored private var lastAPNsRegistration: Date?
@@ -366,7 +366,7 @@ public final class NativeRelayNotifications {
                     clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0",
                     clientId: clientID(), pushStore: pushStore)
                 // A preference cannot install missing or revoked SQLite trust.
-                for endpoint in current.persistableEndpoints where intents.contains(endpoint.id) {
+                for endpoint in current.notificationEligibleEndpoints where intents.contains(endpoint.id) {
                     current.restoreRelayNotificationIntent(on: endpoint)
                 }
                 store = current
@@ -379,7 +379,7 @@ public final class NativeRelayNotifications {
         }
         guard let store, let preferences else { return }
         onForegroundActivate?(store)
-        store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
+        if store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences)) { retryPolicy.resetAll() }
         let alreadyStarted = started
         startForegroundStoreIfNeeded()
         // Mac background entry keeps its menu-bar transports alive, and iOS inside
@@ -649,10 +649,26 @@ public final class NativeRelayNotifications {
         fixtureEntryProbe?("preferences")
         #endif
         guard let preferences else { return }
-        store?.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences))
-        // A connected direct host should receive the new snapshot on the next
-        // bounded refresh rather than waiting for the normal renewal interval.
-        lastRegistrations.removeAll()
+        // A connected host should receive a changed snapshot on the next bounded
+        // refresh rather than waiting for the normal renewal or retry interval. An
+        // unchanged snapshot keeps every host's backoff.
+        if store?.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences)) == true {
+            retryPolicy.resetAll()
+        }
+    }
+
+    /// Call right after the OS grants notification permission (the Preferences
+    /// sheet's Enable). Requests the device token now; the automatic refresh, which
+    /// polls every three seconds, then registers every connected host with it. Backoff
+    /// resets only for a new token (`acceptPushToken`) or for hosts the refresh saw
+    /// without permission.
+    public func notificationAuthorizationGranted() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        #endif
+        guard foreground, store != nil else { return }
+        registerWithAPNs(force: true)
+        if let latestToken { acceptPushToken(latestToken) }
     }
 
     public func hasRelayNotificationIntent(for endpoint: MachineEndpoint) -> Bool {
@@ -677,7 +693,7 @@ public final class NativeRelayNotifications {
         fixtureEntryProbe?("enable")
         #endif
         guard foreground, !enabling, let current = store,
-              current.persistableEndpoints.contains(endpoint) else {
+              current.notificationEligibleEndpoints.contains(endpoint) else {
             notice = "Finish pairing and open Remi before enabling notifications."
             return
         }
@@ -721,23 +737,33 @@ public final class NativeRelayNotifications {
                 }
                 return
             }
-            self.tokenEnvironment = environment
-            current.updateRelayPushToken(token, environment: environment)
-            if endpoint.relayPin != nil {
+            self.installPushToken(token, environment: environment, on: current)
+            let connected = current.machines.contains { $0.endpoint == endpoint && $0.status == .connected }
+            let admission = current.notificationAdmissionEpoch(for: endpoint)
+            let reconnecting = endpoint.relayPin != nil && !connected
+            if reconnecting {
+                // No authenticated socket to register on: the store reconnects and
+                // registers once that socket reaches authenticated `.connected`.
                 await current.enableRelayNotifications(on: endpoint)
             } else {
-                await current.registerPairedNotifications(on: endpoint,
-                    continueAfterInactivity: current.pairedNotificationState(for: endpoint) == .renewalRequired)
+                // An explicit Enable waits for an automatic registration in flight
+                // instead of racing it or being dropped.
+                await current.ensurePushSubscription(for: endpoint,
+                    continueAfterInactivity: current.pairedNotificationState(for: endpoint) == .renewalRequired,
+                    waitForInFlight: true)
             }
             guard self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else { return }
+            let state = current.pairedNotificationState(for: endpoint)
             if let host = current.machines.first(where: { $0.endpoint == endpoint })?.id {
                 self.disabledHosts.remove(host); self.pendingRevocations.remove(host)
-                self.lastRegistrations[host] = Date()
+                self.retryPolicy.record(host: host, state: state, admission: admission, now: Date())
                 self.saveDisabledHosts()
             }
             self.intents.insert(endpoint.id)
             self.saveIntents()
-            self.notice = nil
+            // Keep a failure visible; a registration that completed, or a relay that is
+            // still reconnecting to register, clears it.
+            self.notice = reconnecting ? nil : state.flatMap { state in state.guidance.map { "\(state.title): \($0)" } }
             self.enabling = false
         }
     }
@@ -766,7 +792,7 @@ public final class NativeRelayNotifications {
         Task { [weak self, weak current] in
             guard let self, let current else { return }
             if await current.revokePairedNotifications(on: endpoint) { self.pendingRevocations.remove(host) }
-            self.lastRegistrations[host] = nil
+            self.retryPolicy.reset(host: host)
         }
     }
 
@@ -817,10 +843,20 @@ public final class NativeRelayNotifications {
                   })
             #endif
             guard let environment, self.isCurrent(current, epoch), self.latestToken == token, !Task.isCancelled else { return }
-            current.updateRelayPushToken(token, environment: environment)
-            self.tokenEnvironment = environment
-            self.lastRegistrations.removeAll()
+            self.installPushToken(token, environment: environment, on: current)
         }
+    }
+
+    /// The one token update for both an explicit Enable and the APNs callback. The OS
+    /// repeats an unchanged token on every activation, so only a new token resets the
+    /// hosts' backoff; whichever path installs it first does the reset, and the other
+    /// then sees an unchanged token.
+    @discardableResult
+    func installPushToken(_ token: Data, environment: String, on current: MachineStore) -> Bool {
+        tokenEnvironment = environment
+        guard current.updateRelayPushToken(token, environment: environment) else { return false }
+        retryPolicy.resetAll()
+        return true
     }
 
     public func pushRegistrationFailed() {
@@ -1013,7 +1049,7 @@ public final class NativeRelayNotifications {
     }
     private func isEnableCurrent(_ current: MachineStore, _ epoch: UUID, _ attempt: UUID,
                                  _ endpoint: MachineEndpoint) -> Bool {
-        isCurrent(current, epoch) && enableAttempt == attempt && current.persistableEndpoints.contains(endpoint)
+        isCurrent(current, epoch) && enableAttempt == attempt && current.notificationEligibleEndpoints.contains(endpoint)
     }
     private func cancelEnable() {
         enableAttempt = nil; enablingEndpointID = nil
@@ -1069,16 +1105,18 @@ public final class NativeRelayNotifications {
                 }
                 continue
             }
-            if permissionRevokedHosts.remove(host) != nil { lastRegistrations[host] = nil }
-            guard endpoint.relayPin == nil else { continue }
+            if permissionRevokedHosts.remove(host) != nil { retryPolicy.reset(host: host) }
             guard tokenEnvironment != nil, latestToken != nil else { registerWithAPNs(); continue }
-            let state = current.pairedNotificationState(for: endpoint)
-            if state == .renewalRequired || state == .registering { continue }
-            let interval: TimeInterval = state == .registered ? 15 * 60 : 60
-            if let last = lastRegistrations[host], Date().timeIntervalSince(last) < interval { continue }
-            lastRegistrations[host] = Date()
-            await current.registerPairedNotifications(on: endpoint)
+            let admission = current.notificationAdmissionEpoch(for: endpoint)
+            guard retryPolicy.shouldAttempt(host: host, state: current.pairedNotificationState(for: endpoint),
+                                            admission: admission, now: Date()) else { continue }
+            // Direct and relay routes share this path; a relay route registers on its
+            // active socket and is never torn down here. A machine whose registration
+            // is already in flight is skipped, not raced.
+            await current.ensurePushSubscription(for: endpoint)
             guard foreground, store === current, !Task.isCancelled else { return }
+            retryPolicy.record(host: host, state: current.pairedNotificationState(for: endpoint),
+                               admission: admission, now: Date())
         }
     }
     private func clientID() -> String {
