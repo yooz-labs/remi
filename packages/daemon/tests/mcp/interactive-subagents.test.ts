@@ -41,13 +41,15 @@ const ENTRY = path.resolve(import.meta.dir, '../../src/entry.ts');
 /** A3b: the ACP protocol fixture stands in for agy, pinned by a receipt like a qualified binary. */
 const AGY_FIXTURE = path.resolve(import.meta.dir, '../harness/agy/fixtures/fake-agy-acp.ts');
 
+// The descriptor 3 probe uses `true`, a regular builtin: a redirection error on the special
+// builtin `:` makes dash (Linux `/bin/sh`) exit with status 2 before `argv` is written.
 const FAKE_AGENT = (name: string) => `#!/bin/sh
 d="$FAKE_DIR/${name}-$$"
 mkdir -p "$d"
 for a in "$@"; do printf '%s\\n' "$a"; done > "$d/argv.tmp"
 pwd -P > "$d/cwd"
 env > "$d/env"
-if { : >&3; } 2>/dev/null; then echo open > "$d/fd3"; else echo closed > "$d/fd3"; fi
+if { true >&3; } 2>/dev/null; then echo open > "$d/fd3"; else echo closed > "$d/fd3"; fi
 mv "$d/argv.tmp" "$d/argv"
 stty -echo 2>/dev/null
 while IFS= read -r line; do printf '%s\\n' "$line" >> "$d/stdin"; done
