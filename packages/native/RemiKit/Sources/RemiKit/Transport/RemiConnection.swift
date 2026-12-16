@@ -743,7 +743,7 @@ public actor RemiConnection {
         let attempt = ChatAttempt(origin: origin)
         do {
             let data = try encoder.encode(message)
-            guard data.count <= 16 * 1024 else { return .notInvoked }
+            guard !Task.isCancelled, data.count <= 16 * 1024 else { return .notInvoked }
             // The actor owns the socket and no suspension separates these checks from send.
             try validateChatOrigin(attempt)
             attempt.invoked = true

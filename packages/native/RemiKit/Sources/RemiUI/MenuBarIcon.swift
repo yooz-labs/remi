@@ -133,7 +133,7 @@ extension RemiMenuBarIcon {
 }
 
 /// Standard and increased contrast on light and dark backgrounds at menu-bar size.
-private struct MenuBarIconGallery: View {
+struct MenuBarIconGallery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(["Light", "Dark"], id: \.self) { appearance in

@@ -4,6 +4,7 @@ import Testing
 
 #if canImport(AppKit)
 import AppKit
+import SwiftUI
 
 @Suite struct MenuBarIconTests {
     /// The mask the Mac app ships, read from its asset catalog in the source tree.
@@ -120,6 +121,22 @@ import AppKit
             }
         }
     }
+
+    #if DEBUG
+    @Test(arguments: [1.0, 2.0])
+    @MainActor func iconGalleryRendersHeadlessly(scale: Double) throws {
+        let renderer = ImageRenderer(content: MenuBarIconGallery())
+        renderer.scale = scale
+        let image = try #require(renderer.cgImage)
+        #expect(image.width > Int(100 * scale))
+        if let directory = ProcessInfo.processInfo.environment["REMI_MH2B_PREVIEW_DIR"] {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            let name = "menu-bar-\(Int(scale))x.png"
+            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+        }
+    }
+    #endif
 
     @Test func theEmptyStateHasAnEmptyMiddleAndTheWaitingStateAFilledOne() throws {
         let idle = try alphas(needsYou: false)

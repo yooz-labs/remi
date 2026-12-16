@@ -292,7 +292,7 @@ private final class MacQuestionNotificationMonitor {
             knownQuestions = newValue
             return
         }
-        guard let store else { return }
+        guard let store, newValue != knownQuestions else { return }
         let removed = knownQuestions.subtracting(newValue).compactMap { notificationIDs.removeValue(forKey: $0) }
         MacNotificationCoordinator.remove(ids: removed)
         let added = newValue.subtracting(knownQuestions)

@@ -1932,6 +1932,7 @@ public final class MachineStore {
     }
 
     private func retireProfileConnections(machineIndex index: Int, reason: String) {
+        defer { invalidateLocalConfigIfStale() }
         let machineID = machines[index].id
         machines[index].sessionActivity.removeAll()
         machines[index].helloAck = nil
@@ -1991,7 +1992,6 @@ public final class MachineStore {
 
     private func retireForeground(invalidateAnswers: Bool) {
         let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers).connections
-        selectLocalHubConfig(nil)
         guard !activeConnections.isEmpty else { return }
         Task {
             for connection in activeConnections {
@@ -2034,6 +2034,7 @@ public final class MachineStore {
 
     @discardableResult
     private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        selectLocalHubConfig(nil)
         let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
         recoveryRequestedLifetimes.removeAll()
@@ -2365,7 +2366,10 @@ public final class MachineStore {
 
     @discardableResult public func removeMachine(_ endpoint: MachineEndpoint) -> Bool {
         recoveryCoordinator?.invalidate()
-        defer { if running { recoveryCoordinator?.trigger(newEpisode: true) } }
+        defer {
+            invalidateLocalConfigIfStale()
+            if running { recoveryCoordinator?.trigger(newEpisode: true) }
+        }
         registrationEpoch.replace(); answerEpoch.replace()
         let removedMachine = machines.first { $0.routingRoutes.contains(where: { $0.id == endpoint.id }) }
         if let removedMachine {
@@ -3762,6 +3766,7 @@ public final class MachineStore {
     }
 
     private func retireDisallowedRoutes(machineIndex: Int) {
+        defer { invalidateLocalConfigIfStale() }
         if let lastHealthyRouteID = machines[machineIndex].lastHealthyRouteID,
            !machines[machineIndex].routes.contains(where: {
                $0.id == lastHealthyRouteID && machines[machineIndex].connectionPreference.permits($0)
@@ -3882,6 +3887,7 @@ public final class MachineStore {
     }
 
     private func failClosed(_ endpoint: MachineEndpoint, machineIndex: Int, reason: String) {
+        defer { invalidateLocalConfigIfStale() }
         let machineID = machines[machineIndex].id
         machines[machineIndex].status = .unavailable(reason: reason)
         machines[machineIndex].sessionActivity.removeAll()
@@ -4063,7 +4069,12 @@ public final class MachineStore {
         }
 
         defer {
-            if case .hello = event, endpoint == parent { invalidateLocalConfigIfStale() }
+            if endpoint == parent {
+                switch event {
+                case .hello, .sessions: invalidateLocalConfigIfStale()
+                default: break
+                }
+            }
         }
         switch event {
         case .hubStatus(let status):
