@@ -142,8 +142,8 @@ test('a standing grant push ends its signed body with the exact rule it grants (
   expect(text.reviewOnly).toBeUndefined();
   expect(text.body).toBe('Allow Bash: git status?\nYes, allow git status for this session');
   const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
-  expect(context?.payload.type).toBe('question');
-  const payload = context?.payload as { body: string; category: string; options: unknown[] };
+  const payload = context?.payload;
+  if (payload?.type !== 'question') throw new Error('expected an actionable question payload');
   expect(payload.category).toBe('REMI_YNA');
   expect(payload.body).toBe(text.body);
   expect(
