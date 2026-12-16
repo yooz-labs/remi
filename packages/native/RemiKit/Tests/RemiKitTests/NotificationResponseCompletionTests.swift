@@ -20,24 +20,36 @@ private final class ResponseEvents: @unchecked Sendable {
 @Suite struct NotificationResponseCompletionTests {
     @Test func completionRunsOnMainAfterSuspendedHandling() async {
         let events = ResponseEvents()
-        let finished = await OwnedBlockingWork.runIONoThrow { Self.runProbe(events) }
-        #expect(finished)
-        let result = events.snapshot()
-        #expect(result.map { $0.0 } == ["start", "end", "completion"])
-        let allOnMain = result.allSatisfy { $0.1 }
-        #expect(allOnMain)
-    }
-
-    private static func runProbe(_ events: ResponseEvents) -> Bool {
-        let semaphore = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let gate = ResponseGate()
         NotificationResponseCompletion.perform({
             events.record("start")
-            await Task.yield()
+            started.signal()
+            await gate.wait()
             events.record("end")
         }, completion: {
             events.record("completion")
-            semaphore.signal()
+            completed.signal()
         })
-        return semaphore.wait(timeout: .now() + 3) == .success
+        let didStart = await OwnedBlockingWork.runIONoThrow { started.wait(timeout: .now() + 30) == .success }
+        #expect(didStart)
+        #expect(events.snapshot().map { $0.0 } == ["start"])
+        await gate.release()
+        let finished = await OwnedBlockingWork.runIONoThrow { completed.wait(timeout: .now() + 30) == .success }
+        #expect(finished)
+        let result = events.snapshot()
+        #expect(result.map { $0.0 } == ["start", "end", "completion"])
+        #expect(result.allSatisfy { $0.1 })
     }
+}
+
+private actor ResponseGate {
+    private var released = false
+    private var pending: CheckedContinuation<Void, Never>?
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { pending = $0 }
+    }
+    func release() { released = true; pending?.resume(); pending = nil }
 }
