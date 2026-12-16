@@ -257,7 +257,11 @@ test('an agy ACP session offers its composer to a direct client and never over t
 }, 60000);
 
 test('relayChatView reports false only for an agy session that has a chat writer', () => {
-  expect(relayChatView({ harness: 'agy', acceptsTypedChat: true })).toEqual({
+  const acp: { harness: string; acceptsTypedChat?: boolean } = {
+    harness: 'agy',
+    acceptsTypedChat: true,
+  };
+  expect(relayChatView(acp)).toEqual({
     harness: 'agy',
     acceptsTypedChat: false,
   });
