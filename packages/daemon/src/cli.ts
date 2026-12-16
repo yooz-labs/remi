@@ -585,7 +585,10 @@ const cliBindHost = parsedArgs.bindHost;
  * a port bind-probe may be run against (#880). Declared here, next to the flag
  * it comes from, because the first probe happens during port auto-selection far
  * above where the auth block used to compute it; a probe against a different
- * host reports "free" for a port the real bind then fails on. See port-utils.ts.
+ * host reports "free" for a port the real bind then fails on. On darwin the
+ * probe for `127.0.0.1` or `0.0.0.0` also checks the other address of that pair,
+ * so a loopback session cannot shadow a wildcard listener of another remi home
+ * (#1854). A probe is advisory; the real bind is the final check. See port-utils.ts.
  */
 const bindHost = cliBindHost ?? remiConfig.daemon.bind;
 const cliRemoveFingerprint = parsedArgs.removeFingerprint;
