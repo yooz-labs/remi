@@ -2072,7 +2072,7 @@ export type HubAutostartState = 'installed' | 'none';
  * app itself) receive it but are never counted. Pre-#650 clients drop it via
  * isValidMessage.
  */
-export interface HubStatusMessage {
+export interface HubStatusMessage<Level1 extends string = string> {
   readonly type: 'hub_status';
   readonly id: UUID;
   readonly timestamp: Timestamp;
@@ -2107,7 +2107,7 @@ export interface HubStatusMessage {
    * hub listed `keep_awake_status` for: a signed device on an actual loopback, direct, public
    * listener. Every other peer keeps the shape above. Absent means unknown.
    */
-  readonly keepAwake?: HubKeepAwakeStatus;
+  readonly keepAwake?: HubKeepAwakeStatus<Level1>;
 }
 
 /** A recent project directory aggregated from session history */
@@ -3827,7 +3827,7 @@ export function createHubStatus(counts: {
   questions?: readonly HubPendingQuestion[];
   autostart?: HubAutostartState;
   keepAwake?: HubKeepAwakeStatus;
-}): HubStatusMessage {
+}): HubStatusMessage<KeepAwakeLevel1State> {
   return {
     type: 'hub_status',
     id: generateId(),
@@ -3958,13 +3958,13 @@ export const CONFIG_WIRE_LIMITS = {
   textCodePoints: 400,
 } as const;
 
-/** Why a read could not be answered. Open: a client treats an unknown code as a refusal. */
+/** Reasons this hub may give for refusing a read. */
 export type ConfigReadErrorCode =
   | 'CONFIG_NOT_PERMITTED'
   | 'CONFIG_UNSUPPORTED'
   | 'CONFIG_READ_FAILED';
 
-/** Why a write was refused or failed. Open: a client treats an unknown code as a failure. */
+/** Reasons this hub may give for refusing a write. */
 export type ConfigWriteErrorCode =
   | 'CONFIG_NOT_PERMITTED'
   | 'CONFIG_UNSUPPORTED'
@@ -4010,11 +4010,11 @@ export interface ConfigProblem<Code extends string> {
   readonly key?: string;
 }
 
-export interface ConfigFileState {
+export interface ConfigFileState<Code extends string = ConfigFileErrorCode> {
   readonly exists: boolean;
   /** Whether the file loads with the hub's own loader (an absent file is valid). */
   readonly valid: boolean;
-  readonly error?: ConfigProblem<ConfigFileErrorCode>;
+  readonly error?: ConfigProblem<Code>;
 }
 
 /**
@@ -4069,9 +4069,9 @@ interface ConfigResponseEnvelope<T extends string> {
   readonly requestId: UUID;
 }
 
-export interface ConfigReadSuccess {
+export interface ConfigReadSuccess<FileCode extends string = ConfigFileErrorCode> {
   readonly ok: true;
-  readonly file: ConfigFileState;
+  readonly file: ConfigFileState<FileCode>;
   /**
    * An opaque digest of the file's exact bytes, keyed per hub process; an absent file has its own
    * value. A write names the revision it was made from.
@@ -4084,13 +4084,17 @@ export interface ConfigReadSuccess {
   readonly canWrite: boolean;
 }
 
-export interface ConfigReadFailure {
+export interface ConfigReadFailure<Code extends string = ConfigReadErrorCode> {
   readonly ok: false;
-  readonly error: ConfigProblem<ConfigReadErrorCode>;
+  readonly error: ConfigProblem<Code>;
 }
 
-export type ConfigReadResponseMessage = ConfigResponseEnvelope<'config_read_response'> &
-  (ConfigReadSuccess | ConfigReadFailure);
+/** Decoded responses preserve codes from newer hubs. */
+export type ConfigReadResponseMessage<
+  Code extends string = string,
+  FileCode extends string = string,
+> = ConfigResponseEnvelope<'config_read_response'> &
+  (ConfigReadSuccess<FileCode> | ConfigReadFailure<Code>);
 
 /** One operation of a write: set `key` to `value`, or remove its assignment (`reset: true`). */
 export type ConfigChange =
@@ -4126,13 +4130,13 @@ export interface ConfigWriteSuccess {
   readonly changes: readonly ConfigAppliedChange[];
 }
 
-export interface ConfigWriteFailure {
+export interface ConfigWriteFailure<Code extends string = ConfigWriteErrorCode> {
   readonly ok: false;
-  readonly errors: readonly ConfigProblem<ConfigWriteErrorCode>[];
+  readonly errors: readonly ConfigProblem<Code>[];
 }
 
-export type ConfigWriteResponseMessage = ConfigResponseEnvelope<'config_write_response'> &
-  (ConfigWriteSuccess | ConfigWriteFailure);
+export type ConfigWriteResponseMessage<Code extends string = string> =
+  ConfigResponseEnvelope<'config_write_response'> & (ConfigWriteSuccess | ConfigWriteFailure<Code>);
 
 /** Level 1 keep-awake on this Mac, as observed by its hub (`hub_status.keepAwake.level1`). */
 export type KeepAwakeLevel1State = 'holding' | 'idle' | 'off' | 'unknown' | 'unsupported';
@@ -4141,9 +4145,9 @@ export type KeepAwakeLevel1State = 'holding' | 'idle' | 'off' | 'unknown' | 'uns
  * `hub_status.keepAwake` (#1805 MH4), sent only to the hub's local, signed, settings-eligible
  * route. Codes and counts only: no process, session or path.
  */
-export interface HubKeepAwakeStatus {
+export interface HubKeepAwakeStatus<Level1 extends string = KeepAwakeLevel1State> {
   /** Open on the wire: a client treats a value it does not know as `unknown`. */
-  readonly level1: KeepAwakeLevel1State;
+  readonly level1: Level1;
   /** Sessions holding now, present only when the count is known. */
   readonly level1Sessions?: number;
 }
@@ -4312,7 +4316,7 @@ export function isValidConfigResponse(
 }
 
 /** Tolerant check of `hub_status.keepAwake`; an unknown `level1` string is kept for the client. */
-export function isValidHubKeepAwake(value: unknown): value is HubKeepAwakeStatus {
+export function isValidHubKeepAwake(value: unknown): value is HubKeepAwakeStatus<string> {
   return (
     isPlainRecord(value) &&
     typeof value['level1'] === 'string' &&
@@ -4370,14 +4374,14 @@ export function createConfigWriteRequest(
 export function createConfigReadResponse(
   requestId: UUID,
   result: ConfigReadSuccess | ConfigReadFailure,
-): ConfigReadResponseMessage {
+): ConfigReadResponseMessage<ConfigReadErrorCode, ConfigFileErrorCode> {
   return { type: 'config_read_response', id: generateId(), timestamp: now(), requestId, ...result };
 }
 
 export function createConfigWriteResponse(
   requestId: UUID,
   result: ConfigWriteSuccess | ConfigWriteFailure,
-): ConfigWriteResponseMessage {
+): ConfigWriteResponseMessage<ConfigWriteErrorCode> {
   return {
     type: 'config_write_response',
     id: generateId(),

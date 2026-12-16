@@ -3,7 +3,7 @@
  * `hub_status.keepAwake` decode tolerantly, and the golden fixtures are what the factories build.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, expectTypeOf, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -139,7 +139,33 @@ describe('config responses decode tolerantly', () => {
     expect(isValidConfigResponse(newer)).toBe(true);
     const error = JSON.parse(fixture('config_write_response_error')) as Record<string, unknown>;
     const unknownCode = { ...error, errors: [{ code: 'CONFIG_SOMETHING_NEW', message: 'later' }] };
-    expect(deserialize(JSON.stringify(unknownCode))).not.toBeNull();
+    const write = deserialize(JSON.stringify(unknownCode));
+    if (write?.type !== 'config_write_response' || write.ok) throw new Error('expected refusal');
+    expect(write.errors[0]?.code).toBe('CONFIG_SOMETHING_NEW');
+    expectTypeOf<(typeof write.errors)[number]['code']>().toEqualTypeOf<string>();
+
+    const refusedRead = { ...read, ok: false, error: unknownCode.errors[0] };
+    const refusal = deserialize(JSON.stringify(refusedRead));
+    if (refusal?.type !== 'config_read_response' || refusal.ok) throw new Error('expected refusal');
+    expect(refusal.error.code).toBe('CONFIG_SOMETHING_NEW');
+    expectTypeOf(refusal.error.code).toEqualTypeOf<string>();
+
+    const file = { exists: true, valid: false, error: unknownCode.errors[0] };
+    const invalid = deserialize(JSON.stringify({ ...read, file }));
+    if (invalid?.type !== 'config_read_response' || !invalid.ok) throw new Error('expected read');
+    expect(invalid.file.error?.code).toBe('CONFIG_SOMETHING_NEW');
+    expectTypeOf(invalid.file.error?.code).toEqualTypeOf<string | undefined>();
+  });
+
+  test('the invalid-file fixture includes the setting named by its diagnostic', () => {
+    const invalid = deserialize(fixture('config_read_response_invalid_file'));
+    if (invalid?.type !== 'config_read_response' || !invalid.ok) throw new Error('expected read');
+    expect(invalid.file.error?.key).toBe('awake.ttl_minutes');
+    expect(invalid.settings.find((s) => s.key === invalid.file.error?.key)).toMatchObject({
+      setInFile: true,
+      invalidInFile: true,
+      writable: false,
+    });
   });
 
   test('a response missing a required field, or with oversized text, is dropped', () => {
@@ -180,7 +206,12 @@ describe('hub_status.keepAwake', () => {
       sessions: 0,
       hubVersion: '1',
     });
-    expect(isValidMessage({ ...base, keepAwake: { level1: 'lid-closed-later' } })).toBe(true);
+    const newer = deserialize(
+      JSON.stringify({ ...base, keepAwake: { level1: 'lid-closed-later' } }),
+    );
+    if (newer?.type !== 'hub_status') throw new Error('expected hub status');
+    expect(newer.keepAwake?.level1).toBe('lid-closed-later');
+    expectTypeOf(newer.keepAwake?.level1).toEqualTypeOf<string | undefined>();
     for (const keepAwake of [
       { level1: 'holding', level1Sessions: -1 },
       { level1: 'holding', level1Sessions: 1.5 },

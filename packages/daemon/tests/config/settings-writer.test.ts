@@ -91,6 +91,11 @@ describe('read model', () => {
     expect(read(true).settings.every((s) => s.writable)).toBe(true);
     put('[awake]\nttl_minutes = 999\n');
     expect(read(true).settings.every((s) => !s.writable)).toBe(true);
+    expect(setting('awake.ttl_minutes')).toMatchObject({
+      setInFile: true,
+      invalidInFile: true,
+      writable: false,
+    });
   });
 
   test('configured values, setInFile and modified', () => {
@@ -154,6 +159,30 @@ describe('read model', () => {
     expect(model.unknownKeys).toEqual([]);
     expect(JSON.stringify(model)).not.toContain(directory);
   });
+
+  test.each(['invalid UTF-8', 'directory'])(
+    '%s config.toml is refused on read and write',
+    (kind) => {
+      if (kind === 'invalid UTF-8') fs.writeFileSync(configPath, Buffer.from([0xff]));
+      else fs.mkdirSync(configPath);
+      const model = read();
+      expect(model.file).toMatchObject({
+        exists: true,
+        valid: false,
+        error: { code: 'CONFIG_UNSUPPORTED_FILE' },
+      });
+      const changes = [{ key: 'awake.ttl_minutes', value: 30 }];
+      for (const dryRun of [false, true]) {
+        expect(codes(write(changes, { revision: model.revision, dryRun }))).toEqual([
+          { code: 'CONFIG_UNSUPPORTED_FORM', key: undefined },
+        ]);
+      }
+      if (kind === 'invalid UTF-8')
+        expect(fs.readFileSync(configPath)).toEqual(Buffer.from([0xff]));
+      else expect(fs.readdirSync(configPath)).toEqual([]);
+      expect(leftovers()).toEqual([]);
+    },
+  );
 
   test('unknown [display] keys: safe names only, never values, at most sixteen', () => {
     const extra = Array.from({ length: 20 }, (_, i) => `extra_${i} = "${SENTINEL}"`).join('\n');
@@ -227,6 +256,36 @@ describe('dry run, no-op and creation', () => {
     expect(codes(write([{ key: 'awake.ttl_minutes', value: 121 }], { dryRun: true }))).toEqual([
       { code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' },
     ]);
+  });
+
+  test('a dry run on a stale revision refuses with no file effect', () => {
+    put('[awake]\nttl_minutes = 25\n');
+    const revision = read().revision;
+    const current = '[awake]\nttl_minutes = 30\n';
+    put(current);
+    const mtime = fs.statSync(configPath).mtimeMs;
+    expect(
+      codes(write([{ key: 'awake.ttl_minutes', value: 40 }], { revision, dryRun: true })),
+    ).toEqual([{ code: 'CONFIG_CONFLICT', key: undefined }]);
+    expect(bytes()).toBe(current);
+    expect(fs.statSync(configPath).mtimeMs).toBe(mtime);
+  });
+
+  test('setting an equivalent parsed value preserves bytes, revision and mtime', () => {
+    const original = '[display]\nmax_bullet_length = 1_000 # keep\n';
+    put(original);
+    const revision = read().revision;
+    const mtime = fs.statSync(configPath).mtimeMs;
+    expect(write([{ key: 'display.max_bullet_length', value: 1000 }], { revision })).toMatchObject({
+      ok: true,
+      committed: false,
+      revision,
+      audit: [],
+    });
+    expect(bytes()).toBe(original);
+    expect(read().revision).toBe(revision);
+    expect(fs.statSync(configPath).mtimeMs).toBe(mtime);
+    expect(leftovers()).toEqual([]);
   });
 
   test('a dry run on a missing file leaves it absent and never asks for authority', () => {
@@ -362,6 +421,18 @@ describe('byte identity', () => {
     );
   });
 
+  test('editing display.max_bullet_length preserves unrelated display subtables byte for byte', () => {
+    const subtable = '[display.experimental] # mine\r\n  value = "untouched"\r\n\r\n';
+    const original = `${subtable}[display]\r\nmax_bullet_length = 200 # keep\r\n`;
+    put(original);
+    expect(write([{ key: 'display.max_bullet_length', value: 1000 }]).ok).toBe(true);
+    expect(bytes()).toBe(original.replace('200', '1000'));
+    put(subtable);
+    expect(write([{ key: 'display.max_bullet_length', value: 1000 }]).ok).toBe(true);
+    expect(bytes().startsWith(subtable)).toBe(true);
+    expect(loaded().display.max_bullet_length).toBe(1000);
+  });
+
   const corpus: Record<string, string> = {
     template: generateDefaultConfig(),
     'hand-edited': [
@@ -398,15 +469,22 @@ describe('byte identity', () => {
         expect(write([{ key: settingKey, value }]).ok).toBe(true);
         const afterSet = bytes();
         const setLines = afterSet.split(/(?<=\n)/);
-        // Every original line appears in order, at most one edited and at most one added.
         const assignment = new RegExp(`^[ \\t]*${definition.name}[ \\t]*=`);
         const kept = setLines.filter((l) => !assignment.test(l));
         const original = before.filter((l) => !assignment.test(l));
-        const stripEol = (lines: string[]) => lines.map((l) => l.replace(/\r?\n$/, ''));
-        expect(stripEol(kept).filter((l) => l !== '' && l !== `[${definition.table}]`)).toEqual(
-          stripEol(original).filter((l) => l !== '' && l !== `[${definition.table}]`),
-        );
+        if (before.some((line) => line.startsWith(`[${definition.table}]`))) {
+          expect(kept).toEqual(original);
+        } else {
+          // The new table needs its own header and a separator from the old text.
+          expect(kept.join('')).toBe(
+            `${text}${text.endsWith('\n') ? '\n' : '\n\n'}[${definition.table}]\n`,
+          );
+        }
         expect(setLines.filter((l) => assignment.test(l))).toHaveLength(1);
+        if (name === 'hand-edited' && settingKey === 'awake.ttl_minutes')
+          expect(setLines.find((line) => assignment.test(line))).toBe(
+            '  ttl_minutes   =   4   # spaced\n',
+          );
         const loadedSet = parseConfigText(afterSet, 'config.toml').config as unknown as Record<
           string,
           Record<string, unknown>
@@ -446,7 +524,7 @@ describe('forms the editor refuses', () => {
     'root dotted key': 'awake.ttl_minutes = 20\n',
     'inline table': 'awake = { ttl_minutes = 20 }\n',
     'quoted key in the table': '[awake]\n"ttl_minutes" = 20\n',
-    subtable: '[display]\nmax_bullet_length = 1\n[display.sub]\nx = 1\n',
+    'subtable at the target key': '[display.max_bullet_length]\nx = 1\n',
     'quoted header': '["awake"]\nlevel1 = true\n',
     'multi-line value': '[display]\nmax_bullet_length = [\n  1,\n]\n',
   };
@@ -482,6 +560,18 @@ describe('forms the editor refuses', () => {
 });
 
 describe('concurrency and authority', () => {
+  test('a busy lock refuses the write and leaves the lock owner’s file intact', () => {
+    const original = '[awake]\nttl_minutes = 25\n';
+    put(original);
+    const lock = `${configPath}.lock`;
+    fs.writeFileSync(lock, 'existing edit', { mode: 0o600 });
+    expect(codes(write([{ key: 'awake.ttl_minutes', value: 30 }]))).toEqual([
+      { code: 'CONFIG_WRITE_FAILED', key: undefined },
+    ]);
+    expect(bytes()).toBe(original);
+    expect(fs.readFileSync(lock, 'utf8')).toBe('existing edit');
+  });
+
   test('two writers from one read: the first wins, the second is a conflict', () => {
     put('[awake]\nttl_minutes = 25\n');
     const revision = read().revision;

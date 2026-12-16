@@ -478,6 +478,13 @@ const FIXED_CONFIG_SETTINGS: ConfigSetting[] = [
   },
 ];
 
+const invalidFileSetting = (setting: ConfigSetting): ConfigSetting => ({
+  ...setting,
+  value: setting.default,
+  modified: false,
+  writable: false,
+});
+
 const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
   notification_host_request: () => createNotificationHostRequest('enable'),
   notification_host_response: () =>
@@ -933,12 +940,30 @@ const variants: Record<
           },
         },
         revision: CONFIG_REVISION,
-        settings: FIXED_CONFIG_SETTINGS.map((setting) => ({
-          ...setting,
-          value: setting.default,
-          modified: false,
-          writable: false,
-        })),
+        settings: [
+          ...FIXED_CONFIG_SETTINGS.slice(0, 2).map(invalidFileSetting),
+          {
+            key: 'awake.ttl_minutes',
+            title: 'Holder lifetime',
+            description: 'The longest each caffeinate holder runs before it is renewed.',
+            group: 'Keep awake',
+            order: 5,
+            type: 'integer',
+            default: 20,
+            min: 1,
+            max: 120,
+            unit: 'minutes',
+            appliesAt: 'new-session',
+            access: 'app',
+            platform: 'macos',
+            value: 20,
+            setInFile: true,
+            invalidInFile: true,
+            modified: false,
+            writable: false,
+          },
+          ...FIXED_CONFIG_SETTINGS.slice(2).map(invalidFileSetting),
+        ],
         unknownKeys: [],
         canWrite: false,
       }),

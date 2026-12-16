@@ -51,6 +51,26 @@
       "writable": false
     },
     {
+      "key": "awake.ttl_minutes",
+      "title": "Holder lifetime",
+      "description": "The longest each caffeinate holder runs before it is renewed.",
+      "group": "Keep awake",
+      "order": 5,
+      "type": "integer",
+      "default": 20,
+      "min": 1,
+      "max": 120,
+      "unit": "minutes",
+      "appliesAt": "new-session",
+      "access": "app",
+      "platform": "macos",
+      "value": 20,
+      "setInFile": true,
+      "invalidInFile": true,
+      "modified": false,
+      "writable": false
+    },
+    {
       "key": "display.max_bullet_length",
       "title": "Bullet length",
       "description": "The most characters of an agent message shown before it is shortened. 0 shows every message in full.",

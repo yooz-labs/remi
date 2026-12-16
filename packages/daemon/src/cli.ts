@@ -4026,7 +4026,9 @@ const hubClientTracker: HubClientTracker | null = serveMode
               level1 = null;
             }
             return summarizeLevel1(
-              liveSessionsRegistry.listLive().map((entry) => readAwakeHold(entry, now)),
+              liveSessionsRegistry
+                .listLive({ includeAwakeOnly: true })
+                .map((entry) => readAwakeHold(entry, now)),
               process.platform,
               level1,
             );
@@ -5736,21 +5738,20 @@ if (cliDaemonMode) {
     }
   }
 
-  // Register in live-sessions AFTER hook server starts so hookPort has real value
+  // Publish the local wrapper's hold even when there is no endpoint to discover.
+  liveSessionsRegistry.register({
+    sessionId,
+    pid: process.pid,
+    wsPort: wsStarted ? PORT : 0,
+    hookPort: HOOK_PORT,
+    projectPath: workingDirectory,
+    name: path.basename(workingDirectory),
+    startedAt: new Date().toISOString(),
+    version: REMI_VERSION,
+    ...liveEntryHarness(),
+    ...awakeHoldEntry(sessionId),
+  });
   if (wsStarted) {
-    liveSessionsRegistry.register({
-      sessionId,
-      pid: process.pid,
-      wsPort: PORT,
-      hookPort: HOOK_PORT,
-      projectPath: workingDirectory,
-      name: path.basename(workingDirectory),
-      startedAt: new Date().toISOString(),
-      version: REMI_VERSION,
-      ...liveEntryHarness(),
-      ...awakeHoldEntry(sessionId),
-    });
-
     // Notify attached clients when a new dist/remi build replaces this binary
     // on disk so they know to restart their session (#287).
     startBinaryUpdateWatcher();

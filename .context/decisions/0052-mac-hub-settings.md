@@ -26,7 +26,8 @@ The generated template writes the `[awake]` and `[display]` tables from the regi
 
 `config_read_request` / `config_read_response` and `config_write_request` / `config_write_response`, under the capability `config`; `hub_status.keepAwake` under `keep_awake_status`.
 Requests are decoded strictly (exact members, no duplicate names, bounded frame, a 43-character revision, one to sixteen operations of `{key, value}` or `{key, reset: true}`); responses and `keepAwake` are decoded tolerantly so a newer hub's fields and codes reach an older client as unknown.
-A read returns file validity, a revision, each setting with its default, value, `setInFile`, `modified`, `appliesAt`, `writable`, `overriddenBy: environment` when `REMI_MAX_BULLET_LENGTH` is set in the hub's environment (never its value), the names of unknown `[display]` keys that are plain identifiers (never their values), and `canWrite`.
+A read returns file validity, a revision, each setting with its default, value, `setInFile`, `modified`, `appliesAt` and `writable`, the names of unknown `[display]` keys that are plain identifiers (never their values), and `canWrite`.
+The display setting reports `overriddenBy: environment` only when the loader accepts `REMI_MAX_BULLET_LENGTH` (nonempty and parses as nonnegative using base-10 `parseInt`). The environment value stays private.
 The revision is an HMAC of the exact bytes under a key made fresh by each hub process, with a distinct value for an absent file.
 Errors are typed codes with fixed text, naming at most a registry key.
 Never on the wire: a path, raw TOML, a loader message, another table or its name, a credential or profile value, a restart command or any restart semantics.
@@ -49,7 +50,8 @@ A write goes through the profile transaction (`editConfigFile`) in a new strict 
 Strict mode refuses a symlink, a file that is not regular, owned by another user or not UTF-8, reads under the lock, checks the request's revision against the bytes read there, and immediately before the rename reads the file again and refuses if its identity or bytes changed.
 A file that was absent is created with a no-clobber link at mode 0600; one that appeared meanwhile is never replaced.
 The candidate is built by a table-scoped line editor that changes one assignment line per key (keeping its spacing and inline comment), inserts after the commented default or the table's last statement, appends the table when it is missing, and for a reset removes only the assignment line, keeping the comments around it.
-It refuses (`CONFIG_UNSUPPORTED_FORM`) rather than rewrites a dotted root key, an inline table, a quoted, spaced or repeated header, a subtable, a quoted or dotted key in the table, a repeated or multi-line assignment.
+It refuses unsupported forms that affect the target, including dotted root or inline table definitions, quoted, spaced or repeated table headers, a subtable rooted at the setting itself, and quoted, dotted, repeated or multi-line assignments of that setting.
+Unrelated subtables retain their exact bytes.
 The whole candidate must load through `parseConfigText`, each touched value must pass the registry's check, and the parsed candidate must equal the current file everywhere except the touched keys; otherwise nothing is written.
 All operations of a request commit together or none do; a dry run, a reset without an assignment and a set to the value already there write nothing, and a missing file stays missing.
 The file effect runs inside the authorized-keys lock after checking that the original connection is still the same open connection and that the device's grant generation and settings generation are those the request started with, so a write queued behind a revoke or a re-grant is refused.
@@ -66,8 +68,10 @@ If the audit cannot be written after the commit, the write is still reported as 
 ### 6. The level 1 observation
 
 Each session daemon and wrapper session publishes `awakeHold: {state, observedAt}` in its own live-sessions entry, from `AwakeSession.isHolding`: seeded at registration, rewritten on holder start, loss, retry and release, refreshed every 10 seconds while holding, and removed when the session's keep-awake ends.
+A wrapper that cannot start its WebSocket listener still publishes through the same registry directory using an observation-only file that session discovery skips.
 A process where level 1 does not apply publishes `off` or `unsupported`; the hub publishes nothing.
-The hub reads the entries of live processes only; a holding observation older than 30 seconds (or stamped in the future) is `unknown`, as is a missing or malformed one, so a stopped, wedged or old daemon cannot keep claiming a hold.
+The hub reads the entries of live processes only. A holding observation older than 30 seconds or more than 5 seconds ahead of the reader's clock is `unknown`.
+Missing or malformed observations are also `unknown`, so a stopped, wedged or old daemon cannot keep claiming a hold.
 `hub_status.keepAwake` is `{level1: holding | idle | off | unknown | unsupported, level1Sessions?}`, with the count only when every live session's state is known.
 With no live sessions, the file's current `[awake] level1` says `idle` or `off`; configuration and agent activity never establish a hold.
 Only connections the hub listed `keep_awake_status` for get the field, checked again before each send; every other peer keeps the old `hub_status` shape.

@@ -17,6 +17,7 @@
  * another table.
  */
 
+import { isIPv4 } from 'node:net';
 import type {
   ConfigReadRequestMessage,
   ConfigWriteRequestMessage,
@@ -43,33 +44,40 @@ export function isActualLoopbackPeer(address: string | null): boolean {
   const lower = address.toLowerCase();
   if (lower === '::1' || lower === '0:0:0:0:0:0:0:1') return true;
   const v4 = lower.startsWith('::ffff:') ? lower.slice(7) : lower;
-  const parts = v4.split('.');
-  return (
-    parts.length === 4 &&
-    parts[0] === '127' &&
-    parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
-  );
+  return v4.startsWith('127.') && isIPv4(v4);
 }
+
+type SettingsConnection = Pick<
+  Connection,
+  | 'isConnected'
+  | 'connectionMode'
+  | 'connectionListenerTransport'
+  | 'structuredChatProxyAuthority'
+  | 'connectionPeerAddress'
+  | 'connectionClientPublicKey'
+  | 'connectionClientFingerprint'
+>;
 
 /** The device identity of a structurally qualifying connection, before any grant is read. */
 export interface SettingsRoute {
-  readonly connection: Connection;
+  readonly connection: SettingsConnection;
   readonly publicKey: string;
   readonly fingerprint: string;
 }
 
 /** The structural half of the route check (no lock taken); see the module comment. */
 export function settingsRoute(
-  connection: Connection | undefined,
+  connection: SettingsConnection | undefined,
   hub: { readonly serveMode: boolean; readonly authEnabled: boolean },
 ): SettingsRoute | null {
   if (!hub.serveMode || !hub.authEnabled || !connection) return null;
   const publicKey = connection.connectionClientPublicKey;
   const fingerprint = connection.connectionClientFingerprint;
+  const listener = connection.connectionListenerTransport;
   if (
     !connection.isConnected ||
     connection.connectionMode === 'query' ||
-    connection.connectionListenerTransport === 'private-control' ||
+    (listener !== 'public-plain' && listener !== 'public-tls') ||
     connection.structuredChatProxyAuthority !== null ||
     !isActualLoopbackPeer(connection.connectionPeerAddress) ||
     !publicKey ||
@@ -83,7 +91,7 @@ export interface ConfigEventsDeps {
   readonly serveMode: boolean;
   readonly authEnabled: boolean;
   /** The direct `Connection` behind an id; undefined for relay and other virtual connections. */
-  readonly connectionFor: (connectionId: UUID) => Connection | undefined;
+  readonly connectionFor: (connectionId: UUID) => SettingsConnection | undefined;
   readonly identityStore: Pick<IdentityStore, 'withSettingsAuthority'>;
   readonly configPath: () => string;
   readonly remiDirectory: () => string;

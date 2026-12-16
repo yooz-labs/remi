@@ -28,11 +28,18 @@ import {
   unlockIdentity,
 } from '@remi/shared';
 import { CAPABILITY_HEADER } from '../../src/auth/capability-token.ts';
-import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { IdentityStore, type SettingsAuthority } from '../../src/auth/identity-store.ts';
+import {
+  createConfigEventHandlers,
+  isActualLoopbackPeer,
+  settingsRoute,
+} from '../../src/cli/handlers/config-events.ts';
 import { DEFAULT_CONFIG } from '../../src/config/config.ts';
+import { SETTINGS_AUDIT_FILE } from '../../src/config/settings-audit.ts';
+import { newRevisionKey, readSettings } from '../../src/config/settings-writer.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
-import { installFakeAgents } from '../helpers/fake-agent-clis.ts';
-import { reserveRange } from '../session/port-test-helpers.ts';
+import { installFakeAgents, recordedArgv } from '../helpers/fake-agent-clis.ts';
+import { occupyEphemeral, reserveRange } from '../session/port-test-helpers.ts';
 import { CLI_TS, makeIsolatedDirs, pollUntil } from './hub-test-utils.ts';
 
 const SENTINEL = 'sentinel-not-a-token';
@@ -47,6 +54,189 @@ afterAll(async () => {
     await proc.exited;
   }
   for (const home of homes) fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('isActualLoopbackPeer recognizes IP loopback addresses reported by the listener', () => {
+  for (const ip of ['127.0.0.1', '127.53.0.255', '::1', '0:0:0:0:0:0:0:1', '::FFFF:127.0.0.2']) {
+    expect(isActualLoopbackPeer(ip), ip).toBe(true);
+  }
+  for (const ip of [
+    null,
+    'localhost',
+    '192.168.1.1',
+    '::2',
+    '::ffff:192.168.1.1',
+    '127.1',
+    '127.0.0.256',
+    '127.00.0.1',
+    '::ffff:127.0.-1.1',
+  ]) {
+    expect(isActualLoopbackPeer(ip), String(ip)).toBe(false);
+  }
+});
+
+type RouteConnection = NonNullable<Parameters<typeof settingsRoute>[0]>;
+const directPeer = {
+  isConnected: true,
+  connectionMode: undefined,
+  connectionListenerTransport: 'public-plain',
+  connectionPeerAddress: '127.0.0.1',
+  connectionClientPublicKey: 'device-public-key',
+  connectionClientFingerprint: '0123456789abcdef',
+  structuredChatProxyAuthority: null,
+} satisfies RouteConnection;
+
+test('settingsRoute requires a signed direct loopback connection on a public hub listener', () => {
+  const hub = { serveMode: true, authEnabled: true };
+  for (const listener of ['public-plain', 'public-tls'] as const) {
+    const connection = { ...directPeer, connectionListenerTransport: listener };
+    expect(settingsRoute(connection, hub)).toEqual({
+      connection,
+      publicKey: directPeer.connectionClientPublicKey,
+      fingerprint: directPeer.connectionClientFingerprint,
+    });
+  }
+  const proxy = {
+    publicKey: directPeer.connectionClientPublicKey,
+    fingerprint: directPeer.connectionClientFingerprint,
+    authorizationEpoch: 'proxy-device-generation',
+    enrollmentEpoch: 'proxy-enrollment-generation',
+  };
+  for (const denied of [
+    undefined, // relay has no direct Connection
+    { ...directPeer, connectionListenerTransport: 'private-control' as const },
+    { ...directPeer, structuredChatProxyAuthority: proxy },
+    { ...directPeer, connectionPeerAddress: '192.168.1.1' },
+    { ...directPeer, connectionMode: 'query' as const },
+    { ...directPeer, connectionClientPublicKey: null },
+    { ...directPeer, connectionClientFingerprint: null },
+    { ...directPeer, isConnected: false },
+  ]) {
+    expect(settingsRoute(denied, hub)).toBeNull();
+  }
+  expect(settingsRoute(directPeer, { ...hub, serveMode: false })).toBeNull();
+  expect(settingsRoute(directPeer, { ...hub, authEnabled: false })).toBeNull();
+});
+
+function makeWriteHandler(
+  beforeEffect?: (
+    connection: RouteConnection,
+    authority: SettingsAuthority,
+  ) => { connection: RouteConnection; authority: SettingsAuthority },
+) {
+  const { home, work } = makeIsolatedDirs();
+  homes.push(home, work);
+  const configPath = path.join(home, 'config.toml');
+  const original = '[awake]\nttl_minutes = 25\n';
+  fs.writeFileSync(configPath, original, { mode: 0o600 });
+  const revisionKey = newRevisionKey();
+  const revision = readSettings({ configPath, revisionKey, canWrite: true }).revision;
+  const connectionId = generateId();
+  const peer = { ...directPeer, isConnected: true };
+  const grant = {
+    fingerprint: peer.connectionClientFingerprint,
+    label: 'Remi for Mac',
+    authorizationEpoch: 'device-generation',
+    settingsGrant: 'settings-generation',
+  };
+  let connection: RouteConnection = peer;
+  let authority: SettingsAuthority = grant;
+  let authorityReads = 0;
+  const sent: ProtocolMessage[] = [];
+  const logs: string[] = [];
+  const errors: string[] = [];
+  const handler = createConfigEventHandlers({
+    serveMode: true,
+    authEnabled: true,
+    connectionFor: (id) => (id === connectionId ? connection : undefined),
+    identityStore: {
+      withSettingsAuthority: (publicKey, operation) => {
+        expect(publicKey).toBe(peer.connectionClientPublicKey);
+        authorityReads++;
+        if (authorityReads === 2 && beforeEffect) {
+          // Change what the handler sees inside its second authority callback, after admission.
+          ({ connection, authority } = beforeEffect(peer, grant));
+        }
+        return operation(authority);
+      },
+    },
+    configPath: () => configPath,
+    remiDirectory: () => home,
+    revisionKey,
+    send: (id, message) => {
+      expect(id).toBe(connectionId);
+      sent.push(message);
+    },
+    log: (line) => logs.push(line),
+    logError: (line) => errors.push(line),
+  });
+  const request = createConfigWriteRequest(revision, [{ key: 'awake.ttl_minutes', value: 30 }]);
+  return {
+    home,
+    configPath,
+    original,
+    revision,
+    revisionKey,
+    request,
+    sent,
+    logs,
+    errors,
+    authorityReads: () => authorityReads,
+    submit: () => handler.onConfigRequest(connectionId, request),
+  };
+}
+
+test.each([
+  ['settings revoked', { settingsGrant: null }],
+  ['settings re-granted', { settingsGrant: 'new-settings-generation' }],
+  ['device reauthorized', { authorizationEpoch: 'new-device-generation' }],
+  ['connection replaced', {}],
+  ['connection closed', {}],
+] as const)('settings write rechecks authority inside the lock when %s', async (change, patch) => {
+  const setup = makeWriteHandler((connection, authority) => {
+    if (change === 'connection closed') Object.assign(connection, { isConnected: false });
+    return {
+      connection: change === 'connection replaced' ? { ...connection } : connection,
+      authority: { ...authority, ...patch },
+    };
+  });
+  await setup.submit();
+  expect(setup.authorityReads()).toBe(2);
+  expect(setup.sent).toHaveLength(1);
+  expect(setup.sent[0]).toMatchObject({
+    type: 'config_write_response',
+    requestId: setup.request.id,
+    ok: false,
+    errors: [{ code: 'CONFIG_NOT_PERMITTED' }],
+  });
+  expect(fs.readFileSync(setup.configPath, 'utf8')).toBe(setup.original);
+  expect(fs.existsSync(path.join(setup.home, SETTINGS_AUDIT_FILE))).toBe(false);
+  expect(setup.logs).toEqual([]);
+});
+
+test('settings write returns its committed revision when the audit log cannot be written', async () => {
+  const setup = makeWriteHandler();
+  const target = path.join(setup.home, 'audit-target');
+  fs.writeFileSync(target, 'leave alone');
+  fs.symlinkSync(target, path.join(setup.home, SETTINGS_AUDIT_FILE));
+  await setup.submit();
+  const revision = readSettings({
+    configPath: setup.configPath,
+    revisionKey: setup.revisionKey,
+    canWrite: true,
+  }).revision;
+  expect(revision).not.toBe(setup.revision);
+  expect(fs.readFileSync(setup.configPath, 'utf8')).toBe('[awake]\nttl_minutes = 30\n');
+  expect(fs.readFileSync(target, 'utf8')).toBe('leave alone');
+  expect(setup.logs).toEqual(['[Config] Remi for Mac 01234567 set awake.ttl_minutes 25 -> 30']);
+  expect(setup.errors).toEqual([expect.stringContaining('[Config] audit fault')]);
+  expect(setup.sent).toHaveLength(1);
+  expect(setup.sent[0]).toMatchObject({
+    type: 'config_write_response',
+    requestId: setup.request.id,
+    ok: true,
+    revision,
+  });
 });
 
 /** The config the hub starts with: a token, a profile and an unknown key all carry the sentinel. */
@@ -368,8 +558,7 @@ test('hub settings: a signed local device reads, writes only while granted at th
     await write(second, revisionOf(revoked), [{ key: 'awake.ttl_minutes', value: 30 }]),
   ).toMatchObject({ ok: false, errors: [{ code: 'CONFIG_NOT_PERMITTED' }] });
 
-  // Denied routes: signed query mode, the local capability (no device key), and a proxy
-  // descriptor on the capability route. None lists the capabilities or gets an answer.
+  // Signed query mode and a capability-only client both get typed refusals.
   const query = await connect(hub, { identity: app, mode: 'query' });
   const token = fs.readFileSync(path.join(hub.directory, 'capability.key'), 'utf8').trim();
   const capability = await connect(hub, { headers: { [CAPABILITY_HEADER]: token } });
@@ -417,7 +606,14 @@ test('hub settings: an auth-off hub and a standalone session daemon never serve 
   const open = await startHub({ auth: false });
   const client = await connect(open);
   expect(client.ack.capabilities).not.toContain('config');
+  expect(client.ack.capabilities).not.toContain('keep_awake_status');
   expect(await read(client)).toMatchObject({ ok: false, error: { code: 'CONFIG_NOT_PERMITTED' } });
+  expect(
+    await write(client, 'x'.repeat(43), [{ key: 'awake.ttl_minutes', value: 30 }]),
+  ).toMatchObject({
+    ok: false,
+    errors: [{ code: 'CONFIG_NOT_PERMITTED' }],
+  });
 
   const daemon = await startHub({ auth: false, daemon: true });
   const session = await connect(daemon, { mode: 'query' });
@@ -472,8 +668,14 @@ test('hub keepAwake: level 1 comes from fresh session observations in the real l
   const holding = register('holding', sleeper.pid, { state: 'holding', observedAt: now() });
   await expectStatus({ level1: 'holding', level1Sessions: 1 }, 'one holding');
   register('idle', sleeper.pid, { state: 'idle', observedAt: now() });
-  register('dead', dead.pid, { state: 'holding', observedAt: now() });
-  await expectStatus({ level1: 'holding', level1Sessions: 1 }, 'idle and dead do not count');
+  const deadEntry = register('dead', dead.pid, { state: 'holding', observedAt: now() });
+  const census = () =>
+    client.messages.find((m): m is HubStatusMessage => m.type === 'hub_status' && m.sessions === 2);
+  await pollUntil(() => census() !== undefined, 15000, 'idle ingested and dead pruned');
+  expect(fs.existsSync(path.join(live.dirPath, `${deadEntry}.json`))).toBe(false);
+  expect(census()?.keepAwake).toEqual(
+    darwin ? { level1: 'holding', level1Sessions: 1 } : { level1: 'unsupported' },
+  );
 
   // An older daemon's entry has no observation: the count is no longer known.
   const old = register('old', sleeper.pid);
@@ -495,3 +697,95 @@ test('hub keepAwake: level 1 comes from fresh session observations in the real l
     );
   }
 }, 120_000);
+
+test.skipIf(process.platform !== 'darwin')(
+  'hub keepAwake counts a running wrapper even when its WebSocket listener fails to bind',
+  async () => {
+    const hub = await startHub({ auth: true });
+    const client = await connect(hub, { identity: await device(hub, 'Remi for Mac') });
+    const agents = installFakeAgents(hub.home, { claude: true });
+    const { server: occupied, port } = await occupyEphemeral(DEFAULT_CONFIG.daemon.bind);
+    const wrapper = Bun.spawn(
+      [
+        process.execPath,
+        CLI_TS,
+        '--port',
+        String(port),
+        '--no-relay',
+        '--no-mdns',
+        '--no-telegram',
+        '--no-auth',
+      ],
+      {
+        cwd: hub.work,
+        env: { ...hub.env, ...agents.env },
+        stdin: 'pipe',
+        stdout: 'ignore',
+        stderr: 'ignore',
+        timeout: 40_000,
+      },
+    );
+    processes.push(wrapper);
+    const live = new SessionRegistryFile(path.join(hub.directory, 'live-sessions'));
+    const observation = () =>
+      live.listLive({ includeAwakeOnly: true }).find((entry) => entry.pid === wrapper.pid);
+    const status = () =>
+      client.messages.filter((m): m is HubStatusMessage => m.type === 'hub_status').at(-1);
+    try {
+      await pollUntil(
+        () =>
+          observation()?.claudeChildPid !== undefined &&
+          fs.existsSync(path.join(agents.claudeDir, 'argv')),
+        15_000,
+        'the wrapper to start its PTY and register despite the bind failure',
+      );
+      const entry = observation();
+      if (!entry) throw new Error('the wrapper observation disappeared');
+      expect(entry).toMatchObject({ wsPort: 0, awakeHold: { state: 'idle' } });
+      expect(live.listLive()).toEqual([]);
+
+      // Drive the wrapper through the same hook its agent uses to start a turn.
+      const argv = recordedArgv(agents.claudeDir);
+      expect(argv).toContain('--session-id');
+      const claudeSessionId = argv[argv.indexOf('--session-id') + 1];
+      const response = await fetch(`http://127.0.0.1:${entry.hookPort}/hooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: claudeSessionId,
+          cwd: fs.realpathSync(hub.work),
+          hook_event_name: 'UserPromptSubmit',
+          prompt: 'wrapper fixture turn',
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(response.status).toBe(200);
+      await pollUntil(
+        () => status()?.keepAwake?.level1 === 'holding',
+        15_000,
+        'the hub to report the wrapper hold',
+      );
+      expect(observation()?.awakeHold?.state).toBe('holding');
+      expect(status()).toMatchObject({
+        sessions: 0,
+        keepAwake: { level1: 'holding', level1Sessions: 1 },
+      });
+    } finally {
+      fs.writeFileSync(path.join(agents.claudeDir, 'release'), '');
+      if (wrapper.exitCode === null) wrapper.kill('SIGTERM');
+      await Promise.race([wrapper.exited, Bun.sleep(2000)]);
+      if (wrapper.exitCode === null) {
+        wrapper.kill('SIGKILL');
+        await wrapper.exited;
+      }
+      await new Promise<void>((resolve) => occupied.close(() => resolve()));
+    }
+    await pollUntil(
+      () => status()?.keepAwake?.level1 === 'idle',
+      15_000,
+      'the wrapper hold to clear from hub status after exit',
+    );
+    expect(status()?.keepAwake).toEqual({ level1: 'idle', level1Sessions: 0 });
+  },
+  60_000,
+);

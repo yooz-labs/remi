@@ -19,6 +19,8 @@ import { isProcessAlive } from './process-alive.ts';
 
 const REMI_DIR = remiHome();
 const LIVE_SESSIONS_DIR = path.join(REMI_DIR, 'live-sessions');
+// Older readers only enumerate .json and would prune a zero-port entry there.
+const AWAKE_ONLY_SUFFIX = '.awake';
 
 /**
  * One unanswered question surfaced in the live-sessions registry mirror
@@ -85,6 +87,7 @@ export interface LiveSessionEntry {
   readonly notificationRuntime?: string;
   readonly sessionId: string;
   readonly pid: number;
+  /** Zero for a local wrapper without a WebSocket listener. */
   readonly wsPort: number;
   readonly hookPort: number;
   readonly projectPath: string;
@@ -183,7 +186,7 @@ function isValidPendingQuestionEntry(data: unknown): data is PendingQuestionEntr
 }
 
 /** Type guard for LiveSessionEntry after JSON.parse. */
-function isValidEntry(data: unknown): data is LiveSessionEntry {
+function isValidEntry(data: unknown, awakeOnly: boolean): data is LiveSessionEntry {
   if (typeof data !== 'object' || data === null) return false;
   const obj = data as Record<string, unknown>;
   const childPid = obj['claudeChildPid'];
@@ -203,9 +206,9 @@ function isValidEntry(data: unknown): data is LiveSessionEntry {
     obj['sessionId'].length > 0 &&
     typeof obj['pid'] === 'number' &&
     obj['pid'] > 0 &&
-    typeof obj['wsPort'] === 'number' &&
-    obj['wsPort'] > 0 &&
-    obj['wsPort'] <= 65535 &&
+    (awakeOnly
+      ? obj['wsPort'] === 0
+      : typeof obj['wsPort'] === 'number' && obj['wsPort'] > 0 && obj['wsPort'] <= 65535) &&
     childPidOk &&
     childExitedOk &&
     harnessOk &&
@@ -249,7 +252,8 @@ export class SessionRegistryFile {
       ...entry,
       projectPath: normalizeProjectPath(entry.projectPath),
     };
-    const filePath = path.join(this.dir, `${entry.sessionId}.json`);
+    const suffix = entry.wsPort === 0 ? AWAKE_ONLY_SUFFIX : '.json';
+    const filePath = path.join(this.dir, `${entry.sessionId}${suffix}`);
     const tmpPath = `${filePath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), 'utf-8');
     fs.renameSync(tmpPath, filePath);
@@ -257,13 +261,14 @@ export class SessionRegistryFile {
 
   /** Unregister a session (delete its file). */
   unregister(sessionId: string): void {
-    const filePath = path.join(this.dir, `${sessionId}.json`);
-    try {
-      fs.unlinkSync(filePath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT') {
-        console.error(`[live-sessions] Failed to unregister ${sessionId}: ${errorToString(err)}`);
+    for (const suffix of ['.json', AWAKE_ONLY_SUFFIX]) {
+      try {
+        fs.unlinkSync(path.join(this.dir, `${sessionId}${suffix}`));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT') {
+          console.error(`[live-sessions] Failed to unregister ${sessionId}: ${errorToString(err)}`);
+        }
       }
     }
   }
@@ -279,11 +284,13 @@ export class SessionRegistryFile {
     patch: Partial<LiveSessionEntry>,
     omit: readonly (keyof LiveSessionEntry)[] = [],
   ): void {
-    const filePath = path.join(this.dir, `${sessionId}.json`);
+    const awakeOnlyPath = path.join(this.dir, `${sessionId}${AWAKE_ONLY_SUFFIX}`);
+    const awakeOnly = fs.existsSync(awakeOnlyPath);
+    const filePath = awakeOnly ? awakeOnlyPath : path.join(this.dir, `${sessionId}.json`);
     try {
       const raw = fs.readFileSync(filePath, 'utf-8');
       const data: unknown = JSON.parse(raw);
-      if (!isValidEntry(data)) {
+      if (!isValidEntry(data, awakeOnly)) {
         // The on-disk entry is malformed (e.g. a torn write). Skipping the
         // patch silently would disable the zombie guard for this session with
         // no trace; surface it (listLive will reap the bad entry separately).
@@ -345,10 +352,11 @@ export class SessionRegistryFile {
   }
 
   /**
-   * List all live sessions, removing stale entries (dead PIDs).
+   * List discoverable live sessions, removing stale entries (dead PIDs).
+   * The keep-awake census also requests local wrappers without a listener.
    * Returns entries sorted by startedAt (most recent first).
    */
-  listLive(): LiveSessionEntry[] {
+  listLive({ includeAwakeOnly = false } = {}): LiveSessionEntry[] {
     if (!fs.existsSync(this.dir)) {
       return [];
     }
@@ -366,14 +374,15 @@ export class SessionRegistryFile {
     }
 
     for (const fileName of dirEntries) {
-      if (!fileName.endsWith('.json') || fileName.endsWith('.tmp')) continue;
+      const awakeOnly = fileName.endsWith(AWAKE_ONLY_SUFFIX);
+      if (!fileName.endsWith('.json') && !awakeOnly) continue;
 
       const filePath = path.join(this.dir, fileName);
       try {
         const raw = fs.readFileSync(filePath, 'utf-8');
         const data: unknown = JSON.parse(raw);
 
-        if (!isValidEntry(data)) {
+        if (!isValidEntry(data, awakeOnly)) {
           console.error(`[live-sessions] Invalid entry in ${fileName}, removing`);
           try {
             fs.unlinkSync(filePath);
@@ -384,7 +393,7 @@ export class SessionRegistryFile {
         }
 
         if (isProcessAlive(data.pid)) {
-          entries.push(data);
+          if (!awakeOnly || includeAwakeOnly) entries.push(data);
         } else {
           // Stale entry; clean up
           try {

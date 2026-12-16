@@ -96,3 +96,53 @@ test('a symlinked log is refused and its target is untouched', () => {
   expect(() => appendSettingsAudit(directory, entry())).toThrow();
   expect(fs.readFileSync(target, 'utf8')).toBe('keep me\n');
 });
+
+test.skipIf(process.platform === 'win32').each([
+  {
+    name: 'config.toml',
+    source: '../../src/config/settings-writer.ts',
+    snippet:
+      'console.log(readSettings({ configPath, revisionKey: Buffer.alloc(32), canWrite: true }).file.error?.code);',
+    api: 'readSettings',
+    result: 'CONFIG_UNSUPPORTED_FILE',
+  },
+  {
+    name: SETTINGS_AUDIT_FILE,
+    source: '../../src/config/settings-audit.ts',
+    snippet: `try {
+      appendSettingsAudit(directory, JSON.parse(process.env.REMI_TEST_AUDIT_ENTRY));
+    } catch (error) {
+      console.log(error.code ?? error.message);
+    }`,
+    api: 'appendSettingsAudit',
+    result: 'ENXIO',
+  },
+])(
+  'a $name FIFO is refused without waiting for another process to open it',
+  ({ name, source, snippet, api, result }) => {
+    const fifo = path.join(directory, name);
+    expect(Bun.spawnSync(['mkfifo', fifo]).exitCode).toBe(0);
+    // The child deadline also bounds the test when a regression blocks in openSync.
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `import { ${api} } from ${JSON.stringify(path.resolve(import.meta.dir, source))};
+       const { REMI_TEST_FIFO: configPath, REMI_TEST_DIR: directory } = process.env;
+       ${snippet}`,
+      ],
+      {
+        env: {
+          ...process.env,
+          REMI_TEST_FIFO: fifo,
+          REMI_TEST_DIR: directory,
+          REMI_TEST_AUDIT_ENTRY: JSON.stringify(entry()),
+        },
+        timeout: 3_000,
+      },
+    );
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(child.stdout.toString().trim()).toBe(result);
+    expect(fs.lstatSync(fifo).isFIFO()).toBe(true);
+  },
+);

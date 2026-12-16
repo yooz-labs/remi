@@ -283,11 +283,12 @@ function joinLines(lines: readonly SourceLine[]): string {
 /**
  * The one `[table]` section the editor may change, or null when the file spells the table in a
  * form it does not edit: a root dotted key or inline table (`awake.level1 = ...`,
- * `awake = {...}`), a quoted or spaced header, a subtable (`[awake.x]`), an array of tables.
+ * `awake = {...}`), a quoted or spaced header, an array of tables, or a subtable
+ * that defines the setting itself.
  */
 function editableSection(
   sections: readonly ParsedSection[],
-  table: string,
+  { table, name }: SettingDefinition,
 ): { readonly section: ParsedSection | undefined } | null {
   let found: ParsedSection | undefined;
   for (const section of sections) {
@@ -296,13 +297,11 @@ function editableSection(
       continue;
     }
     if (section.segments[0] !== table) continue;
-    if (
-      section.kind !== 'table' ||
-      section.segments.length !== 1 ||
-      !section.bare ||
-      section.rawHeaderInner !== table ||
-      found
-    )
+    if (section.segments.length > 1) {
+      if (section.segments[1] === name) return null;
+      continue;
+    }
+    if (section.kind !== 'table' || !section.bare || section.rawHeaderInner !== table || found)
       return null;
     found = section;
   }
@@ -314,11 +313,12 @@ function applyChange(
   text: string,
   definition: SettingDefinition,
   change: { readonly value: boolean | number } | { readonly reset: true },
+  configured: unknown,
 ): EditResult {
   const lines = splitSourceLines(text);
   const sections = analyzeToml(lines);
   if (!sections) return { ok: false };
-  const located = editableSection(sections, definition.table);
+  const located = editableSection(sections, definition);
   if (!located) return { ok: false };
   const eol = detectEol(lines);
   const { section } = located;
@@ -347,6 +347,7 @@ function applyChange(
       updated.splice(match.startLine, 1);
       return { ok: true, text: joinLines(updated) };
     }
+    if (configured === change.value) return { ok: true, text };
     const line = updated[match.startLine] as SourceLine;
     const afterEquals = line.content.slice(match.equalsOffsetInStartLine);
     const { suffix } = extractTrailingComment(afterEquals);
@@ -477,9 +478,12 @@ export function buildCandidate(
     return { ok: true, text: '' };
   }
   const base = current.exists ? current.text : generateDefaultConfig();
+  const before = rawToml(base);
+  if (!before) return { ok: false, error: writeProblem('CONFIG_UNSUPPORTED_FORM') };
   let text = base;
   for (const { definition, change } of changes) {
-    const edited = applyChange(text, definition, change);
+    const configured = rawTable(before, definition.table)?.[definition.name];
+    const edited = applyChange(text, definition, change, configured);
     if (!edited.ok)
       return { ok: false, error: writeProblem('CONFIG_UNSUPPORTED_FORM', definition.key) };
     text = edited.text;
@@ -489,9 +493,8 @@ export function buildCandidate(
   } catch {
     return { ok: false, error: writeProblem('CONFIG_VALUE_INVALID', changes[0]?.definition.key) };
   }
-  const before = rawToml(base);
   const after = rawToml(text);
-  if (!before || !after) return { ok: false, error: writeProblem('CONFIG_UNSUPPORTED_FORM') };
+  if (!after) return { ok: false, error: writeProblem('CONFIG_UNSUPPORTED_FORM') };
   const touched = changes.map(({ definition }) => definition);
   if (canonical(withoutTouched(before, touched)) !== canonical(withoutTouched(after, touched)))
     return { ok: false, error: writeProblem('CONFIG_UNSUPPORTED_FORM') };

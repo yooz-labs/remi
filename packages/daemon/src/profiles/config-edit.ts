@@ -95,7 +95,10 @@ export function strictDestination(configPath: string): string {
 export function strictSnapshot(destination: string): FileSnapshot {
   let fd: number;
   try {
-    fd = fs.openSync(destination, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    fd = fs.openSync(
+      destination,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT')

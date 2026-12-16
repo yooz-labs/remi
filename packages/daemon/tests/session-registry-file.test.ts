@@ -607,6 +607,8 @@ describe('level 1 observation in live-sessions (#1805 MH4)', () => {
     expect(read({ state: 'holding', observedAt: at(0) })).toBe('holding');
     expect(read({ state: 'holding', observedAt: at(AWAKE_HOLD_EXPIRY_MS) })).toBe('holding');
     expect(read({ state: 'holding', observedAt: at(AWAKE_HOLD_EXPIRY_MS + 1) })).toBe('unknown');
+    expect(read({ state: 'holding', observedAt: at(-5000) })).toBe('holding');
+    expect(read({ state: 'holding', observedAt: at(-5001) })).toBe('unknown');
     expect(read({ state: 'holding', observedAt: at(-60_000) })).toBe('unknown');
     expect(read({ state: 'idle', observedAt: at(3_600_000) })).toBe('idle');
     expect(read({ state: 'off', observedAt: at(0) })).toBe('off');
