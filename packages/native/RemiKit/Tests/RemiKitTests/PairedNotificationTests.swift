@@ -406,6 +406,27 @@ struct PairedNotificationTests {
         }
     }
 
+    /// An explicit Continue (`renewExpired`) whose request never reached the channel,
+    /// because a newer token superseded it first, hands that intent to the queued
+    /// follow-up instead of consuming it.
+    @MainActor @Test func renewalIntentSurvivesARequestThatNeverReachedTheChannel() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let (store, endpoint, _) = try Self.admittedRelayStore(context, identity: try #require(identity), port: 28_934)
+            defer { store.ownedBeforeRelayRegisterExchange = nil; store.stop() }
+            let probe = RelayRegisterProbe()
+            let newer = Data(repeating: 0xcd, count: 32)
+            store.ownedBeforeRelayRegisterExchange = { [weak store] request in
+                probe.requests.append(request)
+                if probe.requests.count == 1 { _ = store?.updateRelayPushToken(newer, environment: "sandbox") }
+            }
+            await store.ensurePushSubscription(for: endpoint, continueAfterInactivity: true, waitForInFlight: true)
+            try await Self.wait("the token's follow-up registration") { probe.requests.count == 2 }
+            #expect(probe.requests[0].renewExpired == true)
+            #expect(probe.requests[1].token == RelayCrypto.hex(newer))
+            #expect(probe.requests[1].renewExpired == true, "The follow-up dropped the explicit Continue")
+        }
+    }
+
     @Test func currentGoldenHostResponsesAndRequestsMatchTheWire() throws {
         let response = try NotificationHostResponse.decode(FixtureConformanceTests.fixture("notification_host_response"))
         #expect(response.success && response.state == "registration_required")

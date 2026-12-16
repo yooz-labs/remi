@@ -1318,6 +1318,11 @@ public final class MachineStore {
         guard connectionGenerations[endpoint] == generation, pushEnabled.contains(endpoint.id),
               let tokenRegistration, let pushStore, let pin = endpoint.relayPin, let connection = connections[endpoint] else { return }
         let epoch = registrationEpoch.capture()
+        // An explicit Continue's `renewExpired` is consumed only by a request that reached
+        // the channel. One refused at pre-send validation (a newer token or preference)
+        // leaves it for the queued follow-up; Revoke clears it.
+        let sent = RelaySendDispatch()
+        defer { if sent.dispatched { pushRenewalIntents.remove(endpoint) } }
         do {
             let room = RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey))
             guard let trust = try pushStore.machine(room: room), trust.authority == identity.pushAuthority,
@@ -1333,14 +1338,16 @@ public final class MachineStore {
             var request = RelayPushRequest(type: "secure_push_register_request", id: UUID().uuidString.lowercased(),
                 timestamp: Date().ISO8601Format(), token: tokenRegistration.token, environment: tokenRegistration.environment,
                 pushPublicKey: RelayCrypto.b64(recipient.publicKey), keyVersion: recipient.keyVersion)
-            request.renewExpired = pushRenewalIntents.remove(endpoint) != nil
+            request.renewExpired = pushRenewalIntents.contains(endpoint)
             request.pushPrefs = notificationPreferences
             #if DEBUG
             if let observe = ownedBeforeRelayRegisterExchange { await observe(request) }
             #endif
             let response = try await connection.exchange(request, id: request.id,
                 expected: .push(type: "secure_push_register_response", keyVersion: recipient.keyVersion),
-                until: .now.advanced(by: .seconds(10)), validate: validate)
+                until: .now.advanced(by: .seconds(10)), validate: {
+                    do { try validate(); sent.record(true) } catch { sent.record(false); throw error }
+                })
             guard connectionGenerations[endpoint] == generation else { return }
             try validate()
             guard case .push(let result) = response else { throw RemiPushError.unavailable }
