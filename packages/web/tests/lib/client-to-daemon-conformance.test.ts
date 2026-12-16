@@ -106,6 +106,9 @@ const EXPECTED_EVENT: Partial<Record<keyof ProtocolMessageMap, string>> = {
   file_fetch_cancel: 'onFileDownload',
   browser_link_receiver_request: 'onBrowserLinkReceiver',
   chat_submit_request: 'onStructuredChat',
+  // #1805: strict hub settings requests; the response is the receipt, so no generic ACK.
+  config_read_request: 'onConfigRequest',
+  config_write_request: 'onConfigRequest',
   image_insert_request: 'onImageInsert',
   image_upload_begin: 'onImageUpload',
   image_upload_chunk: 'onImageUpload',
@@ -166,6 +169,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       onFileDownload: async (...args) => { record('onFileDownload')(...args); },
       onBrowserLinkReceiver: record('onBrowserLinkReceiver'),
       onStructuredChat: async (...args) => { record('onStructuredChat')(...args); },
+      onConfigRequest: async (...args) => { record('onConfigRequest')(...args); },
       onImageInsert: async (...args) => {
         record('onImageInsert')(...args);
       },
@@ -218,7 +222,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 48 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 50 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -226,7 +230,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(48);
+    expect(C2D_TYPES.length).toBe(50);
   });
 
   test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {
@@ -286,7 +290,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       if (expectedEvent === 'onFileDownload') {
         expect(received.some((message) => message.type === 'ack' && message.ack.messageId === fixture.id)).toBe(false);
       }
-      if (expectedEvent === 'onStructuredChat' || expectedEvent === 'onBrowserLinkReceiver' || expectedEvent === 'onNotificationHostRequest') {
+      if (expectedEvent === 'onStructuredChat' || expectedEvent === 'onBrowserLinkReceiver' || expectedEvent === 'onNotificationHostRequest' || expectedEvent === 'onConfigRequest') {
         expect(call?.args[1]).toEqual(fixture);
         expect(received.some((message) => message.type === 'ack' && message.ack.messageId === fixture.id)).toBe(false);
       }
