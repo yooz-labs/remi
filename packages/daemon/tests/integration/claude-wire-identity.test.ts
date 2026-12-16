@@ -173,9 +173,12 @@ describe('a Claude daemon on the wire (#1179)', () => {
           'harnesses',
           'protocolVersion',
           'capabilities',
+          'acceptsTypedChat',
         ]),
       ).toEqual(LEGACY_HELLO_ACK);
       expect(ack.claudeSessionId).toBe(d.claudeSessionId);
+      // #1881 P2: a Claude session has a chat writer, and its ack says so.
+      expect(ack.acceptsTypedChat).toBe(true);
     } finally {
       ws.close();
     }
@@ -207,6 +210,7 @@ describe('a Claude daemon on the wire (#1179)', () => {
         'workspaces',
         'session_profiles',
         'profile_usage',
+        'subagent_board',
         'chat_acceptance',
         'session_compaction',
       ]);
@@ -230,13 +234,14 @@ describe('a Claude daemon on the wire (#1179)', () => {
       );
       const entry = list?.sessions[0];
       if (!entry) throw new Error('no listed session');
-      const keys = without(entry, ['harness', 'harnessSessionId']);
+      const keys = without(entry, ['harness', 'harnessSessionId', 'acceptsTypedChat']);
       expect(keys.filter((k) => !LEGACY_LISTED_OPTIONAL.includes(k))).toEqual(
         [...LEGACY_LISTED_REQUIRED].sort(),
       );
       expect(entry.claudeSessionId).toBe(d.claudeSessionId);
       expect(entry.harness).toBe('claude');
       expect(entry.harnessSessionId).toBe(d.claudeSessionId);
+      expect(entry.acceptsTypedChat).toBe(true);
     } finally {
       ws.close();
     }
