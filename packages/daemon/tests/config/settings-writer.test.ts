@@ -590,4 +590,37 @@ describe('buildCandidate', () => {
       text: '',
     });
   });
+
+  test('the whole candidate must load: a change that skipped the registry check is still refused', () => {
+    const definition = settingDefinition('awake.ttl_minutes');
+    if (!definition) throw new Error('missing registry entry');
+    // Constructed directly, as if validateChanges had been bypassed: only the loader stops it.
+    const unchecked = [{ definition, change: { key: definition.key, value: 999 } }];
+    expect(
+      buildCandidate({ exists: true, text: '[awake]\nttl_minutes = 20\n' }, unchecked),
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'CONFIG_VALUE_INVALID', key: 'awake.ttl_minutes' },
+    });
+  });
+});
+
+describe('the registry check is load-bearing where the loader is tolerant', () => {
+  test('[display] values the loader would accept are refused by the registry and never written', () => {
+    put('[display]\nmax_bullet_length = 200\n');
+    const before = bytes();
+    // The loader keeps old [display] files loading, whatever the value.
+    expect(
+      parseConfigText('[display]\nmax_bullet_length = -1\n', 'config.toml').config.display
+        .max_bullet_length,
+    ).toBe(-1);
+    for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      const outcome = write([{ key: 'display.max_bullet_length', value }]);
+      expect(outcome, String(value)).toMatchObject({
+        ok: false,
+        errors: [{ code: 'CONFIG_VALUE_INVALID', key: 'display.max_bullet_length' }],
+      });
+    }
+    expect(bytes()).toBe(before);
+  });
 });
