@@ -822,6 +822,17 @@ public final class MachineStore {
         machines.filter { !$0.isSecureProfile }.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) && !$0.secure }
     }
 
+    /// Routes that may hold a push registration: direct, Secure Direct (`wss://`) and
+    /// relay routes, but not a relay pairing still waiting for its first READY.
+    /// Unlike `persistableEndpoints`, this is not a save list (#1641).
+    public var notificationEligibleEndpoints: [MachineEndpoint] {
+        machines.flatMap(\.routingRoutes).filter { !pendingRelayIDs.contains($0.id) }
+    }
+
+    /// The current socket generation of a route. A new value means it reconnected.
+    public func notificationConnectionGeneration(for endpoint: MachineEndpoint) -> UUID? {
+        connectionGenerations[endpoint]
+    }
 
     /// Legacy profiles only: the legacy writer never receives a secure profile, so no app,
     /// current or older, can save one back as plain `ws://` (#1641, J1).
@@ -853,28 +864,87 @@ public final class MachineStore {
         try identity.validateForSigning()
         let machine = try RelayCrypto.unb64(pin.machinePublicKey), room = RelayCrypto.room(machine)
         if explicit {
-            guard pushTrustIntents.contains(endpoint), let ledgerGeneration,
-                  try pushStore.generation() == ledgerGeneration else { throw RemiPushError.changed }
-            var generation = ledgerGeneration
-            if try pushStore.authority() != identity.pushAuthority {
-                let lease = try pushStore.acquireIdentityMutation(); defer { lease.release() }
-                guard try pushStore.generation() == generation else { throw RemiPushError.changed }
-                try identity.validateForSigning()
-                generation = try lease.invalidate()
-                try lease.install(identity.pushAuthority, generation: generation)
-            }
-            guard var origin = URLComponents(string: pin.relayURL), origin.scheme == "wss" else { throw RemiPushError.invalid }
-            origin.scheme = "https"; origin.path = ""
-            if origin.port == 443 { origin.port = nil }
-            guard let audience = origin.string else { throw RemiPushError.invalid }
-            try pushStore.commitMachine(room: room, machinePublicKey: machine, origin: audience,
-                relayURL: pin.relayURL, authority: identity.pushAuthority, generation: generation)
+            guard pushTrustIntents.contains(endpoint), let ledgerGeneration else { throw RemiPushError.changed }
+            try commitRelayPushTrust(pin, ledgerGeneration: ledgerGeneration)
             pushTrustIntents.remove(endpoint)
         } else if let trust = try pushStore.machine(room: room) {
             guard trust.authority == identity.pushAuthority, trust.machinePublicKey == machine,
                   Data(trust.relayURL.utf8) == Data(pin.relayURL.utf8) else { throw RemiPushError.changed }
         }
         // A public UserDefaults hint with absent SQLite trust remains only a hint.
+    }
+
+    /// Installs full relay push trust for a pin whose socket has authenticated the
+    /// pinned machine key. Callers own that proof (READY, or a connected socket).
+    private func commitRelayPushTrust(_ pin: RelayMachinePin, ledgerGeneration: Int64) throws {
+        guard let pushStore else { throw RemiPushError.unavailable }
+        try identity.validateForSigning()
+        guard try pushStore.generation() == ledgerGeneration else { throw RemiPushError.changed }
+        let machine = try RelayCrypto.unb64(pin.machinePublicKey), room = RelayCrypto.room(machine)
+        var generation = ledgerGeneration
+        if try pushStore.authority() != identity.pushAuthority {
+            let lease = try pushStore.acquireIdentityMutation(); defer { lease.release() }
+            guard try pushStore.generation() == generation else { throw RemiPushError.changed }
+            try identity.validateForSigning()
+            generation = try lease.invalidate()
+            try lease.install(identity.pushAuthority, generation: generation)
+        }
+        guard var origin = URLComponents(string: pin.relayURL), origin.scheme == "wss" else { throw RemiPushError.invalid }
+        origin.scheme = "https"; origin.path = ""
+        if origin.port == 443 { origin.port = nil }
+        guard let audience = origin.string else { throw RemiPushError.invalid }
+        try pushStore.commitMachine(room: room, machinePublicKey: machine, origin: audience,
+            relayURL: pin.relayURL, authority: identity.pushAuthority, generation: generation)
+    }
+
+    /// The one push subscription entry point for a paired route. A direct or Secure
+    /// Direct route bootstraps through `notification_host_request` on its
+    /// authenticated socket and registers on a one-shot relay channel; a relay route
+    /// registers on its active, pin-verified socket and never replaces it.
+    public func ensurePushSubscription(for endpoint: MachineEndpoint, continueAfterInactivity: Bool = false) async {
+        if endpoint.relayPin == nil {
+            await registerPairedNotifications(on: endpoint, continueAfterInactivity: continueAfterInactivity)
+        } else {
+            await registerRelaySubscription(on: endpoint, continueAfterInactivity: continueAfterInactivity)
+        }
+    }
+
+    private func registerRelaySubscription(on endpoint: MachineEndpoint, continueAfterInactivity: Bool) async {
+        guard let index = machineIndex(containing: endpoint), let pushStore, let pin = endpoint.relayPin,
+              machines[index].endpoint == endpoint, machines[index].status == .connected,
+              !pendingRelayIDs.contains(endpoint.id), connections[endpoint] != nil,
+              let generation = connectionGenerations[endpoint], tokenRegistration != nil else { return }
+        let host = machines[index].id, pairing = machines[index].pairingLifetime
+        guard notificationAttempts[host] == nil else { return }
+        let attempt = UUID()
+        notificationAttempts[host] = attempt; pairedNotificationStates[host] = .registering
+        defer {
+            if notificationAttempts[host] == attempt {
+                notificationAttempts[host] = nil
+                if pairedNotificationStates[host] == .registering,
+                   machines.contains(where: { $0.id == host && $0.pairingLifetime == pairing }) {
+                    pairedNotificationStates[host] = .failed
+                }
+            }
+        }
+        do {
+            let room = RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey))
+            if try pushStore.machine(room: room) == nil {
+                // Revoke forgot this machine's push trust. The socket is still the
+                // authenticated pinned machine, so trust is reinstalled here without
+                // reconnecting, under the same fences as the READY commit.
+                let ledgerGeneration = try pushStore.generation()
+                guard connectionGenerations[endpoint] == generation, connections[endpoint] != nil,
+                      !pendingRelayIDs.contains(endpoint.id) else { throw RemiPushError.changed }
+                try commitRelayPushTrust(pin, ledgerGeneration: ledgerGeneration)
+            }
+        } catch {
+            pairedNotificationStates[host] = .failed
+            return
+        }
+        if continueAfterInactivity { pushRenewalIntents.insert(endpoint) }
+        pushEnabled.insert(endpoint.id)
+        await registerRelayToken(on: endpoint, generation: generation)
     }
 
     public func enableRelayNotifications(on endpoint: MachineEndpoint) async {
@@ -972,8 +1042,7 @@ public final class MachineStore {
                 }, ownedSession: notificationOwnedSession)
             try validate()
             guard current() else { throw RemiPushError.changed }
-            pairedNotificationStates[host] = registered.success ? .registered :
-                registered.error == "RENEWAL_REQUIRED" ? .renewalRequired : .failed
+            pairedNotificationStates[host] = .pushRegistration(success: registered.success, error: registered.error)
         } catch {
             if current() { pairedNotificationStates[host] = .failed }
         }
@@ -1083,11 +1152,12 @@ public final class MachineStore {
     private func registerRelayToken(on endpoint: MachineEndpoint, generation: UUID) async {
         guard connectionGenerations[endpoint] == generation, pushEnabled.contains(endpoint.id),
               let tokenRegistration, let pushStore, let pin = endpoint.relayPin, let connection = connections[endpoint] else { return }
+        let epoch = registrationEpoch.capture()
         do {
             let room = RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey))
             guard let trust = try pushStore.machine(room: room), trust.authority == identity.pushAuthority,
                   let recipient = try pushStore.recipient(createIfMissing: true) else { throw RemiPushError.unavailable }
-            let epoch = registrationEpoch.capture(), ledgerGeneration = try pushStore.generation(), identity = identity
+            let ledgerGeneration = try pushStore.generation(), identity = identity
             let epochStore = registrationEpoch
             let validate: @Sendable () throws -> Void = {
                 try identity.validateForSigning()
@@ -1106,14 +1176,21 @@ public final class MachineStore {
             guard connectionGenerations[endpoint] == generation else { return }
             try validate()
             guard case .push(let result) = response else { throw RemiPushError.unavailable }
-            if let index = machineIndex(containing: endpoint) {
-                pairedNotificationStates[machines[index].id] = result.success ? .registered :
-                    result.error == "RENEWAL_REQUIRED" ? .renewalRequired : .failed
+            let state = PairedNotificationState.pushRegistration(success: result.success, error: result.error)
+            if let index = machineIndex(containing: endpoint) { pairedNotificationStates[machines[index].id] = state }
+            guard result.success else {
+                relayNotificationNotice = state == .hostSetupRequired ? state.guidance
+                    : "Relay notifications could not be registered. Enable them again to retry."
+                return
             }
-            guard result.success else { throw RemiPushError.unavailable }
             relayNotificationNotice = "Relay notifications enabled."
         } catch {
-            if connectionGenerations[endpoint] == generation { relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry." }
+            guard connectionGenerations[endpoint] == generation else { return }
+            relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry."
+            // A newer token, preference or revoke owns the state once the epoch moves.
+            if registrationEpoch.matches(epoch), let index = machineIndex(containing: endpoint) {
+                pairedNotificationStates[machines[index].id] = .failed
+            }
         }
     }
 

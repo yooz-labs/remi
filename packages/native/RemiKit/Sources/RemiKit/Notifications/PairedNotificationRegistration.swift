@@ -14,6 +14,83 @@ public enum PairedNotificationState: Sendable, Equatable {
         case .failed: "Notification registration failed"
         }
     }
+
+    /// What the person can do about this state, or nil when nothing is needed.
+    public var guidance: String? {
+        switch self {
+        case .hostSetupRequired: "Run remi serve --relay with REMI_PUSH_SECRET on host"
+        case .unsupported: "Connect to remi serve (hub port), not a standalone session port"
+        case .failed: "The host did not accept this device's push registration. Retry, or reconnect to the machine."
+        case .renewalRequired: "The host paused notifications after inactivity. Continue to receive them again."
+        case .registering, .registered, .disabled: nil
+        }
+    }
+
+    /// Whether a Retry or Continue control is useful (the host may now accept it).
+    public var offersRetry: Bool {
+        switch self {
+        case .hostSetupRequired, .failed, .renewalRequired: true
+        case .registering, .registered, .disabled, .unsupported: false
+        }
+    }
+
+    /// Maps a `secure_push_register_response`, from either the active relay socket
+    /// or the one-shot direct bootstrap. `hub-relay.ts` answers `UNSUPPORTED` when
+    /// `remi serve --relay` has no secure push sender (no `REMI_PUSH_SECRET`), which
+    /// is a host setup step, not an outdated host.
+    static func pushRegistration(success: Bool, error: String?) -> PairedNotificationState {
+        if success { return .registered }
+        switch error {
+        case "RENEWAL_REQUIRED": return .renewalRequired
+        case "UNSUPPORTED": return .hostSetupRequired
+        default: return .failed
+        }
+    }
+}
+
+/// When the automatic refresh may register a host again.
+/// `.hostSetupRequired` and `.unsupported` do not retry on the same connection
+/// generation: only a reconnect, a token or preference change (`resetAll`) or an
+/// explicit Retry (`reset`) tries again. `.failed` waits one minute, doubling up to
+/// fifteen; `.registered` renews every fifteen minutes. `.renewalRequired` and
+/// `.registering` never retry automatically.
+struct PairedNotificationRetryPolicy {
+    static let renewalInterval: TimeInterval = 15 * 60
+    static let firstFailureDelay: TimeInterval = 60
+    static let maximumFailureDelay: TimeInterval = 15 * 60
+
+    private struct Attempt {
+        var at: Date
+        var generation: UUID?
+        var failures: Int
+    }
+    private var attempts: [String: Attempt] = [:]
+
+    func shouldAttempt(host: String, state: PairedNotificationState?, generation: UUID?, now: Date) -> Bool {
+        if state == .renewalRequired || state == .registering { return false }
+        guard let last = attempts[host] else { return true }
+        let wait: TimeInterval
+        switch state {
+        case .hostSetupRequired, .unsupported:
+            return last.generation != generation
+        case .registered:
+            wait = Self.renewalInterval
+        case .failed:
+            let doublings = Double(max(0, min(last.failures - 1, 10)))
+            wait = min(Self.firstFailureDelay * pow(2, doublings), Self.maximumFailureDelay)
+        default:
+            wait = Self.firstFailureDelay
+        }
+        return now.timeIntervalSince(last.at) >= wait
+    }
+
+    mutating func record(host: String, state: PairedNotificationState?, generation: UUID?, now: Date) {
+        let failures = state == .failed ? (attempts[host]?.failures ?? 0) + 1 : 0
+        attempts[host] = Attempt(at: now, generation: generation, failures: failures)
+    }
+
+    mutating func reset(host: String) { attempts[host] = nil }
+    mutating func resetAll() { attempts.removeAll() }
 }
 
 /// One bounded encrypted registration, sharing room ownership with foreground/action channels.
