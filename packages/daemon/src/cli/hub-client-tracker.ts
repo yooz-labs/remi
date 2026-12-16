@@ -9,10 +9,57 @@
  */
 
 import { createHubStatus } from '@remi/shared';
-import type { HubAutostartState, HubPendingQuestion, ProtocolMessage, UUID } from '@remi/shared';
+import type {
+  HubAutostartState,
+  HubKeepAwakeStatus,
+  HubPendingQuestion,
+  ProtocolMessage,
+  UUID,
+} from '@remi/shared';
 import type { AdapterMetadata } from '../adapters/index.ts';
 import { isLoopbackAddress } from '../server/peer-helpers.ts';
+import type { AwakeHoldState } from '../session/session-registry-file.ts';
 import type { HubQuestionCensus } from './hub-question-census.ts';
+
+/** How often the hub re-reads level 1 while a `keep_awake_status` connection is open. */
+export const KEEP_AWAKE_FALLBACK_MS = 5_000;
+
+/**
+ * Level 1 on this Mac from the live sessions' own observations (#1805 MH4), each already read
+ * through `readAwakeHold` (so a stale hold is `unknown`).
+ *
+ * - Off macOS: `unsupported`.
+ * - Any fresh `holding`: `holding`, with `level1Sessions` only when no session is `unknown`.
+ * - Any `unknown` and none holding: `unknown`.
+ * - Otherwise the count is known (0): `idle` when a session or, with no sessions, the current
+ *   `[awake] level1` would hold; `off` when every session or the file has level 1 off. The file
+ *   is never evidence of a hold, only of what a new session would do; `configLevel1` null (the
+ *   file does not load) gives `unknown` with no sessions.
+ */
+export function summarizeLevel1(
+  observations: readonly (AwakeHoldState | 'unknown')[],
+  platform: NodeJS.Platform,
+  configLevel1: boolean | null,
+): HubKeepAwakeStatus {
+  if (platform !== 'darwin') return { level1: 'unsupported' };
+  const holding = observations.filter((state) => state === 'holding').length;
+  const unknown = observations.filter((state) => state === 'unknown').length;
+  if (holding > 0)
+    return unknown > 0 ? { level1: 'holding' } : { level1: 'holding', level1Sessions: holding };
+  if (unknown > 0) return { level1: 'unknown' };
+  if (observations.length === 0) {
+    if (configLevel1 === null) return { level1: 'unknown' };
+    return { level1: configLevel1 ? 'idle' : 'off', level1Sessions: 0 };
+  }
+  return {
+    level1: observations.some((state) => state === 'idle') ? 'idle' : 'off',
+    level1Sessions: 0,
+  };
+}
+
+function keepAwakeKey(status: HubKeepAwakeStatus | undefined): string {
+  return status ? `${status.level1}:${status.level1Sessions ?? '?'}` : '';
+}
 
 /**
  * How a connection counts toward the icon state:
@@ -71,7 +118,32 @@ export interface HubClientTrackerDeps {
   readonly getAutostartState: () => HubAutostartState;
   /** REMI_VERSION of the hub process. */
   readonly hubVersion: string;
+  /**
+   * `hub_status.keepAwake` (#1805 MH4). A connection for which `isEligible` holds (the hub listed
+   * `keep_awake_status` on its hello: a signed device on an actual loopback, direct, public
+   * listener) gets the field on every `hub_status`; every other connection keeps the shape it had.
+   * Eligibility is checked again before each send. While an eligible connection is open the hub
+   * re-reads level 1 every {@link KEEP_AWAKE_FALLBACK_MS}, besides the live-sessions watcher, and
+   * sends only changes.
+   */
+  readonly keepAwake?: {
+    readonly isEligible: (connectionId: UUID) => boolean;
+    readonly read: () => HubKeepAwakeStatus;
+    readonly timer?: {
+      readonly set: (callback: () => void, intervalMs: number) => unknown;
+      readonly clear: (handle: unknown) => void;
+    };
+  };
 }
+
+const REAL_FALLBACK_TIMER = {
+  set: (callback: () => void, intervalMs: number): unknown => {
+    const handle = setInterval(callback, intervalMs);
+    handle.unref?.();
+    return handle;
+  },
+  clear: (handle: unknown): void => clearInterval(handle as ReturnType<typeof setInterval>),
+};
 
 /** Stable, order-independent key for a question-id set, so change detection
  *  (`broadcastIfChanged`) treats "same ids, different array order" as
@@ -85,6 +157,9 @@ function questionIdsKey(questions: readonly HubPendingQuestion[]): string {
 
 export class HubClientTracker {
   private readonly clients = new Map<UUID, PeerClass>();
+  /** Connections that get `hub_status.keepAwake` (#1805 MH4). */
+  private readonly keepAwakeClients = new Set<UUID>();
+  private fallbackHandle: unknown = null;
   private readonly deps: HubClientTrackerDeps;
   /**
    * Last counts broadcast, for change detection (sessions, the pending-
@@ -101,6 +176,7 @@ export class HubClientTracker {
     sessions: number;
     questionIds: string;
     autostart: HubAutostartState;
+    keepAwake: string;
   };
 
   constructor(deps: HubClientTrackerDeps) {
@@ -112,6 +188,7 @@ export class HubClientTracker {
       sessions: census.sessions,
       questionIds: questionIdsKey(census.questions),
       autostart: deps.getAutostartState(),
+      keepAwake: '',
     };
   }
 
@@ -152,8 +229,56 @@ export class HubClientTracker {
     pendingQuestions: number;
     questions: readonly HubPendingQuestion[];
     autostart: HubAutostartState;
+    keepAwake?: HubKeepAwakeStatus;
   } {
-    return { ...this.counts(), autostart: this.deps.getAutostartState() };
+    const keepAwake = this.keepAwakeClients.size > 0 ? this.readKeepAwake() : undefined;
+    return {
+      ...this.counts(),
+      autostart: this.deps.getAutostartState(),
+      ...(keepAwake && { keepAwake }),
+    };
+  }
+
+  /** Level 1 now; a failed read is `unknown`, never a hold. */
+  private readKeepAwake(): HubKeepAwakeStatus {
+    try {
+      return this.deps.keepAwake?.read() ?? { level1: 'unknown' };
+    } catch {
+      return { level1: 'unknown' };
+    }
+  }
+
+  /** Whether this connection still gets the field; drops it from the set when it no longer does. */
+  private stillKeepAwake(connectionId: UUID): boolean {
+    if (!this.keepAwakeClients.has(connectionId)) return false;
+    let eligible = false;
+    try {
+      eligible = this.deps.keepAwake?.isEligible(connectionId) === true;
+    } catch {
+      eligible = false;
+    }
+    if (!eligible) {
+      this.keepAwakeClients.delete(connectionId);
+      this.syncFallback();
+    }
+    return eligible;
+  }
+
+  /** Run the fallback check exactly while an eligible connection is open. */
+  private syncFallback(): void {
+    const timer = this.deps.keepAwake?.timer ?? REAL_FALLBACK_TIMER;
+    if (this.keepAwakeClients.size > 0 && this.fallbackHandle === null) {
+      this.fallbackHandle = timer.set(() => this.refresh(), KEEP_AWAKE_FALLBACK_MS);
+    } else if (this.keepAwakeClients.size === 0 && this.fallbackHandle !== null) {
+      timer.clear(this.fallbackHandle);
+      this.fallbackHandle = null;
+    }
+  }
+
+  /** Stop the fallback timer (hub shutdown). */
+  dispose(): void {
+    this.keepAwakeClients.clear();
+    this.syncFallback();
   }
 
   /**
@@ -167,16 +292,26 @@ export class HubClientTracker {
    */
   onConnect(connectionId: UUID, metadata: AdapterMetadata): void {
     this.clients.set(connectionId, classifyClient(metadata));
+    let eligible = false;
+    try {
+      eligible = this.deps.keepAwake?.isEligible(connectionId) === true;
+    } catch {
+      eligible = false;
+    }
+    if (eligible) {
+      this.keepAwakeClients.add(connectionId);
+      this.syncFallback();
+    }
     const snapshot = this.snapshot();
     if (!this.broadcastIfChanged(snapshot)) {
-      this.deps.send(connectionId, this.statusMessage(snapshot));
+      this.sendStatus(connectionId, snapshot);
     }
   }
 
   onDisconnect(connectionId: UUID): void {
-    if (this.clients.delete(connectionId)) {
-      this.broadcastIfChanged(this.snapshot());
-    }
+    const tracked = this.clients.delete(connectionId);
+    if (this.keepAwakeClients.delete(connectionId)) this.syncFallback();
+    if (tracked) this.broadcastIfChanged(this.snapshot());
   }
 
   /** Re-check the census after an external change (child session
@@ -186,32 +321,63 @@ export class HubClientTracker {
     this.broadcastIfChanged(this.snapshot());
   }
 
-  private statusMessage(snapshot: ReturnType<HubClientTracker['snapshot']>): ProtocolMessage {
-    return createHubStatus({ ...snapshot, hubVersion: this.deps.hubVersion });
+  /** The common shape every peer gets; `keepAwake` is added per connection by `sendStatus`. */
+  private statusMessage(
+    snapshot: ReturnType<HubClientTracker['snapshot']>,
+    keepAwake?: HubKeepAwakeStatus,
+  ): ProtocolMessage {
+    const { keepAwake: _omitted, ...common } = snapshot;
+    return createHubStatus({
+      ...common,
+      hubVersion: this.deps.hubVersion,
+      ...(keepAwake && { keepAwake }),
+    });
   }
 
-  /** Returns true when a broadcast actually went out. */
+  /** One connection's frame: with `keepAwake` only for a still-eligible connection. */
+  private sendStatus(connectionId: UUID, snapshot: ReturnType<HubClientTracker['snapshot']>): void {
+    const keepAwake =
+      snapshot.keepAwake && this.stillKeepAwake(connectionId) ? snapshot.keepAwake : undefined;
+    this.deps.send(connectionId, this.statusMessage(snapshot, keepAwake));
+  }
+
+  /**
+   * Returns true when a status frame went out. A change in the common counts reaches every peer:
+   * as before, by one broadcast while no connection gets `keepAwake`, otherwise one frame per
+   * tracked connection so only the eligible ones see the field. A change in `keepAwake` alone
+   * reaches only the eligible connections.
+   */
   private broadcastIfChanged(snapshot: ReturnType<HubClientTracker['snapshot']>): boolean {
     const { localClients, remoteClients, sessions, questions, autostart } = snapshot;
     const questionIds = questionIdsKey(questions);
+    const keepAwake = keepAwakeKey(snapshot.keepAwake);
     const prev = this.lastEmitted;
-    if (
-      prev.local === localClients &&
-      prev.remote === remoteClients &&
-      prev.sessions === sessions &&
-      prev.questionIds === questionIds &&
-      prev.autostart === autostart
-    ) {
-      return false;
-    }
+    const commonChanged =
+      prev.local !== localClients ||
+      prev.remote !== remoteClients ||
+      prev.sessions !== sessions ||
+      prev.questionIds !== questionIds ||
+      prev.autostart !== autostart;
+    const keepAwakeChanged = snapshot.keepAwake !== undefined && prev.keepAwake !== keepAwake;
+    if (!commonChanged && !keepAwakeChanged) return false;
     this.lastEmitted = {
       local: localClients,
       remote: remoteClients,
       sessions,
       questionIds,
       autostart,
+      keepAwake,
     };
-    this.deps.broadcast(this.statusMessage(snapshot));
+    if (!commonChanged) {
+      for (const connectionId of [...this.keepAwakeClients])
+        this.sendStatus(connectionId, snapshot);
+      return true;
+    }
+    if (this.keepAwakeClients.size === 0) {
+      this.deps.broadcast(this.statusMessage(snapshot));
+      return true;
+    }
+    for (const connectionId of [...this.clients.keys()]) this.sendStatus(connectionId, snapshot);
     return true;
   }
 }
