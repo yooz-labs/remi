@@ -232,6 +232,51 @@ describe('transcript load through a harness chat (chatFor)', () => {
     expect(loaded()).toEqual(['e1', 'remi-agent-1', 'e2']);
   });
 
+  test('M2: a requester whose grant goes while the history read is pending gets no kept row', async () => {
+    const instruction = agentRowAt('remi-agent-1', 'from the parent', at(2));
+    const late = agentRowAt('remi-agent-2', 'after the history', at(9));
+    // The provider is asked at the request and again at each delivery; it answers as the Board's
+    // does, with no rows for a requester that may no longer receive them (its grant went).
+    let authorized = true;
+    const gate = Promise.withResolvers<void>();
+    const chat: HarnessChat = {
+      readHistory: async (emit) => {
+        emit(entryAt('e1', 'before', at(1)));
+        await gate.promise;
+        emit(entryAt('e2', 'the reply it triggered', at(3)));
+        return 2;
+      },
+    };
+    make(
+      () => chat,
+      () => (authorized ? [instruction, late] : []),
+    ).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
+    await waitFor(() => loaded().includes('e1'), 'the first history entry');
+    authorized = false;
+    gate.resolve();
+    await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
+    expect(loaded()).toEqual(['e1', 'e2']);
+    expect(sendCalls.at(-1)?.message).toMatchObject({ messageCount: 2 });
+  });
+
+  test('M2: an entry whose time is a stand-in (timed: false) releases no kept row', async () => {
+    const instruction = agentRowAt('remi-agent-1', 'from the parent', at(5));
+    const chat: HarnessChat = {
+      readHistory: async (emit) => {
+        // A readable time that is not the entry's own, as Codex's reload time for an untimed item.
+        emit(entryAt('e1', 'untimed', at(8)), { timed: false });
+        emit(entryAt('e2', 'later', at(6)));
+        return 2;
+      },
+    };
+    make(
+      () => chat,
+      () => [instruction],
+    ).onTranscriptLoadRequest(CID, CODEX_SESSION, REQ);
+    await waitFor(() => types().includes('transcript_load_complete'), 'the load to complete');
+    expect(loaded()).toEqual(['e1', 'remi-agent-1', 'e2']);
+  });
+
   test('M2: a Claude transcript file load merges kept agent rows by time too', async () => {
     const projectDir = path.join(projectsDir, '-Users-test-project');
     fs.mkdirSync(projectDir, { recursive: true });

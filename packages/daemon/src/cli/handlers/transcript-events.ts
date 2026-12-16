@@ -21,7 +21,7 @@ import type { StaleSessionErrorDetails, TranscriptContentMessage, UUID } from '@
 
 import { MessageAPI } from '../../api/message-api.ts';
 import type { SubagentViewRegistry } from '../../api/subagent-view-registry.ts';
-import type { Harness, HarnessChat } from '../../harness/types.ts';
+import type { Harness, HarnessChat, HistoryEntryOrigin } from '../../harness/types.ts';
 import type { SessionBindingStore, TranscriptIndex } from '../../session/index.ts';
 import type {
   TranscriptDiscovery,
@@ -101,9 +101,14 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
    * The kept extra rows of one load, merged into its history by creation time (M2): each row goes
    * out just before the first history entry created at or after it, the rest after the history.
    * A client keeps the replay's order, so appending them all would move an old parent instruction
-   * after the reply it triggered. An entry without a readable time releases nothing, and a row
-   * without one goes after the history. Rows keep the entry ids they were first sent with, and
-   * `sent` counts only the rows whose send went through.
+   * after the reply it triggered. An entry whose time is not its own (unreadable, or a harness's
+   * stand-in such as Codex's reload time for an untimed item, `timed: false`) releases nothing, and
+   * a row without a time goes after the history. The history read is asynchronous, so the rows
+   * captured at the request are asked for again at each release: a row goes out only while it is
+   * still one the requester may receive (its grant, opt-in and the session's visibility still
+   * hold, read as the provider returning rows at all), and the rest of a load whose requester lost
+   * that are dropped unsent. Rows keep the entry ids they were first sent with, and `sent` counts
+   * only the rows whose send went through.
    */
   function extraRowMerger(connectionId: UUID, sessionId: string) {
     const createdAt = (row: TranscriptContentMessage): number => Date.parse(row.message.createdAt);
@@ -116,15 +121,29 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
     );
     let sent = 0;
     const release = (until: number): void => {
+      if (rows.length === 0) return;
+      const due: TranscriptContentMessage[] = [];
       while (rows.length > 0) {
         const at = createdAt(rows[0] as TranscriptContentMessage);
-        if (until !== Number.POSITIVE_INFINITY && !(at <= until)) return;
-        if (send(connectionId, rows.shift() as TranscriptContentMessage)) sent++;
+        if (until !== Number.POSITIVE_INFINITY && !(at <= until)) break;
+        due.push(rows.shift() as TranscriptContentMessage);
       }
+      if (due.length === 0) return;
+      // Checked again at delivery, not only at the request (RV-M2-r2 #1): the provider gives a
+      // requester that may no longer receive them no rows, and this load's rows then stay unsent.
+      if ((deps.extraRows?.(connectionId, sessionId) ?? []).length === 0) {
+        rows.length = 0;
+        return;
+      }
+      for (const row of due) if (send(connectionId, row)) sent++;
     };
     return {
-      /** Release the rows created no later than `entry`, before it is sent. */
-      before(entry: TranscriptContentMessage): void {
+      /**
+       * Release the rows created no later than `entry`, before it is sent. `timed: false` says the
+       * entry's time is a stand-in, not its own, so it releases nothing.
+       */
+      before(entry: TranscriptContentMessage, origin?: HistoryEntryOrigin): void {
+        if (origin?.timed === false) return;
         const at = createdAt(entry);
         if (Number.isFinite(at)) release(at);
       },
@@ -164,8 +183,8 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
   ): void {
     const extras = extraRowMerger(connectionId, sessionId);
     void (async () => {
-      const count = await chat.readHistory((message) => {
-        extras.before(message);
+      const count = await chat.readHistory((message, origin) => {
+        extras.before(message, origin);
         // A send that is refused means the requester's connection is gone: the read stops here,
         // so no page more is asked for on its behalf.
         if (!send(connectionId, message)) throw new RequesterGone();

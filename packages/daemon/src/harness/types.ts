@@ -126,13 +126,25 @@ export interface DecisionChannel {
  * context's `sendAndRecord`, as Claude's transcript binder does, so a client that is connected
  * sees a new message without asking.
  */
+/**
+ * Where a replayed history entry's `createdAt` came from (M2, RV-M2-r2 #5). `timed: false` means
+ * the history carried no usable time for it and the harness put a stand-in there (Codex uses the
+ * reload time), so the entry must not be ordered against other rows by that time. Absent means
+ * the time is the entry's own.
+ */
+export interface HistoryEntryOrigin {
+  readonly timed: boolean;
+}
+
 export interface HarnessChat {
   /**
    * Replay the session's history oldest first through `emit`, one `transcript_content` per
    * message, as pages arrive. Resolves with the number of messages emitted; rejects when the
    * history cannot be read (what was emitted before stays emitted).
    */
-  readHistory(emit: (message: TranscriptContentMessage) => void): Promise<number>;
+  readHistory(
+    emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
+  ): Promise<number>;
 }
 
 /** Structured input never types an Enter into an unreadable harness modal (#1207). */
