@@ -344,6 +344,13 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       // third-party detach (attachedConnId !== connectionId). For self-detach,
       // onDisconnect will clean up when the WebSocket actually closes.
       for (const attachedConnId of attachedConnIds) {
+        // A third-party detach is told to every other attached client too (RV-M2-r2 #4), before it
+        // is untracked: its socket stays open, and without this it would keep showing the session
+        // as attached (and offering takeover) from its last hello. The ack carries no request id;
+        // a client that gets one for its attached session ends that attachment.
+        if (attachedConnId !== connectionId) {
+          send(attachedConnId, createDetachSessionAck(sessionId, true));
+        }
         sessionRegistry.detachConnection(attachedConnId, true);
         if (attachedConnId !== connectionId) {
           untrackConnection(attachedConnId);

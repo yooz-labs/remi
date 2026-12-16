@@ -492,9 +492,32 @@ describe('createSessionHandlers', () => {
 
       makeHandlers().onDetachSession(CID, sessionId, REQ);
 
-      expect(sendCalls).toHaveLength(1);
+      // The requester's ack, and the detached client is told too (RV-M2-r2 #4): its socket stays
+      // open, so without the notice it would keep showing the session as attached.
+      expect(sendCalls).toHaveLength(2);
+      expect(sendCalls.map((c) => c.connectionId)).toEqual([CID, OTHER_CID]);
+      for (const call of sendCalls) {
+        expect(call.message).toMatchObject({
+          type: 'detach_session_ack',
+          sessionId,
+          success: true,
+        });
+      }
       expect(untrackCalls).toEqual([OTHER_CID]);
       expect(connectionRemovedCount).toBe(1);
+    });
+
+    test('a detach by one of several attached clients tells the others, not itself twice', () => {
+      const sessionId = sessionRegistry.createSessionId();
+      sessionRegistry.registerSession(sessionId, '/test/dir', fakePTY(), fakeMessageAPI());
+      sessionRegistry.attachConnection(sessionId, CID);
+      sessionRegistry.attachConnection(sessionId, OTHER_CID);
+
+      makeHandlers().onDetachSession(CID, sessionId, REQ);
+
+      expect(sendCalls.map((c) => c.connectionId)).toEqual([CID, OTHER_CID]);
+      expect(sendCalls.every((c) => c.message.type === 'detach_session_ack')).toBe(true);
+      expect(untrackCalls).toEqual([OTHER_CID]);
     });
   });
 });

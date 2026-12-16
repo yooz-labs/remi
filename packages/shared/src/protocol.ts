@@ -1906,7 +1906,12 @@ export interface DetachSessionMessage {
   readonly sessionId: UUID;
 }
 
-/** Acknowledgment that detach was processed; sent before the server closes the connection */
+/**
+ * Acknowledgment that a detach was processed. The daemon sends it to the requester and, for a
+ * successful detach, to every other client that was attached to the session (no request id ties
+ * it to a request; M2, RV-M2-r2 #4). It does not close the connection: a client that gets a
+ * successful one for its attached session treats that attachment as ended.
+ */
 export interface DetachSessionAckMessage {
   readonly type: 'detach_session_ack';
   readonly id: UUID;
