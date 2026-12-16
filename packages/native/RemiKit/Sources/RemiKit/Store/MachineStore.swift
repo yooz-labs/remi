@@ -698,6 +698,10 @@ public final class MachineStore {
     @ObservationIgnored var ownedBeforeRelayRegisterExchange: (@MainActor (RelayPushRequest) async -> Void)?
     /// Runs at the start of each direct registration attempt, under the attempt, before any check.
     @ObservationIgnored var ownedBeforePairedNotificationExchange: (@MainActor () async -> Void)?
+    /// Stands in for the host's `notification_host_response` bytes (decoded strictly) in place of
+    /// the socket round trip, as an HTTP response fixture would; it runs where the attempt awaits
+    /// the live handshake key, so a test can change the inputs during that await.
+    @ObservationIgnored var ownedPairedNotificationHostResponse: (@MainActor () async -> Data)?
     #endif
     @ObservationIgnored private let pushStore: RemiPushStore?
     @ObservationIgnored private var pushTrustIntents: Set<MachineEndpoint> = []
@@ -1198,16 +1202,12 @@ public final class MachineStore {
             if let observe = ownedBeforePairedNotificationExchange { await observe() }
             #endif
             try validate()
-            let (key, validateConnection) = try await connection.notificationHostPermit()
-            guard current() else { throw RemiPushError.changed }
-            let request = NotificationHostRequest(action: continueAfterInactivity ? "continue" : "enable")
-            let response = try await connection.exchange(request, id: request.id, expected: .notificationHost,
-                until: .now.advanced(by: .seconds(12)), validate: { try validate(); try validateConnection() })
-            try validate()
-            try validateConnection()
-            guard current(), try await connection.notificationHostKey() == key,
-                  case .notificationHost(let status) = response else { throw RemiPushError.changed }
+            let (key, validateConnection, status) = try await exchangeNotificationHost(connection,
+                continueAfterInactivity: continueAfterInactivity, validate: validate, current: current)
             guard status.success else {
+                // The token or preferences changed while the host answered: a stale refusal
+                // leaves the result to the deferred restore instead of publishing it.
+                guard notificationInputsGeneration == inputs else { throw RemiPushError.changed }
                 pairedNotificationStates[host] = status.error == "HOST_SETUP_REQUIRED" ? .hostSetupRequired :
                     status.error == "UNSUPPORTED" ? .unsupported : .failed
                 return
@@ -1238,6 +1238,31 @@ public final class MachineStore {
             // A stale attempt leaves the result to the deferred restore above.
             if current(), notificationInputsGeneration == inputs { pairedNotificationStates[host] = .failed }
         }
+    }
+
+    /// The `notification_host_request` round trip on the authenticated direct socket, ending
+    /// with the live handshake key the response is bound to.
+    private func exchangeNotificationHost(_ connection: RemiConnection, continueAfterInactivity: Bool,
+                                          validate: @escaping @Sendable () throws -> Void,
+                                          current: () -> Bool) async throws
+        -> (Data, @Sendable () throws -> Void, NotificationHostResponse) {
+        #if DEBUG
+        if let respond = ownedPairedNotificationHostResponse {
+            let bytes = await respond()
+            guard current() else { throw RemiPushError.changed }
+            return (Data(repeating: 0x07, count: 32), {}, try NotificationHostResponse.decode(bytes))
+        }
+        #endif
+        let (key, validateConnection) = try await connection.notificationHostPermit()
+        guard current() else { throw RemiPushError.changed }
+        let request = NotificationHostRequest(action: continueAfterInactivity ? "continue" : "enable")
+        let response = try await connection.exchange(request, id: request.id, expected: .notificationHost,
+            until: .now.advanced(by: .seconds(12)), validate: { try validate(); try validateConnection() })
+        try validate()
+        try validateConnection()
+        guard current(), try await connection.notificationHostKey() == key,
+              case .notificationHost(let status) = response else { throw RemiPushError.changed }
+        return (key, validateConnection, status)
     }
 
     private var notificationOwnedSession: URLSession? {

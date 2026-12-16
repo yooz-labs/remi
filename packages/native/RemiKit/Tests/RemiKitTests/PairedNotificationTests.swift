@@ -674,8 +674,39 @@ struct PairedNotificationTests {
             try await Self.wait("the Enable to finish") { !coordinator.enabling }
             #expect(store.pairedNotificationState(for: endpoint) != .failed, "The stale attempt published .failed")
             #expect(coordinator.notice == nil, "The stale attempt's failure was announced")
-            try await Self.wait("the new token's registration") { attempts == 2 }
+            try await Self.wait("the new token's registration") {
+                attempts == 2 && store.pairedNotificationState(for: endpoint) != .registering
+            }
+
+            // A host refusal publishes its state while the inputs are unchanged...
+            store.ownedPairedNotificationHostResponse = { Self.hostRefusal("HOST_SETUP_REQUIRED") }
+            await store.ensurePushSubscription(for: endpoint, waitForInFlight: true)
+            #expect(store.pairedNotificationState(for: endpoint) == .hostSetupRequired)
+            // ...but a refusal that lands after the token changed during the key await is stale:
+            // the prior state is restored, not `.failed`.
+            var refusals = 0
+            store.ownedPairedNotificationHostResponse = {
+                refusals += 1
+                if refusals == 1 {
+                    #expect(coordinator.installPushToken(Data(repeating: 0xef, count: 32), environment: "sandbox", on: store))
+                } else {
+                    while !probe.released { try? await Task.sleep(for: .milliseconds(10)) }
+                }
+                return Self.hostRefusal("CAPACITY")
+            }
+            probe.released = false
+            await store.ensurePushSubscription(for: endpoint, waitForInFlight: true)
+            #expect(refusals >= 1)
+            #expect(store.pairedNotificationState(for: endpoint) != .failed, "A stale CAPACITY refusal published .failed")
+            #expect(store.pairedNotificationState(for: endpoint) == .hostSetupRequired)
         }
+    }
+
+    private static func hostRefusal(_ error: String) -> Data {
+        Data("""
+        {"type":"notification_host_response","id":"r1","timestamp":"2026-12-16T00:00:00Z",\
+        "requestId":"q1","success":false,"error":"\(error)"}
+        """.utf8)
     }
 
     /// The store's own token and READY refreshes of an enabled relay route pass the
