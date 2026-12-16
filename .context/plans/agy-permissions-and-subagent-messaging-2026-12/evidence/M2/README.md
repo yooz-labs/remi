@@ -86,3 +86,34 @@ Each revert below was applied alone and then restored.
 - Rendered evidence for compact iPhone, resizable iPad and Mac is pending: the views are compile-verified only, and nothing was rendered or run on a signed device.
 - No live end-to-end run with a real hub, a real parent harness and a client; the hub path is covered with IPC fixture daemons.
 - The A3b live ACP gate (Q2) is unchanged by this card.
+
+## Review round RV-M2-r1 (five Important findings)
+
+Fixed on top of `edf6fe1e`, one push.
+
+| Finding | Fix | Test | Revert check |
+| --- | --- | --- | --- |
+| 1. Board pushes reached a revoked device | Each Board recipient runs the connection's own grant check (`Connection.routeStillAuthorized`) before every push; a revoked socket is closed, not sent to | `an idle device whose grant is removed gets no Board push when another client changes the latch` (real sockets, two devices) | Without the check: that test and the `grant` replacement test fail |
+| 2. A readiness refresh was treated as a reconnect | Web: a pending control records `ConnectionState.socket` (one object per WebSocket) and is lost only when that socket closes or is replaced; the per-hello loss is gone. Native: `RemiConnection` keeps one Board id per admitted socket (`signedBoardOrigin`), and the store loses a request only on a non-connected state or a new generation | Web: `a readiness refresh ... keeps the request in flight`, `a genuine reconnect ... loses the request`. Native: `aReadinessRefreshKeepsTheRequestInFlight`, `aGenuineReconnectLosesTheRequest` | Each refresh test fails with the old rule |
+| 3. Wire deduplication bypassed the control contract | `subagent_control_request` skips the connection's generic duplicate guard; `SubagentControlService` owns repeats | `a repeated request id on the wire reaches the service: joined once, a reused id refused` (replaces the receipt-only test) | Fails with the guard restored |
+| 4. Controls offered without an attachment | Web: `workerConnection` needs `attachState: attached` and a live `boardAttachment` (set by an attached ack, kept across a refresh, cleared on detach, session end, stop and socket drop). Native: availability needs the route's `attachedSessionID`, cleared by `session_update.endedAt`, `SESSION_ENDED` and a successful stop | Web: query, queued, detached and route-replaced cases in `read-only when the daemon would refuse`, plus `nextBoardAttachment`. Native: `onlyACurrentAttachmentOffersTheControl` | Each fails when only the named session is checked |
+| 5. History reload moved agent rows to the end | Kept agent rows are merged into a history load by `message.createdAt`, each before the first entry created at or after it, with their stable ids; untimed rows go last | Chat path: instruction, reply, newer entry, newer row in order; an untimed entry; the Claude transcript-file path | All three fail with the merge disabled |
+
+Notes:
+
+- Finding 1 changes the `grant` case of the queued-control test: the accepted write's agent row now closes the revoked socket, so no result reaches it (the latch is unchanged, as before).
+- Native's per-socket Board id is checked in the store through `ownedSubagentSocket`; no real-socket Native test drives two `hello_ack` frames on one socket.
+- Native adopts the daemon's replay order, so finding 5 is fixed at the daemon; no Native change.
+
+Gates on the final head:
+
+| Command | Result |
+| --- | --- |
+| `bun run typecheck && bun run typecheck:web && bun run typecheck:web-tests && bun run lint && typos` | exit 0; Biome `Found 52 warnings.` (pre-existing) |
+| The daemon and shared gate list above, plus `packages/daemon/tests/server/` | `4115 pass`, `0 fail` |
+| `bun test packages/web/tests/components/ packages/web/tests/lib/` | `964 pass`, `0 fail` |
+| `bun test packages/daemon/tests` (whole suite, one process) | `7864 pass`, `45 fail`; the failing files fail identically, file by file, on `edf6fe1e` (push-event-boundaries 19, claude-session 12, run-bun-test-batches 4, claude-wire-identity 3, hub-create-session 2, model 1, run-bun-test-with-diagnostics 1); capability-token, profile-launch and direct-tls-local-routing pass alone |
+| `swift test --package-path packages/native/RemiKit --skip PairingAttemptTests` | `1485 tests in 165 suites`, 7 issues in the same three baseline suites; `MachineRecoveryIntegrationTests`, `StartupPoolIsolationTests` and `SubagentBoardTests` alone: `46 tests in 3 suites passed` |
+| `xcodebuild` RemiMac Debug and Release, RemiPhone Debug and Release (`generic/platform=iOS Simulator`), RemiPhone Release (`generic/platform=iOS`) | `** BUILD SUCCEEDED **` each |
+
+All runs used `TMPDIR=/Volumes/S1/tmp/remi-m2`.
