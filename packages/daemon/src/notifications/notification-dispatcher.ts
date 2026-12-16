@@ -324,7 +324,10 @@ export function buildSecurePushText(
   // a rule they saw only in part.
   const grantLine = secureGrantLine(question.options[1] as QuestionOption);
   const body = `${shown}\n${grantLine}`;
-  if (grantLine.includes('...') || new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES) {
+  if (
+    isTruncatedGrantLine(grantLine) ||
+    new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES
+  ) {
     return { title, body: ask, reviewOnly: true };
   }
   return { title, body };
@@ -337,6 +340,21 @@ const SECURE_BODY_MAX_BYTES = 512;
  *  `RemiPushActions.swift` (`NativePushActionPolicy.grantLine`) builds the same line. */
 export function secureGrantLine(option: QuestionOption): string {
   return option.description ? `${option.label} (${option.description})` : option.label;
+}
+
+/**
+ * Whether a grant line carries the hook bridge's truncation marks: `truncateLabel` ends a label
+ * with "...", and an `addRules` label cut in its rule reads "... for this session", followed by
+ * " (" when a description or a `disambiguateLabels` suffix comes after it. A complete rule that
+ * merely contains "..." (`git diff main...HEAD`) is not truncated. `RemiPushActions.swift` matches
+ * the same marks.
+ */
+export function isTruncatedGrantLine(line: string): boolean {
+  return (
+    line.endsWith('...') ||
+    line.endsWith('... for this session') ||
+    line.includes('... for this session (')
+  );
 }
 
 /** Why the phone is told to answer at the terminal (#1126); see

@@ -12,6 +12,7 @@ import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { optionsFromSuggestions } from '../../src/hooks/hook-event-bridge.ts';
 import {
   buildSecurePushText,
+  isTruncatedGrantLine,
   pushCategoryFor,
   secureGrantLine,
 } from '../../src/notifications/notification-dispatcher.ts';
@@ -188,6 +189,27 @@ test('a standing grant whose rule the hook bridge truncated is review-only (N1)'
   const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
   expect(context?.payload.type).toBe('informational');
   expect(context?.payload.actionable).toBe(false);
+});
+
+test('a complete rule containing "..." keeps its signed grant line (N1)', () => {
+  const q = claudeStandingGrant('Allow Bash?', 'git diff main...HEAD');
+  const standing = q.options[1] as Question['options'][number];
+  expect(standing.label).toBe('Yes, allow git diff main...HEAD for this session');
+  expect(isTruncatedGrantLine(secureGrantLine(standing))).toBe(false);
+  const text = buildSecurePushText('owned', q);
+  expect(text.reviewOnly).toBeUndefined();
+  expect(text.body).toBe('Allow Bash?\nYes, allow git diff main...HEAD for this session');
+});
+
+test('the hook bridge truncation marks are recognized with or without a description (N1)', () => {
+  const cut = 'Yes, allow npm run build && curl -s https://example.com/... for this session';
+  expect(isTruncatedGrantLine(cut)).toBe(true);
+  expect(isTruncatedGrantLine(`${cut} (repo only)`)).toBe(true);
+  expect(isTruncatedGrantLine(`${cut} (2)`)).toBe(true);
+  expect(isTruncatedGrantLine('Yes, and switch to some very long mode...')).toBe(true);
+  expect(isTruncatedGrantLine('Yes, allow git diff main...HEAD for this session (repo only)')).toBe(
+    false,
+  );
 });
 
 test('a one-time permission push keeps its body unchanged (N1)', () => {

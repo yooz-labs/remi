@@ -69,6 +69,14 @@ struct NativePushActionTests {
                 // The daemon's buildSecurePushText ends a REMI_YNA body with the grant line.
                 if change == "claudeStandingRule" { payload["body"] = ask + "\nYes, allow Bash(git status) for this session" }
             }
+            if change == "claudeStandingRange" {
+                // A complete rule that contains "..." is not a truncation mark.
+                let label = "Yes, allow Bash(git diff main...HEAD) for this session"
+                standing["label"] = label
+                standing["description"] = NSNull()
+                let ask = try #require(payload["body"] as? String)
+                payload["body"] = ask + "\n" + label
+            }
             if change == "claudeStandingTruncated" {
                 // The exact label hook-event-bridge.ts gives the daemon test's long rule; an older daemon
                 // still signs that label as the body's grant line.
@@ -146,6 +154,17 @@ struct NativePushActionTests {
             #expect(opened.body.hasSuffix("... for this session"))
             #expect(try context.store.actionSet(for: opened) == nil)
             #expect(opened.nativeAnswerChoices.count == 3)
+        }
+    }
+
+    /// A complete rule that only contains "..." (`git diff main...HEAD`) keeps its short lock-screen grant.
+    @Test func completeRuleWithEllipsisKeepsLockScreenGrant() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let (context, carrier) = try Self.inputs(category: "REMI_YNA", change: "claudeStandingRange")
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: carrier)
+            let set = try #require(try context.store.actionSet(for: opened))
+            #expect(set.actions.map(\.title) == ["Deny", "Allow once", "Allow \u{00b7} This session"])
         }
     }
 

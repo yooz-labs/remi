@@ -75,8 +75,14 @@ enum NativePushActionPolicy {
     /// and a push without that line (an older daemon) keeps the full title or goes to the app.
     /// A standing rule the daemon shortened with "..." (`hook-event-bridge.ts` cuts a long rule).
     /// The person would grant a rule they saw only in part, so it is answered in the app (ADR 0031).
+    /// Only the bridge's marks count (the daemon's `isTruncatedGrantLine`): a label ending "...", or
+    /// "... for this session" at the end or before " (". A complete rule such as
+    /// `git diff main...HEAD` keeps its lock-screen grant.
     static func truncatedStandingRule(_ option: VerifiedPushOption) -> Bool {
-        option.standingGrant == "addRules" && (option.label.contains("...") || grantLine(option).contains("..."))
+        guard option.standingGrant == "addRules" else { return false }
+        return [option.label, grantLine(option)].contains { line in
+            line.hasSuffix("...") || line.hasSuffix("... for this session") || line.contains("... for this session (")
+        }
     }
     static func actionTitle(_ option: VerifiedPushOption, in notification: VerifiedPushNotification) -> String {
         guard notification.category == "REMI_YNA", option.standingGrant == "addRules",
