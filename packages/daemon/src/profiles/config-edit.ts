@@ -15,25 +15,122 @@ export interface ConfigTransactionPlan<T> {
   readonly rollback?: () => void;
 }
 
+/**
+ * Why a strict transaction refused before or instead of its plan (#1805): `busy` (another edit
+ * holds the lock), `unsupported-file` (a symlink, not a regular file, owned by another user, or
+ * not UTF-8), `changed` (the file changed between the read under the lock and the commit),
+ * `exists` (a file appeared where the plan expected none). A plan refusal carries the plan's own
+ * code; any other failure carries none.
+ */
+export type ConfigTransactionRefusalCode = 'busy' | 'unsupported-file' | 'changed' | 'exists';
+
 export type ConfigTransactionOutcome<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly refused: string; readonly thrown?: unknown };
+  | {
+      readonly ok: false;
+      readonly refused: string;
+      readonly thrown?: unknown;
+      readonly code?: ConfigTransactionRefusalCode | string;
+    };
 
 export interface EditConfigOptions<T> {
   readonly configPath: string;
   readonly createParent?: boolean;
   readonly lockBusyMessage?: string;
+  /**
+   * The settings writer's mode (#1805, ADR 0052). Off by default, so the profile commands behave
+   * as before. On:
+   * - the path itself must be absent or a regular file owned by this user, never a symlink, and its
+   *   bytes must be UTF-8 (the edit works on text, and a lossy decode would change other bytes);
+   * - the lock and the destination are the path with its directory resolved, which is the same
+   *   lock file a profile edit of the same file takes;
+   * - immediately before the commit, the file's identity and bytes are read again and must equal
+   *   what the plan saw (a hand edit or a writer outside the lock in between refuses `changed`);
+   * - a file the plan saw absent is created with a no-clobber link, so one that appeared after the
+   *   read refuses `exists` instead of being replaced.
+   * An editor that ignores the lock and writes inside the last check's window is not detected;
+   * see ADR 0052.
+   */
+  readonly strict?: boolean;
   readonly plan: (state: {
     readonly existing: string;
     readonly destination: string;
+    /** Whether the file existed when it was read under the lock. */
+    readonly exists: boolean;
+    /** The exact bytes read under the lock (empty for an absent file). */
+    readonly bytes: Buffer;
   }) =>
     | { readonly ok: true; readonly tx: ConfigTransactionPlan<T> }
-    | { readonly ok: false; readonly refused: string };
+    | { readonly ok: false; readonly refused: string; readonly code?: string };
+}
+
+export interface FileSnapshot {
+  readonly exists: boolean;
+  readonly bytes: Buffer;
+  readonly dev: number;
+  readonly ino: number;
+  readonly mode: number;
+}
+
+export class StrictConfigRefusal extends Error {
+  constructor(
+    readonly code: ConfigTransactionRefusalCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** The path with its directory resolved, as the destination of a strict edit. */
+export function strictDestination(configPath: string): string {
+  const parent = path.dirname(configPath);
+  try {
+    return path.join(fs.realpathSync(parent), path.basename(configPath));
+  } catch {
+    return configPath;
+  }
+}
+
+/** Read a strict file without following a symlink at the last component. */
+export function strictSnapshot(destination: string): FileSnapshot {
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      destination,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT')
+      return { exists: false, bytes: Buffer.alloc(0), dev: 0, ino: 0, mode: 0 };
+    if (code === 'ELOOP' || code === 'EMLINK')
+      throw new StrictConfigRefusal('unsupported-file', 'config.toml is a symbolic link');
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile())
+      throw new StrictConfigRefusal('unsupported-file', 'config.toml is not a regular file');
+    const uid = process.getuid?.();
+    if (uid !== undefined && stat.uid !== uid)
+      throw new StrictConfigRefusal('unsupported-file', 'config.toml is owned by another user');
+    const bytes = fs.readFileSync(fd);
+    if (!Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes))
+      throw new StrictConfigRefusal('unsupported-file', 'config.toml is not UTF-8');
+    return { exists: true, bytes, dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sameSnapshot(a: FileSnapshot, b: FileSnapshot): boolean {
+  return a.exists === b.exists && a.dev === b.dev && a.ino === b.ino && a.bytes.equals(b.bytes);
 }
 
 /**
  * Lock `<destination>.lock` (resolving symlink targets cleanly), read existing TOML,
  * validate and write the updated file atomically via temporary file + chmod + fsync + renameSync.
+ * `strict` adds the settings writer's checks (see {@link EditConfigOptions.strict}).
  */
 export function editConfigFile<T>(options: EditConfigOptions<T>): ConfigTransactionOutcome<T> {
   let lock: string | undefined;
@@ -42,13 +139,23 @@ export function editConfigFile<T>(options: EditConfigOptions<T>): ConfigTransact
   let createdParent: string | undefined;
   let parent: string | undefined;
   let activeTx: ConfigTransactionPlan<T> | undefined;
+  const strict = options.strict === true;
 
   try {
-    const exists = fs.existsSync(options.configPath);
-    if (!exists && !options.createParent) {
-      return { ok: false, refused: `Config file not found: ${options.configPath}` };
+    let destination: string;
+    if (strict) {
+      const before = strictSnapshot(strictDestination(options.configPath));
+      if (!before.exists && !options.createParent) {
+        return { ok: false, refused: 'Config file not found: config.toml' };
+      }
+      destination = strictDestination(options.configPath);
+    } else {
+      const exists = fs.existsSync(options.configPath);
+      if (!exists && !options.createParent) {
+        return { ok: false, refused: `Config file not found: ${options.configPath}` };
+      }
+      destination = exists ? fs.realpathSync(options.configPath) : options.configPath;
     }
-    const destination = exists ? fs.realpathSync(options.configPath) : options.configPath;
     parent = path.dirname(destination);
     if (options.createParent) {
       createdParent = fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -67,19 +174,43 @@ export function editConfigFile<T>(options: EditConfigOptions<T>): ConfigTransact
       return {
         ok: false,
         refused: options.lockBusyMessage ?? 'Another profile edit is in progress. Try again.',
+        ...(strict && { code: 'busy' }),
       };
     }
 
-    const existing = fs.existsSync(destination) ? fs.readFileSync(destination, 'utf8') : '';
-    const planned = options.plan({ existing, destination });
+    let snapshot: FileSnapshot | undefined;
+    let existing: string;
+    let exists: boolean;
+    let bytes: Buffer;
+    if (strict) {
+      snapshot = strictSnapshot(destination);
+      exists = snapshot.exists;
+      bytes = snapshot.bytes;
+      existing = bytes.toString('utf8');
+    } else {
+      exists = fs.existsSync(destination);
+      existing = exists ? fs.readFileSync(destination, 'utf8') : '';
+      bytes = Buffer.from(existing, 'utf8');
+    }
+    const planned = options.plan({ existing, destination, exists, bytes });
     if (!planned.ok) {
-      return { ok: false, refused: planned.refused };
+      return {
+        ok: false,
+        refused: planned.refused,
+        ...(planned.code !== undefined && { code: planned.code }),
+      };
     }
     const tx = planned.tx;
     activeTx = tx;
 
     temporary = path.join(parent, `.config-${randomUUID()}.tmp`);
-    const mode = fs.existsSync(destination) ? fs.statSync(destination).mode & 0o777 : 0o600;
+    const mode = strict
+      ? snapshot?.exists
+        ? snapshot.mode
+        : 0o600
+      : fs.existsSync(destination)
+        ? fs.statSync(destination).mode & 0o777
+        : 0o600;
     const fd = fs.openSync(temporary, 'wx', mode);
     try {
       fs.fchmodSync(fd, mode);
@@ -90,11 +221,41 @@ export function editConfigFile<T>(options: EditConfigOptions<T>): ConfigTransact
     }
 
     tx.beforeRename?.();
-    fs.renameSync(temporary, destination);
+    if (strict && snapshot) {
+      if (!sameSnapshot(snapshot, strictSnapshot(destination)))
+        throw new StrictConfigRefusal('changed', 'config.toml changed during the edit');
+      if (snapshot.exists) {
+        fs.renameSync(temporary, destination);
+      } else {
+        try {
+          fs.linkSync(temporary, destination);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+            throw new StrictConfigRefusal('exists', 'config.toml appeared during the edit');
+          throw error;
+        }
+        fs.unlinkSync(temporary);
+      }
+      try {
+        const directory = fs.openSync(parent, 'r');
+        try {
+          fs.fsyncSync(directory);
+        } finally {
+          fs.closeSync(directory);
+        }
+      } catch {
+        // The rename is already visible; a failed directory sync loses only crash durability.
+      }
+    } else {
+      fs.renameSync(temporary, destination);
+    }
     temporary = undefined;
     activeTx = undefined;
     return { ok: true, value: tx.value };
   } catch (error) {
+    if (error instanceof StrictConfigRefusal) {
+      return { ok: false, refused: error.message, code: error.code };
+    }
     return {
       ok: false,
       refused: error instanceof Error ? error.message : String(error),
@@ -134,13 +295,13 @@ export function editConfigFile<T>(options: EditConfigOptions<T>): ConfigTransact
   }
 }
 
-interface SourceLine {
+export interface SourceLine {
   readonly raw: string;
   readonly content: string;
   readonly eol: '\r\n' | '\n' | '';
 }
 
-function splitSourceLines(text: string): SourceLine[] {
+export function splitSourceLines(text: string): SourceLine[] {
   if (text === '') return [];
   const lines: SourceLine[] = [];
   let start = 0;
@@ -294,7 +455,7 @@ function advanceLexState(line: string, state: LexState): void {
   }
 }
 
-function extractTrailingComment(valueText: string): {
+export function extractTrailingComment(valueText: string): {
   readonly hasValue: boolean;
   readonly suffix: string;
 } {
@@ -369,7 +530,7 @@ function extractTrailingComment(valueText: string): {
   return { hasValue: true, suffix: '' };
 }
 
-interface ParsedSection {
+export interface ParsedSection {
   readonly headerLine: number;
   readonly segments: readonly string[];
   readonly kind: 'root' | 'table' | 'array_table';
@@ -380,7 +541,7 @@ interface ParsedSection {
   lastStatementEndLine: number; // last line of a key-value assignment (or headerLine if none)
 }
 
-interface ParsedAssignment {
+export interface ParsedAssignment {
   readonly startLine: number;
   readonly endLine: number;
   readonly segments: readonly string[];
@@ -389,7 +550,7 @@ interface ParsedAssignment {
   readonly equalsOffsetInStartLine: number;
 }
 
-function analyzeToml(lines: readonly SourceLine[]): ParsedSection[] | null {
+export function analyzeToml(lines: readonly SourceLine[]): ParsedSection[] | null {
   const sections: ParsedSection[] = [
     {
       headerLine: -1,
@@ -587,7 +748,7 @@ function verifyProfilesDelta(
   return verifyTarget(target, newP);
 }
 
-function detectEol(lines: readonly SourceLine[]): '\r\n' | '\n' {
+export function detectEol(lines: readonly SourceLine[]): '\r\n' | '\n' {
   for (const line of lines) {
     if (line.eol === '\r\n') return '\r\n';
     if (line.eol === '\n') return '\n';

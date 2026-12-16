@@ -1,0 +1,16 @@
+{
+  "type": "hub_status",
+  "id": "b8d23f67-ce36-48ff-8b6a-f36f1779d535",
+  "timestamp": "2026-12-16T19:47:58.725Z",
+  "localClients": 1,
+  "remoteClients": 0,
+  "sessions": 2,
+  "hubVersion": "0.9.5-dev.1",
+  "pendingQuestions": 0,
+  "questions": [],
+  "autostart": "installed",
+  "keepAwake": {
+    "level1": "holding",
+    "level1Sessions": 1
+  }
+}

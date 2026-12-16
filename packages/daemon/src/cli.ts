@@ -169,6 +169,7 @@ import { DetachScanner } from './cli/detach-scanner.ts';
 import { AcpChatIngress } from './cli/handlers/agy-acp-ingress.ts';
 import { ChatAcceptanceTracker } from './cli/handlers/chat-acceptance.ts';
 import { createCompactEventHandlers } from './cli/handlers/compact-events.ts';
+import { createConfigEventHandlers } from './cli/handlers/config-events.ts';
 import {
   type ConnectionHandlers,
   createConnectionHandlers,
@@ -215,6 +216,7 @@ import {
 import { type TrivialHandlers, createTrivialHandlers } from './cli/handlers/trivial-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
 import { HubClientTracker } from './cli/hub-client-tracker.ts';
+import { summarizeLevel1 } from './cli/hub-client-tracker.ts';
 import { buildVisibleHubQuestionCensus } from './cli/hub-question-census.ts';
 import type { LiveSessionsCollectResult } from './cli/live-sessions-watcher.ts';
 import { startLiveSessionsWatcher } from './cli/live-sessions-watcher.ts';
@@ -258,6 +260,7 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { newRevisionKey } from './config/settings-writer.ts';
 import { acpQualification, parseAcpMcpHostArgs } from './harness/agy/acp-launch.ts';
 import { AGY_ACP_RECEIPT_RELATIVE } from './harness/agy/acp-qualification.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
@@ -372,6 +375,7 @@ import {
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
 import type { InboxWriter } from './session/session-inbox.ts';
+import { type AwakeHoldObservation, readAwakeHold } from './session/session-registry-file.ts';
 import {
   normalizeHarnessSession,
   normalizeHeadlessHarnessSession,
@@ -855,6 +859,7 @@ if (cliSubcommand === 'pair') {
         ...(cliPublicOnly !== undefined && { publicOnly: cliPublicOnly }),
         ...(cliLabel !== undefined && { label: cliLabel }),
         ...(cliRemoveFingerprint !== undefined && { removeFingerprint: cliRemoveFingerprint }),
+        subcommandArgs: parsedArgs.subcommandArgs,
       }),
     );
   }
@@ -1617,7 +1622,14 @@ const awakeWiring = new AwakeWiring({
   serveMode,
   config: remiConfig.awake,
   log: (message) => log(message),
+  // #1805 MH4: each session's level 1 observation, for the hub's `hub_status.keepAwake`.
+  publish: (sessionId, state) => liveSessionsRegistry.setAwakeHold(sessionId, state),
 });
+/** The level 1 observation a live-sessions entry is registered with (#1805 MH4). */
+function awakeHoldEntry(sessionId: UUID): { awakeHold?: AwakeHoldObservation } {
+  const state = awakeWiring.observation(sessionId);
+  return state ? { awakeHold: { state, observedAt: new Date().toISOString() } } : {};
+}
 // Created before the message API or harness can emit; retired before teardown, finished after the
 // disposal's dismissals are out (#1200).
 const securePushContexts = new SecurePushContexts({
@@ -1642,6 +1654,23 @@ const directConnectionFor = (id: UUID) => {
   const adapter = registry.getAdapter('websocket');
   return adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
 };
+// Hub settings (#1805, ADR 0052): only the hub serves them, to a signed device on its actual
+// loopback, direct, public listener (cli/handlers/config-events.ts). Session daemons leave it null
+// and the connection answers CONFIG_UNSUPPORTED.
+const configEventHandlers = serveMode
+  ? createConfigEventHandlers({
+      serveMode,
+      authEnabled,
+      connectionFor: directConnectionFor,
+      identityStore: new IdentityStore(),
+      configPath: () => CONFIG_PATH,
+      remiDirectory: () => REMI_DIR,
+      revisionKey: newRevisionKey(),
+      send: (connectionId, message) => sendToConnection(connectionId, message),
+      log: (line) => log(line),
+      logError: (line) => logError(line),
+    })
+  : null;
 const isNativeImageCaller = (id: UUID): boolean =>
   directConnectionFor(id)?.requestsNativeImageIngress === true;
 const canServeNativeImageIngress = (id: UUID): boolean => {
@@ -1683,6 +1712,7 @@ const capabilitiesForConnection = (
     ? [SESSION_COMPACTION_CAPABILITY]
     : []),
   ...(notificationHostService?.isAvailable(id) ? ['notifications'] : []),
+  ...(configEventHandlers?.capabilitiesFor(id) ?? []),
 ];
 function securePushForSession(sessionId: UUID): SecureSessionPush | undefined {
   const runtime = securePushRuntimes.get(sessionId);
@@ -3983,6 +4013,28 @@ const hubClientTracker: HubClientTracker | null = serveMode
       // stat, cheap enough to not bother caching across calls.
       getAutostartState: () => detectAutostartState(process.platform, os.homedir()),
       hubVersion: REMI_VERSION,
+      // #1805 MH4: level 1 for the connections the hub listed `keep_awake_status` for.
+      ...(configEventHandlers && {
+        keepAwake: {
+          isEligible: configEventHandlers.isKeepAwakeEligible,
+          read: () => {
+            const now = Date.now();
+            let level1: boolean | null;
+            try {
+              level1 = loadConfigWithNotices(CONFIG_PATH).config.awake.level1;
+            } catch {
+              level1 = null;
+            }
+            return summarizeLevel1(
+              liveSessionsRegistry
+                .listLive({ includeAwakeOnly: true })
+                .map((entry) => readAwakeHold(entry, now)),
+              process.platform,
+              level1,
+            );
+          },
+        },
+      }),
     })
   : null;
 
@@ -4250,6 +4302,7 @@ let sharedEvents = {
     }
     await subagentControlService.handle(connectionId, sessionId, requestId, action, reply);
   },
+  ...(configEventHandlers && { onConfigRequest: configEventHandlers.onConfigRequest }),
   onStructuredChat: async (
     connectionId: UUID,
     request: import('@remi/shared').ChatSubmitRequest,
@@ -4992,6 +5045,7 @@ async function performCleanup(): Promise<void> {
   }
   transcriptFallbackTimers.clear();
   liveSessionsWatcherCloser?.();
+  hubClientTracker?.dispose();
   liveSessionsWatcherCloser = null;
   // `remi stop` kills a hub 5 s after SIGTERM. Stopping the adapters can take up to the relay's
   // orderly-close grace (ORDERLY_CLOSE_GRACE_MS, #1225), so the drain of the pushes already in
@@ -5433,6 +5487,7 @@ if (cliDaemonMode) {
       startedAt: new Date().toISOString(),
       version: REMI_VERSION,
       ...liveEntryHarness(),
+      ...awakeHoldEntry(sessionId),
     });
 
     // Create the PTY session. A hub's child gets its harness's arguments from after `--`
@@ -5683,20 +5738,20 @@ if (cliDaemonMode) {
     }
   }
 
-  // Register in live-sessions AFTER hook server starts so hookPort has real value
+  // Publish the local wrapper's hold even when there is no endpoint to discover.
+  liveSessionsRegistry.register({
+    sessionId,
+    pid: process.pid,
+    wsPort: wsStarted ? PORT : 0,
+    hookPort: HOOK_PORT,
+    projectPath: workingDirectory,
+    name: path.basename(workingDirectory),
+    startedAt: new Date().toISOString(),
+    version: REMI_VERSION,
+    ...liveEntryHarness(),
+    ...awakeHoldEntry(sessionId),
+  });
   if (wsStarted) {
-    liveSessionsRegistry.register({
-      sessionId,
-      pid: process.pid,
-      wsPort: PORT,
-      hookPort: HOOK_PORT,
-      projectPath: workingDirectory,
-      name: path.basename(workingDirectory),
-      startedAt: new Date().toISOString(),
-      version: REMI_VERSION,
-      ...liveEntryHarness(),
-    });
-
     // Notify attached clients when a new dist/remi build replaces this binary
     // on disk so they know to restart their session (#287).
     startBinaryUpdateWatcher();

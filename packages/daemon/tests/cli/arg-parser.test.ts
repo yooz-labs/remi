@@ -296,6 +296,20 @@ describe('parseArgs', () => {
   // Subcommand positional args
   // -------------------------------------------------------------------------
   describe('subcommand positional args', () => {
+    test('keys collects grant <fingerprint> settings as its own words (#1805)', () => {
+      const r = parseArgs(['keys', 'grant', '0123456789abcdef', 'settings']);
+      expect(r.error).toBeUndefined();
+      expect(r.subcommand).toBe('keys');
+      expect(r.subcommandArgs).toEqual(['grant', '0123456789abcdef', 'settings']);
+      expect(r.claudeArgs).toEqual([]);
+      expect(parseArgs(['keys']).subcommandArgs).toEqual([]);
+      expect(parseArgs(['keys', 'revoke', 'ab', 'settings']).subcommandArgs).toEqual([
+        'revoke',
+        'ab',
+        'settings',
+      ]);
+    });
+
     test('attach session-id', () => {
       const r = parseArgs(['attach', 'session-id']);
       expect(r.subcommand).toBe('attach');

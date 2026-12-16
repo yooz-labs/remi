@@ -54,6 +54,22 @@ export const NATIVE_IMAGE_INGRESS_CAPABILITY = 'native_image_ingress';
 export const SUBAGENT_BOARD_CAPABILITY = 'subagent_board';
 
 /**
+ * The capability name of the hub settings wire (#1805, ADR 0052): `config_read_request` /
+ * `config_read_response` and `config_write_request` / `config_write_response`. A hub lists it
+ * only on the hello of a signed device on its actual loopback, direct, public listener; a session
+ * daemon never lists it. Listing it says the device may read; a write also needs the `settings`
+ * grant made at the terminal (`remi keys grant <fingerprint> settings`).
+ */
+export const CONFIG_CAPABILITY = 'config';
+
+/**
+ * The capability name of `hub_status.keepAwake` (#1805 MH4): level 1 keep-awake on this Mac, as
+ * the hub observes it. Listed on the same hellos as {@link CONFIG_CAPABILITY}; a connection the hub
+ * listed it for gets the field on every `hub_status`.
+ */
+export const KEEP_AWAKE_STATUS_CAPABILITY = 'keep_awake_status';
+
+/**
  * Every capability a daemon may list in `hello_ack.capabilities`, with what a
  * daemon that lists it does, phrased to follow "cannot" in a message to the
  * person. A capability names an additive feature a client cannot see in the
@@ -92,6 +108,8 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
   subagent_board: 'show delegated workers, or take over and hand back a worker',
+  config: 'change keep-awake and display settings on this machine',
+  keep_awake_status: 'show whether this Mac is kept awake',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

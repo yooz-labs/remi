@@ -1,0 +1,13 @@
+{
+  "type": "config_write_request",
+  "id": "29786e2c-ae7d-4133-b59c-cd1e73c39057",
+  "timestamp": "2026-12-16T19:47:58.725Z",
+  "revision": "fixture-revision-0123456789abcdefghijklmnop",
+  "dryRun": true,
+  "changes": [
+    {
+      "key": "awake.question_hold_minutes",
+      "reset": true
+    }
+  ]
+}

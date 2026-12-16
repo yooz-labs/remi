@@ -8,7 +8,7 @@
 
 import * as fs from 'node:fs';
 import { boundedEscape, errorToString, escapeUnsafeText } from '@remi/shared';
-import { IdentityStore } from '../auth/identity-store.ts';
+import { IdentityStore, UnknownAuthorizedKeyError } from '../auth/identity-store.ts';
 
 const PRIVATE_IDENTITY_FIELDS = ['encryptedPrivateKey', 'salt', 'iv', 'iterations'] as const;
 const KEY_LABEL_MAX_CODE_POINTS = 64;
@@ -176,6 +176,8 @@ export function runListKeys(dir?: string): void {
     const label = boundedEscape(oneLineLabel(key.label), KEY_LABEL_TABLE_MAX).padEnd(17);
     console.log(`${fp}${label}${added.padEnd(14)}${lastUsed}`);
     console.log(`  Public key: ${key.publicKey}`);
+    // #1805: the one grantable scope, made only here at the terminal.
+    console.log(`  Scopes:     ${store.hasSettingsGrant(key.fingerprint) ? 'settings' : 'none'}`);
   }
   const pending = store.listPendingKeys();
   console.log(`\n${pending.length} pending key(s) awaiting local approval:`);
@@ -187,4 +189,38 @@ export function runListKeys(dir?: string): void {
   console.log(
     'Compare the fingerprint on the client before approving. For explicit imports use remi export-key --public-only.',
   );
+}
+
+/**
+ * `remi keys grant|revoke <fingerprint> settings` (#1805, ADR 0052): the settings scope lets that
+ * device change the keep-awake and display settings through this Mac's hub. Terminal only; no
+ * wire message grants or revokes it. Returns the exit code.
+ */
+export function runKeyScope(verb: 'grant' | 'revoke', fingerprint: string, dir?: string): number {
+  const store = new IdentityStore(dir);
+  try {
+    if (verb === 'grant') {
+      const changed = store.grantSettings(fingerprint);
+      console.log(
+        changed
+          ? `Granted settings to ${fingerprint}: it can change keep-awake and display settings through this Mac's hub.`
+          : `${fingerprint} already holds settings.`,
+      );
+    } else {
+      const changed = store.revokeSettings(fingerprint);
+      console.log(
+        changed
+          ? `Revoked settings from ${fingerprint}: it can still read settings, not change them.`
+          : `${fingerprint} did not hold settings.`,
+      );
+    }
+    return 0;
+  } catch (err) {
+    if (err instanceof UnknownAuthorizedKeyError) {
+      console.error(`${err.message}. List keys with remi keys.`);
+      return 1;
+    }
+    console.error(errorToString(err));
+    return 1;
+  }
 }

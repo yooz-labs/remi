@@ -508,6 +508,11 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       profile_check_request: 'ignore',
       profile_status_response: 'ignore',
       profile_settings_request: 'ignore',
+      // Hub settings (#1805) belong to a signed native or web client, not terminal attach.
+      config_read_request: 'ignore',
+      config_read_response: 'ignore',
+      config_write_request: 'ignore',
+      config_write_response: 'ignore',
       profile_settings_response: 'ignore',
       profile_guide_request: 'ignore',
       profile_guide_response: 'ignore',

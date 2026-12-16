@@ -19,6 +19,8 @@ import { isProcessAlive } from './process-alive.ts';
 
 const REMI_DIR = remiHome();
 const LIVE_SESSIONS_DIR = path.join(REMI_DIR, 'live-sessions');
+// Older readers only enumerate .json and would prune a zero-port entry there.
+const AWAKE_ONLY_SUFFIX = '.awake';
 
 /**
  * One unanswered question surfaced in the live-sessions registry mirror
@@ -33,12 +35,59 @@ export interface PendingQuestionEntry {
   readonly createdAt: string;
 }
 
+/** What a session's level 1 keep-awake was doing when it last said (#1805 MH4). */
+export type AwakeHoldState = 'holding' | 'idle' | 'off' | 'unsupported';
+
+/** A session's own keep-awake observation, as written in its live-sessions entry. */
+export interface AwakeHoldObservation {
+  readonly state: AwakeHoldState;
+  /** When the session wrote it (wall clock, ISO). A holding observation is refreshed. */
+  readonly observedAt: string;
+}
+
+/** How often a holding session rewrites its observation. */
+export const AWAKE_HOLD_REFRESH_MS = 10_000;
+/**
+ * How old a holding observation may be before a reader stops believing it. Three refreshes: a
+ * daemon that is stopped, wedged or cannot write cannot keep claiming a hold.
+ */
+export const AWAKE_HOLD_EXPIRY_MS = 30_000;
+/** Clock slack for an observation stamped slightly ahead of the reader. */
+const AWAKE_HOLD_FUTURE_SLACK_MS = 5_000;
+
+const AWAKE_HOLD_STATES: ReadonlySet<string> = new Set(['holding', 'idle', 'off', 'unsupported']);
+
+/**
+ * What a live entry says about level 1 now: its observation, or `unknown` when it has none (an
+ * older daemon, or the window before it wrote one), when the observation is malformed, or when a
+ * holding observation is older than {@link AWAKE_HOLD_EXPIRY_MS} or stamped in the future. Only a
+ * fresh `holding` claims a hold; nothing here infers one from activity or configuration.
+ */
+export function readAwakeHold(
+  entry: Pick<LiveSessionEntry, 'awakeHold'>,
+  nowMs: number,
+): AwakeHoldState | 'unknown' {
+  const observation: unknown = entry.awakeHold;
+  if (typeof observation !== 'object' || observation === null) return 'unknown';
+  const { state, observedAt } = observation as Record<string, unknown>;
+  if (typeof state !== 'string' || !AWAKE_HOLD_STATES.has(state)) return 'unknown';
+  if (typeof observedAt !== 'string') return 'unknown';
+  const at = Date.parse(observedAt);
+  if (Number.isNaN(at)) return 'unknown';
+  if (state === 'holding') {
+    if (at > nowMs + AWAKE_HOLD_FUTURE_SLACK_MS || nowMs - at > AWAKE_HOLD_EXPIRY_MS)
+      return 'unknown';
+  }
+  return state as AwakeHoldState;
+}
+
 /** A live session entry written by each remi wrapper process. */
 export interface LiveSessionEntry {
   /** Current process-owned push runtime, never a recipient key or provider credential. */
   readonly notificationRuntime?: string;
   readonly sessionId: string;
   readonly pid: number;
+  /** Zero for a local wrapper without a WebSocket listener. */
   readonly wsPort: number;
   readonly hookPort: number;
   readonly projectPath: string;
@@ -82,6 +131,14 @@ export interface LiveSessionEntry {
    * daemons; both cases mean "unknown", not "definitely none".
    */
   readonly pendingQuestions?: readonly PendingQuestionEntry[];
+  /**
+   * The session's level 1 keep-awake observation (#1805 MH4), from `AwakeSession.isHolding`.
+   * Seeded at registration, rewritten on each hold change and every
+   * {@link AWAKE_HOLD_REFRESH_MS} while holding, removed when the session's keep-awake ends. Read
+   * through {@link readAwakeHold}; absent on older daemons. A malformed value never invalidates
+   * the entry: it reads as unknown.
+   */
+  readonly awakeHold?: AwakeHoldObservation;
 }
 
 /**
@@ -129,7 +186,7 @@ function isValidPendingQuestionEntry(data: unknown): data is PendingQuestionEntr
 }
 
 /** Type guard for LiveSessionEntry after JSON.parse. */
-function isValidEntry(data: unknown): data is LiveSessionEntry {
+function isValidEntry(data: unknown, awakeOnly: boolean): data is LiveSessionEntry {
   if (typeof data !== 'object' || data === null) return false;
   const obj = data as Record<string, unknown>;
   const childPid = obj['claudeChildPid'];
@@ -149,9 +206,9 @@ function isValidEntry(data: unknown): data is LiveSessionEntry {
     obj['sessionId'].length > 0 &&
     typeof obj['pid'] === 'number' &&
     obj['pid'] > 0 &&
-    typeof obj['wsPort'] === 'number' &&
-    obj['wsPort'] > 0 &&
-    obj['wsPort'] <= 65535 &&
+    (awakeOnly
+      ? obj['wsPort'] === 0
+      : typeof obj['wsPort'] === 'number' && obj['wsPort'] > 0 && obj['wsPort'] <= 65535) &&
     childPidOk &&
     childExitedOk &&
     harnessOk &&
@@ -195,7 +252,8 @@ export class SessionRegistryFile {
       ...entry,
       projectPath: normalizeProjectPath(entry.projectPath),
     };
-    const filePath = path.join(this.dir, `${entry.sessionId}.json`);
+    const suffix = entry.wsPort === 0 ? AWAKE_ONLY_SUFFIX : '.json';
+    const filePath = path.join(this.dir, `${entry.sessionId}${suffix}`);
     const tmpPath = `${filePath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), 'utf-8');
     fs.renameSync(tmpPath, filePath);
@@ -203,13 +261,14 @@ export class SessionRegistryFile {
 
   /** Unregister a session (delete its file). */
   unregister(sessionId: string): void {
-    const filePath = path.join(this.dir, `${sessionId}.json`);
-    try {
-      fs.unlinkSync(filePath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT') {
-        console.error(`[live-sessions] Failed to unregister ${sessionId}: ${errorToString(err)}`);
+    for (const suffix of ['.json', AWAKE_ONLY_SUFFIX]) {
+      try {
+        fs.unlinkSync(path.join(this.dir, `${sessionId}${suffix}`));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT') {
+          console.error(`[live-sessions] Failed to unregister ${sessionId}: ${errorToString(err)}`);
+        }
       }
     }
   }
@@ -220,19 +279,27 @@ export class SessionRegistryFile {
    * failures are swallowed so a registry hiccup never propagates into the
    * spawn or PTY-exit path.
    */
-  private patchEntry(sessionId: string, patch: Partial<LiveSessionEntry>): void {
-    const filePath = path.join(this.dir, `${sessionId}.json`);
+  private patchEntry(
+    sessionId: string,
+    patch: Partial<LiveSessionEntry>,
+    omit: readonly (keyof LiveSessionEntry)[] = [],
+  ): void {
+    const awakeOnlyPath = path.join(this.dir, `${sessionId}${AWAKE_ONLY_SUFFIX}`);
+    const awakeOnly = fs.existsSync(awakeOnlyPath);
+    const filePath = awakeOnly ? awakeOnlyPath : path.join(this.dir, `${sessionId}.json`);
     try {
       const raw = fs.readFileSync(filePath, 'utf-8');
       const data: unknown = JSON.parse(raw);
-      if (!isValidEntry(data)) {
+      if (!isValidEntry(data, awakeOnly)) {
         // The on-disk entry is malformed (e.g. a torn write). Skipping the
         // patch silently would disable the zombie guard for this session with
         // no trace; surface it (listLive will reap the bad entry separately).
         console.error(`[live-sessions] Cannot patch ${sessionId}: existing entry is invalid`);
         return;
       }
-      this.register({ ...data, ...patch });
+      const next: Record<string, unknown> = { ...data, ...patch };
+      for (const key of omit) delete next[key];
+      this.register(next as unknown as LiveSessionEntry);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') return; // entry already gone
@@ -272,10 +339,24 @@ export class SessionRegistryFile {
   }
 
   /**
-   * List all live sessions, removing stale entries (dead PIDs).
+   * Write or clear (null) this session's level 1 observation (#1805 MH4). A missing entry stays
+   * missing: the observation never re-creates a session the daemon already removed.
+   */
+  setAwakeHold(
+    sessionId: string,
+    state: AwakeHoldState | null,
+    observedAt: Date = new Date(),
+  ): void {
+    if (state === null) this.patchEntry(sessionId, {}, ['awakeHold']);
+    else this.patchEntry(sessionId, { awakeHold: { state, observedAt: observedAt.toISOString() } });
+  }
+
+  /**
+   * List discoverable live sessions, removing stale entries (dead PIDs).
+   * The keep-awake census also requests local wrappers without a listener.
    * Returns entries sorted by startedAt (most recent first).
    */
-  listLive(): LiveSessionEntry[] {
+  listLive({ includeAwakeOnly = false } = {}): LiveSessionEntry[] {
     if (!fs.existsSync(this.dir)) {
       return [];
     }
@@ -293,14 +374,15 @@ export class SessionRegistryFile {
     }
 
     for (const fileName of dirEntries) {
-      if (!fileName.endsWith('.json') || fileName.endsWith('.tmp')) continue;
+      const awakeOnly = fileName.endsWith(AWAKE_ONLY_SUFFIX);
+      if (!fileName.endsWith('.json') && !awakeOnly) continue;
 
       const filePath = path.join(this.dir, fileName);
       try {
         const raw = fs.readFileSync(filePath, 'utf-8');
         const data: unknown = JSON.parse(raw);
 
-        if (!isValidEntry(data)) {
+        if (!isValidEntry(data, awakeOnly)) {
           console.error(`[live-sessions] Invalid entry in ${fileName}, removing`);
           try {
             fs.unlinkSync(filePath);
@@ -311,7 +393,7 @@ export class SessionRegistryFile {
         }
 
         if (isProcessAlive(data.pid)) {
-          entries.push(data);
+          if (!awakeOnly || includeAwakeOnly) entries.push(data);
         } else {
           // Stale entry; clean up
           try {
