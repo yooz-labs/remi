@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-14
+
 - **Antigravity permission cards (`#1919`, for #1881):** A new `[agy] permission_cards` setting (`auto` by default, or `always` or `never`) decides which held `PreToolUse` cards an agy session installs.
   Under `auto`, `--mode auto`, `--dangerously-skip-permissions` and a local terminal without an explicit `--mode` produce no held cards; the local terminal case prints a startup notice that names the setting.
   Each agy session gets its own instance id, so two agy sessions sharing a repository no longer answer each other's hooks.
@@ -17,7 +19,6 @@ All notable changes to Remi are documented here.
   A message reads delivered only after agy settles that prompt (`user_input_result`); a refused message says why, and a lost outcome (reported as `user_input_result` `uncertain`, or a lost connection) reads as unknown and is never resent. The relay reports these sessions as read-only, and Web keeps the composer off for them over the relay even when an older hub reports otherwise. PTY agy stays the default.
   ACP stays unavailable on a host until the owner-provisioned policy run writes its receipt; that live acceptance has not been run.
 
-## [0.9.4] - 2026-12-14
 
 - **iPhone and iPad image attachments (`#1912`, for #1313):** Native Chat supports image paste and attachment from Photos or Files on a qualified signed direct WSS Claude session with native images enabled.
   Images stage privately, with explicit Add to draft and a separate Send.
