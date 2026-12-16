@@ -225,7 +225,10 @@ struct PhoneLiveRootView: View {
             PhoneNotificationCoordinator.remove(ids: Array(update.identitiesToRemove))
             for id in update.identitiesToPost {
                 guard let question = allQuestions.first(where: { $0.id == id }),
-                      let destination = destination(forQuestionIdentity: id)
+                      let destination = destination(forQuestionIdentity: id),
+                      let questionID = destination.questionID,
+                      let message = rawQuestion(machineID: destination.machineID,
+                          sessionID: destination.sessionID, questionID: questionID)
                 else { continue }
                 Task {
                     await PhoneNotificationCoordinator.notify(
@@ -234,7 +237,9 @@ struct PhoneLiveRootView: View {
                         // so the machine prefix is what says where the session runs (#1647).
                         title: "\(question.sessionName) needs you",
                         body: question.text,
-                        destination: destination
+                        destination: destination,
+                        message: message,
+                        store: store
                     )
                 }
             }
@@ -441,7 +446,7 @@ struct PhoneLiveRootView: View {
             loadedMachines: Set(store.machines.filter { $0.status == .connected && $0.hasLoadedSessions }.map(\.id)),
             questions: allQuestions,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
-            noticeMessage: store.latestOperationNotice ?? relayNotifications.notice ?? store.relayNotificationNotice,
+            noticeMessage: noticeMessage,
             transcript: boardEntries,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
@@ -474,7 +479,7 @@ struct PhoneLiveRootView: View {
             machines: machines,
             sessionMachines: store.machines,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
-            noticeMessage: store.latestOperationNotice ?? relayNotifications.notice ?? store.relayNotificationNotice,
+            noticeMessage: noticeMessage,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
@@ -661,11 +666,19 @@ struct PhoneLiveRootView: View {
         store.machines.filter { $0.status == .connected }
     }
 
+    /// The notice the Board and the Inbox show, one at a time, in the order `dismissNotice` clears them.
+    private var noticeMessage: String? {
+        store.latestOperationNotice ?? relayNotifications.notice ?? notificationRouter.notice
+            ?? store.relayNotificationNotice
+    }
+
     private func dismissNotice() {
         if store.latestOperationNotice != nil {
             store.clearLatestError()
         } else if relayNotifications.notice != nil {
             relayNotifications.clearNotice()
+        } else if notificationRouter.notice != nil {
+            notificationRouter.notice = nil
         } else {
             store.clearRelayNotificationNotice()
         }
