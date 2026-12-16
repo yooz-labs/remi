@@ -61,6 +61,14 @@ struct NativePushActionTests {
                 standing["description"] = NSNull()
             }
             if change == "missingStandingScope" { standing["description"] = NSNull() }
+            if change == "claudeStandingRule" || change == "claudeStandingNoRule" {
+                // The label hook-event-bridge.ts gives a Claude session rule.
+                standing["label"] = "Yes, allow Bash(git status) for this session"
+                standing["description"] = NSNull()
+                let ask = try #require(payload["body"] as? String)
+                // The daemon's buildSecurePushText ends a REMI_YNA body with the grant line.
+                if change == "claudeStandingRule" { payload["body"] = ask + "\nYes, allow Bash(git status) for this session" }
+            }
             payload["options"] = category == "REMI_YNA" ? [yes, standing, no] : [yes, no]
             if change == "appOnly" {
                 payload = ["type": "informational", "actionable": false, "sessionId": try #require(payload["sessionId"]),
@@ -82,6 +90,43 @@ struct NativePushActionTests {
             #expect(opened.nativeAnswerChoices.count == 3)
         }
     }
+    /// A real Claude grant label is longer than a lock-screen button. When the signed body ends with
+    /// the rule, the lock screen offers Allow once, a short session grant that needs unlock, and Deny;
+    /// the app still shows the full label.
+    @Test func claudeStandingGrantWithSignedRuleGetsShortUnlockedAction() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let (context, carrier) = try Self.inputs(category: "REMI_YNA", change: "claudeStandingRule")
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: carrier)
+            #expect(opened.body.hasSuffix("\nYes, allow Bash(git status) for this session"))
+            let set = try #require(try context.store.actionSet(for: opened))
+            #expect(set.actions.map(\.title) == ["Deny", "Allow once", "Allow \u{00b7} This session"])
+            #expect(set.actions.map(\.value) == ["no", "yes", "always"])
+            #expect(set.actions.map(\.authenticationRequired) == [false, false, true])
+            #expect(set.actions.allSatisfy { $0.title.count <= 24 })
+            #expect(set.category.actions.last?.options.contains(.authenticationRequired) == true)
+            #expect(opened.nativeAnswerChoices.map(\.label) == ["Yes", "Yes, allow Bash(git status) for this session", "No"])
+            let content = try Self.content(opened, set: set)
+            let standing = try #require(set.actions.last)
+            let action = try context.store.verifyAction(content: content, identifier: standing.identifier)
+            #expect(action.action.value == "always")
+            try context.store.recheckAction(action)
+            content.body = try #require(content.body.components(separatedBy: "\n").first)
+            #expect(throws: (any Error).self) { try context.store.verifyAction(content: content, identifier: standing.identifier) }
+        }
+    }
+
+    /// Without the rule in the signed body (an older daemon), the grant still goes to the app.
+    @Test func claudeStandingGrantWithoutSignedRuleStaysInApp() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let (context, carrier) = try Self.inputs(category: "REMI_YNA", change: "claudeStandingNoRule")
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: carrier)
+            #expect(try context.store.actionSet(for: opened) == nil)
+            #expect(opened.nativeAnswerChoices.count == 3)
+        }
+    }
+
     static func content(_ notification: VerifiedPushNotification, set: VerifiedPushActionSet) throws -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = notification.title; content.body = notification.body
