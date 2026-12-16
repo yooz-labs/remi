@@ -117,3 +117,34 @@ Gates on the final head:
 | `xcodebuild` RemiMac Debug and Release, RemiPhone Debug and Release (`generic/platform=iOS Simulator`), RemiPhone Release (`generic/platform=iOS`) | `** BUILD SUCCEEDED **` each |
 
 All runs used `TMPDIR=/Volumes/S1/tmp/remi-m2`.
+
+## Review round RV-M2-r2 (four Important findings)
+
+Fixed on top of `77051d22`, one push.
+Review finding 2 (the pending request across a readiness hello) was confirmed fixed by the reviewer and is unchanged.
+
+| Finding | Fix | Test | Revert check |
+| --- | --- | --- | --- |
+| 1. Kept rows could reach a revoked device during a history read | The history merger asks `extraRows` again at each release; the Board returns no rows for a requester whose grant, opt-in or visibility went (its grant check closes the revoked socket), and the load's remaining rows are dropped unsent | `transcript-events-chat.test.ts`: `a requester whose grant goes while the history read is pending gets no kept row`; `subagent-board.test.ts`: the real grant check returns no rows after revocation | The pending-read test fails with the recheck removed |
+| 3. A refused control freed its request id | `SubagentControlService` keeps every id-to-action entry for the attachment, a refusal included; a repeat gets the same refusal, the opposite action is refused, a new attempt takes a new id | `an id refused once stays bound to its action on the wire` (real socket; an inbox-full refusal, then the same id for `hand_back` and `take_over`) | Fails with the deletion restored (the reused id applied) |
+| 4. Stale controls after a third-party detach | The daemon sends a successful `detach_session_ack` to every other attached connection before untracking it; sockets stay open. Web already ends its Board attachment on that ack (`useConnectionManager.ts`, the lifecycle branch), so Web is unchanged. Native now decodes `detach_session_ack` and ends the socket's attachment on a successful one | `session-events.test.ts`: third-party and multi-client detach; Native `onlyACurrentAttachmentOffersTheControl` (a failed ack keeps the control, a successful one withdraws it) | Both daemon tests fail without the notice; the Native test fails without the store case |
+| 5. Codex untimed history entries reordered agent rows | `HarnessChat.readHistory` emits an optional `HistoryEntryOrigin`; Codex marks an item without a usable time `timed: false`, and the merger releases no row on such an entry | `codex-chat.test.ts`: the real Codex chat over the fake app-server through the real transcript handler keeps `u1, remi-agent-1, a1`; `transcript-events-chat.test.ts`: `timed: false` | Both fail with the merger check removed; the Codex test fails with the flag removed |
+
+Notes:
+
+- `packages/daemon/src/harness/types.ts` changed (the optional `origin` argument); every other `HarnessChat` implementation still emits one argument and is read as timed.
+- `DetachSessionAckMessage`'s doc comment said the server closes the connection; it does not, and the comment now says so.
+- No Web hook-level test drives an unsolicited `detach_session_ack`; the Web behavior rests on the existing hook branch.
+
+Gates on the final head:
+
+| Command | Result |
+| --- | --- |
+| `bun run typecheck`, `typecheck:web`, `typecheck:web-tests`, `typecheck:signaling`, `bunx biome check .` | exit 0; Biome `Found 52 warnings.` (pre-existing) |
+| The daemon and shared gate list above, plus `packages/daemon/tests/server/` and `packages/daemon/tests/harness/codex/` | `5201 pass`, `0 fail` (`Ran 5202 tests across 149 files.`) |
+| `bun test tests/lib tests/components tests/integration` in `packages/web` | `0 fail` (`Ran 967 tests across 70 files.`) |
+| `bun test` in `packages/daemon` (whole suite, one process) | Not measured: stopped at the 20-minute background limit |
+| `swift test --package-path packages/native/RemiKit --skip PairingAttemptTests` | `1485 tests in 165 suites`, 6 issues in `RemiBoardCardPresentationTests` (1, fails alone and on the epic base: its expected `singleColumnStack(... liveOrder ...)` call is absent from the base's `PhoneBoardScreen.swift`), `MachineRecoveryIntegrationTests` and `StartupPoolIsolationTests` (pass alone with `SubagentBoardTests`) |
+| `xcodebuild` RemiMac Debug and Release, RemiPhone Debug and Release (`generic/platform=iOS Simulator`), RemiPhone Release (`generic/platform=iOS`) | `** BUILD SUCCEEDED **` each |
+
+All runs used `TMPDIR=/Volumes/S1/tmp/remi-m2`.
