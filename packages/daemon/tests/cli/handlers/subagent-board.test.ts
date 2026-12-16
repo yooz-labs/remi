@@ -33,10 +33,14 @@ import { WebSocketAdapter } from '../../../src/adapters/websocket-adapter';
 import { MessageAPI } from '../../../src/api/message-api';
 import { Authenticator } from '../../../src/auth/authenticator';
 import { IdentityStore } from '../../../src/auth/identity-store';
-import { createConnectionHello } from '../../../src/cli/handlers/connection-events';
+import {
+  createConnectionHandlers,
+  createConnectionHello,
+} from '../../../src/cli/handlers/connection-events';
 import { buildSessionList } from '../../../src/cli/handlers/session-list-entries';
 import { createSubagentBoard } from '../../../src/cli/handlers/subagent-board-events';
 import { SubagentControlService } from '../../../src/cli/handlers/subagent-control-events';
+import { __resetSessionStateForTests, setPrimarySessionId } from '../../../src/cli/session-state';
 import type { LaunchFrame } from '../../../src/mcp/child-channel';
 import { DelegatedSession, type IpcPort } from '../../../src/mcp/delegated-session';
 import { PTYSession } from '../../../src/pty';
@@ -124,12 +128,14 @@ async function rig(options: { parent?: string | null } = {}) {
   const holder: { adapter?: WebSocketAdapter } = {};
   let delegation: DelegatedSession | null = null;
   const states: Array<{ parentSessionId: string | null; humanActive: boolean } | null> = [];
+  const boardSends: Array<{ connectionId: UUID; message: ProtocolMessage }> = [];
   const board = createSubagentBoard({
     delegation: () => delegation,
     connections: () => holder.adapter?.directConnections() ?? [],
     sessionOfConnection: (id) => registry.getSessionForConnection(id)?.sessionId,
     isHidden: (id) => hidden.has(id),
     send: (id, message) => {
+      boardSends.push({ connectionId: id, message });
       holder.adapter?.sendRaw(id, message);
     },
   });
@@ -153,6 +159,26 @@ async function rig(options: { parent?: string | null } = {}) {
     directAdapter: () => holder.adapter,
     target: (id) => board.controlTarget(id),
   });
+  setPrimarySessionId(sessionId);
+  const connectionHandlers = createConnectionHandlers({
+    sessionRegistry: registry,
+    currentOwnedSession: () => null,
+    harnessId: 'claude',
+    hubMode: false,
+    harnesses: () => [],
+    subagentBoard: (id) => board.boardFor(id),
+    afterAttach: (id, attachedSessionId) => board.replayAgentRows(id, attachedSessionId),
+    trackConnection: () => {},
+    untrackConnection: () => {},
+    onConnectionAdded: () => {},
+    onConnectionRemoved: () => {},
+    cancelOrphanTimeout: () => {},
+    send: (id, message) => holder.adapter?.sendRaw(id, message) ?? false,
+    remiVersion: 'test',
+    onConnectionClosed: (id) => {
+      service.forgetConnection(id);
+    },
+  });
   const connected: UUID[] = [];
   const wsPort = await findTestPort();
   const adapter = new WebSocketAdapter(
@@ -163,13 +189,12 @@ async function rig(options: { parent?: string | null } = {}) {
     },
     {
       onConnect(id, metadata) {
-        const query = metadata.platformData?.kind === 'websocket' && metadata.platformData.mode;
-        if (query !== 'query') registry.attachConnection(sessionId, id);
-        connected.push(id);
+        void connectionHandlers.onConnect(id, metadata).then(() => {
+          connected.push(id);
+        });
       },
-      onDisconnect(id) {
-        registry.detachConnection(id);
-        service.forgetConnection(id);
+      onDisconnect(id, reason) {
+        void connectionHandlers.onDisconnect(id, reason);
       },
       onSubagentControl: async (id, target, requestId, action) => {
         await service.handle(id, target, requestId, action, (reply) =>
@@ -190,6 +215,7 @@ async function rig(options: { parent?: string | null } = {}) {
     session.close('test end');
     await adapter.stop();
     await pty.close();
+    __resetSessionStateForTests();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -275,6 +301,7 @@ async function rig(options: { parent?: string | null } = {}) {
     hidden,
     incarnation,
     states,
+    boardSends,
     outcome,
     connect,
     send,
@@ -600,7 +627,6 @@ describe('agent-attributed rows', () => {
 
     // Replay to an attaching opted-in connection, and a history load, reuse the entry id.
     const again = await r.connect();
-    r.board.replayAgentRows(again.id, r.sessionId);
     await pollUntil(
       () => again.seen.some((m) => m.type === 'transcript_content'),
       5000,
@@ -609,6 +635,75 @@ describe('agent-attributed rows', () => {
     const replayed = again.seen.find((m) => m.type === 'transcript_content');
     expect(replayed?.type === 'transcript_content' && replayed.entryUuid).toBe(row.entryUuid);
     expect(r.board.agentRowsFor(legacy.id, r.sessionId)).toEqual([]);
+  });
+
+  test('replay sends one original-id agent row only to opted-in clients and leaves legacy clients on ordinary session flow', async () => {
+    const r = await rig();
+    expect(await r.send('m1', 'queued before connect')).toEqual({
+      outcome: 'accepted',
+      method: 'pty',
+    });
+    expect(r.boardSends).toEqual([]);
+
+    // Legacy client connects through the real connection handler (`afterAttach` runs replay).
+    const beforeLegacyConnect = r.boardSends.length;
+    const legacy = await r.connect({ board: false });
+    expect(r.boardSends.slice(beforeLegacyConnect)).toEqual([]);
+    expect(r.registry.getSessionForConnection(legacy.id)?.sessionId).toBe(r.sessionId);
+    expect(listOf(r)[0]?.sessionId).toBe(r.sessionId);
+
+    await pollUntil(
+      () => legacy.seen.some((m) => m.type === 'hello_ack'),
+      5000,
+      'legacy ordinary session hello_ack',
+    );
+    const legacyAck = legacy.seen.find((m) => m.type === 'hello_ack');
+    expect(legacyAck?.type === 'hello_ack' && legacyAck.sessionId).toBe(r.sessionId);
+    expect(
+      legacy.seen.some(
+        (m) => m.type === 'transcript_content' || m.type === 'subagent_session_state',
+      ),
+    ).toBe(false);
+    expect(r.board.agentRowsFor(legacy.id, r.sessionId)).toEqual([]);
+
+    // Opted-in client connects through the real connection handler (`afterAttach` replays the row).
+    const beforeOptedInConnect = r.boardSends.length;
+    const optedIn = await r.connect();
+    const replaySends = r.boardSends.slice(beforeOptedInConnect);
+    expect(replaySends).toHaveLength(1);
+    expect(replaySends[0]?.connectionId).toBe(optedIn.id);
+    expect(replaySends[0]?.message.type).toBe('transcript_content');
+
+    const buffered = r.board.agentRowsFor(optedIn.id, r.sessionId);
+    expect(buffered).toHaveLength(1);
+    const originalEntryUuid = buffered[0]?.entryUuid;
+    expect(originalEntryUuid?.startsWith('remi-agent-')).toBe(true);
+    expect(
+      replaySends[0]?.message.type === 'transcript_content' && replaySends[0].message.entryUuid,
+    ).toBe(originalEntryUuid as string);
+
+    await pollUntil(
+      () =>
+        optedIn.seen.some((m) => m.type === 'hello_ack') &&
+        optedIn.seen.some((m) => m.type === 'transcript_content'),
+      5000,
+      'opted-in hello_ack and replayed row',
+    );
+    const ackIndex = optedIn.seen.findIndex((m) => m.type === 'hello_ack');
+    const replayIndex = optedIn.seen.findIndex((m) => m.type === 'transcript_content');
+    expect(ackIndex).toBeGreaterThanOrEqual(0);
+    expect(replayIndex).toBeGreaterThan(ackIndex);
+
+    const replayedRows = optedIn.seen.filter((m) => m.type === 'transcript_content');
+    expect(replayedRows).toHaveLength(1);
+    const replayed = replayedRows[0];
+    if (replayed?.type !== 'transcript_content') throw new Error('no replayed row');
+    expect(replayed.sender).toBe('agent');
+    expect(replayed.role).toBe('user');
+    expect(replayed.content).toBe('queued before connect');
+    expect(replayed.message.state).toBe('sent');
+    expect(replayed.message.sender).toBe('user');
+    expect(replayed.entryUuid).toBe(originalEntryUuid as string);
   });
 
   test('the kept rows a history load asks for again at delivery are gone once the grant is', async () => {
