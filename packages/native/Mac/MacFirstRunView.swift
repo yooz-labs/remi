@@ -34,6 +34,7 @@ final class MacThisMacDiscovery {
     private(set) var isScanning = false
     private(set) var hasScanned = false
     private var inFlight: Task<LocalHubResponder?, Never>?
+    private var pairingWatch: Task<Void, Never>?
     var openMachineID: String?
     var reviewMachineID: String?
 
@@ -49,6 +50,23 @@ final class MacThisMacDiscovery {
         inFlight = nil
         hasScanned = true
         isScanning = false
+    }
+
+    /// Only the main window observes `persistableProfiles`, and a pairing started from the menu bar
+    /// or Settings can be admitted after that window closed. This object lives as long as the app,
+    /// so it saves the admitted profile itself (#1942 review).
+    func persistWhenAdmitted(_ attemptID: UUID, in store: MachineStore) {
+        pairingWatch?.cancel()
+        pairingWatch = Task { @MainActor in
+            for await phase in Observations({ @MainActor in store.pairingAttempt(id: attemptID)?.phase }) {
+                guard let phase else { return }
+                guard phase.isTerminal else { continue }
+                if case .admitted = phase {
+                    MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+                }
+                return
+            }
+        }
     }
 
     func scanWhileVisible() async {
@@ -85,7 +103,9 @@ struct MacThisMacCard: View {
                 onCancelPairing: store.cancelPairing
             ) { request in
                 guard case .pairing(let payload, let label) = request else { return nil }
-                return store.beginPairing(payload, label: label)
+                let attemptID = store.beginPairing(payload, label: label)
+                discovery.persistWhenAdmitted(attemptID, in: store)
+                return attemptID
             }
         }
     }

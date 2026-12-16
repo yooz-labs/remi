@@ -14,6 +14,18 @@ struct LocalHubProbeTests {
         #endif
     }
 
+    @Test func onlyAuthenticatedLowercaseSixteenHexFingerprintsCanBeAdded() {
+        let valid = "0123456789abcdef"
+        #expect(LocalHubResponder(port: 18790, authRequired: true, fingerprint: valid).canAdd)
+        for fingerprint in ["0123456789ABCDEF", "0123456789abcdeF", "0123456789abcdeg", "0123456789abcde-",
+                            "0123456789abcde", "0123456789abcdef0", "", "0123456789abcd\u{00e9}"] {
+            #expect(!LocalHubResponder(port: 18790, authRequired: true, fingerprint: fingerprint).canAdd,
+                    "\(fingerprint) must not be addable")
+        }
+        #expect(!LocalHubResponder(port: 18790, authRequired: true, fingerprint: nil).canAdd)
+        #expect(!LocalHubResponder(port: 18790, authRequired: false, fingerprint: valid).canAdd)
+    }
+
     #if os(macOS)
     @Test func sourceDiscoveryIsReadOnlyAndExplicitAddReceivesApprovedHubFacts() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -205,6 +217,50 @@ struct LocalHubProbeTests {
         #expect(store.helloAcksByEndpoint[local]?.localHubStatus == status)
         store.ownedReplaceConnectionGeneration(local)
         #expect(store.localHubMatch(hint) == .saved(machineID: local.id, status: .connected, admission: nil))
+    }
+
+    @Test func debugBuildsRefuseProductionPortsForAddAndMove() throws {
+        let key = ClientIdentity()
+        let production = LocalHubProbe.productionPorts.lowerBound
+        let fresh = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "MH1", clientId: "owned-mh1")
+        fresh.ownedSuppressConnectionStart = true
+        defer { fresh.stop() }
+        let real = LocalHubResponder(port: production, authRequired: true, fingerprint: key.fingerprint)
+        #expect(real.canAdd)
+        #expect(!fresh.addThisMac(real))
+        #expect(fresh.machines.isEmpty)
+
+        let original = MachineEndpoint(host: "127.0.0.1", port: 18791, expectedFingerprint: key.fingerprint)
+        let profile = MachineRouteProfile(machineID: try MachineIdentityVerifier.machineID(forPublicKey: key.publicKeyRaw),
+            routes: [original], machinePublicKey: RelayCrypto.b64(key.publicKeyRaw))
+        let saved = MachineStore(profiles: [profile], identity: ClientIdentity(), clientVersion: "MH1", clientId: "owned-mh1")
+        saved.ownedSuppressConnectionStart = true
+        defer { saved.stop() }
+        let before = try #require(saved.machines.first?.routes)
+        let active = try #require(saved.machines.first?.endpoint)
+        #expect(saved.localHubMatch(real) == .moved(machineID: original.id, allowsLocalConnection: true))
+        #expect(!saved.connectToMovedLocalHub(real))
+        #expect(saved.machines.first?.routes == before)
+        #expect(saved.machines.first?.endpoint == active)
+    }
+
+    @Test func movedLocalRouteNeverJoinsASecureProfileOrRepeats() {
+        let local = MachineEndpoint(host: "127.0.0.1", port: 18792, expectedFingerprint: ClientIdentity().fingerprint)
+        let secureRoute = MachineEndpoint(host: "127.0.0.1", port: 18793, secure: true)
+        var secure = MachineState(endpoint: secureRoute, displayName: secureRoute.displayAddress)
+        secure.secureProfile = SecureDirectProfileIdentity(id: UUID(), incarnation: 1)
+        let securePreferred = secure.preferNewLocalRoute(local)
+        #expect(!securePreferred)
+        #expect(secure.routes == [secureRoute])
+
+        let current = MachineEndpoint(host: "127.0.0.1", port: 18791)
+        var legacy = MachineState(endpoint: current, displayName: current.displayAddress)
+        let first = legacy.preferNewLocalRoute(local)
+        let repeated = legacy.preferNewLocalRoute(local)
+        #expect(first)
+        #expect(!repeated)
+        #expect(legacy.routes.map(\.id) == [local.id, current.id])
+        #expect(legacy.id == current.id)
     }
 
     private func ack(sessionID: String?, harness: String? = nil) throws -> HelloAckMessage {

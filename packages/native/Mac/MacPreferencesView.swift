@@ -65,11 +65,12 @@ struct MacPreferencesView: View {
             Task { await notificationPermission.refresh() }
         }
         .onChange(of: localDiscovery.reviewMachineID, initial: true) { _, id in
-            guard let id, let machine = store.machine(withIdentifier: id) else { return }
+            guard let id else { return }
+            localDiscovery.reviewMachineID = nil
+            guard let machine = store.machine(withIdentifier: id) else { return }
             tab = .machines
             selectedMachineID = thisMacID
             machineToForget = machine
-            localDiscovery.reviewMachineID = nil
         }
         .alert("Rename machine", isPresented: renamePresentation) {
             TextField("Machine name", text: $proposedName)

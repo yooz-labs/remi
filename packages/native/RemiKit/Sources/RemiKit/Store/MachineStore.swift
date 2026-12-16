@@ -371,10 +371,14 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         routes.append(route)
     }
 
-    mutating func preferNewLocalRoute(_ route: MachineEndpoint) {
+    /// A secure profile never takes a plaintext local route, and a route is never listed twice (#1641).
+    @discardableResult
+    mutating func preferNewLocalRoute(_ route: MachineEndpoint) -> Bool {
+        guard admitsRoute(route), !routes.contains(where: { $0.id == route.id }) else { return false }
         let currentID = id
         routes.insert(route, at: 0)
         preserveNavigationID(currentID)
+        return true
     }
 
     mutating func replaceRoute(_ route: MachineEndpoint) {
@@ -5560,6 +5564,8 @@ extension MachineStore {
               let key = try? RelayCrypto.unb64(encoded) else { return false }
         let route = MachineEndpoint(host: responder.endpoint.host, port: responder.port,
             expectedFingerprint: responder.fingerprint, expectedPublicKey: key.base64EncodedString())
+        // Refuse before retiring anything, so a refused route leaves the profile connected as it was.
+        guard machines[index].admitsRoute(route), !machines[index].routes.contains(where: { $0.id == route.id }) else { return false }
         if pairingOriginLifetime == machines[index].pairingLifetime { pairingCoordinator?.cancel() }
         recoveryCoordinator?.invalidate()
         machines[index].recoveryRevision &+= 1
