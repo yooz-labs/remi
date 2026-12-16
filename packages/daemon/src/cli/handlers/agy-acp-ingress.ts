@@ -12,7 +12,8 @@
  * The transport ack the client already has is receipt only. Delivery is reported
  * (`user_input_result`, `accepted`) only after agy settled that exact prompt with a stop reason,
  * and only to the connection that sent it. A refusal says why and writes nothing. An uncertain
- * outcome reports nothing (unconfirmed, never delivered) and the writer is fenced. A repeated
+ * outcome is reported to that connection as `user_input_result` (`uncertain`), never delivered,
+ * so its sender can stop waiting without resending; the writer is fenced. A repeated
  * message id on the same runtime is never written twice: written ids are remembered for the
  * runtime's whole life (never evicted), and forgotten only when a new runtime replaces it.
  */
@@ -21,6 +22,7 @@ import {
   INPUT_NOT_DELIVERED_ERROR_CODE,
   PROMPT_WAITING_ERROR_CODE,
   type UUID,
+  type UserInputResultOutcome,
   createError,
   createUserInputResult,
 } from '@remi/shared';
@@ -281,7 +283,7 @@ export class AcpChatIngress {
           seen.settled?.kind === 'accepted' &&
           messageId !== undefined
         ) {
-          this.acknowledge(connectionId, sessionId, messageId);
+          this.report(connectionId, sessionId, messageId, 'accepted');
         }
         return;
       }
@@ -312,7 +314,7 @@ export class AcpChatIngress {
     const outcome = await start.settled;
     if (remembered !== undefined) remembered.settled = outcome;
     if (outcome.kind === 'accepted') {
-      if (messageId !== undefined) this.acknowledge(connectionId, sessionId, messageId);
+      if (messageId !== undefined) this.report(connectionId, sessionId, messageId, 'accepted');
     } else if (outcome.kind === 'rejected') {
       // agy answered with an error: say so, never "delivered" and never "not sent".
       this.deps.log('[AgyAcp] chat rejected by agy; reported, not delivered');
@@ -324,9 +326,10 @@ export class AcpChatIngress {
         }),
       );
     } else {
-      // Uncertain: nothing is said (the message stays unconfirmed); the session's own notice
-      // explains that chat is paused.
-      this.deps.log('[AgyAcp] chat uncertain; not reported delivered');
+      // Uncertain: the sender hears that the outcome is unknown (never delivered), so it stops
+      // waiting without a resend; the session's own notice explains that chat is paused.
+      this.deps.log('[AgyAcp] chat uncertain; reported unknown, not delivered');
+      if (messageId !== undefined) this.report(connectionId, sessionId, messageId, 'uncertain');
     }
   }
 
@@ -359,12 +362,18 @@ export class AcpChatIngress {
     return result.held && result.value;
   }
 
-  private acknowledge(connectionId: UUID, sessionId: UUID, messageId: UUID): void {
+  /** A settled prompt's `user_input_result`, to a sender that negotiated `chat_acceptance`. */
+  private report(
+    connectionId: UUID,
+    sessionId: UUID,
+    messageId: UUID,
+    outcome: UserInputResultOutcome,
+  ): void {
     if (!this.deps.canReceiveAcceptance(connectionId)) return;
     try {
-      this.deps.send(connectionId, createUserInputResult(sessionId, messageId, 'accepted'));
+      this.deps.send(connectionId, createUserInputResult(sessionId, messageId, outcome));
     } catch {
-      this.deps.log('[AgyAcp] the acceptance could not be sent');
+      this.deps.log(`[AgyAcp] the ${outcome} result could not be sent`);
     }
   }
 

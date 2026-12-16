@@ -26,6 +26,10 @@ import type { ImageUploadState } from './ImageUpload';
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
 
+/** The composer notice for an `agy` session reached through the relay (CP-FINAL seam finding 2). */
+export const AGY_RELAY_CHAT_UNAVAILABLE =
+  'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
+
 /**
  * Why the composer is off for a session, or null when it is on (#1881 P2).
  *
@@ -33,15 +37,21 @@ export type ViewMode = 'compact' | 'chat';
  * (an `agy` PTY session), so the composer says to reply in the terminal. A Codex session then
  * still waits for its structured-chat connection, as before. An older daemon omits the field:
  * Claude and Codex behave as they did, and any other harness is read-only, because no harness
- * but those two had a chat writer before the field existed.
+ * but those two had a chat writer before the field existed. Over the relay, every `agy` session
+ * is off whatever the flag says, and the notice says so rather than pointing at a terminal a
+ * headless ACP session does not have: an ACP session's chat needs a signed direct connection, a
+ * current hub reports false there, and an older hub can still forward the child's own `true`
+ * (PR #1927 review finding 3), so the route is checked before the flag.
  */
 export function chatUnavailableReason(
   session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
   connection:
-    | Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'>
+    | (Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'> &
+        Partial<Pick<ConnectionState, 'mode'>>)
     | null
     | undefined,
 ): string | null {
+  if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
   const legacyWriter =
     session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
   if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {

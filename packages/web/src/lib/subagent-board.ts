@@ -12,6 +12,7 @@
 import { splitSessionName } from '@/lib/session-display';
 import type { ConnectionId, ConnectionState, UIDelegation, UISession } from '@/types';
 import {
+  CHAT_ACCEPTANCE_CAPABILITY,
   SUBAGENT_BOARD_CAPABILITY,
   hubSupport,
   type SubagentAttentionMessage,
@@ -21,8 +22,15 @@ import {
   type SubagentSessionStateMessage,
 } from '@remi/shared';
 
-/** Push features the web client opts into in every `hello.clientCapabilities`. */
-export const WEB_CLIENT_CAPABILITIES: readonly string[] = [SUBAGENT_BOARD_CAPABILITY];
+/**
+ * Push features the web client opts into in every `hello.clientCapabilities`: `chat_acceptance`
+ * so an Antigravity ACP send can settle from its `user_input_result` (`lib/acp-chat.ts`), and
+ * `subagent_board` for the Board.
+ */
+export const WEB_CLIENT_CAPABILITIES: readonly string[] = [
+  CHAT_ACCEPTANCE_CAPABILITY,
+  SUBAGENT_BOARD_CAPABILITY,
+];
 
 /** How long a take-over waits for its `subagent_control_result` before it reads the state again. */
 export const SUBAGENT_CONTROL_TIMEOUT_MS = 15_000;

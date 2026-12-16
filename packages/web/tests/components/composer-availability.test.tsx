@@ -11,6 +11,7 @@ import type { HarnessId, HelloAckMessage, SessionListResponseMessage } from '@re
 import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
 import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
 import {
+  AGY_RELAY_CHAT_UNAVAILABLE,
   ChatView,
   chatReconnectAvailable,
   chatUnavailableReason,
@@ -64,6 +65,28 @@ describe('chatUnavailableReason', () => {
       'This Claude session is read-only from Remi; reply in the terminal.',
     );
     expect(chatUnavailableReason(session('codex', false), READY)).toContain('read-only');
+  });
+
+  test('over the relay an agy session (reported false) names the relay, not a terminal', () => {
+    const relay = { ...READY, mode: 'relay' } as const;
+    expect(chatUnavailableReason(session('agy', false), relay)).toBe(AGY_RELAY_CHAT_UNAVAILABLE);
+    expect(chatUnavailableReason(session('agy', false), { ...READY, mode: 'direct' })).toBe(
+      'This Antigravity session is read-only from Remi; reply in the terminal.',
+    );
+    expect(chatUnavailableReason(session('claude', false), relay)).toBe(
+      'This Claude session is read-only from Remi; reply in the terminal.',
+    );
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={session('agy', false)}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        chatUnavailable={chatUnavailableReason(session('agy', false), relay)}
+      />,
+    );
+    expect(disabledTextarea(html)).toBe(true);
+    expect(html).toContain('Antigravity chat is not available over the relay.');
   });
 
   test('acceptsTypedChat true keeps the composer on, for agy too (no harness special case)', () => {
@@ -151,7 +174,8 @@ describe('acks and lists through the production session state', () => {
     });
 
   type Conn = Pick<ConnectionState,
-    'structuredChatEnabled' | 'structuredChatSessions' | 'structuredChatNeedsReconnect'>;
+    'structuredChatEnabled' | 'structuredChatSessions' | 'structuredChatNeedsReconnect'> &
+    Partial<Pick<ConnectionState, 'mode'>>;
 
   /** What App.tsx renders for the active session. */
   const renderActive = (sessions: UISession[], connection: Conn): string => {
@@ -193,6 +217,21 @@ describe('acks and lists through the production session state', () => {
     // An explicit list value still wins over the ack.
     sessions = onList(sessions, list('agy', true));
     expect(disabledTextarea(renderActive(sessions, ready))).toBe(false);
+  });
+
+  test('an older relay hub that forwards agy `true` still gets the relay notice, composer off', () => {
+    // PR #1927 review finding 3: a hub without the relay clamp forwards the child's own `true`
+    // (in its ack and its list); the route decides before the flag.
+    const relay: Conn = { ...ready, mode: 'relay' };
+    let sessions = onAck([], ack({ acceptsTypedChat: true }));
+    sessions = onList(sessions, list('agy', true));
+    expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(true);
+    const html = renderActive(sessions, relay);
+    expect(disabledTextarea(html)).toBe(true);
+    expect(html).toContain(AGY_RELAY_CHAT_UNAVAILABLE);
+    // A hub that omits the field, too; and the same session direct keeps its composer.
+    expect(renderActive(onList([], list('agy', undefined)), relay)).toContain(AGY_RELAY_CHAT_UNAVAILABLE);
+    expect(disabledTextarea(renderActive(sessions, { ...ready, mode: 'direct' }))).toBe(false);
   });
 
   test('a Codex session that needs a fresh socket renders the Reconnect button', () => {

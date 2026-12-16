@@ -41,7 +41,9 @@ import Testing
         )
 
         #expect(screen.contains("if !RemiBoardCardPresentation(columnCount: columnLayout.columnCount).isMultiColumn {"))
-        #expect(screen.contains("singleColumnStack(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)"))
+        // #1881 P2: focus after Send reads the composer order held in state, not a stack argument.
+        #expect(screen.contains("singleColumnStack(ordered: ordered, order: order, reader: reader)"))
+        #expect(screen.contains(".onChange(of: liveOrder, initial: true) { _, keys in composerOrder = keys }"))
         #expect(screen.contains("sizeChoices: presentation.sizeChoices"))
         #expect(screen.contains("growsToContent: presentation.growsToContent"))
         #expect(screen.contains("columnCount: columnLayout.columnCount\n        )"))
