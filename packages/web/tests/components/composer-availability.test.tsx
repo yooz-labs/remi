@@ -11,6 +11,7 @@ import type { HarnessId, HelloAckMessage, SessionListResponseMessage } from '@re
 import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
 import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
 import {
+  AGY_RELAY_CHAT_UNAVAILABLE,
   ChatView,
   chatReconnectAvailable,
   chatUnavailableReason,
@@ -64,6 +65,28 @@ describe('chatUnavailableReason', () => {
       'This Claude session is read-only from Remi; reply in the terminal.',
     );
     expect(chatUnavailableReason(session('codex', false), READY)).toContain('read-only');
+  });
+
+  test('over the relay an agy session (reported false) names the relay, not a terminal', () => {
+    const relay = { ...READY, mode: 'relay' } as const;
+    expect(chatUnavailableReason(session('agy', false), relay)).toBe(AGY_RELAY_CHAT_UNAVAILABLE);
+    expect(chatUnavailableReason(session('agy', false), { ...READY, mode: 'direct' })).toBe(
+      'This Antigravity session is read-only from Remi; reply in the terminal.',
+    );
+    expect(chatUnavailableReason(session('claude', false), relay)).toBe(
+      'This Claude session is read-only from Remi; reply in the terminal.',
+    );
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={session('agy', false)}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        chatUnavailable={chatUnavailableReason(session('agy', false), relay)}
+      />,
+    );
+    expect(disabledTextarea(html)).toBe(true);
+    expect(html).toContain('Antigravity chat is not available over the relay.');
   });
 
   test('acceptsTypedChat true keeps the composer on, for agy too (no harness special case)', () => {

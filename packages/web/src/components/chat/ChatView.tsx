@@ -26,6 +26,10 @@ import type { ImageUploadState } from './ImageUpload';
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
 
+/** The composer notice for an `agy` session reached through the relay (CP-FINAL seam finding 2). */
+export const AGY_RELAY_CHAT_UNAVAILABLE =
+  'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
+
 /**
  * Why the composer is off for a session, or null when it is on (#1881 P2).
  *
@@ -33,18 +37,22 @@ export type ViewMode = 'compact' | 'chat';
  * (an `agy` PTY session), so the composer says to reply in the terminal. A Codex session then
  * still waits for its structured-chat connection, as before. An older daemon omits the field:
  * Claude and Codex behave as they did, and any other harness is read-only, because no harness
- * but those two had a chat writer before the field existed.
+ * but those two had a chat writer before the field existed. Over the relay, every `agy` session
+ * reads false (an ACP session's chat needs a signed direct connection), and the notice says so
+ * rather than pointing at a terminal a headless ACP session does not have.
  */
 export function chatUnavailableReason(
   session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
   connection:
-    | Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'>
+    | (Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'> &
+        Partial<Pick<ConnectionState, 'mode'>>)
     | null
     | undefined,
 ): string | null {
   const legacyWriter =
     session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
   if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
+    if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
     return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
   }
   if (
