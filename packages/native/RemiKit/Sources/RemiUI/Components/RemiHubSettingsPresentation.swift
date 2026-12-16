@@ -113,6 +113,7 @@ public struct RemiHubSettingDetails: View {
             if !row.setting.supportsEditing { Text("Read-only in this version of Remi") }
         }
         .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

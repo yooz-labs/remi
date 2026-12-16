@@ -230,6 +230,7 @@ private struct MacHubSettingsNotice: View {
     let text: String
     var body: some View {
         Label { Text(verbatim: text) } icon: { Image(systemName: "exclamationmark.triangle") }
+            .fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(.primary)
     }
 }
