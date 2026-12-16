@@ -337,6 +337,12 @@ struct PairedNotificationTests {
             #expect(fresh != stale, "Enable reconnects a route with no authenticated socket")
             #expect(try context.push.machine(room: room) == nil, "No trust before the socket is admitted")
 
+            // The original regression: relay READY arrives before the application Hello
+            // (`hello_ack`, then `.connected`) and must not commit trust on its own.
+            store.receive(.relayReady, from: endpoint, generation: fresh)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(try context.push.machine(room: room) == nil, "READY before hello_ack committed trust")
+
             store.receive(.connected(sessionId: nil), from: endpoint, generation: stale)
             try await Task.sleep(for: .milliseconds(200))
             #expect(try context.push.machine(room: room) == nil, "A stale socket's admission does not commit trust")
