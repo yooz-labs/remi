@@ -15,7 +15,8 @@
  * authority still holds; otherwise it is reduced to `refused` or `uncertain`, without the latch.
  *
  * Within one attachment and runtime, a repeated request id with the same action joins the first
- * (one effect, the same result); the same id with another action is refused.
+ * (one effect, the same result, a refusal included); the same id with another action is refused,
+ * also after the first was refused, so an id is never reused for the opposite action.
  */
 
 import type { SubagentControlAction, SubagentControlOutcome, UUID } from '@remi/shared';
@@ -234,17 +235,10 @@ export class SubagentControlService {
         incarnation: authority.incarnation,
         result,
       };
+      // Kept whatever the outcome, a refusal included (RV-M2-r2 #3): the id stays bound to its
+      // action for this attachment, so it can never be reused for the opposite action. A repeat
+      // with the same action gets the same result; a new attempt takes a new id.
       pending.set(requestId, entry);
-      const remembered = entry;
-      // A refusal changed nothing, so the same id may be tried again.
-      void result.then(
-        (value) => {
-          if (value.outcome === 'refused' && pending.get(requestId) === remembered) {
-            pending.delete(requestId);
-          }
-        },
-        () => {},
-      );
     }
 
     let settled: InboxResult;

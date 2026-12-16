@@ -469,6 +469,42 @@ describe('remote takeover and hand-back', () => {
     expect(r.session.inbox?.isHumanActive).toBe(true);
   });
 
+  test('an id refused once stays bound to its action on the wire: never reused for the opposite one', async () => {
+    const r = await rig();
+    const client = await r.connect();
+    const id = generateId();
+    const results = () =>
+      client.seen.filter((m) => m.type === 'subagent_control_result' && m.requestId === id);
+    // Fill the inbox so the control is refused `busy` within the same attachment and runtime.
+    const hold = r.holdWrites();
+    const writes = [r.send('w0', 'running')];
+    await pollUntil(() => r.session.inbox?.pending === 1, 5000, 'write running');
+    for (let i = 1; i < 16; i++) writes.push(r.send(`w${i}`, `queued ${i}`));
+    await pollUntil(() => r.session.inbox?.pending === 16, 5000, 'inbox full');
+    client.control('take_over', r.sessionId, id);
+    await pollUntil(() => results().length === 1, 5000, 'the refusal');
+    expect(results()[0]).toMatchObject({ outcome: 'refused' });
+    hold.resolve();
+    await Promise.all(writes);
+    expect(r.session.inbox?.pending).toBe(0);
+
+    // The refused id with the opposite action is refused, not run (RV-M2-r2 #3),
+    client.control('hand_back', r.sessionId, id);
+    await pollUntil(() => results().length === 2, 5000, 'the reuse refusal');
+    expect(results()[1]).toMatchObject({ outcome: 'refused' });
+    // and a repeat with the same action gets the same refusal, with no effect.
+    client.control('take_over', r.sessionId, id);
+    await pollUntil(() => results().length === 3, 5000, 'the repeat');
+    expect(results()[2]).toMatchObject({ outcome: 'refused' });
+    expect(r.states.some((state) => state?.humanActive === true)).toBe(false);
+    expect(r.session.inbox?.isHumanActive).toBe(false);
+    // A new attempt takes a new id.
+    expect(await client.result(client.control('take_over'))).toMatchObject({
+      outcome: 'applied',
+      humanActive: true,
+    });
+  });
+
   test('the host joins an identical request and refuses an id reused for another action', async () => {
     const r = await rig();
     const client = await r.connect();
@@ -573,6 +609,17 @@ describe('agent-attributed rows', () => {
     const replayed = again.seen.find((m) => m.type === 'transcript_content');
     expect(replayed?.type === 'transcript_content' && replayed.entryUuid).toBe(row.entryUuid);
     expect(r.board.agentRowsFor(legacy.id, r.sessionId)).toEqual([]);
+  });
+
+  test('the kept rows a history load asks for again at delivery are gone once the grant is', async () => {
+    const r = await rig();
+    const client = await r.connect();
+    expect(await r.send('m1', 'kept')).toEqual({ outcome: 'accepted', method: 'pty' });
+    expect(r.board.agentRowsFor(client.id, r.sessionId)).toHaveLength(1);
+    r.trust.removeAuthorizedKey(r.device.fingerprint);
+    // The real grant check the transcript merger reaches through `extraRows` (RV-M2-r2 #1).
+    expect(r.board.agentRowsFor(client.id, r.sessionId)).toEqual([]);
+    await pollUntil(() => client.ws.readyState === WebSocket.CLOSED, 5000, 'revoked socket closed');
   });
 
   test('refused, uncertain and partial parent messages leave no attributed row', async () => {
