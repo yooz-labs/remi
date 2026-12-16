@@ -616,6 +616,15 @@ const CLAUDE_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).";
 const AGY_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).";
+function daemonResumeRefusal(harness: 'claude' | 'codex' | 'agy'): string {
+  const form =
+    harness === 'codex'
+      ? 'remi codex --daemon -- resume <thread id>'
+      : harness === 'agy'
+        ? 'remi agy --daemon -- -r <conversation id>'
+        : 'remi --daemon -- --resume <Claude-session-UUID>';
+  return `remi: --daemon launches its harness with only the arguments after --, so a --resume before -- would be dropped; put the harness resume after --: ${form}`;
+}
 let resumeRecord: StoredSession | null = null;
 {
   // `--host` sends only what follows `--`. `--resume` is remi's own flag, so `parseArgs` consumes it
@@ -624,6 +633,12 @@ let resumeRecord: StoredSession | null = null;
   // held the id), the silent-drop class of G2 (#1204 round 2, P5).
   const resumeWithHost =
     cliHost !== undefined && cliResume !== undefined && isSessionLaunch(parsedArgs);
+  // A session daemon launches its harness with only the words after `--` (`explicitArgs`), so a
+  // top-level `--resume` was looked up in the session store and then dropped: the daemon started a
+  // fresh session (#1810). Refused here, before the lookup, the chdir or any launch. The hub's own
+  // resume path already puts the harness resume after `--` (`resumeThroughHub`).
+  const resumeWithDaemon =
+    parsedArgs.daemonMode && !serveMode && cliResume !== undefined && isSessionLaunch(parsedArgs);
   const refusal =
     resumeWithHost && harnessId === 'codex'
       ? 'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>'
@@ -635,19 +650,21 @@ let resumeRecord: StoredSession | null = null;
             ? `This build has no ${harnessId} adapter.`
             : harnessId !== 'claude' && serveMode
               ? 'The hub hosts no session of its own, so it takes no --harness.'
-              : harnessId === 'codex' &&
-                  cliResume !== undefined &&
-                  (parsedArgs.harness === 'codex' ||
-                    cliSubcommand === 'codex' ||
-                    !hasConfiguredProfiles)
-                ? CLAUDE_RESUME_ONLY
-                : harnessId === 'agy' &&
+              : resumeWithDaemon
+                ? daemonResumeRefusal(harnessId)
+                : harnessId === 'codex' &&
                     cliResume !== undefined &&
-                    (parsedArgs.harness === 'agy' ||
-                      cliSubcommand === 'agy' ||
+                    (parsedArgs.harness === 'codex' ||
+                      cliSubcommand === 'codex' ||
                       !hasConfiguredProfiles)
-                  ? AGY_RESUME_ONLY
-                  : null;
+                  ? CLAUDE_RESUME_ONLY
+                  : harnessId === 'agy' &&
+                      cliResume !== undefined &&
+                      (parsedArgs.harness === 'agy' ||
+                        cliSubcommand === 'agy' ||
+                        !hasConfiguredProfiles)
+                    ? AGY_RESUME_ONLY
+                    : null;
   if (refusal !== null) {
     console.error(refusal);
     process.exit(2);

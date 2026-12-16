@@ -536,6 +536,7 @@ export function formatHelp(version: string): string {
     entry('remi logs', 'Show daemon logs'),
     entry('remi serve', 'Run the session-less hub in the foreground'),
     entry('remi --daemon', 'Run in headless daemon mode'),
+    entry('remi --daemon -- --resume <uuid>', 'Resume a Claude session headless (after --)'),
     entry('remi --install / --uninstall', 'Autostart service'),
     '',
     bold('Identity & Auth:'),
