@@ -244,6 +244,16 @@ struct MachinePanesTests {
         #expect(open.binding == AttachedBinding(harness: .agy, harnessSessionId: "agy-1"))
     }
 
+    @Test func transportClassifierMatchesOnlyRouteBlocks() {
+        #expect(PaneTransportBlock(terminalBlock: PaneTransportPolicy.relayBlockedReason) == .relay)
+        #expect(PaneTransportBlock(terminalBlock: PaneTransportPolicy.insecureDirectReason) == .notSecureDirect)
+        // Admission failures on a secure profile are not "set up TLS": the caller keeps them verbatim.
+        for ineligibility: SecureDirectIneligibility in [.notSecureProfile, .loopbackCompanion, .keyMismatch] {
+            #expect(PaneTransportBlock(terminalBlock: ineligibility.unavailableMessage) == nil)
+        }
+        #expect(PaneTransportBlock(terminalBlock: "This session is not connected.") == nil)
+    }
+
     @Test func agyNeverStartsAFileDownload() throws {
         let f = try fixture(
             allowFileDownloads: true, a: ["harness": "agy", "harnessSessionId": "agy-1", "claudeSessionId": NSNull()])

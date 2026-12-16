@@ -530,15 +530,16 @@ extension FileFetchMessage {
 public enum PaneTransportBlock: Sendable, Equatable {
     /// The route is a relay, which carries no terminal view (`PaneTransportPolicy`).
     case relay
-    /// The route is plain `ws://`, or a secure profile `SecureDirectAdmission` did not admit.
+    /// The route is plain `ws://` (`PaneTransportPolicy.insecureDirectReason`).
     case notSecureDirect
 
+    /// A `SecureDirectAdmission` failure is nil, not `.notSecureDirect`: its message is shared by
+    /// a secure profile whose key or signed Hello did not check out, so it is shown verbatim
+    /// rather than rewritten into TLS setup advice for someone who already has a WSS profile.
     public init?(terminalBlock reason: String) {
         if reason == PaneTransportPolicy.relayBlockedReason {
             self = .relay
-        } else if reason == PaneTransportPolicy.insecureDirectReason
-            || reason == SecureDirectIneligibility.notSecureProfile.unavailableMessage
-            || reason == SecureDirectIneligibility.loopbackCompanion.unavailableMessage {
+        } else if reason == PaneTransportPolicy.insecureDirectReason {
             self = .notSecureDirect
         } else {
             return nil

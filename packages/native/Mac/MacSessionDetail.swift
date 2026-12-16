@@ -120,8 +120,8 @@ struct MacSessionDetail: View {
                 offeredPanes: panes.offeredPanes,
                 terminalUnavailableReason: panes.availability.terminalUnavailableReason(
                     isLiveSession: session.isLive,
-                    isHeadless: RemiPaneAvailability.isHeadlessSession(
-                        harness: session.harness, acceptsTypedChat: session.acceptsTypedChat)
+                    harness: session.harness,
+                    acceptsTypedChat: session.acceptsTypedChat
                 ),
                 selectedPane: paneSelectionBinding,
                 onCopyID: { copyToPasteboard(session.id) },

@@ -509,8 +509,8 @@ struct SessionScreen: View {
     private var terminalUnavailableReason: String? {
         panes.availability.terminalUnavailableReason(
             isLiveSession: session.isLive,
-            isHeadless: RemiPaneAvailability.isHeadlessSession(
-                harness: session.harness, acceptsTypedChat: session.acceptsTypedChat)
+            harness: session.harness,
+            acceptsTypedChat: session.acceptsTypedChat
         )
     }
 
