@@ -38,8 +38,10 @@ export const AGY_RELAY_CHAT_UNAVAILABLE =
  * still waits for its structured-chat connection, as before. An older daemon omits the field:
  * Claude and Codex behave as they did, and any other harness is read-only, because no harness
  * but those two had a chat writer before the field existed. Over the relay, every `agy` session
- * reads false (an ACP session's chat needs a signed direct connection), and the notice says so
- * rather than pointing at a terminal a headless ACP session does not have.
+ * is off whatever the flag says, and the notice says so rather than pointing at a terminal a
+ * headless ACP session does not have: an ACP session's chat needs a signed direct connection, a
+ * current hub reports false there, and an older hub can still forward the child's own `true`
+ * (PR #1927 review finding 3), so the route is checked before the flag.
  */
 export function chatUnavailableReason(
   session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
@@ -49,10 +51,10 @@ export function chatUnavailableReason(
     | null
     | undefined,
 ): string | null {
+  if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
   const legacyWriter =
     session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
   if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
-    if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
     return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
   }
   if (
