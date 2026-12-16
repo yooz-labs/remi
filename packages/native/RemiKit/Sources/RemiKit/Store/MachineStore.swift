@@ -4106,7 +4106,13 @@ public final class MachineStore {
                     return
                 }
                 if dryRun {
-                    guard localConfig.permits(change, revision: revision) else { return }
+                    // The validated change must still fit the snapshot it was made against; if it no
+                    // longer does, say so and reread rather than commit or leave the editor silent.
+                    guard localConfig.permits(change, revision: revision) else {
+                        recoverLocalConfig(route, key: change.key,
+                            message: "The settings changed before this change was saved. Review the current settings before trying again.")
+                        return
+                    }
                     sendLocalConfig(.write(change: change, revision: revision, dryRun: false), on: route)
                 } else {
                     rereadLocalConfig(route)
@@ -5692,7 +5698,16 @@ extension MachineStore {
     }
 
     private func sendLocalConfig(_ work: LocalHubConfigState.Work, on route: LocalHubConfigRoute) {
-        guard localHubConfigRoute(localConfigResponder) == route, let connection = connections[route.endpoint] else { return }
+        guard localHubConfigRoute(localConfigResponder) == route, let connection = connections[route.endpoint] else {
+            // A reread clears the snapshot before it sends; never leave that blank without a reason.
+            let notice: LocalHubConfigState.Notice = if case .write(let change, _, _) = work {
+                .init(key: change.key, message: "This Mac's hub connection changed, so the change was not sent. Reconnect, then refresh.")
+            } else {
+                .init(key: nil, message: "This Mac's hub connection changed, so settings could not be read. Reconnect, then refresh.")
+            }
+            localConfig.notice = localConfig.notice ?? notice
+            return
+        }
         let pending = localConfig.begin(work)
         localConfigSend = Task { [weak self] in
             guard !Task.isCancelled, self?.localHubConfigRoute(self?.localConfigResponder) == route else { return }

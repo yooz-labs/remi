@@ -63,7 +63,9 @@ final class MacNotificationPermission {
 }
 
 final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    var localDiscovery: MacThisMacDiscovery?
+    /// The app's shared discovery, available from launch rather than from a window, so the Dock menu
+    /// reports This Mac with no window open.
+    @MainActor var localDiscovery: MacThisMacDiscovery { .app }
     var openMainWindow: (() -> Void)?
     private var monitor: Task<Void, Never>?
     private var navigation: Task<Void, Never>?
@@ -100,7 +102,7 @@ final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNoti
             item.isEnabled = false
             menu.addItem(item)
         }
-        Task { await localDiscovery?.scan() }
+        Task { await localDiscovery.scan() }
         return menu
     }
 

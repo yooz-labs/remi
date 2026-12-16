@@ -207,12 +207,15 @@ struct RealHubIntegrationTests {
             try await command("check-reset", confirms: "bytesPreserved")
             print("MH2B signed scratch hub: granted write; hand-edit conflict and reread; dry-run timeout without write; reset; unrelated bytes preserved")
 
+            // The scratch hub runs no session, so its signed status reports Level 1 idle. Pin that
+            // known state first, so the check after the loss proves a change and not a constant.
+            try await waitForSettings { store.localHubLevel1(responder) == .idle }
             try await command("stop-hub", confirms: "stopped")
             try await waitForSettings { store.localHubConfigRoute(responder) == nil }
             #expect(state().snapshot == nil)
             #expect(!state().isBusy)
             #expect(store.localHubLevel1(responder) == .unknown)
-            print("MH2B signed scratch hub: settings and hold state cleared on disconnect")
+            print("MH2B signed scratch hub: Level 1 idle while connected; settings and Level 1 cleared to unknown on disconnect")
         } catch {
             store.stop()
             _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(8), termTimeout: .seconds(3))

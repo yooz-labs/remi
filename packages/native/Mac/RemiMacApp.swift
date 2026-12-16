@@ -18,7 +18,8 @@ struct RemiMacApp: App {
         }
         #endif
         _notifications = State(initialValue: NativeRelayNotifications.shared)
-        let localDiscovery = MacThisMacDiscovery()
+        // The app delegate reads the same instance before any window mounts (Dock menu at launch).
+        let localDiscovery = MacThisMacDiscovery.app
         _localDiscovery = State(initialValue: localDiscovery)
         Task { await localDiscovery.scan() }
     }
@@ -32,7 +33,7 @@ struct RemiMacApp: App {
                     identityUnavailableView
                 }
             }
-            .background(MacDelegateWindowLink(delegate: notificationDelegate, discovery: localDiscovery))
+            .background(MacDelegateWindowLink(delegate: notificationDelegate))
             // Three columns (210 + 380 + the conversation) need about 900 points; narrower left the
             // conversation roughly 170 points wide.
             .frame(minWidth: 900, minHeight: 560)
@@ -54,6 +55,7 @@ struct RemiMacApp: App {
             }
         } label: {
             MacMenuBarLabel(store: notifications.store, discovery: localDiscovery)
+                .background(MacDelegateWindowLink(delegate: notificationDelegate))
         }
         .menuBarExtraStyle(.window)
 
@@ -70,6 +72,7 @@ struct RemiMacApp: App {
                     .frame(width: 520, height: 360)
                 }
             }
+            .background(MacDelegateWindowLink(delegate: notificationDelegate))
         }
     }
 
@@ -88,16 +91,21 @@ struct RemiMacApp: App {
 
 }
 
-/// Keep Dock status and notification navigation available when the menu extra is hidden.
+extension MacThisMacDiscovery {
+    /// The one discovery the scenes and the app delegate share, so Dock status works before any window mounts.
+    static let app = MacThisMacDiscovery()
+}
+
+/// Give the app delegate a way to open the main window from whichever scene mounts first: the main window,
+/// the menu bar label or Settings. Notification navigation then works even when the app launched without
+/// a main window or with the menu item hidden.
 private struct MacDelegateWindowLink: View {
     @Environment(\.openWindow) private var openWindow
     let delegate: MacNotificationDelegate
-    let discovery: MacThisMacDiscovery
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
             .onAppear {
-                delegate.localDiscovery = discovery
                 delegate.openMainWindow = { [openWindow] in openWindow(id: "main") }
             }
     }

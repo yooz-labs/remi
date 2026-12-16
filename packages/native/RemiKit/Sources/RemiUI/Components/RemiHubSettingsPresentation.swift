@@ -15,6 +15,25 @@ public struct RemiHubSettingsPresentation {
         public var applies: String {
             setting.appliesAt == "new-session" ? "Applies to new sessions" : "When changes apply is unknown"
         }
+        /// The whole numbers the hub accepts, from the registry's `min` and `max` clamped to the
+        /// integers JSON carries exactly, with the unit; nil for other types or an unbounded range.
+        public var allowedRange: String? {
+            guard setting.type == "integer" else { return nil }
+            let limit = 9_007_199_254_740_991
+            let low = setting.min.map { Swift.max($0, -limit) }
+            let high = setting.max.map { Swift.min($0, limit) }
+            let unit = setting.unit.map { " \(safe($0))" } ?? ""
+            switch (low, high) {
+            case let (low?, high?): return "\(low) to \(high)\(unit)"
+            case let (low?, nil): return "\(low)\(unit) or more"
+            case let (nil, high?): return "\(high)\(unit) or less"
+            case (nil, nil): return nil
+            }
+        }
+        /// The inline message for a draft the hub would refuse, naming the range when there is one.
+        public var integerProblem: String {
+            allowedRange.map { "Enter a whole number. Allowed: \($0)." } ?? "Enter a whole number."
+        }
         public var override: String? {
             switch setting.overriddenBy {
             case "environment": "The hub’s environment overrides this value."
@@ -106,6 +125,7 @@ public struct RemiHubSettingDetails: View {
                 Text("The value in config.toml is invalid.")
             }
             Text("Default: \(row.defaultValue)")
+            if let range = row.allowedRange { Text("Allowed: \(range)") }
             if row.setting.modified, fileValid { Text("Modified") }
             if row.setting.setInFile { Text("Set in config.toml") }
             Text(verbatim: row.applies)

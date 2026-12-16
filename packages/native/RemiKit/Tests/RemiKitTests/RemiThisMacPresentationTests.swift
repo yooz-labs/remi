@@ -141,11 +141,28 @@ struct RemiThisMacPresentationTests {
             #"{"keepAwake":{"level1":"future"}}"#,
             #"{"keepAwake":{"level1":"holding","level1Sessions":"1"}}"#,
             #"{"keepAwake":{"level1":"holding","level1Sessions":null}}"#,
+            #"{"keepAwake":{"level1":"holding","level1Sessions":0}}"#,
+            #"{"keepAwake":{"level1":"holding","level1Sessions":-1}}"#,
             #"{"keepAwake":false}"#,
             #"{}"#
         ] {
+            status(holding)
+            #expect(store.localHubLevel1(responder) == .holding)
             status(try decoder.decode(LocalHubStatus.self, from: Data(malformed.utf8)))
-            #expect(store.localHubLevel1(responder) == .unknown)
+            #expect(store.localHubLevel1(responder) == .unknown, "\(malformed)")
+        }
+        // The non-holding states arrive as the wire sends them and replace an earlier hold.
+        for (json, level1, sessions) in [
+            (#"{"keepAwake":{"level1":"idle","level1Sessions":0}}"#, LocalHubStatus.Level1.idle, 0),
+            (#"{"keepAwake":{"level1":"off"}}"#, .off, nil),
+            (#"{"keepAwake":{"level1":"unsupported"}}"#, .unsupported, nil)
+        ] as [(String, LocalHubStatus.Level1, Int?)] {
+            let decoded = try decoder.decode(LocalHubStatus.self, from: Data(json.utf8))
+            #expect(decoded.keepAwake?.level1 == level1)
+            #expect(decoded.keepAwake?.level1Sessions == sessions)
+            status(holding)
+            status(decoded)
+            #expect(store.localHubLevel1(responder) == level1)
         }
         status(holding)
         store.ownedResetParentHello(endpoint)

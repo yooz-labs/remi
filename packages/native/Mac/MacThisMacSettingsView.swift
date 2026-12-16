@@ -136,7 +136,7 @@ private struct MacHubRegistryEditor: View {
                         NSPasteboard.general.clearContents()
                         if NSPasteboard.general.setString(command, forType: .string) { copied = true }
                     }
-                    .accessibilityLabel("Copy settings grant command")
+                    .accessibilityLabel(copied ? "Settings grant command copied" : "Copy settings grant command")
                 }
             }
             if !snapshot.file.exists && snapshot.file.valid {
@@ -191,7 +191,7 @@ private struct MacHubSettingRow: View {
             if row.editable {
                 controls.disabled(busy)
                 if !valid {
-                    MacHubSettingsNotice(text: "Enter a whole number within the allowed range.")
+                    MacHubSettingsNotice(text: row.integerProblem)
                 }
             }
             if let notice { MacHubSettingsNotice(text: RemiHubSettingsPresentation.noticeText(notice)) }

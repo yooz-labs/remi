@@ -2,11 +2,19 @@
 import AppKit
 
 /// The Mac menu bar icon: Remi's own "r" in a rounded square, one color (a template image, so
-/// macOS tints it for the light or dark menu bar and for the pressed state). Two states, each the
-/// inverse of the other, as in Transit's menu bar icon:
+/// macOS tints it for the light or dark menu bar and for the pressed state). One image for each
+/// `RemiMenuBarStatus.Base`:
 ///
-/// - Nothing waiting: a thin outlined square with a filled "r".
-/// - Something needs the person: a filled square with the "r" knocked out.
+/// - `.unavailable` (no device identity): the system `exclamationmark.triangle` symbol, not the "r".
+/// - `.offline` (no machine connected): a dashed outlined square with the "r" at 55% opacity;
+///   under Increase Contrast the "r" is drawn at full opacity and the dashes stay.
+/// - `.calm` (nothing waiting): a thin outlined square with a filled "r".
+/// - `.needsYou` (something needs the person): a filled square with the "r" knocked out, the
+///   inverse of `.calm` inside the same border.
+///
+/// On `.calm` and `.needsYou` only, an observed Level 1 hold on the matched local hub adds a
+/// filled dot in the bottom right corner, set apart by a 1 pt ring cleared out of whatever was
+/// drawn beneath it. `.offline` and `.unavailable` never show the dot.
 ///
 /// The "r" is the brand mark's own shape (`Mac/Assets.xcassets/MenuBarGlyph.imageset/r-mask.png`,
 /// an alpha mask cut from the tinted app icon by `scripts/generate-menubar-mask.py`), not a font,

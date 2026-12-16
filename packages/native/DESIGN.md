@@ -33,10 +33,13 @@ The person is busy elsewhere; the app's job is to tell them what needs them, let
   Increase Contrast gives the dashed icon's letter full opacity.
   VoiceOver reads a sentence for the base state and appends the hold when shown.
   Settings → General controls whether the item appears, and the Dock menu and main sidebar show This Mac's hub and keep-awake status.
-- **This Mac settings:** show the current registry in groups, with defaults, modified values, units and environment overrides.
+  The Dock menu reads the app's own discovery from launch, so it reports status before any window opens.
+- **This Mac settings:** show the current registry in groups, with defaults, modified values, units, the allowed range of whole-number settings and environment overrides.
+  An out-of-range draft names that range inline.
   Save and Reset validate on the hub before committing against the displayed file revision.
   Read access follows local approval, and write access requires the Terminal grant shown by the app.
   A conflict refreshes the page and preserves the person’s external edit.
+  After an unexpected hub reply or a lost connection, the cleared editor says why instead of going blank.
 - **Notifications:** native, grouped by machine. A card's notification opens it in place.
   Short, fully displayed one-time Yes/No requests also offer those choices in the
   notification on an unlocked Mac, without bringing the main window forward.

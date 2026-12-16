@@ -116,10 +116,45 @@ import SwiftUI
                 let nearDot = hold[(15 * scale)..<(17 * scale)].flatMap { $0[(14 * scale)..<(17 * scale)] }
                 #expect(nearDot.contains { $0 > 0.95 })
                 #expect(hold[15 * scale][11 * scale] == ordinary[15 * scale][11 * scale])
+                // The 1 pt halo ring around the dot is cut out of whatever was drawn there, so the
+                // dot reads apart from the square. Deleting the `.clear` cut fails this: those
+                // pixels would stay solid.
+                let ring = haloRing(scale: scale).filter { ordinary[$0.y][$0.x] > 0.9 }
+                if base == .needsYou { #expect(ring.count >= 2) }
+                for pixel in ring {
+                    #expect(hold[pixel.y][pixel.x] < 0.1, "halo pixel \(pixel) at \(scale)x is not cleared")
+                }
             } else {
                 #expect(ordinary == hold)
             }
         }
+    }
+
+    /// Pixels (top-left origin, as `alphas` returns them) at least 95% inside the halo ring, between
+    /// the dot's 2.25 pt radius and its 3.25 pt cut, measured by sampling each pixel on a 16 by 16
+    /// grid. The dot is centered at (15.25, 2.75) pt from the bottom left. At 1x a 1 pt ring holds
+    /// only a couple of such pixels; at 2x it holds dozens.
+    private func haloRing(scale: Int) -> [(x: Int, y: Int)] {
+        let side = Int(RemiMenuBarIcon.size.width) * scale
+        let s = Double(scale)
+        let center = (x: 15.25, y: Double(RemiMenuBarIcon.size.height) - 2.75)
+        let samples = 16
+        var pixels: [(x: Int, y: Int)] = []
+        for y in 0..<side {
+            for x in 0..<side {
+                var inRing = 0
+                for i in 0..<samples {
+                    for j in 0..<samples {
+                        let px = (Double(x) + (Double(i) + 0.5) / Double(samples)) / s - center.x
+                        let py = (Double(y) + (Double(j) + 0.5) / Double(samples)) / s - center.y
+                        let d = (px * px + py * py).squareRoot()
+                        if d >= 2.25 && d < 3.25 { inRing += 1 }
+                    }
+                }
+                if Double(inRing) >= 0.95 * Double(samples * samples) { pixels.append((x, y)) }
+            }
+        }
+        return pixels
     }
 
     #if DEBUG
