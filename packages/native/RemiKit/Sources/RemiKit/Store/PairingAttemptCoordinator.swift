@@ -131,6 +131,7 @@ final class PairingAttemptCoordinator {
     private var address: String?
     private var layer: MachineConnectionLayer?
     #if DEBUG
+    var ownedBeforePredecessorWait: (@MainActor () -> Void)?
     var ownedBeforeAdmission: (@MainActor () async -> Void)?
     var ownedBeforeAdoptedReconnectState: (@MainActor () async -> Void)?
     private(set) var ownedAttemptedAddresses: [String] = []
@@ -151,6 +152,9 @@ final class PairingAttemptCoordinator {
     func start(after retirement: Task<Void, Never>?) {
         predecessorRetirement = retirement
         worker = Task { [self] in
+            #if DEBUG
+            if retirement != nil { ownedBeforePredecessorWait?() }
+            #endif
             await retirement?.value
             guard active else { return }
             expiration = Task { [weak self, deadline] in

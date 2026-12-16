@@ -3,11 +3,11 @@ import Testing
 @testable import RemiKit
 
 private actor OwnedLaunchGate {
-    var paused = false
+    nonisolated let entered = DispatchSemaphore(value: 0)
     private var released = false
     private var pending: CheckedContinuation<Void, Never>?
     func pause() async {
-        paused = true
+        entered.signal()
         guard !released else { return }
         await withCheckedContinuation { pending = $0 }
     }
@@ -37,9 +37,13 @@ struct RelayChannelBrokerTests {
         try await connection.configureOneShot()
         let adopted = broker.adopt(key: key, id: id, connection: connection, current: { true }, resume: {})
         let launch = try #require(adopted)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !(await gate.paused), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(await gate.paused)
+        let entered = await OwnedBlockingWork.runIONoThrow { gate.entered.wait(timeout: .now() + 30) == .success }
+        guard entered else {
+            Issue.record("Launch did not enter the owned gate")
+            await gate.release(); broker.retire(key: key, id: id)
+            await launch.value; await connection.stop()
+            return
+        }
         var replacement: RemiConnection?
         if kind == "stop" { broker.retire(key: key, id: id) }
         if kind == "replacement" {
