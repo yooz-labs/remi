@@ -315,10 +315,25 @@ export function buildSecurePushText(
     const body = points.length <= 160 ? preview : `${points.slice(0, 157).join('').trimEnd()}...`;
     return { title, body, reviewOnly: true };
   }
-  return {
-    title,
-    body: detail && detail !== ask ? `${ask}\n${detail}` : ask,
-  };
+  const shown = detail && detail !== ask ? `${ask}\n${detail}` : ask;
+  if (pushCategoryFor(question) !== 'REMI_YNA') return { title, body: shown };
+  // The lock-screen button for a standing grant is a short scope ("Allow · This session"), so the
+  // signed body ends with the exact rule it grants (ADR 0031). The native app shows that short
+  // button only when the body ends with this line, and a body the relay would cut is review-only.
+  const body = `${shown}\n${secureGrantLine(question.options[1] as QuestionOption)}`;
+  if (new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES) {
+    return { title, body: ask, reviewOnly: true };
+  }
+  return { title, body };
+}
+
+/** The secure relay's display bound for a signed body (`secure-push-contexts.ts`). */
+const SECURE_BODY_MAX_BYTES = 512;
+
+/** The last line of a signed `REMI_YNA` body: the standing option exactly as the app shows it.
+ *  `RemiPushActions.swift` (`NativePushActionPolicy.grantLine`) builds the same line. */
+export function secureGrantLine(option: QuestionOption): string {
+  return option.description ? `${option.label} (${option.description})` : option.label;
 }
 
 /** Why the phone is told to answer at the terminal (#1126); see

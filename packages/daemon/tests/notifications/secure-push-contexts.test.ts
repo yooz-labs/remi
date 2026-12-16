@@ -9,7 +9,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { type Question, type UUID, createIdentity, generateId, relayV2 } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { buildSecurePushText } from '../../src/notifications/notification-dispatcher.ts';
+import { optionsFromSuggestions } from '../../src/hooks/hook-event-bridge.ts';
+import {
+  buildSecurePushText,
+  pushCategoryFor,
+  secureGrantLine,
+} from '../../src/notifications/notification-dispatcher.ts';
 import {
   SecurePushContexts,
   type SecurePushEvent,
@@ -102,6 +107,77 @@ test('a concise preview of an otherwise binary permission cannot create an allow
   expect(context?.payload.type).toBe('informational');
   expect(context?.payload.actionable).toBe(false);
   expect(questions.questions.get(q.id)?.text).toBe(q.text);
+});
+
+/** A Claude permission card with one session rule, built by the real hook option builder. */
+function claudeStandingGrant(text: string): Question {
+  const { options, isFallback } = optionsFromSuggestions([
+    {
+      type: 'addRules',
+      behavior: 'allow',
+      destination: 'session',
+      rules: [{ toolName: 'Bash', ruleContent: 'git status' }],
+    },
+  ]);
+  if (isFallback) throw new Error('owned suggestion fell back');
+  return {
+    id: generateId() as UUID,
+    text,
+    options,
+    allowsFreeText: false,
+    isAnswered: false,
+    kind: 'permission',
+    held: true,
+    answerPath: 'structured',
+  };
+}
+
+test('a standing grant push ends its signed body with the exact rule it grants (N1)', () => {
+  const q = claudeStandingGrant('Allow Bash: git status?');
+  questions.add(q);
+  expect(pushCategoryFor(q)).toBe('REMI_YNA');
+  const standing = q.options[1];
+  expect(standing?.label).toBe('Yes, allow git status for this session');
+  const text = buildSecurePushText('owned', q);
+  expect(text.reviewOnly).toBeUndefined();
+  expect(text.body).toBe('Allow Bash: git status?\nYes, allow git status for this session');
+  const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
+  expect(context?.payload.type).toBe('question');
+  const payload = context?.payload as { body: string; category: string; options: unknown[] };
+  expect(payload.category).toBe('REMI_YNA');
+  expect(payload.body).toBe(text.body);
+  expect(
+    payload.body.endsWith(`\n${secureGrantLine(standing as Question['options'][number])}`),
+  ).toBe(true);
+  expect(payload.options).toHaveLength(3);
+});
+
+test('a standing grant line keeps the option description, matching the app (N1)', () => {
+  const q = claudeStandingGrant('Allow Bash: git status?');
+  const options = q.options.map((o, i) => (i === 1 ? { ...o, description: 'repo only' } : o));
+  expect(secureGrantLine(options[1] as Question['options'][number])).toBe(
+    'Yes, allow git status for this session (repo only)',
+  );
+  expect(buildSecurePushText('owned', { ...q, options }).body).toBe(
+    'Allow Bash: git status?\nYes, allow git status for this session (repo only)',
+  );
+});
+
+test('a standing grant whose body would exceed the signed bound is review-only (N1)', () => {
+  const q = claudeStandingGrant('\u{1F512}'.repeat(120));
+  questions.add(q);
+  const text = buildSecurePushText('owned', q);
+  expect(text.reviewOnly).toBe(true);
+  expect(text.body).toBe(q.text);
+  const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
+  expect(context?.payload.type).toBe('informational');
+  expect(context?.payload.actionable).toBe(false);
+});
+
+test('a one-time permission push keeps its body unchanged (N1)', () => {
+  const q = ask();
+  expect(pushCategoryFor(q)).toBe('REMI_YN');
+  expect(buildSecurePushText('owned', q).body).toBe('proceed?');
 });
 
 test('answered and dismissed questions free their slot: the 33rd question is still captured (#1200, B1)', () => {
