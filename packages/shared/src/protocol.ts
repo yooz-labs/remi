@@ -594,7 +594,8 @@ export interface HelloAckMessage {
    * Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry
    * (`DiscoverableSession.acceptsTypedChat`). Sent on an ack that names a session, so a direct
    * client knows before the first `session_list_response`, reconnects included. Absent on a
-   * session-less ack and from an older daemon.
+   * session-less ack and from an older daemon. False for an `agy` ACP session's ack forwarded
+   * over the relay, where its chat is refused.
    */
   readonly acceptsTypedChat?: boolean | undefined;
   /**

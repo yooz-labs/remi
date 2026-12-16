@@ -34,6 +34,24 @@ function incarnation(entry: LiveSessionEntry): string {
   return JSON.stringify([entry.pid, entry.wsPort, entry.startedAt]);
 }
 
+/**
+ * What the relay says of a session's composer. Chat into an `agy` ACP session needs a signed
+ * direct connection, and the ingress refuses the relay route with nothing written
+ * (`cli/handlers/agy-acp-ingress.ts`), so a row or ack the relay carries reports
+ * `acceptsTypedChat: false` for every `agy` session: a relay client disables its composer while a
+ * signed direct client still sees the session's own `true` (CP-FINAL seam finding 2).
+ */
+export function relayChatView<
+  T extends {
+    readonly harness?: string | undefined;
+    readonly acceptsTypedChat?: boolean | undefined;
+  },
+>(item: T): T {
+  return item.harness === 'agy' && item.acceptsTypedChat === true
+    ? { ...item, acceptsTypedChat: false }
+    : item;
+}
+
 function supportsChatAcceptance(hello: HelloAckMessage): boolean {
   return (
     (hello.harness ?? 'claude') === 'claude' &&
@@ -419,7 +437,8 @@ export class ChildProxy {
                 current.advertisedChatAcceptance = false;
                 this.listChanged?.();
               }
-              if (current.helloDelivered && previous !== incoming) this.receive(incoming);
+              if (current.helloDelivered && previous !== incoming)
+                this.receive(relayChatView(incoming));
             }
             return;
           }
@@ -534,7 +553,7 @@ export class ChildProxy {
     if (pendingList) pendingList.ws = child.ws;
     if (message.type === 'hello') {
       child.helloDelivered = true;
-      if (child.hello) this.receive(child.hello);
+      if (child.hello) this.receive(relayChatView(child.hello));
     } else {
       if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
         throw new Error('CHILD_PROOF_EXPIRED');

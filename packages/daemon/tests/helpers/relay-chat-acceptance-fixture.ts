@@ -99,9 +99,12 @@ function startChildProcess(
  * Run a source-composed control daemon in its own process. The ordinary connection and list
  * handlers own the ack and census, using the real registry, binding store and WebSocket adapter.
  * These controls need no hook server or provider session. The Codex control registers a Codex
- * daemon row without requiring a Codex login or app-server in the test environment.
+ * daemon row without requiring a Codex login or app-server in the test environment. The agy
+ * control reports a chat writer (`acceptsTypedChat: true`), as an ACP session's daemon does, on
+ * its ack and its list row; it has no ACP writer behind it, so it is for what clients are told.
  */
-async function runControlChild(home: string, harness: 'claude' | 'codex', sessionId: UUID) {
+type ControlHarness = 'claude' | 'codex' | 'agy';
+async function runControlChild(home: string, harness: ControlHarness, sessionId: UUID) {
   const registry = new SessionRegistry();
   const live = new SessionRegistryFile(join(home, 'live-sessions'));
   const store = new SessionStore(join(home, 'sessions.json'));
@@ -110,6 +113,8 @@ async function runControlChild(home: string, harness: 'claude' | 'codex', sessio
   const pty = new PTYSession({ command: '/bin/cat', cwd: process.cwd() }, {});
   const port = await reserveRange(1, 50, '127.0.0.1');
   const passive = () => {};
+  const acceptsTypedChat =
+    harness === 'agy' ? (id: UUID) => (id === sessionId ? true : undefined) : undefined;
   setPrimarySessionId(sessionId);
   const connections = createConnectionHandlers({
     sessionRegistry: registry,
@@ -124,6 +129,7 @@ async function runControlChild(home: string, harness: 'claude' | 'codex', sessio
     cancelOrphanTimeout: passive,
     send: (id, message) => adapter.sendRaw(id, message),
     remiVersion: 'owned-control',
+    acceptsTypedChat,
   });
   const sessions = createSessionHandlers({
     profiles: noProfiles,
@@ -139,6 +145,7 @@ async function runControlChild(home: string, harness: 'claude' | 'codex', sessio
     untrackConnection: passive,
     onConnectionRemoved: passive,
     send: (id, message) => adapter.sendRaw(id, message),
+    acceptsTypedChat,
   });
   const adapter = new WebSocketAdapter(
     {
@@ -200,12 +207,16 @@ async function runControlChild(home: string, harness: 'claude' | 'codex', sessio
 
 if (import.meta.main) {
   const [home, harness, sessionId] = process.argv.slice(2);
-  if (!home || (harness !== 'claude' && harness !== 'codex') || !sessionId)
+  if (!home || (harness !== 'claude' && harness !== 'codex' && harness !== 'agy') || !sessionId)
     throw new Error('Owned control child arguments missing');
   await runControlChild(home, harness, sessionId);
 }
 
-export async function relayChatAcceptanceFixture(publicKeys: readonly string[], mixed = false) {
+export async function relayChatAcceptanceFixture(
+  publicKeys: readonly string[],
+  mixed = false,
+  withAgy = false,
+) {
   const directory = mkdtempSync(join(tmpdir(), 'remi-s4-'));
   const home = join(directory, 'state');
   const bin = join(directory, 'bin');
@@ -311,7 +322,7 @@ export async function relayChatAcceptanceFixture(publicKeys: readonly string[], 
     const binding = store.findByRemiSessionId(entry.sessionId)?.claudeSessionId;
     if (!binding) throw new Error('No owned Claude binding');
 
-    async function control(harness: 'claude' | 'codex', id = generateId()) {
+    async function control(harness: ControlHarness, id = generateId()) {
       const child = start(import.meta.path, [home, harness, id]);
       await ready(
         child,
@@ -324,6 +335,7 @@ export async function relayChatAcceptanceFixture(publicKeys: readonly string[], 
     }
     const codex = mixed ? await control('codex') : undefined;
     const hookless = mixed ? await control('claude') : undefined;
+    const agy = withAgy ? await control('agy') : undefined;
 
     async function childHello(child: LiveSessionEntry): Promise<HelloAckMessage> {
       const { url, options } = resolveDaemonWsTarget('127.0.0.1', child.wsPort, {
@@ -446,6 +458,7 @@ export async function relayChatAcceptanceFixture(publicKeys: readonly string[], 
       capable: entry,
       codex,
       hookless,
+      agy,
       childHello,
       connect,
       close,
