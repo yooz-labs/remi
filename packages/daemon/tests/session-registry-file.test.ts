@@ -3,11 +3,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  AWAKE_HOLD_EXPIRY_MS,
   DEFAULT_BASE_PORT,
   type LiveSessionEntry,
   SessionRegistryFile,
   claudeChildLooksAlive,
   couldBeClaudeEntry,
+  readAwakeHold,
 } from '../src/session/session-registry-file.ts';
 import { TEST_BIND_HOST, occupyEphemeral, reserveRange } from './session/port-test-helpers.ts';
 
@@ -559,5 +561,89 @@ describe('SessionRegistryFile', () => {
       expect(couldBeClaudeEntry({ harness: 'future-harness' })).toBe(true);
       expect(couldBeClaudeEntry({ harness: 'Codex' })).toBe(true);
     });
+  });
+});
+
+describe('level 1 observation in live-sessions (#1805 MH4)', () => {
+  let tmpDir: string;
+  let registry: SessionRegistryFile;
+  beforeEach(() => {
+    tmpDir = makeTmpDir();
+    registry = new SessionRegistryFile(tmpDir);
+  });
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('setAwakeHold writes, rewrites and clears the observation, keeping the rest of the entry', () => {
+    const entry = makeEntry({ pendingQuestions: [{ id: 'q', label: 'Q', createdAt: 'now' }] });
+    registry.register(entry);
+    const at = new Date('2026-12-16T10:00:00.000Z');
+    registry.setAwakeHold(entry.sessionId, 'holding', at);
+    expect(registry.findBySessionId(entry.sessionId)?.awakeHold).toEqual({
+      state: 'holding',
+      observedAt: at.toISOString(),
+    });
+    registry.setAwakeHold(entry.sessionId, 'idle');
+    expect(registry.findBySessionId(entry.sessionId)?.awakeHold?.state).toBe('idle');
+    registry.setAwakeHold(entry.sessionId, null);
+    const cleared = registry.findBySessionId(entry.sessionId);
+    expect(cleared).not.toHaveProperty('awakeHold');
+    expect(cleared?.pendingQuestions).toEqual(entry.pendingQuestions);
+  });
+
+  test('an observation never re-creates an entry the daemon removed', () => {
+    const entry = makeEntry();
+    registry.register(entry);
+    registry.unregister(entry.sessionId);
+    registry.setAwakeHold(entry.sessionId, 'holding');
+    expect(registry.findBySessionId(entry.sessionId)).toBeNull();
+  });
+
+  test('a holding claim expires; idle, off and unsupported do not; absent and malformed are unknown', () => {
+    const now = Date.parse('2026-12-16T10:00:00.000Z');
+    const at = (ms: number) => new Date(now - ms).toISOString();
+    const read = (awakeHold: unknown) => readAwakeHold({ awakeHold } as never, now);
+    expect(read({ state: 'holding', observedAt: at(0) })).toBe('holding');
+    expect(read({ state: 'holding', observedAt: at(AWAKE_HOLD_EXPIRY_MS) })).toBe('holding');
+    expect(read({ state: 'holding', observedAt: at(AWAKE_HOLD_EXPIRY_MS + 1) })).toBe('unknown');
+    expect(read({ state: 'holding', observedAt: at(-60_000) })).toBe('unknown');
+    expect(read({ state: 'idle', observedAt: at(3_600_000) })).toBe('idle');
+    expect(read({ state: 'off', observedAt: at(0) })).toBe('off');
+    expect(read({ state: 'unsupported', observedAt: at(0) })).toBe('unsupported');
+    for (const malformed of [
+      undefined,
+      null,
+      'holding',
+      { state: 'holding' },
+      { state: 'asleep', observedAt: at(0) },
+      { state: 'holding', observedAt: 'not a date' },
+    ]) {
+      expect(read(malformed), JSON.stringify(malformed)).toBe('unknown');
+    }
+  });
+
+  test('a malformed observation on disk does not invalidate the live entry', () => {
+    const entry = makeEntry();
+    fs.writeFileSync(
+      path.join(tmpDir, `${entry.sessionId}.json`),
+      JSON.stringify({ ...entry, awakeHold: { state: 42 } }),
+    );
+    const live = registry.listLive();
+    expect(live.map((e) => e.sessionId)).toEqual([entry.sessionId]);
+    expect(readAwakeHold(live[0] as LiveSessionEntry, Date.now())).toBe('unknown');
+  });
+
+  test('an older entry without an observation still lists, as unknown', async () => {
+    const old = makeEntry();
+    const dead = makeEntry({
+      pid: await deadChildPid(),
+      awakeHold: { state: 'holding', observedAt: new Date().toISOString() },
+    });
+    registry.register(old);
+    registry.register(dead);
+    const live = registry.listLive();
+    expect(live.map((e) => e.sessionId)).toEqual([old.sessionId]);
+    expect(readAwakeHold(live[0] as LiveSessionEntry, Date.now())).toBe('unknown');
   });
 });

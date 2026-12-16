@@ -24,7 +24,6 @@ import type {
   UUID,
 } from '@remi/shared';
 import {
-  CONFIG_CAPABILITY,
   KEEP_AWAKE_STATUS_CAPABILITY,
   createConfigReadResponse,
   createConfigWriteResponse,
@@ -33,12 +32,7 @@ import type { IdentityStore, SettingsAuthority } from '../../auth/identity-store
 import { appendSettingsAudit, settingsAuditLogLines } from '../../config/settings-audit.ts';
 import { readSettings, writeProblem, writeSettings } from '../../config/settings-writer.ts';
 import type { Connection } from '../../server/connection.ts';
-
-/** The capabilities a qualifying hello lists, in this order. */
-export const HUB_SETTINGS_CAPABILITIES: readonly string[] = [
-  CONFIG_CAPABILITY,
-  KEEP_AWAKE_STATUS_CAPABILITY,
-];
+import { HUB_ROUTE_CAPABILITIES } from '../capabilities.ts';
 
 /**
  * Whether `address` is an IP loopback address as the listener reported it: `127.0.0.0/8`, `::1`
@@ -121,7 +115,7 @@ export function createConfigEventHandlers(deps: ConfigEventsDeps) {
   /** The hub capabilities this connection's hello lists: both or neither. */
   const capabilitiesFor = (connectionId: UUID): readonly string[] => {
     try {
-      return currentAuthority(connectionId) ? HUB_SETTINGS_CAPABILITIES : [];
+      return currentAuthority(connectionId) ? HUB_ROUTE_CAPABILITIES : [];
     } catch {
       return [];
     }
