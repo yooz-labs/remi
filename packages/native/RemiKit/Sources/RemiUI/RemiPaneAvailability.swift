@@ -620,6 +620,16 @@ public enum RemiPaneState: Sendable, Equatable {
 public struct RemiPaneAvailability: Sendable, Equatable {
     public let terminal: RemiPaneState
     public let files: RemiPaneState
+    /// The few-word form of `terminal.reason` for a menu item, when the block has a known fix.
+    private let terminalMenuReason: String?
+
+    /// Short labels for a disabled Terminal menu item (T1). Each names what would make it work.
+    public enum TerminalMenuReason {
+        public static let session = "Unavailable for this session"
+        public static let relay = "Requires direct Secure (WSS) connection"
+        public static let notSecureDirect = "Requires Secure (WSS) profile + [daemon.tls]"
+        public static let hostCapability = "Enable [daemon.panes] terminal_view = true on host"
+    }
 
     /// `transportBlock` is `PaneTransportPolicy.blockReason` for the session's route, nil when both panes can run.
     public init(ack: HubSupportAck?, isConnected: Bool, transportBlock: String? = nil) {
@@ -641,6 +651,7 @@ public struct RemiPaneAvailability: Sendable, Equatable {
         } else {
             terminal = Self.state(ack!, .terminalView)
         }
+        terminalMenuReason = Self.menuReason(ack: isConnected ? ack : nil, terminalBlock: terminalBlock)
         if let filesBlock {
             files = .unavailable(reason: filesBlock)
         } else if !isConnected || ack == nil {
@@ -655,6 +666,37 @@ public struct RemiPaneAvailability: Sendable, Equatable {
         case .supported: .available
         case .unsupported(_, _, let message): .unavailable(reason: message)
         }
+    }
+
+    /// The transport gate first, as `MachineStore.paneBlock` checks it first; then a version 1
+    /// host that answered without `terminal_view`. Anything else keeps its full reason.
+    private static func menuReason(ack: HubSupportAck?, terminalBlock: String?) -> String? {
+        if let terminalBlock, let transport = PaneTransportBlock(terminalBlock: terminalBlock) {
+            switch transport {
+            case .relay: return TerminalMenuReason.relay
+            case .notSecureDirect: return TerminalMenuReason.notSecureDirect
+            }
+        }
+        guard let ack, ack.protocolVersion == .number(Double(ProtocolVersion.current)) else { return nil }
+        if case .unsupported(reason: .capabilities, _, _) = HubSupport.check(ack, needs: [.terminalView]) {
+            return TerminalMenuReason.hostCapability
+        }
+        return nil
+    }
+
+    /// Why Terminal cannot be opened for this session, in a few words for a disabled menu item, or
+    /// nil when it can. A finished or headless session is refused before the route is consulted;
+    /// otherwise this is `terminal.reason`, shortened when the block has a known fix.
+    public func terminalUnavailableReason(isLiveSession: Bool, isHeadless: Bool) -> String? {
+        if !isLiveSession || isHeadless { return TerminalMenuReason.session }
+        guard let reason = terminal.reason else { return nil }
+        return terminalMenuReason ?? reason
+    }
+
+    /// A session with no terminal at its host: today an `agy` ACP launch, the only harness that
+    /// takes typed chat without a PTY (agy PTY reports `acceptsTypedChat` false).
+    public static func isHeadlessSession(harness: String, acceptsTypedChat: Bool) -> Bool {
+        harness == "agy" && acceptsTypedChat
     }
 
     /// Nothing but chat can be offered.

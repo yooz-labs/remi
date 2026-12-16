@@ -118,6 +118,11 @@ struct MacSessionDetail: View {
             MacSessionToolbarHeader(
                 session: session,
                 offeredPanes: panes.offeredPanes,
+                terminalUnavailableReason: panes.availability.terminalUnavailableReason(
+                    isLiveSession: session.isLive,
+                    isHeadless: RemiPaneAvailability.isHeadlessSession(
+                        harness: session.harness, acceptsTypedChat: session.acceptsTypedChat)
+                ),
                 selectedPane: paneSelectionBinding,
                 onCopyID: { copyToPasteboard(session.id) },
                 onCopyDirectory: { copyToPasteboard(session.projectPath) },
@@ -836,6 +841,8 @@ private struct MacSessionToolbarHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: RemiSessionSummary
     let offeredPanes: [RemiSessionPane]
+    /// Why Terminal is not offered, shown as a disabled menu item; nil when it is offered (T1).
+    let terminalUnavailableReason: String?
     @Binding var selectedPane: RemiSessionPane
     let onCopyID: () -> Void
     let onCopyDirectory: () -> Void
@@ -934,6 +941,18 @@ private struct MacSessionToolbarHeader: View {
                 Divider()
                 Button("Copy session ID", systemImage: "doc.on.doc", action: onCopyID)
                 Button("Copy directory", systemImage: "folder", action: onCopyDirectory)
+                // Terminal is never silently missing: when it cannot be offered, say why.
+                if !offeredPanes.contains(.terminal), let terminalUnavailableReason {
+                    Divider()
+                    Button {} label: {
+                        Label(
+                            MacSessionPanePicker.title(.terminal),
+                            systemImage: MacSessionPanePicker.systemImage(.terminal)
+                        )
+                        Text(terminalUnavailableReason)
+                    }
+                    .disabled(true)
+                }
                 if session.canTerminate {
                     Divider()
                     Button("Exit session", systemImage: "xmark.circle", role: .destructive) {
