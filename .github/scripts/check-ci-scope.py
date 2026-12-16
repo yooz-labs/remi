@@ -1525,13 +1525,42 @@ def isolated_test_controls():
             previous_runner = actual("cat-file", "blob", "7660a13989f02ed3e69ccafa683cad19d84845fa")
             previous_base = tree(source_head, [(runner, previous_runner, "100644")])
             check(previous_base, tree(previous_base, [updates[0]]), "previous reviewed runner", True)
-            comments = {path: pin for producer in inputs
-                        for path, pin in module["ISOLATED_TEST_INPUTS"][producer].items()}
+            comments = {path: variants for producer in inputs
+                        for path, variants in module["ISOLATED_TEST_INPUTS"][producer].items()}
             for update in updates:
                 head = tree(source_head, [update])
                 check(source_head, head, ("single producer", update[0]), True)
                 old = baseline["classify"](source_head, head)
                 assert old["relay"] is True and old["relay_soak"] is True, old
+            origin_update = next(update for update in updates if update[0].endswith("/origin-policy.test.ts"))
+            ws_path = "packages/daemon/tests/websocket-server.test.ts"
+            ws_historical_blob = "bb6a7aa9f014839b6e7d87aa5385ef3970522041"
+            ws_historical_body = actual("cat-file", "blob", ws_historical_blob)
+            ws_historical_base = tree(source_head, [(ws_path, ws_historical_body, "100644")])
+            check(ws_historical_base, tree(ws_historical_base, [origin_update]),
+                  "historical websocket variant on both endpoints", True)
+            check(ws_historical_base, tree(source_head, [origin_update]),
+                  "historical websocket at target base, current variant at head and merge-base", True)
+            ws_current_over_historical = tree(ws_historical_base, [(ws_path, actual("show", f"{source_head}:{ws_path}"), "100644")])
+            check(ws_current_over_historical, tree(ws_historical_base, [origin_update]),
+                  "current websocket at target base, historical variant at head and merge-base", True)
+            ws_wrong_anchor = {
+                **module["ISOLATED_TEST_INPUTS"],
+                origin_update[0]: {
+                    ws_path: (
+                        ("4531a89d30433b55efdf8b86c4e27d72daa3f6d6", (
+                            (125, "    // tests/server/origin-policy.test.ts."),
+                        )),
+                    ),
+                },
+            }
+            saved_inputs = module["classify"].__globals__["ISOLATED_TEST_INPUTS"]
+            module["classify"].__globals__["ISOLATED_TEST_INPUTS"] = ws_wrong_anchor
+            try:
+                check(source_head, tree(source_head, [origin_update]),
+                      "current websocket blob with wrong anchor line", False)
+            finally:
+                module["classify"].__globals__["ISOLATED_TEST_INPUTS"] = saved_inputs
             for group in (updates[:2], updates[2:], updates):
                 check(source_head, tree(source_head, group), "independent producer group", True)
             self_tools = [(path, actual("show", f"{source_head}:{path}") + b"\n", "100644")
@@ -1580,8 +1609,11 @@ def isolated_test_controls():
                       (other, bodies[other] + f"\nimport './{stem}';\n".encode(), "100644")]),
                       ("cross producer reference", path, other))
 
-            for path, (_, line, text) in comments.items():
+            for path, variants in comments.items():
                 content = actual("show", f"{source_head}:{path}")
+                source_blob = actual("rev-parse", f"{source_head}:{path}").decode().strip()
+                anchors = next(anchors for blob, anchors in variants if blob == source_blob)
+                _, text = anchors[0]
                 mutations = [content + b"\n// unrelated changed byte\n",
                              content + (text + "\n").encode(),
                              content.replace(text.encode(), b" * moved commentary", 1),
@@ -1661,7 +1693,7 @@ def isolated_test_controls():
             unique_base = tree(source_head, [("owned-object-config.json", '{"owned":"object-body"}\n', "100644")])
             unique_head = tree(unique_base, [(inputs[0], b"// owned missing/corrupt producer body\n", "100644")])
             producer_blob = actual("rev-parse", f"{unique_head}:{inputs[0]}").decode().strip()
-            pinned_blob = next(iter(comments.values()))[0]
+            pinned_blob = actual("rev-parse", f"{unique_head}:{next(iter(comments))}").decode().strip()
             config_blob = actual("rev-parse", f"{unique_head}:owned-object-config.json").decode().strip()
             root_tree = actual("rev-parse", f"{unique_base}^{{tree}}").decode().strip()
             # A damaged loose duplicate is not a damaged object if Git can read an intact
@@ -1854,6 +1886,113 @@ def isolated_family_controls():
                 object_path.write_bytes(saved)
                 object_path.chmod(saved_mode)
             check(base, one_head, "restored regular family graph", True)
+            # Current reviewed browser-link consumer variants on finite owned graphs plus
+            # independent per-tree selection, derived failure controls, and actual current graph.
+            source_head = actual("rev-parse", "HEAD", cwd=source).decode().strip()
+            actual("fetch", "--quiet", "--no-tags", str(source), source_head)
+            updated_consumers = (
+                "packages/daemon/tests/integration/browser-link-composition.test.ts",
+                "packages/daemon/tests/server/browser-link-ingress.test.ts",
+                "packages/daemon/tests/tunnel/browser-link-service.test.ts",
+            )
+            current_consumer_bodies = {path: body(source_head, path) for path in updated_consumers}
+            for path in updated_consumers:
+                source_blob = actual("rev-parse", f"{source_head}:{path}").decode().strip()
+                assert any(blob == source_blob for blob, _ in consumers[path]), (path, source_blob)
+                one_current = tree(base, [(path, current_consumer_bodies[path], "100644")])
+                check(one_current, tree(one_current, [helper_update]),
+                      ("single current consumer variant on finite graph", path), True)
+            current_variants_base = tree(
+                base, [(path, current_consumer_bodies[path], "100644") for path in updated_consumers],
+            )
+            check(current_variants_base, tree(current_variants_base, [helper_update]),
+                  "all current consumer variants on finite graph", True)
+            check(current_variants_base, tree(current_variants_base, updates),
+                  "all current consumer variants with both family producers", True)
+            # Independent per-tree variant selection across target base, head and merge-base.
+            check(current_variants_base, tree(base, [helper_update]),
+                  "current variants at target base, historical variants at head and merge-base", True)
+            old_over_current = tree(
+                current_variants_base, [(path, body(base, path), "100644") for path in updated_consumers],
+            )
+            check(old_over_current, tree(current_variants_base, [helper_update]),
+                  "historical variants at target base, current variants at head and merge-base", True)
+            composition, ingress, service = updated_consumers
+            mixed_base = tree(base, [(ingress, current_consumer_bodies[ingress], "100644")])
+            mixed_target = tree(mixed_base, [
+                (composition, current_consumer_bodies[composition], "100644"),
+                (ingress, body(base, ingress), "100644"),
+                (service, current_consumer_bodies[service], "100644"),
+            ])
+            check(mixed_target, tree(mixed_base, [helper_update]),
+                  "mixed per-path reviewed variants validated independently per tree", True)
+            check(base, tree(base, [helper_update, (composition, current_consumer_bodies[composition], "100644")]),
+                  "consumer switched to another reviewed variant inside PR diff")
+            # Derived negative controls on current variants: unknown blob, shifted/wrong anchor, modes, missing.
+            for path in updated_consumers:
+                unknown = tree(current_variants_base,
+                               [(path, current_consumer_bodies[path] + b"\n// unknown variant blob\n", "100644")])
+                check(unknown, tree(unknown, [helper_update]), ("unknown blob on current variant", path))
+                check(unknown, tree(current_variants_base, [helper_update]),
+                      ("unknown blob at divergent target base only", path))
+                shifted = tree(current_variants_base,
+                               [(path, b"\n" + current_consumer_bodies[path], "100644")])
+                check(shifted, tree(shifted, [helper_update]), ("shifted anchor on current variant", path))
+                for mode in ("100755", "120000", "160000"):
+                    bad_mode = tree(current_variants_base, [(path, current_consumer_bodies[path], mode)])
+                    check(bad_mode, tree(bad_mode, [helper_update]), ("current variant mode", path, mode))
+                missing = tree(current_variants_base, removals=(path,))
+                check(missing, tree(missing, [helper_update]), ("current variant missing", path))
+            saved_families = module["classify"].__globals__["ISOLATED_TEST_FAMILIES"]
+            current_head_only = tree(current_variants_base, [helper_update])
+            for label, path, bad_anchors in (
+                ("wrong anchor line on current composition blob", composition,
+                 ((32, "import { until } from '../helpers/browser-link-service-fixture.ts';"),)),
+                ("wrong anchor text on current ingress blob", ingress,
+                 ((13, "} from '../helpers/wrong-browser-link-service-fixture.ts';"),)),
+                ("empty anchors on current service blob", service, ()),
+                ("non-matching line 1 anchor on current composition blob", composition,
+                 ((1, body(source_head, composition).decode("utf-8", "strict").splitlines()[0]),)),
+            ):
+                source_blob = actual("rev-parse", f"{source_head}:{path}").decode().strip()
+                mutated_consumers = {
+                    **consumers,
+                    path: tuple(
+                        (blob, bad_anchors) if blob == source_blob else (blob, anchors)
+                        for blob, anchors in consumers[path]
+                    ),
+                }
+                module["classify"].__globals__["ISOLATED_TEST_FAMILIES"] = {
+                    **saved_families,
+                    helper: mutated_consumers,
+                }
+                try:
+                    check(current_variants_base, current_head_only, label)
+                finally:
+                    module["classify"].__globals__["ISOLATED_TEST_FAMILIES"] = saved_families
+            # Extra current references copied from source_head must restore full gates.
+            extra_current_callers = (
+                "packages/daemon/tests/helpers/file-download-service-fixture.ts",
+                "packages/daemon/tests/helpers/terminal-service-fixture.ts",
+                "packages/daemon/tests/remote/hub-relay-chat-acceptance.test.ts",
+            )
+            for caller_path in extra_current_callers:
+                caller_body = body(source_head, caller_path)
+                with_caller = tree(current_variants_base, [(caller_path, caller_body, "100644")])
+                check(with_caller, tree(with_caller, [helper_update]),
+                      ("extra current reference at both endpoints", caller_path))
+                check(with_caller, tree(current_variants_base, [helper_update]),
+                      ("extra current reference at target base only", caller_path))
+                check(current_variants_base,
+                      tree(current_variants_base, [helper_update, (caller_path, caller_body, "100644")]),
+                      ("extra current reference added at head", caller_path))
+            # Producer-only change over the actual current graph retains full gates while extra callers exist.
+            actual_current_head = tree(
+                source_head,
+                [(helper, body(source_head, helper) + b"\n// owned producer-only edit over actual current graph\n", "100644")],
+            )
+            check(source_head, actual_current_head,
+                  "producer-only change over actual current graph with extra callers")
             return count
         finally:
             os.chdir(prior)
@@ -2108,7 +2247,7 @@ def source_reader_controls():
             assert len(inputs) == 2
             helper = "packages/daemon/tests/helpers/strip-comments.ts"
             comment = "packages/web/tests/lib/resume-follow.test.ts"
-            pinned_comment = module["ISOLATED_TEST_INPUTS"][inputs[0]][comment]
+            pinned_comment = module["ISOLATED_TEST_INPUTS"][inputs[0]][comment][0][1][0][1]
             updates = [(path, body(corrected, path) + b"\n// owned source-reader edit\n",
                         "100644") for path in inputs]
             check(original, corrected, "actual published two-reader correction", True)
@@ -2161,8 +2300,8 @@ def source_reader_controls():
 
             comment_body = body(corrected, comment)
             for changed in (comment_body + b"\n// unrelated byte\n", b"\n" + comment_body,
-                            comment_body + (pinned_comment[2] + "\n").encode(),
-                            comment_body.replace(pinned_comment[2].encode(), b" * changed provenance")):
+                            comment_body + (pinned_comment + "\n").encode(),
+                            comment_body.replace(pinned_comment.encode(), b" * changed provenance")):
                 bad = tree(corrected, [(comment, changed, "100644")])
                 check(bad, tree(bad, updates), "known comment blob/occurrence drift")
             comment_bad = tree(corrected, [(comment, comment_body + b"\n// unrelated byte\n", "100644")])
@@ -2240,9 +2379,11 @@ def source_reader_controls():
                 finally:
                     globals_["isolated_test_inputs_reviewed"] = original_guard
 
-            witness([("                pins.update(ISOLATED_TEST_HELPER_PINS.get(producer, {}))\n", "")],
+            witness([("                pins.update(ISOLATED_TEST_HELPER_PINS.get(producer, {}))\n",
+                      "                pass\n")],
                     helper_bad, tree(helper_bad, updates), "removed helper pin rejects actual helper drift")
-            witness([("for path, blob in pins.items()", 'for path, blob in pins.items() if path != "' + comment + '"')],
+            witness([("anchors = isolated_test_variant(variants, tree.get(path))",
+                      f'anchors = variants[0][1] if path == "{comment}" else isolated_test_variant(variants, tree.get(path))')],
                     comment_bad, tree(comment_bad, updates), "removed comment blob pin rejects unrelated byte drift")
             # M status and triple-tree producer presence overlap on additions. Remove both
             # for this divergence witness; do not claim the status check alone is necessary.
@@ -2431,6 +2572,12 @@ if __name__ == "__main__" and sys.argv[1:] == ["--validation-only"]:
 if __name__ == "__main__" and sys.argv[1:] == ["--isolated-tests-only"]:
     print(json.dumps({"isolated_test_controls": isolated_test_controls(), "failed": 0,
                       "scope": "new owned real Git controls only"}))
+    raise SystemExit(0)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--isolated-families-only"]:
+    print(json.dumps({"isolated_family_controls": isolated_family_controls(), "failed": 0,
+                      "scope": "owned finite-family real Git controls only"}))
     raise SystemExit(0)
 
 
