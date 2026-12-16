@@ -1,3 +1,4 @@
+import RemiKit
 import SwiftUI
 
 /// Optional direct-manipulation controls for a tile on the Mac command center.
@@ -79,6 +80,8 @@ public struct RemiBoardTileExtras {
     /// Optional image-attachment availability on this Board tile (#1313). A Board tile never owns
     /// a parallel transfer; it explains unavailability or opens the owning session.
     public var imageAvailability: RemiBoardTileImageAvailability?
+    /// Sends a delegated worker's Take over or Hand back (M2); nil shows no control.
+    public var onSubagentControl: ((SubagentControlAction) -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -87,8 +90,10 @@ public struct RemiBoardTileExtras {
         placement: RemiBoardTilePlacement? = nil,
         growsToContent: Bool = false,
         cornerResize: RemiBoardCornerResize? = nil,
-        imageAvailability: RemiBoardTileImageAvailability? = nil
+        imageAvailability: RemiBoardTileImageAvailability? = nil,
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
+        self.onSubagentControl = onSubagentControl
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -239,6 +244,7 @@ public struct RemiBoardTile<Question: View>: View {
                         .onChanged { placement.onMoveDrag($0.translation, false) }
                         .onEnded { placement.onMoveDrag($0.translation, true) })
             }
+            subagentLines
             if size.showsFeed {
                 conversation
                 waitingQuestion
@@ -333,6 +339,21 @@ public struct RemiBoardTile<Question: View>: View {
         }
     }
 
+    /// A delegated worker's badge and control, and a parent's worker indication (M2). Both sit
+    /// under the header in every size, so a compact row still says whose worker it is.
+    @ViewBuilder private var subagentLines: some View {
+        if let subagent = session.subagent {
+            RemiSubagentBar(subagent, compact: true, onControl: extras.onSubagentControl)
+                .padding(.trailing, cornerResizeTrailingInset)
+        }
+        if let attention = session.subagentAttention {
+            Button(action: onOpen) { RemiSubagentAttentionLabel(attention) }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the whole conversation")
+                .padding(.trailing, cornerResizeTrailingInset)
+        }
+    }
+
     /// The latest of the conversation, newest at the bottom, fading out at the top.
     @ViewBuilder private var conversation: some View {
         let shown = RemiBoardOrder.feed(entries, size: size)
@@ -392,6 +413,7 @@ public struct RemiBoardTile<Question: View>: View {
     private var latestLine: String {
         switch entries.last?.escapedForDisplay {
         case .user(_, let text), .pending(_, let text, _), .agent(_, let text), .error(_, let text): text
+        case .delegated(_, let text, let attribution): "\(attribution.label): \(text)"
         case .tool(_, let name, let summary): "\(name) \(summary)"
         case nil: RemiDisplayText.escape(emptyConversationText)
         }
@@ -529,6 +551,11 @@ public struct RemiBoardTile<Question: View>: View {
             systemImage: isPinned ? "pin.slash" : "pin",
             action: onTogglePin
         )
+        if let subagent = session.subagent, let action = subagent.control.action, let control = extras.onSubagentControl {
+            Divider()
+            Button(RemiSubagentPresentation.title(for: action), systemImage: "arrow.triangle.branch") { control(action) }
+                .disabled(!subagent.controlEnabled)
+        }
         if let placement = extras.placement {
             Divider()
             Button("Move left", systemImage: "arrow.left") { placement.onMoveBy(CGSize(width: -24, height: 0)) }
@@ -676,6 +703,8 @@ public struct RemiBoardTile<Question: View>: View {
     private var accessibilityLabel: String {
         var parts = [session.name, session.machineName, session.project]
         if let badge = session.profileBadge, badge.rowText != nil { parts.append(badge.accessibilityLabel) }
+        if let subagent = session.subagent { parts.append(subagent.accessibilityLabel) }
+        if let attention = session.subagentAttention { parts.append(attention.text) }
         if needsYou {
             parts.append(
                 session.openQuestionCount > 1 ? "needs you, \(session.openQuestionCount) questions" : "needs you"
@@ -792,6 +821,24 @@ private struct FeedLine: View {
                 .font(.callout)
                 .lineLimit(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        case .delegated(_, let text, let attribution):
+            // Placed like a sent message, but marked: the delegating agent sent it, not the person.
+            VStack(alignment: .trailing, spacing: 2) {
+                RemiInputAttributionLabel(attribution: attribution)
+                Text(text)
+                    .font(.callout)
+                    .lineLimit(3)
+                    .padding(.horizontal, RemiTheme.Spacing.xs)
+                    .padding(.vertical, RemiTheme.Spacing.xxs)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
+                            .stroke(RemiTheme.Color.hairline, lineWidth: 1)
+                    }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(attribution.accessibilityLabel)
+            .accessibilityValue(text)
         case .tool(_, let name, let summary):
             HStack(spacing: RemiTheme.Spacing.xxs) {
                 Image(systemName: "wrench.and.screwdriver").imageScale(.small)

@@ -612,6 +612,20 @@ export interface DiscoverableSession {
    */
   readonly acceptsTypedChat?: boolean | undefined;
 
+  /**
+   * The Remi session id of the parent that delegated this live worker (M2, hub-delegated
+   * subagents). Sent by the worker's own daemon while its delegation lasts, and only when the
+   * parent is visible to this device under session and profile visibility. Absent for an ordinary
+   * session, a worker whose delegation ended, a hidden parent, and an older daemon.
+   */
+  readonly parentSessionId?: string | undefined;
+
+  /**
+   * A delegated worker's `human_active` latch (M2): true while a person has taken it over, so its
+   * parent cannot message it. Present only while the session is a live delegated worker.
+   */
+  readonly humanActive?: boolean | undefined;
+
   /** Whether this dead session can be resumed via Claude Code --resume */
   readonly canResume: boolean;
 

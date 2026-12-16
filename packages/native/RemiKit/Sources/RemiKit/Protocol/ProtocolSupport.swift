@@ -28,6 +28,9 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// Advertised when the attached signed public direct WSS session has `[daemon.panes].terminal_view`
     /// enabled (#1641, ADR 0047).
     case terminalView = "terminal_view"
+    /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
+    /// additionally needs a signed direct connection attached to the worker.
+    case subagentBoard = "subagent_board"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -45,6 +48,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .notifications: "manage paired-device background notifications"
         case .sessionProfiles: "list profiles and start a session in a chosen profile"
         case .terminalView: "show the terminal of the attached session"
+        case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         }
     }
 

@@ -7,10 +7,14 @@
  */
 
 import { StatusPill } from '@/components/StatusPill';
+import { SenderAttributionLabel } from '@/components/chat/SenderAttributionLabel';
 import { ProfileBadge } from '@/components/session/ProfileBadge';
+import { SubagentControl } from '@/components/session/SubagentControl';
 import { formatRelativeTime } from '@/lib/format-time';
 import { harnessLabel, sessionPillState, splitSessionName } from '@/lib/session-display';
+import type { SubagentControlView } from '@/lib/subagent-board';
 import type { ConnectionId, UISession } from '@/types';
+import type { SubagentControlAction } from '@remi/shared';
 import type { UUID } from '@remi/shared/types.ts';
 import { clsx } from 'clsx';
 import { GitBranch, Link2Off, Power, RotateCcw } from 'lucide-react';
@@ -28,6 +32,14 @@ interface SessionCardProps {
   readonly isResuming?: boolean;
   /** When true, the bottom hairline divider is omitted (last row in a group). */
   readonly last?: boolean;
+  /** A delegated worker's badge (M2, `delegationBadge`): its parent's name or "Delegated worker". */
+  readonly delegationLabel?: string | null | undefined;
+  /** A delegated worker's Take over / Hand back (M2, `subagentControlView`). */
+  readonly subagentControl?: SubagentControlView | undefined;
+  readonly onSubagentControl?: ((action: SubagentControlAction) => void) | undefined;
+  readonly subagentNotice?: string | null | undefined;
+  /** A parent's in-app indication that one of its workers needs a look (M2). */
+  readonly attention?: string | null | undefined;
 }
 
 export function SessionCard({
@@ -39,6 +51,11 @@ export function SessionCard({
   onKill,
   isResuming,
   last = false,
+  delegationLabel,
+  subagentControl,
+  onSubagentControl,
+  subagentNotice,
+  attention,
 }: SessionCardProps) {
   const { host, project, branch } = splitSessionName(session);
   // Daemon-owned sessions have a live Claude process that can be stopped;
@@ -50,6 +67,8 @@ export function SessionCard({
   const isConnected = session.connectionStatus === 'connected';
   const showResume = onResume && session.canResume && session.connectionStatus === 'disconnected';
   const preview = session.preview || getStatusText(state);
+  // The preview's sender label comes from the same attribution the transcript shows (M2).
+  const previewAttribution = session.preview ? session.previewAttribution : undefined;
 
   return (
     <button
@@ -92,9 +111,41 @@ export function SessionCard({
           {session.profileDisplay === 'card' && <ProfileBadge profile={session.profile} />}
         </div>
 
+        {/* Delegated worker (M2): its parent, and Take over / Hand back */}
+        {delegationLabel && (
+          <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-2">
+            <span
+              className="truncate rounded border border-[var(--color-border)] px-1.5 py-px text-[11px] text-[var(--color-text-secondary)]"
+              data-delegation-badge=""
+            >
+              {delegationLabel}
+            </span>
+            {session.delegation?.humanActive === true && (
+              <span className="text-[11px] text-[var(--color-text-muted)]">You have control</span>
+            )}
+            {subagentControl && (
+              <SubagentControl
+                view={subagentControl}
+                onControl={onSubagentControl}
+                notice={subagentNotice}
+              />
+            )}
+          </div>
+        )}
+
+        {/* A worker of this parent finished or asks permission (M2) */}
+        {attention && (
+          <div className="mb-1 text-[11px] font-semibold text-[var(--color-accent-text)]" role="status">
+            {attention}
+          </div>
+        )}
+
         {/* preview (two lines) */}
         <div className="line-clamp-2 text-[13px] leading-snug text-[var(--color-text-secondary)]">
           {isAsking && <span className="font-semibold text-[var(--color-accent-text)]">· </span>}
+          {previewAttribution !== undefined && (
+            <SenderAttributionLabel attribution={previewAttribution} className="mr-1.5 align-middle" />
+          )}
           {preview}
         </div>
       </div>

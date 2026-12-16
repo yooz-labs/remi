@@ -8,8 +8,11 @@
 
 import { StatusPill } from '@/components/StatusPill';
 import { ProfileBadge } from '@/components/session/ProfileBadge';
+import { SubagentControl } from '@/components/session/SubagentControl';
 import { harnessLabel, sessionPillState, splitSessionName } from '@/lib/session-display';
+import type { SubagentControlView } from '@/lib/subagent-board';
 import type { UISession } from '@/types';
+import type { SubagentControlAction } from '@remi/shared';
 import { clsx } from 'clsx';
 import {
   ChevronLeft,
@@ -30,6 +33,14 @@ function extractDaemonPortLabel(connectionId: string): string {
   return `:${connectionId.slice(colonIdx + 1)}`;
 }
 
+/** A delegated worker's badge and Take over / Hand back in the header (M2). */
+export interface ChatHeaderDelegation {
+  readonly label: string;
+  readonly control: SubagentControlView;
+  readonly notice?: string | null | undefined;
+  readonly onControl?: ((action: SubagentControlAction) => void) | undefined;
+}
+
 interface ChatHeaderProps {
   readonly session: UISession;
   readonly onBack?: () => void;
@@ -42,6 +53,7 @@ interface ChatHeaderProps {
   readonly onDetach?: () => void;
   /** Stop (kill) the session entirely (#637). */
   readonly onEndSession?: () => void;
+  readonly delegation?: ChatHeaderDelegation | undefined;
   readonly className?: string;
 }
 
@@ -56,6 +68,7 @@ export function ChatHeader({
   onExportText,
   onDetach,
   onEndSession,
+  delegation,
   className,
 }: ChatHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -145,6 +158,24 @@ export function ChatHeader({
             <ProfileBadge profile={session.profile} showChangedTitle />
           )}
         </div>
+        {delegation && (
+          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2">
+            <span
+              className="truncate rounded border border-[var(--color-border)] px-1.5 py-px text-[11px] text-[var(--color-text-secondary)]"
+              data-delegation-badge=""
+            >
+              {delegation.label}
+            </span>
+            {session.delegation?.humanActive === true && (
+              <span className="text-[11px] text-[var(--color-text-muted)]">You have control</span>
+            )}
+            <SubagentControl
+              view={delegation.control}
+              onControl={delegation.onControl}
+              notice={delegation.notice}
+            />
+          </div>
+        )}
         {session.claudeSessionId && (
           <button
             type="button"

@@ -45,6 +45,8 @@ struct PhoneBoardScreen: View {
     let onDismissNotice: () -> Void
     /// Preview and test seed used only when no board state has been stored.
     var initialBoard: RemiBoardState? = nil
+    /// Take over or hand back a delegated worker's card (M2); nil shows no control.
+    var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
     @AppStorage("remi.phone.board") private var boardStorage = ""
     @AppStorage("remi.phone.board.density") private var densityStorage = RemiTileSize.regular.rawValue
@@ -395,7 +397,8 @@ struct PhoneBoardScreen: View {
                 height: size.phoneCardHeight,
                 preview: { AnyView(RemiBoardPreview(session: session, entries: entries)) },
                 growsToContent: presentation.growsToContent,
-                cornerResize: cornerResize(for: session, key: key, presentation: presentation)
+                cornerResize: cornerResize(for: session, key: key, presentation: presentation),
+                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } }
             ),
             sendState: sendStateBinding(for: key)
         )

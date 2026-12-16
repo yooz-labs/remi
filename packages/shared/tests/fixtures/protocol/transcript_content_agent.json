@@ -1,0 +1,34 @@
+{
+  "type": "transcript_content",
+  "id": "fixture-message-id",
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "sessionId": "fixture-session-id",
+  "entryUuid": "remi-agent-fixture-entry",
+  "role": "user",
+  "content": "Run the failing test again",
+  "message": {
+    "id": "fixture-message-id",
+    "sessionId": "fixture-session-id",
+    "sender": "agent",
+    "content": "Fixture message content",
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "state": "delivered",
+    "stateChangedAt": "2026-01-01T00:00:00.000Z",
+    "isEditing": false,
+    "tool": "Bash",
+    "bullets": [
+      {
+        "bulletId": 1,
+        "content": "A fixture bullet",
+        "type": "dash",
+        "startLine": 0,
+        "endLine": 0,
+        "hasCodeBlock": false
+      }
+    ],
+    "firstBulletId": 1,
+    "lastBulletId": 1
+  },
+  "isUpdate": false,
+  "sender": "agent"
+}

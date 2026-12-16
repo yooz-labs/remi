@@ -22,6 +22,8 @@ struct MacCommandCenter: View {
     let onCancel: (_ machineID: String, _ sessionID: String, _ questionID: String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
     let onSend: (RemiSessionSummary, String) async -> Bool
+    /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
+    var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
     @AppStorage("remi.mac.board") private var boardStorage = ""
     @State private var board = RemiBoardState()
@@ -406,7 +408,10 @@ struct MacCommandCenter: View {
                     onCancel: { onCancel(card.machineID, card.sessionID, card.questionID) }
                 )
             },
-            extras: RemiBoardTileExtras(placement: placement)
+            extras: RemiBoardTileExtras(
+                placement: placement,
+                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } }
+            )
         )
     }
 

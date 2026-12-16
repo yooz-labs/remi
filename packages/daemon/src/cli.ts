@@ -123,6 +123,7 @@ import type {
   UnlockedIdentity,
 } from '@remi/shared';
 import { isEncrypted, relayV2, unlockIdentity } from '@remi/shared';
+import { type SubagentControlAction, createSubagentControlResult } from '@remi/shared';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
@@ -194,6 +195,7 @@ import {
 } from './cli/handlers/resume-session-events.ts';
 import { type SessionHandlers, createSessionHandlers } from './cli/handlers/session-events.ts';
 import {
+  type SubagentBoardFields,
   broadcastWorkspaceChange,
   buildSessionList,
   visibleLivePorts as filterVisibleLivePorts,
@@ -201,6 +203,11 @@ import {
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
 import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
+import { createSubagentBoard } from './cli/handlers/subagent-board-events.ts';
+import {
+  type SubagentControlReply,
+  SubagentControlService,
+} from './cli/handlers/subagent-control-events.ts';
 import {
   type TranscriptHandlers,
   createTranscriptHandlers,
@@ -1814,6 +1821,7 @@ const workspaceCache = new WorkspaceCache({
           profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
           limitWait: currentProfileLimitWait,
           acceptsTypedChat: sessionAcceptsChat,
+          subagentBoard: subagentBoardFor,
           withholdTranscriptPaths: selectedProfile !== undefined,
           currentPort: () => PORT,
           getLivePorts: visibleLivePorts,
@@ -2337,6 +2345,7 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
       limitWait: currentProfileLimitWait,
       acceptsTypedChat: sessionAcceptsChat,
+      subagentBoard: subagentBoardFor,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
     true,
@@ -2410,6 +2419,38 @@ async function startMdnsIfNeeded(
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// M2: a delegated worker on the Board, and a parent's worker attention
+// ---------------------------------------------------------------------------
+
+/** Whether a session's owner is hidden from devices (#1749): the transcript handler's rule. */
+function isHiddenSessionOwner(id: string): boolean {
+  return makeIsHiddenSessionOwner({ sessionStore, discovery: transcriptDiscovery }, () => ({
+    profiles: remotePolicy.profiles(),
+    sidecar: remotePolicy.sidecar(),
+  }))(id);
+}
+
+const subagentBoard = createSubagentBoard({
+  delegation: () => delegatedSession,
+  connections: () => {
+    const adapter = registry.getAdapter('websocket');
+    return adapter instanceof WebSocketAdapter ? adapter.directConnections() : [];
+  },
+  sessionOfConnection: (id) => sessionRegistry.getSessionForConnection(id)?.sessionId,
+  isHidden: isHiddenSessionOwner,
+  send: (id, message) => {
+    sendToConnection(id, message);
+  },
+});
+
+/** The list entry's and ack's Board fields of this daemon's delegated worker (M2). */
+function subagentBoardFor(sessionId: UUID): SubagentBoardFields | undefined {
+  return subagentBoard.boardFor(sessionId);
+}
+
+let subagentControlService: SubagentControlService | undefined;
 
 // ---------------------------------------------------------------------------
 // Interactive subagents (M1): a delegated session daemon's side
@@ -2494,6 +2535,8 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
       return false;
     }
   }
+  // M2: the delegation's Board callbacks act only while it is this daemon's current delegation.
+  let self: DelegatedSession | null = null;
   const session = new DelegatedSession({
     port: process as unknown as IpcPort,
     launch,
@@ -2501,7 +2544,17 @@ async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boo
     incarnation: () => delegatedIncarnation(sessionId, current),
     writer,
     log,
+    onStateChange: () => {
+      if (self !== null) subagentBoard.publishState(self);
+    },
+    onAgentInput: (text, method) => {
+      if (self !== null) subagentBoard.recordAgentInput(self, text, method);
+    },
+    onAttention: (event) => {
+      if (self !== null) subagentBoard.showAttention(self, event);
+    },
   });
+  self = session;
   delegatedSession = session;
   if (!(await session.bind())) return false;
   // A runtime change (a new Claude session id, a new Codex thread) ends the delegation. The
@@ -3679,6 +3732,7 @@ const sessionHandlers: SessionHandlers = createSessionHandlers({
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
   limitWait: currentProfileLimitWait,
   acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
   machine: machineDescriptor,
@@ -3728,6 +3782,8 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   // A harness that reads its own history (Codex's app-server, #1180) answers a transcript load
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
+  // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
+  extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
   send: sendToConnection,
 });
 
@@ -4018,6 +4074,7 @@ function publishSessionReadiness(
           remiVersion: REMI_VERSION,
           harnesses: () => harnessRegistry.available(),
           acceptsTypedChat: sessionAcceptsChat,
+          subagentBoard: subagentBoardFor,
         },
         id,
         sessionId,
@@ -4063,6 +4120,9 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
   harnessId,
   harnesses: () => harnessRegistry.available(),
   acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
+  // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
+  afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),
   trackConnection: (id, adapterType) => registry.trackConnection(id, adapterType),
   untrackConnection: (id) => registry.untrackConnection(id),
   onConnectionAdded: () => updateRemiStatus({ connections: remiStatus.connections + 1 }),
@@ -4083,6 +4143,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
     browserLinkService?.forgetConnection(id);
     terminalViewService.current?.forgetConnection(id);
     structuredChatService?.forgetConnection(id);
+    subagentControlService?.forgetConnection(id);
     forgetConnectionToken(id);
     void imageStagingService?.invalidateConnection(id);
     imageInsertionCoordinator?.invalidateConnection(id);
@@ -4150,6 +4211,25 @@ let sharedEvents = {
       browserLinkService?.handleReceiver(id, request);
     },
   }),
+  // M2: take over or hand back a delegated worker from a signed direct attachment.
+  onSubagentControl: async (
+    connectionId: UUID,
+    sessionId: UUID,
+    requestId: UUID,
+    action: SubagentControlAction,
+  ) => {
+    const reply = (result: SubagentControlReply): void => {
+      sendToConnection(
+        connectionId,
+        createSubagentControlResult(requestId, sessionId, result.outcome, result.humanActive),
+      );
+    };
+    if (!subagentControlService) {
+      reply({ outcome: 'refused' });
+      return;
+    }
+    await subagentControlService.handle(connectionId, sessionId, requestId, action, reply);
+  },
   onStructuredChat: async (
     connectionId: UUID,
     request: import('@remi/shared').ChatSubmitRequest,
@@ -4787,6 +4867,20 @@ function cleanup(): Promise<void> {
   cleanupTask ??= performCleanup();
   return cleanupTask;
 }
+// M2: a session daemon with authentication serves remote takeover of its delegated worker; the
+// target is read per request, so a daemon that is not (or no longer) a worker refuses.
+if (!serveMode && authEnabled) {
+  subagentControlService = new SubagentControlService({
+    identityStore: relayTrust,
+    sessions: sessionRegistry,
+    directAdapter: () => {
+      const adapter = registry.getAdapter('websocket');
+      return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    target: (sessionId) => subagentBoard.controlTarget(sessionId),
+  });
+}
+
 async function performCleanup(): Promise<void> {
   fileDownloadSessionHost?.cancelAll();
   browserSessionHost?.cancelAll();
@@ -4794,6 +4888,7 @@ async function performCleanup(): Promise<void> {
   terminalViewService.current?.close();
   imageInsertionCoordinator?.close();
   structuredChatService?.close();
+  subagentControlService?.close();
   delegatedSession?.close('the session daemon is stopping');
   try {
     await subagentHub?.stop();

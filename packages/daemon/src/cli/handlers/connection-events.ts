@@ -26,6 +26,7 @@ import type { CurrentOwnedSession } from '../current-session.ts';
 import { log } from '../logger.ts';
 import { getPrimarySessionId } from '../session-state.ts';
 import { resendPendingQuestions } from './pending-question-resend.ts';
+import type { SubagentBoardFields } from './session-list-entries.ts';
 import type { SendToConnection } from './trivial-events.ts';
 
 export interface ConnectionHandlerDeps {
@@ -58,6 +59,16 @@ export interface ConnectionHandlerDeps {
    * Undefined (no getter, or no session behind the id) omits the field.
    */
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
+  /**
+   * M2: a hosted delegated worker's Board fields, named on every ack for that session, as on its
+   * session-list entry. Undefined for every other session.
+   */
+  subagentBoard?: ((sessionId: UUID) => SubagentBoardFields | undefined) | undefined;
+  /**
+   * M2: called once a connection attached (after its ack, replay and pending questions), so the
+   * host can replay what it keeps outside the session's history to that connection.
+   */
+  afterAttach?: ((connectionId: UUID, sessionId: UUID) => void) | undefined;
   /**
    * The capabilities named on every ack (#1237, ADR 0035): {@link DAEMON_CAPABILITIES} unless a
    * test gives another list to see it reach each ack.
@@ -104,6 +115,7 @@ export function createConnectionHello(
     | 'harnesses'
     | 'remiVersion'
     | 'acceptsTypedChat'
+    | 'subagentBoard'
   >,
   connectionId: UUID,
   sessionId: UUID | null,
@@ -116,7 +128,10 @@ export function createConnectionHello(
   const acceptsTypedChat =
     options.acceptsTypedChat ??
     (sessionId === null ? undefined : deps.acceptsTypedChat?.(sessionId));
+  const board = sessionId === null ? undefined : deps.subagentBoard?.(sessionId);
   return createHelloAck('1.0.0', sessionId, {
+    ...(board?.parentSessionId !== undefined && { parentSessionId: board.parentSessionId }),
+    ...(board?.humanActive !== undefined && { humanActive: board.humanActive }),
     ...options,
     acceptsTypedChat,
     daemonVersion: deps.remiVersion,
@@ -239,6 +254,7 @@ export function createConnectionHandlers(deps: ConnectionHandlerDeps) {
             if (resent > 0) {
               log(`Re-sent ${resent} pending question(s) to connection ${connectionId}`);
             }
+            deps.afterAttach?.(connectionId, currentPrimary);
             cancelOrphanTimeout();
             log(`Attached connection ${connectionId} to session ${currentPrimary}`);
             return;

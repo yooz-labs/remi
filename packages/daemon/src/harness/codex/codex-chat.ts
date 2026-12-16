@@ -106,7 +106,7 @@ import type { TranscriptContentMessage } from '@remi/shared';
 import { createTranscriptContent, escapeUnsafeText, generateId, now } from '@remi/shared';
 
 import { MessageAPI } from '../../api/message-api.ts';
-import type { HarnessChat } from '../types.ts';
+import type { HarnessChat, HistoryEntryOrigin } from '../types.ts';
 import {
   type AppServerClient,
   AppServerDisconnectedError,
@@ -235,13 +235,17 @@ function entryOf(item: ThreadItemInfo): Entry | null {
   }
 }
 
-/** The time of a completed item as the protocol's ISO timestamp, or now when it has none that is usable. */
+/** Whether the history gave an item a time `timestampOf` can use. */
+function hasUsableTime(completedAtMs: number | null): completedAtMs is number {
+  return completedAtMs !== null && !Number.isNaN(new Date(completedAtMs).getTime());
+}
+
+/**
+ * The time of a completed item as the protocol's ISO timestamp, or now when it has none that is
+ * usable; an explicit history read reports which (`HistoryEntryOrigin.timed`).
+ */
 function timestampOf(completedAtMs: number | null): string {
-  if (completedAtMs !== null) {
-    const date = new Date(completedAtMs);
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-  }
-  return now();
+  return hasUsableTime(completedAtMs) ? new Date(completedAtMs).toISOString() : now();
 }
 
 function toolBlocks(entry: Extract<Entry, { kind: 'shell' }>): TranscriptContentBlock[] {
@@ -514,7 +518,9 @@ export function createCodexChat(deps: CodexChatDeps): CodexChat {
   }
 
   /** An explicit read: for the one who asked, through a MessageAPI of its own so the session's stream is untouched. */
-  async function runExplicit(emit: (message: TranscriptContentMessage) => void): Promise<number> {
+  async function runExplicit(
+    emit: (message: TranscriptContentMessage, origin: HistoryEntryOrigin) => void,
+  ): Promise<number> {
     const threadId = deps.threadId();
     // No thread yet: nothing has been said, and there is nothing to ask for.
     if (threadId === null) return 0;
@@ -531,7 +537,8 @@ export function createCodexChat(deps: CodexChatDeps): CodexChat {
         const message = buildMessage(sessionId, entry, completedAtMs, history);
         if (message === null) return;
         seen.add(entry.id);
-        emit(message);
+        // Whether the entry's time is the history's own or the reload-time stand-in (RV-M2-r2 #5).
+        emit(message, { timed: hasUsableTime(completedAtMs) });
         count += 1;
       },
       questions.item,

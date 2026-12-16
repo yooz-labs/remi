@@ -18,7 +18,10 @@
  * every pending request as `lost` (the caller decides `uncertain`; nothing is replayed).
  *
  * Only inbox send/read/wait (and cancelling a wait)/close, the hub's authority check of a
- * parent's runtime, and the owner's takeover/hand-back cross it.
+ * parent's runtime, and the owner's takeover/hand-back cross it as requests. M2 adds three
+ * one-way frames that carry no authority: the worker's parent id on the acknowledgment, a
+ * worker's `attention` (a completed turn or a new permission card), and the hub's `notify` that
+ * forwards it to the worker's current parent.
  */
 
 import type { ChildProcess } from 'node:child_process';
@@ -67,6 +70,17 @@ export interface ChildChannelEvents {
   onIncarnation?: (incarnation: string) => void;
   /** The channel is gone (exit, disconnect, protocol error). Called once. */
   onClosed?: (reason: string) => void;
+  /**
+   * M2: a bound worker says it needs its parent's look (a completed turn or a new permission
+   * card). Shape-checked here; whom to tell is the hub's decision.
+   */
+  onAttention?: (reason: 'completed' | 'permission', eventId: string) => void;
+}
+
+/** M2: what the hub tells a bound daemon at its acknowledgment. */
+export interface ChannelAckExtras {
+  /** A worker's delegating parent, by Remi session id. */
+  readonly parentSessionId?: string | undefined;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -95,6 +109,8 @@ export class ChildChannel {
     readonly events: ChildChannelEvents = {},
     /** Checks a bound frame's session against the live-sessions registry. */
     private readonly confirmSession: (sessionId: string, pid: number) => boolean = () => true,
+    /** M2: sent with the acknowledgment, so the bound daemon learns it over this channel only. */
+    private readonly ackExtras: ChannelAckExtras = {},
   ) {
     child.on('message', this.onMessage);
     child.once('disconnect', this.onGone);
@@ -166,7 +182,13 @@ export class ChildChannel {
           pid: this.expectedPid,
         };
         this.state = 'bound';
-        this.post({ t: 'ack', nonce: this.nonce });
+        this.post({
+          t: 'ack',
+          nonce: this.nonce,
+          ...(this.ackExtras.parentSessionId !== undefined && {
+            parentSessionId: this.ackExtras.parentSessionId,
+          }),
+        });
         this.resolveBound(this.binding);
         return;
       }
@@ -180,12 +202,33 @@ export class ChildChannel {
       settle({ ok: true, value: isObject(message['value']) ? message['value'] : {} });
       return;
     }
+    if (message['t'] === 'attention') {
+      const { reason, eventId } = message;
+      if (
+        (reason === 'completed' || reason === 'permission') &&
+        typeof eventId === 'string' &&
+        eventId.length > 0 &&
+        eventId.length <= 128
+      ) {
+        this.events.onAttention?.(reason, eventId);
+      }
+      return;
+    }
     if (message['t'] === 'incarnation' && typeof message['incarnation'] === 'string') {
       if (this.binding && message['incarnation'] !== this.binding.incarnation) {
         this.events.onIncarnation?.(message['incarnation']);
       }
       return;
     }
+  }
+
+  /**
+   * M2: a one-way notice to the bound daemon, naming this launch; false when it could not be
+   * sent (not bound, closed, or the IPC refused it). Nothing waits for a reply.
+   */
+  notify(payload: Record<string, unknown>): boolean {
+    if (this.state !== 'bound') return false;
+    return this.post({ ...payload, t: 'notify', nonce: this.nonce });
   }
 
   /** Send one request; resolves `lost` if the channel ends or the deadline passes first. */

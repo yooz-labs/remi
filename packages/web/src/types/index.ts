@@ -103,6 +103,24 @@ export interface ConnectionState {
   readonly structuredChatEnabled?: boolean;
   readonly structuredChatSessions?: readonly string[];
   readonly structuredChatNeedsReconnect?: boolean;
+  /** Protocol version on this connection's latest hello_ack, for `hubSupport` (M2). */
+  readonly protocolVersion?: unknown;
+  /**
+   * A direct connection whose daemon challenge this client answered with its signing key (M2).
+   * Taking over a delegated worker needs it; a relay or an unauthenticated socket is refused.
+   */
+  readonly signedDirect?: boolean;
+  /**
+   * The current direct attachment (M2): set by an attaching hello_ack, kept across a readiness
+   * refresh of the same attachment, null after a detach, the session's end or a socket drop.
+   * Takeover controls need it.
+   */
+  readonly boardAttachment?: object | null;
+  /**
+   * The identity of the open, authenticated WebSocket (M2): it changes only when a new socket
+   * opens, never on another hello_ack on the same socket. Null while not connected.
+   */
+  readonly socket?: object | null;
 }
 
 /** Message sender type */
@@ -171,6 +189,30 @@ export interface UIMessage {
    * wire.
    */
   readonly relatedMessageId?: UUID;
+  /**
+   * Who submitted a `user` transcript row, when the daemon says it was the delegating parent
+   * agent (M2, `transcript_content.sender: 'agent'`). Absent for a person's input and for unknown
+   * or historical provenance, which render as before.
+   */
+  readonly attribution?: SenderAttribution;
+}
+
+/**
+ * The sender label of an agent-submitted user row (M2): `agent` once the harness accepted it,
+ * `agent_submitted` while it was only typed into a Claude PTY (`message.state: 'sent'`).
+ */
+export type SenderAttribution = 'agent' | 'agent_submitted';
+
+/**
+ * A live hub-delegated worker's Board state (M2), from `parentSessionId` / `humanActive` on the
+ * session list, the session-bearing `hello_ack` and `subagent_session_state`. Distinct from a
+ * Claude subagent view (`UISession.isSubagent` / `parentSessionId`, #499).
+ */
+export interface UIDelegation {
+  /** The delegating parent, absent when it is hidden from this device. */
+  readonly parentSessionId?: string;
+  /** The worker's `human_active` latch: true while a person has taken it over. */
+  readonly humanActive?: boolean;
 }
 
 /** Session information for the UI */
@@ -234,6 +276,13 @@ export interface UISession {
   readonly agentType?: string;
   /** For a subagent view: false once it finished (transcript stays viewable). */
   readonly subagentActive?: boolean;
+  /**
+   * Present while this session is a live hub-delegated worker (M2). Not the Claude subagent view
+   * above: a delegated worker is an ordinary, openable session with its own daemon.
+   */
+  readonly delegation?: UIDelegation;
+  /** The attribution of the row the `preview` text came from (M2), shared with the transcript. */
+  readonly previewAttribution?: SenderAttribution;
   /**
    * Whether this session's connection holds the exclusive write lock
    * ('attached') or is read-only, queued behind another client

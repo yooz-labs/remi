@@ -11,20 +11,31 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { readlinkSync } from 'node:fs';
+import { mkdtempSync, readlinkSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type {
   ProtocolMessage,
   StructuredMessage,
   TranscriptContentMessage,
   UUID,
 } from '@remi/shared';
+import { createTranscriptContent } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
+import { SubagentViewRegistry } from '../../../src/api/subagent-view-registry.ts';
+import { createTranscriptHandlers } from '../../../src/cli/handlers/transcript-events.ts';
 import { AppServerClient } from '../../../src/harness/codex/app-server-client.ts';
 import {
   type AsyncQuestionHistory,
   encodeAsyncQuestionReply,
 } from '../../../src/harness/codex/async-question-codec.ts';
 import { createCodexChat } from '../../../src/harness/codex/codex-chat.ts';
+import { ClaudeHarness } from '../../../src/harness/index.ts';
+import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
+import { SessionStore } from '../../../src/session/session-store.ts';
+import { TranscriptIndex } from '../../../src/session/transcript-index.ts';
+import { TranscriptDiscovery } from '../../../src/transcript/transcript-discovery.ts';
+import type { TranscriptWatcher } from '../../../src/transcript/transcript-watcher.ts';
 import { loadFixtureFrames } from '../../helpers/codex-fixtures.ts';
 import {
   type Json,
@@ -35,6 +46,7 @@ import {
   userMessageItem,
 } from '../../helpers/codex-threads.ts';
 import { FakeAppServer, rejection } from '../../helpers/fake-app-server.ts';
+import { noHiddenOwner } from '../../helpers/no-profiles-policy.ts';
 
 const SID = 's0000000-0000-0000-0000-000000000000' as UUID;
 const MAIN = '00000000-0000-7000-8000-0000000000a1';
@@ -42,6 +54,8 @@ const SUB = '00000000-0000-7000-8000-0000000000a2';
 const OTHER = '00000000-0000-7000-8000-0000000000a3';
 const ROLES: Record<string, 'main' | 'subagent'> = { [MAIN]: 'main', [SUB]: 'subagent' };
 
+const CID = 'c0000000-0000-0000-0000-000000000000' as UUID;
+const REQ = 'r0000000-0000-0000-0000-000000000000' as UUID;
 const COMMAND_ID = 'exec-00000000-0000-7000-8000-000000000004';
 
 describe('createCodexChat', () => {
@@ -666,6 +680,83 @@ describe('createCodexChat', () => {
       const fallback = Date.parse((messages[1] as TranscriptContentMessage).message.createdAt);
       expect(fallback).toBeGreaterThanOrEqual(before - 5);
       expect(fallback).toBeLessThanOrEqual(Date.now() + 5);
+    });
+
+    test('M2: an untimed item says so, and a merged history keeps a newer kept row after it', async () => {
+      // u1 is older than the parent's instruction but has no time (Codex gives it the reload
+      // time); a1 is the reply the instruction triggered.
+      servePages({
+        '': itemsListPage(
+          [
+            { item: userMessageItem('u1', 'older, untimed'), completedAtMs: null },
+            {
+              item: agentMessageItem('a1', 'the reply', 'final_answer'),
+              completedAtMs: 1_700_000_200_000,
+            },
+          ],
+          null,
+        ),
+      });
+      const origins: Array<boolean | undefined> = [];
+      await make().readHistory((_m, origin) => origins.push(origin?.timed));
+      expect(origins).toEqual([false, true]);
+
+      // Through the real transcript-load handler, as the daemon serves a Codex session's history.
+      const dir = mkdtempSync(join(tmpdir(), 'remi-codex-merge-'));
+      try {
+        const discovery = new TranscriptDiscovery({ projectsDir: join(dir, 'projects') });
+        const sessionStore = new SessionStore(join(dir, 'sessions.json'));
+        const transcriptIndex = new TranscriptIndex(join(dir, 'transcript-index.json'));
+        const sent: ProtocolMessage[] = [];
+        const instructionAt = new Date(1_700_000_100_000).toISOString();
+        const instruction = createTranscriptContent(
+          SID,
+          'remi-agent-1',
+          'user',
+          'from the parent',
+          {
+            id: 'row-1',
+            sessionId: SID,
+            sender: 'user',
+            content: 'from the parent',
+            createdAt: instructionAt,
+            state: 'sent',
+            stateChangedAt: instructionAt,
+            isEditing: false,
+            bullets: [],
+          },
+          false,
+          { sender: 'agent' },
+        );
+        const chat = make();
+        createTranscriptHandlers({
+          isHiddenOwner: noHiddenOwner,
+          transcriptDiscovery: discovery,
+          harness: new ClaudeHarness(discovery),
+          transcriptWatchers: new Map<UUID, TranscriptWatcher>(),
+          bindingStore: new SessionBindingStore(sessionStore, transcriptIndex),
+          transcriptIndex,
+          currentOwnedSession: () => null,
+          subagentViews: new SubagentViewRegistry(),
+          chatFor: (id) => (id === SID ? chat : undefined),
+          extraRows: () => [instruction],
+          send: (_id, message) => {
+            sent.push(message);
+            return true;
+          },
+        }).onTranscriptLoadRequest(CID, SID, REQ);
+        await server.waitFor(
+          () => sent.some((m) => m.type === 'transcript_load_complete'),
+          'the load to complete',
+        );
+        expect(
+          sent
+            .filter((m): m is TranscriptContentMessage => m.type === 'transcript_content')
+            .map((m) => m.entryUuid),
+        ).toEqual(['u1', 'remi-agent-1', 'a1']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     test('a time that is not a date reads as now, never an error', async () => {

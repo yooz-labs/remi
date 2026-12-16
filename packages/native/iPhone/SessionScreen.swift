@@ -28,6 +28,8 @@ struct SessionScreen: View {
     let panes: SessionPanes
     /// Direct Claude image attachment state and actions for this session (#1313).
     let imageAttachment: SessionImageAttachment?
+    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
+    let onSubagentControl: ((SubagentControlAction) -> Void)?
 
     @State private var pane: PhoneSessionPane
     @State private var presentingPhotoPicker = false
@@ -75,8 +77,10 @@ struct SessionScreen: View {
         onViewStateChange: @escaping (RemiSessionViewState) -> Void = { _ in },
         panes: SessionPanes = .chatOnly,
         initialPane: PhoneSessionPane = .chat,
-        imageAttachment: SessionImageAttachment? = nil
+        imageAttachment: SessionImageAttachment? = nil,
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
+        self.onSubagentControl = onSubagentControl
         self.panes = panes
         self.imageAttachment = imageAttachment
         _pane = State(initialValue: panes.availability.state(for: initialPane).isAvailable ? initialPane : .chat)
@@ -112,6 +116,16 @@ struct SessionScreen: View {
         self.onClose = onClose
         self.focusQuestionRequest = focusQuestionRequest
         self.onViewStateChange = onViewStateChange
+    }
+
+    /// A delegated worker's badge and Take over control, and a parent's worker update (M2).
+    @ViewBuilder private var subagentHeader: some View {
+        if let subagent = session.subagent {
+            RemiSubagentBar(subagent, onControl: onSubagentControl)
+        }
+        if let attention = session.subagentAttention {
+            RemiSubagentAttentionLabel(attention)
+        }
     }
 
     private var viewState: RemiSessionViewState {
@@ -198,6 +212,8 @@ struct SessionScreen: View {
                                 status: session.status,
                                 profile: session.profileBadge
                             )
+
+                            subagentHeader
 
                             PanePicker(offered: panes.availability.offeredPanes, selection: $pane)
 

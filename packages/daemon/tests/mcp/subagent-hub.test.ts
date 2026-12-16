@@ -510,3 +510,107 @@ describe('SubagentHub effects and their authority', () => {
     expect(r.hub.records).toEqual({ parents: 1, children: 0 });
   }, 30_000);
 });
+
+describe('SubagentHub, the Board (M2)', () => {
+  const readJson = (file: string): unknown => {
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  };
+  const attentionOf = (file: string): Array<Record<string, unknown>> => {
+    try {
+      return fs
+        .readFileSync(file, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      return [];
+    }
+  };
+
+  async function delegated() {
+    const r = rig('board', { leaseMs: 60_000 });
+    await r.hub.start();
+    expect((await enroll(r)).ok).toBe(true);
+    const owner = await connectHub(r.hub.socketPath as string, 'owner', OWNER_KEY);
+    cleanups.push(() => owner.close());
+    const parents = resultOf(await owner.request('list', {}, 5_000))['parents'] as Array<
+      Record<string, unknown>
+    >;
+    const parentSession = String(parents[0]?.['session_id']);
+    const connection = await shim(r);
+    const spawned = resultOf(
+      await connection.request('spawn_agent', { harness: 'claude' }, 20_000),
+    );
+    const worker = String(spawned['session_id']);
+    const agentId = String(spawned['agent_id']);
+    return { r, owner, connection, parentSession, worker, agentId };
+  }
+
+  test('a worker learns its parent at bind; the owner takeover changes its Board state', async () => {
+    const { r, owner, parentSession, worker } = await delegated();
+    const board = `${r.incarnation}.board-${worker}`;
+    await until(() => readJson(board) !== undefined, 'the bound board state');
+    expect(readJson(board)).toEqual({ parentSessionId: parentSession, humanActive: false });
+    // The parent is never a worker on the Board.
+    expect(readJson(`${r.incarnation}.board-${parentSession}`) ?? null).toBeNull();
+    await owner.request('takeover', { session_id: worker }, 10_000);
+    await until(
+      () => (readJson(board) as { humanActive?: boolean })?.humanActive === true,
+      'the takeover state',
+    );
+    await owner.request('handback', { session_id: worker }, 10_000);
+    await until(
+      () => (readJson(board) as { humanActive?: boolean })?.humanActive === false,
+      'the hand-back state',
+    );
+  }, 30_000);
+
+  test('a permission card and a completed turn wake the parent once each; a failure does not', async () => {
+    const { r, connection, parentSession, worker, agentId } = await delegated();
+    const emit = `${r.incarnation}.emit-${worker}`;
+    const attention = `${r.incarnation}.attention-${parentSession}`;
+    const waiting = connection.request(
+      'wait_agent',
+      { agent_id: agentId, timeout_ms: 10_000 },
+      20_000,
+    );
+    fs.appendFileSync(emit, 'question:q1\n');
+    // The wait wakes on the permission record.
+    expect(await waiting).toMatchObject({ ok: true });
+    fs.appendFileSync(emit, 'question:q1\nfailed\ncompleted\n');
+    await until(() => attentionOf(attention).length >= 2, 'two attention events');
+    await sleep(300);
+    const events = attentionOf(attention);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toEqual({
+      sessionId: worker,
+      reason: 'permission',
+      eventId: 'permission:q1',
+    });
+    expect(events[1]).toMatchObject({ sessionId: worker, reason: 'completed' });
+    // The worker's own Board file is never told: attention goes to the parent only.
+    expect(attentionOf(`${r.incarnation}.attention-${worker}`)).toEqual([]);
+    // The mailbox carries one permission record, identity and kind only.
+    const read = resultOf(await connection.request('read_messages', { agent_id: agentId }, 5_000));
+    const entries = (read['entries'] ?? []) as Array<Record<string, unknown>>;
+    const marks = entries.filter((entry) => entry['kind'] === 'attention');
+    expect(marks).toHaveLength(1);
+    expect(Object.keys(marks[0] ?? {}).sort()).toEqual(['at', 'kind', 'reason', 'seq']);
+  }, 30_000);
+
+  test('a closed delegation wakes nobody', async () => {
+    const { r, connection, parentSession, worker, agentId } = await delegated();
+    const board = `${r.incarnation}.board-${worker}`;
+    await until(() => readJson(board) !== undefined, 'the bound board state');
+    await connection.request('close_agent', { agent_id: agentId }, 20_000);
+    // The orphaned worker clears its Board state and stays an ordinary session.
+    await until(() => readJson(board) === null, 'the cleared board state');
+    fs.appendFileSync(`${r.incarnation}.emit-${worker}`, 'question:q9\ncompleted\n');
+    await sleep(500);
+    expect(attentionOf(`${r.incarnation}.attention-${parentSession}`)).toEqual([]);
+  }, 30_000);
+});

@@ -27,6 +27,7 @@ import {
   createPong,
   createSecurePushRegisterResponse,
   createSecurePushUnregisterResponse,
+  createSubagentControlResult,
   decodeFileDownloadIngress,
   decodeImageInsertionIngress,
   decodeImageStagingIngress,
@@ -63,6 +64,7 @@ import type {
   ResumeSessionRequestMessage,
   SessionHistoryRequestMessage,
   SessionListRequestMessage,
+  SubagentControlRequestMessage,
   TerminalResizeMessage,
   TranscriptLoadRequestMessage,
   UUID,
@@ -427,8 +429,14 @@ export class Connection {
     // without depending on the client implementing pong replies correctly.
     this.missedPongs = 0;
 
-    // Check for duplicate
-    if (message.type !== 'native_answer' && this.messageTracker.checkAndMark(message.id)) {
+    // Check for duplicate. A `subagent_control_request` (M2) skips it: its id is the control's
+    // request id, and `SubagentControlService` owns repeats (it joins an identical request and
+    // refuses an id reused for another action), which a receipt-only answer here would bypass.
+    if (
+      message.type !== 'native_answer' &&
+      message.type !== 'subagent_control_request' &&
+      this.messageTracker.checkAndMark(message.id)
+    ) {
       if (message.type === 'answer') {
         void this.handleAnswer(message, true);
         return;
@@ -506,6 +514,7 @@ export class Connection {
           ),
         user_input: (m) => this.handleUserInput(m),
         compact_request: (m) => this.handleCompactRequest(m),
+        subagent_control_request: (m) => this.handleSubagentControlRequest(m),
         answer: (m) => this.handleAnswer(m),
         native_answer: (m) => this.handleNativeAnswer(m),
         bullet_expand_request: (m) => this.handleBulletExpandRequest(m),
@@ -1072,6 +1081,31 @@ export class Connection {
     );
   }
 
+  /**
+   * M2: take over or hand back a delegated worker. The connection refuses only what it can tell
+   * alone (not connected, query mode, no host); every authority check is the host's. The receipt
+   * ACK settles nothing: the result is the `subagent_control_result` the host sends.
+   */
+  private handleSubagentControlRequest(message: SubagentControlRequestMessage): void {
+    if (this.state !== 'connected') {
+      this.sendError('NOT_CONNECTED', 'Connection not established');
+      return;
+    }
+    if (!this.events.onSubagentControl || this._mode === 'query') {
+      this.send(createSubagentControlResult(message.id, message.sessionId, 'refused'));
+      return;
+    }
+    this.sendAck(message.id, 'delivered');
+    void Promise.resolve(
+      this.events.onSubagentControl(message.sessionId, message.id, message.action),
+    ).catch((err) => {
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (this.state === 'connected') {
+        this.send(createSubagentControlResult(message.id, message.sessionId, 'uncertain'));
+      }
+    });
+  }
+
   private handleCompactRequest(message: CompactRequestMessage): void {
     if (this.state !== 'connected') {
       this.sendError('NOT_CONNECTED', 'Connection not established');
@@ -1280,6 +1314,15 @@ export class Connection {
     }
     this.sendAck(requestId, 'delivered');
     return true;
+  }
+
+  /**
+   * M2: whether this connection may still receive a daemon-initiated push. The same grant check as
+   * every inbound frame (#1305), so a device whose grant was removed while its socket sat idle is
+   * closed here, before the push, instead of at its next frame or heartbeat.
+   */
+  routeStillAuthorized(): boolean {
+    return this.checkAuthorization();
   }
 
   /** Direct identities keep their grant only while it remains in the shared store (#1305). */

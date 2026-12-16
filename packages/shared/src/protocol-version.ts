@@ -44,6 +44,16 @@ export const SESSION_COMPACTION_CAPABILITY = 'session_compaction';
 export const NATIVE_IMAGE_INGRESS_CAPABILITY = 'native_image_ingress';
 
 /**
+ * The capability name of the Board's delegated-worker wire (M2): `parentSessionId` and
+ * `humanActive` on session rows and session-bearing acks, `subagent_session_state`,
+ * `subagent_control_request` / `subagent_control_result`, `subagent_attention`, and
+ * `transcript_content.sender`. A client opts into the pushed messages and the attributed
+ * transcript rows with this name in `hello.clientCapabilities`. Listing it describes wire
+ * support only: a takeover additionally needs a signed direct connection attached to the worker.
+ */
+export const SUBAGENT_BOARD_CAPABILITY = 'subagent_board';
+
+/**
  * Every capability a daemon may list in `hello_ack.capabilities`, with what a
  * daemon that lists it does, phrased to follow "cannot" in a message to the
  * person. A capability names an additive feature a client cannot see in the
@@ -77,6 +87,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   terminal_view: 'show the terminal of the attached session',
   session_compaction: 'compact the attached session on its current account',
   native_image_ingress: 'attach an image from the native app to the attached Claude session',
+  subagent_board: 'show delegated workers, or take over and hand back a worker',
 };
 
 /** Whether a machine supports what a client needs, from its `hello_ack`. */

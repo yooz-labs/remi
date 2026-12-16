@@ -40,6 +40,11 @@ export type MailboxEntryBody =
       readonly text?: string | undefined;
     }
   | { readonly kind: 'status'; readonly status: string }
+  /**
+   * M2: the worker asks a permission (one entry per question, never its text or options); the
+   * parent's `wait_agent` wakes on it, and the question is answered on the worker itself.
+   */
+  | { readonly kind: 'attention'; readonly reason: 'permission' }
   | { readonly kind: 'closed'; readonly reason: string };
 
 export type MailboxEntry = MailboxEntryBody & {
@@ -91,6 +96,8 @@ function entryText(body: MailboxEntryBody): string {
       return body.text ?? '';
     case 'status':
       return body.status;
+    case 'attention':
+      return body.reason;
     case 'closed':
       return body.reason;
   }
@@ -126,7 +133,9 @@ export class SessionMailbox {
           ? { ...body, text: cut.text }
           : body.kind === 'status'
             ? { ...body, status: cut.text }
-            : { ...body, reason: cut.text };
+            : body.kind === 'attention'
+              ? body
+              : { ...body, reason: cut.text };
     return {
       ...entryBody,
       seq: this.nextSeq,

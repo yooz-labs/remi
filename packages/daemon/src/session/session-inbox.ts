@@ -82,6 +82,12 @@ export interface InboxWriter {
   readonly immediateAdmission?: boolean;
 }
 
+/**
+ * A caller's effect-time authority for an owner control (M2): runs `effect` synchronously, and
+ * only while the authority still holds; returns whether it ran.
+ */
+export type InboxControlCommit = (effect: () => void) => boolean;
+
 export const INBOX_LIMITS = {
   queue: 16,
   textBytes: 16 * 1024,
@@ -123,8 +129,8 @@ interface Operation {
 }
 
 export interface SessionInboxEvents {
-  /** Accepted input, for the mailbox's attribution. */
-  onAccepted?: (sender: InboxSender, text: string) => void;
+  /** Accepted input, for the mailbox's attribution; `method` is how the writer delivered it. */
+  onAccepted?: (sender: InboxSender, text: string, method: string | undefined) => void;
   onLatchChange?: (humanActive: boolean) => void;
 }
 
@@ -225,25 +231,53 @@ export class SessionInbox {
     this.noteHuman();
   }
 
-  /** Owner takeover: queued like any admission, so it takes effect at a write boundary. */
-  takeOver(): Promise<InboxResult> {
+  /**
+   * Owner takeover: queued like any admission, so it takes effect at a write boundary.
+   *
+   * `commit` (M2, a remote takeover) is the caller's authority, checked at the effect: it is
+   * called synchronously at the operation's turn with the latch change, and must run it (and
+   * return true) only while the original authority still holds; false means it did not run, and
+   * the control is refused. Nothing is held while the control waits in the queue.
+   */
+  takeOver(commit?: InboxControlCommit): Promise<InboxResult> {
     return this.admit('control', async () => {
       if (this.closed) return REFUSED_UNAVAILABLE;
-      this.noteHuman();
-      return { outcome: 'accepted' };
+      return this.commitControl(commit, () => this.noteHuman());
     });
   }
 
-  /** Owner hand-back: clears the latch and the partial-write fence at a write boundary. */
-  handBack(): Promise<InboxResult> {
+  /**
+   * Owner hand-back: clears the latch and the partial-write fence at a write boundary. `commit`
+   * as for {@link takeOver}.
+   */
+  handBack(commit?: InboxControlCommit): Promise<InboxResult> {
     return this.admit('control', async () => {
       if (this.closed) return REFUSED_UNAVAILABLE;
-      this.fenced = false;
-      // Whatever the person did meanwhile, readiness must be observed again.
-      this.writer.noteHuman?.();
-      this.setHumanActive(false);
-      return { outcome: 'accepted' };
+      return this.commitControl(commit, () => {
+        this.fenced = false;
+        // Whatever the person did meanwhile, readiness must be observed again.
+        this.writer.noteHuman?.();
+        this.setHumanActive(false);
+      });
     });
+  }
+
+  private commitControl(commit: InboxControlCommit | undefined, effect: () => void): InboxResult {
+    let ran = false;
+    const run = (): void => {
+      ran = true;
+      effect();
+    };
+    if (commit === undefined) run();
+    else {
+      try {
+        commit(run);
+      } catch {
+        // Whether it ran decides the result, not how the commit ended.
+      }
+    }
+    // The latch changed exactly when the effect ran; a commit that did not run it changed nothing.
+    return ran ? { outcome: 'accepted' } : REFUSED_UNAVAILABLE;
   }
 
   /**
@@ -357,7 +391,7 @@ export class SessionInbox {
     }
     switch (outcome.kind) {
       case 'accepted':
-        this.events.onAccepted?.(sender, text);
+        this.events.onAccepted?.(sender, text, outcome.method);
         return { outcome: 'accepted', ...(outcome.method && { method: outcome.method }) };
       case 'refused':
         return { outcome: 'refused', code: outcome.code };

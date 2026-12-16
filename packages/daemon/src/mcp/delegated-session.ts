@@ -192,7 +192,40 @@ export interface DelegatedSessionDeps {
   /** The child's inbox writer (child role only). */
   readonly writer?: InboxWriter | undefined;
   readonly log: (message: string) => void;
+  /**
+   * M2: the worker's Board state may have changed (its delegation bound, its `human_active`
+   * latch changed, or its delegation ended); read {@link DelegatedSession.boardState} again.
+   */
+  readonly onStateChange?: (() => void) | undefined;
+  /** M2: the parent's text the worker's inbox accepted, with how the writer delivered it. */
+  readonly onAgentInput?: ((text: string, method: string | undefined) => void) | undefined;
+  /** M2 (parent role): the hub says one of this parent's workers needs a look. */
+  readonly onAttention?: ((event: SubagentAttentionEvent) => void) | undefined;
 }
+
+/** M2: one attention event the hub forwards from a worker to its current parent. */
+export interface SubagentAttentionEvent {
+  /** The worker's Remi session id. */
+  readonly sessionId: string;
+  readonly reason: 'completed' | 'permission';
+  /** Stable per event, so a repeat is shown once. */
+  readonly eventId: string;
+}
+
+/** M2: a delegated worker's state on the Board while its delegation lasts. */
+export interface SubagentBoardState {
+  /** The delegating parent's Remi session id, as the hub supplied it at bind. */
+  readonly parentSessionId: string | null;
+  readonly humanActive: boolean;
+}
+
+/** Questions a worker remembers having reported, so a re-sent card wakes its parent once (M2). */
+const ATTENTION_MEMORY = 256;
+
+const isAttentionReason = (v: unknown): v is 'completed' | 'permission' =>
+  v === 'completed' || v === 'permission';
+const isShortId = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= 128;
 
 export class DelegatedSession {
   readonly role: DelegationRole;
@@ -201,6 +234,9 @@ export class DelegatedSession {
   private state: 'binding' | 'bound' | 'closed' = 'binding';
   private boundIncarnation: string | null = null;
   private lastStatus: string | null = null;
+  private parent: string | null = null;
+  /** Question ids already reported to the parent (M2), oldest first. */
+  private readonly attended: string[] = [];
   private fenced: Promise<void> = Promise.resolve();
   /** Pending mailbox waits by the hub's wait id, so the hub can cancel one it no longer needs. */
   private readonly waits = new Map<string, AbortController>();
@@ -215,18 +251,45 @@ export class DelegatedSession {
     this.inbox =
       mailbox && deps.writer
         ? new SessionInbox(deps.writer, {
-            onAccepted: (sender, text) =>
-              mailbox.append({ kind: 'input', sender: sender.kind, text }),
-            onLatchChange: (active) =>
-              mailbox.append({ kind: 'status', status: active ? 'human_active' : 'agent_allowed' }),
+            onAccepted: (sender, text, method) => {
+              mailbox.append({ kind: 'input', sender: sender.kind, text });
+              if (sender.kind === 'agent') this.notify(() => deps.onAgentInput?.(text, method));
+            },
+            onLatchChange: (active) => {
+              mailbox.append({ kind: 'status', status: active ? 'human_active' : 'agent_allowed' });
+              this.notify(() => deps.onStateChange?.());
+            },
           })
         : null;
     deps.port.once('disconnect', () => this.close('the hub channel closed'));
   }
 
+  /** The session this delegation belongs to. */
+  get sessionId(): string {
+    return this.deps.sessionId;
+  }
+
   /** True while the delegation holds (bound, not closed). */
   get active(): boolean {
     return this.state === 'bound';
+  }
+
+  /**
+   * M2: the worker's Board state, while it is a bound delegated worker; null for a parent, before
+   * bind, and once the delegation ended (the session is then an ordinary one).
+   */
+  boardState(): SubagentBoardState | null {
+    if (this.role !== 'child' || this.state !== 'bound' || !this.inbox) return null;
+    return { parentSessionId: this.parent, humanActive: this.inbox.isHumanActive };
+  }
+
+  /** A host callback must never break the delegation's own bookkeeping. */
+  private notify(callback: () => void): void {
+    try {
+      callback();
+    } catch (error) {
+      this.deps.log(`[Delegation] a host callback failed: ${String(error)}`);
+    }
   }
 
   /** Delegated children do not push turn-complete over APNS while delegated. */
@@ -267,7 +330,11 @@ export class DelegatedSession {
           return;
         }
         this.state = 'bound';
+        // M2: the hub names a worker's parent at bind, over this launch's own channel.
+        const parent = message['parentSessionId'];
+        if (this.role === 'child' && isShortId(parent)) this.parent = parent;
         this.deps.port.on('message', this.onMessage);
+        this.notify(() => this.deps.onStateChange?.());
         resolve(true);
       };
       this.deps.port.on('message', onAck);
@@ -289,6 +356,15 @@ export class DelegatedSession {
     return false;
   }
 
+  /**
+   * M2: the runtime incarnation while the delegation is bound and its runtime is still the bound
+   * one; null otherwise. A remote takeover pins this and checks it again at its effect.
+   */
+  currentIncarnation(): string | null {
+    if (this.state !== 'bound' || !this.current()) return null;
+    return this.boundIncarnation;
+  }
+
   /** Report a runtime change (parent: its credential is revoked; child: agent input stops). */
   noteIncarnation(): void {
     if (this.state !== 'bound' || this.current()) return;
@@ -299,6 +375,10 @@ export class DelegatedSession {
   /** Semantic status for the mailbox (consecutive repeats are dropped). */
   observeMessage(message: ProtocolMessage): void {
     if (!this.mailbox || this.state === 'closed') return;
+    if (message.type === 'question') {
+      this.attendPermission(message.question.id);
+      return;
+    }
     if (message.type === 'session_update') {
       const status = message.session.status;
       if (status !== this.lastStatus) {
@@ -312,6 +392,22 @@ export class DelegatedSession {
   observeTurn(outcome: 'completed' | 'failed', text: string | undefined): void {
     if (!this.mailbox || this.state === 'closed') return;
     this.mailbox.append({ kind: 'turn', outcome, ...(text && { text }) });
+    // M2: the parent's Board hears that a turn completed (the mailbox entry already wakes a wait).
+    if (outcome === 'completed' && this.state === 'bound') {
+      this.post({ t: 'attention', reason: 'completed', eventId: `completed:${randomUUID()}` });
+    }
+  }
+
+  /**
+   * M2: a new permission card on this worker wakes its parent once per question: one mailbox
+   * record (identity and kind only) and one attention event to the hub. A re-sent card is not new.
+   */
+  private attendPermission(questionId: string): void {
+    if (!this.mailbox || this.state !== 'bound' || this.attended.includes(questionId)) return;
+    this.attended.push(questionId);
+    if (this.attended.length > ATTENTION_MEMORY) this.attended.shift();
+    this.mailbox.append({ kind: 'attention', reason: 'permission' });
+    this.post({ t: 'attention', reason: 'permission', eventId: `permission:${questionId}` });
   }
 
   /** End the delegation and drop the hub's channel. */
@@ -334,6 +430,8 @@ export class DelegatedSession {
     this.waits.clear();
     this.mailbox?.close(reason);
     this.deps.log(`[Delegation] ${this.role} delegation ended: ${reason}`);
+    // M2: the worker leaves the Board's delegated state; it stays an ordinary session.
+    this.notify(() => this.deps.onStateChange?.());
     return this.fenced;
   }
 
@@ -357,8 +455,26 @@ export class DelegatedSession {
     this.post({ t: 'res', id, value });
   }
 
+  /**
+   * M2 (parent role): a one-way hub notice about one of this parent's workers. It must name this
+   * launch; it confers no authority and is shown, never acted on.
+   */
+  private receiveNotify(message: Record<string, unknown>): void {
+    if (this.role !== 'parent' || message['nonce'] !== this.deps.launch.nonce) return;
+    if (!this.current()) return;
+    const { kind, sessionId, reason, eventId } = message;
+    if (kind !== 'attention' || !isShortId(sessionId) || !isShortId(eventId)) return;
+    if (!isAttentionReason(reason)) return;
+    this.notify(() => this.deps.onAttention?.({ sessionId, reason, eventId }));
+  }
+
   private async receive(message: unknown): Promise<void> {
-    if (this.state !== 'bound' || !isObject(message) || message['t'] !== 'req') return;
+    if (this.state !== 'bound' || !isObject(message)) return;
+    if (message['t'] === 'notify') {
+      this.receiveNotify(message);
+      return;
+    }
+    if (message['t'] !== 'req') return;
     const id = message['id'];
     if (typeof id !== 'number' || !Number.isSafeInteger(id)) return;
     // Every request names this launch; anything else is not from the hub that launched us.

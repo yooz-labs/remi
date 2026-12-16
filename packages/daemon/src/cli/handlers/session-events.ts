@@ -43,6 +43,8 @@ export interface SessionHandlerDeps {
   limitWait?: SessionListDeps['limitWait'];
   /** Whether a listed session has a chat writer (#1881 P2), set on its entry. */
   acceptsTypedChat?: SessionListDeps['acceptsTypedChat'];
+  /** A hosted delegated worker's Board fields (M2), set on its entry. */
+  subagentBoard?: SessionListDeps['subagentBoard'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
   visibleLivePorts: () => readonly number[];
   machine?: () => MachineDescriptor | undefined;
@@ -160,6 +162,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           profileOfSession: deps.profileOfSession,
           limitWait: deps.limitWait,
           acceptsTypedChat: deps.acceptsTypedChat,
+          subagentBoard: deps.subagentBoard,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },
         includeExternal,
@@ -341,6 +344,13 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       // third-party detach (attachedConnId !== connectionId). For self-detach,
       // onDisconnect will clean up when the WebSocket actually closes.
       for (const attachedConnId of attachedConnIds) {
+        // A third-party detach is told to every other attached client too (RV-M2-r2 #4), before it
+        // is untracked: its socket stays open, and without this it would keep showing the session
+        // as attached (and offering takeover) from its last hello. The ack carries no request id;
+        // a client that gets one for its attached session ends that attachment.
+        if (attachedConnId !== connectionId) {
+          send(attachedConnId, createDetachSessionAck(sessionId, true));
+        }
         sessionRegistry.detachConnection(attachedConnId, true);
         if (attachedConnId !== connectionId) {
           untrackConnection(attachedConnId);
