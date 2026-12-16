@@ -269,6 +269,34 @@ import Testing
         #expect(!observer.contains("notificationBaselineEstablished"))
     }
 
+    /// A failed notification answer sets a notice and opens its session; the session screen has no
+    /// banner of its own, so the shell must draw the notice there, and only there (the Board and the
+    /// Inbox draw it in their headers).
+    @Test func phoneRootShowsTheNoticeOverAnOpenedSession() throws {
+        let root = try nativeSource("iPhone/PhoneLiveRootView.swift")
+        let destinations = try sourceSlice(root, from: "switch shell.destination {", to: "private var sessionNoticeBanner")
+        let session = try sourceSlice(destinations, from: "case .session(let route):", to: "/// The Board and the Inbox")
+        #expect(session.contains("sessionContent(route, sessions: sessions)"))
+        #expect(session.contains(".safeAreaInset(edge: .top, spacing: 0) { sessionNoticeBanner }"))
+        let others = try sourceSlice(destinations, from: "case .board:", to: "case .session(let route):")
+        #expect(!others.contains("sessionNoticeBanner"))
+        let banner = try sourceSlice(root, from: "private var sessionNoticeBanner", to: "private func boardContent")
+        #expect(banner.contains("if let noticeMessage"))
+        #expect(banner.contains("RemiFeedbackBanner(message: noticeMessage"))
+        #expect(banner.contains("onDismiss: dismissNotice"))
+        let notice = try sourceSlice(root, from: "private var noticeMessage: String?", to: "private func dismissNotice")
+        #expect(notice.contains("notificationRouter.notice"))
+    }
+
+    private func nativeSource(_ path: String) throws -> String {
+        let nativeRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return try String(contentsOf: nativeRoot.appendingPathComponent(path), encoding: .utf8)
+    }
+
     private func snapshot(
         endpoint: String,
         generation: UUID,

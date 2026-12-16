@@ -436,6 +436,20 @@ struct PhoneLiveRootView: View {
             inboxContent(sessions: sessions, machines: machines)
         case .session(let route):
             sessionContent(route, sessions: sessions)
+                .safeAreaInset(edge: .top, spacing: 0) { sessionNoticeBanner }
+        }
+    }
+
+    /// The Board and the Inbox draw `noticeMessage` in their own headers; a session screen has none,
+    /// so the shell draws it above one. A failed notification answer opens its session and sets a
+    /// notice, which would otherwise stay hidden there.
+    @ViewBuilder
+    private var sessionNoticeBanner: some View {
+        if let noticeMessage {
+            RemiFeedbackBanner(message: noticeMessage, tone: .information, onDismiss: dismissNotice)
+                .padding(.horizontal)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .background(.bar)
         }
     }
 
@@ -666,7 +680,7 @@ struct PhoneLiveRootView: View {
         store.machines.filter { $0.status == .connected }
     }
 
-    /// The notice the Board and the Inbox show, one at a time, in the order `dismissNotice` clears them.
+    /// The notice the Board, the Inbox and a session screen show, one at a time, in the order `dismissNotice` clears them.
     private var noticeMessage: String? {
         store.latestOperationNotice ?? relayNotifications.notice ?? notificationRouter.notice
             ?? store.relayNotificationNotice
