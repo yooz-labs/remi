@@ -1863,10 +1863,11 @@ function App() {
       case 'relay_device_revoke_response':
         break;
 
-      // #1818 / A3b: a session's confirmation that it took a sent chat message. An Antigravity
-      // ACP send stays pending until this arrives on its own connection (lib/acp-chat.ts). A
-      // Claude bubble still reads delivered on the daemon's receipt ack, so a Claude result
-      // matches no pending ACP send and changes nothing.
+      // #1818 / A3b: a session's report on a sent chat message. An Antigravity ACP send stays
+      // pending until this arrives on its own connection (lib/acp-chat.ts): `accepted` reads
+      // delivered, `uncertain` (agy's outcome was lost) reads "Delivery unknown". A Claude
+      // bubble still reads delivered on the daemon's receipt ack, so a Claude result matches no
+      // pending ACP send and changes nothing.
       case 'user_input_result':
         setMessages((prev) => applyAcpResult(prev, message, connectionId));
         break;
@@ -3087,6 +3088,9 @@ function App() {
           content: wireContent,
           claudeSessionId: activeBinding,
           sentAt: Date.now(),
+          // A3b: an ACP send is never resent, even on a reconnected socket; no receipt by the
+          // deadline reads "Delivery unknown" (PR #1927 review finding 1).
+          ...(acp && { noRetry: true }),
         });
         // Reply context is consumed on send; the next message starts clean
         // unless the user explicitly long-presses another message.
@@ -3167,7 +3171,9 @@ function App() {
 
   // Ack-timeout sweep (#663): messages sent via handleSend/handleRetryMessage
   // that don't get an `ack` within ACK_TIMEOUT_MS get one automatic retry
-  // (same message id), then flip to 'failed' if that also times out. Runs
+  // (same message id), then flip to 'failed' if that also times out. An
+  // Antigravity ACP send (`noRetry`) is never resent: its first timeout
+  // settles it as "Delivery unknown" (A3b). Runs
   // more frequently than the timeout itself so the UI transition lands
   // close to the deadline rather than up to a full tick late.
   useEffect(() => {

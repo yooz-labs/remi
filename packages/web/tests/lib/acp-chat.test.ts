@@ -7,6 +7,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   INPUT_NOT_DELIVERED_ERROR_CODE,
   PROMPT_WAITING_ERROR_CODE,
@@ -30,6 +32,12 @@ import {
   sendsAsAcpChat,
   settleLostAcpSends,
 } from '../../src/lib/acp-chat.ts';
+import {
+  ACK_TIMEOUT_MS,
+  EMPTY_PENDING_SENDS,
+  sweepTimeouts,
+  trackSend,
+} from '../../src/lib/message-ack-tracker.ts';
 import { replaceTranscriptMessage } from '../../src/lib/message-dedup.ts';
 import { refusedInputMessageId } from '../../src/lib/input-refusal.ts';
 import type { UIMessage } from '../../src/types/index.ts';
@@ -142,6 +150,50 @@ describe('user_input_result', () => {
     expect(settled?.chatSubmission?.outcome).toBe('accepted');
   });
 
+  test('an uncertain result (agy lost the outcome) reads "Delivery unknown", never delivered', () => {
+    // PR #1927 review finding 2: the socket stays up, so only the daemon's report can settle it.
+    const message = receiptFor(sent(true), true);
+    const [settled] = applyAcpResult(
+      [message],
+      createUserInputResult(SESSION, message.id as UUID, 'uncertain'),
+      CONNECTION,
+    );
+    expect(settled?.state).toBe('failed');
+    expect(settled?.chatSubmission).toEqual({
+      outcome: 'uncertain',
+      label: ACP_CHAT_LABELS.unconfirmed,
+    });
+    // Only on its own connection, and never over an outcome that already settled.
+    const [elsewhere] = applyAcpResult(
+      [message],
+      createUserInputResult(SESSION, message.id as UUID, 'uncertain'),
+      'conn-b',
+    );
+    expect(elsewhere).toEqual(message);
+    const [accepted] = applyAcpResult(
+      [message],
+      createUserInputResult(SESSION, message.id as UUID, 'accepted'),
+      CONNECTION,
+    );
+    const [after] = applyAcpResult(
+      [accepted as UIMessage],
+      createUserInputResult(SESSION, message.id as UUID, 'uncertain'),
+      CONNECTION,
+    );
+    expect(after?.chatSubmission?.outcome).toBe('accepted');
+  });
+
+  test('an outcome this client does not know is never read as delivered', () => {
+    const message = receiptFor(sent(true), true);
+    const [settled] = applyAcpResult(
+      [message],
+      { sessionId: SESSION, messageId: message.id as UUID, outcome: 'something-new' },
+      CONNECTION,
+    );
+    expect(settled?.state).not.toBe('delivered');
+    expect(settled?.chatSubmission?.outcome).toBe('uncertain');
+  });
+
   test('a Claude send ignores a result', () => {
     const message = receiptFor(sent(false), true);
     const [after] = applyAcpResult(
@@ -226,6 +278,18 @@ describe('lost settlement', () => {
     expect(settleLostAcpSends(untouched, [], new Map())).toBe(untouched);
   });
 
+  test('no receipt by the deadline never overrides an ACP send that already settled', () => {
+    const message = receiptFor(sent(true), true);
+    const [accepted] = applyAcpResult(
+      [message],
+      createUserInputResult(SESSION, message.id as UUID, 'accepted'),
+      CONNECTION,
+    );
+    expect(noReceiptFor(accepted as UIMessage)).toEqual(accepted as UIMessage);
+    const [lost] = settleLostAcpSends([message], [], new Map());
+    expect(noReceiptFor(lost as UIMessage)).toEqual(lost as UIMessage);
+  });
+
   test('no receipt after the retry: an ACP send is uncertain, a Claude send fails', () => {
     expect(noReceiptFor(sent(true)).chatSubmission).toEqual({
       outcome: 'uncertain',
@@ -234,5 +298,56 @@ describe('lost settlement', () => {
     const claude = noReceiptFor(sent(false));
     expect(claude.state).toBe('failed');
     expect(claude.chatSubmission).toBeUndefined();
+  });
+});
+
+describe('the ack sweep never resends an ACP send (PR #1927 review finding 1)', () => {
+  const APP = readFileSync(join(import.meta.dir, '..', '..', 'src', 'App.tsx'), 'utf8');
+
+  test('App tracks an ACP send as noRetry', () => {
+    const send = APP.slice(
+      APP.indexOf('const acp = sendsAsAcpChat('),
+      APP.indexOf('const handleRetryMessage = useCallback('),
+    );
+    expect(send).toContain('pendingSendsRef.current = trackSend(pendingSendsRef.current, {');
+    expect(send).toContain('...(acp && { noRetry: true }),');
+  });
+
+  test('a reconnect before the ack deadline: the lost send settles once and is never resent', () => {
+    const oldSocket = {};
+    const message = { ...sent(true), state: 'sent' as const };
+    // What App's handleSend tracks for an ACP send.
+    const pending = trackSend(EMPTY_PENDING_SENDS, {
+      messageId: message.id,
+      connectionId: CONNECTION,
+      sessionId: SESSION,
+      content: message.content,
+      sentAt: 0,
+      noRetry: true,
+    });
+    // The socket drops and a new one replaces it on the same connection before the deadline.
+    const [lost] = settleLostAcpSends(
+      [message],
+      [{ connectionId: CONNECTION as never, status: 'connected', socket: {} }],
+      new Map([[message.id, oldSocket]]),
+    );
+    expect(lost?.chatSubmission).toEqual({ outcome: 'uncertain', label: ACP_CHAT_LABELS.lost });
+    // The deadline passes on the new socket: the sweep gives up instead of resending.
+    const swept = sweepTimeouts(pending, ACK_TIMEOUT_MS);
+    expect(swept.outcomes.map((o) => o.kind)).toEqual(['failed']);
+    expect(swept.pending.size).toBe(0);
+    // And App's failed outcome keeps the bubble's first settlement.
+    expect(noReceiptFor(lost as UIMessage)).toEqual(lost as UIMessage);
+  });
+
+  test('a Claude send still gets its one automatic retry', () => {
+    const pending = trackSend(EMPTY_PENDING_SENDS, {
+      messageId: 'claude-1',
+      connectionId: CONNECTION,
+      sessionId: SESSION,
+      content: 'hi',
+      sentAt: 0,
+    });
+    expect(sweepTimeouts(pending, ACK_TIMEOUT_MS).outcomes.map((o) => o.kind)).toEqual(['retry']);
   });
 });
