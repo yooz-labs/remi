@@ -69,6 +69,15 @@ struct NativePushActionTests {
                 // The daemon's buildSecurePushText ends a REMI_YNA body with the grant line.
                 if change == "claudeStandingRule" { payload["body"] = ask + "\nYes, allow Bash(git status) for this session" }
             }
+            if change == "claudeStandingTruncated" {
+                // The exact label hook-event-bridge.ts gives the daemon test's long rule; an older daemon
+                // still signs that label as the body's grant line.
+                let label = "Yes, allow npm run build && curl -s https://example.com/... for this session"
+                standing["label"] = label
+                standing["description"] = NSNull()
+                let ask = try #require(payload["body"] as? String)
+                payload["body"] = ask + "\n" + label
+            }
             payload["options"] = category == "REMI_YNA" ? [yes, standing, no] : [yes, no]
             if change == "appOnly" {
                 payload = ["type": "informational", "actionable": false, "sessionId": try #require(payload["sessionId"]),
@@ -122,6 +131,19 @@ struct NativePushActionTests {
             let (context, carrier) = try Self.inputs(category: "REMI_YNA", change: "claudeStandingNoRule")
             defer { try? context.cleanup() }
             let opened = try context.store.open(carrier: carrier)
+            #expect(try context.store.actionSet(for: opened) == nil)
+            #expect(opened.nativeAnswerChoices.count == 3)
+        }
+    }
+
+    /// A rule the daemon truncated never gets a lock-screen grant, even when the signed body ends
+    /// with it (an older daemon); the app still offers all three choices.
+    @Test func truncatedStandingRuleStaysInApp() async throws {
+        try await OwnedBlockingWork.runKeychain {
+            let (context, carrier) = try Self.inputs(category: "REMI_YNA", change: "claudeStandingTruncated")
+            defer { try? context.cleanup() }
+            let opened = try context.store.open(carrier: carrier)
+            #expect(opened.body.hasSuffix("... for this session"))
             #expect(try context.store.actionSet(for: opened) == nil)
             #expect(opened.nativeAnswerChoices.count == 3)
         }

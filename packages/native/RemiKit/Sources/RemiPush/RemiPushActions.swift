@@ -73,6 +73,11 @@ enum NativePushActionPolicy {
     /// the signed body ends with the full grant line, so the person still reads the exact rule
     /// (ADR 0031). This amends #1681 for that one option: the title is replaced, never truncated,
     /// and a push without that line (an older daemon) keeps the full title or goes to the app.
+    /// A standing rule the daemon shortened with "..." (`hook-event-bridge.ts` cuts a long rule).
+    /// The person would grant a rule they saw only in part, so it is answered in the app (ADR 0031).
+    static func truncatedStandingRule(_ option: VerifiedPushOption) -> Bool {
+        option.standingGrant == "addRules" && (option.label.contains("...") || grantLine(option).contains("..."))
+    }
     static func actionTitle(_ option: VerifiedPushOption, in notification: VerifiedPushNotification) -> String {
         guard notification.category == "REMI_YNA", option.standingGrant == "addRules",
               notification.body.hasSuffix("\n" + grantLine(option)) else { return title(option) }
@@ -105,7 +110,7 @@ enum NativePushActionPolicy {
     static func set(_ notification: VerifiedPushNotification) throws -> VerifiedPushActionSet? {
         guard !notification.machine.authority.requiresAppUnlock else { return nil }
         let options = choices(notification)
-        guard !options.isEmpty else { return nil }
+        guard !options.isEmpty, !options.contains(where: truncatedStandingRule) else { return nil }
         // Never truncate an authorizing title; longer choices belong in the app (#1681).
         guard options.allSatisfy({ actionTitle($0, in: notification).count <= 24 }) else { return nil }
         var tuple = Data()
