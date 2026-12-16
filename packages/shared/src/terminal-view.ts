@@ -38,8 +38,18 @@ export const TERMINAL_VIEW_REFUSAL_CODES = [
   'unsupported_screen',
 ] as const;
 export type TerminalViewRefusalCode = (typeof TERMINAL_VIEW_REFUSAL_CODES)[number];
+/**
+ * The harnesses whose launch runs in a real PTY the view can capture. `agy` is listed for its
+ * PTY launch; a headless `agy` (ACP) session has no terminal and the daemon refuses it before
+ * the binding is compared (`TerminalViewService.actor`, A3a).
+ */
+export const TERMINAL_VIEW_HARNESSES = ['claude', 'codex', 'agy'] as const;
+export type TerminalViewHarness = (typeof TERMINAL_VIEW_HARNESSES)[number];
+export function isTerminalViewHarness(value: unknown): value is TerminalViewHarness {
+  return TERMINAL_VIEW_HARNESSES.some((harness) => harness === value);
+}
 export interface TerminalViewBinding {
-  readonly harness: 'claude' | 'codex';
+  readonly harness: TerminalViewHarness;
   readonly harnessSessionId: string;
 }
 interface Envelope<T extends string> {
@@ -99,7 +109,7 @@ const viewId = encoded(16, 16);
 const revision = integer(0, Number.MAX_SAFE_INTEGER);
 const binding: Guard = (value) =>
   exact(value, {
-    harness: (value) => value === 'claude' || value === 'codex',
+    harness: isTerminalViewHarness,
     harnessSessionId: (value) =>
       typeof value === 'string' &&
       value.length > 0 &&

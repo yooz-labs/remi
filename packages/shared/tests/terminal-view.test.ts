@@ -4,6 +4,7 @@ import { isTerminalViewCandidate } from '../src/image-staging-ingress.ts';
 import { MESSAGE_DIRECTION, deserialize, isValidMessage, serialize } from '../src/protocol.ts';
 import {
   type SessionTerminalSnapshot,
+  TERMINAL_VIEW_HARNESSES,
   TERMINAL_VIEW_LIMITS,
   TERMINAL_VIEW_OPERATIONS,
   TERMINAL_VIEW_REFUSAL_CODES,
@@ -39,6 +40,20 @@ describe('terminal view structural codec/registry (NOT host/transport/native)', 
       expect(decodeTerminalViewFrame(input)).toBeNull();
       if (typeof input === 'string') expect(deserialize(input)).toBeNull();
     });
+
+  test('open binding accepts the PTY harnesses claude, codex and agy, and no other', () => {
+    expect(TERMINAL_VIEW_HARNESSES).toEqual(['claude', 'codex', 'agy']);
+    const open = vectors.positive.find((v) => v.name === 'open-claude')
+      ?.expected as TerminalViewMessage & { binding: { harness: string } };
+    for (const harness of ['claude', 'codex', 'agy']) {
+      const frame = { ...open, binding: { ...open.binding, harness } };
+      expect(decodeTerminalViewFrame(raw(frame))).toEqual(frame as TerminalViewMessage);
+    }
+    for (const harness of ['opencode', 'Agy', '', null])
+      expect(
+        decodeTerminalViewFrame(raw({ ...open, binding: { ...open.binding, harness } })),
+      ).toBeNull();
+  });
 
   test('exact UTF-8 text, per-row storage and geometry ceilings', () => {
     // Exactly 32 KiB of cell text fits within 240x60 physical cells.
