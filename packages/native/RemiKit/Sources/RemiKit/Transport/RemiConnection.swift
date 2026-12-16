@@ -168,6 +168,7 @@ public enum RemiConnectionState: Sendable, Equatable {
 
 public enum RemiInboundEvent: Sendable, Equatable {
     case hello(HelloAckMessage, authorityPublicKey: Data? = nil)
+    case hubStatus(LocalHubStatus)
     case sessions(SessionListResponse)
     case question(QuestionMessage)
     case questionResolved(QuestionResolvedMessage)
@@ -316,7 +317,7 @@ public actor RemiConnection {
     /// Image and pane frames remain separately capped at `ImageStagingLimits.frameBytes` (65,536 B).
     static let directMaximumMessageSize = 1_048_576
 
-    private var imageChildHello: HelloAckMessage?
+    private var admittedHello: HelloAckMessage?
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
@@ -777,7 +778,7 @@ public actor RemiConnection {
             guard configuration.relayPin == nil,
                   configuration.secureTransport,
                   configuration.url.scheme?.lowercased() == "wss",
-                  let hello = imageChildHello,
+                  let hello = admittedHello,
                   hello.sessionId.map({ WireGuards.same($0, permit.sessionID) }) == true,
                   hello.harness.map({ WireGuards.same($0, "claude") }) == true,
                   hello.harnessSessionId.map({ WireGuards.same($0, permit.bindingID) }) == true,
@@ -807,7 +808,7 @@ public actor RemiConnection {
         #endif
         guard qualified,
               configuration.relayPin == nil, configuration.url.scheme?.lowercased() == "wss", applicationAdmitted,
-              socket != nil, let socketID = chatSocketID, let hello = imageChildHello,
+              socket != nil, let socketID = chatSocketID, let hello = admittedHello,
               let pinned = configuration.expectedServerPublicKey, let decoded = Data(base64Encoded: pinned),
               decoded.base64EncodedString() == pinned, machineKey.count == 32, decoded == machineKey,
               authenticatedServerPublicKey == machineKey, let sessionID = hello.sessionId,
@@ -1557,7 +1558,7 @@ public actor RemiConnection {
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
             if boardSocketID == nil { boardSocketID = UUID() }
-            imageChildHello = message
+            admittedHello = message
             transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
             for buffered in relayHelloBuffer.drain() {
@@ -1573,6 +1574,13 @@ public actor RemiConnection {
             )
             if configuration.relayPin != nil { try await send(pong) }
             else { try await task.send(.data(encoder.encode(pong))) }
+        case "hub_status":
+            // A census is meaningful only after a signed sessionless Hello. The store
+            // separately scopes This Mac facts to the current direct root and probe pin.
+            if chatSocketAuthenticated, admittedHello?.isSessionlessHub == true,
+               let status = try? decoder.decode(LocalHubStatus.self, from: data) {
+                eventHandler(.hubStatus(status))
+            }
         case "session_list_response":
             let message = try decoder.decode(SessionListResponse.self, from: data)
             guard acceptMachineIdentity(descriptor: message.machine, sessions: message.sessions) else { return }
@@ -1788,7 +1796,7 @@ public actor RemiConnection {
         chatSocketAuthenticated = false
         relayChatAcceptanceSessions.removeAll()
         relayKillRequests.removeAll()
-        imageChildHello = nil
+        admittedHello = nil
         imageBeginOperation = nil
         wakeImageProgressWaiters()
     }

@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MacLiveRootView: View {
     let store: MachineStore
+    var localDiscovery = MacThisMacDiscovery()
 
     @AppStorage("remi.mac.selected-machine") private var selectedMachineID = ""
     @AppStorage("remi.mac.selected-session") private var selectedSessionID = ""
@@ -104,7 +105,7 @@ struct MacLiveRootView: View {
     private var mainContent: some View {
         Group {
             if store.machines.isEmpty {
-                MacFirstRunView(onAddMachine: { showingAddMachine = true })
+                MacFirstRunView(store: store, localDiscovery: localDiscovery, onAddMachine: { showingAddMachine = true })
             } else if showingBoard {
                 NavigationSplitView {
                     sidebarColumn
@@ -131,6 +132,12 @@ struct MacLiveRootView: View {
                                 onOpen: openFromInbox,
                                 onNewSession: { presentNewSession() }
                             )
+                        } else if let responder = localDiscovery.responder,
+                                  case .saved(let id, .waitingForApproval, _) = store.localHubMatch(responder),
+                                  id == selectedMachineID {
+                            ScrollView {
+                                MacThisMacCard(store: store, discovery: localDiscovery).padding()
+                            }
                         } else {
                             MacSessionsColumn(
                                 machine: selectedMachine,
@@ -436,6 +443,11 @@ struct MacLiveRootView: View {
                 },
                 onClose: { showingJump = false }
             )
+        }
+        .onChange(of: localDiscovery.openMachineID, initial: true) { _, id in
+            guard let id else { return }
+            sidebarSelection.wrappedValue = .machine(id)
+            localDiscovery.openMachineID = nil
         }
         .sheet(isPresented: $showingAddMachine) {
             MacAddMachineSheet(
@@ -2314,11 +2326,12 @@ private struct MacConnectionUnavailableState: View {
     }
 }
 
-private struct MacAddMachineSheet: View {
+struct MacAddMachineSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var draft = AddMachineDraft()
     let onAdd: (AddMachineRequest) -> UUID?
+    let pairingOnly: Bool
     let pairingAttempts: [PairingAttemptState]
     let publicIdentity: PublicClientIdentity?
     let onCancelPairing: (UUID) -> Void
@@ -2329,13 +2342,16 @@ private struct MacAddMachineSheet: View {
 
     init(
         draft: AddMachineDraft = AddMachineDraft(),
+        pairingOnly: Bool = false,
         pairingAttempts: [PairingAttemptState] = [],
         publicIdentity: PublicClientIdentity? = nil,
         onCancelPairing: @escaping (UUID) -> Void = { _ in },
         secureAddressConflict: @escaping (MachineEndpoint) -> String? = { _ in nil },
         onAdd: @escaping (AddMachineRequest) -> UUID?
     ) {
+        if pairingOnly { draft.mode = .pairingCode }
         _draft = State(initialValue: draft)
+        self.pairingOnly = pairingOnly
         self.onAdd = onAdd
         self.pairingAttempts = pairingAttempts
         self.publicIdentity = publicIdentity
@@ -2351,19 +2367,21 @@ private struct MacAddMachineSheet: View {
                 .padding(.bottom, RemiTheme.Spacing.m)
 
             Form {
-                Section {
-                    Picker("Connection method", selection: $draft.mode) {
-                        Label("Direct", systemImage: "point.3.connected.trianglepath.dotted")
-                            .tag(AddMachineDraft.ConnectionMode.direct)
-                        Label("Pairing code", systemImage: "qrcode")
-                            .tag(AddMachineDraft.ConnectionMode.pairingCode)
-                        Label("Relay", systemImage: "network")
-                            .tag(AddMachineDraft.ConnectionMode.relay)
+                if !pairingOnly {
+                    Section {
+                        Picker("Connection method", selection: $draft.mode) {
+                            Label("Direct", systemImage: "point.3.connected.trianglepath.dotted")
+                                .tag(AddMachineDraft.ConnectionMode.direct)
+                            Label("Pairing code", systemImage: "qrcode")
+                                .tag(AddMachineDraft.ConnectionMode.pairingCode)
+                            Label("Relay", systemImage: "network")
+                                .tag(AddMachineDraft.ConnectionMode.relay)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    } header: {
+                        Label("Connection", systemImage: "link")
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                } header: {
-                    Label("Connection", systemImage: "link")
                 }
 
                 Section {

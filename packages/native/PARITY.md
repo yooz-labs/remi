@@ -8,7 +8,8 @@ native targets now, not planned behavior.
 | Direct WebSocket and reconnect | Yes | Yes | Yes | Direct transport is not encrypted by Remi; keep the pairing warning. |
 | First-run machine onboarding | Yes | Yes | Yes | Each shipping client presents an explicit empty-machine action. Native routes that action through its real add-machine flow rather than a preview-only destination. |
 | Ed25519 identity and local approval | Yes | Yes | Yes | Real-hub approval integration test passes. |
-| `remi pair` QR onboarding | No | Yes | No | iPhone scans in-app, validates every shared ADR 0037 vector, pins the full daemon key, and sends the nonce in the signed challenge response; terminal approval remains mandatory. |
+| `remi pair` onboarding | No | QR scan and pasted code | Pasted code | Native clients validate the shared ADR 0037 vectors, pin the full daemon key, and send the nonce in the signed challenge response. Terminal approval remains mandatory. |
+| This Mac hub discovery and status | N/A | N/A | Implemented (#1805 MH1) | First run, the menu bar and Settings → Machines probe bounded loopback HTTP. TLS-only and LAN-only hubs can be added by address. Version and login setup come from the current approved direct hub. The signed sandboxed Mac check is CP-MAC. |
 | Multiple machines and session daemons | Yes | Yes | Yes | Native apps persist machine/session scope. Machine identity remains `host:port` until protocol #1234. |
 | Session list and transcript history | Yes | Yes | Yes | Native renders text and tool-only transcript entries; a run of 3 or more consecutive tool entries is one expandable row (the newest entry and search matches are never grouped), and a session named `<machine>:<name>` shows `<name>` (#1647). |
 | Pending cards and cross-client dismissal | Yes | Yes | Yes | Native decodes the frozen decision object, renders unknown kinds generically, removes resolved notifications immediately, and briefly names a known resolution source. |

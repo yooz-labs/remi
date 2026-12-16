@@ -252,8 +252,8 @@ private final class RelayConnectionProbe {
         case .sessions: sessionCount += 1
         case .relayStreamEnded(let clean):
             if clean { cleanEndCount += 1 } else { uncleanEndCount += 1 }
-        case .unsupported(type: "hub_status"):
-            censusCount += 1
+        case .hubStatus(let message):
+            if message.hubVersion?.isEmpty == false { censusCount += 1 }
             if helloCount == 0 { censusBeforeHello = true }
         default: break
         }
