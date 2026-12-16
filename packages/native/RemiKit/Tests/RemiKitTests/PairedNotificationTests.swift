@@ -427,6 +427,45 @@ struct PairedNotificationTests {
         }
     }
 
+    /// Enable and the APNs callback share one change-aware token update. When Enable
+    /// installs a new token first, it resets the backoff of parked hosts; the callback
+    /// that follows sees an unchanged token and has nothing to reset.
+    @MainActor @Test func enableInstallingANewTokenResetsParkedHosts() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28_935)
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            let store = try #require(coordinator.store)
+            store.ownedSuppressConnectionStart = true
+            coordinator.activate()
+            defer { coordinator.background() }
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            let generation = try #require(store.connectionGenerations[endpoint])
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            try await Self.wait("first registration") { store.pairedNotificationState(for: endpoint) == .unsupported }
+            #expect(store.ownedPairedNotificationAttemptCount == 1)
+
+            // Enable's path installs a new token: the parked host is tried again.
+            let token = Data(repeating: 0xcd, count: 32)
+            #expect(coordinator.installPushToken(token, environment: "sandbox", on: store))
+            try await Self.wait("retry after the new token") { store.ownedPairedNotificationAttemptCount == 2 }
+            // The APNs callback for the same token is not a change.
+            #expect(!coordinator.installPushToken(token, environment: "sandbox", on: store))
+
+            // Both entry points route through that helper; no caller ignores its result.
+            let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appending(path: "Sources/RemiKit/Notifications/NativeRelayNotifications.swift"), encoding: .utf8)
+            #expect(source.components(separatedBy: "updateRelayPushToken(").count == 2,
+                    "Only installPushToken calls updateRelayPushToken")
+            #expect(source.components(separatedBy: "self.installPushToken(token, environment: environment, on: current)").count == 3,
+                    "Enable and the APNs callback both use installPushToken")
+        }
+    }
+
     @Test func currentGoldenHostResponsesAndRequestsMatchTheWire() throws {
         let response = try NotificationHostResponse.decode(FixtureConformanceTests.fixture("notification_host_response"))
         #expect(response.success && response.state == "registration_required")

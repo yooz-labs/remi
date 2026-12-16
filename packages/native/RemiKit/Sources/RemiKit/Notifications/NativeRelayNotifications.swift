@@ -737,8 +737,7 @@ public final class NativeRelayNotifications {
                 }
                 return
             }
-            self.tokenEnvironment = environment
-            current.updateRelayPushToken(token, environment: environment)
+            self.installPushToken(token, environment: environment, on: current)
             let connected = current.machines.contains { $0.endpoint == endpoint && $0.status == .connected }
             let admission = current.notificationAdmissionEpoch(for: endpoint)
             let reconnecting = endpoint.relayPin != nil && !connected
@@ -844,11 +843,20 @@ public final class NativeRelayNotifications {
                   })
             #endif
             guard let environment, self.isCurrent(current, epoch), self.latestToken == token, !Task.isCancelled else { return }
-            self.tokenEnvironment = environment
-            // The OS repeats an unchanged token on every activation; only a new one
-            // resets the hosts' backoff.
-            if current.updateRelayPushToken(token, environment: environment) { self.retryPolicy.resetAll() }
+            self.installPushToken(token, environment: environment, on: current)
         }
+    }
+
+    /// The one token update for both an explicit Enable and the APNs callback. The OS
+    /// repeats an unchanged token on every activation, so only a new token resets the
+    /// hosts' backoff; whichever path installs it first does the reset, and the other
+    /// then sees an unchanged token.
+    @discardableResult
+    func installPushToken(_ token: Data, environment: String, on current: MachineStore) -> Bool {
+        tokenEnvironment = environment
+        guard current.updateRelayPushToken(token, environment: environment) else { return false }
+        retryPolicy.resetAll()
+        return true
     }
 
     public func pushRegistrationFailed() {
