@@ -47,6 +47,12 @@ export interface AwakeSessionOptions {
   readonly createHolder?: (onUnexpectedExit: (detail: string) => void) => AwakeHolderBoundary;
   readonly clock?: AwakeClock;
   readonly retryDelaysMs?: readonly number[];
+  /**
+   * Called with {@link AwakeSession.isHolding} each time it changes (#1805 MH4): a holder
+   * started, was lost or retried into a new one, or was released, and once with false when the
+   * session ends. The daemon publishes it to the live-sessions registry for the hub.
+   */
+  readonly onHoldChange?: (holding: boolean) => void;
 }
 
 /** Drives the pure policy and the per-session caffeinate boundary. */
@@ -68,6 +74,9 @@ export class AwakeSession {
   private exhaustedLogged = false;
   private disposed = false;
   private pendingReason = 'turn open';
+  /** The last value given to `onHoldChange`. */
+  private reportedHolding = false;
+  private readonly onHoldChange: ((holding: boolean) => void) | undefined;
 
   constructor(
     private readonly sessionId: UUID,
@@ -78,6 +87,7 @@ export class AwakeSession {
   ) {
     this.clock = options.clock ?? REAL_AWAKE_CLOCK;
     this.retryDelaysMs = options.retryDelaysMs ?? AWAKE_RETRY_DELAYS_MS;
+    this.onHoldChange = options.onHoldChange;
     this.state = initialAwakePolicyState(this.clock.now());
     const onUnexpectedExit = (detail: string): void => this.holderLost(detail);
     this.holder =
@@ -106,6 +116,19 @@ export class AwakeSession {
     this.clearTimers();
     this.unsubscribe();
     this.holder.dispose();
+    this.reportHold();
+  }
+
+  /** Tell `onHoldChange` when `isHolding` differs from what it last heard. Never throws. */
+  private reportHold(): void {
+    const holding = !this.disposed && this.isHolding;
+    if (holding === this.reportedHolding) return;
+    this.reportedHolding = holding;
+    try {
+      this.onHoldChange?.(holding);
+    } catch {
+      // The observation is best effort; a failed publish leaves the hold itself untouched.
+    }
   }
 
   private handle(event: AwakePolicyEvent): void {
@@ -142,6 +165,7 @@ export class AwakeSession {
     } catch {
       this.failClosed();
     }
+    this.reportHold();
   }
 
   private async ensureHolder(): Promise<void> {
@@ -273,5 +297,6 @@ export class AwakeSession {
     this.unsubscribe();
     this.clearTimers();
     this.log(`[Awake] Awake policy failed for ${this.sessionId}; hold disabled`);
+    this.reportHold();
   }
 }

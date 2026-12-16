@@ -33,6 +33,52 @@ export interface PendingQuestionEntry {
   readonly createdAt: string;
 }
 
+/** What a session's level 1 keep-awake was doing when it last said (#1805 MH4). */
+export type AwakeHoldState = 'holding' | 'idle' | 'off' | 'unsupported';
+
+/** A session's own keep-awake observation, as written in its live-sessions entry. */
+export interface AwakeHoldObservation {
+  readonly state: AwakeHoldState;
+  /** When the session wrote it (wall clock, ISO). A holding observation is refreshed. */
+  readonly observedAt: string;
+}
+
+/** How often a holding session rewrites its observation. */
+export const AWAKE_HOLD_REFRESH_MS = 10_000;
+/**
+ * How old a holding observation may be before a reader stops believing it. Three refreshes: a
+ * daemon that is stopped, wedged or cannot write cannot keep claiming a hold.
+ */
+export const AWAKE_HOLD_EXPIRY_MS = 30_000;
+/** Clock slack for an observation stamped slightly ahead of the reader. */
+const AWAKE_HOLD_FUTURE_SLACK_MS = 5_000;
+
+const AWAKE_HOLD_STATES: ReadonlySet<string> = new Set(['holding', 'idle', 'off', 'unsupported']);
+
+/**
+ * What a live entry says about level 1 now: its observation, or `unknown` when it has none (an
+ * older daemon, or the window before it wrote one), when the observation is malformed, or when a
+ * holding observation is older than {@link AWAKE_HOLD_EXPIRY_MS} or stamped in the future. Only a
+ * fresh `holding` claims a hold; nothing here infers one from activity or configuration.
+ */
+export function readAwakeHold(
+  entry: Pick<LiveSessionEntry, 'awakeHold'>,
+  nowMs: number,
+): AwakeHoldState | 'unknown' {
+  const observation: unknown = entry.awakeHold;
+  if (typeof observation !== 'object' || observation === null) return 'unknown';
+  const { state, observedAt } = observation as Record<string, unknown>;
+  if (typeof state !== 'string' || !AWAKE_HOLD_STATES.has(state)) return 'unknown';
+  if (typeof observedAt !== 'string') return 'unknown';
+  const at = Date.parse(observedAt);
+  if (Number.isNaN(at)) return 'unknown';
+  if (state === 'holding') {
+    if (at > nowMs + AWAKE_HOLD_FUTURE_SLACK_MS || nowMs - at > AWAKE_HOLD_EXPIRY_MS)
+      return 'unknown';
+  }
+  return state as AwakeHoldState;
+}
+
 /** A live session entry written by each remi wrapper process. */
 export interface LiveSessionEntry {
   /** Current process-owned push runtime, never a recipient key or provider credential. */
@@ -82,6 +128,14 @@ export interface LiveSessionEntry {
    * daemons; both cases mean "unknown", not "definitely none".
    */
   readonly pendingQuestions?: readonly PendingQuestionEntry[];
+  /**
+   * The session's level 1 keep-awake observation (#1805 MH4), from `AwakeSession.isHolding`.
+   * Seeded at registration, rewritten on each hold change and every
+   * {@link AWAKE_HOLD_REFRESH_MS} while holding, removed when the session's keep-awake ends. Read
+   * through {@link readAwakeHold}; absent on older daemons. A malformed value never invalidates
+   * the entry: it reads as unknown.
+   */
+  readonly awakeHold?: AwakeHoldObservation;
 }
 
 /**
@@ -220,7 +274,11 @@ export class SessionRegistryFile {
    * failures are swallowed so a registry hiccup never propagates into the
    * spawn or PTY-exit path.
    */
-  private patchEntry(sessionId: string, patch: Partial<LiveSessionEntry>): void {
+  private patchEntry(
+    sessionId: string,
+    patch: Partial<LiveSessionEntry>,
+    omit: readonly (keyof LiveSessionEntry)[] = [],
+  ): void {
     const filePath = path.join(this.dir, `${sessionId}.json`);
     try {
       const raw = fs.readFileSync(filePath, 'utf-8');
@@ -232,7 +290,9 @@ export class SessionRegistryFile {
         console.error(`[live-sessions] Cannot patch ${sessionId}: existing entry is invalid`);
         return;
       }
-      this.register({ ...data, ...patch });
+      const next: Record<string, unknown> = { ...data, ...patch };
+      for (const key of omit) delete next[key];
+      this.register(next as unknown as LiveSessionEntry);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') return; // entry already gone
@@ -269,6 +329,19 @@ export class SessionRegistryFile {
    */
   setPendingQuestions(sessionId: string, pendingQuestions: readonly PendingQuestionEntry[]): void {
     this.patchEntry(sessionId, { pendingQuestions });
+  }
+
+  /**
+   * Write or clear (null) this session's level 1 observation (#1805 MH4). A missing entry stays
+   * missing: the observation never re-creates a session the daemon already removed.
+   */
+  setAwakeHold(
+    sessionId: string,
+    state: AwakeHoldState | null,
+    observedAt: Date = new Date(),
+  ): void {
+    if (state === null) this.patchEntry(sessionId, {}, ['awakeHold']);
+    else this.patchEntry(sessionId, { awakeHold: { state, observedAt: observedAt.toISOString() } });
   }
 
   /**
