@@ -33,6 +33,7 @@ struct MacLiveRootView: View {
     @State private var showingAddMachine = false
     @State private var pairingAttemptID: UUID?
     @State private var pendingMachineRemoval: MachineState?
+    @State private var confirmingSecureSetAside = false
     @State private var notificationRouter = MacNotificationRouter.shared
     @State private var notificationPermission = MacNotificationPermission.shared
     @State private var dismissedNotificationPermission = false
@@ -239,7 +240,7 @@ struct MacLiveRootView: View {
                                 )
                             },
                             onSend: { content in
-                                let binding = selectedMachine?.sessions
+                                let binding = store.machine(withIdentifier: session.machineID)?.sessions
                                     .first { $0.sessionId == session.id }?.claudeSessionId
                                 return await store.sendChat(
                                     machineID: session.machineID,
@@ -254,8 +255,14 @@ struct MacLiveRootView: View {
                             onResume: session.canResume ? { resume(session) } : nil,
                             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
                             initialDraft: liveDrafts.draft(for: session.key),
-                            onDraftChange: { draftChanged($0, for: session.key) }
+                            onDraftChange: { draftChanged($0, for: session.key) },
+                            panes: sessionPanes(for: session),
+                            imageAttachment: sessionImageAttachment(for: session),
+                            onSubagentControl: { requestSubagentControl(session, $0) }
                         )
+                        .task(id: session.key) {
+                            store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
+                        }
                         .id(notificationDestination ?? RemiNavigationDestination(
                             machineID: session.machineID,
                             sessionID: session.id
@@ -285,6 +292,7 @@ struct MacLiveRootView: View {
         // Split columns can paint beneath a root safe-area inset on Mac (#1141).
         VStack(spacing: 0) {
             feedbackBanner
+            secureProfileIssueBanner
             notificationPermissionBanner
             if store.outgoingCount > 0 {
                 HStack {
@@ -298,6 +306,9 @@ struct MacLiveRootView: View {
         }
         .focusedSceneValue(\.macWorkspace, workspaceActions)
         .task {
+            // Secure (WSS) profiles live in their own file, read before any of them is dialed
+            // and never written through the legacy store (#1641).
+            store.reconcileSecureProfiles(from: .shared)
             restoreColumnLayout()
             reconcileNavigation()
             await notificationPermission.refresh()
@@ -345,7 +356,11 @@ struct MacLiveRootView: View {
             MachineConfigurationStore.shared.saveProfiles(profiles)
             relayNotifications.reconcileEndpoints()
         }
+        .onChange(of: store.secureProfileRecords) { _, _ in
+            _ = store.persistSecureProfiles()
+        }
         .onChange(of: store.machines.map(\.status)) { _, _ in store.warmActiveTranscripts() }
+        .onChange(of: store.transcriptRouteGenerations) { _, _ in store.warmActiveTranscripts() }
         .onChange(of: navigationSnapshot, initial: true) { _, _ in
             store.warmActiveTranscripts()
             reconcileNavigation()
@@ -353,11 +368,21 @@ struct MacLiveRootView: View {
             pruneDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await notificationPermission.refresh() } }
-            else { flushDrafts() }
+            if phase == .active {
+                store.reconcileSecureProfiles(from: .shared)
+                Task { await notificationPermission.refresh() }
+            } else if phase == .background {
+                store.retireImageAttachmentsForLifecycle()
+                _ = store.persistSecureProfiles()
+                flushDrafts()
+            } else {
+                flushDrafts()
+            }
         }
         // Command-Q may end the process without scenePhase leaving active.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            store.retireImageAttachmentsForLifecycle()
+            _ = store.persistSecureProfiles()
             flushDrafts()
         }
         .onChange(of: notificationRouter.destination, initial: true) { _, destination in
@@ -413,8 +438,12 @@ struct MacLiveRootView: View {
             )
         }
         .sheet(isPresented: $showingAddMachine) {
-            MacAddMachineSheet(pairingAttempts: store.pairingAttempts,
-                publicIdentity: store.publicIdentity, onCancelPairing: store.cancelPairing) { request in
+            MacAddMachineSheet(
+                pairingAttempts: store.pairingAttempts,
+                publicIdentity: store.publicIdentity,
+                onCancelPairing: store.cancelPairing,
+                secureAddressConflict: secureAddressConflict
+            ) { request in
                 switch request {
                 case .pairing(let payload, let label):
                     let id = store.beginPairing(payload, label: label)
@@ -422,8 +451,10 @@ struct MacLiveRootView: View {
                     return id
                 case .endpoint(let endpoint):
                     relayNotifications.machineWillChange(endpoint)
+                    if endpoint.secure { store.reconcileSecureProfiles(from: .shared) }
                     store.addMachine(endpoint)
                     MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+                    _ = store.persistSecureProfiles()
                     return nil
                 }
             }
@@ -485,6 +516,7 @@ struct MacLiveRootView: View {
                 if store.removeMachine(machine.endpoint) { relayNotifications.didForget(machine.endpoint) }
                 relayNotifications.reconcileEndpoints()
                 MachineConfigurationStore.shared.saveProfiles(store.persistableProfiles)
+                _ = store.persistSecureProfiles()
                 pendingMachineRemoval = nil
                 reconcileNavigation()
             }
@@ -492,6 +524,160 @@ struct MacLiveRootView: View {
         } message: {
             Text("Remi will forget this endpoint and its cached conversations on this Mac. Sessions on the machine keep running.")
         }
+    }
+
+    @ViewBuilder private var secureProfileIssueBanner: some View {
+        if let issue = store.secureProfileIssue {
+            HStack(spacing: RemiTheme.Spacing.s) {
+                Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
+                    .font(.footnote)
+                Spacer(minLength: RemiTheme.Spacing.s)
+                if store.secureProfileRecoveryAvailable {
+                    Button("Remove saved secure connections", role: .destructive) {
+                        confirmingSecureSetAside = true
+                    }
+                    .font(.footnote)
+                }
+            }
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            .padding(.vertical, RemiTheme.Spacing.xs)
+            .background(.bar)
+            .confirmationDialog(
+                "Remove saved secure connections?",
+                isPresented: $confirmingSecureSetAside,
+                titleVisibility: .visible
+            ) {
+                Button("Remove saved secure connections", role: .destructive) {
+                    _ = store.setAsideUnreadableSecureProfiles(from: .shared)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The unreadable file is moved aside, unchanged, inside Remi's app data. Remi starts with no secure connections; add those machines again. Plain connections are not affected.")
+            }
+        }
+    }
+
+    /// Read after the secure file is reconciled, so an entry saved elsewhere counts too (#1641).
+    private func secureAddressConflict(_ endpoint: MachineEndpoint) -> String? {
+        store.reconcileSecureProfiles(from: .shared)
+        return store.secureAddressConflict(endpoint)
+    }
+
+    private var displayedSessionGuard: RemiMacDisplayedSessionGuard {
+        RemiMacDisplayedSessionGuard(
+            showingBoard: showingBoard,
+            showingInbox: showingInbox,
+            selectedMachineID: selectedMachine?.id,
+            selectedSessionID: selectedSessionID
+        )
+    }
+
+    private func isDisplayedSession(machineID: String, sessionID: String) -> Bool {
+        displayedSessionGuard.isDisplayed(machineID: machineID, sessionID: sessionID)
+    }
+
+    /// Machine- and route-qualified terminal pane bridge for the displayed session (#1641).
+    private func sessionPanes(for session: RemiSessionSummary) -> MacSessionPanes {
+        let machineID = session.machineID
+        let sessionID = session.id
+        let routeGeneration = store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
+        let route = RemiSessionPaneRoute(
+            machineID: machineID,
+            sessionID: sessionID,
+            routeGeneration: routeGeneration
+        )
+        let inputs = store.paneAvailabilityInputs(machineID: machineID, sessionID: sessionID)
+        return MacSessionPanes(
+            route: route,
+            availability: RemiPaneAvailability(
+                ack: inputs.ack,
+                isConnected: inputs.isConnected,
+                terminalBlock: inputs.terminalBlock,
+                filesBlock: inputs.filesBlock
+            ),
+            terminal: store.terminalView(machineID: machineID, sessionID: sessionID),
+            openTerminal: {
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
+                    return .blocked("This session is no longer active.")
+                }
+                return store.openTerminal(machineID: machineID, sessionID: sessionID)
+            },
+            leaveTerminalForRoute: { leavingRoute in
+                store.leaveTerminal(machineID: leavingRoute.machineID, sessionID: leavingRoute.sessionID)
+            },
+            tick: { store.tickPanes() }
+        )
+    }
+
+    /// Machine- and session-qualified direct Claude image attachment bridge (#1313, #1641).
+    private func sessionImageAttachment(for session: RemiSessionSummary) -> MacSessionImageAttachment {
+        let machineID = session.machineID
+        let sessionID = session.id
+        let route = RemiSessionPaneRoute(
+            machineID: machineID,
+            sessionID: sessionID,
+            routeGeneration: store.transcriptRouteGeneration(machineID: machineID, sessionID: sessionID)
+        )
+        return MacSessionImageAttachment(
+            route: route,
+            state: store.imageAttachment(machineID: machineID, sessionID: sessionID),
+            unavailableReason: store.imageAttachmentBlock(machineID: machineID, sessionID: sessionID),
+            canSendImageOnly: store.canSendImageOnlyDraft(machineID: machineID, sessionID: sessionID),
+            isDisplayed: { targetMachineID, targetSessionID in
+                isDisplayedSession(machineID: targetMachineID, sessionID: targetSessionID)
+            },
+            onBeginSelection: {
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
+                    return .blocked("This session is no longer active.")
+                }
+                return store.beginImageSelection(machineID: machineID, sessionID: sessionID)
+            },
+            onRegisterProviderTask: { token, task in
+                store.registerImageProviderTask(task, for: token)
+            },
+            onReleaseSelection: { token in
+                store.releaseImageAdmission(token)
+            },
+            onStageWithToken: { token, data, type in
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else {
+                    store.releaseImageAdmission(token)
+                    return
+                }
+                await store.stageImage(admissionToken: token, data: data, sourceContentType: type)
+            },
+            imagePhaseForRoute: { targetRoute in
+                store.imageAttachment(machineID: targetRoute.machineID, sessionID: targetRoute.sessionID).phase
+            },
+            onRetireInFlightStaging: { departingRoute in
+                Task { @MainActor in
+                    let phase = store.imageAttachment(
+                        machineID: departingRoute.machineID,
+                        sessionID: departingRoute.sessionID
+                    ).phase
+                    guard RemiMacPaneSessionCoordinator.shouldRetireInFlightStaging(phase: phase) else { return }
+                    await store.cancelImageAttachment(
+                        machineID: departingRoute.machineID,
+                        sessionID: departingRoute.sessionID
+                    )
+                }
+            },
+            onCancel: {
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else { return }
+                await store.cancelImageAttachment(machineID: machineID, sessionID: sessionID)
+            },
+            onAddToDraft: {
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else { return }
+                await store.addStagedImageToDraft(machineID: machineID, sessionID: sessionID)
+            },
+            onClearStatus: { confirmed in
+                guard isDisplayedSession(machineID: machineID, sessionID: sessionID) else { return }
+                await store.dismissImageAttachment(
+                    machineID: machineID,
+                    sessionID: sessionID,
+                    confirmedPossibleReference: confirmed
+                )
+            }
+        )
     }
 
     @ViewBuilder private var notificationPermissionBanner: some View {
@@ -553,7 +739,8 @@ struct MacLiveRootView: View {
             onSubmit: { submitFromInbox(machineID: $0, sessionID: $1, questionID: $2, selections: $3) },
             onCancel: { cancelFromInbox(machineID: $0, sessionID: $1, questionID: $2) },
             onOpen: openFromBoard,
-            onSend: sendFromBoard
+            onSend: sendFromBoard,
+            onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")
         .toolbar {
@@ -817,7 +1004,8 @@ struct MacLiveRootView: View {
             name: machine.displayName,
             address: machine.endpoint.displayAddress,
             reachability: reachability(machine.status),
-            transport: machine.endpoint.relayPin != nil ? .relay
+            transport: machine.isSecureProfile ? .secure
+                : machine.endpoint.relayPin != nil ? .relay
                 : isLoopback(machine.endpoint.host) ? .local : .direct,
             sessionCount: machine.activeSessions.count,
             openQuestionCount: machine.questions.count
@@ -1064,7 +1252,10 @@ struct MacLiveRootView: View {
                     sessionID: session.sessionId
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
-                        machineID: machine.id, sessionID: session.sessionId))
+                        machineID: machine.id, sessionID: session.sessionId)),
+                    acceptsTypedChat: session.acceptsChat,
+                    subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
+                    subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )
         }
     }
@@ -1197,22 +1388,15 @@ struct MacLiveRootView: View {
         return confirmed + pendingEntries(machineID: session.machineID, sessionID: session.id)
     }
 
+    /// The shared display model (M2 sender attribution included), the same one the iPhone uses.
     private func transcriptEntry(_ message: TranscriptContentMessage) -> RemiTranscriptEntry? {
-        let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !content.isEmpty {
-            return message.role == "user"
-                ? .user(id: message.entryUuid, text: content)
-                : .agent(id: message.entryUuid, text: content)
-        }
-        guard let tool = message.contentBlocks?.first(where: {
-            $0.type == "tool_use" || $0.type == "tool_result"
-        }) else { return nil }
-        let summary = tool.toolInput ?? tool.toolOutput ?? ""
-        return .tool(
-            id: message.entryUuid,
-            name: tool.toolName ?? "Tool",
-            summary: String(summary.prefix(240))
-        )
+        RemiTranscriptEntry(transcript: message)
+    }
+
+    /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
+    /// lost or uncertain outcome reads the state again and never retries.
+    private func requestSubagentControl(_ session: RemiSessionSummary, _ action: SubagentControlAction) {
+        Task { await store.requestSubagentControl(machineID: session.machineID, sessionID: session.id, action: action) }
     }
 
     private func answerPath(_ value: QuestionAnswerPath?) -> RemiAnswerPath? {
@@ -1930,7 +2114,7 @@ private struct MacMachineConnectionState: View {
                     title: "Machine unavailable",
                     detail: reason ?? "Remi could not connect to \(machine.displayName).",
                     endpoint: machine.endpoint.displayAddress,
-                    onRetry: onRetryConnection
+                    onRetry: machine.allowsConnectionRetry ? onRetryConnection : nil
                 )
             } else {
                 ContentUnavailableView(
@@ -1945,7 +2129,7 @@ private struct MacMachineConnectionState: View {
                     title: "Machine offline",
                     detail: "Remi is not connected to \(machine.displayName).",
                     endpoint: machine.endpoint.displayAddress,
-                    onRetry: onRetryConnection
+                    onRetry: machine.allowsConnectionRetry ? onRetryConnection : nil
                 )
             } else {
                 ContentUnavailableView(
@@ -2109,7 +2293,7 @@ private struct MacConnectionUnavailableState: View {
     let title: LocalizedStringKey
     let detail: String
     let endpoint: String
-    let onRetry: () -> Void
+    let onRetry: (() -> Void)?
 
     var body: some View {
         ContentUnavailableView {
@@ -2122,8 +2306,10 @@ private struct MacConnectionUnavailableState: View {
                     .textSelection(.enabled)
             }
         } actions: {
-            Button("Retry connection", systemImage: "arrow.clockwise", action: onRetry)
-                .buttonStyle(.borderedProminent)
+            if let onRetry {
+                Button("Retry connection", systemImage: "arrow.clockwise", action: onRetry)
+                    .buttonStyle(.borderedProminent)
+            }
         }
     }
 }
@@ -2136,6 +2322,9 @@ private struct MacAddMachineSheet: View {
     let pairingAttempts: [PairingAttemptState]
     let publicIdentity: PublicClientIdentity?
     let onCancelPairing: (UUID) -> Void
+    /// The refusal for a secure address that is already saved, checked before submitting so the
+    /// sheet stays open and shows it (#1641).
+    let secureAddressConflict: (MachineEndpoint) -> String?
     @State private var attemptID: UUID?
 
     init(
@@ -2143,6 +2332,7 @@ private struct MacAddMachineSheet: View {
         pairingAttempts: [PairingAttemptState] = [],
         publicIdentity: PublicClientIdentity? = nil,
         onCancelPairing: @escaping (UUID) -> Void = { _ in },
+        secureAddressConflict: @escaping (MachineEndpoint) -> String? = { _ in nil },
         onAdd: @escaping (AddMachineRequest) -> UUID?
     ) {
         _draft = State(initialValue: draft)
@@ -2150,6 +2340,7 @@ private struct MacAddMachineSheet: View {
         self.pairingAttempts = pairingAttempts
         self.publicIdentity = publicIdentity
         self.onCancelPairing = onCancelPairing
+        self.secureAddressConflict = secureAddressConflict
     }
 
     var body: some View {
@@ -2202,10 +2393,34 @@ private struct MacAddMachineSheet: View {
                                 .foregroundStyle(.red)
                         }
                     } else {
-                        TextField("Host or IP address", text: $draft.host)
-                        TextField("Port", value: $draft.port, format: .number)
+                        TextField(
+                            draft.secureTransport ? "Certificate hostname or IP address" : "Host or IP address",
+                            text: $draft.host
+                        )
+                        TextField("Port", value: $draft.port, format: .number.grouping(.never))
                             .onSubmit(addMachine)
-                        if let issue = draft.submissionIssue ?? draft.validationIssue {
+                        Toggle(isOn: $draft.secureTransport) {
+                            Label(
+                                "Secure connection (WSS)",
+                                systemImage: draft.secureTransport ? "lock.fill" : "lock.open"
+                            )
+                        }
+                        .accessibilityHint("Saves a separate secure machine entry that uses only wss:// with normal certificate checks")
+                        if draft.secureTransport {
+                            Text("For a machine with Remi's TLS listener. Enter the exact name on its certificate, such as its Tailscale MagicDNS name. The certificate must be trusted by this Mac; Remi does not pin it and never falls back to an unencrypted route. This is saved as a separate machine entry.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if draft.secureHostRejected {
+                            Label("Enter an IP address or DNS name that matches the machine's certificate.", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        } else if draft.secureLoopbackRejected {
+                            Label(AddMachineDraft.secureLoopbackMessage, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        } else if let refusal = draft.secureRefusal {
+                            Label(refusal, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        } else if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
                         }
@@ -2224,7 +2439,10 @@ private struct MacAddMachineSheet: View {
                         if !attempt.phase.isTerminal { Button("Cancel pairing") { onCancelPairing(attemptID) } }
                     }
                     LabeledContent("Connection", value: draft.connectionSummary)
-                    MacMachineAccessNotice(relayMode: draft.mode == .relay)
+                    MacMachineAccessNotice(
+                        relayMode: draft.mode == .relay,
+                        secureDirect: draft.mode == .direct && draft.secureTransport
+                    )
                 } header: {
                     Label("System access", systemImage: "lock.shield")
                 }
@@ -2271,6 +2489,10 @@ private struct MacAddMachineSheet: View {
 
     private func addMachine() {
         guard let request = draft.makeRequest(proposedLabel: Host.current().localizedName ?? "Mac", fallbackLabel: "Mac") else { return }
+        if case .endpoint(let endpoint) = request, endpoint.secure, let refusal = secureAddressConflict(endpoint) {
+            draft.refuseSecureEndpoint(refusal)
+            return
+        }
         attemptID = onAdd(request)
         if attemptID == nil { dismiss() }
     }
@@ -2312,16 +2534,26 @@ private struct MacAddMachineHeader: View {
 
 private struct MacMachineAccessNotice: View {
     let relayMode: Bool
+    var secureDirect = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
-            if !relayMode {
+            if !relayMode && !secureDirect {
                 Label {
-                    Text("Direct connections are not encrypted by Remi. Use loopback, an SSH tunnel, or a trusted VPN.")
+                    Text("Direct connections are not encrypted by Remi. Use loopback, an SSH tunnel, or a trusted VPN, or enable Secure connection (WSS) for a TLS host.")
                         .foregroundStyle(.secondary)
                 } icon: {
                     Image(systemName: "exclamationmark.shield")
                         .foregroundStyle(.orange)
+                }
+                .font(.footnote.weight(.medium))
+            } else if secureDirect {
+                Label {
+                    Text("Uses wss:// with normal macOS certificate checks and never falls back to plain ws://.")
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "lock.shield")
+                        .foregroundStyle(.secondary)
                 }
                 .font(.footnote.weight(.medium))
             }

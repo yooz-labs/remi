@@ -44,25 +44,131 @@ final class ImageInstallationKeyStore {
         self.operations = operations
     }
 
+    struct KeychainConfiguration: Sendable, Equatable {
+        let service: String
+        let account: String
+        let accessGroup: String
+    }
+
+    /// Resolves the app-only signed default Keychain access group (matching `<AppIdentifierPrefix><bundleID>`,
+    /// distinct from the shared secure-push extension group and any other shared group) or N2's Mac Debug
+    /// fixture image-recovery namespace (#1313).
+    static func resolvedConfiguration(
+        bundle: Bundle = .main,
+        signedAppIdentifier: String? = currentSignedAppIdentifier(),
+        entitledAccessGroups: [String]? = currentEntitledAccessGroups()
+    ) throws -> KeychainConfiguration {
+        #if os(macOS) && DEBUG
+        if let fixture = try NativeFixtureKeychainScope.selected() {
+            guard !fixture.image.accessGroup.isEmpty,
+                  !WireGuards.same(fixture.image.accessGroup, fixture.push.accessGroup),
+                  !fixture.image.accessGroup.hasSuffix(".secure-push") else {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+            return KeychainConfiguration(
+                service: fixture.image.service,
+                account: fixture.image.account,
+                accessGroup: fixture.image.accessGroup)
+        }
+        #endif
+        let group: String
+        do {
+            group = try RemiPushStore.configuredAccessGroup("RemiIdentityAccessGroup", bundle: bundle)
+        } catch {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        if let pushGroup = try? RemiPushStore.configuredAccessGroup("RemiPushAccessGroup", bundle: bundle),
+           WireGuards.same(group, pushGroup) {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        guard !group.hasSuffix(".secure-push") else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        // Reject any plist-supplied group that does not match this app's own `<TeamPrefix>.<bundleIdentifier>`.
+        guard let bundleID = bundle.bundleIdentifier, !bundleID.isEmpty,
+              let dotIndex = group.firstIndex(of: ".") else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        let suffix = String(group[group.index(after: dotIndex)...])
+        guard WireGuards.same(suffix, bundleID) else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+        if let signedAppIdentifier {
+            guard !signedAppIdentifier.isEmpty, WireGuards.same(group, signedAppIdentifier) else {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+        } else {
+            #if os(macOS)
+            if bundle.bundleURL.pathExtension == "app" {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+            #endif
+        }
+        if let entitledAccessGroups {
+            guard let defaultGroup = entitledAccessGroups.first,
+                  WireGuards.same(group, defaultGroup) else {
+                throw Failure.unavailable(errSecMissingEntitlement)
+            }
+        }
+        return KeychainConfiguration(service: defaultService, account: defaultAccount, accessGroup: group)
+    }
+
+    static func currentSignedAppIdentifier() -> String? {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
+        for key in ["com.apple.application-identifier", "application-identifier"] {
+            if let value = SecTaskCopyValueForEntitlement(task, key as CFString, nil) as? String,
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    static func currentEntitledAccessGroups() -> [String]? {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
+        return SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil) as? [String]
+        #else
+        return nil
+        #endif
+    }
+
+    static func validateAccessGroup(_ accessGroup: String) throws {
+        guard !accessGroup.isEmpty, !accessGroup.hasSuffix(".secure-push") else {
+            throw Failure.unavailable(errSecMissingEntitlement)
+        }
+    }
+
     /// A locked or unavailable Keychain is not an absent key and never triggers creation.
+    /// Verifies the returned item's access group and `WhenUnlockedThisDeviceOnly` accessibility
+    /// before accepting any existing witness.
     func load() throws -> Record? {
+        try Self.validateAccessGroup(accessGroup)
         // One shared non-interactive context for every native Keychain read (#1768).
-        let request = NativeKeychainReadContext.readQuery(query)
+        var request = NativeKeychainReadContext.readQuery(query)
+        request[kSecReturnAttributes as String] = true
         var result: CFTypeRef?
         let status = operations.copyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw Failure.unavailable(status) }
-        guard let data = result as? Data else { throw Failure.malformed }
+        guard let attributes = result as? [String: Any],
+              let data = attributes[kSecValueData as String] as? Data,
+              let returnedGroup = attributes[kSecAttrAccessGroup as String] as? String,
+              let returnedAccessible = attributes[kSecAttrAccessible as String] as? String,
+              WireGuards.same(returnedGroup, accessGroup),
+              WireGuards.same(returnedAccessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+        else { throw Failure.malformed }
         return try Self.decode(data)
     }
 
     /// The lease and an actual bounded empty-root inventory establish the precondition;
     /// a caller-provided freshness flag cannot authorize key creation.
     func beginPending() throws -> Record {
-        #if os(iOS)
-        // iOS storage cannot be initialized until complete protection and lifecycle are proven.
-        throw Failure.unavailable(errSecNotAvailable)
-        #else
+        try Self.validateAccessGroup(accessGroup)
         return try lease.withVerifiedDirectory { directory in
             try Self.requireEmptyRoot(directory)
             guard try load() == nil else { throw Failure.alreadyExists }
@@ -75,9 +181,9 @@ final class ImageInstallationKeyStore {
             let status = operations.add(item as CFDictionary, nil)
             if status == errSecDuplicateItem { throw Failure.alreadyExists }
             guard status == errSecSuccess else { throw Failure.unavailable(status) }
+            guard try load() == record else { throw Failure.malformed }
             return record
         }
-        #endif
     }
 
     private var query: [String: Any] {
@@ -273,29 +379,32 @@ final class ImageInstallationOwner {
 
     let journal: ImageRecoveryJournal
     let snapshots: ImageSnapshotOwner
+    private let secret: Data
 
-    private init(journal: ImageRecoveryJournal, snapshots: ImageSnapshotOwner) {
+    private init(secret: Data, journal: ImageRecoveryJournal, snapshots: ImageSnapshotOwner) {
+        self.secret = secret
         self.journal = journal
         self.snapshots = snapshots
     }
 
     static func open(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore) throws -> ImageInstallationOwner {
-        #if os(iOS)
-        throw Failure.protectionUnavailable
-        #else
         guard keys.holds(lease) else { throw Failure.recoveryRequired }
         let claim = try lease.claimOwner()
         return try lease.withVerifiedDirectory { directory in
+            #if os(iOS)
+            do { try ImageFileProtection.prepareRoot(lease: lease) }
+            catch { throw Failure.protectionUnavailable }
+            #endif
             var key = try keys.load() ?? keys.beginPending()
             if key.phase == .pending {
                 try inventory(directory: directory, expected: nil, pending: true)
                 if try exists(directory, name: markerName) {
-                    try verifyMarker(directory, installation: key.installation)
+                    try verifyMarker(lease: lease, directory: directory, installation: key.installation)
                 } else {
-                    try createMarker(directory, installation: key.installation)
+                    try createMarker(lease: lease, directory: directory, installation: key.installation)
                 }
             } else {
-                try verifyMarker(directory, installation: key.installation)
+                try verifyMarker(lease: lease, directory: directory, installation: key.installation)
             }
             let disk = ImageJournalDisk(lease: lease, secret: key.secret)
             if try !exists(directory, name: journalName) {
@@ -310,7 +419,7 @@ final class ImageInstallationOwner {
                     throw Failure.recoveryRequired
                 }
                 try inventory(directory: directory, expected: nil, pending: true)
-                try verifyMarker(directory, installation: key.installation)
+                try verifyMarker(lease: lease, directory: directory, installation: key.installation)
                 key = try keys.promotePending(key, journal: bytes)
             } else {
                 let expected = restored.ledger.localSnapshotID.flatMap { id in
@@ -321,9 +430,58 @@ final class ImageInstallationOwner {
             guard key.phase == .ready else { throw Failure.recoveryRequired }
             let witness = ImageJournalRevision(keys: keys, record: key)
             let journal = try ImageRecoveryJournal(disk: disk, secret: key.secret, claim: claim, witness: witness)
-            return ImageInstallationOwner(journal: journal, snapshots: ImageSnapshotOwner(lease: lease, journal: journal))
+            return ImageInstallationOwner(secret: key.secret,
+                                          journal: journal, snapshots: ImageSnapshotOwner(lease: lease, journal: journal))
         }
-        #endif
+    }
+
+    /// Computes a privacy-preserving recovery fingerprint without exposing the installation secret.
+    func fingerprint(machineKey: Data, sessionID: String, binding: AttachedBinding, imageDigest: Data) throws -> ImageRecoveryFingerprint {
+        try ImageRecoveryFingerprint.make(secret: secret, machineKey: machineKey,
+                                          sessionID: sessionID, binding: binding, imageDigest: imageDigest)
+    }
+
+    /// Checks whether a stored recovery fingerprint belongs to this session scope without exposing the secret.
+    func matchesScope(_ fingerprint: ImageRecoveryFingerprint, machineKey: Data, sessionID: String, binding: AttachedBinding) -> Bool {
+        fingerprint.matchesScope(secret: secret, machineKey: machineKey, sessionID: sessionID, binding: binding)
+    }
+
+    /// Applies an explicit ledger compaction or remote-cancellation receipt while no owner holds
+    /// the lease claim, preserving two-phase Keychain witness authentication and iOS protection.
+    static func compactNoInsertion(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore,
+                                   recordID: UUID, confirmed: Bool) throws {
+        try performMaintenance(lease: lease, keys: keys) { try $0.compactNoInsertion(recordID, confirmed: confirmed) }
+    }
+
+    static func confirmRemoteCancellation(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore,
+                                          recordID: UUID) throws {
+        try performMaintenance(lease: lease, keys: keys) { try $0.confirmRemoteCancellation(recordID) }
+    }
+
+    static func compactConfirmedInsertion(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore,
+                                          recordID: UUID, confirmed: Bool) throws {
+        try performMaintenance(lease: lease, keys: keys) { try $0.compactConfirmedInsertion(recordID, confirmed: confirmed) }
+    }
+
+    private static func performMaintenance(lease: ImageDirectoryLease, keys: ImageInstallationKeyStore,
+                                           _ mutate: (inout ImageRecoveryLedger) throws -> Void) throws {
+        guard keys.holds(lease) else { throw Failure.recoveryRequired }
+        let claim = try lease.claimOwner()
+        defer { _ = claim }
+        try lease.withVerifiedDirectory { directory in
+            guard let key = try keys.load(), key.phase == .ready else { throw Failure.recoveryRequired }
+            try verifyMarker(lease: lease, directory: directory, installation: key.installation)
+            let disk = ImageJournalDisk(lease: lease, secret: key.secret)
+            let witness = ImageJournalRevision(keys: keys, record: key)
+            let current = try disk.load()
+            try witness.reconcile(current)
+            var candidate = try ImageRecoveryLedger.restoreJournal(current, secret: key.secret).ledger
+            try mutate(&candidate)
+            let next = try candidate.encodeJournal(secret: key.secret)
+            try witness.prepare(from: current, to: next)
+            try disk.replace(expected: current, with: next)
+            try witness.commit(next)
+        }
     }
 
     private static let markerName = ".image-installation"
@@ -340,10 +498,18 @@ final class ImageInstallationOwner {
         return false
     }
 
-    private static func createMarker(_ directory: Int32, installation: String) throws {
+    private static func createMarker(lease: ImageDirectoryLease, directory: Int32, installation: String) throws {
         let fd = openat(directory, markerName, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw Failure.recoveryRequired }
         defer { close(fd) }
+        #if os(iOS)
+        do { try ImageFileProtection.apply(lease: lease, directory: directory, name: markerName, descriptor: fd) }
+        catch {
+            _ = unlinkat(directory, markerName, 0)
+            _ = fsync(directory)
+            throw Failure.protectionUnavailable
+        }
+        #endif
         let bytes = marker(installation)
         try bytes.withUnsafeBytes { buffer in
             guard let base = buffer.baseAddress else { throw Failure.recoveryRequired }
@@ -360,12 +526,20 @@ final class ImageInstallationOwner {
               sameEntry(directory, name: markerName, info: info), fsync(directory) == 0 else {
             throw Failure.recoveryRequired
         }
+        #if os(iOS)
+        do { try ImageFileProtection.verify(lease: lease, directory: directory, name: markerName, descriptor: fd) }
+        catch { throw Failure.protectionUnavailable }
+        #endif
     }
 
-    private static func verifyMarker(_ directory: Int32, installation: String) throws {
+    private static func verifyMarker(lease: ImageDirectoryLease, directory: Int32, installation: String) throws {
         let fd = openat(directory, markerName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { throw Failure.recoveryRequired }
         defer { close(fd) }
+        #if os(iOS)
+        do { try ImageFileProtection.verify(lease: lease, directory: directory, name: markerName, descriptor: fd) }
+        catch { throw Failure.protectionUnavailable }
+        #endif
         let expected = marker(installation)
         var info = stat()
         guard fstat(fd, &info) == 0, validFile(info), info.st_size == expected.count,

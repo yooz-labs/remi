@@ -7,11 +7,11 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority.ts';
-import type { HarnessSession } from '../harness/types.ts';
+import type { RegisteredHarnessSession, SessionRuntime } from '../harness/types.ts';
 import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { PTYSession } from '../pty/pty-session.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
-import type { SessionRegistry } from '../session/session-registry.ts';
+import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import {
   type BrowserLinkProducerContext,
@@ -36,7 +36,9 @@ interface RecordState {
   consumerEnded: boolean;
   externalClosing: boolean;
   pty: PTYSession | null;
-  session: HarnessSession | null;
+  session: RegisteredHarnessSession | null;
+  /** The registered runtime the producer went ready against (A3a review), compared by reference. */
+  runtime: SessionRuntime | null;
   cleanup: Promise<void> | null;
 }
 export interface BrowserLinkLaunch {
@@ -148,8 +150,29 @@ export class BrowserLinkSessionHost {
     connection.close('Browser link session startup failed');
     return false;
   }
+  /**
+   * The producer's readiness, only while the registry still holds the exact launch it went ready
+   * against (A3a review): its captured runtime and its leased terminal. Checked at every read, so
+   * a fresh lease never pairs this producer with a replacement runtime. No side effects: the
+   * service reads this inside its own grant lock.
+   */
   contextFor(id: UUID): BrowserLinkProducerContext | null {
-    return this.records.get(id)?.ready ?? null;
+    const record = this.records.get(id);
+    if (!record?.ready || record.runtime === null) return null;
+    const session = this.launchOf(record);
+    return session?.runtime === record.runtime ? record.ready : null;
+  }
+  /**
+   * The registered session while it holds this producer's launch: the leased PTY as its terminal
+   * and, once known, the launch's runtime (the harness session's from `bindSession`, else the one
+   * captured when the producer went ready).
+   */
+  private launchOf(record: RecordState): ManagedSession | undefined {
+    const session = this.host.sessions.getSession(record.id);
+    if (session === undefined || record.pty === null || session.terminal !== record.pty) return;
+    const expected = record.session?.runtime ?? record.runtime;
+    if (expected !== null && session.runtime !== expected) return;
+    return session;
   }
   private clear(record: RecordState): void {
     record.ready = null;
@@ -210,6 +233,7 @@ export class BrowserLinkSessionHost {
       externalClosing: false,
       pty: null,
       session: null,
+      runtime: null,
       cleanup: null,
     };
     this.records.set(id, record); // Owned before the first awaited producer operation.
@@ -247,14 +271,17 @@ export class BrowserLinkSessionHost {
       started: () => {
         this.check(record);
         if (record.invalidated) throw new Error(FAILURE);
-        const session = this.host.sessions.getSession(id);
-        if (!record.pty?.isRunning || session?.pty !== record.pty) throw new Error(FAILURE);
+        // The registered session must hold the producer's launch: the very PTY leased to it as
+        // its terminal, and the harness session's runtime (A3a). That runtime is captured here.
+        const session = this.launchOf(record);
+        if (!record.pty?.isRunning || session === undefined) throw new Error(FAILURE);
         const current = this.host.bindings.getIdentity(id);
         if (
           current?.harness !== 'claude' ||
           current.harnessSessionId !== record.context.binding.harnessSessionId
         )
           throw new Error(FAILURE);
+        record.runtime = session.runtime;
         record.ready = record.context;
         this.host.onReady?.(id);
       },
@@ -282,11 +309,12 @@ export class BrowserLinkSessionHost {
       },
     };
   }
-  bindSession(id: UUID, session: HarnessSession): void {
+  bindSession(id: UUID, session: RegisteredHarnessSession): void {
     const record = this.records.get(id);
     if (!record) return;
     this.check(record);
-    if (record.pty !== session.pty) throw new Error(FAILURE);
+    if (record.pty !== session.terminal || (record.runtime ?? session.runtime) !== session.runtime)
+      throw new Error(FAILURE);
     record.session = session;
   }
   beforeBindingWrite(id: UUID): void {
@@ -306,9 +334,9 @@ export class BrowserLinkSessionHost {
     this.clear(record);
     try {
       this.check(record);
-      const session = this.host.sessions.getSession(id);
+      const session = this.launchOf(record);
       const binding = this.host.bindings.getIdentity(id);
-      const running = !!record.pty?.isRunning && session?.pty === record.pty;
+      const running = !!record.pty?.isRunning && session !== undefined;
       const prestartAdoption =
         !record.startEntered && expected === record.context.binding.harnessSessionId;
       if (
@@ -326,6 +354,7 @@ export class BrowserLinkSessionHost {
       record.producer.rotate(context);
       record.context = context;
       record.invalidated = false;
+      if (running) record.runtime = session.runtime;
       record.ready = running ? context : null;
       if (running) this.host.onReady?.(id);
     } catch {

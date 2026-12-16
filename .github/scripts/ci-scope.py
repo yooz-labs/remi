@@ -17,7 +17,10 @@ BUILD_SCRIPTS = {
     "build:linux-x64", "build:all",
 }
 PROOFS = ("scripts/tunnel-storage-proof/", "scripts/tunnel-decoder-proof/")
-NATIVE_SECURE_FIXTURE = "packages/native/RemiKit/Tests/Integration/secure-push-fixture.ts"
+NATIVE_FIXTURES = "packages/native/RemiKit/Tests/Integration/"
+NATIVE_FIXTURE_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".py")
+NATIVE_WORKFLOW = ".github/workflows/native-app.yml"
+BUN_TEST_NAME = re.compile(r"[._](test|spec)\.(?:[cm]?[jt]s|[jt]sx)$", re.IGNORECASE)
 WRAPPER_SUSPEND_INPUTS = (
     "packages/daemon/tests/cli/wrapper-suspend.test.ts",
     "packages/daemon/tests/cli/fixtures/wrapper-suspend-pty.py",
@@ -131,6 +134,7 @@ ISOLATED_TEST_RUNNERS = {
     "packages/daemon/tests/unset-remi-home.ts": "5183f291018ec6e71d63708c35edcaddc926eb09",
     "packages/signaling/tests/e2e/harness.ts": "df152a92fd95d8dcfd5176e79c3110aa7b500628",
     "packages/signaling/tests/e2e/test-entry.ts": "be546df77024a1e7e3a32023ac53e5175627f526",
+    "scripts/ci/run-bun-test-batches.ts": "afe69bbad121c75df738ca7d2bbfb80b7f6ea317",
     "tests/integration/relay-r7-portability.test.ts": "8a72829ad961a187d6af82d3976dd3cee8e9e2ef",
 }
 # The reviewed #1623 harness adds two execution inputs; historical harnesses do not import them.
@@ -142,6 +146,8 @@ WORKER_LISTENER_RUNNERS = {
 WORKER_LISTENER_RELAY = "7d7cc4af1333789734d022f097b47c61913f9a62"
 # The reviewed #1273 pin moves only that runner's BUN_VERSION from 1.3.11 to 1.4.2.
 BUN_142_RELAY = "915d257ee25f0b7d41f9d68a5eca114166386e0f"
+# #1900 changes relay cadence and pins both jobs to one selected commit.
+RELAY_SOAK_CADENCE = "12549b6d8833ad846f04179cc867a01683552702"
 # The reviewed #1823 preload also sets REMI_HUB_AUTOSTART=0; the historical pin stays for old trees.
 HUB_AUTOSTART_PRELOAD = "2edf45a04ad1ca51c17fe7d9d40bdf838921dc2b"
 # The reviewed #1818 test keeps the origin-policy comment at line 124; the historical pin stays.
@@ -1202,6 +1208,10 @@ def hook_test_references_reviewed(base, head):
 def isolated_test_runner_matches(path, expected_blob, entry):
     """Accept exact reviewed harness/listener, Node-setup, preload and test updates; retain historical pins."""
     return entry == ("100644", expected_blob) or (
+        path == "scripts/ci/run-bun-test-batches.ts" and
+        expected_blob == "afe69bbad121c75df738ca7d2bbfb80b7f6ea317" and
+        entry == ("100644", "7660a13989f02ed3e69ccafa683cad19d84845fa")
+    ) or (
         path == "packages/signaling/tests/e2e/harness.ts" and
         expected_blob == "df152a92fd95d8dcfd5176e79c3110aa7b500628" and
         entry in {("100644", "89cdbe0dc2eee5b924b692b3811ebe7b4c7f3cf1"),
@@ -1209,7 +1219,10 @@ def isolated_test_runner_matches(path, expected_blob, entry):
     ) or (
         path == ".github/workflows/relay-r7.yml" and
         expected_blob == "9fa98da60f588ba52b7af22f6e09db8003e60700" and
-        entry in {("100644", WORKER_LISTENER_RELAY), ("100644", BUN_142_RELAY)}
+        entry in {("100644", WORKER_LISTENER_RELAY), ("100644", BUN_142_RELAY),
+                  ("100644", RELAY_SOAK_CADENCE),
+                  # #1793 adds only the Relay Scope timeout to the cadence workflow.
+                  ("100644", "bef698d99e8ae32d14d7073ccfd3ac0a4123acd3")}
     ) or (
         path == "packages/daemon/tests/unset-remi-home.ts" and
         expected_blob == "5183f291018ec6e71d63708c35edcaddc926eb09" and
@@ -1266,6 +1279,13 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 pins.update(ISOLATED_TEST_HELPER_PINS.get(producer, {}))
                 pins.update({path: value[0] for path, value in ISOLATED_TEST_INPUTS.get(producer, {}).items()})
                 pins.update({path: value[0] for path, value in ISOLATED_TEST_FAMILIES.get(producer, {}).items()})
+            # This reviewed historical CI workflow predates the batch runner.
+            # Its absence is valid only alongside that exact workflow, not after deletion
+            # from a newer workflow that invokes it.
+            runner = "scripts/ci/run-bun-test-batches.ts"
+            if (runner not in tree and tree.get(".github/workflows/ci.yml") ==
+                    ("100644", "0e73aeb9b57b0645311076f5a7743bd4e149364f")):
+                del pins[runner]
             if any(not isolated_test_runner_matches(path, blob, tree.get(path)) for path, blob in pins.items()):
                 return False
             inventories[ref] = tree
@@ -1284,6 +1304,12 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 for node in nodes:
                     expected = [f"{ref}:{path}:{line}:{text}" for path, line, text in occurrences
                                 if Path(node).stem in text and path != node]
+                    runner = "scripts/ci/run-bun-test-batches.ts"
+                    if isolated_test_runner_matches(runner, ISOLATED_TEST_RUNNERS[runner], tree.get(runner)):
+                        runner_text = git("show", f"{ref}:{runner}").decode("utf-8", "strict")
+                        expected.extend(f"{ref}:{runner}:{line}:{text}"
+                                        for line, text in enumerate(runner_text.splitlines(), 1)
+                                        if Path(node).stem in text)
                     scan = subprocess.run(
                         ["git", "grep", "-n", "-F", "--no-textconv", "-e", Path(node).stem, ref, "--",
                          *surfaces, *roots, f":(exclude){node}",
@@ -2252,6 +2278,37 @@ def package_transport_unchanged(base, head):
     return transport_input(base) == transport_input(head)
 
 
+def native_fixtures_unconsumed(refs, changed):
+    if any(BUN_TEST_NAME.search(path) for path in changed):
+        return False
+    for ref in dict.fromkeys(refs):
+        entries = git("ls-tree", "-r", "-z", ref, "--", "packages/native").decode().split("\0")
+        patterns = set()
+        for entry in filter(None, entries):
+            info, path = entry.split("\t", 1)
+            if BUN_TEST_NAME.search(path) or (path in changed and not info.startswith("100644 blob ")):
+                return False
+            if path.startswith(NATIVE_FIXTURES) and path.endswith(NATIVE_FIXTURE_EXTENSIONS):
+                stem = Path(path).stem
+                if not re.fullmatch(r"[a-zA-Z0-9_.-]+", stem):
+                    return False
+                # Scan the fixture family because one member can load another.
+                # A longer name such as hub-relay-fixture is a separate file.
+                patterns.add(r"(^|[^[:alnum:]_.-])" + re.escape(stem) + r"([^[:alnum:]_-]|$)")
+        if not patterns:
+            continue
+        consumers = subprocess.run(
+            ["git", "grep", "-E", "-q", "--no-textconv",
+             *(item for pattern in sorted(patterns) for item in ("-e", pattern)), ref, "--", ".",
+             ":(exclude)packages/native", ":(exclude).context", ":(exclude).github/scripts/ci-scope.py",
+             ":(exclude).github/scripts/check-ci-scope.py", ":(exclude).github/ci-scope.md"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        if consumers.returncode != 1:
+            return False
+    return True
+
+
 def classify(base, head):
     if not all(re.fullmatch(r"[0-9a-f]{40}", ref or "") for ref in (base, head)):
         return all_gates("Missing or invalid PR commit IDs")
@@ -2308,6 +2365,11 @@ def classify(base, head):
                 return all_gates("Staging consumer, producer state or scan failure; running all gates")
         if accounting_paths and not accounting_dormant:
             return all_gates("Accounting relocation, consumer or scan failure; running all gates")
+        native_fixtures = {path for path in paths if path.startswith(NATIVE_FIXTURES) and
+                           path.endswith(NATIVE_FIXTURE_EXTENSIONS)}
+        if native_fixtures and (changed_statuses() is None or not native_fixtures_unconsumed(
+                (base, head, merge_base), native_fixtures)):
+            return all_gates("Native fixture reference or scan failure; running all gates")
         for path in paths:
             # Bun discovers tests even in documentation, metadata and standalone proof dirs.
             if path.startswith(("docs/", "npm/", *PROOFS)) and re.search(
@@ -2377,23 +2439,13 @@ def classify(base, head):
                 if path.endswith("package.json") or "tsconfig" in path or "bunfig" in path:
                     return all_gates("Web dependency or tool configuration changed")
             elif path.startswith("packages/native/"):
-                if path == NATIVE_SECURE_FIXTURE:
-                    # Only the Swift integration suite consumes this exact standalone helper.
-                    # A nonnative reference at either end removes the exemption, even if removed.
-                    consumers = subprocess.run(
-                        ["git", "grep", "-F", "-q", "-e", "secure-push-fixture", base, head, "--",
-                         "packages/daemon", "packages/shared", "packages/signaling", "packages/web",
-                         "packages/macos", "tests", "scripts", ".github/workflows", ".github/actions"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    )
-                    if consumers.returncode != 1:
-                        return all_gates("Native fixture reference or scan failure; running all gates")
-                    gates["lint"] = True
+                if path in native_fixtures:
+                    gates["lint"] |= path.endswith(LINT_EXTENSIONS)
                     continue
                 # Swift/Xcode acceptance is separate; JSON is still covered by root Biome.
                 if not path.endswith((".swift", ".plist", ".pbxproj", ".xcscheme", ".entitlements",
                                       ".xcworkspacedata", ".xcsettings", ".json", ".png", ".md",
-                                      ".resolved")):
+                                      ".resolved", ".xcprivacy", ".h", ".m")):
                     return all_gates("Unknown native input; running all gates")
                 gates["lint"] |= path.endswith(".json")
             elif path.startswith("packages/macos/"):
@@ -2410,9 +2462,9 @@ def classify(base, head):
                     return all_gates("Proof consumer found or scan unavailable; running all gates")
                 gates["lint"] |= path.endswith(LINT_EXTENSIONS)
             elif path in CI_TOOLS:
-                # These execute their actual classifier/YAML/actionlint controls in the scope job.
+                # These execute their actual classifier/YAML/actionlint controls in validation.
                 continue
-            elif path in {".github/workflows/ci.yml", ".github/workflows/relay-r7.yml"} or (
+            elif path in {".github/workflows/ci.yml", ".github/workflows/relay-r7.yml", NATIVE_WORKFLOW} or (
                     path in NON_RELAY_WORKFLOWS and path.endswith(".yml")):
                 try:
                     compare = runpy.run_path(str(Path(__file__).with_name("workflow-scope.py")))["changed_gates"]
@@ -2624,13 +2676,60 @@ def validation_needed(base=None, head=None):
         return full
 
 
+def is_duplicate_stable_bump():
+    if (os.environ.get("GITHUB_EVENT_NAME") != "push" or
+            os.environ.get("GITHUB_REF") != "refs/heads/main"):
+        return False
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        before, after = event["before"], event["after"]
+        if (event["ref"] != "refs/heads/main" or event["forced"] is not False or
+                not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (before, after)) or
+                after != os.environ["GITHUB_SHA"] or event["head_commit"]["id"] != after or
+                git("rev-parse", "HEAD").decode().strip() != after or
+                git("rev-list", "--parents", "-n", "1", after).decode().split() != [after, before]):
+            return False
+        author, email, committer, commit_email, message = git(
+            "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", after).decode().split("\0")
+        bot = "github-actions[bot]"
+        bump = re.fullmatch(r"chore: bump version to ([0-9]+\.[0-9]+\.[0-9]+)", message.rstrip("\n"))
+        if (not bump or event["head_commit"]["message"] != bump[0] or author != bot or committer != bot or
+                email != f"{bot}@users.noreply.github.com" or commit_email != email):
+            return False
+        package, cli = "package.json", "packages/daemon/src/cli.ts"
+        if (git("diff", "--no-ext-diff", "--no-renames", "--name-status", "-z",
+                before, after).split(b"\0") != [b"M", package.encode(), b"M", cli.encode(), b""] or
+                git("diff", "--no-ext-diff", "--no-renames", "--summary", before, after)):
+            return False
+        version = bump[1]
+        old_package = json.loads(git("show", f"{before}:{package}"))
+        new_package = json.loads(git("show", f"{after}:{package}"))
+        old_version = old_package["version"]
+        if (new_package["version"] != version or
+                not re.fullmatch(re.escape(version) + r"-dev\.[0-9]+", old_version)):
+            return False
+        old_package["version"] = version
+        old_cli = git("show", f"{before}:{cli}")
+        old_line = f"return '{old_version}'; // REMI_COMPILED_VERSION".encode()
+        new_line = f"return '{version}'; // REMI_COMPILED_VERSION".encode()
+        return (old_cli.count(old_line) == 2 and old_cli.replace(old_line, new_line) ==
+                git("show", f"{after}:{cli}") and
+                json.dumps(old_package, sort_keys=True, allow_nan=False) ==
+                json.dumps(new_package, sort_keys=True, allow_nan=False))
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--validation-needed", action="store_true")
+    parser.add_argument("--stable-bump", action="store_true")
     args = parser.parse_args()
-    if args.validation_needed:
+    if args.stable_bump:
+        result = {"stable_bump": is_duplicate_stable_bump()}
+    elif args.validation_needed:
         result = validation_needed(args.base, args.head)
     elif args.base is not None or args.head is not None:
         result = classify(args.base, args.head)
@@ -2651,6 +2750,10 @@ def main():
                     stream.write(f"{key}={str(value).lower()}\n")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as stream:
+            if args.stable_bump:
+                if result["stable_bump"]:
+                    stream.write("Skipped duplicate CI for the version-only stable bump.\n")
+                return
             if args.validation_needed:
                 stream.write(f"### CI validator scope\n\n{result['reason']}\n\n")
                 return

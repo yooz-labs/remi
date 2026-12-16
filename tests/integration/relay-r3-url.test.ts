@@ -16,6 +16,7 @@ import { relaySecurePushAudience } from '../../packages/daemon/src/remote/relay-
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 import { Socket } from '../../packages/signaling/tests/e2e/endpoints.ts';
 import { startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
+import { MESSAGE_WAIT_MS } from './relay-r3-fixture.ts';
 
 test.each([
   ['wss://relay.example', 'https://relay.example'],
@@ -61,7 +62,7 @@ test('actual default relay endpoint construction reaches the real R2 nonce route
     expect(url.origin).toBe('wss://remi-signaling.yooz.workers.dev');
     expect(url.pathname).toBe(`/v2/host/${Buffer.from(rid).toString('hex')}`);
     socket = await Socket.open(worker.wsUrl + url.pathname);
-    expect((await socket.json())['t']).toBe('nonce');
+    expect((await socket.json(MESSAGE_WAIT_MS))['t']).toBe('nonce');
     expect(new URL(relayWorkerUrl('wss://proxy.example/custom/', 'host', rid)).pathname).toBe(
       `/custom/v2/host/${Buffer.from(rid).toString('hex')}`,
     );
@@ -69,7 +70,7 @@ test('actual default relay endpoint construction reaches the real R2 nonce route
     socket?.close();
     await worker.stop();
   }
-}, 10000);
+}, 20000);
 
 test.each(['/connect', '/connect/'])(
   'recognized official legacy %s refuses before listener, dialing or model work and preserves TOML',

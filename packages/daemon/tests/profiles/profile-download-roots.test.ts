@@ -1,14 +1,25 @@
 import { expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { HarnessSession } from '../../src/harness/types.ts';
+import type { RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { currentProfiles } from '../../src/profiles/current-profiles.ts';
 import { parseProfiles } from '../../src/profiles/profile-config.ts';
+import type { SessionRegistry } from '../../src/session/session-registry.ts';
 import {
   FileDownloadSessionHost,
   launchDownloadRoots,
 } from '../../src/tunnel/file-download-session-host.ts';
 import { downloadFixture } from '../helpers/file-download-service-fixture.ts';
+
+/**
+ * The bound harness session for the fixture's registered launch (A3a): the registry's own
+ * runtime and terminal, so the host's identity checks see one launch.
+ */
+function registeredLaunch(registry: SessionRegistry): RegisteredHarnessSession {
+  const managed = registry.activeSession;
+  if (!managed) throw new Error('fixture session not registered');
+  return { runtime: managed.runtime, terminal: managed.terminal } as RegisteredHarnessSession;
+}
 
 test('all configured roots are protected and selected roots stay required', () => {
   const profiles = parseProfiles({
@@ -57,7 +68,7 @@ test('real download host protects an inactive adopted directory inside the proje
   let profiles = parseProfiles({
     inactive: { label: 'Inactive', claude: { dir: inactive, expects: 'subscription' } },
   });
-  const runtime = { pty: f.base.pty } as HarnessSession;
+  const runtime = registeredLaunch(f.base.registry);
   const host = new FileDownloadSessionHost({
     home,
     sessions: f.base.registry,
@@ -125,7 +136,7 @@ test('last good config and symlinked inactive root protect downloads', async () 
   const good = currentProfiles(config);
   expect(good).toHaveProperty('entries');
   fs.writeFileSync(config, '[[invalid');
-  const runtime = { pty: f.base.pty } as HarnessSession;
+  const runtime = registeredLaunch(f.base.registry);
   const host = new FileDownloadSessionHost({
     home,
     sessions: f.base.registry,
@@ -183,7 +194,7 @@ test.each(['file', 'unreadable', 'dangling', 'ancestor'] as const)(
     }
     if (kind === 'dangling') fs.symlinkSync(path.join(f.files.directory, 'missing'), inactive);
     f.write('public.txt', 'fixture');
-    const runtime = { pty: f.base.pty } as HarnessSession;
+    const runtime = registeredLaunch(f.base.registry);
     const host = new FileDownloadSessionHost({
       home,
       sessions: f.base.registry,
@@ -246,7 +257,7 @@ test('required environment roots remain frozen for a session', async () => {
   for (const dir of [home, first, second]) fs.mkdirSync(dir, { mode: 0o700 });
   const previous = process.env['CLAUDE_CONFIG_DIR'];
   process.env['CLAUDE_CONFIG_DIR'] = first;
-  const runtime = { pty: f.base.pty } as HarnessSession;
+  const runtime = registeredLaunch(f.base.registry);
   const host = new FileDownloadSessionHost({
     home,
     sessions: f.base.registry,

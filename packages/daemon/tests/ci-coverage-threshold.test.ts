@@ -89,8 +89,8 @@ describe('CI test step keeps its output for the threshold check', () => {
     expect(workflow.split(workerCommand)).toHaveLength(2);
     expect(workflow.split(aggregateCommand)).toHaveLength(2);
     expect(workflow.split(command)).toHaveLength(3);
-    expect(workflow).toContain('worker: [0, 1, 2]');
-    expect(workflow).toContain('needs: [scope, test-workers]');
+    expect(workflow).toContain('worker: [0, 1, 2, 3, 4]');
+    expect(workflow).toContain('needs: [scope, scope-validate, test-workers]');
     const runner = readFileSync(join(repoRoot, 'scripts/ci/run-bun-test-batches.ts'), 'utf8');
     expect(runner.split('await runChild(argv,')).toHaveLength(2);
     expect(runner).toContain('partitionTests(files)');

@@ -16,14 +16,14 @@ import {
   createCompactResult,
 } from '@remi/shared';
 
-import type { CompactionGuardResult, HarnessSession } from '../../harness/types.ts';
+import type { CompactionGuardResult, RegisteredHarnessSession } from '../../harness/types.ts';
 import type { SessionBindingStore, SessionRegistry } from '../../session/index.ts';
 import type { PromptUp } from './prompt-up.ts';
 
 export interface CompactEventDeps {
   sessionRegistry: SessionRegistry;
   bindingStore: Pick<SessionBindingStore, 'get' | 'getIdentity'>;
-  harnessSessionFor: (sessionId: UUID) => HarnessSession | undefined;
+  harnessSessionFor: (sessionId: UUID) => RegisteredHarnessSession | undefined;
   promptUp?: (sessionId: UUID) => PromptUp | null;
   isLimitWait?: (sessionId: UUID) => boolean;
   send: (connectionId: UUID, message: ProtocolMessage) => void;
@@ -99,10 +99,14 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
         }
 
         const harnessSession = deps.harnessSessionFor(sessionId);
+        // One launch with a live terminal (A3a): the registry's runtime and terminal are the
+        // harness session's, compared by reference.
         if (
           !harnessSession ||
-          !harnessSession.pty.isRunning ||
-          session.pty !== harnessSession.pty ||
+          harnessSession.terminal === undefined ||
+          !harnessSession.runtime.isRunning ||
+          session.runtime !== harnessSession.runtime ||
+          session.terminal !== harnessSession.terminal ||
           !harnessSession.compact
         ) {
           replyRefused('unavailable', 'Compaction is not available for this session.');
@@ -126,7 +130,8 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
             session.sessionId !== sessionId ||
             deps.sessionRegistry.getSessionForConnection(connectionId) !== session ||
             deps.sessionRegistry.getSession(sessionId) !== session ||
-            session.pty !== harnessSession.pty
+            session.runtime !== harnessSession.runtime ||
+            session.terminal !== harnessSession.terminal
           ) {
             return {
               ok: false,
@@ -134,7 +139,7 @@ export function createCompactEventHandlers(deps: CompactEventDeps): CompactEvent
               reason: 'This connection is no longer attached to the session.',
             };
           }
-          if (!harnessSession.pty.isRunning) {
+          if (!harnessSession.runtime.isRunning) {
             return {
               ok: false,
               code: 'unavailable',

@@ -41,7 +41,9 @@ import Testing
         )
 
         #expect(screen.contains("if !RemiBoardCardPresentation(columnCount: columnLayout.columnCount).isMultiColumn {"))
-        #expect(screen.contains("singleColumnStack(ordered: ordered, order: order, liveOrder: liveOrder, reader: reader)"))
+        // #1881 P2: focus after Send reads the composer order held in state, not a stack argument.
+        #expect(screen.contains("singleColumnStack(ordered: ordered, order: order, reader: reader)"))
+        #expect(screen.contains(".onChange(of: liveOrder, initial: true) { _, keys in composerOrder = keys }"))
         #expect(screen.contains("sizeChoices: presentation.sizeChoices"))
         #expect(screen.contains("growsToContent: presentation.growsToContent"))
         #expect(screen.contains("columnCount: columnLayout.columnCount\n        )"))
@@ -58,8 +60,8 @@ import Testing
         #expect(screen.contains(".frame(maxWidth: .infinity)"))
         #expect(screen.contains("guard RemiBoardCardPresentation(columnCount: count).isMultiColumn else { return 1 }"))
         #expect(screen.contains("return min(max(board.span(for: RemiBoardOrder.key(for: session)), 1), count)"))
-        #expect(screen.contains(".filter { $0.isLive && displayedSize(for: $0).showsComposer }"))
-        #expect(screen.contains("filtered.filter { $0.isLive && displayedSize(for: $0).showsComposer }"))
+        #expect(screen.contains(".filter { $0.hasComposer && displayedSize(for: $0).showsComposer }"))
+        #expect(screen.contains("filtered.filter { $0.hasComposer && displayedSize(for: $0).showsComposer }"))
         #expect(screen.contains("let heights = ordered.map { displayedSize(for: $0).phoneCardHeight }"))
         #expect(screen.contains("let size = displayedSize(for: session)"))
         #expect(!screen.contains("density.showsComposer"))

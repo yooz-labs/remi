@@ -176,6 +176,22 @@ export type CodexPreflight =
  * `cli.ts` prints it on the real stderr (a wrapper's console goes to the log, so a refusal
  * after boot would otherwise leave no trace on screen) and exits with the code.
  */
+
+/**
+ * The app-server client a delegated worker's agent input writes through (M1): the same
+ * connection, except that it never names an active turn. `CodexTextWriter` lists the thread's
+ * turns only to steer the one in progress; an empty list makes it refuse `busy` with nothing
+ * sent, so an agent send can start a turn on an idle thread but never steer a running one.
+ */
+export function startOnlyClient(client: AppServerClient): AppServerClient {
+  const startOnly: AppServerClient = Object.create(client);
+  startOnly.request = <T>(method: string, params?: unknown, timeoutMs?: number): Promise<T> =>
+    method === 'thread/turns/list'
+      ? Promise.resolve({ data: [] } as T)
+      : client.request<T>(method, params, timeoutMs);
+  return startOnly;
+}
+
 export function codexLaunchRefusal(error: unknown): { message: string; exitCode: 1 | 2 } | null {
   if (error instanceof CodexLaunchRefusal) {
     return { message: error.message, exitCode: error.exitCode };
@@ -729,6 +745,12 @@ export function createCodexSession(
     current: chatContext,
     blocked: () => decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true,
   });
+  // M1: a delegated worker's agent input starts turns only; the human path keeps `textWriter`.
+  const agentWriter = new CodexTextWriter({
+    client: startOnlyClient(client),
+    current: chatContext,
+    blocked: () => decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true,
+  });
   const questionWriter = new CodexTextWriter({
     client,
     current: chatContext,
@@ -793,7 +815,8 @@ export function createCodexSession(
     {
       sessionId,
       workingDirectory,
-      extraArgs: ['--no-alt-screen', ...checked.args],
+      // Host arguments (M1) precede the validated ones: those may end with `--` and prompt words.
+      extraArgs: ['--no-alt-screen', ...(ctx.hostArgs ?? []), ...checked.args],
       passThrough: ctx.passThrough,
       // Codex's inline mode manages its own scroll regions; the reserved status row was built for Claude's.
       reservedRows: 0,
@@ -814,6 +837,15 @@ export function createCodexSession(
       context: () => chatContext()?.epoch ?? null,
       submit: (request, guard, commit) =>
         textWriter.send(
+          { id: request.id, threadId: request.binding.harnessSessionId, text: request.content },
+          guard,
+          commit,
+        ),
+    },
+    agentChat: {
+      context: () => chatContext()?.epoch ?? null,
+      submit: (request, guard, commit) =>
+        agentWriter.send(
           { id: request.id, threadId: request.binding.harnessSessionId, text: request.content },
           guard,
           commit,
@@ -907,7 +939,8 @@ export function createCodexSession(
         timer = setTimeout(() => {
           waiter.settle({
             outcome: 'not_confirmed',
-            reason: 'Compaction was not confirmed within 60 seconds; the session was left as is.',
+            reason:
+              'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
           });
         }, timeoutMs);
         timer.unref?.();
@@ -932,6 +965,7 @@ export function createCodexSession(
       usage?.close();
       chatEpoch = {};
       textWriter.close();
+      agentWriter.close();
       questionWriter.close();
       asyncQuestions.dispose();
       clearTimeout(stableTimer);

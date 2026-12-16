@@ -84,6 +84,13 @@ export type {
   CompactResultMessage,
   CompactResultOutcome,
   CompactResultCode,
+  SubagentSessionStateMessage,
+  SubagentControlAction,
+  SubagentControlRequestMessage,
+  SubagentControlOutcome,
+  SubagentControlResultMessage,
+  SubagentAttentionReason,
+  SubagentAttentionMessage,
   CreateCompactResultOptions,
   EditMessage,
   QuestionMessage,
@@ -198,6 +205,13 @@ export {
   MAX_COMPACT_INSTRUCTIONS_LENGTH,
   createCompactRequest,
   createCompactResult,
+  SUBAGENT_CONTROL_ACTIONS,
+  SUBAGENT_CONTROL_OUTCOMES,
+  SUBAGENT_ATTENTION_REASONS,
+  createSubagentSessionState,
+  createSubagentControlRequest,
+  createSubagentControlResult,
+  createSubagentAttention,
   createEdit,
   createPing,
   createPong,
@@ -356,7 +370,9 @@ export {
 export type { HubSupport, HubSupportAck } from './protocol-version.ts';
 export {
   CHAT_ACCEPTANCE_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
+  SUBAGENT_BOARD_CAPABILITY,
   hubSupport,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
@@ -380,6 +396,10 @@ export {
   isImageStagingCandidate,
   isImageInsertionCandidate,
   isStructuredChatCandidate,
+  extractImageStagingRefusalCorrelation,
+  extractImageInsertionRefusalCorrelation,
+  type BoundedImageStagingRefusalCorrelation,
+  type BoundedImageInsertionRefusalCorrelation,
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.

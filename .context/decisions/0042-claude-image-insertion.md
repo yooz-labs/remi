@@ -1,6 +1,6 @@
 # ADR 0042: Explicit Claude image-reference insertion
 
-**Status:** accepted; signed direct Claude host and web caller implemented; native conformance separate
+**Status:** accepted; signed direct Claude host, web caller and gated signed-direct-WSS iOS/iPadOS native caller implemented (#1313); Mac UI (M1), relay (R2), OG-VIS and physical-device OG-DIRECT-IMAGE pending
 **Date:** 2026-10-13
 **Owner:** Yahya
 

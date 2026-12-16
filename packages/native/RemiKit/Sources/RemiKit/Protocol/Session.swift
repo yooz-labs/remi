@@ -28,6 +28,8 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     public let lastMessage: String?
     public let harness: String?
     public let canAttach: Bool?
+    /// This relay census verified chat acceptance on the session's current child connection.
+    public var chatAcceptance: Bool?
     public let wsPort: Int?
     public let claudeSessionId: String?
     public let transcriptPath: String?
@@ -38,6 +40,38 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// The session's visible configured profile (#1749); absent for the default, a hidden one, or
     /// a daemon without `session_profiles`.
     public var profile: SessionProfileRef?
+    /// Whether the session has a chat writer (#1881 P2): typed chat or a structured writer. A
+    /// static property of the session; `false` (an `agy` PTY session) means remote chat is refused
+    /// for its lifetime. Absent from an older daemon; read it through `acceptsChat`.
+    public var acceptsTypedChat: Bool?
+    /// The delegating parent of a live hub-delegated worker (M2, `subagent_board`). Sent by the
+    /// worker's own daemon only while the delegation lasts and the parent is visible to this
+    /// device; absent for an ordinary session, a hidden parent, an ended delegation and an older
+    /// daemon.
+    public var parentSessionId: String?
+    /// The worker's `human_active` latch (M2): true while a person has taken it over. Present only
+    /// while the session is a live delegated worker, so its presence alone marks a worker whose
+    /// parent is hidden.
+    public var humanActive: Bool?
+
+    /// Whether this row is a live delegated worker (M2): either delegation field is present.
+    public var isDelegatedWorker: Bool { parentSessionId != nil || humanActive != nil }
+
+    /// Whether the app offers a composer for this session (#1881 P2). The daemon's
+    /// `acceptsTypedChat` decides. An older daemon omits it: Claude (or no harness) and Codex keep
+    /// their composer as before, and any other harness is read-only, because no harness but those
+    /// two had a chat writer before the field existed.
+    public var acceptsChat: Bool {
+        acceptsTypedChat ?? Self.legacyHarnessHasChatWriter(harness)
+    }
+
+    /// The fallback for a daemon that omits `acceptsTypedChat`.
+    public static func legacyHarnessHasChatWriter(_ harness: String?) -> Bool {
+        switch harness?.lowercased() {
+        case nil, "claude", "codex": true
+        default: false
+        }
+    }
 }
 
 /// `{ "type": "session_list_response", ... }`: the sessions a machine has.

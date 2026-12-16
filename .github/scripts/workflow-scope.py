@@ -12,6 +12,13 @@ import yaml
 CONTRACTS = json.loads(Path(__file__).with_name("workflow-contracts.json").read_text())
 FAIL_SCOPE = {"name": "Fail unvalidated scope", "if": "needs.scope.result != 'success'",
               "run": 'echo "CI scope validation failed; runtime checks were not started." >&2\nexit 1\n'}
+FAIL_VALIDATION = {"name": "Fail incomplete scope validation", "if": "needs.scope-validate.result != 'success'",
+                   "run": 'echo "CI Scope Validation must pass before Test can succeed." >&2\nexit 1\n'}
+FULL_CI = "needs.scope.outputs.stable_bump != 'true'"
+MAIN_PUSH = "github.ref == 'refs/heads/main' && github.event_name == 'push'"
+AFTER_SCOPE = "${{ !cancelled() && " + FULL_CI + " }}"
+RUN_VALIDATORS = "inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'"
+SETUP_YAML = "inputs.mode != 'validate' || steps.validation.outputs.validation_required != 'false'"
 
 SOAK_SKIP = {
     "name": "Report scoped soak skip",
@@ -37,13 +44,14 @@ TEST_MEASUREMENT_PROVENANCE = {
     "environment": COVERAGE_TEST_ENV,
     "bundler_reason": "#1206: the same Linux ARM64 139-file prefix timed out in Bun.build and passed with esbuild; full hosted acceptance remains required.",
     "threshold_input": "test-output.txt contains one validated line-only union row",
-    "partition": "isolated target, daemon and other complete cohorts on separate hosted VMs; no retries",
+    "partition": "isolated target, three balanced daemon lanes and other complete cohort on separate hosted VMs; no retries",
     "bounds_ms": {"target": 300000, "rest": 1200000, "controller": 1320000},
     "reason": "#1626: active-progress runs exceeded the rest-worker budget; separate VMs preserve TCP isolation, complete source-bound evidence and unchanged worker budgets. Earlier stalls remain undiagnosed.",
 }
 TEST_EVIDENCE = {
     "name": "Upload test evidence",
-    "if": "always() && needs.scope.result == 'success' && needs.scope.outputs.test != 'false'",
+    "if": ("always() && needs.scope.result == 'success' && needs.scope-validate.result == 'success'"
+           " && needs.scope.outputs.test != 'false'"),
     "uses": "actions/upload-artifact@v4",
     "with": {"name": "test-evidence-${{ github.run_id }}-${{ github.run_attempt }}",
              "path": "coverage/test-workers/\ncoverage/test-aggregate/\ntest-batches-output.txt\ntest-output.txt\n",
@@ -55,16 +63,16 @@ def validate_action(action):
     # The independent corpus invokes this too; deleting the validator step cannot evade it.
     assert action == CONTRACTS["scope_action"], "scope action order/commands/IDs/env/pins/outputs changed"
     steps = action["runs"]["steps"]
-    assert steps[2] == {"name": "Determine validator scope", "id": "validation", "shell": "bash",
+    assert action["inputs"] == {"mode": {"description": "Run classify, validate, or both (all)", "default": "all"}}
+    assert steps[0] == {"name": "Determine validator scope", "id": "validation", "shell": "bash",
+                        "if": "inputs.mode != 'classify'",
                         "run": "python3 .github/scripts/ci-scope.py --validation-needed"}
-    conditional = {"Verify classifier controls", "Validate workflow YAML and execution contracts"}
-    assert {step.get("name") for step in steps if "if" in step} == conditional
-    for step in steps:
-        if step.get("name") in conditional:
-            assert step["if"] == "steps.validation.outputs.validation_required != 'false'"
-        else:
-            assert "if" not in step  # Classification, output checking and tool setup always execute.
-        assert "continue-on-error" not in step
+    assert [step["if"] for step in steps] == [
+        "inputs.mode != 'classify'", SETUP_YAML, SETUP_YAML,
+        RUN_VALIDATORS, RUN_VALIDATORS, RUN_VALIDATORS,
+        "inputs.mode != 'validate'", "inputs.mode != 'validate'",
+    ]
+    assert all("continue-on-error" not in step for step in steps)
 
 
 def lint_result(proc):
@@ -111,6 +119,8 @@ def execution(value, path):
         for key in ("name", "on", "concurrency"):
             result.pop(key, None)
         result["jobs"].pop("scope", None)
+        if Path(path).name == "ci.yml":
+            result["jobs"].pop("scope-validate", None)
     for name, job in result["jobs"].items():
         if name not in scoped:
             continue  # Publication/admin prerequisites and step conditions are execution inputs.
@@ -118,7 +128,7 @@ def execution(value, path):
             job.pop(key, None)
         steps = []
         for original in job["steps"]:
-            if original == FAIL_SCOPE or original == SOAK_SKIP or original == SOAK_SKIP_PREVIOUS:
+            if original in (FAIL_SCOPE, FAIL_VALIDATION, SOAK_SKIP, SOAK_SKIP_PREVIOUS):
                 continue  # Dedicated cheap failure routing, with no runtime execution.
             step = dict(original)
             step.pop("if", None)
@@ -139,6 +149,8 @@ def changed_gates(path, before, after):
     left, right = execution(load(before), path), execution(load(after), path)
     if left == right:
         return set()
+    if Path(path).name == "native-app.yml":
+        return set()  # Native workflow contract validation is the relevant hosted check.
     if Path(path).name not in {"ci.yml", "relay-r7.yml"}:
         return {"lint", "root", "notices", "test"}
     if {key: value for key, value in left.items() if key != "jobs"} != {
@@ -173,34 +185,45 @@ def validate():
     directory = root / ".github/workflows"
     files = sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])
     workflows = {file.name: load(file.read_text()) for file in files}
+    for filename, workflow in workflows.items():
+        for job_id, job in workflow["jobs"].items():
+            timeout = job.get("timeout-minutes", "")
+            assert timeout.isascii() and timeout.isdecimal() and 0 < int(timeout) <= 360, (
+                filename, job_id, "every job needs a bounded timeout")
     ci, relay = workflows["ci.yml"], workflows["relay-r7.yml"]
     assert relay["jobs"]["local-relay"].get("name", "local-relay") == "local-relay"
     assert workflows["macos-app.yml"]["jobs"]["build-test"]["name"] == "Build and Test (macOS)"
     assert ci["on"] == {"push": {"branches": ["main"]}, "pull_request": {"branches": ["main", "develop"]}}
-    assert relay["on"] == {"workflow_dispatch": "", "pull_request": {"branches": ["main", "develop"]}}
+    assert relay["on"] == {"workflow_dispatch": "", "schedule": [{"cron": "17 8 * * *"}],
+                           "pull_request": {"branches": ["main", "develop"], "types": ["labeled"]}}
     mac = workflows["macos-app.yml"]
     assert mac["on"] == {"workflow_dispatch": ""}
     assert mac["jobs"]["build-test"]["runs-on"] == "macos-latest"
     assert set(mac["jobs"]) == {"build-test"}
     assert "needs" not in mac["jobs"]["build-test"]
-    for workflow in (ci, relay):
-        assert workflow["concurrency"] == {
-            "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
-            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-        }
+    assert workflows["native-app.yml"]["on"] == {"workflow_dispatch": ""}
+    assert ci["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    assert relay["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' && github.event.pull_request.number) || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.event.label.name == 'relay-soak' }}",
+    }
     names = {"spelling": "Spelling", "lint": "Lint", "typecheck": "Type Check", "test": "Test"}
     for key, name in names.items():
         assert ci["jobs"][key]["name"] == name, key
-    assert ci["jobs"]["auto-release"]["needs"] == ["spelling", "lint", "typecheck", "test"]
-    assert ci["jobs"]["auto-release"]["if"] == "github.ref == 'refs/heads/main' && github.event_name == 'push'"
-    assert ci["jobs"]["release-guard"]["needs"] == ["spelling", "lint", "typecheck", "test", "auto-release"]
-    assert ci["jobs"]["release-guard"]["if"] == "always() && github.ref == 'refs/heads/main' && github.event_name == 'push'"
+    assert ci["jobs"]["spelling"]["needs"] == ["scope"] and ci["jobs"]["spelling"]["if"] == AFTER_SCOPE
+    assert ci["jobs"]["auto-release"]["needs"] == ["scope", "scope-validate", "spelling", "lint", "typecheck", "test"]
+    assert ci["jobs"]["auto-release"]["if"] == f"{MAIN_PUSH} && {FULL_CI}"
+    assert ci["jobs"]["release-guard"]["needs"] == ["scope", "spelling", "lint", "typecheck", "test", "auto-release"]
+    assert ci["jobs"]["release-guard"]["if"] == f"always() && {MAIN_PUSH} && {FULL_CI}"
     assert ci["jobs"]["sync-develop"]["needs"] == ["auto-release"]
     assert ci["jobs"]["sync-develop"]["if"] == "needs.auto-release.outputs.released == 'true'"
     for workflow, job_name, flag in ((ci, "lint", "lint"), (ci, "typecheck", "typecheck"),
                                     (relay, "local-relay", "relay")):
         job = workflow["jobs"][job_name]
-        assert job["needs"] == ["scope"] and job["if"] == "${{ !cancelled() }}"
+        assert job["needs"] == ["scope"] and job["if"] == ("${{ !cancelled() && needs.scope.result != 'skipped' }}" if workflow is relay else AFTER_SCOPE)
         assert job["steps"][0] == FAIL_SCOPE
         if job_name == "local-relay":
             assert job["steps"].count(SOAK_SKIP) == 1
@@ -230,22 +253,35 @@ def validate():
                 if step.get("uses") == "actions/upload-artifact@v4":
                     expected = f"always() && ({expected})"
                 if job_name == "local-relay" and step.get("id") == "soak":
-                    expected += " && steps.reuse.outputs.verified != 'true'"
+                    expected += " && (github.event_name == 'pull_request' || steps.reuse.outputs.verified != 'true')"
                 assert condition == expected, (job_name, step)
         scope = workflow["jobs"]["scope"]
-        assert set(scope) == {"name", "runs-on", "permissions", "outputs", "steps"}
+        if workflow is ci:
+            continue
+        assert set(scope) == {"name", "runs-on", "permissions", "outputs", "steps", "timeout-minutes"} | ({"if"} if workflow is relay else set())
+        if workflow is relay:
+            assert scope["if"] == "${{ github.event_name != 'pull_request' || github.event.label.name == 'relay-soak' }}"
         assert scope["permissions"] == {"contents": "read"}
         assert scope["runs-on"] == "ubuntu-latest"
         output_keys = {"lint", "typecheck", "root", "web", "signaling", "integration", "notices", "test"} if workflow is ci else ({"relay", "relay_soak"} if workflow is relay else {flag})
-        assert scope["outputs"] == {key: f"${{{{ steps.scope.outputs.{key} }}}}" for key in output_keys}
+        assert scope["outputs"] == {**{key: (f"${{{{ github.event_name == 'pull_request' && 'true' || steps.scope.outputs.{key} }}}}" if workflow is relay else f"${{{{ steps.scope.outputs.{key} }}}}") for key in output_keys}, **({"head": "${{ steps.checkout.outputs.commit }}"} if workflow is relay else {})}
         assert scope["steps"] == [
-            {"uses": "actions/checkout@v5", "with": {"fetch-depth": "0"}},
+            {"uses": "actions/checkout@v5", **({"id": "checkout"} if workflow is relay else {}), "with": {"fetch-depth": "0", **({"ref": "${{ github.event_name == 'schedule' && 'develop' || github.sha }}"} if workflow is relay else {})}},
             {"uses": "./.github/actions/ci-scope", "id": "scope"},
         ]
     # Pin the complete worker and aggregate mappings, including fail-fast=false,
-    # all three distinct hosted jobs, same-run artifacts and failed-worker refusal.
+    # all five distinct hosted jobs, same-run artifacts and failed-worker refusal.
+    assert ci["jobs"]["scope"] == CONTRACTS["ci_scope_job"]
+    assert ci["jobs"]["scope-validate"] == CONTRACTS["ci_scope_validation_job"]
     assert ci["jobs"]["test-workers"] == CONTRACTS["test_worker_job"]
     assert ci["jobs"]["test"] == CONTRACTS["test_aggregate_job"]
+    assert ci["jobs"]["test-workers"]["needs"] == ["scope"]
+    assert ci["jobs"]["test-workers"]["if"] == AFTER_SCOPE
+    assert ci["jobs"]["scope-validate"]["needs"] == ["scope"]
+    assert ci["jobs"]["scope-validate"]["if"] == FULL_CI
+    assert ci["jobs"]["test"]["needs"] == ["scope", "scope-validate", "test-workers"]
+    assert ci["jobs"]["test"]["if"] == AFTER_SCOPE
+    assert ci["jobs"]["test"]["steps"].count(FAIL_VALIDATION) == 1
     test_runs = [step.get("run", "") for step in ci["jobs"]["test"]["steps"]]
     for key, expected in CONTRACTS["measurement_sha256"].items():
         file, job, name = key.split("/", 2)
@@ -289,16 +325,17 @@ def validate():
     assert set(action["outputs"]) == {"lint", "typecheck", "root", "web", "signaling", "integration", "notices", "test", "relay", "relay_soak", "macos"}
     for key, value in action["outputs"].items():
         assert value["value"] == f"${{{{ steps.scope.outputs.{key} }}}}"
-    assert action["runs"]["steps"][0] == {
+    assert action["runs"]["steps"][1] == {
         "uses": "astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e",
+        "if": SETUP_YAML,
         "with": {"version": "0.12.23", "enable-cache": "false"},
     }
-    setup = next(step["run"] for step in action["runs"]["steps"]
-                 if step.get("name") == "Install pinned workflow validation tools")
-    assert all(pin in setup for pin in ("PyYAML==6.0.3", "actionlint_1.7.12_linux_amd64.tar.gz",
+    assert "PyYAML==6.0.3" in action["runs"]["steps"][2]["run"]
+    assert all(pin in action["runs"]["steps"][3]["run"] for pin in ("actionlint_1.7.12_linux_amd64.tar.gz",
         "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"))
-    for step in action["runs"]["steps"][1:]:
-        subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+    for step in action["runs"]["steps"]:
+        if "run" in step:
+            subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
     proc = subprocess.run([os.environ.get("ACTIONLINT", "actionlint"), "-format", "{{json .}}",
                            *map(str, files)], capture_output=True, text=True)
     allowed = lint_result(proc)

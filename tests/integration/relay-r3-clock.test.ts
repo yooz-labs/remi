@@ -17,12 +17,12 @@ import { reserveRange } from '../../packages/daemon/tests/session/port-test-help
 import {
   Mailbox,
   Socket,
-  admit,
   clientUrl,
   hex,
   newIdentity,
 } from '../../packages/signaling/tests/e2e/endpoints.ts';
 import { startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
+import { MESSAGE_WAIT_MS, admitWithWait } from './relay-r3-fixture.ts';
 
 const selected = process.env['REMI_R3_CLOCK_GATE'];
 async function sourceHub() {
@@ -109,7 +109,7 @@ async function sourceHub() {
     const offer = async (id: string) => {
       for (let attempt = 0; attempt < 100; attempt++) {
         ws.send(JSON.stringify({ t: 'pair', id }));
-        const value = await inbox.next(1000);
+        const value = await inbox.next(MESSAGE_WAIT_MS);
         if (value['t'] === 'offer' || value['id'] === id) return value;
         await Bun.sleep(20);
       }
@@ -126,9 +126,9 @@ async function sourceHub() {
       const device = await newIdentity();
       const socket = await Socket.open(clientUrl(worker, hex(rid)));
       sockets.push(socket);
-      await admit(socket, device, 'client', rid, await relayV2.admitTag(token.secret));
-      expect((await socket.json())['t']).toBe('admitted');
-      expect((await socket.json())['t']).toBe('open');
+      await admitWithWait(socket, device, 'client', rid, await relayV2.admitTag(token.secret));
+      expect((await socket.json(MESSAGE_WAIT_MS))['t']).toBe('admitted');
+      expect((await socket.json(MESSAGE_WAIT_MS))['t']).toBe('open');
       return { socket, token, device };
     };
     return { dir, offer, inbox, ws, start, cleanup };
@@ -188,9 +188,9 @@ test.skipIf(selected !== 'confirmation')(
         Date.now(),
       );
       socket.sendText(start.hello);
-      const auth = await start.onHelloAck(await socket.text(), Date.now());
+      const auth = await start.onHelloAck(await socket.text(MESSAGE_WAIT_MS), Date.now());
       socket.sendText(auth.auth);
-      expect((await hub.inbox.next())['t']).toBe('compare');
+      expect((await hub.inbox.next(MESSAGE_WAIT_MS))['t']).toBe('compare');
       const started = Date.now();
       const closed = await boundedClose(socket, 124000);
       expect(closed).not.toBeNull();

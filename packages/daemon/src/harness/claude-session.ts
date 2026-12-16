@@ -393,7 +393,9 @@ export async function createClaudeSession(
   // daemons in the same cwd cannot race-claim each other's transcripts
   // through mtime-based discovery.
   try {
-    const binding = resolveClaudeBinding(extraArgs, {
+    // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
+    // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
+    const binding = resolveClaudeBinding([...extraArgs, ...(ctx.hostArgs ?? [])], {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(
@@ -510,6 +512,7 @@ export async function createClaudeSession(
             // parser has no status or question update to emit for this chunk.
             messageApi.noteWorkEvent({ type: 'activity' });
             outputProcessor.process(text);
+            ctx.observeOutput?.(text);
           },
           flush: () => outputProcessor.flush(),
         },
@@ -686,7 +689,7 @@ export async function createClaudeSession(
               waiter.settle({
                 outcome: 'not_confirmed',
                 reason:
-                  'Compaction was not confirmed within 60 seconds; the session was left as is.',
+                  'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
               });
             }, timeoutMs);
             timer.unref?.();

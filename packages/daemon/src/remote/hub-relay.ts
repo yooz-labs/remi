@@ -1,6 +1,7 @@
 /** Hub-owned v2 room. The Worker admits sockets; this host alone grants application authority. */
 import {
   type AgentStatus,
+  type DiscoverableSession,
   type FileDownloadIngressResult,
   type FileFetchRefused,
   MESSAGE_DIRECTION,
@@ -56,7 +57,7 @@ import type { SessionRegistryFile } from '../session/session-registry-file.ts';
 import type { SessionStore } from '../session/session-store.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import { normalizeSecureRegistration } from '../storage/secure-push-subscriptions.ts';
-import { ChildProxy } from './child-proxy.ts';
+import { ChildProxy, relayChatView } from './child-proxy.ts';
 import { NotificationDeviceStore } from './notification-device-store.ts';
 import { RelayDeviceStore } from './relay-device-store.ts';
 import { legacyRelayUrlNotice, relayWorkerUrl } from './relay-url.ts';
@@ -949,7 +950,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (timer) clearTimeout(timer);
       peer.hubLists.delete(request.id);
     }
-    if (!this.current(peer) || !peer.proxy) return;
+    const proxy = peer.proxy;
+    if (!this.current(peer) || !proxy) return;
     let failed = localTimedOut;
     // Hidden children, and while profiles are in use children with no record yet (L3), are left
     // out before the 32-slot cap, so they neither take a slot nor mark the list partial.
@@ -969,13 +971,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     });
     const live = all.slice(0, 32);
     const sessions = new Map(localResponse.sessions.map((session) => [session.sessionId, session]));
+    const childLists = new Map<DiscoverableSession, Awaited<ReturnType<ChildProxy['list']>>>();
     if (all.length > live.length) failed = true;
     // Eight private child handshakes at once, finite five-second list waits.
     for (let offset = 0; offset < live.length; offset += 8) {
       const batch = Promise.allSettled(
         live.slice(offset, offset + 8).map(async (entry) => ({
           entry,
-          response: await peer.proxy?.list(entry.sessionId, request.includeExternal ?? false),
+          list: await proxy.list(entry.sessionId, request.includeExternal ?? false),
         })),
       );
       let batchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -992,25 +995,37 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       }
       if (!this.current(peer)) return;
       for (const result of responses) {
-        if (result.status !== 'fulfilled' || !result.value.response) {
+        if (result.status !== 'fulfilled') {
           failed = true;
           continue;
         }
-        const { entry, response } = result.value;
+        const { entry, list } = result.value;
         const current = this.cfg.registry
           .listLive()
           .find((item) => item.sessionId === entry.sessionId);
-        if (current?.pid !== entry.pid || current.wsPort !== entry.wsPort) {
+        if (
+          current?.pid !== entry.pid ||
+          current.wsPort !== entry.wsPort ||
+          current.startedAt !== entry.startedAt
+        ) {
           failed = true;
           continue;
         }
-        for (const session of response.sessions) {
+        for (const session of list.response.sessions) {
           if (session.profile && isProfileHidden(session.profile.id, profiles)) continue;
           if (
             session.sessionId === entry.sessionId ||
             (request.includeExternal && session.source !== 'daemon')
-          )
+          ) {
             sessions.set(session.sessionId, session);
+            if (
+              session.sessionId === entry.sessionId &&
+              session.source === 'daemon' &&
+              session.canAttach === true &&
+              (session.harness ?? 'claude') === 'claude'
+            )
+              childLists.set(session, list);
+          }
         }
       }
     }
@@ -1028,25 +1043,46 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     const latest = [...sessions.values()].some((session) => session.limitWait)
       ? this.cfg.remotePolicy.snapshot()
       : undefined;
+    const liveAtEmission = new Map(
+      this.cfg.registry.listLive().map((entry) => [entry.sessionId, entry]),
+    );
     const semanticSessions = [...sessions.values()].flatMap((session) => {
-      const { wsPort: _port, daemonHost: _host, limitWait, ...semantic } = session;
-      if (!latest || !limitWait) return [semantic];
-      try {
-        const record = this.cfg.remotePolicy.sessionStore.findByRemiSessionId(
-          session.sessionId as UUID,
-        );
-        if (
-          !record ||
-          sessionProfileOwner(record, latest.sidecar, latest.profiles).owner === 'hidden'
-        )
+      const {
+        wsPort: _port,
+        daemonHost: _host,
+        chatAcceptance: _acceptance,
+        limitWait,
+        ...semantic
+      } = session;
+      let currentWait: typeof limitWait;
+      if (latest && limitWait) {
+        try {
+          const record = this.cfg.remotePolicy.sessionStore.findByRemiSessionId(
+            session.sessionId as UUID,
+          );
+          if (
+            !record ||
+            sessionProfileOwner(record, latest.sidecar, latest.profiles).owner === 'hidden'
+          )
+            return [];
+          if (record.claudeSessionId === session.harnessSessionId) currentWait = limitWait;
+        } catch {
+          logPolicyDrop('relay wait', session.sessionId, (line) => this.log(line));
           return [];
-        return record.claudeSessionId === session.harnessSessionId
-          ? [{ ...semantic, limitWait }]
-          : [semantic];
-      } catch {
-        logPolicyDrop('relay wait', session.sessionId, (line) => this.log(line));
-        return [];
+        }
       }
+      const list = childLists.get(session);
+      const entry = liveAtEmission.get(session.sessionId);
+      return [
+        {
+          // An agy session's ACP chat is refused over this route, so its row says so.
+          ...relayChatView(semantic),
+          ...(currentWait && { limitWait: currentWait }),
+          ...(entry &&
+            list &&
+            proxy.advertiseChatAcceptance(entry, list) && { chatAcceptance: true }),
+        },
+      ];
     });
     this.sendRaw(
       peer.cid,

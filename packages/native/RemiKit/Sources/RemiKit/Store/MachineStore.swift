@@ -436,6 +436,9 @@ public final class MachineStore {
         let harnessSessionId: String?
         let sessionId: String?
         let authorityKey: Data?
+        /// The session this socket is attached to (M2): the ack's session when its `attachState` is
+        /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
+        var attachedSessionID: String?
     }
 
     public private(set) var machines: [MachineState]
@@ -456,6 +459,15 @@ public final class MachineStore {
     @ObservationIgnored var paneSendTails: [MachineSessionKey: Task<Void, Never>] = [:]
     /// One file download per session while its sheet is open (#1639).
     public internal(set) var fileDownloads: [MachineSessionKey: FileDownloadFlow] = [:]
+    /// Per-session direct Claude image attachment status (#1313).
+    public internal(set) var imageAttachments: [MachineSessionKey: ImageAttachmentState] = [:]
+    @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
+    @ObservationIgnored var retiredImageCleanupRecordIDs: [MachineSessionKey: Set<UUID>] = [:]
+    @ObservationIgnored var retiredImageSlotTasks: [MachineSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored var rehydratedBlockingImageRecordIDs: Set<UUID> = []
+    @ObservationIgnored var activeImageAdmissions: [UUID: ActiveImageAttachmentAdmission] = [:]
+    @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?
+    @ObservationIgnored var imageStorageFactory: (() throws -> ImageAttachmentStorageHandle)?
     /// Which routes may carry pane frames. Tests inject another; the app always uses `current`.
     @ObservationIgnored var paneTransportPolicy = PaneTransportPolicy.current
     /// Receives each pane frame instead of the connection, so tests can read what would be sent.
@@ -568,17 +580,39 @@ public final class MachineStore {
     /// Tests shorten it.
     public nonisolated static let acceptanceWait: Duration = .seconds(45)
     @ObservationIgnored var outgoingAcceptanceDelay: Duration = MachineStore.acceptanceWait
-    /// The socket generation of each endpoint whose `hello_ack` listed `chat_acceptance`. A
-    /// generation that is no longer current never matches an origin, so nothing is cleared (#1818).
-    /// Known corner: over a relay one endpoint carries every session's connection, a capable
-    /// child's ack and an incapable sibling's share this one flag, so a message to the incapable
-    /// sibling reads "Sending to agent" for `acceptanceWait` and then shows the uncertain warning.
-    /// That is the cost of the flag being per endpoint, not per session; it never claims acceptance.
+    /// The socket generation of each direct endpoint whose `hello_ack` listed `chat_acceptance`. A
+    /// generation that is no longer current never matches an origin (#1818).
     @ObservationIgnored private var chatAcceptanceGenerations: [MachineEndpoint: UUID] = [:]
     /// The user transcript entries each session's client has received, in arrival order, for matching
     /// an accepted message to its own entry (#1818). Bounded; display reconciliation only.
     @ObservationIgnored private var userArrivals: [MachineSessionKey: UserEntryArrivals] = [:]
     public private(set) var sessionViewsBySession: [MachineSessionKey: [SessionViewMeta]] = [:]
+    /// The action of each delegated worker's take-over request in flight (M2), for the disabled
+    /// control. The request itself is in `pendingSubagentControls`.
+    public private(set) var subagentControlPending: [MachineSessionKey: SubagentControlAction] = [:]
+    /// A short, non-blocking message after a refused or uncertain take-over request (M2).
+    public private(set) var subagentControlNotices: [MachineSessionKey: String] = [:]
+    /// The latest `subagent_attention` each parent session received and the person has not opened (M2).
+    public private(set) var subagentAttention: [MachineSessionKey: SubagentAttentionMark] = [:]
+    @ObservationIgnored var pendingSubagentControls: [String: PendingSubagentControl] = [:]
+    @ObservationIgnored private var subagentControlTimers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var subagentNoticeTokens: [MachineSessionKey: UUID] = [:]
+    /// Counts each change of a worker's delegation fields from a list, ack or push (M2). A result
+    /// applies its latch only while the count is the one captured at send, so a late result never
+    /// overwrites a newer state.
+    @ObservationIgnored private(set) var subagentStateVersions: [MachineSessionKey: Int] = [:]
+    @ObservationIgnored var subagentAttentionEvents = SubagentAttentionEventLog()
+    /// A take-over request with no result by then reads as uncertain and triggers a fresh read,
+    /// never a retry. Tests shorten it.
+    @ObservationIgnored var subagentControlTimeout: Duration = .seconds(15)
+    #if DEBUG
+    /// Stands in for the socket in tests: the authenticated socket a request is fenced to, and the
+    /// requests it would have written, so tests drive the real state path without a socket.
+    @ObservationIgnored var ownedSubagentSocket: UUID?
+    @ObservationIgnored var ownedSubagentRequests: [SubagentControlRequestMessage] = []
+    /// Every fresh read the take-over path asked for.
+    @ObservationIgnored var ownedSubagentRefreshes: [MachineSessionKey] = []
+    #endif
     public private(set) var recentRepositoriesByMachine: [String: [RecentRepository]] = [:]
     /// The profile each session is known to run in (#1788), from the machine's current census,
     /// or from its create result or attach until a census lists it. Never from a guess.
@@ -682,6 +716,11 @@ public final class MachineStore {
         didSet {
             // Retire signers synchronously, before the asynchronous socket stop.
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
+                // A take-over request on the replaced connection lost its route (M2).
+                for (requestID, pending) in pendingSubagentControls
+                where pending.endpoint == route && pending.generation == oldGeneration {
+                    finishSubagentControl(requestID, outcome: .uncertain, humanActive: nil)
+                }
                 if helloAcksByEndpoint[route]?.generation == oldGeneration {
                     helloAcksByEndpoint[route] = nil
                 }
@@ -1662,10 +1701,12 @@ public final class MachineStore {
         for (endpoint, generation) in connectionGenerations {
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
+            imageAttachmentsConnectionLost(endpoint)
             for groupID in outgoingByGroup.keys {
                 outgoingByGroup[groupID]?.connectionLost(endpoint: endpoint, connection: generation)
             }
         }
+        retireImageAttachmentsForLifecycle()
         for task in resumeTimeoutTasks.values { task.cancel() }
         resumeTimeoutTasks.removeAll()
         resumeAttemptsByRequest.removeAll()
@@ -2095,6 +2136,13 @@ public final class MachineStore {
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
         // Terminal text and partial file bytes go with the machine.
         retireTerminalViews { keyMachineIDs.contains($0.machineID) }
+        retireImageAttachments(where: { keyMachineIDs.contains($0.machineID) }, sessionEnded: true)
+        cancelActiveImageAdmissions { keyMachineIDs.contains($0.machineID) }
+        for (key, ids) in retiredImageCleanupRecordIDs where keyMachineIDs.contains(key.machineID) {
+            rehydratedBlockingImageRecordIDs.formUnion(ids)
+            retiredImageCleanupRecordIDs[key] = nil
+        }
+        imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }
@@ -2535,7 +2583,7 @@ public final class MachineStore {
     public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
         guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
-              let connection = connections[endpoint], let socket = await connection.chatOrigin(),
+              let connection = connections[endpoint], let chat = await connection.chatOrigin(for: sessionId),
               connectionGenerations[endpoint] == generation, connections[endpoint] === connection,
               routeBySession[key] == endpoint else {
             latestOperationError = "Cannot send message: this session is unavailable."
@@ -2544,23 +2592,52 @@ public final class MachineStore {
         guard let machine = machine(withIdentifier: key.machineID) else { return false }
         let scope = ensureOutgoingScope(for: machine)
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
-        let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
+        let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: chat.socket)
+        let messageID = UUID().uuidString.lowercased()
+        let isEmptyImageOnly = content.isEmpty
+        let claim = claimInsertedImageDraftForSend(
+            machineID: machine.id,
+            sessionID: sessionId,
+            messageID: messageID,
+            origin: origin,
+            contentIsEmpty: isEmptyImageOnly,
+            requestedClaudeSessionId: claudeSessionId
+        )
+        let effectiveClaudeSessionID: String?
+        let imageSendPermit: RemiConnection.ImageSendPermit?
+        switch claim {
+        case .blocked(let reason):
+            latestOperationError = reason
+            return false
+        case .notApplicable:
+            effectiveClaudeSessionID = claudeSessionId
+            imageSendPermit = nil
+        case .claimed(let permit, let bindingID):
+            effectiveClaudeSessionID = bindingID
+            imageSendPermit = permit
+        }
         let message = UserInputMessage(
-            id: UUID().uuidString.lowercased(),
+            id: messageID,
             timestamp: Date().ISO8601Format(),
             sessionId: sessionId,
             content: content,
-            claudeSessionId: claudeSessionId
+            claudeSessionId: effectiveClaudeSessionID
         )
-        guard trackOutgoing(key: key, id: message.id, content: content, origin: origin, scope: scope) else {
+        let displayContent = isEmptyImageOnly ? "[Image draft]" : content
+        guard trackOutgoing(key: key, id: message.id, content: displayContent, origin: origin, scope: scope,
+                            relayAwaitsAcceptance: endpoint.relayPin == nil ? nil : chat.relayAwaitsAcceptance) else {
+            finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: .notInvoked)
             latestOperationError = Self.outgoingCapacityMessage
             return false
         }
         // The transport fences the actual invocation to this concrete socket, including a
-        // queued relay send. Returning true transfers draft ownership to this retained row;
-        // it is not an acceptance claim and never triggers a retry.
-        return recordOutgoingSendResult(await connection.sendChat(message, origin: socket),
-            groupID: groupID, messageID: message.id, origin: origin)
+        // queued relay send, and for claimed image drafts also enforces the revocable permit,
+        // direct WSS Claude child binding, and expiry right before the socket write. Returning
+        // true transfers draft ownership to this retained row; it is not an acceptance claim and
+        // never triggers a retry.
+        let sendResult = await connection.sendChat(message, origin: chat.socket, imageSendPermit: imageSendPermit)
+        finishImageDraftSend(machineID: machine.id, sessionID: sessionId, messageID: message.id, result: sendResult)
+        return recordOutgoingSendResult(sendResult, groupID: groupID, messageID: message.id, origin: origin)
     }
 
     /// The result reduces into the namespace captured before invocation, even if routing or the
@@ -2641,7 +2718,8 @@ public final class MachineStore {
     /// An explicit scope is used by state-only controls without a configured machine.
     @discardableResult
     func trackOutgoing(key: MachineSessionKey, id: String, content: String, origin: OutgoingOrigin,
-                       scope suppliedScope: OutgoingProfileScope? = nil) -> Bool {
+                       scope suppliedScope: OutgoingProfileScope? = nil,
+                       relayAwaitsAcceptance: Bool? = nil) -> Bool {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
@@ -2650,8 +2728,8 @@ public final class MachineStore {
         let retained = outgoingItems(in: related, sessionID: key.sessionID).count
         guard outgoingCount < Self.outgoingRowLimit, retained < OutgoingMessages.limit,
               outgoingByGroup[groupID] != nil || outgoingByGroup.count < Self.outgoingSessionLimit else { return false }
-        // Only a connection that listed `chat_acceptance` will be told Claude's answer (#1818).
-        let awaitsAcceptance = chatAcceptanceGenerations[origin.endpoint] == origin.connection
+        let awaitsAcceptance = relayAwaitsAcceptance ??
+            (chatAcceptanceGenerations[origin.endpoint] == origin.connection)
         guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
             id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
             arrivalAtSend: userArrivals[key]?.count ?? 0) else { return false }
@@ -2819,7 +2897,7 @@ public final class MachineStore {
         sessionByKillRequest[request.id] = sessionKey(machineID: machineID, sessionID: sessionId)
         Task {
             do {
-                try await connection.send(request)
+                try await connection.sendKillSession(request)
             } catch {
                 await MainActor.run {
                     self.sessionByKillRequest[request.id] = nil
@@ -3118,7 +3196,9 @@ public final class MachineStore {
         let session = ownedTestSession
         let beforeChildSignature = ownedBeforeChildSignature
         #endif
+        let imagePolicy = paneTransportPolicy
         Task {
+            await connection.setImageTransportPolicy(imagePolicy)
             if let childFence {
                 do { try await connection.configureChildSigningFence(childFence,
                     parent: childParentFence, parentEpoch: parentEpoch) }
@@ -3449,6 +3529,7 @@ public final class MachineStore {
         machines[machineIndex].helloAck = nil
         machines[machineIndex].capabilities = []
         retireTerminalViews { $0.machineID == machineID }
+        retireImageAttachments(where: { $0.machineID == machineID })
         fileDownloads = fileDownloads.filter { $0.key.machineID != machineID }
         let roots = Set(machines[machineIndex].routingRoutes)
         for root in roots {
@@ -3481,14 +3562,21 @@ public final class MachineStore {
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
+            // The socket a takeover went out on is gone: its result cannot arrive (M2).
+            for (requestID, pending) in pendingSubagentControls
+            where pending.endpoint == endpoint && pending.generation == generation {
+                finishSubagentControl(requestID, outcome: .uncertain, humanActive: nil)
+            }
             if profileAdmissions[endpoint]?.generation == generation { profileAdmissions[endpoint] = nil }
             failAccountProfileRequests { $0.endpoint == endpoint && $0.generation == generation }
             switch state {
             case .rejected, .awaitingLocalApproval, .awaitingRelayConfirmation:
                 let machineID = machines[index].id
                 retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
+                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
             default:
                 panesConnectionLost(endpoint)
+                imageAttachmentsConnectionLost(endpoint)
             }
             for key in outgoingByGroup.keys {
                 outgoingByGroup[key]?.connectionLost(endpoint: endpoint, connection: generation)
@@ -3612,6 +3700,11 @@ public final class MachineStore {
         switch event {
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
+            // An ended session is no longer this socket's attachment (M2).
+            if message.session.endedAt != nil { endBoardAttachment(message.session.id, on: endpoint) }
+        case .detachSessionAck(let message):
+            // A detach, possibly by another client, leaves this socket open but unattached (M2).
+            if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
         case .terminalView(let message):
@@ -3629,8 +3722,7 @@ public final class MachineStore {
                   pending.sessionId == result.sessionId, pending.questionId == result.questionId else { return }
             finishAnswer(result.requestId, outcome: result.outcome)
         case .hello(let acknowledgment, let authority):
-            // Set only when listed: a relay carries a hub's ack and a child's on one endpoint.
-            if acknowledgment.capabilities?.contains(where: {
+            if endpoint.relayPin == nil, acknowledgment.capabilities?.contains(where: {
                 WireGuards.same($0, HubCapability.chatAcceptance.rawValue)
             }) == true {
                 chatAcceptanceGenerations[endpoint] = generation
@@ -3689,6 +3781,11 @@ public final class MachineStore {
             guard machines[index].connectionPreference.permits(parent) else { return }
             let supportAck = HubSupportAck(acknowledgment)
             let supportsTerminal = HubSupport.check(supportAck, needs: [.terminalView]).isSupported
+            let supportsNativeImages = HubSupport.check(supportAck, needs: [
+                HubCapability.imageStaging.rawValue,
+                HubCapability.imageInsertion.rawValue,
+                PaneTransportPolicy.nativeImageIngressCapability,
+            ]).isSupported
             let previousHello = helloAcksByEndpoint[endpoint]
             let identityChanged = previousHello.map { prev in
                 prev.authorityKey != authority
@@ -3700,14 +3797,25 @@ public final class MachineStore {
                 let machineID = machines[index].id
                 retireTerminalViews { $0.machineID == machineID && routeBySession[$0] == endpoint }
             }
+            if !supportsNativeImages || identityChanged {
+                let machineID = machines[index].id
+                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
+            }
             helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
                 generation: generation,
                 ack: supportAck,
                 harness: acknowledgment.harness,
                 harnessSessionId: acknowledgment.harnessSessionId,
                 sessionId: acknowledgment.sessionId,
-                authorityKey: authority
+                authorityKey: authority,
+                attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
+            applyAckChatAcceptance(acknowledgment, machineIndex: index)
+            // A Hello does not settle a takeover in flight (M2): the daemon sends another
+            // `hello_ack` on the same socket when its readiness changes, while the request may
+            // still be queued there. A request is lost only with its socket (the non-connected
+            // states, a new generation), and only its own socket's result settles it.
+            applyAckSubagentState(acknowledgment, machineIndex: index)
             if endpoint == parent {
                 routeDidConnect(endpoint, machineIndex: index)
                 machines[index].status = .connected
@@ -3753,7 +3861,10 @@ public final class MachineStore {
             let activeOrigin = machines[index].endpoint.id == parent.id
             let machineID = machines[index].id
             var oldBindings: [MachineSessionKey: AttachedBinding?] = [:]
-            for key in Set(terminalViews.keys).union(abandonedTerminalOpenRequestIDs.keys) where key.machineID == machineID {
+            for key in Set(terminalViews.keys)
+                .union(abandonedTerminalOpenRequestIDs.keys)
+                .union(imageAttachmentRuntimes.keys)
+                .union(activeImageAdmissions.values.map(\.key)) where key.machineID == machineID {
                 oldBindings[key] = attachedBinding(of: machines[index], sessionID: key.sessionID)
             }
             if activeOrigin {
@@ -3769,14 +3880,23 @@ public final class MachineStore {
                     transcriptRouteGenerations[key] = generation
                 }
             }
+            let sessionsBeforeMerge = machines[index].sessions
             machines[index].sessions = mergeSessions(
                 machines[index].sessions,
                 with: response.sessions
             )
+            clearUnlistedSubagentState(from: endpoint, listed: response.sessions, machineIndex: index)
+            noteSubagentChanges(from: sessionsBeforeMerge, machineIndex: index)
             for (key, previousBinding) in oldBindings {
                 let currentBinding = attachedBinding(of: machines[index], sessionID: key.sessionID)
                 if currentBinding == nil || currentBinding != previousBinding {
                     retireTerminalViews { $0 == key }
+                    retireImageAttachments(where: { $0 == key }, sessionEnded: currentBinding == nil)
+                }
+            }
+            if activeOrigin {
+                for session in response.sessions where session.source == "daemon" {
+                    rehydrateImageRecoveryIfNeeded(machineID: machineID, sessionID: session.sessionId)
                 }
             }
             if endpoint != parent {
@@ -3784,6 +3904,9 @@ public final class MachineStore {
                 retireTerminalViews { key in
                     key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
                 }
+                retireImageAttachments(where: { key in
+                    key.machineID == machineID && routeBySession[key] == endpoint && !liveSessionIDs.contains(key.sessionID)
+                }, sessionEnded: true)
             }
             // Every route's own list is census for what it lists: in hub mode the hub lists no
             // sessions and each session daemon lists its own (#1788, J10 finding V1).
@@ -3807,6 +3930,16 @@ public final class MachineStore {
                 })
                 if !retiredChildren.isEmpty {
                     retireTerminalViews { retiredChildren.contains($0) }
+                    retireImageAttachments(where: { retiredChildren.contains($0) }, sessionEnded: true)
+                    let rowsBeforeRetire = machines[index].sessions
+                    for row in machines[index].sessions.indices
+                    where retiredChildren.contains(MachineSessionKey(machineID: machineID,
+                                                                     sessionID: machines[index].sessions[row].sessionId)) {
+                        // A session daemon the hub no longer names is no delegated worker (M2).
+                        machines[index].sessions[row].parentSessionId = nil
+                        machines[index].sessions[row].humanActive = nil
+                    }
+                    noteSubagentChanges(from: rowsBeforeRetire, machineIndex: index)
                     for key in retiredChildren {
                         if let oldRoute = routeBySession.removeValue(forKey: key) {
                             helloAcksByEndpoint[oldRoute] = nil
@@ -3839,6 +3972,7 @@ public final class MachineStore {
             } else {
                 machines[index].questions.append(message)
             }
+            revokeQueuedImageSend(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId))
             let resolvedID = Self.resolvedQuestionID(
                 machineID: machines[index].id,
                 sessionID: message.sessionId,
@@ -3865,9 +3999,14 @@ public final class MachineStore {
                 sessionId: snapshot.sessionId,
                 liveQuestionIDs: Set(snapshot.questionIds)
             )
+            if !snapshot.questionIds.isEmpty {
+                revokeQueuedImageSend(for: MachineSessionKey(machineID: machines[index].id, sessionID: snapshot.sessionId))
+            }
         case .transcript(let message):
             let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
-            if message.role == "user" {
+            // A row the delegating agent sent (M2) never stands in for a message the person sent,
+            // even with identical text: identity is the entry, never the text.
+            if message.role == "user", !message.isFromDelegatingAgent {
                 userArrivals[key, default: UserEntryArrivals()].note(
                     uuid: message.entryUuid, text: message.content.trimmingCharacters(in: .whitespacesAndNewlines),
                     createdAt: Self.parseISO8601(message.message.createdAt))
@@ -3946,6 +4085,9 @@ public final class MachineStore {
                 userArrivals[killedKey] = nil
                 transcriptRouteGenerations[killedKey] = nil
                 sessionViewsBySession[killedKey] = nil
+                subagentAttention[killedKey] = nil
+                subagentControlNotices[killedKey] = nil
+                if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
                    !machines[index].questionConnectionSnapshots.values.contains(where: { $0.endpointID == questionEndpointID }),
@@ -3953,6 +4095,7 @@ public final class MachineStore {
                     machines[index].questionConnectionGenerations.removeValue(forKey: questionEndpointID)
                 }
                 retireTerminalViews { $0 == killedKey }
+                retireImageAttachments(where: { $0 == killedKey }, sessionEnded: true)
                 fileDownloads[killedKey] = nil
                 requestSessions(from: parent)
             } else {
@@ -3971,11 +4114,16 @@ public final class MachineStore {
                 }
             }
         case .error(let error, let socket):
+            // The attached session ended under this socket (M2).
+            if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
+                endBoardAttachment(attached, on: endpoint)
+            }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)
                 for groupID in outgoingByGroup.keys where groupID.sessionID == sessionID {
                     outgoingByGroup[groupID]?.receive(error, sessionID: sessionID, origin: origin)
                 }
+                receiveImageSendError(error, sessionID: sessionID, origin: origin)
             }
             // A hub announcing that it is closing is expected, not an error: the machine's own
             // offline row says what the person needs to know (#1603).
@@ -3997,6 +4145,16 @@ public final class MachineStore {
                 MachineSessionKey(machineID: machines[index].id, sessionID: complete.sessionId),
                 completed: true
             )
+        case .subagentSessionState(let message):
+            receiveSubagentState(message, from: endpoint, machineIndex: index)
+        case .subagentControlResult(let result, let socket):
+            guard let socket, let pending = pendingSubagentControls[result.requestId],
+                  pending.endpoint == endpoint, pending.generation == generation, pending.socket == socket,
+                  pending.key == MachineSessionKey(machineID: machines[index].id, sessionID: result.sessionId)
+            else { return }
+            finishSubagentControl(result.requestId, outcome: result.knownOutcome, humanActive: result.humanActive)
+        case .subagentAttention(let message):
+            receiveSubagentAttention(message, from: endpoint, machineIndex: index)
         case .unsupported, .pushRegistration:
             break
         }
@@ -4209,12 +4367,35 @@ public final class MachineStore {
         routeBySession[key].flatMap { connections[$0] }
     }
 
+    /// Applies an admitted ack's `acceptsTypedChat` to the row of the session it names (#1881 P2).
+    /// The flag is static for a session's lifetime, so a reconnect's ack restores the composer state
+    /// before (or without) the list response that would otherwise carry it. A row not listed yet takes
+    /// the field from its own list entry.
+    private func applyAckChatAcceptance(_ acknowledgment: HelloAckMessage, machineIndex index: Int) {
+        guard let sessionID = acknowledgment.sessionId, let accepts = acknowledgment.acceptsTypedChat,
+              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }),
+              machines[index].sessions[row].acceptsTypedChat != accepts else { return }
+        machines[index].sessions[row].acceptsTypedChat = accepts
+    }
+
+    /// Merges a list response into the stored rows. An entry that omits `acceptsTypedChat` (a hub
+    /// listing a session another daemon hosts, or an older daemon) keeps the value a list entry or
+    /// ack already gave the same session (#1881 P2).
     private func mergeSessions(
         _ existing: [DiscoverableSession],
         with incoming: [DiscoverableSession]
     ) -> [DiscoverableSession] {
         var sessions = Dictionary(uniqueKeysWithValues: existing.map { ($0.sessionId, $0) })
-        for session in incoming {
+        for var session in incoming {
+            if session.acceptsTypedChat == nil {
+                session.acceptsTypedChat = sessions[session.sessionId]?.acceptsTypedChat
+            }
+            // Only a session's own daemon (its `source: "daemon"` entry) states its delegation
+            // (M2), and there an absent field clears it; any other entry keeps what is known.
+            if session.source != "daemon", let known = sessions[session.sessionId] {
+                session.parentSessionId = known.parentSessionId
+                session.humanActive = known.humanActive
+            }
             sessions[session.sessionId] = session
         }
         return sessions.values.sorted { $0.projectPath < $1.projectPath }
@@ -4955,5 +5136,238 @@ extension MachineStore {
         observation.loopbackPermittedForOwnedFixture = ownedSecureFixtureAdmissionControl
         #endif
         return observation
+    }
+}
+
+// MARK: - Board delegated workers (M2, `subagent_board`)
+
+extension MachineStore {
+    /// Whether the person can take over or hand back this delegated worker now, and if not, why.
+    /// The request must go on the connection attached to the worker: a signed direct route whose
+    /// current admission attached the worker (`attachState: attached`, not ended since) and lists
+    /// `subagent_board`. The daemon refuses every
+    /// other route, so the app never offers one.
+    public func subagentControlAvailability(machineID: String, sessionID: String) -> SubagentControlAvailability {
+        guard let machine = machine(withIdentifier: machineID),
+              let row = machine.sessions.first(where: { $0.sessionId == sessionID }),
+              row.source == "daemon", let humanActive = row.humanActive
+        else { return .notDelegated }
+        let key = sessionKey(machineID: machine.id, sessionID: sessionID)
+        let action: SubagentControlAction = humanActive ? .handBack : .takeOver
+        if let pending = subagentControlPending[key] { return .pending(pending) }
+        guard machine.status == .connected, let route = routeBySession[key], connections[route] != nil,
+              let generation = connectionGenerations[route]
+        else { return .readOnly(action, reason: SubagentControlCopy.offline) }
+        guard route.relayPin == nil else { return .readOnly(action, reason: SubagentControlCopy.relay) }
+        guard let hello = helloAcksByEndpoint[route], hello.generation == generation
+        else { return .readOnly(action, reason: SubagentControlCopy.offline) }
+        guard HubSupport.check(hello.ack, needs: [.subagentBoard]).isSupported
+        else { return .readOnly(action, reason: SubagentControlCopy.olderDaemon) }
+        guard hello.authorityKey != nil else { return .readOnly(action, reason: SubagentControlCopy.unsigned) }
+        guard hello.attachedSessionID == sessionID else { return .readOnly(action, reason: SubagentControlCopy.notAttached) }
+        return .available(action)
+    }
+
+    /// The session ended on `endpoint`: its socket no longer holds an attachment to it (M2).
+    func endBoardAttachment(_ sessionID: String, on endpoint: MachineEndpoint) {
+        guard helloAcksByEndpoint[endpoint]?.attachedSessionID == sessionID else { return }
+        helloAcksByEndpoint[endpoint]?.attachedSessionID = nil
+    }
+
+    /// Asks the worker's daemon to take it over or hand it back. `action` is the one the person
+    /// saw; when the state moved on since, nothing is sent. Returns whether the request went out.
+    /// The result settles it; an uncertain result, a lost route or the timeout reads the state
+    /// again and never retries.
+    @discardableResult
+    public func requestSubagentControl(machineID: String, sessionID: String, action: SubagentControlAction) async -> Bool {
+        guard case .available(let current) = subagentControlAvailability(machineID: machineID, sessionID: sessionID),
+              current == action else { return false }
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
+              let connection = connections[endpoint] else { return false }
+        var socket = await connection.signedBoardOrigin()
+        #if DEBUG
+        if let owned = ownedSubagentSocket { socket = owned }
+        #endif
+        // Everything may have moved while the connection answered.
+        guard let socket, connectionGenerations[endpoint] == generation, connections[endpoint] === connection,
+              routeBySession[key] == endpoint, subagentControlPending[key] == nil,
+              case .available(action) = subagentControlAvailability(machineID: machineID, sessionID: sessionID)
+        else {
+            if subagentControlPending[key] == nil { showSubagentNotice(SubagentControlCopy.notSent, for: key) }
+            return false
+        }
+        let request = SubagentControlRequestMessage(
+            id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
+            sessionId: sessionID, action: action)
+        pendingSubagentControls[request.id] = PendingSubagentControl(
+            requestID: request.id, key: key, action: action, endpoint: endpoint, generation: generation,
+            socket: socket, stateVersion: subagentStateVersions[key, default: 0])
+        subagentControlPending[key] = action
+        subagentControlNotices[key] = nil
+        let timeout = subagentControlTimeout
+        subagentControlTimers[request.id] = Task { [weak self] in
+            guard (try? await Task.sleep(for: timeout)) != nil else { return }
+            self?.finishSubagentControl(request.id, outcome: .uncertain, humanActive: nil)
+        }
+        #if DEBUG
+        if ownedSubagentSocket != nil {
+            ownedSubagentRequests.append(request)
+            return true
+        }
+        #endif
+        do {
+            try await connection.sendSubagentControl(request, origin: socket)
+        } catch {
+            // Written or not, the outcome is unknown: read the state again, never resend.
+            finishSubagentControl(request.id, outcome: .uncertain, humanActive: nil)
+        }
+        return true
+    }
+
+    /// The short message a refused or uncertain request left, until it times out or is dismissed.
+    public func subagentControlNotice(machineID: String, sessionID: String) -> String? {
+        subagentControlNotices[sessionKey(machineID: machineID, sessionID: sessionID)]
+    }
+
+    public func dismissSubagentControlNotice(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        subagentControlNotices[key] = nil
+        subagentNoticeTokens[key] = nil
+    }
+
+    /// The worker attention a parent session shows until the person opens it.
+    public func subagentAttention(machineID: String, sessionID: String) -> SubagentAttentionMark? {
+        subagentAttention[sessionKey(machineID: machineID, sessionID: sessionID)]
+    }
+
+    /// The person opened the parent: its attention indication is seen.
+    public func acknowledgeSubagentAttention(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        if subagentAttention[key] != nil { subagentAttention[key] = nil }
+    }
+
+    /// Settles one request. Only the first settlement counts; a later result, timeout or lost
+    /// route for the same id finds nothing.
+    func finishSubagentControl(_ requestID: String, outcome: SubagentControlOutcome, humanActive: Bool?) {
+        guard let pending = pendingSubagentControls.removeValue(forKey: requestID) else { return }
+        subagentControlTimers.removeValue(forKey: requestID)?.cancel()
+        let key = pending.key
+        if subagentControlPending[key] == pending.action,
+           !pendingSubagentControls.values.contains(where: { $0.key == key }) {
+            subagentControlPending[key] = nil
+        }
+        switch outcome {
+        case .applied:
+            guard let humanActive else {
+                // Applied without the latch: read it rather than guess.
+                refreshSubagentState(key)
+                return
+            }
+            // A state that arrived after the send is newer than this result and stays.
+            guard subagentStateVersions[key, default: 0] == pending.stateVersion,
+                  let machineIndex = machines.firstIndex(where: { $0.id == key.machineID }),
+                  let row = machines[machineIndex].sessions.firstIndex(where: { $0.sessionId == key.sessionID }),
+                  machines[machineIndex].sessions[row].isDelegatedWorker,
+                  machines[machineIndex].sessions[row].humanActive != humanActive
+            else { return }
+            machines[machineIndex].sessions[row].humanActive = humanActive
+            subagentStateVersions[key, default: 0] += 1
+        case .refused:
+            showSubagentNotice(SubagentControlCopy.refused, for: key)
+        case .uncertain:
+            showSubagentNotice(SubagentControlCopy.uncertain, for: key)
+            refreshSubagentState(key)
+        }
+    }
+
+    /// A fresh read of the worker's own list, the authority on its delegation fields.
+    private func refreshSubagentState(_ key: MachineSessionKey) {
+        #if DEBUG
+        ownedSubagentRefreshes.append(key)
+        #endif
+        guard let route = routeBySession[key], connections[route] != nil else { return }
+        requestSessions(from: route)
+    }
+
+    private func showSubagentNotice(_ text: String, for key: MachineSessionKey) {
+        let token = UUID()
+        subagentNoticeTokens[key] = token
+        subagentControlNotices[key] = text
+        Task { [weak self] in
+            try? await Task.sleep(for: MachineStore.transientErrorDuration)
+            guard let self, self.subagentNoticeTokens[key] == token else { return }
+            self.subagentNoticeTokens[key] = nil
+            self.subagentControlNotices[key] = nil
+        }
+    }
+
+    /// A session-bearing ack from a daemon that lists `subagent_board` states the session's
+    /// delegation as its list entry does: absent fields clear it.
+    func applyAckSubagentState(_ acknowledgment: HelloAckMessage, machineIndex index: Int) {
+        guard let sessionID = acknowledgment.sessionId,
+              acknowledgment.capabilities?.contains(where: { WireGuards.same($0, SubagentBoard.capability) }) == true,
+              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID })
+        else { return }
+        setSubagentFields(parent: acknowledgment.parentSessionId, humanActive: acknowledgment.humanActive,
+                          row: row, machineIndex: index)
+    }
+
+    /// `subagent_session_state` from the worker's own route (or before any route is known).
+    func receiveSubagentState(_ message: SubagentSessionStateMessage, from endpoint: MachineEndpoint, machineIndex index: Int) {
+        let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.sessionId)
+        guard routeBySession[key] == nil || routeBySession[key] == endpoint,
+              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == message.sessionId })
+        else { return }
+        setSubagentFields(parent: message.parentSessionId, humanActive: message.humanActive,
+                          row: row, machineIndex: index)
+    }
+
+    /// `subagent_attention` on the parent, shown once per event id.
+    func receiveSubagentAttention(_ message: SubagentAttentionMessage, from endpoint: MachineEndpoint, machineIndex index: Int) {
+        let key = MachineSessionKey(machineID: machines[index].id, sessionID: message.parentSessionId)
+        guard routeBySession[key] == nil || routeBySession[key] == endpoint,
+              subagentAttentionEvents.insert("\(machines[index].id)|\(message.eventId)")
+        else { return }
+        subagentAttention[key] = SubagentAttentionMark(
+            workerSessionID: message.sessionId, reason: message.knownReason, eventID: message.eventId)
+    }
+
+    private func setSubagentFields(parent: String?, humanActive: Bool?, row: Int, machineIndex index: Int) {
+        let current = machines[index].sessions[row]
+        guard current.parentSessionId != parent || current.humanActive != humanActive else { return }
+        machines[index].sessions[row].parentSessionId = parent
+        machines[index].sessions[row].humanActive = humanActive
+        subagentStateVersions[MachineSessionKey(machineID: machines[index].id, sessionID: current.sessionId),
+                              default: 0] += 1
+    }
+
+    /// A route's complete list no longer names a session it hosted: that session is no delegated
+    /// worker any more, so a reconnect cannot leave a stale badge or control. A session the list
+    /// names as a transcript keeps its fields (a sibling daemon can list another's transcript); it
+    /// is no live daemon row, so no badge or control reads them.
+    func clearUnlistedSubagentState(from endpoint: MachineEndpoint, listed: [DiscoverableSession], machineIndex index: Int) {
+        let machineID = machines[index].id
+        let listedIDs = Set(listed.map(\.sessionId))
+        for row in machines[index].sessions.indices {
+            let session = machines[index].sessions[row]
+            guard session.isDelegatedWorker, !listedIDs.contains(session.sessionId),
+                  routeBySession[MachineSessionKey(machineID: machineID, sessionID: session.sessionId)] == endpoint
+            else { continue }
+            machines[index].sessions[row].parentSessionId = nil
+            machines[index].sessions[row].humanActive = nil
+        }
+    }
+
+    /// Counts a change of delegation fields made by a list merge, so a late result cannot undo it.
+    func noteSubagentChanges(from previous: [DiscoverableSession], machineIndex index: Int) {
+        let before = Dictionary(previous.map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first })
+        for session in machines[index].sessions {
+            let old = before[session.sessionId]
+            guard old?.parentSessionId != session.parentSessionId || old?.humanActive != session.humanActive
+            else { continue }
+            subagentStateVersions[MachineSessionKey(machineID: machines[index].id, sessionID: session.sessionId),
+                                  default: 0] += 1
+        }
     }
 }

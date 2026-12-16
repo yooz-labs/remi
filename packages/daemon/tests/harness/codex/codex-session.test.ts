@@ -34,7 +34,7 @@ import { IDENTITY_SHIM_MIN_VERSION } from '../../../src/session/legacy-writers.t
 import type { LegacyWriter } from '../../../src/session/legacy-writers.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry.ts';
 import {
   AmbiguousSessionIdentityError,
   SessionStore,
@@ -727,6 +727,42 @@ describe('CodexHarness', () => {
 
     const exited = (session: HarnessSession) =>
       until(() => !session.pty.isRunning, 'the fake codex to exit', 10000);
+
+    test('one runtime per launch: registered before start, its pid published, exit cleanup through the registry, and a safe repeated close (A3a)', async () => {
+      fakeCodex(ERROR, 2);
+      const deps = buildDeps(startServer());
+      const sessionId = crypto.randomUUID() as UUID;
+      const messageApi = new MessageAPI(
+        { sessionId, initialBulletId: 1, maxBulletLength: 500 },
+        { onStatusChange: () => {} },
+      );
+      const session = new CodexHarness(deps).createSession({
+        sessionId,
+        workingDirectory: workDir,
+        extraArgs: [],
+        passThrough: false,
+        reservedRows: 0,
+        messageApi,
+        sendAndRecord: () => {},
+        sendMessage: () => {},
+      });
+      launched.push(session);
+      const registered = normalizeHarnessSession(session);
+      deps.sessionRegistry.registerSession(sessionId, workDir, registered, messageApi);
+      expect(deps.sessionRegistry.getSession(sessionId)?.runtime).toBe(registered.runtime);
+      expect(deps.sessionRegistry.getSession(sessionId)?.terminal).toBe(session.pty);
+      expect(registered.runtime.childPid).toBeNull();
+
+      await registered.start();
+      expect(registered.runtime.childPid).not.toBeNull();
+      expect(registered.runtime.childPid).toBe(session.pty.childPid);
+      await until(() => !registered.runtime.isRunning, 'the fake codex to exit', 10000);
+      // The exit path closes the session without closing the runtime again.
+      deps.sessionRegistry.handlePTYExit(sessionId);
+      expect(deps.sessionRegistry.getSession(sessionId)).toBeUndefined();
+      await Promise.all([registered.runtime.close(), registered.runtime.close()]);
+      expect(registered.runtime.isRunning).toBe(false);
+    });
 
     test('a Codex that prints an error and exits 2 has that error in the log, once, with its exit code', async () => {
       fakeCodex(ERROR, 2);

@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.3'; // REMI_COMPILED_VERSION
+      return '0.9.4-dev.14'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.3'; // REMI_COMPILED_VERSION
+    return '0.9.4-dev.14'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -123,10 +123,12 @@ import type {
   UnlockedIdentity,
 } from '@remi/shared';
 import { isEncrypted, relayV2, unlockIdentity } from '@remi/shared';
+import { type SubagentControlAction, createSubagentControlResult } from '@remi/shared';
 import {
   CHAT_ACCEPTANCE_CAPABILITY,
   IMAGE_INSERTION_CAPABILITY,
   IMAGE_STAGING_CAPABILITY,
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
   SESSION_COMPACTION_CAPABILITY,
   STRUCTURED_CHAT_CAPABILITY,
   boundedEscape,
@@ -164,6 +166,7 @@ import { runReloadCommand } from './cli/cmd-reload.ts';
 import { runUnstickCommand } from './cli/cmd-unstick.ts';
 import { PID_FILE, PROFILE_REFUSED_EXIT_CODE, readPidFileLive } from './cli/daemon-manager.ts';
 import { DetachScanner } from './cli/detach-scanner.ts';
+import { AcpChatIngress } from './cli/handlers/agy-acp-ingress.ts';
 import { ChatAcceptanceTracker } from './cli/handlers/chat-acceptance.ts';
 import { createCompactEventHandlers } from './cli/handlers/compact-events.ts';
 import {
@@ -192,12 +195,19 @@ import {
 } from './cli/handlers/resume-session-events.ts';
 import { type SessionHandlers, createSessionHandlers } from './cli/handlers/session-events.ts';
 import {
+  type SubagentBoardFields,
   broadcastWorkspaceChange,
   buildSessionList,
   visibleLivePorts as filterVisibleLivePorts,
+  sessionHasChatWriter,
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
 import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
+import { createSubagentBoard } from './cli/handlers/subagent-board-events.ts';
+import {
+  type SubagentControlReply,
+  SubagentControlService,
+} from './cli/handlers/subagent-control-events.ts';
 import {
   type TranscriptHandlers,
   createTranscriptHandlers,
@@ -205,7 +215,7 @@ import {
 import { type TrivialHandlers, createTrivialHandlers } from './cli/handlers/trivial-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
 import { HubClientTracker } from './cli/hub-client-tracker.ts';
-import { buildHubQuestionCensus } from './cli/hub-question-census.ts';
+import { buildVisibleHubQuestionCensus } from './cli/hub-question-census.ts';
 import type { LiveSessionsCollectResult } from './cli/live-sessions-watcher.ts';
 import { startLiveSessionsWatcher } from './cli/live-sessions-watcher.ts';
 import {
@@ -248,13 +258,15 @@ import {
   remiHome,
   serviceCommandRefusal,
 } from './config/remi-home.ts';
+import { acpQualification, parseAcpMcpHostArgs } from './harness/agy/acp-launch.ts';
+import { AGY_ACP_RECEIPT_RELATIVE } from './harness/agy/acp-qualification.ts';
 import { validateAgyArgs, validateAgyRemoteArgs } from './harness/agy/agy-args.ts';
 import {
   agyLaunchRefusal,
   agyOlderRemiNotice,
   agyResumeCommand,
 } from './harness/agy/agy-session.ts';
-import { AgyHarness } from './harness/agy/agy.ts';
+import { AgyAcpHarness, AgyHarness } from './harness/agy/agy.ts';
 import { validateClaudeRemoteArgs } from './harness/claude-args.ts';
 import { attachCommand } from './harness/codex/attach-hint.ts';
 import { validateCodexArgs, validateCodexRemoteArgs } from './harness/codex/codex-args.ts';
@@ -268,10 +280,31 @@ import {
 import { CodexHarness } from './harness/codex/codex.ts';
 import { shortThreadId } from './harness/codex/thread-id.ts';
 import { ClaudeHarness } from './harness/index.ts';
-import type { Harness, HarnessSession } from './harness/index.ts';
+import type { Harness } from './harness/index.ts';
 import { HarnessRegistry } from './harness/registry.ts';
+import type {
+  HarnessSession,
+  HeadlessHarnessSession,
+  RegisteredHarnessSession,
+  TerminalHandle,
+} from './harness/types.ts';
+import { REMI_REGISTERED_HOOK_EVENTS } from './hooks/hook-types.ts';
 import { ForeignSessionEscalator, HookConfigManager, HookServer } from './hooks/index.ts';
 import type { PermissionDeniedHookInput } from './hooks/index.ts';
+import type { LaunchFrame } from './mcp/child-channel.ts';
+import { makeChildWorktree, readChildCheckout } from './mcp/child-checkout.ts';
+import {
+  AcpInboxWriter,
+  ClaudeInboxWriter,
+  ClaudeInputView,
+  CodexInboxWriter,
+  DelegatedSession,
+  type IpcPort,
+  awaitLaunchFrame,
+  refuseLaunch,
+  workerLaunchRefusal,
+} from './mcp/delegated-session.ts';
+import { AGY_ACP_MCP_FLAG, SubagentHub } from './mcp/subagent-hub.ts';
 // Static, unlike the publisher below it: this is a pure decision with no
 // side effects and nothing to load, so there is nothing for a dynamic import
 // to defer -- and it is needed on the path where mDNS never starts at all.
@@ -338,6 +371,12 @@ import {
 } from './session/legacy-writers.ts';
 import { findOlderRemi } from './session/older-remi-probe.ts';
 import { traceQuestionEvent } from './session/question-trace.ts';
+import type { InboxWriter } from './session/session-inbox.ts';
+import {
+  normalizeHarnessSession,
+  normalizeHeadlessHarnessSession,
+  pinnedLaunch,
+} from './session/session-registry.ts';
 import { InterprocessFileLockError } from './storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from './terminal/capture-host.ts';
 import type { TerminalIngress } from './terminal/ingress.ts';
@@ -349,6 +388,7 @@ import { FileDownloadSessionHost, launchDownloadRoots } from './tunnel/file-down
 import { ImageInsertionCoordinator } from './tunnel/image-insertion-coordinator.ts';
 import { ImageStagingService } from './tunnel/image-staging-service.ts';
 import { WorkspaceCache } from './workspace/describe.ts';
+import { findGit, resolveRepository as resolveGitRepository } from './workspace/git.ts';
 import { RecentRepositoryStore } from './workspace/recent-store.ts';
 
 // ---------------------------------------------------------------------------
@@ -513,6 +553,14 @@ const cliSubcommandArg = parsedArgs.subcommandArg;
 // dispatch below, so it falls through to the shared daemon/wrapper boot path.
 const serveMode = cliSubcommand === 'serve';
 const cliDaemonMode = parsedArgs.daemonMode || serveMode;
+// M1: only a hub-spawned session daemon, with the hub's IPC channel, can be delegated.
+if (
+  parsedArgs.internalDelegation &&
+  (serveMode || !parsedArgs.daemonMode || typeof process.send !== 'function')
+) {
+  console.error('--internal-delegation is for session daemons the remi hub launches.');
+  process.exit(2);
+}
 const cliPermanentCode = parsedArgs.permanentCode;
 if (serveMode && !cliNoRelay && (parsedArgs.relay || remiConfig.network.relay)) {
   const notice = legacyRelayUrlNotice(cliSignalingUrl ?? remiConfig.network.signaling_url);
@@ -1167,6 +1215,7 @@ import {
   sessionProfileOwner,
 } from './profiles/session-owner.ts';
 import { sessionProfileRef } from './profiles/session-profile-ref.ts';
+import { sweepSessionUsage } from './profiles/session-usage-sweep.ts';
 import { ClaudeSessionUsage, readProfileLimitWait } from './profiles/session-usage.ts';
 import { UsageHomeSymlinkError, usageFingerprint, usageKey } from './profiles/usage-key.ts';
 import {
@@ -1409,8 +1458,9 @@ try {
 const configAuth = remiConfig.auth.enabled;
 const authEnabled = cliAuth ?? configAuth !== false;
 const publicWsScheme = daemonTls ? 'wss' : 'ws';
-// Startup-only pane gate (#1641): SIGUSR1 config reload never toggles it mid-run.
+// Startup-only pane gates (#1641, #1313): SIGUSR1 config reload never toggles them mid-run.
 const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
+const nativeImagesEnabled = remiConfig.daemon.panes?.native_images === true;
 
 // ---------------------------------------------------------------------------
 // Config (merge: CLI flags > env vars > config file > built-in defaults)
@@ -1510,8 +1560,31 @@ const transcriptFallbackTimers: Map<UUID, ReturnType<typeof setInterval>> = new 
 // transcriptFallbackTimers cleanup below cannot reach, #453). It replaced the
 // `sessionGateHandles`, `sessionTrackers` and `binderClosers` maps, which the
 // launch filled in separately; every session has an entry, a session with no
-// hook server just has nothing held.
-const harnessSessions: Map<UUID, HarnessSession> = new Map();
+// hook server just has nothing held. Each entry is the launch normalized once (A3a): its
+// `runtime` is the same instance the session registry holds, and its `terminal` the same PTY.
+/**
+ * A3b: the Antigravity backend, chosen once. `--backend` (before `--`) on a local launch; for a
+ * session the hub starts (a create request, a delegated launch), only the host's
+ * `[agy] hub_backend`. Absent both, the PTY backend.
+ */
+const agyBackend: 'pty' | 'acp' =
+  harnessId !== 'agy'
+    ? 'pty'
+    : (parsedArgs.agyBackend ??
+      (process.env['REMI_SPAWNED_CHILD'] === '1' || parsedArgs.internalDelegation
+        ? remiConfig.agy.hub_backend
+        : 'pty'));
+const harnessSessions: Map<UUID, RegisteredHarnessSession> = new Map();
+/** The session list's and hello_ack's `acceptsTypedChat` (#1881 P2): the static chat writer. */
+function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
+  const session = harnessSessions.get(sessionId);
+  // A3b: an ACP writer takes chat only from signed connections, so not with authentication off,
+  // and never again once it is retired (fenced, or its session ended).
+  if (session?.promptWriter !== undefined && (!authEnabled || session.promptWriter.retired())) {
+    return false;
+  }
+  return sessionHasChatWriter(session);
+}
 const usageRefreshClosers = new Map<UUID, () => void>();
 function disposeUsageRefresh(sessionId: UUID): void {
   const close = usageRefreshClosers.get(sessionId);
@@ -1545,6 +1618,19 @@ const terminalViewService: { current?: TerminalViewService } = {};
 let browserSessionHost: BrowserLinkSessionHost | undefined;
 let fileDownloadSessionHost: FileDownloadSessionHost | undefined;
 const terminalCaptureHost = new TerminalCaptureHost(REMI_DIR);
+const directConnectionFor = (id: UUID) => {
+  const adapter = registry.getAdapter('websocket');
+  return adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : undefined;
+};
+const isNativeImageCaller = (id: UUID): boolean =>
+  directConnectionFor(id)?.requestsNativeImageIngress === true;
+const canServeNativeImageIngress = (id: UUID): boolean => {
+  if (!nativeImagesEnabled || serveMode || !authEnabled || harnessId !== 'claude') return false;
+  const connection = directConnectionFor(id);
+  if (!connection?.requestsNativeImageIngress || !connection.allowsNativeImageIngressTransport)
+    return false;
+  return Boolean(imageStagingService?.isAvailable(id) && imageInsertionCoordinator);
+};
 const capabilitiesForConnection = (
   id: UUID,
   options?: { terminalView?: boolean },
@@ -1556,13 +1642,22 @@ const capabilitiesForConnection = (
   ...((options?.terminalView ?? terminalViewService.current?.isAvailable(id))
     ? ['terminal_view']
     : []),
-  ...(imageStagingService?.isAvailable(id)
-    ? [IMAGE_STAGING_CAPABILITY, ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : [])]
-    : []),
+  ...(isNativeImageCaller(id)
+    ? canServeNativeImageIngress(id)
+      ? [IMAGE_STAGING_CAPABILITY, IMAGE_INSERTION_CAPABILITY, NATIVE_IMAGE_INGRESS_CAPABILITY]
+      : []
+    : imageStagingService?.isAvailable(id)
+      ? [
+          IMAGE_STAGING_CAPABILITY,
+          ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
+        ]
+      : []),
   ...(structuredChatService?.isAvailable(id) ? [STRUCTURED_CHAT_CAPABILITY] : []),
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
+  // A3b: an agy ACP session reports agy's own settlement of each prompt a chat message sent.
+  ...(agyBackend === 'acp' && !serveMode && authEnabled ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
   // #1751: session daemons (Claude with hook server, or Codex) advertise session compaction.
   ...(!serveMode && (harnessId === 'codex' || (harnessId === 'claude' && hookServer !== null))
     ? [SESSION_COMPACTION_CAPABILITY]
@@ -1658,22 +1753,36 @@ const subagentViews = new SubagentViewRegistry();
 // for an older session still resolves after the liveness store has dropped it.
 // The binding store mirrors every preAssign/update write into it.
 const transcriptIndex = new TranscriptIndex();
+// Interactive subagents (M1): this daemon's delegation, when the hub launched it as a delegating
+// parent or a delegated worker (`--internal-delegation`). Null for every other session and the hub.
+let delegatedSession: DelegatedSession | null = null;
+let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
+/** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
+let delegatedInputView: ClaudeInputView | null = null;
+const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
 const bindingStore = new SessionBindingStore(
   sessionStore,
   transcriptIndex,
-  (daemonTls || relayWanted) && authEnabled && !serveMode
+  // M1: a delegated daemon learns of a rotation at the commit itself, not on its next poll, so a
+  // parent's authority ends before anything can act on the new runtime.
+  bindingObserversWanted || parsedArgs.internalDelegation
     ? {
         beforeWrite: (id) => {
+          if (!bindingObserversWanted) return;
           browserSessionHost?.beforeBindingWrite(id);
           fileDownloadSessionHost?.beforeBindingWrite(id);
           terminalViewService.current?.forgetSession(id);
         },
         afterCommit: (id, expected, mirrorVerified) => {
+          delegatedSession?.noteIncarnation();
+          if (!bindingObserversWanted) return;
           browserSessionHost?.afterBindingCommit(id, expected, mirrorVerified);
           fileDownloadSessionHost?.afterClaudeCommit(id, expected, mirrorVerified);
           if (terminalViewEnabled && expected && mirrorVerified) scheduleTerminalReadiness(id);
         },
         afterHarnessIdentityCommit: (id, harness, expected, committed) => {
+          delegatedSession?.noteIncarnation();
+          if (!bindingObserversWanted) return;
           fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed);
           if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
         },
@@ -1711,6 +1820,8 @@ const workspaceCache = new WorkspaceCache({
           sidecar: remotePolicy.sidecar,
           profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
           limitWait: currentProfileLimitWait,
+          acceptsTypedChat: sessionAcceptsChat,
+          subagentBoard: subagentBoardFor,
           withholdTranscriptPaths: selectedProfile !== undefined,
           currentPort: () => PORT,
           getLivePorts: visibleLivePorts,
@@ -2065,7 +2176,10 @@ const turnTimer = new TurnTimer();
  * change while the daemon runs is seen. `onTurnStop` below is Claude's way in; the Codex harness
  * is handed the same sink and calls it from its `turn/completed` frames.
  */
-const turnEvents = createTurnEventSink({
+
+const turnEventSink = createTurnEventSink({
+  // A delegated worker's parent reads how its turns end; only that push is suppressed (M1).
+  suppressTurnCompleted: () => delegatedSession?.suppressesTurnCompletePush() === true,
   config: () => ({
     onTurnComplete: remiConfig.notifications.on_turn_complete,
     turnCompleteMinSeconds: remiConfig.notifications.turn_complete_min_seconds,
@@ -2085,6 +2199,18 @@ const turnEvents = createTurnEventSink({
   log,
   onError: () => logError('[TurnComplete] push failed'),
 });
+/** The sink, with a delegated worker's mailbox told how each turn ended (M1). */
+const turnEvents: typeof turnEventSink = {
+  turnCompleted: (event) => {
+    if (!event.reentry) delegatedSession?.observeTurn('completed', event.lastAssistantMessage);
+    turnEventSink.turnCompleted(event);
+  },
+  turnFailed: (event) => {
+    delegatedSession?.observeTurn('failed', event.errorDetails ?? event.error);
+    turnEventSink.turnFailed(event);
+  },
+  turnSucceeded: (sessionId) => turnEventSink.turnSucceeded(sessionId),
+};
 
 /**
  * Claude's `Stop` listener (#914): the #914 session filter, then the turn's duration from the
@@ -2218,6 +2344,8 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       sidecar: remotePolicy.sidecar,
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
       limitWait: currentProfileLimitWait,
+      acceptsTypedChat: sessionAcceptsChat,
+      subagentBoard: subagentBoardFor,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
     true,
@@ -2293,6 +2421,158 @@ async function startMdnsIfNeeded(
 }
 
 // ---------------------------------------------------------------------------
+// M2: a delegated worker on the Board, and a parent's worker attention
+// ---------------------------------------------------------------------------
+
+/** Whether a session's owner is hidden from devices (#1749): the transcript handler's rule. */
+function isHiddenSessionOwner(id: string): boolean {
+  return makeIsHiddenSessionOwner({ sessionStore, discovery: transcriptDiscovery }, () => ({
+    profiles: remotePolicy.profiles(),
+    sidecar: remotePolicy.sidecar(),
+  }))(id);
+}
+
+const subagentBoard = createSubagentBoard({
+  delegation: () => delegatedSession,
+  connections: () => {
+    const adapter = registry.getAdapter('websocket');
+    return adapter instanceof WebSocketAdapter ? adapter.directConnections() : [];
+  },
+  sessionOfConnection: (id) => sessionRegistry.getSessionForConnection(id)?.sessionId,
+  isHidden: isHiddenSessionOwner,
+  send: (id, message) => {
+    sendToConnection(id, message);
+  },
+});
+
+/** The list entry's and ack's Board fields of this daemon's delegated worker (M2). */
+function subagentBoardFor(sessionId: UUID): SubagentBoardFields | undefined {
+  return subagentBoard.boardFor(sessionId);
+}
+
+let subagentControlService: SubagentControlService | undefined;
+
+// ---------------------------------------------------------------------------
+// Interactive subagents (M1): a delegated session daemon's side
+// ---------------------------------------------------------------------------
+
+/** The session's messages, with a delegated daemon's mailbox and Claude writer fed first. */
+function delegatedMessageFanout(sessionId: UUID, message: ProtocolMessage): void {
+  try {
+    if (message.type === 'session_update')
+      delegatedClaudeWriter?.noteStatus(message.session.status);
+    delegatedSession?.observeMessage(message);
+  } catch {
+    logError('[Delegation] mailbox bookkeeping failed');
+  }
+  ptyMessageFanout(sessionId, message);
+}
+
+/**
+ * The runtime incarnation: the harness process and its bound session or thread id. Read through
+ * the launch pinned at bind (A3a review), so a replacement launch is no incarnation at all, even
+ * with the same pid and binding; the wire format is unchanged.
+ */
+function delegatedIncarnation(
+  sessionId: UUID,
+  current: () => RegisteredHarnessSession | undefined,
+): string | null {
+  const runtime = current()?.runtime;
+  if (!runtime?.isRunning || runtime.childPid === null) return null;
+  let bound: string | null | undefined;
+  try {
+    const identity = bindingStore.getIdentity(sessionId);
+    bound =
+      harnessId === 'claude'
+        ? bindingStore.get(sessionId)?.claudeSessionId
+        : identity?.harnessSessionId;
+  } catch {
+    return null;
+  }
+  return `${runtime.childPid}|${bound ?? ''}`;
+}
+
+/** Bind this daemon's delegation over the hub's channel; false leaves an ordinary session. */
+async function bindDelegation(sessionId: UUID, launch: LaunchFrame): Promise<boolean> {
+  // The launch this delegation belongs to, pinned now (A3a review): the incarnation and the
+  // writer reads resolve through it, and refuse once the per-session map or the registry holds
+  // another runtime. A missing launch leaves nothing pinned, so the bind fails as before.
+  const pinned = harnessSessions.get(sessionId)?.runtime;
+  const current = (): RegisteredHarnessSession | undefined =>
+    pinned === undefined
+      ? undefined
+      : pinnedLaunch(harnessSessions, sessionRegistry, sessionId, pinned);
+  let writer: InboxWriter | undefined;
+  if (launch.role === 'child') {
+    if (harnessId === 'claude') {
+      delegatedClaudeWriter = new ClaudeInboxWriter({
+        sessionId,
+        pty: () => current()?.terminal,
+        decisions: () => current()?.decisions,
+        promptUp: () => promptUpWiring.promptUp?.(sessionId) ?? null,
+        binding: () => bindingStore.get(sessionId)?.claudeSessionId ?? undefined,
+        inputView: delegatedInputView ?? undefined,
+      });
+      writer = delegatedClaudeWriter;
+    } else if (harnessId === 'agy' && agyAcpHarness !== undefined) {
+      // A3b: the session's one ACP prompt writer; a PTY agy has none and takes no delegation.
+      writer = new AcpInboxWriter({
+        writer: () => current()?.promptWriter,
+        running: () => current()?.runtime.isRunning === true,
+        binding: () => {
+          const identity = bindingStore.getIdentity(sessionId);
+          return identity?.harness === 'agy' ? (identity.harnessSessionId ?? undefined) : undefined;
+        },
+      });
+    } else if (harnessId === 'codex') {
+      writer = new CodexInboxWriter({
+        sessionId,
+        writer: () => current()?.agentChat,
+        threadId: () => bindingStore.getIdentity(sessionId)?.harnessSessionId ?? undefined,
+        running: () => current()?.runtime.isRunning === true,
+      });
+    } else {
+      return false;
+    }
+  }
+  // M2: the delegation's Board callbacks act only while it is this daemon's current delegation.
+  let self: DelegatedSession | null = null;
+  const session = new DelegatedSession({
+    port: process as unknown as IpcPort,
+    launch,
+    sessionId,
+    incarnation: () => delegatedIncarnation(sessionId, current),
+    writer,
+    log,
+    onStateChange: () => {
+      if (self !== null) subagentBoard.publishState(self);
+    },
+    onAgentInput: (text, method) => {
+      if (self !== null) subagentBoard.recordAgentInput(self, text, method);
+    },
+    onAttention: (event) => {
+      if (self !== null) subagentBoard.showAttention(self, event);
+    },
+  });
+  self = session;
+  delegatedSession = session;
+  if (!(await session.bind())) return false;
+  // A runtime change (a new Claude session id, a new Codex thread) ends the delegation. The
+  // binding store's commit observers report it at once; this poll is the backstop for a change
+  // no commit announces (a harness process replaced in place).
+  const watch = setInterval(() => {
+    if (!session.active) {
+      clearInterval(watch);
+      return;
+    }
+    session.noteIncarnation();
+  }, 1_000);
+  watch.unref?.();
+  log(`[Delegation] bound as ${launch.role}`);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Create session helper (shared between wrapper and daemon modes)
 // ---------------------------------------------------------------------------
 async function createNewSession(
@@ -2302,7 +2582,9 @@ async function createNewSession(
   extraArgs: string[] = [],
   passThrough = false,
   reservedRows = 0,
-): Promise<PTYSession> {
+  hostArgs?: readonly string[],
+  observeOutput?: (text: string) => void,
+): Promise<TerminalHandle | undefined> {
   const runtime = securePushContexts.begin(sessionId);
   securePushRuntimes.set(sessionId, runtime);
   liveSessionsRegistry.setNotificationRuntime(sessionId, runtime.instance);
@@ -2358,7 +2640,8 @@ async function createNewSession(
     // Everything Claude-specific (the question tracker, the PTY output parser,
     // the pre-spawn session binding, the hook bridge and the unstarted PTY) is
     // built behind the harness seam, in `harness/claude-session.ts`.
-    const session = await harness.createSession({
+    // Normalized once (A3a): the map and the registry below get one runtime and one terminal.
+    const produced = await harness.createSession({
       sessionId,
       workingDirectory,
       extraArgs,
@@ -2368,14 +2651,22 @@ async function createNewSession(
       sendAndRecord,
       sendMessage,
       ...(passThrough && { onLocalWriteDetach: handleLocalWriteDetach }),
+      ...(hostArgs !== undefined && hostArgs.length > 0 && { hostArgs }),
+      ...(observeOutput !== undefined && { observeOutput }),
     });
+    // A3b: a headless launch (agy ACP) keeps its own runtime and has no terminal.
+    const session =
+      produced.pty === undefined
+        ? normalizeHeadlessHarnessSession(produced as HeadlessHarnessSession)
+        : normalizeHarnessSession(produced as HarnessSession);
     browserSessionHost?.bindSession(sessionId, session);
     harnessSessions.set(sessionId, session);
     startUsageRefreshTick(sessionId, session, runtime.instance);
     fileDownloadSessionHost?.bindSession(sessionId, session);
-    const ptySession = session.pty;
     try {
-      await terminalCaptureHost.prepare(sessionId, ptySession);
+      if (session.terminal !== undefined) {
+        await terminalCaptureHost.prepare(sessionId, session.terminal);
+      }
     } catch {
       terminalViewService.current?.forgetSession(sessionId);
       terminalCaptureHost.retireSession(sessionId);
@@ -2391,7 +2682,7 @@ async function createNewSession(
     sessionRegistry.registerSession(
       sessionId,
       workingDirectory,
-      ptySession,
+      session,
       messageApi,
       locallyOwned,
       persistent,
@@ -2431,7 +2722,7 @@ async function createNewSession(
     // PTY is up. Co-located daemons use it to tell a live sibling from a zombie
     // (daemon process alive, its Claude long dead) so a leftover daemon can no
     // longer permanently wedge our rotation handling (#451).
-    const claudeChildPid = ptySession.childPid;
+    const claudeChildPid = session.runtime.childPid;
     if (claudeChildPid !== null) {
       liveSessionsRegistry.setClaudeChildPid(sessionId, claudeChildPid);
     } else {
@@ -2447,7 +2738,7 @@ async function createNewSession(
     // startTranscriptFallback again here would double-arm the same fallback timer.
 
     browserSessionHost?.finishStartup(true);
-    return ptySession;
+    return session.terminal;
   } catch (error) {
     fileDownloadSessionHost?.retireSession(sessionId);
     terminalViewService.current?.forgetSession(sessionId);
@@ -2622,7 +2913,35 @@ const chatAcceptance = new ChatAcceptanceTracker({
   },
 });
 
+// A3b: a qualified agy ACP session's chat goes through its prompt writer, signed direct
+// connections only, with the device's grant held through the frame write.
+const chatAcceptanceReceivable = (id: UUID): boolean => {
+  if (!capabilitiesForConnection(id).includes(CHAT_ACCEPTANCE_CAPABILITY)) return false;
+  return (
+    directConnectionFor(id)?.connectionClientCapabilities.includes(CHAT_ACCEPTANCE_CAPABILITY) ===
+    true
+  );
+};
+const acpChatIngress =
+  agyBackend === 'acp'
+    ? new AcpChatIngress({
+        identityStore: {
+          withAuthorizationEpochNonblocking: (publicKey, operation, migrate) =>
+            relayTrust.withAuthorizationEpochNonblocking(publicKey, operation, migrate),
+        },
+        sessions: sessionRegistry,
+        bindings: bindingStore,
+        harnessFor: (id) => harnessSessions.get(id),
+        directConnection: (id) => directConnectionFor(id),
+        send: sendToConnection,
+        canReceiveAcceptance: chatAcceptanceReceivable,
+        noteHuman: () => delegatedSession?.inbox?.noteHumanInput(),
+        log,
+      })
+    : undefined;
+
 const inputHandlers: InputHandlers = createInputHandlers({
+  acpIngress: acpChatIngress,
   sessionRegistry,
   bindingStore,
   send: sendToConnection,
@@ -2633,15 +2952,33 @@ const inputHandlers: InputHandlers = createInputHandlers({
   // prompt through its hook. One helper, shared with the tests, like
   // trackerScreenDeps below.
   ...gateAnswerDeps((sessionId) => harnessSessions.get(sessionId)?.decisions),
+  // A3b: a harness's own reason for refusing an answer (an ACP writer that is busy, say).
+  answerRefusalMessage: (sessionId, questionId) =>
+    harnessSessions.get(sessionId)?.decisions.answerRefusalMessage?.(questionId),
   prepareAnswerCommit: (connectionId, sessionId, questionId) =>
     harnessSessions.get(sessionId)?.decisions.requiresAnswerCommit?.(questionId)
-      ? (structuredChatService?.decisionCommit(connectionId, sessionId) ?? null)
+      ? (structuredChatService?.decisionCommit(connectionId, sessionId) ??
+        acpChatIngress?.decisionCommit(connectionId, sessionId) ??
+        null)
       : undefined,
   // #1155: the chat guard reads the one "a prompt is up" signal Stop reads.
   ...promptUpWiring,
   // #1177: a Codex session takes no typed chat (its TUI cannot be read), whatever
   // client sends it; raw keystrokes still reach it.
   acceptsTypedChat: (sessionId) => harnessSessions.get(sessionId)?.acceptsTypedChat,
+  // M1: a delegated worker's human chat goes through its inbox, latch first.
+  humanInput: {
+    serialize: async (_sessionId, effect) => {
+      const inbox = delegatedSession?.inbox;
+      if (!inbox) {
+        await effect();
+        return 'ran';
+      }
+      const result = await inbox.runHuman(effect);
+      return result === undefined ? 'ran' : 'full';
+    },
+    noteRaw: () => delegatedSession?.inbox?.noteHumanInput(),
+  },
   // #585: a locally answered question dismisses its card + lock-screen push on
   // every other client.
   // #1235: the handler says whether the answer was applied, and from where.
@@ -2730,7 +3067,7 @@ function usageCandidateGroups(
 
 const refreshDiscoveryPolicy = createRefreshDiscoveryPolicy(CONFIG_PATH, currentProfilesStrict);
 
-function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: string): void {
+function startUsageRefreshTick(id: UUID, session: RegisteredHarnessSession, runtime: string): void {
   let published: RefreshOwner | undefined;
   let publishedContext: object | undefined;
   const profile = profileMetadata?.profile ?? 'default';
@@ -2755,7 +3092,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
       if (
         !context ||
         !managed ||
-        !session.pty.isRunning ||
+        !session.runtime.isRunning ||
         (kind !== 'codex' && kind !== 'claude') ||
         !binding?.harnessSessionId
       ) {
@@ -2784,7 +3121,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
         if (
           published !== owner ||
           harnessSessions.get(id) !== session ||
-          !session.pty.isRunning ||
+          !session.runtime.isRunning ||
           securePushRuntimes.get(id)?.instance !== runtime ||
           (kind === 'codex' && session.usage?.billing?.() !== context)
         )
@@ -2830,7 +3167,7 @@ function startUsageRefreshTick(id: UUID, session: HarnessSession, runtime: strin
 }
 
 function currentProfileLimitWait(id: UUID, profile: string, binding: string) {
-  if (!harnessSessions.get(id)?.pty.isRunning) return;
+  if (!harnessSessions.get(id)?.runtime.isRunning) return;
   try {
     return readProfileLimitWait(REMI_DIR, id, profile, binding);
   } catch {
@@ -2870,7 +3207,7 @@ function createClaudeUsage(sessionId: UUID) {
   const current = () =>
     ownsRuntime() &&
     harnessId === 'claude' &&
-    harnessSessions.get(sessionId)?.pty.isRunning === true;
+    harnessSessions.get(sessionId)?.runtime.isRunning === true;
   const observeWait = () => {
     if (!current()) return;
     const context = terminalCaptureHost.contextFor(sessionId);
@@ -3101,7 +3438,7 @@ const codexHarness =
       })
     : undefined;
 const agyHarness =
-  harnessId === 'agy'
+  harnessId === 'agy' && agyBackend === 'pty'
     ? new AgyHarness({
         hooksDir: path.join(REMI_DIR, 'hooks'),
         sessionRegistry,
@@ -3115,6 +3452,7 @@ const agyHarness =
         env: () => launchEnvironment ?? process.env,
         ...(launchEnvironment && { completeEnv: true }),
         ...(profileMetadata && { profileMetadata }),
+        permissionCards: () => remiConfig.agy.permission_cards,
         permissionTimeoutSec: (hasLocalTerminal) =>
           Math.max(
             permissionHoldPolicy(hasLocalTerminal, remiConfig.prompts).permissionRequestTimeoutSec,
@@ -3134,7 +3472,37 @@ const agyHarness =
         log,
       })
     : undefined;
-const harness: Harness = codexHarness ?? agyHarness ?? claudeHarness;
+/** A3b: where this host keeps its ACP qualification and the sessions remi created over ACP. */
+const agyAcpOptions = {
+  acpHome: remiConfig.agy.acp_home,
+  receiptPath: path.join(REMI_DIR, AGY_ACP_RECEIPT_RELATIVE),
+  ledgerPath: path.join(REMI_DIR, 'agy-acp', 'sessions.json'),
+  tmpRoot: path.join(REMI_DIR, 'agy-acp', 'tmp'),
+  everydayHome: os.homedir(),
+  env: () => launchEnvironment ?? process.env,
+  remiVersion: REMI_VERSION,
+};
+const agyAcpHarness =
+  harnessId === 'agy' && agyBackend === 'acp'
+    ? new AgyAcpHarness({
+        sessionRegistry,
+        sessionStore,
+        bindingStore,
+        liveSessionsRegistry,
+        currentPort: () => PORT,
+        cleanup,
+        turnEvents,
+        ...(profileMetadata && { profileMetadata }),
+        maxBulletLength: () => MAX_BULLET_LENGTH,
+        onQuestionResolved,
+        legacyWriters,
+        log,
+        acp: agyAcpOptions,
+        // M1: a delegated parent's one MCP server (the shim), from the hub's private channel only.
+        mcpServers: (ctx) => parseAcpMcpHostArgs(ctx.hostArgs, AGY_ACP_MCP_FLAG),
+      })
+    : undefined;
+const harness: Harness = codexHarness ?? agyAcpHarness ?? agyHarness ?? claudeHarness;
 
 /** What a remote requester is told when the older-daemon gate refuses a Codex session (G8): no pid, no file. */
 const LEGACY_WRITER_CLIENT_TEXT =
@@ -3316,6 +3684,28 @@ if (codexHarness) {
   await warnIfOlderRemiFound(olderRemiNotice);
 }
 let agyLaunchArgs: string[] = [];
+if (agyAcpHarness) {
+  // A3b: ACP runs without a terminal, so only as a daemon; every check before anything starts.
+  if (!cliDaemonMode) {
+    console.error(
+      'remi agy --backend acp runs without a terminal: add --daemon (or start it from the hub).',
+    );
+    process.exit(2);
+  }
+  const loose = looseArgs(parsedArgs);
+  if (loose.length > 0) {
+    console.error(
+      `remi agy --daemon takes its Antigravity arguments after \`--\`; not recognized: ${loose.join(' ')}`,
+    );
+    process.exit(2);
+  }
+  const preflight = agyAcpHarness.preflight(parsedArgs.explicitArgs, process.cwd());
+  if (!preflight.ok) {
+    console.error(preflight.message);
+    process.exit(preflight.exitCode);
+  }
+  agyLaunchArgs = [...parsedArgs.explicitArgs];
+}
 if (agyHarness) {
   const loose = cliDaemonMode ? looseArgs(parsedArgs) : [];
   if (loose.length > 0) {
@@ -3341,6 +3731,8 @@ const sessionHandlers: SessionHandlers = createSessionHandlers({
   sidecar: remotePolicy.sidecar,
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
   limitWait: currentProfileLimitWait,
+  acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
   machine: machineDescriptor,
@@ -3390,6 +3782,8 @@ const transcriptHandlers: TranscriptHandlers = createTranscriptHandlers({
   // A harness that reads its own history (Codex's app-server, #1180) answers a transcript load
   // itself; Claude's sessions have no chat and take the transcript-file path.
   chatFor: (sessionId) => harnessSessions.get(sessionId)?.chat,
+  // M2: a delegated worker's kept agent rows, for an opted-in requester of its history.
+  extraRows: (id, sessionId) => subagentBoard.agentRowsFor(id, sessionId),
   send: sendToConnection,
 });
 
@@ -3431,6 +3825,73 @@ const createSessionHandlers_: CreateSessionHandlers = createCreateSessionHandler
       recentRepositoryStore.remember(directory, repository),
   }),
 });
+
+/**
+ * Interactive subagents (M1): the hub's private socket for enrolled parents' MCP shims and the
+ * owner's `remi subagents` command. Delegated launches reuse the create path's checks, port
+ * reservation, workspace resolver and spawn, with the hub's own launch descriptor.
+ */
+const subagentHub: SubagentHub | null = serveMode
+  ? new SubagentHub({
+      remiHome: REMI_DIR,
+      startDelegated: async (directory, extra, launch) => {
+        const outcome = await createSessionHandlers_.startSession(directory, extra, undefined, {
+          onSpawn: launch.onSpawn,
+          ...(launch.beforeSpawn !== undefined && { beforeSpawn: launch.beforeSpawn }),
+        });
+        return outcome.ok
+          ? { ok: true, sessionId: outcome.sessionId, port: outcome.port }
+          : outcome;
+      },
+      availableHarnesses: () => harnessRegistry.available(),
+      liveSession: (id) => {
+        const entry = liveSessionsRegistry.listLive().find((e) => e.sessionId === id);
+        return entry ? { pid: entry.pid } : null;
+      },
+      ownerKey: () => localCapabilityToken || null,
+      // One host-resolved remi executable; the entry point when running from source.
+      shimCommand: () =>
+        import.meta.path.startsWith('/$bunfs/')
+          ? { command: process.execPath, args: [] }
+          : {
+              command: process.execPath,
+              args: ['--no-env-file', path.resolve(import.meta.dir, 'entry.ts')],
+            },
+      ordinaryCodexHome: () =>
+        process.env['CODEX_HOME']
+          ? path.resolve(process.env['CODEX_HOME'])
+          : path.join(os.homedir(), '.codex'),
+      ordinaryCodexHomes: () => {
+        if ('error' in remiConfig.profiles) return null;
+        const homes = [path.join(os.homedir(), '.codex')];
+        if (process.env['CODEX_HOME']) homes.push(path.resolve(process.env['CODEX_HOME']));
+        for (const profile of Object.values(remiConfig.profiles.entries)) {
+          if (profile.codex) homes.push(profile.codex.dir);
+        }
+        return homes;
+      },
+      // Codex parents stay disabled in this build: native fork, resume and thread rotation have
+      // not qualified on a dedicated home yet (M1 evidence), so no verified home is passed.
+      codexParentHome: undefined,
+      // A3b: agy parents and workers only when the host chose the ACP backend for hub sessions.
+      ...(remiConfig.agy.hub_backend === 'acp' && {
+        agyAcp: () => acpQualification(agyAcpOptions),
+      }),
+      resolveRepository: async (directory) => {
+        const git = findGit();
+        if (git === null) return { ok: false, error: 'git is not available on this machine' };
+        const found = await resolveGitRepository(git, directory, Date.now() + 60_000);
+        return found.kind === 'repository' && !found.mainIsBare
+          ? { ok: true, repository: found.repository, top: found.top }
+          : { ok: false, error: 'the directory is not in a checkout of a git repository' };
+      },
+      childCheckout: (repository, branch) => readChildCheckout(repository, branch),
+      remiStatusLine: path.join(REMI_DIR, 'statusline.sh'),
+      makeChildWorktree: (repository, commit, branch, directory, recheck) =>
+        makeChildWorktree(repository, commit, branch, directory, recheck),
+      log,
+    })
+  : null;
 
 const resumeSessionHandlers: ResumeSessionHandlers = createResumeSessionHandlers({
   // The ack after a resume is its own read phase: creating the session wrote a new record.
@@ -3489,9 +3950,15 @@ const hubClientTracker: HubClientTracker | null = serveMode
         sendToConnection(connectionId, message);
       },
       broadcast: (message) => registry.broadcast(message),
-      // #786/#787: the same listLive() read the plain session count used,
-      // now also flattened into the pending-question census.
-      getCensus: () => buildHubQuestionCensus(liveSessionsRegistry.listLive()),
+      // All WebSocket clients, including loopback and relay, share this filtered census (#1833).
+      getCensus: () =>
+        remotePolicy.run(() =>
+          buildVisibleHubQuestionCensus(liveSessionsRegistry.listLive(), {
+            profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
+            profiles: remotePolicy.profiles,
+            sidecar: remotePolicy.sidecar,
+          }),
+        ),
       // Re-checked on every census build/change-check (#788): a cheap fs
       // stat, cheap enough to not bother caching across calls.
       getAutostartState: () => detectAutostartState(process.platform, os.homedir()),
@@ -3606,6 +4073,8 @@ function publishSessionReadiness(
           capabilities,
           remiVersion: REMI_VERSION,
           harnesses: () => harnessRegistry.available(),
+          acceptsTypedChat: sessionAcceptsChat,
+          subagentBoard: subagentBoardFor,
         },
         id,
         sessionId,
@@ -3650,6 +4119,10 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
   currentOwnedSession,
   harnessId,
   harnesses: () => harnessRegistry.available(),
+  acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
+  // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
+  afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),
   trackConnection: (id, adapterType) => registry.trackConnection(id, adapterType),
   untrackConnection: (id) => registry.untrackConnection(id),
   onConnectionAdded: () => updateRemiStatus({ connections: remiStatus.connections + 1 }),
@@ -3670,6 +4143,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
     browserLinkService?.forgetConnection(id);
     terminalViewService.current?.forgetConnection(id);
     structuredChatService?.forgetConnection(id);
+    subagentControlService?.forgetConnection(id);
     forgetConnectionToken(id);
     void imageStagingService?.invalidateConnection(id);
     imageInsertionCoordinator?.invalidateConnection(id);
@@ -3737,6 +4211,25 @@ let sharedEvents = {
       browserLinkService?.handleReceiver(id, request);
     },
   }),
+  // M2: take over or hand back a delegated worker from a signed direct attachment.
+  onSubagentControl: async (
+    connectionId: UUID,
+    sessionId: UUID,
+    requestId: UUID,
+    action: SubagentControlAction,
+  ) => {
+    const reply = (result: SubagentControlReply): void => {
+      sendToConnection(
+        connectionId,
+        createSubagentControlResult(requestId, sessionId, result.outcome, result.humanActive),
+      );
+    };
+    if (!subagentControlService) {
+      reply({ outcome: 'refused' });
+      return;
+    }
+    await subagentControlService.handle(connectionId, sessionId, requestId, action, reply);
+  },
   onStructuredChat: async (
     connectionId: UUID,
     request: import('@remi/shared').ChatSubmitRequest,
@@ -3758,11 +4251,40 @@ let sharedEvents = {
       code: 'unavailable',
     });
   },
-  ...createImageInsertionHandlers({
-    service: () => imageStagingService,
-    coordinator: () => imageInsertionCoordinator,
-    send: sendToConnection,
-  }),
+  ...(() => {
+    const base = createImageInsertionHandlers({
+      service: () => imageStagingService,
+      coordinator: () => imageInsertionCoordinator,
+      send: sendToConnection,
+    });
+    return {
+      onImageInsert: async (
+        connectionId: UUID,
+        ingress: Exclude<
+          import('@remi/shared').ImageInsertionIngressResult,
+          { kind: 'uncorrelatable' }
+        >,
+      ) => {
+        if (isNativeImageCaller(connectionId) && !canServeNativeImageIngress(connectionId)) {
+          const correlation =
+            ingress.kind === 'request'
+              ? { requestId: ingress.request.id, sessionId: ingress.request.sessionId }
+              : ingress.correlation;
+          sendToConnection(connectionId, {
+            type: 'image_insert_result',
+            id: generateId(),
+            timestamp: now(),
+            requestId: correlation.requestId,
+            sessionId: correlation.sessionId,
+            outcome: 'refused',
+            code: 'unavailable',
+          });
+          return;
+        }
+        await base.onImageInsert(connectionId, ingress);
+      },
+    };
+  })(),
   onImageUpload: async (
     connectionId: UUID,
     ingress: Exclude<import('@remi/shared').ImageStagingIngressResult, { kind: 'uncorrelatable' }>,
@@ -3770,7 +4292,10 @@ let sharedEvents = {
     const deliver = (message: import('@remi/shared').ImageStagingMessage) => {
       sendToConnection(connectionId, message);
     };
-    if (imageStagingService) {
+    if (
+      imageStagingService &&
+      (!isNativeImageCaller(connectionId) || canServeNativeImageIngress(connectionId))
+    ) {
       if (ingress.kind === 'request')
         await imageStagingService.handle(connectionId, ingress.request, deliver);
       else imageStagingService.refuseMalformed(connectionId, ingress.correlation, deliver);
@@ -4111,6 +4636,8 @@ const websocketConfigFor = (port: number): Partial<WebSocketAdapterConfig> => ({
   authenticator,
   allowedOrigins: remiConfig.daemon.allowed_origins,
   capabilityToken: localCapabilityToken,
+  nativeImageIngressEnabled:
+    nativeImagesEnabled && !serveMode && authEnabled && harnessId === 'claude',
   ...(localRelayControl && { relayControl: localRelayControl }),
   ...(daemonTls && { tls: daemonTls, localControl: { home: REMI_DIR } }),
 });
@@ -4190,6 +4717,13 @@ if (!serveMode && authEnabled && harnessId === 'codex') {
     directAdapter: () => {
       const adapter = registry.getAdapter('websocket');
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    // M1: a delegated worker's human chat goes through its inbox, latch first.
+    humanChat: async (effect) => {
+      const inbox = delegatedSession?.inbox;
+      if (!inbox) return effect();
+      // A full inbox refuses `busy`, which is already one of the codec's outcomes.
+      return inbox.runHuman(effect);
     },
   });
 }
@@ -4333,6 +4867,20 @@ function cleanup(): Promise<void> {
   cleanupTask ??= performCleanup();
   return cleanupTask;
 }
+// M2: a session daemon with authentication serves remote takeover of its delegated worker; the
+// target is read per request, so a daemon that is not (or no longer) a worker refuses.
+if (!serveMode && authEnabled) {
+  subagentControlService = new SubagentControlService({
+    identityStore: relayTrust,
+    sessions: sessionRegistry,
+    directAdapter: () => {
+      const adapter = registry.getAdapter('websocket');
+      return adapter instanceof WebSocketAdapter ? adapter : undefined;
+    },
+    target: (sessionId) => subagentBoard.controlTarget(sessionId),
+  });
+}
+
 async function performCleanup(): Promise<void> {
   fileDownloadSessionHost?.cancelAll();
   browserSessionHost?.cancelAll();
@@ -4340,6 +4888,13 @@ async function performCleanup(): Promise<void> {
   terminalViewService.current?.close();
   imageInsertionCoordinator?.close();
   structuredChatService?.close();
+  subagentControlService?.close();
+  delegatedSession?.close('the session daemon is stopping');
+  try {
+    await subagentHub?.stop();
+  } catch {
+    logError('[Subagents] cleanup failed');
+  }
   if (imageStagingService && !(await imageStagingService.close()))
     logError('Image staging cleanup remains charged until process exit.');
   for (const sessionId of securePushRuntimes.keys()) retireSecurePushRuntime(sessionId);
@@ -4498,6 +5053,7 @@ resolveShellPath(
   { log, error: logError },
   harnessId === 'codex' ? 'codex' : harnessId === 'agy' ? 'agy' : 'claude',
 );
+sweepSessionUsage(REMI_DIR, serveMode, logError);
 
 if (cliDaemonMode) {
   console.log(serveMode ? 'Starting Remi hub...' : 'Starting Remi daemon...');
@@ -4723,6 +5279,15 @@ if (cliDaemonMode) {
       await registry.startAdapter('relay');
     }
 
+    if (subagentHub) {
+      try {
+        await subagentHub.start();
+      } catch (err) {
+        // Interactive subagents are optional; the hub serves everything else without them.
+        logError(`[Subagents] the private socket is unavailable: ${errorToString(err)}`);
+      }
+    }
+
     console.log('');
     console.log('Remi hub ready!');
     console.log(`  WebSocket: ${publicWsScheme}://${bindHost}:${PORT}/ws`);
@@ -4745,6 +5310,29 @@ if (cliDaemonMode) {
     const workingDirectory = process.cwd();
     const sessionId = sessionRegistry.createSessionId();
     setPrimarySessionId(sessionId);
+
+    // M1: a delegated launch takes its descriptor from the hub's IPC channel before anything
+    // starts. Without one, it does not start at all.
+    let delegatedLaunch: LaunchFrame | null = null;
+    if (parsedArgs.internalDelegation) {
+      delegatedLaunch = await awaitLaunchFrame(process as unknown as IpcPort, 10_000);
+      if (
+        delegatedLaunch === null ||
+        (delegatedLaunch.codexHome !== undefined &&
+          (harnessId !== 'codex' || delegatedLaunch.role !== 'parent'))
+      ) {
+        console.error('The hub did not send a usable delegated launch; not starting.');
+        process.exit(2);
+      }
+      if (delegatedLaunch.role === 'child' && harnessId === 'claude') {
+        delegatedInputView = new ClaudeInputView();
+      }
+      if (delegatedLaunch.codexHome !== undefined) {
+        // A delegated Codex parent's TUI and remi's app-server client share its dedicated home.
+        process.env['CODEX_HOME'] = delegatedLaunch.codexHome;
+        if (launchEnvironment) launchEnvironment['CODEX_HOME'] = delegatedLaunch.codexHome;
+      }
+    }
 
     updateRemiStatus({ wsPort: PORT, sessionId, sessionStatus: 'starting', mode: 'session' });
 
@@ -4791,6 +5379,29 @@ if (cliDaemonMode) {
       }
     }
 
+    // M1 (ADV-M1): a delegated worker checks what its harness will actually read, remi's own
+    // hooks just installed included, against the policy the hub compared; any difference, or
+    // anything unverified, and the harness never starts.
+    if (delegatedLaunch !== null) {
+      const refusal = workerLaunchRefusal(delegatedLaunch, harnessId, workingDirectory, {
+        codexHome: process.env['CODEX_HOME']
+          ? path.resolve(process.env['CODEX_HOME'])
+          : path.join(os.homedir(), '.codex'),
+        remiHooks:
+          hookConfigManager !== null && hookServer !== null
+            ? { url: hookServer.url, events: REMI_REGISTERED_HOOK_EVENTS }
+            : undefined,
+        remiStatusLine: path.join(REMI_DIR, 'statusline.sh'),
+        ...(agyAcpHarness !== undefined && { agy: () => acpQualification(agyAcpOptions) }),
+      });
+      if (refusal !== null) {
+        console.error(`Delegated worker refused before its harness started: ${refusal}`);
+        hookConfigManager?.uninstall();
+        await refuseLaunch(process as unknown as IpcPort, delegatedLaunch, refusal);
+        process.exit(2);
+      }
+    }
+
     // Register in live-sessions so remi ls can discover this daemon
     liveSessionsRegistry.register({
       sessionId,
@@ -4810,12 +5421,16 @@ if (cliDaemonMode) {
       await createNewSession(
         sessionId,
         workingDirectory,
-        ptyMessageFanout,
+        delegatedLaunch === null ? ptyMessageFanout : delegatedMessageFanout,
         harnessId === 'codex'
           ? codexLaunchArgs
           : harnessId === 'agy'
             ? agyLaunchArgs
             : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+        false,
+        0,
+        delegatedLaunch?.hostArgs,
+        delegatedInputView === null ? undefined : (text) => delegatedInputView?.note(text),
       );
     } catch (err) {
       const msg = errorToString(err);
@@ -4824,6 +5439,11 @@ if (cliDaemonMode) {
       await registry.stopAll();
       // A Codex or Antigravity launch the harness refuses after the preflight passed keeps its own exit code.
       process.exit(codexLaunchRefusal(err)?.exitCode ?? agyLaunchRefusal(err)?.exitCode ?? 1);
+    }
+
+    if (delegatedLaunch !== null && !(await bindDelegation(sessionId, delegatedLaunch))) {
+      // The session runs on as an ordinary one; it just has no delegation.
+      logError('[Delegation] the hub channel did not bind; running without delegation');
     }
 
     const managedSession = sessionRegistry.getSession(sessionId);
@@ -5086,7 +5706,7 @@ if (cliDaemonMode) {
   // Create and start the primary PTY session
   let ptySession: PTYSession;
   try {
-    ptySession = await createNewSession(
+    const terminal = await createNewSession(
       sessionId,
       workingDirectory,
       ptyMessageFanout,
@@ -5094,6 +5714,9 @@ if (cliDaemonMode) {
       true, // pass-through mode
       reservedRows,
     );
+    // A wrapper always has a terminal; a headless backend is refused before it gets here.
+    if (terminal === undefined) throw new Error('the session has no terminal');
+    ptySession = terminal;
   } catch (err) {
     if (harnessId !== 'codex' && harnessId !== 'agy') throw err;
     // A Codex/Antigravity launch that fails after boot used to die as an unhandled rejection with its

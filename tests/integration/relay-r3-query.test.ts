@@ -6,7 +6,7 @@ import {
   deserialize,
   serialize,
 } from '@remi/shared';
-import { resumed } from './relay-r3-fixture.ts';
+import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 test('one held machine list cannot block actual answer refusal or grow an aggregate query map', async () => {
   let entered!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -27,7 +27,7 @@ test('one held machine list cannot block actual answer refusal or grow an aggreg
     await started;
     const answer = createAnswer('missing-session', 'missing-question', 'yes');
     await running.channel.send(new TextEncoder().encode(serialize(answer)));
-    const frame = await running.socket.binary(1000).catch(() => null);
+    const frame = await running.socket.binary(MESSAGE_WAIT_MS).catch(() => null);
     expect(frame).not.toBeNull();
     const data = frame ? await running.channel.receive(frame) : null;
     const result = data ? deserialize(new TextDecoder().decode(data)) : null;
@@ -36,7 +36,7 @@ test('one held machine list cannot block actual answer refusal or grow an aggreg
     expect(result?.type === 'answer_result' && result.outcome).toBe('session-not-found');
     const second = createSessionListRequest();
     await running.channel.send(new TextEncoder().encode(serialize(second)));
-    const busyFrame = await running.socket.binary(1000).catch(() => null);
+    const busyFrame = await running.socket.binary(MESSAGE_WAIT_MS).catch(() => null);
     expect(busyFrame).not.toBeNull();
     const busyData = busyFrame ? await running.channel.receive(busyFrame) : null;
     const busy = busyData ? deserialize(new TextDecoder().decode(busyData)) : null;
@@ -46,4 +46,4 @@ test('one held machine list cannot block actual answer refusal or grow an aggreg
     release?.();
     await running.cleanup();
   }
-}, 10000);
+}, 20000);

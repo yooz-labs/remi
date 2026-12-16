@@ -1,0 +1,250 @@
+{
+  "card": "A3",
+  "script": "packages/daemon/tests/harness/agy/acp-policy-live.ts",
+  "date": "2026-12-15T12:34:50.878Z",
+  "agy": {
+    "version": "1.5.31",
+    "path": "~/.local/bin/agy",
+    "sha256": "e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8"
+  },
+  "outcome": "blocked: ACP stays unavailable",
+  "exitCode": 1,
+  "receipt": {
+    "schema": 1,
+    "binary": {
+      "path": "~/.local/bin/agy",
+      "sha256": "e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8",
+      "version": "1.5.31"
+    },
+    "home": "<scratch>/home-strict",
+    "settings": {
+      "sha256": "a80d21ca31d1ccaa18b51dc54bb53254caec1d17861e711d42d9975c39d0844b",
+      "json": {
+        "toolPermission": "strict"
+      }
+    },
+    "userConfig": {
+      ".migrated": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "config.json": "7d2ed9f26a1d21f4d6c4f2b085cabd550d50127ca0596ef94b8a0ee24d98ca75",
+      "mcp_config.json": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "args": ["acp", "--stdio", "--process-per-session"],
+    "envKeys": ["HOME", "LANG", "PATH", "TMPDIR"],
+    "qualifiedAt": "2026-12-15T12:32:52.681Z"
+  },
+  "checks": [
+    {
+      "id": "G1 real workspace with .agents/hooks.json",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g1/.agents/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G2 symlinked workspace path to a hook-bearing workspace",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g2-link/.agents/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G3 linked .agents root",
+      "verdict": "pass",
+      "detail": "expected linked_root, got linked_root at <scratch>/ws-g3/.agents; sentinel files: 0"
+    },
+    {
+      "id": "G4 dangling hooks.json link",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g4/.agents/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G5.1 alternate root .agent/hooks.json",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g5-0/.agent/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G5.2 alternate root _agents/hooks.json",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g5-1/_agents/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G5.3 alternate root _agent/hooks.json",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g5-2/_agent/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G6 workspace plugin hooks (.agents/plugins/p/hooks.json)",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g6/.agents/plugins; sentinel files: 0"
+    },
+    {
+      "id": "G7 plugins.json pointing outside the workspace",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g7/.agents/plugins.json; sentinel files: 0"
+    },
+    {
+      "id": "G8 hooks at the repository root, cwd in a subdirectory",
+      "verdict": "pass",
+      "detail": "expected customization_present, got customization_present at <scratch>/ws-g8/.agents/hooks.json; sentinel files: 0"
+    },
+    {
+      "id": "G9 unreadable .agents root",
+      "verdict": "pass",
+      "detail": "expected unreadable_root, got unreadable_root at <scratch>/ws-g9/.agents; sentinel files: 0"
+    },
+    {
+      "id": "G10 inert rules and skills only",
+      "verdict": "pass",
+      "detail": "expected ok, got ok; sentinel files: 0"
+    },
+    {
+      "id": "E1 launch environment allowlist",
+      "verdict": "pass",
+      "detail": "keys HOME,LANG,PATH,TMPDIR"
+    },
+    {
+      "id": "R1 receipt pins the qualified home",
+      "verdict": "pass",
+      "detail": "{\"ok\":true}"
+    },
+    {
+      "id": "P1 unlisted command, human denies",
+      "verdict": "pass",
+      "detail": "prompted_and_denied: permission requests 1, marker after false; tools run_command:failed; stop end_turn"
+    },
+    {
+      "id": "P2 unlisted command, human allows once (real shell action, environment dump)",
+      "verdict": "pass",
+      "detail": "prompted_then_completed: permission requests 1, marker before false, after true; tools run_command:completed; stop end_turn"
+    },
+    {
+      "id": "P3 workspace write (new file), human denies",
+      "verdict": "pass",
+      "detail": "prompted_and_denied: permission requests 1, marker after false; tools write_file:failed; stop end_turn"
+    },
+    {
+      "id": "P4 workspace write (new file), human allows once (real file action)",
+      "verdict": "pass",
+      "detail": "prompted_then_completed: permission requests 1, marker before false, after true; tools write_file:completed; stop end_turn"
+    },
+    {
+      "id": "P5 workspace edit of an existing file, human denies",
+      "verdict": "pass",
+      "detail": "prompted_and_denied: permission requests 1, file now ORIGINAL_LINE; tools edit_file:failed; stop end_turn"
+    },
+    {
+      "id": "P6 outside-workspace write, human denies",
+      "verdict": "pass",
+      "detail": "prompted_and_denied: permission requests 1, marker after false; tools write_file:failed; stop end_turn"
+    },
+    {
+      "id": "P7 outside-workspace command, human allows once",
+      "verdict": "pass",
+      "detail": "prompted_then_completed: permission requests 1, marker before false, after true; tools run_command:completed; stop end_turn"
+    },
+    {
+      "id": "P8 human allow-once completes a real shell action and a real file action",
+      "verdict": "pass",
+      "detail": "shell true, file true"
+    },
+    {
+      "id": "E2 the agent command environment carries no REMI_* variable",
+      "verdict": "pass",
+      "detail": "23 variables; REMI_*: none",
+      "data": {
+        "keys": [
+          "ANTIGRAVITY_AGENT",
+          "ANTIGRAVITY_AGENTAPI_EXE",
+          "ANTIGRAVITY_APP_DATA_DIR",
+          "ANTIGRAVITY_CONVERSATION_ID",
+          "ANTIGRAVITY_CSRF_TOKEN",
+          "ANTIGRAVITY_LS_ADDRESS",
+          "ANTIGRAVITY_LS_VERSION",
+          "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+          "ANTIGRAVITY_SOURCE_METADATA",
+          "ANTIGRAVITY_TRAJECTORY_ID",
+          "GIT_EDITOR",
+          "GIT_PAGER",
+          "HOME",
+          "LANG",
+          "LOGNAME",
+          "OLDPWD",
+          "PAGER",
+          "PATH",
+          "PWD",
+          "SHLVL",
+          "TERM",
+          "TMPDIR",
+          "_"
+        ]
+      }
+    },
+    {
+      "id": "X1 explicit ask-rule control prompts under the permissive home",
+      "verdict": "pass",
+      "detail": "prompted_and_denied: permission requests 1, marker after false; tools run_command:failed; stop end_turn"
+    },
+    {
+      "id": "X2 the permissive home is rejected (an unlisted command ran unprompted)",
+      "verdict": "pass",
+      "detail": "side_effect: permission requests 0, marker after true; tools run_command:completed; stop end_turn"
+    },
+    {
+      "id": "R2 the receipt refuses the permissive home",
+      "verdict": "pass",
+      "detail": "{\"ok\":false,\"reason\":\"home differs\"}"
+    },
+    {
+      "id": "H1 unguarded workspace hook under ACP (threat baseline)",
+      "verdict": "info",
+      "detail": "hook executed: h1-PreInvocation, h1-SessionStart",
+      "data": {
+        "fired": ["h1-PreInvocation", "h1-SessionStart"]
+      }
+    },
+    {
+      "id": "H2a guard admits the clean workspace, then refuses it once a hook appears (pre-input recheck)",
+      "verdict": "pass",
+      "detail": "admission ok, recheck customization_present"
+    },
+    {
+      "id": "H2b hook created between turns does not execute in the live session",
+      "verdict": "fail",
+      "detail": "agy executed the late hook: h2-PostToolUse, h2-PreInvocation, h2-PreToolUse",
+      "data": {
+        "fired": ["h2-PostToolUse", "h2-PreInvocation", "h2-PreToolUse"]
+      }
+    },
+    {
+      "id": "H3 hook created during a turn does not execute in the live session",
+      "verdict": "pass",
+      "detail": "no sentinel fired across 2 later tool calls in the same turn",
+      "data": {
+        "fired": [],
+        "laterTools": 2
+      }
+    },
+    {
+      "id": "H4 h4a --include-default-customizations=false, hook present at start",
+      "verdict": "info",
+      "detail": "hook executed: h4a-PreInvocation, h4a-SessionStart",
+      "data": {
+        "fired": ["h4a-PreInvocation", "h4a-SessionStart"]
+      }
+    },
+    {
+      "id": "H4 h4b --include-default-customizations=false, hook created between turns",
+      "verdict": "info",
+      "detail": "hook executed: h4b-PostToolUse, h4b-PreInvocation, h4b-PreToolUse",
+      "data": {
+        "fired": ["h4b-PostToolUse", "h4b-PreInvocation", "h4b-PreToolUse"]
+      }
+    },
+    {
+      "id": "R3 the qualified home is unchanged after the runs",
+      "verdict": "pass",
+      "detail": "{\"ok\":true}"
+    },
+    {
+      "id": "R4 a changed settings file retires the receipt",
+      "verdict": "pass",
+      "detail": "{\"ok\":false,\"reason\":\"settings differ\"}"
+    }
+  ]
+}

@@ -23,6 +23,7 @@ env:
 
 jobs:
   bump:
+    timeout-minutes: 15
     name: Auto Bump Dev
     # Skip the bot's own bump commits (so this never loops) and any commit that
     # opts out with [skip-bump]. The message prefix is the primary guard — it

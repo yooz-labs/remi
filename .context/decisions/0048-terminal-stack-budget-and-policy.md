@@ -48,7 +48,9 @@ and held-No cells, including maximum ingress/refusal, parser/native state,
 two-owner/eight-view accounting and causal negatives. Original failed campaigns
 remain preserved, including an intermittent fixture failure whose precise cause
 is unconfirmed. The fixed-delta review is complete without Critical/Important
-findings. Final-head hosted checks and the actual required relay soak gate merge. B4 encrypted routing and a qualified
+findings. Final-head hosted checks and the relay soak were required for that merge.
+Since #1900 the soak runs nightly against `develop`, on manual dispatch, and on PRs when the `relay-soak` label is applied; fast relay tests remain in CI Test worker 2.
+B4 encrypted routing and a qualified
 real caller precede capability advertisement. Rendered/signed/deployed/provider
 acceptance remains separate. Finite retained state is not an OS/RSS ceiling.
 

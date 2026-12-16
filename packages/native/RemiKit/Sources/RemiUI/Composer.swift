@@ -10,10 +10,14 @@ struct RemiComposerAction {
     let isEnabled: Bool
 
     static func resolve(draft: String, keyboardUp: Bool, atLatest: Bool,
-        promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true) -> Self {
+        promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true,
+        hasConfirmedImageDraft: Bool = false) -> Self {
         if promptWaiting { return Self(role: .interrupt, label: "Interrupt agent", isEnabled: true) }
         if RemiComposerSubmission.content(from: draft) != nil {
             return Self(role: .send, label: "Send message", isEnabled: !isSending)
+        }
+        if hasConfirmedImageDraft {
+            return Self(role: .send, label: "Send image draft", isEnabled: !isSending)
         }
         if keyboardUp { return Self(role: .hideKeyboard, label: "Hide keyboard", isEnabled: !isSending) }
         return Self(role: .jumpToLatest, label: "Jump to latest", isEnabled: !atLatest && hasJumpHandler && !isSending)
@@ -49,18 +53,22 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     @Binding private var text: String
     private let promptWaiting: Bool
     private let isSending: Bool
+    private let hasConfirmedImageDraft: Bool
     private let onSend: () -> Void
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
     private let onJumpToLatest: (() -> Void)?
+    private let onPasteImage: (() -> Void)?
     private let leadingAccessory: LeadingAccessory
 
     public init(
         text: Binding<String>,
         promptWaiting: Bool,
         isSending: Bool = false,
+        hasConfirmedImageDraft: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
+        onPasteImage: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
         onInterrupt: (() -> Void)?,
         @ViewBuilder leadingAccessory: () -> LeadingAccessory
@@ -68,8 +76,10 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         _text = text
         self.promptWaiting = promptWaiting
         self.isSending = isSending
+        self.hasConfirmedImageDraft = hasConfirmedImageDraft
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
+        self.onPasteImage = onPasteImage
         self.onSend = onSend
         self.onInterrupt = onInterrupt
         self.leadingAccessory = leadingAccessory()
@@ -103,6 +113,19 @@ public struct RemiComposer<LeadingAccessory: View>: View {
                         ))
                         .disabled(promptWaiting || isSending)
                         #if os(macOS)
+                        // Explicit Command-V checks eligibility and advertised NSPasteboard types
+                        // without materializing image bytes, routing to direct Claude image staging
+                        // only when admitted and clipboard carries supported image-only types (#1313, #1641).
+                        .onKeyPress(characters: CharacterSet(charactersIn: "vV"), phases: .down) { press in
+                            let handling = RemiImagePastePolicy.handleMacComposerPaste(
+                                modifiers: press.modifiers,
+                                canPasteImage: !promptWaiting && !isSending && onPasteImage != nil,
+                                pasteboard: .general
+                            ) {
+                                onPasteImage?()
+                            }
+                            return handling == .handled ? .handled : .ignored
+                        }
                         // Return sends and Shift+Return is a new line, as in a chat app.
                         .onKeyPress(.return, phases: [.down, .repeat]) { press in
                             let action = RemiComposerReturnKey.action(
@@ -164,7 +187,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     #endif
 
     private var canSend: Bool {
-        !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isSending && !promptWaiting
+            && RemiComposerSubmission.submissionContent(from: text, hasConfirmedImageDraft: hasConfirmedImageDraft) != nil
     }
 
     private var composerAction: RemiComposerAction {
@@ -174,7 +198,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         let keyboardUp = false
         #endif
         return .resolve(draft: text, keyboardUp: keyboardUp, atLatest: atLatest,
-            promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil)
+            promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil,
+            hasConfirmedImageDraft: hasConfirmedImageDraft)
     }
 
     private var actionButton: some View {

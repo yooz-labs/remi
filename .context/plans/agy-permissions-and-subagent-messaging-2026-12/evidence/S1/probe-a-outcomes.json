@@ -1,0 +1,483 @@
+{
+  "probe": "A",
+  "target": "agy 1.5.31 (agy acp --stdio)",
+  "a1_lifecycle": {
+    "agentInfo": {
+      "name": "Antigravity ACP Server",
+      "version": "1.5.31"
+    },
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "load_session": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": true,
+        "embeddedContext": true
+      },
+      "sessionCapabilities": {
+        "resume": {},
+        "close": {},
+        "load": {},
+        "list": {},
+        "additionalDirectories": {},
+        "fork": {}
+      },
+      "session_capabilities": {
+        "resume": {},
+        "close": {},
+        "load": {},
+        "list": {},
+        "additionalDirectories": {},
+        "fork": {}
+      },
+      "mcpCapabilities": {
+        "http": true
+      },
+      "mcp_capabilities": {
+        "http": true
+      },
+      "auth": {
+        "logout": {}
+      },
+      "_meta": {
+        "antigravity": {
+          "tier": true,
+          "systemPrompt": {
+            "append": true
+          },
+          "autoReview": true,
+          "turnUsage": true
+        }
+      }
+    },
+    "untrusted_cwd_session_new_ok": true,
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Ask before edits and commands, per your permission settings."
+        },
+        {
+          "id": "accept-edits",
+          "name": "Accept edits",
+          "description": "Approve file edits in the workspace without asking."
+        },
+        {
+          "id": "auto",
+          "name": "Auto",
+          "description": "Approve edits and safe commands; ask before irreversible actions."
+        },
+        {
+          "id": "plan",
+          "name": "Plan",
+          "description": "Plan carefully before executing a task."
+        }
+      ]
+    },
+    "configOption_ids": ["model", "thought_level", "mode"],
+    "set_mode_accept_edits_ok": true,
+    "set_config_thought_low_ok": true,
+    "set_config_mode_default_ok": true,
+    "session_steer_error": {
+      "code": -32601,
+      "message": "Method not found: session/steer"
+    },
+    "idle_t1_stopReason": "end_turn",
+    "idle_t2_run_command_perm_requests": 0,
+    "ask_question_t3_stopReason": "end_turn",
+    "ask_question_t3_updates": [
+      "usage_update",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk"
+    ],
+    "ask_question_t3_non_update_requests": [],
+    "ask_question_t4_hijacked_tool_updates": [
+      {
+        "name": "ask_question",
+        "status": "in_progress",
+        "rawOutput": null
+      },
+      {
+        "name": "ask_question",
+        "status": "completed",
+        "rawOutput": null
+      }
+    ],
+    "session_load_ok": true,
+    "session_load_replay_count": 15
+  },
+  "a2_midturn_and_cancel": {
+    "midturn_id1": 4,
+    "midturn_id2": 5,
+    "midturn_premature_end_turn_bug_present": true,
+    "midturn_events": [
+      {
+        "ts": 4.542,
+        "su": "tool_call",
+        "name": "run_command",
+        "status": "in_progress",
+        "rawOut": "None"
+      },
+      {
+        "ts": 5.047,
+        "sent": "second_session_prompt",
+        "id": 5
+      },
+      {
+        "ts": 5.051,
+        "resp_id": 4,
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 17065,
+            "outputTokens": 132,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 80,
+            "totalTokens": 17197
+          }
+        },
+        "error": null
+      },
+      {
+        "ts": 8.57,
+        "su": "tool_call_update",
+        "name": "run_command",
+        "status": "completed",
+        "rawOut": "{'output': 'Command exited with code 0.\\n\\nCommand output:\\n"
+      },
+      {
+        "ts": 12.033,
+        "su": "agent_message_chunk",
+        "text": "The command exited with code 0 and produced the output:\n\n```\nCMD_A2"
+      },
+      {
+        "ts": 12.11,
+        "su": "agent_message_chunk",
+        "text": "_DONE\n```\n\nMIDTURN_STEER_A2"
+      },
+      {
+        "ts": 12.18,
+        "resp_id": 5,
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 2480,
+            "outputTokens": 92,
+            "cachedReadTokens": 14841,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 59,
+            "totalTokens": 17413
+          }
+        },
+        "error": null
+      }
+    ],
+    "cancel_sent": true,
+    "cancel_stopReason": "cancelled",
+    "cancel_events": [
+      {
+        "ts": 15.23,
+        "su": "tool_call",
+        "name": "run_command",
+        "status": "in_progress"
+      },
+      {
+        "ts": 15.732,
+        "sent": "session/cancel"
+      },
+      {
+        "ts": 15.75,
+        "su": "tool_call_update",
+        "name": "run_command",
+        "status": "failed"
+      }
+    ],
+    "post_cancel_text": "AFTER_CANCEL_ALIVE"
+  },
+  "a3_permissions_and_hooks": {
+    "probe": "a3_perms_and_hooks_v2",
+    "default": {
+      "stopReason": "end_turn",
+      "perm_requests": [
+        {
+          "tool": "run_command",
+          "title": "git clean -n",
+          "options": [
+            {
+              "optionId": "allow",
+              "name": "Allow",
+              "kind": "allow_once"
+            },
+            {
+              "optionId": "deny",
+              "name": "Deny",
+              "kind": "reject_once"
+            }
+          ]
+        }
+      ],
+      "note_created": true,
+      "exit_code": 0,
+      "hooks_fired_count": 12,
+      "hooks_fired": [
+        {
+          "event": "SessionStart",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "SessionStart",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "SessionStart",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "SessionStart",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "write_file",
+          "toolCallId": "call_4066136679942461630",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "write_file",
+          "toolCallId": "call_4066136679942461630",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "write_file",
+          "toolCallId": "call_4066136679942461630",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "write_file",
+          "toolCallId": "call_4066136679942461630",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "run_command",
+          "toolCallId": "call_441567018851746836",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "run_command",
+          "toolCallId": "call_441567018851746836",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "run_command",
+          "toolCallId": "call_441567018851746836",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": "run_command",
+          "toolCallId": "call_441567018851746836",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "Stop",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "Stop",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+          "event": "Stop",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-default",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "Stop",
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "rootConversationId": "00000000-0000-4000-8000-000000000003"
+        }
+      ]
+    },
+    "skip_perms": {
+      "stopReason": "end_turn",
+      "perm_requests": [
+        {
+          "tool": "run_command",
+          "title": "git clean -n",
+          "options": [
+            {
+              "optionId": "allow",
+              "name": "Allow",
+              "kind": "allow_once"
+            },
+            {
+              "optionId": "deny",
+              "name": "Deny",
+              "kind": "reject_once"
+            }
+          ]
+        }
+      ],
+      "note_created": true,
+      "exit_code": 0,
+      "hooks_fired_count": 12,
+      "hooks_fired": [
+        {
+          "event": "SessionStart",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "SessionStart",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "SessionStart",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "SessionStart",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "write_file",
+          "toolCallId": "call_12213859099916589503",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "write_file",
+          "toolCallId": "call_12213859099916589503",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "write_file",
+          "toolCallId": "call_12213859099916589503",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "write_file",
+          "toolCallId": "call_12213859099916589503",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "run_command",
+          "toolCallId": "call_16327631416092424797",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PreToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "run_command",
+          "toolCallId": "call_16327631416092424797",
+          "hookEventName": "PreToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "run_command",
+          "toolCallId": "call_16327631416092424797",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "PostToolUse",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": "run_command",
+          "toolCallId": "call_16327631416092424797",
+          "hookEventName": "PostToolUse",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "Stop",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "Stop",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+          "event": "Stop",
+          "REMI_AGY_INSTANCE_ID": "s1-inst-skip_perms",
+          "toolName": null,
+          "toolCallId": null,
+          "hookEventName": "Stop",
+          "conversationId": "00000000-0000-4000-8000-000000000004",
+          "rootConversationId": "00000000-0000-4000-8000-000000000004"
+        }
+      ]
+    }
+  },
+  "a4_process_per_session": {
+    "init_ok": true,
+    "children_before_new": 1,
+    "children_after_new": 2,
+    "worker_has_flag": true,
+    "prompt_stopReason": "end_turn",
+    "prompt_text": "pps-ok",
+    "session_close_ok": true,
+    "children_after_close": 1
+  }
+}

@@ -79,6 +79,7 @@ private struct SessionPreview: View {
     var initialQuestionID: String? = nil
     var panes: SessionPanes = .chatOnly
     var initialPane: PhoneSessionPane = .chat
+    var imageAttachment: SessionImageAttachment? = nil
 
     var body: some View {
         NavigationStack {
@@ -94,7 +95,8 @@ private struct SessionPreview: View {
                 initialQuestionID: initialQuestionID,
                 transcriptForView: { _ in transcript },
                 panes: panes,
-                initialPane: initialPane
+                initialPane: initialPane,
+                imageAttachment: imageAttachment
             )
         }
     }
@@ -394,6 +396,44 @@ private let inboxThreeProblemMachines = drawerMachines(
         initialConversationID: "explore",
         initialQuestionID: RemiPreviewData.binaryQuestion.questionID
     )
+}
+#Preview("Session · Image staged") {
+    SessionPreview(imageAttachment: SessionImageAttachment(
+        state: ImageAttachmentState(
+            phase: .staged(expiry: "2026-12-15T20:00:00.000Z"),
+            mediaType: .jpeg,
+            byteLength: 420_000,
+            transformations: ["Converted HEIC to JPEG", "Removed location metadata"]
+        )
+    ))
+}
+#Preview("Session · Image added to draft") {
+    SessionPreview(imageAttachment: SessionImageAttachment(
+        state: ImageAttachmentState(
+            phase: .inserted(expiry: "2026-12-15T20:00:00.000Z"),
+            mediaType: .png,
+            byteLength: 128_000,
+            requiresClearConfirmation: true
+        ),
+        canSendImageOnly: true
+    ))
+}
+#Preview("Session · Image uncertain") {
+    SessionPreview(imageAttachment: SessionImageAttachment(
+        state: ImageAttachmentState(
+            phase: .uncertain(
+                message: "The image reference may be in your draft. Check the session before uploading again.",
+                expiry: "2026-12-15T20:00:00.000Z"
+            ),
+            requiresClearConfirmation: true
+        )
+    ))
+}
+#Preview("Session · Image blocked route") {
+    SessionPreview(imageAttachment: SessionImageAttachment(
+        state: .idle,
+        unavailableReason: "Image attachments need a signed secure connection."
+    ))
 }
 
 #Preview("Shell · Drawer closed") { ShellPreview(isDrawerOpen: false) }

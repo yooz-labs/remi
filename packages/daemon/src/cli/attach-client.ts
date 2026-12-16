@@ -474,6 +474,11 @@ export async function runAttachClient(opts: AttachClientOptions): Promise<Attach
       // #1751: session compaction is requested by remote clients, not terminal attach.
       compact_request: 'ignore',
       compact_result: 'ignore',
+      // M2: Board worker state and control belong to remote clients, not terminal attach.
+      subagent_session_state: 'ignore',
+      subagent_control_request: 'ignore',
+      subagent_control_result: 'ignore',
+      subagent_attention: 'ignore',
       relay_devices_request: 'ignore',
       relay_devices_response: 'ignore',
       relay_device_revoke_request: 'ignore',

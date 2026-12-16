@@ -25,6 +25,24 @@ struct ImageRecoveryFingerprint: Sendable, Equatable {
                     image: Data(HMAC<SHA256>.authenticationCode(for: imageInput, using: key)))
     }
 
+    /// True when this record belongs to the exact `(machineKey, sessionID, binding)` scope
+    /// under the same installation witness secret.
+    func matchesScope(secret: Data, machineKey: Data, sessionID: String, binding: AttachedBinding) -> Bool {
+        guard secret.count == 32, machineKey.count == 32,
+              !ClientIdentity.isSmallOrderPublicKey(machineKey), WireGuards.isUUID(sessionID),
+              binding.harness == .claude, WireGuards.isHarnessSessionId(binding.harnessSessionId) else {
+            return false
+        }
+        let key = SymmetricKey(data: secret)
+        let scopeInput = Self.tuple([Data("remi-image-scope-v1".utf8), machineKey, Data(sessionID.utf8),
+                                     Data(binding.harness.rawValue.utf8), Data(binding.harnessSessionId.utf8)])
+        let expected = Data(HMAC<SHA256>.authenticationCode(for: scopeInput, using: key))
+        guard expected.count == scope.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(expected, scope) { diff |= a ^ b }
+        return diff == 0
+    }
+
     private static func tuple(_ fields: [Data]) -> Data {
         var result = Data()
         for field in fields {

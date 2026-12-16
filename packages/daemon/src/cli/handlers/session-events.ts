@@ -41,6 +41,10 @@ export interface SessionHandlerDeps {
   sidecar: SessionListDeps['sidecar'];
   profileOfSession: SessionListDeps['profileOfSession'];
   limitWait?: SessionListDeps['limitWait'];
+  /** Whether a listed session has a chat writer (#1881 P2), set on its entry. */
+  acceptsTypedChat?: SessionListDeps['acceptsTypedChat'];
+  /** A hosted delegated worker's Board fields (M2), set on its entry. */
+  subagentBoard?: SessionListDeps['subagentBoard'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
   visibleLivePorts: () => readonly number[];
   machine?: () => MachineDescriptor | undefined;
@@ -157,6 +161,8 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           sidecar: deps.sidecar,
           profileOfSession: deps.profileOfSession,
           limitWait: deps.limitWait,
+          acceptsTypedChat: deps.acceptsTypedChat,
+          subagentBoard: deps.subagentBoard,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },
         includeExternal,
@@ -216,7 +222,11 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       // highlighted option (usually "1. Yes"), approving whatever the prompt
       // asks. Nothing is typed then; the session is force-closed below, the
       // same path a failed /exit write takes.
-      const up = promptUp?.(sessionId) ?? null;
+      // The exit input is typed into the terminal; a session without one (A3a) is force-closed
+      // through its runtime, the same path a harness with no exit input takes. Read first, so the
+      // screen-backed prompt check is never asked about a session that has no screen.
+      const terminal = session.terminal;
+      const up = terminal === undefined ? null : (promptUp?.(sessionId) ?? null);
       const exitInput = harness.gracefulExitInput;
       let capturedBinding: string | null = null;
       let bindingReadable = true;
@@ -225,8 +235,11 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       } catch {
         bindingReadable = false;
       }
-      const forceClose = up !== null || exitInput === null || !bindingReadable;
-      if (up !== null) {
+      const forceClose =
+        terminal === undefined || up !== null || exitInput === null || !bindingReadable;
+      if (terminal === undefined) {
+        log(`[Stop] ${sessionName} has no terminal; forcing close`);
+      } else if (up !== null) {
         log(
           `[Stop] a prompt is up for ${sessionName} (${up}); not typing ${exitInput ?? 'an exit command'} into it, forcing close`,
         );
@@ -235,10 +248,13 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       } else if (!bindingReadable) {
         log(`[Stop] ${sessionName}'s binding cannot be checked; forcing close`);
       } else {
-        const pty = session.pty;
-        session.pty
+        const runtime = session.runtime;
+        terminal
           .submitInput(exitInput, () => {
-            let valid = sessionRegistry.getSession(sessionId) === session && session.pty === pty;
+            let valid =
+              sessionRegistry.getSession(sessionId) === session &&
+              session.runtime === runtime &&
+              session.terminal === terminal;
             try {
               valid =
                 valid &&
@@ -328,6 +344,13 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
       // third-party detach (attachedConnId !== connectionId). For self-detach,
       // onDisconnect will clean up when the WebSocket actually closes.
       for (const attachedConnId of attachedConnIds) {
+        // A third-party detach is told to every other attached client too (RV-M2-r2 #4), before it
+        // is untracked: its socket stays open, and without this it would keep showing the session
+        // as attached (and offering takeover) from its last hello. The ack carries no request id;
+        // a client that gets one for its attached session ends that attachment.
+        if (attachedConnId !== connectionId) {
+          send(attachedConnId, createDetachSessionAck(sessionId, true));
+        }
         sessionRegistry.detachConnection(attachedConnId, true);
         if (attachedConnId !== connectionId) {
           untrackConnection(attachedConnId);

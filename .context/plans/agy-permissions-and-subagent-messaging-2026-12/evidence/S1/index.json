@@ -1,0 +1,128 @@
+{
+  "card": "S1",
+  "date": "2026-12-14",
+  "binaries": {
+    "agy": {
+      "path": "/HOME_REDACTED/.local/bin/agy",
+      "version": "1.5.31"
+    },
+    "claude": {
+      "path": "/HOME_REDACTED/.local/bin/claude",
+      "version": "2.1.347"
+    }
+  },
+  "isolation": {
+    "probe_workspaces": "/WORK_TMP/s1-probe-*",
+    "global_config_mutated": false,
+    "redactions_applied": [
+      "home_dirs -> /HOME_REDACTED",
+      "volumes -> /VOL_REDACTED",
+      "tmp_dirs -> /WORK_TMP/s1-probe-*",
+      "uuids -> deterministic 00000000-0000-4000-8000-XXXXXXXXXXXX",
+      "emails/tokens/csrf/credential_expires_at -> REDACTED",
+      "slash_commands/skills/plugins/mcp_servers lists truncated"
+    ]
+  },
+  "probes": {
+    "A": {
+      "name": "agy 1.5.31 ACP stdio",
+      "capture": "probe-a-acp-stdio.jsonl",
+      "outcomes": "probe-a-outcomes.json",
+      "key_verdicts": {
+        "initialize_and_session_new_untrusted": "pass",
+        "set_mode_and_set_config_option": "pass_for_mode_and_thought_level_model_untested",
+        "session_cancel_and_recovery": "pass",
+        "session_load_replay": "pass",
+        "process_per_session_worker_isolation": "pass",
+        "session_steer_rpc": "method_not_found_-32601",
+        "midturn_second_session_prompt": "bug_present_premature_end_turn",
+        "ask_question_callback": "missing_end_turn_hijacks_next_prompt",
+        "hooks_json_and_instance_id_env": "fires_2x_in_untrusted_cwd_env_forwarded",
+        "acp_permission_scope_observed": "prompted_only_for_configured_git_clean_rule_write_auto_ran",
+        "permissions_ask_under_skip_permissions": "still_emits_session_request_permission"
+      }
+    },
+    "B": {
+      "name": "agy 1.5.31 stream-json",
+      "capture": "probe-b-agy-stream-json.jsonl",
+      "outcomes": "probe-b-outcomes.json",
+      "key_verdicts": {
+        "bare_p_flag_quirk": "exit_2_omit_p",
+        "multiturn_persistence": "pass_4_turns",
+        "resume_across_restart": "pass",
+        "midturn_stdin_queueing": "pass_strict_fifo_no_premature_end",
+        "hooks_json_and_instance_id_env": "fires_1x_env_forwarded",
+        "ask_question_handling": "auto_skipped_empty_answer",
+        "strict_permission_handling": "auto_denied_even_with_pretooluse_allow"
+      }
+    },
+    "C": {
+      "name": "claude 2.1.347 stream-json",
+      "capture": "probe-c-claude-stream-json.jsonl",
+      "outcomes": "probe-c-outcomes.json",
+      "key_verdicts": {
+        "multiturn_persistence": "pass",
+        "permission_request_hooks": "fires_and_allows_write_observed_permissionMode_default_launch_args_unrecorded",
+        "ask_user_question_without_stdio_tool": "tool_removed_from_session",
+        "permission_prompt_tool_stdio": "supported_can_use_tool_for_write_and_ask_user_question",
+        "midturn_stdin_message": "same_turn_incorporation_during_date_under_bypassPermissions_single_run"
+      }
+    },
+    "D": {
+      "name": "agy 1.5.31 settings.json modes",
+      "outcomes": "probe-d-settings-matrix.json",
+      "key_verdicts": {
+        "toolPermission_valid": [
+          "always-proceed",
+          "request-review",
+          "strict",
+          "proceed-in-sandbox"
+        ],
+        "agentMode_valid": ["auto", "accept-edits", "plan"],
+        "behavioral_request_review": "allowed_tested_write_and_uname_command",
+        "behavioral_strict": "blocked_tested_write_file",
+        "behavioral_proceed_in_sandbox": "uname_succeeded_sandbox_enforcement_unverified",
+        "skip_permissions_overrides_strict_in_stream_json": true,
+        "mode_flag_orthogonal_to_toolPermission": true
+      }
+    }
+  },
+  "recommendations": {
+    "A3": "CONDITIONAL GO with idle-gated agy acp --stdio (--backend acp), conditioned on verifying effective ACP permission policy and deciding how ACP handles pre-existing workspace hooks; NO-GO on agy stream-json as primary",
+    "M1": "GO with idle-gated guarded Claude PTY; NO-GO on claude stream-json for v1"
+  },
+  "artifacts": {
+    "probe-a-acp-stdio.jsonl": {
+      "bytes": 106176,
+      "sha256": "e0a3d37a9dbdc5214f4e09e90602ceb86d4293fa5576082511751ece2ca2b71e"
+    },
+    "probe-a-outcomes.json": {
+      "bytes": 15293,
+      "sha256": "0faa993539076380de799bda5dcd590f45eeaddc83bf45d535145f570c19566c"
+    },
+    "probe-b-agy-stream-json.jsonl": {
+      "bytes": 27666,
+      "sha256": "fc55f33099689e88ff2e2f13d14b5e623d5640f85537e185b552dd9a185a6236"
+    },
+    "probe-b-outcomes.json": {
+      "bytes": 3799,
+      "sha256": "28dde4413355fd5d6f9becdaa8d4e5b18750a018116c84bfc371d3d10411e4b5"
+    },
+    "probe-c-claude-stream-json.jsonl": {
+      "bytes": 61829,
+      "sha256": "dc46ac89e356ec84fabd8c8cfa7b7c1b6c3993081bd0212ad4b2eb97fb9db94b"
+    },
+    "probe-c-outcomes.json": {
+      "bytes": 4443,
+      "sha256": "d488f8b914e673e4be37094f21128eb45fe6b6c47ae4e566edf14be81f536e73"
+    },
+    "probe-d-settings-matrix.json": {
+      "bytes": 12714,
+      "sha256": "bc101a30f6549b622c0c4d084074a45c9818cf7abf738049b22ab457cf60c40d"
+    },
+    "recommendation.md": {
+      "bytes": 10892,
+      "sha256": "a2d4f5f8cf904131ca2499c40e8bf27d3ff51c4c5151ef94617c9a6f86a5e154"
+    }
+  }
+}

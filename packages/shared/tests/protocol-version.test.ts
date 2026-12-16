@@ -5,7 +5,12 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { PROTOCOL_CAPABILITIES, PROTOCOL_VERSION, hubSupport } from '../src/protocol-version.ts';
+import {
+  NATIVE_IMAGE_INGRESS_CAPABILITY,
+  PROTOCOL_CAPABILITIES,
+  PROTOCOL_VERSION,
+  hubSupport,
+} from '../src/protocol-version.ts';
 import { createHelloAck } from '../src/protocol.ts';
 
 describe('every hello_ack names its protocol version and capabilities (#1237)', () => {
@@ -38,7 +43,13 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'profile_status',
       'terminal_view',
       'session_compaction',
+      'native_image_ingress',
+      'subagent_board',
     ]);
+    expect(NATIVE_IMAGE_INGRESS_CAPABILITY).toBe('native_image_ingress');
+    expect(PROTOCOL_CAPABILITIES['native_image_ingress']).toBe(
+      'attach an image from the native app to the attached Claude session',
+    );
     expect(PROTOCOL_CAPABILITIES['session_compaction']).toBe(
       'compact the attached session on its current account',
     );
@@ -76,6 +87,28 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       missing: ['profile_status'],
       message:
         "This machine's remi cannot show or check the sign-in of its profiles. Update remi on that machine and restart it.",
+    });
+  });
+
+  test('native image ingress requires its capability alongside image staging and insertion', () => {
+    expect(
+      hubSupport(
+        {
+          protocolVersion: 1,
+          capabilities: ['image_staging', 'image_insertion', 'native_image_ingress'],
+        },
+        ['image_staging', 'image_insertion', 'native_image_ingress'],
+      ).supported,
+    ).toBe(true);
+    expect(
+      hubSupport({ protocolVersion: 1, capabilities: ['image_staging', 'image_insertion'] }, [
+        'native_image_ingress',
+      ]),
+    ).toMatchObject({
+      supported: false,
+      missing: ['native_image_ingress'],
+      message:
+        "This machine's remi cannot attach an image from the native app to the attached Claude session. Update remi on that machine and restart it.",
     });
   });
 });

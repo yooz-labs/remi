@@ -42,10 +42,16 @@ import { StructuredChatService } from '../../../daemon/src/cli/handlers/structur
 import { AppServerClient } from '../../../daemon/src/harness/codex/app-server-client';
 import { CodexHarness } from '../../../daemon/src/harness/codex/codex';
 import { connectUnixWebSocket } from '../../../daemon/src/harness/codex/unix-ws';
-import type { HarnessSession } from '../../../daemon/src/harness/types';
+import type {
+  HarnessSession,
+  RegisteredHarnessSession,
+} from '../../../daemon/src/harness/types';
 import { SecurePushStore } from '../../../daemon/src/notifications/secure-push-store';
 import { SessionBindingStore } from '../../../daemon/src/session/session-binding-store';
-import { SessionRegistry } from '../../../daemon/src/session/session-registry';
+import {
+  SessionRegistry,
+  normalizeHarnessSession,
+} from '../../../daemon/src/session/session-registry';
 import { SessionRegistryFile } from '../../../daemon/src/session/session-registry-file';
 import { SessionStore } from '../../../daemon/src/session/session-store';
 import {
@@ -121,6 +127,9 @@ const relayControl = process.env['REMI_CODEX_RELAY_CONTROL'] === '1';
     const binding = new SessionBindingStore(sessionStore);
     const trust = new IdentityStore(join(root, 'auth'));
     let session: HarnessSession | undefined;
+    // The launch as the daemon registers it (A3a): one normalized runtime and terminal, shared by
+    // the registry and the service's harness lookup, so the runtime checks compare the same object.
+    let registered: RegisteredHarnessSession | undefined;
     let adapter: WebSocketAdapter | undefined;
     let service: StructuredChatService | undefined;
     const sockets: WebSocket[] = [];
@@ -243,7 +252,8 @@ const relayControl = process.env['REMI_CODEX_RELAY_CONTROL'] === '1';
         sendAndRecord: () => {},
         sendMessage: () => {},
       });
-      registry.registerSession(sessionId, cwd, session.pty, new MessageAPI({ sessionId }), true);
+      registered = normalizeHarnessSession(session);
+      registry.registerSession(sessionId, cwd, registered, new MessageAPI({ sessionId }), true);
       process.env['PATH'] = `${bin}:/usr/bin:/bin`;
       await session.start();
       process.env['PATH'] = originalPath;
@@ -299,7 +309,7 @@ const relayControl = process.env['REMI_CODEX_RELAY_CONTROL'] === '1';
         relayAuthority: new SecurePushStore(join(root, 'auth'), trust),
         sessions: registry,
         bindings: binding,
-        harnessFor: (id) => (id === sessionId ? session : undefined),
+        harnessFor: (id) => (id === sessionId ? registered : undefined),
         directAdapter: () => adapter,
       });
       await adapter.start();

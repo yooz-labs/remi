@@ -99,6 +99,12 @@ export interface TurnEventSinkDeps {
   log: (message: string) => void;
   /** A push that failed; never thrown (a notification bug must not delay or break the caller). */
   onError: (err: unknown) => void;
+  /**
+   * A delegated worker (M1) sends no turn-complete push, on the legacy or the sealed path, while
+   * its delegation lasts: its parent reads how the turn ended. Failures, permissions, questions
+   * and dismissals are not affected.
+   */
+  suppressTurnCompleted?: (sessionId: UUID) => boolean;
 }
 
 export function createTurnEventSink(deps: TurnEventSinkDeps): TurnEventSink {
@@ -106,6 +112,7 @@ export function createTurnEventSink(deps: TurnEventSinkDeps): TurnEventSink {
 
   return {
     turnCompleted: (event) => {
+      if (deps.suppressTurnCompleted?.(event.sessionId) === true) return;
       // Devices that want turn-complete pushes (#968), resolved BEFORE the gate so that
       // `hasDeviceTokens` means "someone will actually receive this", not merely "a token
       // exists": a machine whose every device muted turn-complete stops at the gate instead of

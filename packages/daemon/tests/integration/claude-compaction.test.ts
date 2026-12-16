@@ -6,7 +6,7 @@
  * 1. `compact_request` types `/compact` (+ single-line instructions) only when idle,
  * 2. completes on live HTTP `PostCompact` with `summary` delivered ONLY to the requesting socket
  *    (second attached client receives nothing, replay buffer has no `compact_result`),
- * 3. expires as `not_confirmed` leaving the session alive and untouched (no Esc typed).
+ * 3. expires as `not_confirmed` with the session still alive and no Esc typed.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -30,11 +30,11 @@ import { SubagentAlerter } from '../../src/auto-approve/index.ts';
 import { createCompactEventHandlers } from '../../src/cli/handlers/compact-events.ts';
 import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
 import { createClaudeSession } from '../../src/harness/claude-session.ts';
-import type { HarnessSession } from '../../src/harness/types.ts';
+import type { HarnessSession, RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { ForeignSessionEscalator, HookServer } from '../../src/hooks/index.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
-import { SessionRegistry } from '../../src/session/session-registry.ts';
+import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/transcript-discovery.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
@@ -105,7 +105,7 @@ describe('Claude session compaction integration (#1751)', () => {
     const sessionId = generateId();
     const replayLog: ProtocolMessage[] = [];
     const messageApi = new MessageAPI({ sessionId }, {});
-    const harnessSessions = new Map<UUID, HarnessSession>();
+    const harnessSessions = new Map<UUID, RegisteredHarnessSession>();
     const admitsBySession = new Map<UUID, (input: never) => boolean>();
 
     session = await createClaudeSession(
@@ -158,8 +158,10 @@ describe('Claude session compaction integration (#1751)', () => {
       admitsBySession as never,
     );
 
-    harnessSessions.set(sessionId, session);
-    registry.registerSession(sessionId, workDir, session.pty, messageApi);
+    // Normalized once, as cli.ts does (A3a): the map and the registry share one runtime.
+    const registered = normalizeHarnessSession(session);
+    harnessSessions.set(sessionId, registered);
+    registry.registerSession(sessionId, workDir, registered, messageApi);
     registry.updateStatus(sessionId, 'idle');
     await session.start();
 
@@ -265,7 +267,7 @@ describe('Claude session compaction integration (#1751)', () => {
     expect(replayLog.some((m) => m.type === 'compact_result')).toBe(false);
   }, 20000);
 
-  test('times out as not_confirmed leaving the session alive and untouched (no Esc typed)', async () => {
+  test('times out as not_confirmed with the session alive and no Esc typed', async () => {
     const { sessionId, connectClient } = await bootRig(250);
     const requester = await connectClient();
 
@@ -285,6 +287,7 @@ describe('Claude session compaction integration (#1751)', () => {
       requestId: req.id,
       sessionId,
       outcome: 'not_confirmed',
+      reason: 'No compaction completion was confirmed within 60 seconds; the outcome is unknown.',
     });
     expect(session?.pty.isRunning).toBe(true);
     const typed = fs.readFileSync(stdinLogPath, 'utf8');

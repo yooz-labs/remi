@@ -92,10 +92,12 @@ enum OwnedBlockingWork {
         ioQueue.async(execute: operation)
     }
 
+    #if os(macOS)
     static func waitUntilExit(_ process: Process) async {
         let box = UncheckedTransfer(process)
         await runIONoThrow {
             box.value.waitUntilExit()
         }
     }
+    #endif
 }

@@ -30,8 +30,9 @@ native targets now, not planned behavior.
 | Machine problem rows and recovery notes | No | Yes | Built, not run | Mac sidebar uses `RemiMachineStripPresentation` (problem rows, unique labels for same-named machines, accessibility labels) and `RemiMachineRecoveryState` copy. The recovery actions stay in the sessions column. |
 | Menu bar commands | N/A | N/A | Built, not run | Go menu (Inbox, Next and Previous Needs You, Previous and Next Session, Previous and Next Machine, Reconnect) and Find in Conversation. |
 | Window state restoration | No | Partial | Partial | Mac restores column layout and per-session unsent drafts per window with scene storage; machine and session selection already persisted. The Inbox view itself is not restored. |
-| Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | No | The iPhone/iPad screen has the pane, strict controller and monochrome grid (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`, UIKit background concealment) when startup `[daemon.panes].terminal_view = true` (default `false`); relay terminal, file downloads, PTY input and remote resize remain disabled, Mac wiring is not done, and `OG-VIS` / `OG-TRUST` remain pending. |
-| File download by path | Web has terminal-era surfaces | Built, unreachable | No | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. Signed direct WSS transport shipped (#1862), while `file_download` remains off (`PaneTransportPolicy.current.directFileDownload == false` and daemon non-advertisement). There is no directory browsing in the protocol. Mac wiring is not done. |
+| Read-only terminal view | Web has terminal-era surfaces | Built, gated direct WSS (OG-VIS pending) | Built, gated direct WSS (OG-VIS and OG-DIRECT-TERMINAL pending) | iPhone/iPad and Mac screens share the strict controller, monochrome grid (`RemiTerminalScreenView` with UIKit and AppKit resign/hide/window-minimization concealment), and explicit secure (WSS) profile entry (#1639, #1641). Offered only on an admitted signed direct WSS child (`SecureDirectAdmission`, per-route `hello_ack`) when startup `[daemon.panes].terminal_view = true` (default `false`); Mac routes through `RemiMacPaneSessionCoordinator` and `RemiMacTerminalViewerRegistry` so route/machine switches close and discard old pane state only when the last window viewer leaves, Escape returns to Chat locally, and zero terminal key events reach the PTY. Relay terminal, file downloads, PTY input and remote resize remain disabled; `OG-VIS`, `OG-TRUST` and `OG-DIRECT-TERMINAL` remain pending. |
+| File download by path | Web has terminal-era surfaces | Built, unreachable | Disabled | The iPhone has a download sheet driven by the strict state machine (#1639), shown only for `file_download` on a route that can carry it. Signed direct WSS transport shipped (#1862), while `file_download` remains off (`PaneTransportPolicy.current.directFileDownload == false` and daemon non-advertisement). There is no directory browsing in the protocol. Mac keeps file controls disabled. |
+| Direct Claude image paste and attach (#1313) | Web direct staging and insertion | Built, gated direct WSS (OG-VIS and OG-DIRECT-IMAGE pending) | Built, gated direct WSS (OG-VIS and OG-DIRECT-IMAGE pending) | iPhone, iPad, and Mac sessions support explicit `PhotosPicker`, user-selected read-only file picker (Mac adds `com.apple.security.files.user-selected.read-only` per J11), explicit drag-and-drop (Mac), and explicit Pasteboard image input (including Command-V with supported image-only clipboard types on Mac) for signed direct WSS Claude children when startup `[daemon.panes].native_images = true` (default `false`) and the child echoes `native_image_ingress`, `image_staging` and `image_insertion`. Applies J12 normalization (HEIC to JPEG, bounded downscale to fit 10 MiB / 8,192 px / 32M pixels, location metadata removal), iOS `FileProtectionType.complete` and backup exclusion on app-managed copies, app-only Keychain witness (`WhenUnlockedThisDeviceOnly`), explicit Add to draft without Enter, visible original expiry and a once-only image-only Send claim. On iPhone/iPad, Board tiles do not own transfers and the shared `BoardTile` component can show availability or open the owning session; on Mac, Board tiles do not wire per-session image availability yet and Mac image attachment entry is through the session's Chat pane. Codex, relay (R2), `OG-VIS` and installed/device `OG-DIRECT-IMAGE` remain separate gates. |
 | Diffs | Web has terminal-era surfaces | No | No | Out of scope X5 (#1245). |
 
 The Capacitor app should not be retired yet. Native relay and background-answer source
@@ -118,12 +119,53 @@ Limitations found:
 - **Admission and actor guards:** `MachineStore` and `MachinePanes` key every
   route by endpoint/generation, require a matching-session child `hello_ack`,
   check N1 `SecureDirectAdmission`, serialize sends, conceal terminal snapshots
-  in UIKit background/resign transitions (`RemiTerminalScreenView`), keep the
+  on UIKit and AppKit background/resign/hide/window-minimization transitions (`RemiTerminalScreenView`), keep the
   last dimmed screen in memory only on transient disconnect or expiry, and
   clear/retire views on leave, non-expiry refusal, capability withdrawal,
   detach/rebind, auth rejection, Forget, suspension or key rotation.
   `RemiConnection` classifies outgoing frames before any write, refusing plain
   `ws://`, unsigned `wss://`, relay pane traffic, `file_fetch_*` and `image_*`.
-- **What remains separate:** UI previews and device visuals (`OG-VIS`), two-machine
-  system-trusted WSS execution (`OG-TRUST`), encrypted relay terminal routing
-  and Mac app wiring remain outside this direct iPhone/iPad change.
+- **Mac wiring (M1, #1641):** `MacLiveRootView` reconciles and persists N1
+  secure (WSS) profiles, exposes the explicit secure toggle in
+  `MacAddMachineSheet` and secure-only layer choices in `MacPreferencesView`,
+  and hands session-qualified `MacSessionPanes` to `MacSessionDetail`.
+  `RemiSessionPaneRouter` closes and discards previous terminal state when
+  switching machines, sessions, or route generations; `MacSessionTerminalPane`
+  stays non-focusable with Escape returning to Chat locally and zero PTY input;
+  file controls stay disabled.
+- **What remains separate:** UI previews and device/Mac visuals (`OG-VIS`),
+  two-machine system-trusted WSS execution (`OG-TRUST`), installed Mac Release
+  verification (`OG-DIRECT-TERMINAL`), and encrypted relay terminal routing
+  (R1) remain separate gates.
+
+## Direct Claude image paste and attach (#1313)
+
+- **Host gate and admission:** Startup-only `[daemon.panes].native_images` defaults to
+  `false` (fail-closed on invalid config). Opted-in native callers declare
+  `native_image_ingress` in `hello.clientCapabilities` and require positive echo alongside
+  `image_staging` and `image_insertion` on the exact signed direct WSS attached Claude child.
+  Disabled or missing markers keep native UI unavailable while existing web callers keep their
+  current direct behavior.
+- **Bounded ingress and iOS protection:** `ImageIngressPreflight` bounds native image and
+  pane inbound frames (scanning text frames over UTF-8 before copying to `Data`) at 65,536
+  bytes before field allocation or `JSONDecoder` while preserving large ordinary transcripts.
+  On iOS (`ImageFileProtection`), the private transfer root directory sets an advisory default
+  `URLFileProtection.complete` and verifies backup exclusion (`isExcludedFromBackup` + xattr,
+  since APFS directories keep Class C metadata), while each regular file (marker, journal and
+  snapshot copy) enforces and verifies POSIX Class A (`FileProtectionType.complete`) and backup
+  exclusion across atomic rename (on iOS Simulator, where host macOS APFS can report Class C,
+  regular-file verification accepts `.complete` or `.completeUntilFirstUserAuthentication` when
+  Class A is unavailable). The installation witness uses the app-only default Keychain access
+  group (verified against bundle/signed app identifier, distinct from the shared secure-push
+  group) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` checked on both write and read.
+  Original Photos/provider files, OS caches, prior backups and bytes already handed to the host
+  are outside app-managed copy exclusion.
+- **Explicit workflow and remaining gates:** `PhotosPicker`, user-selected read-only
+  file picker (with J11 `com.apple.security.files.user-selected.read-only` on Mac),
+  explicit Mac drag-and-drop, and Pasteboard (plus Command-V with image-only clipboard
+  data on Mac via `RemiImagePastePolicy`) apply J12 normalization (HEIC to JPEG,
+  bounded downscale to fit 10 MiB, location metadata stripped), stage via
+  `ImageTransferOwner`, require explicit Add to draft (no Enter) and reuse a once-only
+  claim for separate image-only Send with held-prompt and binding checks. `OG-VIS`,
+  relay (R2) and installed/physical-device `OG-DIRECT-IMAGE` (real Claude consumption
+  and hardware protected-data lock behavior) remain pending.

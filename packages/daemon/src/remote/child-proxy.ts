@@ -2,6 +2,7 @@
 import {
   type AnswerMessage,
   type AnswerResultOutcome,
+  CHAT_ACCEPTANCE_CAPABILITY,
   type HelloAckMessage,
   MESSAGE_DIRECTION,
   type NativeAnswerMessage,
@@ -12,6 +13,7 @@ import {
   createSessionListRequest,
   deserialize,
   hasUniqueRootType,
+  hubSupport,
   relayV2,
   sanitizeClientCapabilities,
   serialize,
@@ -23,10 +25,44 @@ import {
 import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
-import type { SessionRegistryFile } from '../session/session-registry-file.ts';
+import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
 
 /** At most this many distinct (child, type) pairs are ever logged per proxy. */
 const MAX_LOGGED_UNKNOWN_TYPES = 32;
+
+function incarnation(entry: LiveSessionEntry): string {
+  return JSON.stringify([entry.pid, entry.wsPort, entry.startedAt]);
+}
+
+/**
+ * What the relay says of a session's composer. Chat into an `agy` ACP session needs a signed
+ * direct connection, and the ingress refuses the relay route with nothing written
+ * (`cli/handlers/agy-acp-ingress.ts`), so a row or ack the relay carries reports
+ * `acceptsTypedChat: false` for every `agy` session: a relay client disables its composer while a
+ * signed direct client still sees the session's own `true` (CP-FINAL seam finding 2).
+ */
+export function relayChatView<
+  T extends {
+    readonly harness?: string | undefined;
+    readonly acceptsTypedChat?: boolean | undefined;
+  },
+>(item: T): T {
+  return item.harness === 'agy' && item.acceptsTypedChat === true
+    ? { ...item, acceptsTypedChat: false }
+    : item;
+}
+
+function supportsChatAcceptance(hello: HelloAckMessage): boolean {
+  return (
+    (hello.harness ?? 'claude') === 'claude' &&
+    hubSupport(hello, [CHAT_ACCEPTANCE_CAPABILITY]).supported
+  );
+}
+
+interface ChildList {
+  response: SessionListResponseMessage;
+  socket: WebSocket;
+}
 
 /**
  * The hello this proxy makes for a child: its own device identity and the session to resume, and
@@ -70,6 +106,8 @@ export class ChildProxy {
       hello: HelloAckMessage | undefined;
       stateOwner: boolean;
       helloDelivered: boolean;
+      optedInToChatAcceptance: boolean;
+      advertisedChatAcceptance: boolean;
     }
   >();
   private closed = false;
@@ -104,13 +142,13 @@ export class ChildProxy {
     {
       sessionId: string;
       ws?: WebSocket;
-      resolve: (response: SessionListResponseMessage) => void;
+      resolve: (result: ChildList) => void;
       reject: (error: Error) => void;
     }
   >();
   /** Recent issued replies are correlations, never child invalidations (#1285). */
   private readonly issuedLists = new Set<string>();
-  async list(sessionId: string, includeExternal: boolean): Promise<SessionListResponseMessage> {
+  async list(sessionId: string, includeExternal: boolean): Promise<ChildList> {
     const request = createSessionListRequest(includeExternal);
     this.issuedLists.add(request.id);
     if (this.issuedLists.size > 128) {
@@ -118,7 +156,7 @@ export class ChildProxy {
       if (oldest !== undefined) this.issuedLists.delete(oldest);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const result = new Promise<SessionListResponseMessage>((resolve, reject) => {
+    const result = new Promise<ChildList>((resolve, reject) => {
       this.lists.set(request.id, { sessionId, resolve, reject });
       timer = setTimeout(() => reject(new Error('CHILD_LIST_UNCERTAIN')), 5000);
     });
@@ -131,6 +169,26 @@ export class ChildProxy {
       if (timer) clearTimeout(timer);
       this.lists.delete(request.id);
     }
+  }
+
+  /** The hub calls this at aggregate emission, after re-reading the live registry. */
+  advertiseChatAcceptance(entry: LiveSessionEntry, list: ChildList): boolean {
+    const child = this.children.get(entry.sessionId);
+    if (
+      this.closed ||
+      !this.authorized() ||
+      (entry.harness ?? 'claude') !== 'claude' ||
+      !child ||
+      child.ws !== list.socket ||
+      child.ws.readyState !== WebSocket.OPEN ||
+      child.generation !== incarnation(entry) ||
+      !child.optedInToChatAcceptance ||
+      !child.hello ||
+      !supportsChatAcceptance(child.hello)
+    )
+      return false;
+    child.advertisedChatAcceptance = true;
+    return true;
   }
 
   private readonly answers = new Map<
@@ -255,16 +313,17 @@ export class ChildProxy {
       this.retireStateOwner(sessionId);
       throw new Error('SESSION_NOT_FOUND');
     }
-    const generation = JSON.stringify([live.pid, live.wsPort, live.startedAt]);
+    const generation = incarnation(live);
     const matches = () => {
       const entry = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
-      return entry && JSON.stringify([entry.pid, entry.wsPort, entry.startedAt]) === generation;
+      return entry && incarnation(entry) === generation;
     };
     let child = this.children.get(sessionId);
     if (child && child.generation !== generation) {
       if (this.retireStateOwner(sessionId, child.ws)) throw new Error('CHILD_OWNER_RETIRED');
       child.ws.close();
       this.children.delete(sessionId);
+      if (child.advertisedChatAcceptance) this.listChanged?.();
       child = undefined;
     }
     if (!child) {
@@ -291,7 +350,15 @@ export class ChildProxy {
             ws.close();
             return;
           }
-          ws.send(serialize(childHello(this.deviceId, sessionId, this.clientCapabilities)));
+          const hello = childHello(this.deviceId, sessionId, this.clientCapabilities);
+          const current = this.children.get(sessionId);
+          if (current?.ws !== ws) {
+            ws.close();
+            return;
+          }
+          current.optedInToChatAcceptance =
+            hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
+          ws.send(serialize(hello));
         };
         ws.onmessage = (event) => {
           if (
@@ -360,9 +427,18 @@ export class ChildProxy {
             }
             const current = this.children.get(sessionId);
             if (current) {
-              const refreshed = current.hello !== incoming;
+              const previous = current.hello;
               current.hello = incoming;
-              if (current.helloDelivered && refreshed) this.receive(incoming);
+              if (
+                current.optedInToChatAcceptance &&
+                previous &&
+                supportsChatAcceptance(previous) !== supportsChatAcceptance(incoming)
+              ) {
+                current.advertisedChatAcceptance = false;
+                this.listChanged?.();
+              }
+              if (current.helloDelivered && previous !== incoming)
+                this.receive(relayChatView(incoming));
             }
             return;
           }
@@ -380,7 +456,8 @@ export class ChildProxy {
           }
           if (incoming.type === 'session_list_response') {
             const list = this.lists.get(incoming.requestId);
-            if (list?.sessionId === sessionId && list.ws === ws) list.resolve(incoming);
+            if (list?.sessionId === sessionId && list.ws === ws)
+              list.resolve({ response: incoming, socket: ws });
             // Verified current children may invalidate the hub's aggregate, but their
             // unsolicited payload must never bypass its filtering/routing boundary.
             else if (!list && !this.issuedLists.has(incoming.requestId)) this.listChanged?.();
@@ -422,13 +499,16 @@ export class ChildProxy {
           clearTimeout(timer);
           this.retireStateOwner(sessionId, ws);
           reject(new Error('CHILD_UNAVAILABLE'));
-          const current = this.children.get(sessionId)?.ws === ws;
-          if (current) this.children.delete(sessionId);
+          const current = this.children.get(sessionId);
+          if (current?.ws === ws) {
+            this.children.delete(sessionId);
+            if (current.advertisedChatAcceptance) this.listChanged?.();
+          }
           this.refuseAnswers(sessionId, ws);
           for (const list of this.lists.values())
             if (list.sessionId === sessionId && list.ws === ws)
               list.reject(new Error('CHILD_UNAVAILABLE'));
-          if (!this.closed && current) this.failed(sessionId);
+          if (!this.closed && current?.ws === ws) this.failed(sessionId);
         };
       });
       child = {
@@ -439,6 +519,8 @@ export class ChildProxy {
         hello: undefined,
         stateOwner: false,
         helloDelivered: false,
+        optedInToChatAcceptance: false,
+        advertisedChatAcceptance: false,
       };
       this.children.set(sessionId, child);
     }
@@ -471,7 +553,7 @@ export class ChildProxy {
     if (pendingList) pendingList.ws = child.ws;
     if (message.type === 'hello') {
       child.helloDelivered = true;
-      if (child.hello) this.receive(child.hello);
+      if (child.hello) this.receive(relayChatView(child.hello));
     } else {
       if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
         throw new Error('CHILD_PROOF_EXPIRED');

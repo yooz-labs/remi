@@ -10,6 +10,8 @@ import { ApprovalNeeded } from './ApprovalNeeded';
 
 import { usageConnectionLabel } from '@/lib/profile-usage';
 import { type PillState, sessionPillState } from '@/lib/session-display';
+import { type SessionListBoard, delegationBadge } from '@/lib/subagent-board';
+import type { SubagentControlAction } from '@remi/shared';
 import type { ConnectionId, ConnectionState, UISession } from '@/types';
 import type { UUID } from '@remi/shared/types.ts';
 import { clsx } from 'clsx';
@@ -51,6 +53,8 @@ interface SessionListProps {
   readonly initialFilter?: FilterId;
   readonly initialProfileFilter?: string;
   readonly initialShowRecent?: boolean;
+  /** Delegated workers' badges, controls and parents' attention (M2). */
+  readonly board?: SessionListBoard | undefined;
   readonly className?: string;
 }
 
@@ -95,8 +99,23 @@ export function SessionList({
   initialFilter = 'all',
   initialProfileFilter = 'all',
   initialShowRecent = false,
+  board,
   className,
 }: SessionListProps) {
+  /** The M2 props of one tile; a session that is no worker and has no attention gets none. */
+  const boardProps = (session: UISession) => {
+    const delegationLabel = delegationBadge(session, sessions);
+    return {
+      delegationLabel,
+      ...(delegationLabel !== null &&
+        board && {
+          subagentControl: board.control(session),
+          subagentNotice: board.notice(session.id),
+          onSubagentControl: (action: SubagentControlAction) => board.onControl(session, action),
+        }),
+      attention: board?.attention(session.id) ?? null,
+    };
+  };
   const [showRecent, setShowRecent] = useState(initialShowRecent);
   const [filter, setFilter] = useState<FilterId>(initialFilter);
   const [profileFilter, setProfileFilter] = useState<string>(initialProfileFilter);
@@ -470,6 +489,7 @@ export function SessionList({
                 onKill={onKillSession}
                 isResuming={resumingSessionId === session.id}
                 last={i === filteredActive.length - 1 && filteredRecent.length === 0}
+                {...boardProps(session)}
               />
             ))}
 
@@ -504,6 +524,7 @@ export function SessionList({
                       onResume={onResumeSession}
                       isResuming={resumingSessionId === session.id}
                       last={i === filteredRecent.length - 1}
+                      {...boardProps(session)}
                     />
                   ))}
               </div>

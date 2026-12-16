@@ -192,9 +192,22 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let resumeError: String?
     /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
     public let profileBadge: RemiSessionProfileBadge?
+    /// Whether the session takes chat from the app (#1881 P2; `DiscoverableSession.acceptsChat`).
+    /// False keeps a live session read-only: no composer, and a notice to reply in the terminal.
+    public let acceptsTypedChat: Bool
+    /// The session as a delegated worker (M2): badge and Take over control; nil otherwise.
+    public let subagent: RemiSubagentPresentation?
+    /// A worker of this session needs a look (M2); nil when none does.
+    public let subagentAttention: RemiSubagentAttentionPresentation?
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil) {
+    /// A live session whose composer is on: the Board's composer keys and focus order.
+    public var hasComposer: Bool { isLive && acceptsTypedChat }
+
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
+        self.subagent = subagent
+        self.subagentAttention = subagentAttention
+        self.acceptsTypedChat = acceptsTypedChat
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID
@@ -373,18 +386,22 @@ public enum RemiTranscriptEntry: Identifiable, Sendable, Equatable {
     case user(id: String, text: String)
     case pending(id: String, text: String, state: RemiOutgoingState)
     case agent(id: String, text: String)
+    /// A `user` row the delegating parent agent sent a worker (M2), never a person's message.
+    case delegated(id: String, text: String, attribution: RemiInputAttribution)
     case tool(id: String, name: String, summary: String)
     case error(id: String, text: String)
 
     public var id: String {
         switch self {
-        case .user(let id, _), .pending(let id, _, _), .agent(let id, _), .tool(let id, _, _), .error(let id, _): id
+        case .user(let id, _), .pending(let id, _, _), .agent(let id, _), .tool(let id, _, _), .error(let id, _),
+             .delegated(let id, _, _): id
         }
     }
 
     public var searchableText: String {
         switch self {
-        case .user(_, let text), .pending(_, let text, _), .agent(_, let text), .error(_, let text):
+        case .user(_, let text), .pending(_, let text, _), .agent(_, let text), .error(_, let text),
+             .delegated(_, let text, _):
             text
         case .tool(_, let name, let summary):
             "\(name)\n\(summary)"
@@ -393,7 +410,8 @@ public enum RemiTranscriptEntry: Identifiable, Sendable, Equatable {
 
     public var copyText: String {
         switch self {
-        case .user(_, let text), .pending(_, let text, _), .agent(_, let text), .error(_, let text):
+        case .user(_, let text), .pending(_, let text, _), .agent(_, let text), .error(_, let text),
+             .delegated(_, let text, _):
             text
         case .tool(_, let name, let summary):
             "\(name)\n\(summary)"

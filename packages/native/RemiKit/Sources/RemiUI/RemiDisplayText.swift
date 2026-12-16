@@ -18,6 +18,8 @@ public extension RemiTranscriptEntry {
         case .user(let id, let text): .user(id: id, text: RemiDisplayText.escape(text))
         case .pending(let id, let text, let state): .pending(id: id, text: RemiDisplayText.escape(text), state: state)
         case .agent(let id, let text): .agent(id: id, text: RemiDisplayText.escape(text))
+        case .delegated(let id, let text, let attribution):
+            .delegated(id: id, text: RemiDisplayText.escape(text), attribution: attribution)
         case .error(let id, let text): .error(id: id, text: RemiDisplayText.escape(text))
         case .tool(let id, let name, let summary):
             .tool(id: id, name: RemiDisplayText.escape(name), summary: RemiDisplayText.escape(summary))

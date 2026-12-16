@@ -26,8 +26,15 @@ struct SessionScreen: View {
     let onViewStateChange: (RemiSessionViewState) -> Void
     /// The terminal and files panes a machine offers (#1639); chat only by default.
     let panes: SessionPanes
+    /// Direct Claude image attachment state and actions for this session (#1313).
+    let imageAttachment: SessionImageAttachment?
+    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
+    let onSubagentControl: ((SubagentControlAction) -> Void)?
 
     @State private var pane: PhoneSessionPane
+    @State private var presentingPhotoPicker = false
+    @State private var presentingFilePicker = false
+    @State private var localImagePickerError: String?
     @State private var draft: String
     @State private var selectedViewID: String
     @State private var composerDismissRequest = 0
@@ -69,9 +76,13 @@ struct SessionScreen: View {
         restoredState: RemiSessionViewState = RemiSessionViewState(),
         onViewStateChange: @escaping (RemiSessionViewState) -> Void = { _ in },
         panes: SessionPanes = .chatOnly,
-        initialPane: PhoneSessionPane = .chat
+        initialPane: PhoneSessionPane = .chat,
+        imageAttachment: SessionImageAttachment? = nil,
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
+        self.onSubagentControl = onSubagentControl
         self.panes = panes
+        self.imageAttachment = imageAttachment
         _pane = State(initialValue: panes.availability.state(for: initialPane).isAvailable ? initialPane : .chat)
         self.session = session
         self.transcript = transcript
@@ -105,6 +116,16 @@ struct SessionScreen: View {
         self.onClose = onClose
         self.focusQuestionRequest = focusQuestionRequest
         self.onViewStateChange = onViewStateChange
+    }
+
+    /// A delegated worker's badge and Take over control, and a parent's worker update (M2).
+    @ViewBuilder private var subagentHeader: some View {
+        if let subagent = session.subagent {
+            RemiSubagentBar(subagent, onControl: onSubagentControl)
+        }
+        if let attention = session.subagentAttention {
+            RemiSubagentAttentionLabel(attention)
+        }
     }
 
     private var viewState: RemiSessionViewState {
@@ -191,6 +212,8 @@ struct SessionScreen: View {
                                 status: session.status,
                                 profile: session.profileBadge
                             )
+
+                            subagentHeader
 
                             PanePicker(offered: panes.availability.offeredPanes, selection: $pane)
 
@@ -320,8 +343,15 @@ struct SessionScreen: View {
             state: interactionState,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
+            imageAttachment: imageAttachmentActions,
             onSend: onSend,
             onInterrupt: nil
+        )
+        .phoneImageAttachmentPickers(
+            attachment: imageAttachment,
+            presentingPhotoPicker: $presentingPhotoPicker,
+            presentingFilePicker: $presentingFilePicker,
+            localErrorMessage: $localImagePickerError
         )
         .environment(\.remiComposerDismissRequest, composerDismissRequest)
         .navigationTitle(session.displayTitle)
@@ -506,8 +536,47 @@ struct SessionScreen: View {
         .resolve(
             sessionIsLive: session.isLive,
             selectedViewID: selectedViewID,
-            hasWaitingQuestions: !questions.isEmpty
+            hasWaitingQuestions: !questions.isEmpty,
+            acceptsTypedChat: session.acceptsTypedChat,
+            harness: session.harness
         )
+    }
+
+    private var imageAttachmentActions: RemiImageAttachmentActions? {
+        guard let attachment = imageAttachment else { return nil }
+        return RemiImageAttachmentActions(
+            state: attachment.state,
+            unavailableReason: attachment.unavailableReason,
+            canSendImageOnly: attachment.canSendImageOnly,
+            onChoosePhoto: { presentingPhotoPicker = true },
+            onChooseFile: { presentingFilePicker = true },
+            onPasteImage: { handlePasteImage(attachment) },
+            onCancel: { Task { await attachment.onCancel() } },
+            onAddToDraft: { Task { await attachment.onAddToDraft() } },
+            onClearStatus: { confirmed in Task { await attachment.onClearStatus(confirmed) } }
+        )
+    }
+
+    private func handlePasteImage(_ attachment: SessionImageAttachment) {
+        // Capture a live admission token from the store BEFORE reading UIPasteboard.
+        let token: ImageAttachmentAdmissionToken
+        switch attachment.onBeginSelection() {
+        case .blocked(let reason):
+            localImagePickerError = reason
+            return
+        case .admitted(let admitted):
+            token = admitted
+        }
+        switch PhoneImageAttachmentPickerModifier.readPasteboardImage() {
+        case .image(let data, let type):
+            let task = Task { @MainActor in
+                await attachment.onStageWithToken(token, data, type)
+            }
+            attachment.onRegisterProviderTask(token, task)
+        case .unavailable(let message):
+            attachment.onReleaseSelection(token)
+            localImagePickerError = message
+        }
     }
 
     private var searchQueryBinding: Binding<String> {

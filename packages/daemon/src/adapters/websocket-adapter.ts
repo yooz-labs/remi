@@ -51,6 +51,9 @@ export interface WebSocketAdapterConfig extends AdapterConfig {
 
   /** Local capability token this daemon accepts (#869). */
   readonly capabilityToken?: string;
+
+  /** Startup `[daemon.panes].native_images` gate forwarded into each Connection (#1313). */
+  readonly nativeImageIngressEnabled?: boolean;
 }
 
 const DEFAULT_PORT = 8765;
@@ -81,6 +84,9 @@ export class WebSocketAdapter implements ConnectionAdapter {
       ...(config.allowedOrigins && { allowedOrigins: config.allowedOrigins }),
       ...(config.capabilityToken && { capabilityToken: config.capabilityToken }),
       ...(config.relayControl && { relayControl: config.relayControl }),
+      ...(config.nativeImageIngressEnabled !== undefined && {
+        nativeImageIngressEnabled: config.nativeImageIngressEnabled,
+      }),
     } as WebSocketAdapterConfig;
     this.events = events;
   }
@@ -171,6 +177,9 @@ export class WebSocketAdapter implements ConnectionAdapter {
       connection: {
         skipHelloAck: true,
         ...(this.config.authenticator && { authenticator: this.config.authenticator }),
+        ...(this.config.nativeImageIngressEnabled !== undefined && {
+          nativeImageIngressEnabled: this.config.nativeImageIngressEnabled,
+        }),
       },
     };
 
@@ -250,6 +259,11 @@ export class WebSocketAdapter implements ConnectionAdapter {
 
   hasConnection(connectionId: UUID): boolean {
     return this.server?.getConnection(connectionId) !== undefined;
+  }
+
+  /** Every connection the owned direct server holds (M2: the Board's pushed worker state). */
+  directConnections(): readonly Connection[] {
+    return this.server?.allConnections ?? [];
   }
 
   /** Owned direct server lookup; adapter metadata and virtual relay peers cannot supply this object. */
