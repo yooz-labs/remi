@@ -83,6 +83,7 @@ let socket: WebSocket;
 let connectionId: UUID;
 let sessionId: UUID;
 let registered: RegisteredHarnessSession;
+let harness: AgyAcpHarness;
 let ingress: AcpChatIngress;
 let handlers: ReturnType<typeof createInputHandlers>;
 let devicePublicKey: string;
@@ -130,6 +131,66 @@ function makeAcpOptions(overrides: Partial<AgyAcpOptions> = {}): AgyAcpOptions {
   };
 }
 
+/** Start a qualified ACP session through the real harness, launched and registered. */
+async function startAcpSession(id: UUID): Promise<RegisteredHarnessSession> {
+  const api = new MessageAPI(
+    { sessionId: id },
+    {
+      onQuestion: (q) => {
+        registry.addQuestion(id, q);
+        cards.push({ id: q.id, text: q.text });
+      },
+    },
+  );
+  const session = normalizeHeadlessHarnessSession(
+    harness.createSession({
+      sessionId: id,
+      workingDirectory: workspace,
+      extraArgs: [],
+      passThrough: false,
+      reservedRows: 0,
+      messageApi: api,
+      sendAndRecord: () => {},
+      sendMessage: () => {},
+    }),
+  );
+  registry.registerSession(id, workspace, session, api, true);
+  await session.start();
+  return session;
+}
+
+/** The real ingress and input handlers for session `id`, recording what they send. */
+function wireIngress(id: UUID, session: RegisteredHarnessSession): void {
+  ingress = new AcpChatIngress({
+    identityStore: trust,
+    sessions: registry,
+    bindings,
+    harnessFor: (sid) => (sid === id ? session : undefined),
+    directConnection: (cid) => adapter.getDirectConnection(cid),
+    send: (_id, message) => {
+      sent.push(message);
+      return true;
+    },
+    canReceiveAcceptance: () => true,
+    log: () => {},
+  });
+  handlers = createInputHandlers({
+    sessionRegistry: registry,
+    bindingStore: bindings,
+    send: (_id, message) => {
+      sent.push(message);
+      return true;
+    },
+    acpIngress: ingress,
+    acceptsTypedChat: () => session.acceptsTypedChat,
+    retireQuestion: (_s, q) => session.decisions.retireQuestion(q),
+    answerRefusalMessage: (_s, q) => session.decisions.answerRefusalMessage?.(q),
+    answerHeld: (_s, q, answer, commit) => session.decisions.answerHeld(q, answer, commit),
+    prepareAnswerCommit: (cid, sid, q) =>
+      session.decisions.requiresAnswerCommit?.(q) ? ingress.decisionCommit(cid, sid) : undefined,
+  });
+}
+
 beforeAll(async () => {
   root = realpathSync(mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'remi-a3b-ingress-')));
   home = join(root, 'agy-home');
@@ -165,17 +226,8 @@ beforeAll(async () => {
   sessionId = generateId();
   const live = new SessionRegistryFile(join(root, 'live'));
   mkdirSync(live.dirPath);
-  const api = new MessageAPI(
-    { sessionId },
-    {
-      onQuestion: (q) => {
-        registry.addQuestion(sessionId, q);
-        cards.push({ id: q.id, text: q.text });
-      },
-    },
-  );
   const port = await findTestPort();
-  const harness = new AgyAcpHarness({
+  harness = new AgyAcpHarness({
     sessionRegistry: registry,
     sessionStore: store,
     bindingStore: bindings,
@@ -189,19 +241,7 @@ beforeAll(async () => {
     log: () => {},
     acp,
   });
-  const produced = harness.createSession({
-    sessionId,
-    workingDirectory: workspace,
-    extraArgs: [],
-    passThrough: false,
-    reservedRows: 0,
-    messageApi: api,
-    sendAndRecord: () => {},
-    sendMessage: () => {},
-  });
-  registered = normalizeHeadlessHarnessSession(produced);
-  registry.registerSession(sessionId, workspace, registered, api, true);
-  await registered.start();
+  registered = await startAcpSession(sessionId);
 
   await trust.generate();
   const device = await createIdentity();
@@ -246,34 +286,7 @@ beforeAll(async () => {
   };
   connectionId = await admitted.promise;
 
-  ingress = new AcpChatIngress({
-    identityStore: trust,
-    sessions: registry,
-    bindings,
-    harnessFor: (id) => (id === sessionId ? registered : undefined),
-    directConnection: (id) => adapter.getDirectConnection(id),
-    send: (_id, message) => {
-      sent.push(message);
-      return true;
-    },
-    canReceiveAcceptance: () => true,
-    log: () => {},
-  });
-  handlers = createInputHandlers({
-    sessionRegistry: registry,
-    bindingStore: bindings,
-    send: (_id, message) => {
-      sent.push(message);
-      return true;
-    },
-    acpIngress: ingress,
-    acceptsTypedChat: () => registered.acceptsTypedChat,
-    retireQuestion: (_s, q) => registered.decisions.retireQuestion(q),
-    answerRefusalMessage: (_s, q) => registered.decisions.answerRefusalMessage?.(q),
-    answerHeld: (_s, q, answer, commit) => registered.decisions.answerHeld(q, answer, commit),
-    prepareAnswerCommit: (cid, sid, q) =>
-      registered.decisions.requiresAnswerCommit?.(q) ? ingress.decisionCommit(cid, sid) : undefined,
-  });
+  wireIngress(sessionId, registered);
 }, 30_000);
 
 afterAll(async () => {
@@ -605,5 +618,25 @@ describe('agy ACP launch checks (A3b)', () => {
         sendMessage: () => {},
       }),
     ).toThrow(AgyLaunchRefusal);
+  });
+});
+
+describe('agy ACP lost outcome (PR #1927 review finding 2)', () => {
+  test('a lost prompt outcome is reported uncertain to its sender, never delivered, and never written again', async () => {
+    // The first session ended above; a second one on the same signed connection.
+    sessionId = generateId();
+    registered = await startAcpSession(sessionId);
+    expect(registry.attachConnection(sessionId, connectionId).success).toBe(true);
+    wireIngress(sessionId, registered);
+    const before = prompts().length;
+    // The fixture exits mid-turn: agy never settles the prompt, so its outcome is lost.
+    const lost = await chat('EXIT');
+    expect(sentFor(lost).map((m) => `${m.type}:${(m as { outcome?: string }).outcome}`)).toEqual([
+      'user_input_result:uncertain',
+    ]);
+    // The same id again is never written a second time and gets no second result.
+    await chat('EXIT', lost);
+    expect(prompts().slice(before)).toEqual(['EXIT']);
+    expect(sentFor(lost).filter((m) => m.type === 'user_input_result')).toHaveLength(1);
   });
 });

@@ -697,8 +697,11 @@ export interface AckMessage {
  * connection that sent the `user_input`, once, by a daemon that lists `chat_acceptance`.
  * `messageId` is that `user_input`'s own `id`.
  *
- * It is a positive signal only: its absence means unconfirmed, never refused, because the
- * daemon matches a prompt only by exact equality and says nothing when it cannot.
+ * For Claude it is a positive signal only: its absence means unconfirmed, never refused, because
+ * the daemon matches a prompt only by exact equality and says nothing when it cannot. An `agy`
+ * ACP session (A3b) also sends `uncertain` when that prompt's outcome was lost (no stop reason, a
+ * lost response, the process gone): the message may or may not have reached agy, and the client
+ * must not resend it. A client reads any outcome other than `accepted` as not delivered.
  */
 export interface UserInputResultMessage {
   readonly type: 'user_input_result';
@@ -709,8 +712,11 @@ export interface UserInputResultMessage {
   readonly outcome: UserInputResultOutcome;
 }
 
-/** The outcomes a `user_input_result` can name; `accepted` is the only one today (#1818). */
-export type UserInputResultOutcome = 'accepted';
+/**
+ * The outcomes a `user_input_result` can name: `accepted` (#1818), and `uncertain`, sent only by
+ * an `agy` ACP session whose prompt outcome was lost (A3b, PR #1927 review).
+ */
+export type UserInputResultOutcome = 'accepted' | 'uncertain';
 
 /** Maximum length of optional compaction instructions (#1751). */
 export const MAX_COMPACT_INSTRUCTIONS_LENGTH = 2000;
@@ -2756,7 +2762,8 @@ export function createAck(ack: Acknowledgment): AckMessage {
 }
 
 /**
- * Create the `user_input_result` that tells a sender Claude accepted its chat message (#1818).
+ * Create the `user_input_result` that tells a sender its agent accepted its chat message (#1818),
+ * or, for an `agy` ACP session, that the outcome was lost (`uncertain`).
  */
 export function createUserInputResult(
   sessionId: UUID,
