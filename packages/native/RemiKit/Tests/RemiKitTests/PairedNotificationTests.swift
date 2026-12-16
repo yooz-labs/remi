@@ -1,6 +1,7 @@
 import Foundation
 import RemiPush
 import SQLite3
+import RemiUI
 import Testing
 @testable import RemiKit
 
@@ -146,6 +147,92 @@ struct PairedNotificationTests {
                 try context.push.commitNotificationMachine(room: room, machinePublicKey: machine, origin: "https://other.example",
                     relayURL: "wss://other.example", authority: identity.pushAuthority, generation: generation)
             }
+        }
+    }
+
+    @Test func relayRegistrationResponsesMapToTheirHostSteps() {
+        #expect(PairedNotificationState.pushRegistration(success: true, error: nil) == .registered)
+        #expect(PairedNotificationState.pushRegistration(success: false, error: "RENEWAL_REQUIRED") == .renewalRequired)
+        // hub-relay.ts answers UNSUPPORTED when `remi serve --relay` has no REMI_PUSH_SECRET.
+        #expect(PairedNotificationState.pushRegistration(success: false, error: "UNSUPPORTED") == .hostSetupRequired)
+        #expect(PairedNotificationState.pushRegistration(success: false, error: "INVALID_SUBSCRIPTION") == .failed)
+        #expect(PairedNotificationState.pushRegistration(success: false, error: nil) == .failed)
+    }
+
+    @Test func hostSetupAndUnsupportedWaitForANewConnectionOrAnExplicitRetry() {
+        let start = Date(timeIntervalSince1970: 1_000_000), connection = UUID()
+        for state in [PairedNotificationState.hostSetupRequired, .unsupported] {
+            var policy = PairedNotificationRetryPolicy()
+            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start))
+            policy.record(host: "studio", state: state, generation: connection, now: start)
+            for minutes in [1.0, 15.0, 60.0, 1_440.0] {
+                #expect(!policy.shouldAttempt(host: "studio", state: state, generation: connection,
+                                              now: start.addingTimeInterval(minutes * 60)), "\(state) retried after \(minutes) minutes")
+            }
+            #expect(policy.shouldAttempt(host: "studio", state: state, generation: UUID(), now: start.addingTimeInterval(1)),
+                    "A reconnect tries again")
+            #expect(policy.shouldAttempt(host: "laptop", state: state, generation: connection, now: start))
+            policy.reset(host: "studio")
+            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start.addingTimeInterval(1)),
+                    "An explicit Retry tries again")
+            policy.record(host: "studio", state: state, generation: connection, now: start)
+            policy.resetAll()
+            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start.addingTimeInterval(1)),
+                    "A token or preference change tries again")
+        }
+    }
+
+    @Test func failedRegistrationsBackOffAndRegisteredOnesRenewSlowly() {
+        let start = Date(timeIntervalSince1970: 1_000_000), connection = UUID()
+        var policy = PairedNotificationRetryPolicy()
+        var now = start
+        for delay in [60.0, 120, 240, 480, 900, 900] {
+            policy.record(host: "studio", state: .failed, generation: connection, now: now)
+            #expect(!policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(delay - 1)))
+            #expect(policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(delay)))
+            now = now.addingTimeInterval(delay)
+        }
+        policy.record(host: "studio", state: .registered, generation: connection, now: now)
+        #expect(!policy.shouldAttempt(host: "studio", state: .registered, generation: connection, now: now.addingTimeInterval(14 * 60)))
+        #expect(policy.shouldAttempt(host: "studio", state: .registered, generation: connection, now: now.addingTimeInterval(15 * 60)))
+        policy.record(host: "studio", state: .failed, generation: connection, now: now)
+        #expect(policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(60)),
+                "A success resets the failure backoff")
+        for state in [PairedNotificationState.renewalRequired, .registering] {
+            #expect(!PairedNotificationRetryPolicy().shouldAttempt(host: "new", state: state, generation: connection, now: now))
+        }
+    }
+
+    @MainActor @Test func preferencesStatusSummaryNamesTheActionForEachState() {
+        #expect(PairedNotificationState.hostSetupRequired.guidance == "Run remi serve --relay with REMI_PUSH_SECRET on host")
+        #expect(PairedNotificationState.unsupported.guidance == "Connect to remi serve (hub port), not a standalone session port")
+        #expect(PairedNotificationState.failed.guidance != nil && PairedNotificationState.renewalRequired.guidance != nil)
+        for state in [PairedNotificationState.registered, .registering, .disabled] { #expect(state.guidance == nil) }
+        let retrying = [PairedNotificationState.hostSetupRequired, .failed, .renewalRequired].filter(\.offersRetry)
+        #expect(retrying == [.hostSetupRequired, .failed, .renewalRequired])
+        let quiet = [PairedNotificationState.unsupported, .registered, .registering, .disabled].filter(\.offersRetry)
+        #expect(quiet.isEmpty)
+        #expect(PairedNotificationControls.enableTitle(for: .hostSetupRequired) == "Retry notifications")
+        #expect(PairedNotificationControls.enableTitle(for: .failed) == "Retry notifications")
+        #expect(PairedNotificationControls.enableTitle(for: .renewalRequired) == "Continue notifications")
+        #expect(PairedNotificationControls.enableTitle(for: nil) == "Enable notifications")
+        #expect(PairedNotificationStatusLabel.systemImage(for: .registered) == "checkmark.circle.fill")
+        #expect(PairedNotificationStatusLabel.systemImage(for: .hostSetupRequired) == "exclamationmark.triangle.fill")
+    }
+
+    @MainActor @Test func grantedPermissionRequestsTheDeviceTokenAtOnce() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [])
+            coordinator.notificationAuthorizationGranted()
+            #expect(coordinator.ownedPushRegistrationRequestCount == 0, "A background coordinator does not register")
+            coordinator.activate()
+            #expect(coordinator.ownedPushRegistrationRequestCount == 1)
+            coordinator.notificationAuthorizationGranted()
+            #expect(coordinator.ownedPushRegistrationRequestCount == 2, "The 30-second throttle does not delay a new grant")
+            coordinator.background()
         }
     }
 
@@ -328,6 +415,64 @@ struct PairedNotificationTests {
             #expect(current.machines[0].endpoint == endpoint && current.machines[0].connectionPreference == .relayOnly)
             current.stop(); try await fixture.stop()
         } catch { store?.stop(); try? await fixture.stop(); throw error }
+    }
+
+    /// A relay-pinned machine registers automatically once OS permission is allowed,
+    /// on its active socket. No push trust is installed first, as after a revoke.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_NOTIFICATION_SOURCE_ROOT"] != nil))
+    func relayPinnedMachineAutoRegistersOnItsActiveSocket() async throws {
+        let fixture = try await NotificationFixture(root: #require(ProcessInfo.processInfo.environment["REMI_NOTIFICATION_SOURCE_ROOT"]))
+        let context = try OwnedIdentityContext(); defer { try? context.cleanup() }
+        let identity = try context.store.loadOrCreate()
+        let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        var coordinator: NativeRelayNotifications?
+        do {
+            let ready = try await fixture.next()
+            let encodedKey = try #require(ready["machineKey"] as? String)
+            let key = try #require(Data(base64Encoded: encodedKey))
+            let relayURL = try #require(ready["relayUrl"] as? String)
+            let port = try #require(URLComponents(string: relayURL)?.port)
+            try await fixture.send(["kind": "authorize", "publicKey": identity.publicKeyBase64, "full": "yes"])
+            #expect(try await fixture.next()["kind"] as? String == "authorized")
+            try await fixture.send(["kind": "prepare_relay", "publicKey": identity.publicKeyBase64])
+            #expect(try await fixture.next()["kind"] as? String == "relay-enrolled")
+            let pin = try RelayMachinePin(relayURL: relayURL, machinePublicKey: RelayCrypto.b64(key))
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: port, relayPin: pin)
+            let room = RelayCrypto.room(key)
+            #expect(try context.push.machine(room: room) == nil)
+            let session = URLSession(configuration: .ephemeral,
+                delegate: try OwnedRelayCA(path: #require(ready["ca"] as? String)), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let current = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedSession: session, ownedForegroundEndpoints: [endpoint],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            coordinator = current
+            let store = try #require(current.store)
+            current.activate()
+            current.acceptPushToken(Data(repeating: 0xab, count: 32))
+            let connected = ContinuousClock.now.advanced(by: .seconds(10))
+            while store.machines[0].status != .connected {
+                try #require(.now < connected); try await Task.sleep(for: .milliseconds(20))
+            }
+            let generations = store.connectionGenerations
+            let registered = ContinuousClock.now.advanced(by: .seconds(15))
+            while store.pairedNotificationState(for: endpoint) != .registered {
+                guard .now < registered else {
+                    Issue.record("Relay auto-registration: \(String(describing: store.pairedNotificationState(for: endpoint))), notice: \(store.relayNotificationNotice ?? "none")")
+                    throw RemiPushError.unavailable
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await fixture.send(["kind": "state", "expectedToken": String(repeating: "ab", count: 32)])
+            let state = try await fixture.next()
+            #expect(state["tokenMatches"] as? Bool == true)
+            #expect(store.connectionGenerations == generations, "The active relay socket was not replaced")
+            #expect(store.machines[0].status == .connected && store.machines[0].endpoint == endpoint)
+            #expect(try context.push.machine(room: room)?.notificationOnly == false)
+            #expect(current.notice == nil)
+            current.background(); try await fixture.stop()
+        } catch { coordinator?.background(); try? await fixture.stop(); throw error }
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_NOTIFICATION_SOURCE_ROOT"] != nil), arguments: [false, true])
