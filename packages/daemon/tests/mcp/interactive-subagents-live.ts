@@ -14,9 +14,10 @@
  * isolated, signed-in homes whose settings carry none of them:
  *   REMI_M1_WORKER_CLAUDE_DIR   a `CLAUDE_CONFIG_DIR` (the hub, and so parent and workers, use it)
  *   REMI_M1_WORKER_CODEX_HOME   a `CODEX_HOME` for Codex workers
- * Without one, the script checks that the worker is refused before anything is allocated on the
- * home it would have used, records the worker turns as not run, and exits 3 (acceptance
- * incomplete) instead of 0.
+ *   REMI_M1_EVIDENCE            fresh absolute JSON path where the redacted receipt is written
+ * All three must be supplied and valid (homes isolated from everyday ~/.claude and ~/.codex,
+ * fresh evidence destination outside the historical M1 directory) before checking binaries,
+ * touching homes or starting processes; missing inputs exit 3 and explicit invalid paths exit 1.
  *
  * What it checks, in order:
  * 1. Versions of the binaries and of this checkout.
@@ -59,18 +60,192 @@ import { Mcp } from './stdio-mcp-client.ts';
 const DAEMON = path.resolve(import.meta.dir, '../..');
 const CLI = path.join(DAEMON, 'src', 'cli.ts');
 const ENTRY = path.join(DAEMON, 'src', 'entry.ts');
-const EVIDENCE = path.resolve(
+const HISTORICAL_EVIDENCE_DIR = path.resolve(
   DAEMON,
-  '../../.context/plans/agy-permissions-and-subagent-messaging-2026-12/evidence/M1/live-run.json',
+  '../../.context/plans/agy-permissions-and-subagent-messaging-2026-12/evidence/M1',
 );
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const started = Date.now();
 const checks: Array<{ name: string; ok: boolean; detail?: unknown; atSeconds: number }> = [];
 const notes: string[] = [];
-/** Worker harnesses whose turns could not run (no isolated home): the acceptance is incomplete. */
+/** Worker harnesses whose turns could not run: kept for receipt schema compatibility. */
 const incomplete: string[] = [];
 let root = '';
+
+class OwnerGateExit extends Error {}
+
+function sanitizeText(text: string): string {
+  const home = os.homedir();
+  let realHome = home;
+  try {
+    realHome = fs.realpathSync(home);
+  } catch {
+    // keep lexical home
+  }
+  return text.split(realHome).join('~').split(home).join('~');
+}
+
+function sameOrNestedPath(a: string, b: string): boolean {
+  const normA = path.resolve(a);
+  const normB = path.resolve(b);
+  return (
+    normA === normB ||
+    normA.startsWith(`${normB}${path.sep}`) ||
+    normB.startsWith(`${normA}${path.sep}`)
+  );
+}
+
+function realOrResolved(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent !== resolved) {
+      return path.join(realOrResolved(parent), path.basename(resolved));
+    }
+    return resolved;
+  }
+}
+
+function resolveExistingDirectory(
+  name: string,
+  rawPath: string,
+): { lexical: string; real: string } {
+  if (!path.isAbsolute(rawPath)) {
+    throw new Error(`${name} must be an absolute path: ${sanitizeText(rawPath)}`);
+  }
+  const lexical = path.resolve(rawPath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(lexical);
+  } catch {
+    throw new Error(`${name} does not exist or is unreadable: ${sanitizeText(rawPath)}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`${name} must point to a directory: ${sanitizeText(rawPath)}`);
+  }
+  return { lexical, real: fs.realpathSync(lexical) };
+}
+
+interface LiveInputs {
+  isolatedClaude: string;
+  isolatedCodex: string;
+  evidencePath: string;
+}
+
+function validateInputs(): LiveInputs {
+  const rawClaude = process.env['REMI_M1_WORKER_CLAUDE_DIR']?.trim() ?? '';
+  const rawCodex = process.env['REMI_M1_WORKER_CODEX_HOME']?.trim() ?? '';
+  const rawEvidence = process.env['REMI_M1_EVIDENCE']?.trim() ?? '';
+
+  const missing: string[] = [];
+  if (!rawClaude) missing.push('REMI_M1_WORKER_CLAUDE_DIR');
+  if (!rawCodex) missing.push('REMI_M1_WORKER_CODEX_HOME');
+  if (!rawEvidence) missing.push('REMI_M1_EVIDENCE');
+  if (missing.length > 0) {
+    throw new OwnerGateExit(
+      `M1 live owner gate: export isolated homes and a fresh receipt destination before running (missing: ${missing.join(', ')}).`,
+    );
+  }
+
+  const claudeDir = resolveExistingDirectory('REMI_M1_WORKER_CLAUDE_DIR', rawClaude);
+  const codexDir = resolveExistingDirectory('REMI_M1_WORKER_CODEX_HOME', rawCodex);
+
+  const userHome = path.resolve(os.homedir());
+  const userHomeReal = realOrResolved(userHome);
+  const everydayHomes = [
+    { label: '~/.claude', path: path.join(userHome, '.claude') },
+    { label: '~/.codex', path: path.join(userHome, '.codex') },
+  ];
+
+  for (const [name, dir] of [
+    ['REMI_M1_WORKER_CLAUDE_DIR', claudeDir],
+    ['REMI_M1_WORKER_CODEX_HOME', codexDir],
+  ] as const) {
+    if (dir.lexical === userHome || dir.real === userHomeReal) {
+      throw new Error(`${name} must not resolve to the user home directory (~)`);
+    }
+    for (const everyday of everydayHomes) {
+      const everydayReal = realOrResolved(everyday.path);
+      if (
+        sameOrNestedPath(dir.lexical, everyday.path) ||
+        sameOrNestedPath(dir.real, everydayReal)
+      ) {
+        throw new Error(`${name} must not alias or overlap everyday ${everyday.label}`);
+      }
+    }
+  }
+
+  if (
+    sameOrNestedPath(claudeDir.lexical, codexDir.lexical) ||
+    sameOrNestedPath(claudeDir.real, codexDir.real)
+  ) {
+    throw new Error(
+      'REMI_M1_WORKER_CLAUDE_DIR and REMI_M1_WORKER_CODEX_HOME must be distinct isolated directories',
+    );
+  }
+
+  if (!path.isAbsolute(rawEvidence)) {
+    throw new Error(`REMI_M1_EVIDENCE must be an absolute path: ${sanitizeText(rawEvidence)}`);
+  }
+  const lexicalEvidence = path.resolve(rawEvidence);
+  const realEvidence = realOrResolved(lexicalEvidence);
+  const historicalReal = realOrResolved(HISTORICAL_EVIDENCE_DIR);
+  if (
+    sameOrNestedPath(lexicalEvidence, HISTORICAL_EVIDENCE_DIR) ||
+    sameOrNestedPath(realEvidence, historicalReal)
+  ) {
+    throw new Error(
+      'REMI_M1_EVIDENCE must not target or modify the historical M1 evidence directory',
+    );
+  }
+  if (
+    sameOrNestedPath(realEvidence, claudeDir.real) ||
+    sameOrNestedPath(realEvidence, codexDir.real)
+  ) {
+    throw new Error('REMI_M1_EVIDENCE must not reside inside either isolated harness home');
+  }
+  for (const candidate of [lexicalEvidence, realEvidence]) {
+    let exists = false;
+    try {
+      fs.lstatSync(candidate);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      throw new Error(
+        `REMI_M1_EVIDENCE must be a fresh path that does not exist yet: ${sanitizeText(rawEvidence)}`,
+      );
+    }
+  }
+  let ancestor = path.dirname(lexicalEvidence);
+  while (ancestor !== path.dirname(ancestor)) {
+    try {
+      const stat = fs.statSync(ancestor);
+      if (!stat.isDirectory()) {
+        throw new Error(
+          `REMI_M1_EVIDENCE parent path is not a directory: ${sanitizeText(ancestor)}`,
+        );
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        ancestor = path.dirname(ancestor);
+        continue;
+      }
+      throw new Error(`REMI_M1_EVIDENCE parent path is invalid: ${sanitizeText(rawEvidence)}`);
+    }
+  }
+
+  return {
+    isolatedClaude: claudeDir.real,
+    isolatedCodex: codexDir.real,
+    evidencePath: lexicalEvidence,
+  };
+}
 
 function redact(value: unknown): unknown {
   const text = JSON.stringify(value) ?? 'null';
@@ -186,6 +361,8 @@ async function acceptFolderTrust(human: Human, sessionId: string): Promise<'card
 // --------------------------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  const { isolatedClaude, isolatedCodex, evidencePath } = validateInputs();
+
   const results: Record<string, unknown> = {
     versions: {
       claude: version('claude'),
@@ -217,18 +394,16 @@ async function main(): Promise<void> {
   git('-c', 'user.email=m1@example.com', '-c', 'user.name=m1', 'commit', '-qm', 'init');
 
   const base = 47_100 + Math.floor(Math.random() * 800);
-  const isolatedClaude = process.env['REMI_M1_WORKER_CLAUDE_DIR'] || undefined;
-  const isolatedCodex = process.env['REMI_M1_WORKER_CODEX_HOME'] || undefined;
   results['homes'] = {
-    claude: isolatedClaude ? 'isolated (REMI_M1_WORKER_CLAUDE_DIR)' : "the owner's ~/.claude",
-    codex: isolatedCodex ? 'isolated (REMI_M1_WORKER_CODEX_HOME)' : "the owner's Codex home",
+    claude: 'isolated (REMI_M1_WORKER_CLAUDE_DIR)',
+    codex: 'isolated (REMI_M1_WORKER_CODEX_HOME)',
   };
   const env: Record<string, string | undefined> = {
     ...process.env,
     REMI_HOME: remiHome,
     REMI_PORT: String(base),
-    ...(isolatedClaude && { CLAUDE_CONFIG_DIR: isolatedClaude }),
-    ...(isolatedCodex && { CODEX_HOME: isolatedCodex }),
+    CLAUDE_CONFIG_DIR: isolatedClaude,
+    CODEX_HOME: isolatedCodex,
   };
   for (const name of ['REMI_SPAWNED_CHILD']) delete env[name];
   const hubLog = fs.openSync(path.join(root, 'hub.log'), 'a');
@@ -341,32 +516,11 @@ async function main(): Promise<void> {
       tools,
     );
 
-    const worktrees = () => {
-      const dir = path.join(root, 'remi-worktrees');
-      return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
-    };
-    /** A worker on an unverified home: refused `posture` before any worktree or process. */
-    const refusedOnOwnerHome = async (harness: 'claude' | 'codex') => {
-      const before = worktrees();
-      const refusal = await mcp.call('spawn_agent', { harness, task: 'Reply with exactly NO.' });
-      check(
-        `a ${harness} worker on the owner's everyday home is refused before allocation`,
-        refusal.value['outcome'] === 'refused' &&
-          refusal.value['code'] === 'posture' &&
-          worktrees() === before,
-        short(refusal.value['reason']),
-      );
-      notes.push(
-        `${harness} worker turns not run: no owner-provisioned isolated signed-in home was given (${harness === 'claude' ? 'REMI_M1_WORKER_CLAUDE_DIR' : 'REMI_M1_WORKER_CODEX_HOME'}).`,
-      );
-      incomplete.push(harness);
-    };
     let agentId = '';
     let workerId = '';
 
     // 3. A real Claude worker.
-    if (!isolatedClaude) await refusedOnOwnerHome('claude');
-    else {
+    {
       const spawned = await mcp.call('spawn_agent', {
         harness: 'claude',
         task: 'Reply with exactly PONG-1 and nothing else.',
@@ -555,8 +709,7 @@ async function main(): Promise<void> {
     }
 
     // 4. A real Codex worker.
-    if (!isolatedCodex) await refusedOnOwnerHome('codex');
-    else {
+    {
       const codex = await mcp.call('spawn_agent', {
         harness: 'codex',
         task: 'Reply with exactly PONG-C and nothing else.',
@@ -705,9 +858,9 @@ async function main(): Promise<void> {
         // gone
       }
     }
-    fs.mkdirSync(path.dirname(EVIDENCE), { recursive: true });
+    fs.mkdirSync(path.dirname(evidencePath), { recursive: true });
     fs.writeFileSync(
-      EVIDENCE,
+      evidencePath,
       `${JSON.stringify(redact({ ...results, checks, notes, incomplete, seconds: Math.round((Date.now() - started) / 1000) }), null, 2)}\n`,
     );
     if (process.env['REMI_M1_KEEP'] !== '1') fs.rmSync(root, { recursive: true, force: true });
@@ -725,6 +878,12 @@ try {
   }
   process.exit(0);
 } catch (error) {
-  console.error(`M1 live failed: ${error instanceof Error ? error.message : String(error)}`);
+  if (error instanceof OwnerGateExit) {
+    console.error(sanitizeText(error.message));
+    process.exit(3);
+  }
+  console.error(
+    `M1 live failed: ${sanitizeText(error instanceof Error ? error.message : String(error))}`,
+  );
   process.exit(1);
 }

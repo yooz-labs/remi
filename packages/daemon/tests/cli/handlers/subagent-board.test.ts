@@ -124,12 +124,14 @@ async function rig(options: { parent?: string | null } = {}) {
   const holder: { adapter?: WebSocketAdapter } = {};
   let delegation: DelegatedSession | null = null;
   const states: Array<{ parentSessionId: string | null; humanActive: boolean } | null> = [];
+  const boardSends: Array<{ connectionId: UUID; message: ProtocolMessage }> = [];
   const board = createSubagentBoard({
     delegation: () => delegation,
     connections: () => holder.adapter?.directConnections() ?? [],
     sessionOfConnection: (id) => registry.getSessionForConnection(id)?.sessionId,
     isHidden: (id) => hidden.has(id),
     send: (id, message) => {
+      boardSends.push({ connectionId: id, message });
       holder.adapter?.sendRaw(id, message);
     },
   });
@@ -275,6 +277,7 @@ async function rig(options: { parent?: string | null } = {}) {
     hidden,
     incarnation,
     states,
+    boardSends,
     outcome,
     connect,
     send,
@@ -609,6 +612,68 @@ describe('agent-attributed rows', () => {
     const replayed = again.seen.find((m) => m.type === 'transcript_content');
     expect(replayed?.type === 'transcript_content' && replayed.entryUuid).toBe(row.entryUuid);
     expect(r.board.agentRowsFor(legacy.id, r.sessionId)).toEqual([]);
+  });
+
+  test('replay sends one original-id agent row only to opted-in clients and leaves legacy clients on ordinary session flow', async () => {
+    const r = await rig();
+    expect(await r.send('m1', 'queued before connect')).toEqual({
+      outcome: 'accepted',
+      method: 'pty',
+    });
+    expect(r.boardSends).toEqual([]);
+
+    const legacy = await r.connect({ board: false });
+    expect(r.registry.getSessionForConnection(legacy.id)?.sessionId).toBe(r.sessionId);
+    expect(listOf(r)[0]?.sessionId).toBe(r.sessionId);
+
+    const beforeLegacyReplay = r.boardSends.length;
+    r.board.replayAgentRows(legacy.id, r.sessionId);
+    expect(r.boardSends.slice(beforeLegacyReplay)).toEqual([]);
+
+    r.adapter.sendRaw(
+      legacy.id,
+      createConnectionHello({ harnesses: () => [], remiVersion: 'test' }, r.sessionId, r.sessionId),
+    );
+    await pollUntil(
+      () => legacy.seen.some((m) => m.type === 'hello_ack'),
+      5000,
+      'legacy ordinary session hello_ack',
+    );
+    expect(
+      legacy.seen.some(
+        (m) => m.type === 'transcript_content' || m.type === 'subagent_session_state',
+      ),
+    ).toBe(false);
+    expect(r.board.agentRowsFor(legacy.id, r.sessionId)).toEqual([]);
+
+    const optedIn = await r.connect();
+    const buffered = r.board.agentRowsFor(optedIn.id, r.sessionId);
+    expect(buffered).toHaveLength(1);
+    const originalEntryUuid = buffered[0]?.entryUuid;
+    expect(originalEntryUuid?.startsWith('remi-agent-')).toBe(true);
+
+    const beforeOptedInReplay = r.boardSends.length;
+    r.board.replayAgentRows(optedIn.id, r.sessionId);
+    const replaySends = r.boardSends.slice(beforeOptedInReplay);
+    expect(replaySends).toHaveLength(1);
+    expect(replaySends[0]?.connectionId).toBe(optedIn.id);
+    expect(replaySends[0]?.message.type).toBe('transcript_content');
+
+    await pollUntil(
+      () => optedIn.seen.some((m) => m.type === 'transcript_content'),
+      5000,
+      'opted-in replayed row',
+    );
+    const replayedRows = optedIn.seen.filter((m) => m.type === 'transcript_content');
+    expect(replayedRows).toHaveLength(1);
+    const replayed = replayedRows[0];
+    if (replayed?.type !== 'transcript_content') throw new Error('no replayed row');
+    expect(replayed.sender).toBe('agent');
+    expect(replayed.role).toBe('user');
+    expect(replayed.content).toBe('queued before connect');
+    expect(replayed.message.state).toBe('sent');
+    expect(replayed.message.sender).toBe('user');
+    expect(replayed.entryUuid).toBe(originalEntryUuid as string);
   });
 
   test('the kept rows a history load asks for again at delivery are gone once the grant is', async () => {
