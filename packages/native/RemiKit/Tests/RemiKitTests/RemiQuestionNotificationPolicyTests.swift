@@ -284,8 +284,14 @@ import Testing
         #expect(banner.contains("if let noticeMessage"))
         #expect(banner.contains("RemiFeedbackBanner(message: noticeMessage"))
         #expect(banner.contains("onDismiss: dismissNotice"))
+        // The answer-failure notice is what the opened session is for, so it comes first in both.
         let notice = try sourceSlice(root, from: "private var noticeMessage: String?", to: "private func dismissNotice")
-        #expect(notice.contains("notificationRouter.notice"))
+        #expect(notice.contains("notificationRouter.notice ?? store.latestOperationNotice ?? relayNotifications.notice"))
+        let dismiss = try sourceSlice(root, from: "private func dismissNotice", to: "private var machineSummaries")
+        let first = try #require(dismiss.range(of: "if notificationRouter.notice != nil"))
+        let operation = try #require(dismiss.range(of: "store.latestOperationNotice != nil"))
+        #expect(first.lowerBound < operation.lowerBound)
+        #expect(dismiss.contains("if notificationRouter.notice != nil {\n            notificationRouter.notice = nil"))
     }
 
     /// The iPhone coordinator is an app-target file, so its wiring to the shared, tested

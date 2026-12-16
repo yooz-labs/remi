@@ -682,17 +682,17 @@ struct PhoneLiveRootView: View {
 
     /// The notice the Board, the Inbox and a session screen show, one at a time, in the order `dismissNotice` clears them.
     private var noticeMessage: String? {
-        store.latestOperationNotice ?? relayNotifications.notice ?? notificationRouter.notice
+        notificationRouter.notice ?? store.latestOperationNotice ?? relayNotifications.notice
             ?? store.relayNotificationNotice
     }
 
     private func dismissNotice() {
-        if store.latestOperationNotice != nil {
+        if notificationRouter.notice != nil {
+            notificationRouter.notice = nil
+        } else if store.latestOperationNotice != nil {
             store.clearLatestError()
         } else if relayNotifications.notice != nil {
             relayNotifications.clearNotice()
-        } else if notificationRouter.notice != nil {
-            notificationRouter.notice = nil
         } else {
             store.clearRelayNotificationNotice()
         }
