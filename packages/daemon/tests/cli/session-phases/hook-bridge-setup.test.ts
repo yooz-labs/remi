@@ -2378,7 +2378,7 @@ describe('setupHookBridge', () => {
         permission_suggestions: [rule],
       });
       const cardB = cards()[0] as Question;
-      expect(cardB.options[1]?.label).toBe('Yes, allow touch e5-marker.txt for this session');
+      expect(cardB.options[1]?.label).toBe('Yes, allow Bash(touch e5-marker.txt) for this session');
       // The in-app tap sends the option VALUE.
       await a.handlers.onAnswer('conn-1' as UUID, SID, cardB.id, '2');
       expect(await hookB).toEqual({
