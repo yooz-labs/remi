@@ -20,6 +20,8 @@ import {
   createAnswerResult,
   createAuthResult,
   createCompactResult,
+  createConfigReadResponse,
+  createConfigWriteResponse,
   createError,
   createHelloAck,
   createNotificationHostResponse,
@@ -52,6 +54,8 @@ import type {
   AuthResponseMessage,
   BulletExpandRequestMessage,
   CompactRequestMessage,
+  ConfigReadRequestMessage,
+  ConfigWriteRequestMessage,
   CreateSessionRequestMessage,
   DetachSessionMessage,
   HelloMessage,
@@ -429,6 +433,13 @@ export class Connection {
     // without depending on the client implementing pong replies correctly.
     this.missedPongs = 0;
 
+    // Hub settings requests (#1805) bypass the generic ACK and de-duplication: the correlated
+    // response is the receipt, and a retried write with the same id must still get an answer.
+    if (message.type === 'config_read_request' || message.type === 'config_write_request') {
+      this.handleConfigRequest(message);
+      return;
+    }
+
     // Check for duplicate. A `subagent_control_request` (M2) skips it: its id is the control's
     // request id, and `SubagentControlService` owns repeats (it joins an identical request and
     // refuses an id reused for another action), which a receipt-only answer here would bypass.
@@ -498,6 +509,9 @@ export class Connection {
         image_upload_complete: () => this.close('Invalid image staging route'),
         image_upload_cancel: () => this.close('Invalid image staging route'),
         hello: (m) => this.handleHello(m),
+        // Intercepted before this map (handleConfigRequest); reaching here is a routing fault.
+        config_read_request: () => this.close('Invalid settings route'),
+        config_write_request: () => this.close('Invalid settings route'),
         relay_devices_request: () =>
           this.sendError('UNSUPPORTED', 'Device management requires an enrolled relay channel'),
         relay_device_revoke_request: () =>
@@ -815,6 +829,52 @@ export class Connection {
     try {
       if (!this.events.onStructuredChat) reply({ outcome: 'refused', code: 'unavailable' });
       else void Promise.resolve(this.events.onStructuredChat(request)).catch(failed);
+    } catch {
+      failed();
+    }
+  }
+
+  /**
+   * Hub settings (#1805, ADR 0052). The frame was decoded strictly by `deserialize`; the installed
+   * host decides the route and the grant. Without a host (a session daemon, a standalone process)
+   * the answer is `CONFIG_UNSUPPORTED`; a host failure is `CONFIG_READ_FAILED` or
+   * `CONFIG_WRITE_FAILED`, never a silent drop.
+   */
+  private handleConfigRequest(request: ConfigReadRequestMessage | ConfigWriteRequestMessage): void {
+    const refuse = (unsupported: boolean) => {
+      const message = unsupported
+        ? 'This remi process does not serve settings; connect to the hub on this machine.'
+        : 'The hub could not answer the settings request.';
+      try {
+        this.send(
+          request.type === 'config_read_request'
+            ? createConfigReadResponse(request.id, {
+                ok: false,
+                error: { code: unsupported ? 'CONFIG_UNSUPPORTED' : 'CONFIG_READ_FAILED', message },
+              })
+            : createConfigWriteResponse(request.id, {
+                ok: false,
+                errors: [
+                  { code: unsupported ? 'CONFIG_UNSUPPORTED' : 'CONFIG_WRITE_FAILED', message },
+                ],
+              }),
+        );
+      } catch {
+        this.close('Settings unavailable');
+      }
+    };
+    if (!this.isConnected) {
+      this.close('Invalid settings frame');
+      return;
+    }
+    if (!this.events.onConfigRequest) {
+      refuse(true);
+      return;
+    }
+    const failed = () => refuse(false);
+    try {
+      const pending = this.events.onConfigRequest(request);
+      if (pending) void pending.catch(failed);
     } catch {
       failed();
     }

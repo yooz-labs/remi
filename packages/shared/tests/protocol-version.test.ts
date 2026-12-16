@@ -6,6 +6,8 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  CONFIG_CAPABILITY,
+  KEEP_AWAKE_STATUS_CAPABILITY,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
@@ -45,7 +47,15 @@ describe('every hello_ack names its protocol version and capabilities (#1237)', 
       'session_compaction',
       'native_image_ingress',
       'subagent_board',
+      'config',
+      'keep_awake_status',
     ]);
+    expect(CONFIG_CAPABILITY).toBe('config');
+    expect(KEEP_AWAKE_STATUS_CAPABILITY).toBe('keep_awake_status');
+    expect(PROTOCOL_CAPABILITIES['config']).toBe(
+      'change keep-awake and display settings on this machine',
+    );
+    expect(PROTOCOL_CAPABILITIES['keep_awake_status']).toBe('show whether this Mac is kept awake');
     expect(NATIVE_IMAGE_INGRESS_CAPABILITY).toBe('native_image_ingress');
     expect(PROTOCOL_CAPABILITIES['native_image_ingress']).toBe(
       'attach an image from the native app to the attached Claude session',

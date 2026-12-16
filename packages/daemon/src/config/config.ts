@@ -17,6 +17,7 @@ import {
   profileCheckTimeoutSeconds,
 } from '../profiles/profile-config.ts';
 import { remiHome } from './remi-home.ts';
+import { registryTemplateTable, settingNamesInTable } from './settings-registry.ts';
 
 const REMI_DIR = remiHome();
 export const CONFIG_PATH = path.join(REMI_DIR, 'config.toml');
@@ -544,13 +545,8 @@ function validateAwakeTable(table: unknown, configPath: string): void {
   if (prototype !== Object.prototype && prototype !== null) {
     throw new Error(`Invalid awake in ${configPath}: expected a table`);
   }
-  const supported = new Set([
-    'level1',
-    'question_hold_minutes',
-    'idle_grace_seconds',
-    'stuck_busy_minutes',
-    'ttl_minutes',
-  ]);
+  // The supported names are the settings registry's `[awake]` entries (#1805, ADR 0052).
+  const supported = new Set(settingNamesInTable('awake'));
   const unknown = Object.keys(table).filter((key) => !supported.has(key));
   if (unknown.length > 0) {
     throw new Error(`Invalid awake in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
@@ -1031,23 +1027,7 @@ hub_backend = "${DEFAULT_CONFIG.agy.hub_backend}"
 # Absolute home directory for ACP launches. No default: unset means ACP is unavailable.
 # acp_home = "/absolute/path"
 
-[awake]
-# Hold only against idle system sleep while a session has real work; macOS only.
-# Session daemons and plain wrapper sessions hold; the hub (remi serve) does not.
-# Level 1 does not keep the display on or override lid-close or low-battery sleep.
-# No battery floor yet: level 1 holds at any charge. level1_battery_floor_percent
-# arrives with a later slice and is rejected as an unknown key until then.
-level1 = ${DEFAULT_CONFIG.awake.level1}
-# Maximum time a pending question holds the Mac awake, at most this cap even
-# while activity continues (1 to ${AWAKE_MAX_QUESTION_HOLD_MINUTES} minutes).
-question_hold_minutes = ${DEFAULT_CONFIG.awake.question_hold_minutes}
-# Delay before releasing after work becomes idle (1 to ${AWAKE_MAX_IDLE_GRACE_SECONDS} seconds).
-idle_grace_seconds = ${DEFAULT_CONFIG.awake.idle_grace_seconds}
-# Release stale busy or turn-open state after no activity (1 to ${AWAKE_MAX_STUCK_BUSY_MINUTES} minutes).
-stuck_busy_minutes = ${DEFAULT_CONFIG.awake.stuck_busy_minutes}
-# Maximum lifetime of each caffeinate holder before it is renewed (1 to ${AWAKE_MAX_TTL_MINUTES} minutes).
-ttl_minutes = ${DEFAULT_CONFIG.awake.ttl_minutes}
-
+${registryTemplateTable('awake')}
 [daemon]
 # Start a hub before local interactive sessions when none is running.
 hub_auto_start = ${DEFAULT_CONFIG.daemon.hub_auto_start}
@@ -1086,9 +1066,7 @@ signaling_url = "${DEFAULT_CONFIG.network.signaling_url}"
 [auth]
 enabled = "${DEFAULT_CONFIG.auth.enabled}"  # "auto" | true | false
 
-[display]
-max_bullet_length = ${DEFAULT_CONFIG.display.max_bullet_length}  # 0 = disabled
-
+${registryTemplateTable('display')}
 [terminal]
 notify = "${DEFAULT_CONFIG.terminal.notify}"        # unused; kept so older configs load
 status_cue = ${DEFAULT_CONFIG.terminal.status_cue}     # unused; kept so older configs load

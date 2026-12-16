@@ -1961,6 +1961,13 @@ function App() {
       case 'profile_usage_update':
         usageRef.current?.receive(connectionId, message);
         break;
+      // #1805: hub settings are served to the native Mac app; the web client has no settings
+      // page yet (MHW), so it neither sends the requests nor reads the answers.
+      case 'config_read_request':
+      case 'config_read_response':
+      case 'config_write_request':
+      case 'config_write_response':
+        break;
       case 'session_profiles_request':
       case 'profile_status_request':
       case 'profile_check_request':

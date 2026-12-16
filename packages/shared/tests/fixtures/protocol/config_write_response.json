@@ -1,0 +1,21 @@
+{
+  "type": "config_write_response",
+  "id": "d37cf12d-c209-4882-89d1-afd4b5dad68c",
+  "timestamp": "2026-12-16T19:47:58.724Z",
+  "requestId": "fixture-request-id",
+  "ok": true,
+  "dryRun": false,
+  "revision": "fixture-revision-after-write-0123456789abcd",
+  "changes": [
+    {
+      "key": "awake.question_hold_minutes",
+      "value": 45,
+      "appliesAt": "new-session"
+    },
+    {
+      "key": "awake.level1",
+      "value": false,
+      "appliesAt": "new-session"
+    }
+  ]
+}

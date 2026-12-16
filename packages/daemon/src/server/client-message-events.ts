@@ -40,6 +40,8 @@
 import type {
   AnswerExtras,
   ChatSubmitRequest,
+  ConfigReadRequestMessage,
+  ConfigWriteRequestMessage,
   CreateSessionRequestMessage,
   FileDownloadIngressResult,
   ImageInsertionIngressResult,
@@ -100,6 +102,8 @@ export interface ClientMessageEventArgs {
   onFileDownload: [ingress: Exclude<FileDownloadIngressResult, { kind: 'uncorrelatable' }>];
   onBrowserLinkReceiver: [request: BrowserLinkReceiverRequest];
   onStructuredChat: [request: ChatSubmitRequest];
+  /** Strictly decoded hub settings request (#1805); route and grant checks stay on the host. */
+  onConfigRequest: [request: ConfigReadRequestMessage | ConfigWriteRequestMessage];
   onImageInsert: [ingress: Exclude<ImageInsertionIngressResult, { kind: 'uncorrelatable' }>];
   /** Strictly decoded request or bounded lookup hints; authority stays on the host (#1170). */
   onImageUpload: [ingress: Exclude<ImageStagingIngressResult, { kind: 'uncorrelatable' }>];
@@ -202,6 +206,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onFileDownload',
   'onBrowserLinkReceiver',
   'onStructuredChat',
+  'onConfigRequest',
   'onImageInsert',
   'onImageUpload',
   'onNativeAnswer',
@@ -281,6 +286,7 @@ export type ClientMessageEvents = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
@@ -310,6 +316,7 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'

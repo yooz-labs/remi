@@ -78,6 +78,7 @@ import {
   decodeNativeAnswer,
   encodeNativeAnswer,
 } from './relay/native-answer.ts';
+import { parseStrictJson } from './relay/strict-json.ts';
 import {
   type SecurePushRegisterRequestMessage,
   type SecurePushRegisterResponseMessage,
@@ -277,6 +278,10 @@ export interface ProtocolMessageMap {
   unregister_device_token: UnregisterDeviceTokenMessage;
   daemon_update_available: DaemonUpdateAvailableMessage;
   hub_status: HubStatusMessage;
+  config_read_request: ConfigReadRequestMessage;
+  config_read_response: ConfigReadResponseMessage;
+  config_write_request: ConfigWriteRequestMessage;
+  config_write_response: ConfigWriteResponseMessage;
   session_rotated: SessionRotatedMessage;
   session_views: SessionViewsMessage;
   question_resolved: QuestionResolvedMessage;
@@ -461,6 +466,10 @@ export const MESSAGE_DIRECTION = {
   unregister_device_token: 'c2d',
   daemon_update_available: 'd2c',
   hub_status: 'd2c',
+  config_read_request: 'c2d',
+  config_read_response: 'd2c',
+  config_write_request: 'c2d',
+  config_write_response: 'd2c',
   session_rotated: 'd2c',
   session_views: 'd2c',
   question_resolved: 'd2c',
@@ -2093,6 +2102,12 @@ export interface HubStatusMessage {
    * should treat it the same as a hub too old to report it.
    */
   readonly autostart?: HubAutostartState;
+  /**
+   * Level 1 keep-awake on this Mac (#1805 MH4), OPTIONAL and sent only to a connection that the
+   * hub listed `keep_awake_status` for: a signed device on an actual loopback, direct, public
+   * listener. Every other peer keeps the shape above. Absent means unknown.
+   */
+  readonly keepAwake?: HubKeepAwakeStatus;
 }
 
 /** A recent project directory aggregated from session history */
@@ -2168,6 +2183,17 @@ export function deserialize(data: string): ProtocolMessage | null {
       (parsed as Record<string, unknown>)['type'] === 'native_answer'
     ) {
       return decodeNativeAnswer(data);
+    }
+    // Settings requests are decoded strictly from the original text (#1805, ADR 0052).
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      isConfigMessageType((parsed as Record<string, unknown>)['type'])
+    ) {
+      const type = (parsed as Record<string, unknown>)['type'];
+      if (type === 'config_read_request' || type === 'config_write_request')
+        return decodeConfigRequest(data);
+      return isValidConfigResponse(parsed) ? parsed : null;
     }
     if (!isValidMessage(parsed)) {
       return null;
@@ -2450,6 +2476,13 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
 
   if (obj['type'] === 'notification_host_request' || obj['type'] === 'notification_host_response')
     return isValidNotificationHostMessage(obj);
+
+  if (obj['type'] === 'config_read_request' || obj['type'] === 'config_write_request')
+    return isValidConfigRequest(obj);
+  if (obj['type'] === 'config_read_response' || obj['type'] === 'config_write_response')
+    return isValidConfigResponse(obj);
+  if (obj['type'] === 'hub_status' && obj['keepAwake'] !== undefined)
+    return isValidHubKeepAwake(obj['keepAwake']);
 
   // The subscription responses have no other validator on their way to a client (#1200).
   if (
@@ -3793,6 +3826,7 @@ export function createHubStatus(counts: {
   pendingQuestions?: number;
   questions?: readonly HubPendingQuestion[];
   autostart?: HubAutostartState;
+  keepAwake?: HubKeepAwakeStatus;
 }): HubStatusMessage {
   return {
     type: 'hub_status',
@@ -3805,6 +3839,7 @@ export function createHubStatus(counts: {
     ...(counts.pendingQuestions !== undefined && { pendingQuestions: counts.pendingQuestions }),
     ...(counts.questions !== undefined && { questions: counts.questions }),
     ...(counts.autostart !== undefined && { autostart: counts.autostart }),
+    ...(counts.keepAwake !== undefined && { keepAwake: { ...counts.keepAwake } }),
   };
 }
 
@@ -3896,4 +3931,458 @@ export class MessageIdTracker {
     this.seen.clear();
     this.order.length = 0;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Hub settings (#1805, ADR 0052): `config_read_*` and `config_write_*`.
+//
+// A device reads and changes the registry-listed `[awake]` and `[display]` settings of the
+// machine's `config.toml` through its local hub. Requests are decoded strictly (exact members,
+// no duplicate names, bounded sizes); responses are decoded tolerantly, so a newer hub's extra
+// fields, codes and values reach an older client as unknown rather than as a dropped frame.
+// Nothing here carries a path, raw TOML, a loader message or any other table.
+// ---------------------------------------------------------------------------
+
+/** The bounds of the settings wire. */
+export const CONFIG_WIRE_LIMITS = {
+  /** A request frame's most UTF-8 bytes. */
+  requestBytes: 16 * 1024,
+  /** The most set or reset operations in one write. */
+  maxChanges: 16,
+  /** The longest setting key a request may name. */
+  keyLength: 64,
+  /** The most settings and unknown key names a read reports. */
+  maxSettings: 64,
+  maxUnknownKeys: 16,
+  /** The longest text field (titles, descriptions, messages), in code points. */
+  textCodePoints: 400,
+} as const;
+
+/** Why a read could not be answered. Open: a client treats an unknown code as a refusal. */
+export type ConfigReadErrorCode =
+  | 'CONFIG_NOT_PERMITTED'
+  | 'CONFIG_UNSUPPORTED'
+  | 'CONFIG_READ_FAILED';
+
+/** Why a write was refused or failed. Open: a client treats an unknown code as a failure. */
+export type ConfigWriteErrorCode =
+  | 'CONFIG_NOT_PERMITTED'
+  | 'CONFIG_UNSUPPORTED'
+  | 'CONFIG_KEY_NOT_WRITABLE'
+  | 'CONFIG_VALUE_INVALID'
+  | 'CONFIG_CONFLICT'
+  | 'CONFIG_FILE_INVALID'
+  | 'CONFIG_UNSUPPORTED_FORM'
+  | 'CONFIG_WRITE_FAILED';
+
+export const CONFIG_WRITE_ERROR_CODES: readonly ConfigWriteErrorCode[] = [
+  'CONFIG_NOT_PERMITTED',
+  'CONFIG_UNSUPPORTED',
+  'CONFIG_KEY_NOT_WRITABLE',
+  'CONFIG_VALUE_INVALID',
+  'CONFIG_CONFLICT',
+  'CONFIG_FILE_INVALID',
+  'CONFIG_UNSUPPORTED_FORM',
+  'CONFIG_WRITE_FAILED',
+];
+
+/**
+ * Why the file does not load, as a code with fixed text. `key` is set only for a registry key.
+ * `CONFIG_PARSE_FAILED`: not valid TOML. `CONFIG_SETTING_INVALID`: a listed setting's value is out
+ * of range or the wrong type. `CONFIG_UNKNOWN_SETTING`: `[awake]` names a key this remi does not
+ * know. `CONFIG_INVALID`: another part of the file does not load. `CONFIG_UNSUPPORTED_FILE`: a
+ * symbolic link, not a regular file, not owned by this user, or not UTF-8. `CONFIG_UNREADABLE`:
+ * the file could not be read.
+ */
+export type ConfigFileErrorCode =
+  | 'CONFIG_PARSE_FAILED'
+  | 'CONFIG_SETTING_INVALID'
+  | 'CONFIG_UNKNOWN_SETTING'
+  | 'CONFIG_INVALID'
+  | 'CONFIG_UNSUPPORTED_FILE'
+  | 'CONFIG_UNREADABLE';
+
+export interface ConfigProblem<Code extends string> {
+  readonly code: Code;
+  /** Fixed text the hub chose for the code; never a loader message or file content. */
+  readonly message: string;
+  /** A registry key, when the problem is about one. */
+  readonly key?: string;
+}
+
+export interface ConfigFileState {
+  readonly exists: boolean;
+  /** Whether the file loads with the hub's own loader (an absent file is valid). */
+  readonly valid: boolean;
+  readonly error?: ConfigProblem<ConfigFileErrorCode>;
+}
+
+/**
+ * One registry setting with its value. `type`, `access`, `appliesAt`, `unit` and `platform` are
+ * open strings on the wire: a client draws a row whose `type` or `access` it does not know read
+ * only.
+ */
+export interface ConfigSetting {
+  /** The TOML path, for example `awake.question_hold_minutes`. */
+  readonly key: string;
+  readonly title: string;
+  readonly description: string;
+  readonly group: string;
+  readonly order: number;
+  /** `boolean` or `integer` today. */
+  readonly type: string;
+  readonly default: boolean | number;
+  readonly min?: number;
+  readonly max?: number;
+  /** `seconds`, `minutes` or `characters` today. */
+  readonly unit?: string;
+  /** `new-session` today: a change applies to sessions started afterwards. */
+  readonly appliesAt: string;
+  /** `app` today; `app-after-gate` and `terminal` are reserved. */
+  readonly access: string;
+  /** `macos` or `all`. */
+  readonly platform: string;
+  /** The file's value, or the default when the file does not set it (or does not load). */
+  readonly value: boolean | number;
+  /** Whether the file has an assignment for this key. */
+  readonly setInFile: boolean;
+  /** Whether `value` differs from `default`. */
+  readonly modified: boolean;
+  /** Whether this connection may change it now (access, grant and a loadable file). */
+  readonly writable: boolean;
+  /** Set when the file's assignment is not a value this setting accepts; `value` is the default. */
+  readonly invalidInFile?: boolean;
+  /** `environment`: a variable in the hub's environment overrides the file (its value is never sent). */
+  readonly overriddenBy?: string;
+}
+
+export interface ConfigReadRequestMessage {
+  readonly type: 'config_read_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+}
+
+interface ConfigResponseEnvelope<T extends string> {
+  readonly type: T;
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly requestId: UUID;
+}
+
+export interface ConfigReadSuccess {
+  readonly ok: true;
+  readonly file: ConfigFileState;
+  /**
+   * An opaque digest of the file's exact bytes, keyed per hub process; an absent file has its own
+   * value. A write names the revision it was made from.
+   */
+  readonly revision: string;
+  readonly settings: readonly ConfigSetting[];
+  /** Names in `[display]` this remi does not know (ignored by it); never their values. */
+  readonly unknownKeys: readonly string[];
+  /** Whether this connection holds the `settings` grant (`remi keys grant <fp> settings`). */
+  readonly canWrite: boolean;
+}
+
+export interface ConfigReadFailure {
+  readonly ok: false;
+  readonly error: ConfigProblem<ConfigReadErrorCode>;
+}
+
+export type ConfigReadResponseMessage = ConfigResponseEnvelope<'config_read_response'> &
+  (ConfigReadSuccess | ConfigReadFailure);
+
+/** One operation of a write: set `key` to `value`, or remove its assignment (`reset: true`). */
+export type ConfigChange =
+  | { readonly key: string; readonly value: boolean | number }
+  | { readonly key: string; readonly reset: true };
+
+export interface ConfigWriteRequestMessage {
+  readonly type: 'config_write_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  /** The `revision` of the read the change was made from. */
+  readonly revision: string;
+  /** Validate only: nothing is written and the revision stays the same. */
+  readonly dryRun?: boolean;
+  /** One to sixteen operations on distinct keys, applied all or none. */
+  readonly changes: readonly ConfigChange[];
+}
+
+/** What a successful operation left: the key's value now, and when it applies. */
+export interface ConfigAppliedChange {
+  readonly key: string;
+  readonly value: boolean | number;
+  /** Present on a reset: the assignment was removed, so the default applies. */
+  readonly reset?: true;
+  readonly appliesAt: string;
+}
+
+export interface ConfigWriteSuccess {
+  readonly ok: true;
+  readonly dryRun: boolean;
+  /** The file's revision after the write (unchanged by a dry run or a no-op). */
+  readonly revision: string;
+  readonly changes: readonly ConfigAppliedChange[];
+}
+
+export interface ConfigWriteFailure {
+  readonly ok: false;
+  readonly errors: readonly ConfigProblem<ConfigWriteErrorCode>[];
+}
+
+export type ConfigWriteResponseMessage = ConfigResponseEnvelope<'config_write_response'> &
+  (ConfigWriteSuccess | ConfigWriteFailure);
+
+/** Level 1 keep-awake on this Mac, as observed by its hub (`hub_status.keepAwake.level1`). */
+export type KeepAwakeLevel1State = 'holding' | 'idle' | 'off' | 'unknown' | 'unsupported';
+
+/**
+ * `hub_status.keepAwake` (#1805 MH4), sent only to the hub's local, signed, settings-eligible
+ * route. Codes and counts only: no process, session or path.
+ */
+export interface HubKeepAwakeStatus {
+  /** Open on the wire: a client treats a value it does not know as `unknown`. */
+  readonly level1: KeepAwakeLevel1State;
+  /** Sessions holding now, present only when the count is known. */
+  readonly level1Sessions?: number;
+}
+
+const CONFIG_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  'config_read_request',
+  'config_write_request',
+]);
+const CONFIG_RESPONSE_TYPES: ReadonlySet<string> = new Set([
+  'config_read_response',
+  'config_write_response',
+]);
+const CONFIG_REVISION = /^[A-Za-z0-9_-]{43}$/;
+const CONFIG_ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function hasExactlyKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  const keys = Object.keys(value);
+  return (
+    required.every((key) => Object.prototype.hasOwnProperty.call(value, key)) &&
+    keys.every((key) => required.includes(key) || optional.includes(key))
+  );
+}
+
+function boundedText(value: unknown, max: number = CONFIG_WIRE_LIMITS.textCodePoints): boolean {
+  return typeof value === 'string' && [...value].length <= max;
+}
+
+function isConfigEnvelopeId(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64;
+}
+
+function isConfigChange(value: unknown): value is ConfigChange {
+  if (!isPlainRecord(value)) return false;
+  const key = value['key'];
+  if (typeof key !== 'string' || key.length === 0 || key.length > CONFIG_WIRE_LIMITS.keyLength)
+    return false;
+  if (hasExactlyKeys(value, ['key', 'value'])) {
+    const v = value['value'];
+    return typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+  }
+  return hasExactlyKeys(value, ['key', 'reset']) && value['reset'] === true;
+}
+
+/** Exact-shape check of a config request (direct ingress); shape grants no authority. */
+export function isValidConfigRequest(
+  value: unknown,
+): value is ConfigReadRequestMessage | ConfigWriteRequestMessage {
+  if (!isPlainRecord(value)) return false;
+  const envelope =
+    isConfigEnvelopeId(value['id']) &&
+    typeof value['timestamp'] === 'string' &&
+    CONFIG_ISO_TIME.test(value['timestamp']);
+  if (!envelope) return false;
+  if (value['type'] === 'config_read_request')
+    return hasExactlyKeys(value, ['type', 'id', 'timestamp']);
+  if (value['type'] !== 'config_write_request') return false;
+  if (!hasExactlyKeys(value, ['type', 'id', 'timestamp', 'revision', 'changes'], ['dryRun']))
+    return false;
+  if (typeof value['revision'] !== 'string' || !CONFIG_REVISION.test(value['revision']))
+    return false;
+  if (value['dryRun'] !== undefined && typeof value['dryRun'] !== 'boolean') return false;
+  const changes = value['changes'];
+  return (
+    Array.isArray(changes) &&
+    changes.length >= 1 &&
+    changes.length <= CONFIG_WIRE_LIMITS.maxChanges &&
+    changes.every(isConfigChange)
+  );
+}
+
+function isConfigProblem(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    typeof value['code'] === 'string' &&
+    value['code'].length > 0 &&
+    value['code'].length <= 64 &&
+    boundedText(value['message']) &&
+    (value['key'] === undefined || boundedText(value['key'], CONFIG_WIRE_LIMITS.keyLength))
+  );
+}
+
+function isSettingValue(value: unknown): value is boolean | number {
+  return typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function isConfigSetting(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const text = ['key', 'title', 'description', 'group', 'type', 'appliesAt', 'access', 'platform'];
+  return (
+    text.every((field) => boundedText(value[field])) &&
+    typeof value['order'] === 'number' &&
+    isSettingValue(value['default']) &&
+    isSettingValue(value['value']) &&
+    typeof value['setInFile'] === 'boolean' &&
+    typeof value['modified'] === 'boolean' &&
+    typeof value['writable'] === 'boolean' &&
+    (value['min'] === undefined || typeof value['min'] === 'number') &&
+    (value['max'] === undefined || typeof value['max'] === 'number') &&
+    (value['unit'] === undefined || boundedText(value['unit'])) &&
+    (value['invalidInFile'] === undefined || typeof value['invalidInFile'] === 'boolean') &&
+    (value['overriddenBy'] === undefined || boundedText(value['overriddenBy']))
+  );
+}
+
+/** Tolerant check of a config response: required fields typed, extra fields and codes allowed. */
+export function isValidConfigResponse(
+  value: unknown,
+): value is ConfigReadResponseMessage | ConfigWriteResponseMessage {
+  if (!isPlainRecord(value) || !CONFIG_RESPONSE_TYPES.has(value['type'] as string)) return false;
+  if (!isConfigEnvelopeId(value['id']) || typeof value['timestamp'] !== 'string') return false;
+  if (!isConfigEnvelopeId(value['requestId']) || typeof value['ok'] !== 'boolean') return false;
+  if (value['type'] === 'config_read_response') {
+    if (!value['ok']) return isConfigProblem(value['error']);
+    const file = value['file'];
+    return (
+      isPlainRecord(file) &&
+      typeof file['exists'] === 'boolean' &&
+      typeof file['valid'] === 'boolean' &&
+      (file['error'] === undefined || isConfigProblem(file['error'])) &&
+      typeof value['revision'] === 'string' &&
+      value['revision'].length <= 128 &&
+      Array.isArray(value['settings']) &&
+      value['settings'].length <= CONFIG_WIRE_LIMITS.maxSettings &&
+      value['settings'].every(isConfigSetting) &&
+      Array.isArray(value['unknownKeys']) &&
+      value['unknownKeys'].length <= CONFIG_WIRE_LIMITS.maxUnknownKeys &&
+      value['unknownKeys'].every((name) => boundedText(name, CONFIG_WIRE_LIMITS.keyLength)) &&
+      typeof value['canWrite'] === 'boolean'
+    );
+  }
+  if (!value['ok']) {
+    const errors = value['errors'];
+    return (
+      Array.isArray(errors) &&
+      errors.length >= 1 &&
+      errors.length <= CONFIG_WIRE_LIMITS.maxChanges + 1 &&
+      errors.every(isConfigProblem)
+    );
+  }
+  const changes = value['changes'];
+  return (
+    typeof value['dryRun'] === 'boolean' &&
+    typeof value['revision'] === 'string' &&
+    value['revision'].length <= 128 &&
+    Array.isArray(changes) &&
+    changes.length <= CONFIG_WIRE_LIMITS.maxChanges &&
+    changes.every(
+      (change) =>
+        isPlainRecord(change) &&
+        boundedText(change['key'], CONFIG_WIRE_LIMITS.keyLength) &&
+        isSettingValue(change['value']) &&
+        (change['reset'] === undefined || change['reset'] === true) &&
+        boundedText(change['appliesAt']),
+    )
+  );
+}
+
+/** Tolerant check of `hub_status.keepAwake`; an unknown `level1` string is kept for the client. */
+export function isValidHubKeepAwake(value: unknown): value is HubKeepAwakeStatus {
+  return (
+    isPlainRecord(value) &&
+    typeof value['level1'] === 'string' &&
+    value['level1'].length > 0 &&
+    value['level1'].length <= 32 &&
+    (value['level1Sessions'] === undefined ||
+      (typeof value['level1Sessions'] === 'number' &&
+        Number.isSafeInteger(value['level1Sessions']) &&
+        value['level1Sessions'] >= 0))
+  );
+}
+
+/**
+ * Strict decoding of a config request frame: bounded UTF-8, no duplicate member names, exact
+ * members. Null for anything else.
+ */
+export function decodeConfigRequest(
+  data: string,
+): ConfigReadRequestMessage | ConfigWriteRequestMessage | null {
+  try {
+    if (data.length > CONFIG_WIRE_LIMITS.requestBytes) return null;
+    const value = parseStrictJson(data, CONFIG_WIRE_LIMITS.requestBytes);
+    return isValidConfigRequest(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a parsed frame's type belongs to the settings family. */
+export function isConfigMessageType(type: unknown): boolean {
+  return (
+    typeof type === 'string' && (CONFIG_REQUEST_TYPES.has(type) || CONFIG_RESPONSE_TYPES.has(type))
+  );
+}
+
+export function createConfigReadRequest(): ConfigReadRequestMessage {
+  return { type: 'config_read_request', id: generateId(), timestamp: now() };
+}
+
+export function createConfigWriteRequest(
+  revision: string,
+  changes: readonly ConfigChange[],
+  options: { readonly dryRun?: boolean } = {},
+): ConfigWriteRequestMessage {
+  return {
+    type: 'config_write_request',
+    id: generateId(),
+    timestamp: now(),
+    revision,
+    ...(options.dryRun !== undefined && { dryRun: options.dryRun }),
+    changes,
+  };
+}
+
+export function createConfigReadResponse(
+  requestId: UUID,
+  result: ConfigReadSuccess | ConfigReadFailure,
+): ConfigReadResponseMessage {
+  return { type: 'config_read_response', id: generateId(), timestamp: now(), requestId, ...result };
+}
+
+export function createConfigWriteResponse(
+  requestId: UUID,
+  result: ConfigWriteSuccess | ConfigWriteFailure,
+): ConfigWriteResponseMessage {
+  return {
+    type: 'config_write_response',
+    id: generateId(),
+    timestamp: now(),
+    requestId,
+    ...result,
+  };
 }

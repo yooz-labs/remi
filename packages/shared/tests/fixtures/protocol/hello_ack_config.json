@@ -1,0 +1,19 @@
+{
+  "type": "hello_ack",
+  "id": "e493dcf0-8b5c-4e88-9e65-13f509354afd",
+  "timestamp": "2026-12-16T19:47:58.725Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": null,
+  "daemonVersion": "0.9.5-dev.1",
+  "harnesses": ["claude", "codex"],
+  "capabilities": [
+    "workspaces",
+    "session_profiles",
+    "profile_usage",
+    "subagent_board",
+    "profile_status",
+    "config",
+    "keep_awake_status"
+  ]
+}

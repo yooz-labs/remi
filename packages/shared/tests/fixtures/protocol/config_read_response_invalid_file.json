@@ -1,0 +1,76 @@
+{
+  "type": "config_read_response",
+  "id": "024a2f3d-0151-4fed-af29-bbcb4a0a5861",
+  "timestamp": "2026-12-16T19:47:58.724Z",
+  "requestId": "fixture-request-id",
+  "ok": true,
+  "file": {
+    "exists": true,
+    "valid": false,
+    "error": {
+      "code": "CONFIG_SETTING_INVALID",
+      "message": "A listed setting in config.toml has a value it does not accept.",
+      "key": "awake.ttl_minutes"
+    }
+  },
+  "revision": "fixture-revision-0123456789abcdefghijklmnop",
+  "settings": [
+    {
+      "key": "awake.level1",
+      "title": "Keep this Mac awake while agents work",
+      "description": "Holds off idle system sleep while a session has real work or a pending question. It does not keep the display on or override lid-close or low-battery sleep.",
+      "group": "Keep awake",
+      "order": 1,
+      "type": "boolean",
+      "default": true,
+      "appliesAt": "new-session",
+      "access": "app",
+      "platform": "macos",
+      "value": true,
+      "setInFile": false,
+      "modified": false,
+      "writable": false
+    },
+    {
+      "key": "awake.question_hold_minutes",
+      "title": "Question hold",
+      "description": "The longest a pending question keeps this Mac awake.",
+      "group": "Keep awake",
+      "order": 2,
+      "type": "integer",
+      "default": 30,
+      "min": 1,
+      "max": 1440,
+      "unit": "minutes",
+      "appliesAt": "new-session",
+      "access": "app",
+      "platform": "macos",
+      "value": 30,
+      "setInFile": true,
+      "modified": false,
+      "writable": false
+    },
+    {
+      "key": "display.max_bullet_length",
+      "title": "Bullet length",
+      "description": "The most characters of an agent message shown before it is shortened. 0 shows every message in full.",
+      "group": "Display",
+      "order": 1,
+      "type": "integer",
+      "default": 500,
+      "min": 0,
+      "max": 9007199254740991,
+      "unit": "characters",
+      "appliesAt": "new-session",
+      "access": "app",
+      "platform": "all",
+      "value": 500,
+      "setInFile": false,
+      "modified": false,
+      "writable": false,
+      "overriddenBy": "environment"
+    }
+  ],
+  "unknownKeys": [],
+  "canWrite": false
+}
