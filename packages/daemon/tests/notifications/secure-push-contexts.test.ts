@@ -111,13 +111,17 @@ test('a concise preview of an otherwise binary permission cannot create an allow
 });
 
 /** A Claude permission card with one session rule, built by the real hook option builder. */
-function claudeStandingGrant(text: string, ruleContent = 'git status'): Question {
+function claudeStandingGrant(
+  text: string,
+  ruleContent = 'git status',
+  toolName = 'Bash',
+): Question {
   const { options, isFallback } = optionsFromSuggestions([
     {
       type: 'addRules',
       behavior: 'allow',
       destination: 'session',
-      rules: [{ toolName: 'Bash', ruleContent }],
+      rules: [{ toolName, ruleContent }],
     },
   ]);
   if (isFallback) throw new Error('owned suggestion fell back');
@@ -138,10 +142,10 @@ test('a standing grant push ends its signed body with the exact rule it grants (
   questions.add(q);
   expect(pushCategoryFor(q)).toBe('REMI_YNA');
   const standing = q.options[1];
-  expect(standing?.label).toBe('Yes, allow git status for this session');
+  expect(standing?.label).toBe('Yes, allow Bash(git status) for this session');
   const text = buildSecurePushText('owned', q);
   expect(text.reviewOnly).toBeUndefined();
-  expect(text.body).toBe('Allow Bash: git status?\nYes, allow git status for this session');
+  expect(text.body).toBe('Allow Bash: git status?\nYes, allow Bash(git status) for this session');
   const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
   const payload = context?.payload;
   if (payload?.type !== 'question') throw new Error('expected an actionable question payload');
@@ -157,10 +161,10 @@ test('a standing grant line keeps the option description, matching the app (N1)'
   const q = claudeStandingGrant('Allow Bash: git status?');
   const options = q.options.map((o, i) => (i === 1 ? { ...o, description: 'repo only' } : o));
   expect(secureGrantLine(options[1] as Question['options'][number])).toBe(
-    'Yes, allow git status for this session (repo only)',
+    'Yes, allow Bash(git status) for this session (repo only)',
   );
   expect(buildSecurePushText('owned', { ...q, options }).body).toBe(
-    'Allow Bash: git status?\nYes, allow git status for this session (repo only)',
+    'Allow Bash: git status?\nYes, allow Bash(git status) for this session (repo only)',
   );
 });
 
@@ -194,11 +198,52 @@ test('a standing grant whose rule the hook bridge truncated is review-only (N1)'
 test('a complete rule containing "..." keeps its signed grant line (N1)', () => {
   const q = claudeStandingGrant('Allow Bash?', 'git diff main...HEAD');
   const standing = q.options[1] as Question['options'][number];
-  expect(standing.label).toBe('Yes, allow git diff main...HEAD for this session');
+  expect(standing.label).toBe('Yes, allow Bash(git diff main...HEAD) for this session');
   expect(isTruncatedGrantLine(secureGrantLine(standing))).toBe(false);
   const text = buildSecurePushText('owned', q);
   expect(text.reviewOnly).toBeUndefined();
-  expect(text.body).toBe('Allow Bash?\nYes, allow git diff main...HEAD for this session');
+  expect(text.body).toBe('Allow Bash?\nYes, allow Bash(git diff main...HEAD) for this session');
+});
+
+test('one rule under two tools gives two distinct signed bodies, each naming its tool (CP-FINAL)', () => {
+  // The held hook echoes the rule with its toolName, so the signed body must say which tool it
+  // grants: before this, both read "Yes, allow notes.txt for this session".
+  const read = claudeStandingGrant('Allow access to notes.txt?', 'notes.txt', 'Read');
+  const edit = claudeStandingGrant('Allow access to notes.txt?', 'notes.txt', 'Edit');
+  questions.add(read);
+  questions.add(edit);
+  const bodies = [read, edit].map((q) => {
+    expect(pushCategoryFor(q)).toBe('REMI_YNA');
+    const text = buildSecurePushText('owned', q);
+    expect(text.reviewOnly).toBeUndefined();
+    const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
+    const payload = context?.payload;
+    if (payload?.type !== 'question') throw new Error('expected an actionable question payload');
+    expect(payload.category).toBe('REMI_YNA');
+    return payload.body;
+  });
+  expect(bodies).toEqual([
+    'Allow access to notes.txt?\nYes, allow Read(notes.txt) for this session',
+    'Allow access to notes.txt?\nYes, allow Edit(notes.txt) for this session',
+  ]);
+});
+
+test('a rule whose tool and rule together do not fit the label is review-only (CP-FINAL)', () => {
+  // 45 characters of rule fit the label alone; with "Edit(" and ")" the pair is cut, so the
+  // person could not see the whole rule they would grant.
+  const rule = `src/${'a'.repeat(38)}.ts`;
+  expect(rule).toHaveLength(45);
+  const q = claudeStandingGrant('Allow Edit?', rule, 'Edit');
+  questions.add(q);
+  const standing = q.options[1] as Question['options'][number];
+  expect(standing.label).not.toContain(rule);
+  expect(isTruncatedGrantLine(secureGrantLine(standing))).toBe(true);
+  const text = buildSecurePushText('owned', q);
+  expect(text.reviewOnly).toBe(true);
+  expect(text.body).toBe('Allow Edit?');
+  const context = contexts.capture(runtime, snapshot, { ...questionEvent(q), ...text });
+  expect(context?.payload.type).toBe('informational');
+  expect(context?.payload.actionable).toBe(false);
 });
 
 test('the hook bridge truncation marks are recognized with or without a description (N1)', () => {

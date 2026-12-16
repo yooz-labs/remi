@@ -333,6 +333,19 @@ export function buildSecurePushText(
   return { title, body };
 }
 
+/** The legacy APNS category: `pushCategoryFor`, except that a `REMI_YNA` card whose standing
+ *  rule is truncated (`isTruncatedGrantLine`) gets none and is answered in the app. */
+export function legacyPushCategoryFor(question: Question): string | undefined {
+  const category = pushCategoryFor(question);
+  if (
+    category === 'REMI_YNA' &&
+    isTruncatedGrantLine(secureGrantLine(question.options[1] as QuestionOption))
+  ) {
+    return undefined;
+  }
+  return category;
+}
+
 /** The secure relay's display bound for a signed body (`secure-push-contexts.ts`). */
 const SECURE_BODY_MAX_BYTES = 512;
 
@@ -620,7 +633,10 @@ export class NotificationDispatcher {
     // opens the app, where the card renders the real options. A
     // one-question, single-select AskUserQuestion gets REMI_MULTI: its tap
     // names one option, which the held hook answers (`pushCategoryFor`).
-    const pushCategory = pushCategoryFor(question);
+    // A REMI_YNA card whose rule the hook bridge truncated gets no category on the legacy path
+    // either: its "Yes, always" button would grant a rule the person saw only in part, the same
+    // reason the secure path makes it review-only (`buildSecurePushText`).
+    const pushCategory = legacyPushCategoryFor(question);
     // Send the human-readable LABELS for DISPLAY (#574, issue 4); answer
     // routing in input-events resolves an incoming label OR value back to the
     // option, then submits the option's index when a PTY submit is required, so

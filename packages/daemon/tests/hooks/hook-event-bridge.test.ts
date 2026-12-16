@@ -332,7 +332,7 @@ describe('HookEventBridge', () => {
         const opts = q?.options ?? [];
         expect(opts.map((o) => o.label)).toEqual([
           'Yes',
-          'Yes, allow rm -rf /tmp/foo for this session',
+          'Yes, allow Bash(rm -rf /tmp/foo) for this session',
           'No',
         ]);
         expect(opts[1]?.isYes).toBe(true);
@@ -388,7 +388,7 @@ describe('HookEventBridge', () => {
       const opts = q?.options ?? [];
       expect(opts.map((o) => [o.value, o.label, o.suggestionIndex])).toEqual([
         ['1', 'Yes', undefined],
-        ['2', 'Yes, allow ls for this session', 1],
+        ['2', 'Yes, allow Bash(ls) for this session', 1],
         ['3', 'Yes, and switch to acceptEdits mode', 2],
         ['4', 'No', undefined],
       ]);
@@ -410,8 +410,8 @@ describe('HookEventBridge', () => {
       ]);
       const opts = q?.options ?? [];
       expect(opts).toHaveLength(4);
-      expect(opts[1]?.label).toBe('Yes, allow cmd-1 for this session');
-      expect(opts[2]?.label).toBe('Yes, allow cmd-2 for this session');
+      expect(opts[1]?.label).toBe('Yes, allow Bash(cmd-1) for this session');
+      expect(opts[2]?.label).toBe('Yes, allow Bash(cmd-2) for this session');
       expect(opts[3]?.label).toBe('No');
     });
 
