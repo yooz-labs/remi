@@ -2,6 +2,10 @@
   "harness": {
     "default": "claude"
   },
+  "agy": {
+    "permission_cards": "auto",
+    "hub_backend": "pty"
+  },
   "daemon": {
     "tls": null,
     "base_port": 18765,
