@@ -71,6 +71,55 @@ describe('#880 the probe answers for the host it is given', () => {
   }
 });
 
+/**
+ * #1854. On darwin a `127.0.0.1` bind succeeds beside a `0.0.0.0` listener on
+ * the same port (and a wildcard probe succeeds beside a loopback holder), so a
+ * single-host probe called a port free that another remi home's session was
+ * serving, and the new loopback daemon then shadowed it for every local client.
+ * The probe for either address of the pair now also probes the other one.
+ *
+ * These run on every platform: the darwin fix and Linux's own refusal of
+ * overlapping binds give the same verdict, "taken", which is the property the
+ * callers need. On darwin they exercise the counterpart probe, and fail if it
+ * is removed; on Linux the kernel already refuses the first bind.
+ */
+describe('#1854 a listener on the other IPv4 address of the pair makes the port taken', () => {
+  const servers: net.Server[] = [];
+
+  afterEach(() => {
+    for (const s of servers) s.close();
+    servers.length = 0;
+  });
+
+  const pairs = [
+    { held: '0.0.0.0', probe: '127.0.0.1' },
+    { held: '127.0.0.1', probe: '0.0.0.0' },
+  ] as const;
+
+  for (const { held, probe } of pairs) {
+    test(`darwin cross-address: a port held on ${held} is reported taken by a probe on ${probe}`, async () => {
+      const { server, port } = await occupyEphemeral(held);
+      servers.push(server);
+      expect(await isPortAvailable(port, probe)).toBe(false);
+    });
+
+    test(`findAvailableTcpPort skips a port held on ${held} when probing ${probe}`, async () => {
+      const base = await reserveRange(2, 50, probe);
+      servers.push(await occupyPort(base, held));
+      expect(await findAvailableTcpPort(base, 5, new Set(), probe)).toBe(base + 1);
+    });
+
+    test(`a free port reads as available on ${probe}, and the probes release it`, async () => {
+      const { server, port } = await occupyEphemeral(probe);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      expect(await isPortAvailable(port, probe)).toBe(true);
+      // Both probes closed their listeners: the caller's real bind on either
+      // address of the pair still succeeds afterwards.
+      servers.push(await occupyPort(port, held));
+    });
+  }
+});
+
 describe('findAvailableTcpPort', () => {
   const servers: net.Server[] = [];
 

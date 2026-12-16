@@ -18,7 +18,7 @@ const REMI_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
     if (typeof pkg.version !== 'string') {
       console.error('[remi] package.json missing "version" field');
-      return '0.9.4-dev.17'; // REMI_COMPILED_VERSION
+      return '0.9.4-dev.19'; // REMI_COMPILED_VERSION
     }
     return pkg.version;
   } catch (err) {
@@ -28,7 +28,7 @@ const REMI_VERSION = (() => {
     if (code !== 'ENOENT' && code !== 'MODULE_NOT_FOUND') {
       console.error(`[remi] Failed to read version: ${(err as Error).message}`);
     }
-    return '0.9.4-dev.17'; // REMI_COMPILED_VERSION
+    return '0.9.4-dev.19'; // REMI_COMPILED_VERSION
   }
 })();
 
@@ -585,7 +585,10 @@ const cliBindHost = parsedArgs.bindHost;
  * a port bind-probe may be run against (#880). Declared here, next to the flag
  * it comes from, because the first probe happens during port auto-selection far
  * above where the auth block used to compute it; a probe against a different
- * host reports "free" for a port the real bind then fails on. See port-utils.ts.
+ * host reports "free" for a port the real bind then fails on. On darwin the
+ * probe for `127.0.0.1` or `0.0.0.0` also checks the other address of that pair,
+ * so a loopback session cannot shadow a wildcard listener of another remi home
+ * (#1854). A probe is advisory; the real bind is the final check. See port-utils.ts.
  */
 const bindHost = cliBindHost ?? remiConfig.daemon.bind;
 const cliRemoveFingerprint = parsedArgs.removeFingerprint;
@@ -613,6 +616,15 @@ const CLAUDE_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).";
 const AGY_RESUME_ONLY =
   "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).";
+function daemonResumeRefusal(harness: 'claude' | 'codex' | 'agy'): string {
+  const form =
+    harness === 'codex'
+      ? 'remi codex --daemon -- resume <thread id>'
+      : harness === 'agy'
+        ? 'remi agy --daemon -- -r <conversation id>'
+        : 'remi --daemon -- --resume <Claude-session-UUID>';
+  return `remi: --daemon launches its harness with only the arguments after --, so a --resume before -- would be dropped; put the harness resume after --: ${form}`;
+}
 let resumeRecord: StoredSession | null = null;
 {
   // `--host` sends only what follows `--`. `--resume` is remi's own flag, so `parseArgs` consumes it
@@ -621,6 +633,12 @@ let resumeRecord: StoredSession | null = null;
   // held the id), the silent-drop class of G2 (#1204 round 2, P5).
   const resumeWithHost =
     cliHost !== undefined && cliResume !== undefined && isSessionLaunch(parsedArgs);
+  // A session daemon launches its harness with only the words after `--` (`explicitArgs`), so a
+  // top-level `--resume` was looked up in the session store and then dropped: the daemon started a
+  // fresh session (#1810). Refused here, before the lookup, the chdir or any launch. The hub's own
+  // resume path already puts the harness resume after `--` (`resumeThroughHub`).
+  const resumeWithDaemon =
+    parsedArgs.daemonMode && !serveMode && cliResume !== undefined && isSessionLaunch(parsedArgs);
   const refusal =
     resumeWithHost && harnessId === 'codex'
       ? 'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>'
@@ -632,19 +650,21 @@ let resumeRecord: StoredSession | null = null;
             ? `This build has no ${harnessId} adapter.`
             : harnessId !== 'claude' && serveMode
               ? 'The hub hosts no session of its own, so it takes no --harness.'
-              : harnessId === 'codex' &&
-                  cliResume !== undefined &&
-                  (parsedArgs.harness === 'codex' ||
-                    cliSubcommand === 'codex' ||
-                    !hasConfiguredProfiles)
-                ? CLAUDE_RESUME_ONLY
-                : harnessId === 'agy' &&
+              : resumeWithDaemon
+                ? daemonResumeRefusal(harnessId)
+                : harnessId === 'codex' &&
                     cliResume !== undefined &&
-                    (parsedArgs.harness === 'agy' ||
-                      cliSubcommand === 'agy' ||
+                    (parsedArgs.harness === 'codex' ||
+                      cliSubcommand === 'codex' ||
                       !hasConfiguredProfiles)
-                  ? AGY_RESUME_ONLY
-                  : null;
+                  ? CLAUDE_RESUME_ONLY
+                  : harnessId === 'agy' &&
+                      cliResume !== undefined &&
+                      (parsedArgs.harness === 'agy' ||
+                        cliSubcommand === 'agy' ||
+                        !hasConfiguredProfiles)
+                    ? AGY_RESUME_ONLY
+                    : null;
   if (refusal !== null) {
     console.error(refusal);
     process.exit(2);
