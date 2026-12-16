@@ -372,6 +372,20 @@ struct SubagentBoardTests {
         }
         store.receive(.sessionUpdate(update), from: Self.endpoint, generation: generation)
         #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
+        // Another client detached the session: the daemon tells this socket, which stays open.
+        hello(try workerAck())
+        #expect(try availability(store) == .available(.takeOver))
+        let failed = try decode(DetachSessionAckMessage.self, "detach_session_ack") {
+            $0["sessionId"] = "worker-visible-parent"
+            $0["success"] = false
+        }
+        store.receive(.detachSessionAck(failed), from: Self.endpoint, generation: generation)
+        #expect(try availability(store) == .available(.takeOver))
+        let detached = try decode(DetachSessionAckMessage.self, "detach_session_ack") {
+            $0["sessionId"] = "worker-visible-parent"
+        }
+        store.receive(.detachSessionAck(detached), from: Self.endpoint, generation: generation)
+        #expect(try availability(store) == .readOnly(.takeOver, reason: SubagentControlCopy.notAttached))
     }
 
     @Test func resultsFromAnotherSocketOrGenerationAreIgnored() async throws {

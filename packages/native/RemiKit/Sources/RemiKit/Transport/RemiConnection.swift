@@ -201,6 +201,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case subagentControlResult(SubagentControlResultMessage, chatOrigin: UUID? = nil)
     /// One of a parent's delegated workers needs a look (M2).
     case subagentAttention(SubagentAttentionMessage)
+    /// A detach of a session on this socket, by this app or another client (M2).
+    case detachSessionAck(DetachSessionAckMessage)
     case unsupported(type: String)
 }
 
@@ -1623,6 +1625,8 @@ public actor RemiConnection {
             eventHandler(.killSessionResponse(response))
         case "session_update":
             eventHandler(.sessionUpdate(try decoder.decode(SessionUpdateMessage.self, from: data)))
+        case "detach_session_ack":
+            eventHandler(.detachSessionAck(try decoder.decode(DetachSessionAckMessage.self, from: data)))
         case "remi_status":
             eventHandler(.remiStatus(try decoder.decode(RemiStatusMessage.self, from: data)))
         case "error":

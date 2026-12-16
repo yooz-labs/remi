@@ -536,6 +536,18 @@ public struct KillSessionRequestMessage: Codable, Sendable, Equatable {
     }
 }
 
+/// A processed detach (`detach_session_ack`). The daemon sends a successful one to the requester
+/// and to every other client attached to the session (M2, RV-M2-r2 #4); the socket stays open, so a
+/// successful one for this socket's attached session ends that attachment.
+public struct DetachSessionAckMessage: Decodable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let success: Bool
+    public let error: String?
+}
+
 public struct KillSessionResponseMessage: Decodable, Sendable, Equatable {
     public let type: String
     public let id: String

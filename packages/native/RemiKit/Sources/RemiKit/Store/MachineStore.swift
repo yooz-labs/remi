@@ -3702,6 +3702,9 @@ public final class MachineStore {
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             // An ended session is no longer this socket's attachment (M2).
             if message.session.endedAt != nil { endBoardAttachment(message.session.id, on: endpoint) }
+        case .detachSessionAck(let message):
+            // A detach, possibly by another client, leaves this socket open but unattached (M2).
+            if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
         case .terminalView(let message):
