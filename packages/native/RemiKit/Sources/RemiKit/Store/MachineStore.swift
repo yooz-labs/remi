@@ -2277,7 +2277,7 @@ public final class MachineStore {
             approvalPollTasks.removeValue(forKey: route)?.cancel()
             if let pin = route.relayPin, let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
                verifiedRelayNotification?.machine.room == room { verifiedRelayNotification = nil }
-            pushTrustIntents.remove(route)
+            pushTrustIntents.remove(route); pushRenewalIntents.remove(route)
             pendingRelayIDs.remove(route.id)
             relayPairingContexts.removeValue(forKey: route)
         }
