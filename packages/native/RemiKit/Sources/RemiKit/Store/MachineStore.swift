@@ -663,7 +663,46 @@ public final class MachineStore {
     public private(set) var relayNotificationBusy = false
     public private(set) var lastRelayAnswerOutcome: String?
     public private(set) var pairedNotificationStates: [String: PairedNotificationState] = [:]
-    @ObservationIgnored private var notificationAttempts: [String: UUID] = [:]
+    /// The one push registration in flight per machine. Every trigger (an explicit Enable,
+    /// the automatic refresh, a token, preference, READY or admission callback) runs under
+    /// it, so no two `secure_push_register_request`s for one machine overlap and a newer
+    /// request never supersedes an explicit `renewExpired` one on the host.
+    @ObservationIgnored private var notificationAttempts: [String: UUID] = [:] {
+        didSet {
+            for host in oldValue.keys where notificationAttempts[host] == nil {
+                for waiter in notificationAttemptWaiters.removeValue(forKey: host) ?? [] { waiter.resume() }
+            }
+        }
+    }
+    @ObservationIgnored private var notificationAttemptWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    /// Each machine's Enable epoch. Revoke and Forget move it, so an Enable that queued
+    /// behind an in-flight registration cannot reinstall trust once it wakes after them.
+    @ObservationIgnored private var notificationEnableEpochs: [String: UUID] = [:]
+    /// The latest token, preference or READY refresh waiting for a machine's attempt; newer
+    /// triggers replace an older one rather than queueing another request.
+    @ObservationIgnored private var queuedRelayRefreshes: [String: (endpoint: MachineEndpoint, generation: UUID)] = [:]
+    /// An explicit relay Enable waiting for its socket's authenticated `.connected`. Trust is
+    /// never committed at READY, before the application Hello, for such an Enable.
+    @ObservationIgnored private var pendingRelayEnables: [MachineEndpoint: (generation: UUID, continueAfterInactivity: Bool,
+                                                                          intent: NotificationEnableIntent)] = [:]
+    /// The socket generation each route is currently admitted on, and the admission epoch:
+    /// a new value each time a socket completes authenticated admission, including a
+    /// reconnect inside the same `RemiConnection` (which keeps its generation).
+    @ObservationIgnored private var admittedSockets: [MachineEndpoint: UUID] = [:]
+    @ObservationIgnored private var notificationAdmissions: [MachineEndpoint: Int] = [:]
+    @ObservationIgnored private var notificationAdmissionCounter = 0
+    #if DEBUG
+    /// Counts the direct registrations that reached the host-capability check.
+    @ObservationIgnored var ownedPairedNotificationAttemptCount = 0
+    /// Observes each relay registration request just before its exchange, under the attempt.
+    @ObservationIgnored var ownedBeforeRelayRegisterExchange: (@MainActor (RelayPushRequest) async -> Void)?
+    /// Runs at the start of each direct registration attempt, under the attempt, before any check.
+    @ObservationIgnored var ownedBeforePairedNotificationExchange: (@MainActor () async -> Void)?
+    /// Stands in for the host's `notification_host_response` bytes (decoded strictly) in place of
+    /// the socket round trip, as an HTTP response fixture would; it runs where the attempt awaits
+    /// the live handshake key, so a test can change the inputs during that await.
+    @ObservationIgnored var ownedPairedNotificationHostResponse: (@MainActor () async -> Data)?
+    #endif
     @ObservationIgnored private let pushStore: RemiPushStore?
     @ObservationIgnored private var pushTrustIntents: Set<MachineEndpoint> = []
     @ObservationIgnored private var pushRenewalIntents: Set<MachineEndpoint> = []
@@ -671,6 +710,17 @@ public final class MachineStore {
     @ObservationIgnored private var suspendedRelayRooms: Set<Data> = []
     @ObservationIgnored private var tokenRegistration: (token: String, environment: String)?
     @ObservationIgnored private(set) var notificationPreferences = NativeNotificationPreferences()
+    /// Moves each time the APNs token or the notification preferences change, the inputs every
+    /// registration carries. A coordinator snapshots it before an attempt and records that
+    /// attempt's result in its backoff only while it is unchanged: a change resets the backoff
+    /// for the new inputs, and a stale attempt's failure must not park them again.
+    @ObservationIgnored private(set) var notificationInputsGeneration = 0
+    /// Set by the coordinator that owns OS permission and the per-host backoff
+    /// (`NativeRelayNotifications`). A token, preference, READY or admission refresh of an
+    /// enabled relay route asks it first and is skipped when it returns nil; the closure it
+    /// returns runs after the attempt, so the coordinator records it. An explicit Enable never
+    /// asks. Nil (a store with no coordinator) admits every refresh.
+    @ObservationIgnored var automaticRelayRefreshAdmission: (@MainActor (MachineEndpoint) -> (@MainActor () -> Void)?)?
     @ObservationIgnored private let registrationEpoch = RelayRegistrationEpoch()
     @ObservationIgnored private let answerEpoch = RelayRegistrationEpoch()
     @ObservationIgnored private let presentationEpoch = RelayRegistrationEpoch()
@@ -822,6 +872,34 @@ public final class MachineStore {
         machines.filter { !$0.isSecureProfile }.flatMap(\.routes).filter { !pendingRelayIDs.contains($0.id) && !$0.secure }
     }
 
+    /// Routes that may hold a push registration: direct, Secure Direct (`wss://`) and
+    /// relay routes, but not a relay pairing still waiting for its first READY.
+    /// Unlike `persistableEndpoints`, this is not a save list (#1641).
+    public var notificationEligibleEndpoints: [MachineEndpoint] {
+        machines.flatMap(\.routingRoutes).filter { !pendingRelayIDs.contains($0.id) }
+    }
+
+    /// The route's authenticated admission epoch, or nil before its first admission. A new
+    /// value means a socket completed admission again (`.connected` after `hello_ack`), even
+    /// on the same `RemiConnection`, so a host may have become push capable.
+    public func notificationAdmissionEpoch(for endpoint: MachineEndpoint) -> Int? {
+        notificationAdmissions[endpoint]
+    }
+
+    private func noteNotificationAdmission(_ endpoint: MachineEndpoint, generation: UUID) {
+        guard admittedSockets[endpoint] != generation else { return }
+        admittedSockets[endpoint] = generation
+        notificationAdmissionCounter += 1
+        notificationAdmissions[endpoint] = notificationAdmissionCounter
+    }
+
+    /// Waits until no push registration for this machine is in flight. The caller then
+    /// starts its own attempt before its next suspension point.
+    private func waitForNotificationAttempt(host: String) async {
+        while notificationAttempts[host] != nil {
+            await withCheckedContinuation { notificationAttemptWaiters[host, default: []].append($0) }
+        }
+    }
 
     /// Legacy profiles only: the legacy writer never receives a secure profile, so no app,
     /// current or older, can save one back as plain `ws://` (#1641, J1).
@@ -853,22 +931,8 @@ public final class MachineStore {
         try identity.validateForSigning()
         let machine = try RelayCrypto.unb64(pin.machinePublicKey), room = RelayCrypto.room(machine)
         if explicit {
-            guard pushTrustIntents.contains(endpoint), let ledgerGeneration,
-                  try pushStore.generation() == ledgerGeneration else { throw RemiPushError.changed }
-            var generation = ledgerGeneration
-            if try pushStore.authority() != identity.pushAuthority {
-                let lease = try pushStore.acquireIdentityMutation(); defer { lease.release() }
-                guard try pushStore.generation() == generation else { throw RemiPushError.changed }
-                try identity.validateForSigning()
-                generation = try lease.invalidate()
-                try lease.install(identity.pushAuthority, generation: generation)
-            }
-            guard var origin = URLComponents(string: pin.relayURL), origin.scheme == "wss" else { throw RemiPushError.invalid }
-            origin.scheme = "https"; origin.path = ""
-            if origin.port == 443 { origin.port = nil }
-            guard let audience = origin.string else { throw RemiPushError.invalid }
-            try pushStore.commitMachine(room: room, machinePublicKey: machine, origin: audience,
-                relayURL: pin.relayURL, authority: identity.pushAuthority, generation: generation)
+            guard pushTrustIntents.contains(endpoint), let ledgerGeneration else { throw RemiPushError.changed }
+            try commitRelayPushTrust(pin, ledgerGeneration: ledgerGeneration)
             pushTrustIntents.remove(endpoint)
         } else if let trust = try pushStore.machine(room: room) {
             guard trust.authority == identity.pushAuthority, trust.machinePublicKey == machine,
@@ -877,41 +941,128 @@ public final class MachineStore {
         // A public UserDefaults hint with absent SQLite trust remains only a hint.
     }
 
-    public func enableRelayNotifications(on endpoint: MachineEndpoint) async {
-        guard pushStore != nil, let pin = endpoint.relayPin, !pendingRelayIDs.contains(endpoint.id),
-              let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
-              !suspendedRelayRooms.contains(room) else {
-            relayNotificationNotice = "Finish pairing before enabling relay notifications."; return
+    /// Installs full relay push trust for a pin whose socket has authenticated the
+    /// pinned machine key. Callers own that proof (READY, or a connected socket).
+    private func commitRelayPushTrust(_ pin: RelayMachinePin, ledgerGeneration: Int64) throws {
+        guard let pushStore else { throw RemiPushError.unavailable }
+        try identity.validateForSigning()
+        guard try pushStore.generation() == ledgerGeneration else { throw RemiPushError.changed }
+        let machine = try RelayCrypto.unb64(pin.machinePublicKey), room = RelayCrypto.room(machine)
+        var generation = ledgerGeneration
+        if try pushStore.authority() != identity.pushAuthority {
+            let lease = try pushStore.acquireIdentityMutation(); defer { lease.release() }
+            guard try pushStore.generation() == generation else { throw RemiPushError.changed }
+            try identity.validateForSigning()
+            generation = try lease.invalidate()
+            try lease.install(identity.pushAuthority, generation: generation)
         }
-        let intent = UUID()
-        if pairedNotificationState(for: endpoint) == .renewalRequired { pushRenewalIntents.insert(endpoint) }
-        connectionGenerations[endpoint] = intent
-        let foreground = connections.removeValue(forKey: endpoint)
-        parentByConnection[endpoint] = nil
-        await foreground?.stop()
-        guard connectionGenerations[endpoint] == intent, machines.contains(where: { $0.endpoint == endpoint }) else { return }
-        pushEnabled.insert(endpoint.id); pushTrustIntents.insert(endpoint)
-        relayNotificationNotice = "Authenticating the relay before enabling notifications."
-        connect(endpoint, parent: endpoint)
+        guard var origin = URLComponents(string: pin.relayURL), origin.scheme == "wss" else { throw RemiPushError.invalid }
+        origin.scheme = "https"; origin.path = ""
+        if origin.port == 443 { origin.port = nil }
+        guard let audience = origin.string else { throw RemiPushError.invalid }
+        try pushStore.commitMachine(room: room, machinePublicKey: machine, origin: audience,
+            relayURL: pin.relayURL, authority: identity.pushAuthority, generation: generation)
     }
 
-    public func pairedNotificationState(for endpoint: MachineEndpoint) -> PairedNotificationState? {
+    /// The one push subscription entry point for a paired route. A direct or Secure
+    /// Direct route bootstraps through `notification_host_request` on its
+    /// authenticated socket and registers on a one-shot relay channel; a relay route
+    /// registers on its active, pin-verified socket and never replaces it.
+    ///
+    /// The automatic refresh passes `waitForInFlight: false` and skips a machine whose
+    /// registration is in flight; an explicit Enable, Retry or Continue waits for it and
+    /// then runs, so its `continue` is never dropped or raced.
+    ///
+    /// Returns the token-and-preferences generation (`notificationInputsGeneration`) this request
+    /// registered with, read when it started after any wait, or nil when it did not run.
+    @discardableResult
+    public func ensurePushSubscription(for endpoint: MachineEndpoint, continueAfterInactivity: Bool = false,
+                                       waitForInFlight: Bool = false) async -> Int? {
+        await subscribe(endpoint, continueAfterInactivity: continueAfterInactivity,
+                        waitForInFlight: waitForInFlight, announce: false)
+    }
+
+    @discardableResult
+    private func subscribe(_ endpoint: MachineEndpoint, continueAfterInactivity: Bool,
+                           waitForInFlight: Bool, announce: Bool, intent: NotificationEnableIntent? = nil) async -> Int? {
+        guard let intent = intent ?? notificationEnableIntent(for: endpoint) else { return nil }
+        if waitForInFlight { await waitForNotificationAttempt(host: intent.host) }
+        // A Revoke or Forget that ran while this request waited supersedes it.
+        guard notificationEnableIntentHolds(intent, for: endpoint) else { return nil }
+        // Read after the wait: inputs that changed while it queued are the ones it carries.
+        let inputs = notificationInputsGeneration
+        let fence: @MainActor () -> Bool = { [weak self] in
+            self?.notificationEnableIntentHolds(intent, for: endpoint) == true
+        }
+        if endpoint.relayPin == nil {
+            await registerPairedNotifications(on: endpoint, continueAfterInactivity: continueAfterInactivity,
+                                              enableFence: fence)
+        } else {
+            await registerRelaySubscription(on: endpoint, continueAfterInactivity: continueAfterInactivity,
+                                            announce: announce, enableFence: fence)
+        }
+        return inputs
+    }
+
+    /// A subscription request's machine, pairing and Enable epoch, captured when it is made.
+    private struct NotificationEnableIntent {
+        let host: String
+        let pairing: UUID
+        let epoch: UUID
+    }
+
+    private func notificationEnableIntent(for endpoint: MachineEndpoint) -> NotificationEnableIntent? {
         guard let index = machineIndex(containing: endpoint) else { return nil }
-        return pairedNotificationStates[machines[index].id]
+        let host = machines[index].id
+        let epoch = notificationEnableEpochs[host] ?? UUID()
+        notificationEnableEpochs[host] = epoch
+        return .init(host: host, pairing: machines[index].pairingLifetime, epoch: epoch)
     }
 
-    /// Current direct authentication bootstraps a separate notification-only route (#1680).
-    public func registerPairedNotifications(on endpoint: MachineEndpoint, continueAfterInactivity: Bool = false) async {
-        guard let index = machineIndex(containing: endpoint), let pushStore,
-              machines[index].endpoint == endpoint, endpoint.relayPin == nil,
-              machines[index].status == .connected,
-              let connection = connections[endpoint], let generation = connectionGenerations[endpoint],
-              let tokenRegistration else { return }
-        let host = machines[index].id, pairing = machines[index].pairingLifetime
-        guard notificationAttempts[host] == nil else { return }
-        guard machines[index].capabilities.contains("notifications") else {
-            pairedNotificationStates[host] = .unsupported; return
+    private func notificationEnableIntentHolds(_ intent: NotificationEnableIntent, for endpoint: MachineEndpoint) -> Bool {
+        guard !Task.isCancelled, notificationEnableEpochs[intent.host] == intent.epoch,
+              let index = machineIndex(containing: endpoint) else { return false }
+        return machines[index].id == intent.host && machines[index].pairingLifetime == intent.pairing
+    }
+
+    /// Supersedes every subscription request made for this machine so far.
+    private func supersedeNotificationEnables(host: String) {
+        notificationEnableEpochs[host] = UUID()
+    }
+
+    /// A token, preference, READY or admission trigger for an enabled relay route. It
+    /// runs under the machine's attempt, after any registration already in flight.
+    private func refreshRelayRegistration(on endpoint: MachineEndpoint, generation: UUID) async {
+        guard endpoint.relayPin != nil, pushEnabled.contains(endpoint.id),
+              let index = machineIndex(containing: endpoint) else { return }
+        let host = machines[index].id
+        let alreadyQueued = queuedRelayRefreshes[host] != nil
+        queuedRelayRefreshes[host] = (endpoint, generation)
+        guard !alreadyQueued else { return }
+        await waitForNotificationAttempt(host: host)
+        guard let queued = queuedRelayRefreshes.removeValue(forKey: host),
+              machineIndex(containing: queued.endpoint).map({ machines[$0].id }) == host else { return }
+        var finished: (@MainActor () -> Void)?
+        if let admit = automaticRelayRefreshAdmission {
+            guard let admitted = admit(queued.endpoint) else { return }
+            finished = admitted
         }
+        let attempt = UUID()
+        notificationAttempts[host] = attempt
+        defer { if notificationAttempts[host] == attempt { notificationAttempts[host] = nil } }
+        // Automatic: the per-machine state carries the result, never a banner.
+        await registerRelayToken(on: queued.endpoint, generation: queued.generation, announce: false)
+        finished?()
+    }
+
+    private func registerRelaySubscription(on endpoint: MachineEndpoint, continueAfterInactivity: Bool,
+                                           announce: Bool, enableFence: @MainActor () -> Bool) async {
+        guard let index = machineIndex(containing: endpoint), let pushStore, let pin = endpoint.relayPin,
+              machines[index].endpoint == endpoint, machines[index].status == .connected,
+              !pendingRelayIDs.contains(endpoint.id), connections[endpoint] != nil,
+              let generation = connectionGenerations[endpoint], tokenRegistration != nil else { return }
+        let host = machines[index].id, pairing = machines[index].pairingLifetime
+        guard notificationAttempts[host] == nil, enableFence() else { return }
         let attempt = UUID()
         notificationAttempts[host] = attempt; pairedNotificationStates[host] = .registering
         defer {
@@ -920,6 +1071,125 @@ public final class MachineStore {
                 if pairedNotificationStates[host] == .registering,
                    machines.contains(where: { $0.id == host && $0.pairingLifetime == pairing }) {
                     pairedNotificationStates[host] = .failed
+                }
+            }
+        }
+        do {
+            let room = RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey))
+            if try pushStore.machine(room: room) == nil {
+                // Revoke forgot this machine's push trust. The socket is still the
+                // authenticated pinned machine, so trust is reinstalled here without
+                // reconnecting, under the same fences as the READY commit.
+                let ledgerGeneration = try pushStore.generation()
+                guard connectionGenerations[endpoint] == generation, connections[endpoint] != nil,
+                      !pendingRelayIDs.contains(endpoint.id), enableFence() else { throw RemiPushError.changed }
+                try commitRelayPushTrust(pin, ledgerGeneration: ledgerGeneration)
+            }
+        } catch {
+            pairedNotificationStates[host] = .failed
+            return
+        }
+        // Checked again right before registering, under the attempt this request holds.
+        guard enableFence() else { return }
+        if continueAfterInactivity { pushRenewalIntents.insert(endpoint) }
+        pushEnabled.insert(endpoint.id)
+        // The per-machine state carries the result; only an explicit Enable announces it.
+        await registerRelayToken(on: endpoint, generation: generation, announce: announce)
+    }
+
+    /// An explicit relay Enable. On an authenticated, connected socket it registers there.
+    /// Otherwise it reconnects and records the Enable for that socket: trust is committed
+    /// only once the socket reaches authenticated `.connected` (after `hello_ack`), never
+    /// at READY, so a relay that drops while the app waits for APNs cannot install trust
+    /// before the application Hello.
+    public func enableRelayNotifications(on endpoint: MachineEndpoint) async {
+        guard pushStore != nil, let pin = endpoint.relayPin, !pendingRelayIDs.contains(endpoint.id),
+              let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
+              !suspendedRelayRooms.contains(room) else {
+            relayNotificationNotice = "Finish pairing before enabling relay notifications."; return
+        }
+        let continueAfterInactivity = pairedNotificationState(for: endpoint) == .renewalRequired
+        guard let enableIntent = notificationEnableIntent(for: endpoint) else { return }
+        if let generation = connectionGenerations[endpoint], connections[endpoint] != nil,
+           admittedSockets[endpoint] == generation,
+           machines.contains(where: { $0.endpoint == endpoint && $0.status == .connected }) {
+            await subscribe(endpoint, continueAfterInactivity: continueAfterInactivity,
+                            waitForInFlight: true, announce: true, intent: enableIntent)
+            return
+        }
+        let intent = UUID()
+        pendingRelayEnables[endpoint] = nil
+        connectionGenerations[endpoint] = intent
+        let foreground = connections.removeValue(forKey: endpoint)
+        parentByConnection[endpoint] = nil
+        await foreground?.stop()
+        guard connectionGenerations[endpoint] == intent, machines.contains(where: { $0.endpoint == endpoint }) else { return }
+        relayNotificationNotice = "Authenticating the relay before enabling notifications."
+        connect(endpoint, parent: endpoint)
+        if let generation = connectionGenerations[endpoint], generation != intent {
+            pendingRelayEnables[endpoint] = (generation, continueAfterInactivity, enableIntent)
+        }
+    }
+
+    /// Runs a recorded explicit Enable once its own socket completed authenticated admission.
+    private func resumePendingRelayEnable(_ endpoint: MachineEndpoint, generation: UUID) {
+        guard let pending = pendingRelayEnables[endpoint], pending.generation == generation else { return }
+        pendingRelayEnables[endpoint] = nil
+        Task { [weak self] in
+            await self?.subscribe(endpoint, continueAfterInactivity: pending.continueAfterInactivity,
+                                  waitForInFlight: true, announce: true, intent: pending.intent)
+        }
+    }
+
+    public func pairedNotificationState(for endpoint: MachineEndpoint) -> PairedNotificationState? {
+        guard let index = machineIndex(containing: endpoint) else { return nil }
+        return pairedNotificationStates[machines[index].id]
+    }
+
+    /// The machine (host) a route belongs to, as the notification backoff keys it.
+    func notificationHostID(for endpoint: MachineEndpoint) -> String? {
+        machineIndex(containing: endpoint).map { machines[$0].id }
+    }
+
+    /// Whether a registration is in flight for the route's machine. The automatic refresh
+    /// skips such a machine without counting an attempt.
+    func notificationAttemptInFlight(for endpoint: MachineEndpoint) -> Bool {
+        guard let host = notificationHostID(for: endpoint) else { return false }
+        return notificationAttempts[host] != nil
+    }
+
+    /// Current direct authentication bootstraps a separate notification-only route (#1680).
+    public func registerPairedNotifications(on endpoint: MachineEndpoint, continueAfterInactivity: Bool = false) async {
+        await registerPairedNotifications(on: endpoint, continueAfterInactivity: continueAfterInactivity, enableFence: { true })
+    }
+
+    private func registerPairedNotifications(on endpoint: MachineEndpoint, continueAfterInactivity: Bool,
+                                             enableFence: @escaping @MainActor () -> Bool) async {
+        guard let index = machineIndex(containing: endpoint), let pushStore,
+              machines[index].endpoint == endpoint, endpoint.relayPin == nil,
+              machines[index].status == .connected,
+              let connection = connections[endpoint], let generation = connectionGenerations[endpoint],
+              let tokenRegistration else { return }
+        let host = machines[index].id, pairing = machines[index].pairingLifetime
+        guard notificationAttempts[host] == nil else { return }
+        #if DEBUG
+        ownedPairedNotificationAttemptCount += 1
+        #endif
+        guard machines[index].capabilities.contains("notifications") else {
+            pairedNotificationStates[host] = .unsupported; return
+        }
+        let attempt = UUID()
+        // The token and preferences this attempt carries. A change while it runs makes its
+        // failure stale: it must not publish `.failed` over the state the new inputs start from.
+        let inputs = notificationInputsGeneration
+        let prior = pairedNotificationStates[host].flatMap { $0 == .registering ? nil : $0 }
+        notificationAttempts[host] = attempt; pairedNotificationStates[host] = .registering
+        defer {
+            if notificationAttempts[host] == attempt {
+                notificationAttempts[host] = nil
+                if pairedNotificationStates[host] == .registering,
+                   machines.contains(where: { $0.id == host && $0.pairingLifetime == pairing }) {
+                    pairedNotificationStates[host] = notificationInputsGeneration == inputs ? .failed : prior
                 }
             }
         }
@@ -933,20 +1203,19 @@ public final class MachineStore {
         func current() -> Bool {
             guard let found = machineIndex(containing: endpoint) else { return false }
             return notificationAttempts[host] == attempt && connectionGenerations[endpoint] == generation && connections[endpoint] === connection &&
-                machines[found].id == host && machines[found].pairingLifetime == pairing && running
+                machines[found].id == host && machines[found].pairingLifetime == pairing && running && enableFence()
         }
         do {
+            #if DEBUG
+            if let observe = ownedBeforePairedNotificationExchange { await observe() }
+            #endif
             try validate()
-            let (key, validateConnection) = try await connection.notificationHostPermit()
-            guard current() else { throw RemiPushError.changed }
-            let request = NotificationHostRequest(action: continueAfterInactivity ? "continue" : "enable")
-            let response = try await connection.exchange(request, id: request.id, expected: .notificationHost,
-                until: .now.advanced(by: .seconds(12)), validate: { try validate(); try validateConnection() })
-            try validate()
-            try validateConnection()
-            guard current(), try await connection.notificationHostKey() == key,
-                  case .notificationHost(let status) = response else { throw RemiPushError.changed }
+            let (key, validateConnection, status) = try await exchangeNotificationHost(connection,
+                continueAfterInactivity: continueAfterInactivity, validate: validate, current: current)
             guard status.success else {
+                // The token or preferences changed while the host answered: a stale refusal
+                // leaves the result to the deferred restore instead of publishing it.
+                guard notificationInputsGeneration == inputs else { throw RemiPushError.changed }
                 pairedNotificationStates[host] = status.error == "HOST_SETUP_REQUIRED" ? .hostSetupRequired :
                     status.error == "UNSUPPORTED" ? .unsupported : .failed
                 return
@@ -972,11 +1241,36 @@ public final class MachineStore {
                 }, ownedSession: notificationOwnedSession)
             try validate()
             guard current() else { throw RemiPushError.changed }
-            pairedNotificationStates[host] = registered.success ? .registered :
-                registered.error == "RENEWAL_REQUIRED" ? .renewalRequired : .failed
+            pairedNotificationStates[host] = .pushRegistration(success: registered.success, error: registered.error)
         } catch {
-            if current() { pairedNotificationStates[host] = .failed }
+            // A stale attempt leaves the result to the deferred restore above.
+            if current(), notificationInputsGeneration == inputs { pairedNotificationStates[host] = .failed }
         }
+    }
+
+    /// The `notification_host_request` round trip on the authenticated direct socket, ending
+    /// with the live handshake key the response is bound to.
+    private func exchangeNotificationHost(_ connection: RemiConnection, continueAfterInactivity: Bool,
+                                          validate: @escaping @Sendable () throws -> Void,
+                                          current: () -> Bool) async throws
+        -> (Data, @Sendable () throws -> Void, NotificationHostResponse) {
+        #if DEBUG
+        if let respond = ownedPairedNotificationHostResponse {
+            let bytes = await respond()
+            guard current() else { throw RemiPushError.changed }
+            return (Data(repeating: 0x07, count: 32), {}, try NotificationHostResponse.decode(bytes))
+        }
+        #endif
+        let (key, validateConnection) = try await connection.notificationHostPermit()
+        guard current() else { throw RemiPushError.changed }
+        let request = NotificationHostRequest(action: continueAfterInactivity ? "continue" : "enable")
+        let response = try await connection.exchange(request, id: request.id, expected: .notificationHost,
+            until: .now.advanced(by: .seconds(12)), validate: { try validate(); try validateConnection() })
+        try validate()
+        try validateConnection()
+        guard current(), try await connection.notificationHostKey() == key,
+              case .notificationHost(let status) = response else { throw RemiPushError.changed }
+        return (key, validateConnection, status)
     }
 
     private var notificationOwnedSession: URLSession? {
@@ -988,13 +1282,18 @@ public final class MachineStore {
     }
 
     /// Local trust is removed before awaiting host acknowledgement or accepting late callbacks.
-    @discardableResult public func revokePairedNotifications(on endpoint: MachineEndpoint) async -> Bool {
+    /// Only an explicit Revoke announces an unconfirmed revocation; the automatic one that
+    /// follows a withdrawn OS permission keeps it in the machine's state.
+    @discardableResult public func revokePairedNotifications(on endpoint: MachineEndpoint,
+                                                             announce: Bool = true) async -> Bool {
         guard let index = machineIndex(containing: endpoint), let pushStore else { return false }
         let host = machines[index].id
         let identity = identity
         registrationEpoch.replace()
+        supersedeNotificationEnables(host: host)
         notificationAttempts[host] = nil
         pushEnabled.remove(endpoint.id); pushTrustIntents.remove(endpoint); pushRenewalIntents.remove(endpoint)
+        pendingRelayEnables[endpoint] = nil; queuedRelayRefreshes[host] = nil
         do {
             let rooms = notificationRooms(for: machines[index])
             for trust in try pushStore.notificationMachines() where rooms.contains(trust.room) {
@@ -1022,7 +1321,9 @@ public final class MachineStore {
             }
             return true
         } catch {
-            relayNotificationNotice = "Notifications are disabled here. Reconnect to confirm revocation on the host."
+            if announce {
+                relayNotificationNotice = "Notifications are disabled here. Reconnect to confirm revocation on the host."
+            }
             return false
         }
     }
@@ -1058,36 +1359,56 @@ public final class MachineStore {
 
     /// A preference update invalidates older in-flight registrations and uses only
     /// currently enabled relay channels. Direct hosts are refreshed by the owner.
-    public func updateNotificationPreferences(_ preferences: NativeNotificationPreferences) {
-        guard notificationPreferences != preferences else { return }
+    /// Returns whether the preferences changed; an unchanged snapshot does nothing.
+    @discardableResult
+    public func updateNotificationPreferences(_ preferences: NativeNotificationPreferences) -> Bool {
+        guard notificationPreferences != preferences else { return false }
         notificationPreferences = preferences
+        notificationInputsGeneration += 1
         registrationEpoch.replace()
-        for endpoint in machines.map(\.endpoint) where pushEnabled.contains(endpoint.id) {
-            if let generation = connectionGenerations[endpoint] {
-                Task { await registerRelayToken(on: endpoint, generation: generation) }
-            }
-        }
+        refreshEnabledRelayRegistrations()
+        return true
     }
 
     /// OS delegates provide the token; environment is resolved from actual runtime
     /// entitlements before this call. No bundle-name or configuration inference.
-    public func updateRelayPushToken(_ token: Data, environment: String) {
-        guard !token.isEmpty, token.count <= 256, ["sandbox", "production"].contains(environment) else { return }
-        tokenRegistration = (RelayCrypto.hex(token), environment)
+    /// Returns whether the token or its environment changed; a repeated token does nothing.
+    @discardableResult
+    public func updateRelayPushToken(_ token: Data, environment: String) -> Bool {
+        guard !token.isEmpty, token.count <= 256, ["sandbox", "production"].contains(environment) else { return false }
+        let registration = (token: RelayCrypto.hex(token), environment: environment)
+        guard tokenRegistration?.token != registration.token || tokenRegistration?.environment != environment else { return false }
+        tokenRegistration = registration
+        notificationInputsGeneration += 1
         registrationEpoch.replace()
+        refreshEnabledRelayRegistrations()
+        return true
+    }
+
+    private func refreshEnabledRelayRegistrations() {
         for endpoint in machines.map(\.endpoint) where pushEnabled.contains(endpoint.id) {
-            if let generation = connectionGenerations[endpoint] { Task { await registerRelayToken(on: endpoint, generation: generation) } }
+            if let generation = connectionGenerations[endpoint] {
+                Task { await refreshRelayRegistration(on: endpoint, generation: generation) }
+            }
         }
     }
 
-    private func registerRelayToken(on endpoint: MachineEndpoint, generation: UUID) async {
+    /// Sends one `secure_push_register_request`. Callers hold the machine's attempt. Only an
+    /// explicit Enable announces the result in `relayNotificationNotice`.
+    private func registerRelayToken(on endpoint: MachineEndpoint, generation: UUID, announce: Bool) async {
         guard connectionGenerations[endpoint] == generation, pushEnabled.contains(endpoint.id),
               let tokenRegistration, let pushStore, let pin = endpoint.relayPin, let connection = connections[endpoint] else { return }
+        let epoch = registrationEpoch.capture()
+        // An explicit Continue's `renewExpired` is consumed only by a request that reached
+        // the channel. One refused at pre-send validation (a newer token or preference)
+        // leaves it for the queued follow-up; Revoke clears it.
+        let sent = RelaySendDispatch()
+        defer { if sent.dispatched { pushRenewalIntents.remove(endpoint) } }
         do {
             let room = RelayCrypto.room(try RelayCrypto.unb64(pin.machinePublicKey))
             guard let trust = try pushStore.machine(room: room), trust.authority == identity.pushAuthority,
                   let recipient = try pushStore.recipient(createIfMissing: true) else { throw RemiPushError.unavailable }
-            let epoch = registrationEpoch.capture(), ledgerGeneration = try pushStore.generation(), identity = identity
+            let ledgerGeneration = try pushStore.generation(), identity = identity
             let epochStore = registrationEpoch
             let validate: @Sendable () throws -> Void = {
                 try identity.validateForSigning()
@@ -1098,22 +1419,36 @@ public final class MachineStore {
             var request = RelayPushRequest(type: "secure_push_register_request", id: UUID().uuidString.lowercased(),
                 timestamp: Date().ISO8601Format(), token: tokenRegistration.token, environment: tokenRegistration.environment,
                 pushPublicKey: RelayCrypto.b64(recipient.publicKey), keyVersion: recipient.keyVersion)
-            request.renewExpired = pushRenewalIntents.remove(endpoint) != nil
+            request.renewExpired = pushRenewalIntents.contains(endpoint)
             request.pushPrefs = notificationPreferences
+            #if DEBUG
+            if let observe = ownedBeforeRelayRegisterExchange { await observe(request) }
+            #endif
             let response = try await connection.exchange(request, id: request.id,
                 expected: .push(type: "secure_push_register_response", keyVersion: recipient.keyVersion),
-                until: .now.advanced(by: .seconds(10)), validate: validate)
+                until: .now.advanced(by: .seconds(10)), validate: {
+                    do { try validate(); sent.record(true) } catch { sent.record(false); throw error }
+                })
             guard connectionGenerations[endpoint] == generation else { return }
             try validate()
             guard case .push(let result) = response else { throw RemiPushError.unavailable }
-            if let index = machineIndex(containing: endpoint) {
-                pairedNotificationStates[machines[index].id] = result.success ? .registered :
-                    result.error == "RENEWAL_REQUIRED" ? .renewalRequired : .failed
+            let state = PairedNotificationState.pushRegistration(success: result.success, error: result.error)
+            if let index = machineIndex(containing: endpoint) { pairedNotificationStates[machines[index].id] = state }
+            guard result.success else {
+                if announce {
+                    relayNotificationNotice = state == .hostSetupRequired ? state.guidance
+                        : "Relay notifications could not be registered. Enable them again to retry."
+                }
+                return
             }
-            guard result.success else { throw RemiPushError.unavailable }
-            relayNotificationNotice = "Relay notifications enabled."
+            if announce { relayNotificationNotice = "Relay notifications enabled." }
         } catch {
-            if connectionGenerations[endpoint] == generation { relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry." }
+            guard connectionGenerations[endpoint] == generation else { return }
+            if announce { relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry." }
+            // A newer token, preference or revoke owns the state once the epoch moves.
+            if registrationEpoch.matches(epoch), let index = machineIndex(containing: endpoint) {
+                pairedNotificationStates[machines[index].id] = .failed
+            }
         }
     }
 
@@ -1496,7 +1831,9 @@ public final class MachineStore {
         }
         let adoption = PairingAdoption(endpoint: admitted, generation: generation, profileID: machines[index].id)
         receive(.hello(hello, authorityPublicKey: key), from: admitted, generation: generation)
-        if admitted.relayPin != nil, pushEnabled.contains(admitted.id) { Task { await registerRelayToken(on: admitted, generation: generation) } }
+        // The pairing socket completed admission before this route owned it.
+        noteNotificationAdmission(admitted, generation: generation)
+        if admitted.relayPin != nil, pushEnabled.contains(admitted.id) { Task { await refreshRelayRegistration(on: admitted, generation: generation) } }
         return adoption
     }
 
@@ -2011,6 +2348,7 @@ public final class MachineStore {
         registrationEpoch.replace(); answerEpoch.replace()
         let removedMachine = machines.first { $0.routingRoutes.contains(where: { $0.id == endpoint.id }) }
         if let removedMachine {
+            supersedeNotificationEnables(host: removedMachine.id)
             notificationAttempts[removedMachine.id] = nil
             pairedNotificationStates[removedMachine.id] = nil
         }
@@ -2020,7 +2358,7 @@ public final class MachineStore {
             approvalPollTasks.removeValue(forKey: route)?.cancel()
             if let pin = route.relayPin, let room = try? RelayCrypto.room(RelayCrypto.unb64(pin.machinePublicKey)),
                verifiedRelayNotification?.machine.room == room { verifiedRelayNotification = nil }
-            pushTrustIntents.remove(route)
+            pushTrustIntents.remove(route); pushRenewalIntents.remove(route)
             pendingRelayIDs.remove(route.id)
             relayPairingContexts.removeValue(forKey: route)
         }
@@ -3557,6 +3895,10 @@ public final class MachineStore {
                 generation: generation,
                 hasAttachState: false
             )
+            noteNotificationAdmission(endpoint, generation: generation)
+        } else if admittedSockets[endpoint] == generation {
+            // The socket closed; its next `.connected`, on this connection or another, is a new admission.
+            admittedSockets[endpoint] = nil
         }
         if case .connected = state {} else {
             if helloAcksByEndpoint[endpoint]?.generation == generation {
@@ -3667,6 +4009,7 @@ public final class MachineStore {
             routeDidConnect(endpoint, machineIndex: index)
             machines[index].status = .connected
             if !machines[index].needsRouteRecovery { machines[index].recoveryProgress = nil }
+            resumePendingRelayEnable(endpoint, generation: generation)
         case .awaitingLocalApproval(let fingerprint):
             machines[index].status = .waitingForApproval(fingerprint: fingerprint)
             startApprovalPolling(for: endpoint)
@@ -3715,7 +4058,7 @@ public final class MachineStore {
             if !clean { latestOperationError = "The relay closed without an authenticated ending. Check the session for uncertain delivery." }
         case .relayReady:
             pendingRelayIDs.remove(parent.id)
-            if pushEnabled.contains(endpoint.id) { Task { await registerRelayToken(on: endpoint, generation: generation) } }
+            if pushEnabled.contains(endpoint.id) { Task { await refreshRelayRegistration(on: endpoint, generation: generation) } }
         case .answerResult(let result):
             guard let pending = pendingAnswers[result.requestId],
                   routeBySession[pending.key] == endpoint,

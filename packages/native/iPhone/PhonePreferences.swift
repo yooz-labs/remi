@@ -12,6 +12,8 @@ enum PhonePreferenceKey {
 
 struct PhonePreferencesSheet: View {
     let publicIdentity: PublicClientIdentity?
+    let store: MachineStore?
+    let relayNotifications: NativeRelayNotifications?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(PhonePreferenceKey.questionNotifications) private var notificationsEnabled = true
@@ -22,8 +24,11 @@ struct PhonePreferencesSheet: View {
     @State private var authorizationState = NotificationAuthorizationState.unknown
     @State private var copiedIdentity = false
 
-    init(publicIdentity: PublicClientIdentity? = nil) {
+    init(publicIdentity: PublicClientIdentity? = nil, store: MachineStore? = nil,
+         relayNotifications: NativeRelayNotifications? = nil) {
         self.publicIdentity = publicIdentity
+        self.store = store
+        self.relayNotifications = relayNotifications
     }
 
     var body: some View {
@@ -64,18 +69,22 @@ struct PhonePreferencesSheet: View {
 
                     if anyNotificationsEnabled && authorizationState == .notDetermined {
                         Button("Enable notifications", systemImage: "bell.badge") {
-                            Task { authorizationState = await PhoneNotificationCoordinator.requestAuthorization() }
+                            Task { await requestAuthorization() }
                         }
                     } else if anyNotificationsEnabled && authorizationState == .denied {
                         Button("Open Notification Settings", systemImage: "gear") {
                             Task { await PhoneNotificationCoordinator.openSystemSettings() }
                         }
                     }
+
+                    apnsRegistrationIssue
                 } header: {
                     Label("Notifications", systemImage: "bell.badge")
                 } footer: {
                     Text(notificationFooter)
                 }
+
+                backgroundPushSection
 
                 if let publicIdentity {
                     Section {
@@ -119,12 +128,12 @@ struct PhonePreferencesSheet: View {
             .onChange(of: notificationsEnabled) { _, enabled in
                 NativeRelayNotifications.shared.notificationPreferencesDidChange()
                 guard enabled else { return }
-                Task { authorizationState = await PhoneNotificationCoordinator.requestAuthorization() }
+                Task { await requestAuthorization() }
             }
             .onChange(of: turnCompleteEnabled) { _, enabled in
                 NativeRelayNotifications.shared.notificationPreferencesDidChange()
                 guard enabled else { return }
-                Task { authorizationState = await PhoneNotificationCoordinator.requestAuthorization() }
+                Task { await requestAuthorization() }
             }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
@@ -157,6 +166,97 @@ struct PhonePreferencesSheet: View {
 
     private func refreshAuthorizationState() async {
         authorizationState = await PhoneNotificationCoordinator.authorizationState()
+    }
+
+    /// A newly granted permission registers the device token and the connected
+    /// machines now, rather than at the next scene activation.
+    private func requestAuthorization() async {
+        authorizationState = await PhoneNotificationCoordinator.requestAuthorization()
+        if authorizationState.isAllowed { relayNotifications?.notificationAuthorizationGranted() }
+    }
+
+    /// An APNs registration failure or a missing signed environment, from this sheet's own
+    /// post-authorization request or the automatic refresh, neither of which raises a banner.
+    /// It clears once a token arrives.
+    @ViewBuilder private var apnsRegistrationIssue: some View {
+        if anyNotificationsEnabled, let relayNotifications, let issue = relayNotifications.registrationIssue {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Retry", systemImage: "arrow.clockwise") {
+                    relayNotifications.retryAPNsRegistration()
+                }
+            }
+            .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+        }
+    }
+
+    /// Each paired machine's push registration, with what to do when it is not active.
+    @ViewBuilder private var backgroundPushSection: some View {
+        if let store, let relayNotifications, !store.machines.isEmpty {
+            Section {
+                let eligible = Set(store.notificationEligibleEndpoints)
+                ForEach(store.machines) { machine in
+                    PhonePushStatusRow(
+                        name: machine.displayName,
+                        state: store.pairedNotificationState(for: machine.endpoint),
+                        eligible: eligible.contains(machine.endpoint),
+                        connected: machine.status == .connected,
+                        busy: relayNotifications.enabling,
+                        enable: { relayNotifications.enable(on: machine.endpoint) }
+                    )
+                }
+                if let notice = relayNotifications.notice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Label("Background Push (APNS)", systemImage: "app.badge")
+            } footer: {
+                Text("Connected machines register this device for alerts while Remi is closed. Revoke a machine from its menu in Machines.")
+            }
+        }
+    }
+}
+
+private struct PhonePushStatusRow: View {
+    let name: String
+    let state: PairedNotificationState?
+    /// A relay pairing still waiting for its first READY cannot hold a registration yet.
+    let eligible: Bool
+    let connected: Bool
+    let busy: Bool
+    let enable: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: RemiTheme.Spacing.s) {
+                    Text(name)
+                    Spacer(minLength: RemiTheme.Spacing.m)
+                    PairedNotificationStatusLabel(state: state)
+                }
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                    Text(name)
+                    PairedNotificationStatusLabel(state: state)
+                }
+            }
+            if let guidance = state?.guidance {
+                Text(guidance)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            // The Mac and iPhone machine menus' rules: Enable for an unregistered or revoked
+            // machine, Retry or Continue where the host may now accept it.
+            if eligible, PairedNotificationControls.showsEnable(for: state) {
+                Button(PairedNotificationControls.enableTitle(for: state),
+                       systemImage: PairedNotificationControls.enableSystemImage(for: state), action: enable)
+                    .disabled(PairedNotificationControls.enableDisabled(for: state, busy: busy, connected: connected))
+            }
+        }
+        .frame(minHeight: RemiTheme.Size.minimumTapTarget)
     }
 }
 

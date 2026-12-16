@@ -9,6 +9,8 @@ import RemiPush
 final class PhoneNotificationRouter {
     static let shared = PhoneNotificationRouter()
     var destination: RemiNavigationDestination?
+    /// Why a local notification could not be shown or its button could not answer.
+    var notice: String?
 }
 
 final class PhoneNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -79,15 +81,32 @@ final class PhoneNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNo
                 action = .answer(NativeRelayActionDelivery(content: content, identifier: response.actionIdentifier))
             } else { action = .none }
         } else if let destination = PhoneNotificationCoordinator.destination(from: content.userInfo) {
-            action = .navigate(destination)
+            if LocalQuestionNotificationActions.isAnswerAction(response.actionIdentifier) {
+                action = .localAnswer(PhoneLocalAnswer(id: response.notification.request.identifier,
+                    category: content.categoryIdentifier, identifier: response.actionIdentifier,
+                    title: content.title, body: content.body, destination: destination))
+            } else if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                action = .navigate(destination)
+            } else { action = .none }
         } else { action = .none }
         NotificationResponseCompletion.perform({ await action.handle() }, completion: completionHandler)
     }
 }
 
+/// A tapped Yes or No on a local question notification, with what the notification showed.
+private struct PhoneLocalAnswer: Sendable {
+    let id: String
+    let category: String
+    let identifier: String
+    let title: String
+    let body: String
+    let destination: RemiNavigationDestination
+}
+
 private enum PhoneNotificationResponse: Sendable {
     case open(Data?)
     case answer(NativeRelayActionDelivery)
+    case localAnswer(PhoneLocalAnswer)
     case navigate(RemiNavigationDestination)
     case none
 
@@ -96,6 +115,12 @@ private enum PhoneNotificationResponse: Sendable {
         switch self {
         case .open(let carrier): NativeRelayNotifications.shared.openDefaultTap(carrier: carrier)
         case .answer(let delivery): _ = await NativeRelayNotifications.shared.receiveAction(delivery)
+        case .localAnswer(let tap):
+            let outcome = await LocalQuestionNotificationActions.shared.answer(id: tap.id, category: tap.category,
+                identifier: tap.identifier, title: tap.title, body: tap.body, destination: tap.destination)
+            guard let notice = LocalQuestionNotificationActions.notice(for: outcome) else { return }
+            PhoneNotificationRouter.shared.notice = notice
+            PhoneNotificationRouter.shared.destination = tap.destination
         case .navigate(let destination): PhoneNotificationRouter.shared.destination = destination
         case .none: break
         }
@@ -142,26 +167,41 @@ enum PhoneNotificationCoordinator {
         await UIApplication.shared.open(url)
     }
 
+    /// Posts an awake question notification. A plain held permission gets Yes and No buttons through
+    /// the shared `LocalQuestionNotificationActions`, the same path the Mac app uses; its body is then
+    /// the exact question, never a summary.
+    @MainActor
     static func notify(
         id: String,
         title: String,
         body: String,
-        destination: RemiNavigationDestination
+        destination: RemiNavigationDestination,
+        message: QuestionMessage,
+        store: MachineStore
     ) async {
         guard notificationsEnabled else { return }
         guard await authorizationState().isAllowed else { return }
-        let summarizedBody = summariesEnabled
-            ? await QuestionNotificationSummarizer.shared.summary(questionID: id, text: body)
-            : QuestionNotificationSummarizer.fallback(for: body)
-        guard notificationsEnabled else { return }
+        let actions = LocalQuestionNotificationActions.shared
+        let plan = await actions.actionablePlan(for: destination, store: store)
+        let shownBody: String
+        if let plan { shownBody = plan.body }
+        else {
+            shownBody = summariesEnabled
+                ? await QuestionNotificationSummarizer.shared.summary(questionID: id, text: body)
+                : QuestionNotificationSummarizer.fallback(for: body)
+        }
+        guard notificationsEnabled,
+              store.machine(withIdentifier: destination.machineID)?.questions.contains(message) == true else { return }
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = summarizedBody
+        actions.apply(id: id, title: title, body: shownBody, plan: plan, destination: destination,
+            store: store, to: content)
         content.userInfo = destinationUserInfo(destination)
         RemiPushPresentation.apply(
             .question, sessionID: destination.sessionID, sound: soundsEnabled, to: content)
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        try? await UNUserNotificationCenter.current().add(request)
+        if await !actions.deliver(request) {
+            PhoneNotificationRouter.shared.notice = LocalQuestionNotificationActions.unshownNotice
+        }
     }
 
     static func destinationUserInfo(_ destination: RemiNavigationDestination) -> [AnyHashable: Any] {
@@ -183,7 +223,9 @@ enum PhoneNotificationCoordinator {
         return try? JSONDecoder().decode(RemiNavigationDestination.self, from: data)
     }
 
+    @MainActor
     static func remove(ids: [String]) {
+        LocalQuestionNotificationActions.shared.remove(ids: ids)
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)

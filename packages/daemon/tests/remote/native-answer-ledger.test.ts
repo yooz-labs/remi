@@ -333,7 +333,7 @@ test('native ledger accepts the production description-less standing label while
     { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow' },
   ]).options;
   expect(options[1]).toMatchObject({
-    label: 'Yes, allow ls for this session',
+    label: 'Yes, allow Bash(ls) for this session',
     standingGrant: 'addRules',
   });
   expect(options[1]?.description).toBeUndefined();

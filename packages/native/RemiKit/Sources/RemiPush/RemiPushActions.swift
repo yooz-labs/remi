@@ -62,6 +62,33 @@ enum NativePushActionPolicy {
             ? described + " · This session"
             : described
     }
+    /// The lock-screen title of a standing `addRules` grant whose rule the signed body shows.
+    static let standingGrantActionTitle = "Allow \u{00b7} This session"
+    /// The signed body's last line for a standing grant; the daemon's `secureGrantLine` builds the same.
+    static func grantLine(_ option: VerifiedPushOption) -> String {
+        option.description.map { option.label + " (" + $0 + ")" } ?? option.label
+    }
+    /// A lock-screen button title. A Claude grant label ("Yes, allow <rule> for this session") is
+    /// longer than a button holds, so a `REMI_YNA` grant shows a short scope instead, and only when
+    /// the signed body ends with the full grant line, so the person still reads the exact rule
+    /// (ADR 0031). This amends #1681 for that one option: the title is replaced, never truncated,
+    /// and a push without that line (an older daemon) keeps the full title or goes to the app.
+    /// A standing rule the daemon shortened with "..." (`hook-event-bridge.ts` cuts a long rule).
+    /// The person would grant a rule they saw only in part, so it is answered in the app (ADR 0031).
+    /// Only the bridge's marks count (the daemon's `isTruncatedGrantLine`): a label ending "...", or
+    /// "... for this session" at the end or before " (". A complete rule such as
+    /// `git diff main...HEAD` keeps its lock-screen grant.
+    static func truncatedStandingRule(_ option: VerifiedPushOption) -> Bool {
+        guard option.standingGrant == "addRules" else { return false }
+        return [option.label, grantLine(option)].contains { line in
+            line.hasSuffix("...") || line.hasSuffix("... for this session") || line.contains("... for this session (")
+        }
+    }
+    static func actionTitle(_ option: VerifiedPushOption, in notification: VerifiedPushNotification) -> String {
+        guard notification.category == "REMI_YNA", option.standingGrant == "addRules",
+              notification.body.hasSuffix("\n" + grantLine(option)) else { return title(option) }
+        return standingGrantActionTitle
+    }
     static func choices(_ notification: VerifiedPushNotification) -> [VerifiedPushOption] {
         guard notification.kind == .question else { return [] }
         let options = notification.options
@@ -89,9 +116,9 @@ enum NativePushActionPolicy {
     static func set(_ notification: VerifiedPushNotification) throws -> VerifiedPushActionSet? {
         guard !notification.machine.authority.requiresAppUnlock else { return nil }
         let options = choices(notification)
-        guard !options.isEmpty else { return nil }
+        guard !options.isEmpty, !options.contains(where: truncatedStandingRule) else { return nil }
         // Never truncate an authorizing title; longer choices belong in the app (#1681).
-        guard options.allSatisfy({ title($0).count <= 24 }) else { return nil }
+        guard options.allSatisfy({ actionTitle($0, in: notification).count <= 24 }) else { return nil }
         var tuple = Data()
         for part in [Data("remi-native-v2 short-actions".utf8), notification.machine.room,
                      notification.machine.machinePublicKey, notification.machine.authority.publicKey,
@@ -106,7 +133,7 @@ enum NativePushActionPolicy {
             lhs.element.isNo != rhs.element.isNo ? lhs.element.isNo : lhs.offset < rhs.offset
         }
         return .init(categoryIdentifier: identifier, actions: ordered.map {
-            .init(identifier: identifier + ".a." + String($0.offset), title: title($0.element),
+            .init(identifier: identifier + ".a." + String($0.offset), title: actionTitle($0.element, in: notification),
                   value: $0.element.value, authenticationRequired: $0.element.standingGrant != nil)
         })
     }
