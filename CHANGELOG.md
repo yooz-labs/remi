@@ -14,7 +14,7 @@ All notable changes to Remi are documented here.
 - **Board hierarchy and takeover (`#1926`):** With the `subagent_board` capability, the Board on Web, iPhone, iPad and Mac shows delegated workers under their parent, labels input the parent sent as `agent`, and lets a signed direct device take over a worker or hand it back.
   The hub path is tested with fixture daemons; no live end-to-end run with a real hub, harness and client has been done.
 - **Antigravity remote chat over ACP (`#1925`, opt-in):** With `[agy] acp_home` set, `[agy] hub_backend = "acp"` (sessions the hub starts) or `remi agy --backend acp --daemon` runs agy headless over ACP, and a signed direct connection can send it chat from Web, iPhone, iPad or a parent agent.
-  A message reads delivered only after agy settles that prompt (`user_input_result`); a refused message says why, and a lost outcome reads as unknown. The relay reports these sessions as read-only. PTY agy stays the default.
+  A message reads delivered only after agy settles that prompt (`user_input_result`); a refused message says why, and a lost outcome (reported as `user_input_result` `uncertain`, or a lost connection) reads as unknown and is never resent. The relay reports these sessions as read-only, and Web keeps the composer off for them over the relay even when an older hub reports otherwise. PTY agy stays the default.
   ACP stays unavailable on a host until the owner-provisioned policy run writes its receipt; that live acceptance has not been run.
 
 ## [0.9.4] - 2026-12-14
