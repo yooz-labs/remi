@@ -108,5 +108,11 @@ export function deduplicateMessage(
 export function replaceTranscriptMessage(previous: UIMessage, incoming: UIMessage): UIMessage {
   return { ...incoming, id: previous.id, ...(previous.chatSubmission ? {
     chatSubmission: previous.chatSubmission, state: previous.state,
+    // An ACP send settles by id and sending connection (`lib/acp-chat.ts`), often after its
+    // transcript row arrived, so the row keeps both.
+    ...(previous.acpChat === true && {
+      acpChat: true,
+      ...(previous.connectionId !== undefined && { connectionId: previous.connectionId }),
+    }),
   } : {}) };
 }

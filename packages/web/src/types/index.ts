@@ -162,6 +162,12 @@ export interface UIMessage {
     readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain';
     readonly label: string;
   };
+  /**
+   * Sent to an Antigravity ACP session: `chatSubmission` settles only from that session's
+   * `user_input_result`, a refusal naming this id, or the loss of its connection, never from the
+   * receipt `ack` (`lib/acp-chat.ts`).
+   */
+  readonly acpChat?: boolean;
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;
