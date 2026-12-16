@@ -28,7 +28,8 @@ public struct UserInputResultMessage: Decodable, Sendable, Equatable {
     public let messageId: String
     public let outcome: String
 
-    /// The only outcome the daemon sends today.
+    /// The only outcome this app reads. An `agy` ACP session also sends `uncertain`
+    /// (PR #1927), which `RemiConnection` reports as unsupported, never as acceptance.
     static let accepted = "accepted"
 }
 
@@ -106,6 +107,13 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let harness: String?
     public let harnessSessionId: String?
     public let harnesses: [String]?
+    /// Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry;
+    /// absent on a session-less ack and from an older daemon.
+    public let acceptsTypedChat: Bool?
+    /// The ack's session's visible delegating parent and `human_active` latch (M2), as on its
+    /// session-list entry; absent for an ordinary session, a session-less ack and an older daemon.
+    public let parentSessionId: String?
+    public let humanActive: Bool?
     public let transcriptPath: String?
     public let isResume: Bool?
     public let replayCount: Int?
@@ -326,6 +334,13 @@ public struct TranscriptContentMessage: Decodable, Sendable, Equatable {
     public let message: StructuredMessage
     public let isUpdate: Bool
     public let contentBlocks: [TranscriptContentBlock]?
+    /// Who submitted a `user` entry (M2): `agent` for input the delegating parent sent through the
+    /// worker's inbox, `human` for a person's; absent (unknown or historical) renders as before.
+    /// Only a connection that listed `subagent_board` receives it.
+    public let sender: String?
+
+    /// A `user` entry the delegating parent agent sent (M2).
+    public var isFromDelegatingAgent: Bool { role == "user" && sender == "agent" }
 }
 
 public struct TranscriptLoadRequestMessage: Codable, Sendable, Equatable {
@@ -522,6 +537,18 @@ public struct KillSessionRequestMessage: Codable, Sendable, Equatable {
     }
 }
 
+/// A processed detach (`detach_session_ack`). The daemon sends a successful one to the requester
+/// and to every other client attached to the session (M2, RV-M2-r2 #4); the socket stays open, so a
+/// successful one for this socket's attached session ends that attachment.
+public struct DetachSessionAckMessage: Decodable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let timestamp: String
+    public let sessionId: String
+    public let success: Bool
+    public let error: String?
+}
+
 public struct KillSessionResponseMessage: Decodable, Sendable, Equatable {
     public let type: String
     public let id: String
@@ -603,6 +630,8 @@ public struct SessionWireState: Decodable, Sendable, Equatable {
     public let startedAt: String
     public let status: String
     public let isActive: Bool
+    /// When the session ended (`Session.endedAt`, optional on the wire); M2 ends its attachment.
+    public let endedAt: String?
 }
 
 public struct SessionUpdateMessage: Decodable, Sendable, Equatable {

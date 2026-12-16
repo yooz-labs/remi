@@ -194,6 +194,15 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case terminalView(TerminalViewMessage)
     /// A strictly decoded `file_fetch_*` answer (ADR 0045). File UI and outgoing requests stay disabled.
     case fileFetch(FileFetchMessage)
+    /// A delegated worker's Board state (M2), from a connection that opted into `subagent_board`.
+    case subagentSessionState(SubagentSessionStateMessage)
+    /// The outcome of a take-over or hand-back request (M2). `chatOrigin` is the signed socket's
+    /// Board id (`signedBoardOrigin`), so only the socket that sent the request can settle it.
+    case subagentControlResult(SubagentControlResultMessage, chatOrigin: UUID? = nil)
+    /// One of a parent's delegated workers needs a look (M2).
+    case subagentAttention(SubagentAttentionMessage)
+    /// A detach of a session on this socket, by this app or another client (M2).
+    case detachSessionAck(DetachSessionAckMessage)
     case unsupported(type: String)
 }
 
@@ -295,6 +304,10 @@ public actor RemiConnection {
     private var applicationAdmitted = false
     private var relayAdmittedAt: ContinuousClock.Instant?
     private var chatSocketID: UUID?
+    /// One id per admitted socket (M2): set by the socket's first admitted Hello and kept across a
+    /// readiness refresh (another `hello_ack` on the same socket), unlike `chatSocketID`; cleared
+    /// only when the socket is replaced or closed. A takeover result settles only its own socket.
+    private var boardSocketID: UUID?
     private var chatSocketAuthenticated = false
     private var relayChatAcceptanceSessions: Set<Data> = []
     private var relayKillRequests: [String: Data] = [:]
@@ -665,6 +678,22 @@ public actor RemiConnection {
     func chatOrigin(for sessionID: String) -> (socket: UUID, relayAwaitsAcceptance: Bool)? {
         guard let socket = chatOrigin() else { return nil }
         return (socket, relayChatAcceptanceSessions.contains(Data(sessionID.utf8)))
+    }
+
+    /// Sends a take-over or hand-back request (M2) on the socket `origin` names, and only on a
+    /// signed direct route: the daemon refuses relay and unauthenticated requests, so the app never
+    /// sends one there. Throws without writing when the socket was replaced since `origin` was read.
+    func sendSubagentControl(_ request: SubagentControlRequestMessage, origin: UUID) async throws {
+        guard configuration.relayPin == nil, signedBoardOrigin() == origin else {
+            throw RelayFailure.closed
+        }
+        try await send(request)
+    }
+
+    /// The signed, admitted socket's Board id (M2), stable across a readiness refresh; nil when no
+    /// socket is admitted or it is unsigned.
+    func signedBoardOrigin() -> UUID? {
+        applicationAdmitted && chatSocketAuthenticated ? boardSocketID : nil
     }
 
     func sendKillSession(_ request: KillSessionRequestMessage) async throws {
@@ -1527,6 +1556,7 @@ public actor RemiConnection {
             relayKillRequests.removeAll()
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
+            if boardSocketID == nil { boardSocketID = UUID() }
             imageChildHello = message
             transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
@@ -1595,6 +1625,8 @@ public actor RemiConnection {
             eventHandler(.killSessionResponse(response))
         case "session_update":
             eventHandler(.sessionUpdate(try decoder.decode(SessionUpdateMessage.self, from: data)))
+        case "detach_session_ack":
+            eventHandler(.detachSessionAck(try decoder.decode(DetachSessionAckMessage.self, from: data)))
         case "remi_status":
             eventHandler(.remiStatus(try decoder.decode(RemiStatusMessage.self, from: data)))
         case "error":
@@ -1624,6 +1656,18 @@ public actor RemiConnection {
             } else {
                 eventHandler(.unsupported(type: envelope.type))
             }
+        case "subagent_session_state":
+            let message = try decoder.decode(SubagentSessionStateMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentSessionState(message))
+        case "subagent_control_result":
+            let message = try decoder.decode(SubagentControlResultMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentControlResult(message, chatOrigin: signedBoardOrigin()))
+        case "subagent_attention":
+            let message = try decoder.decode(SubagentAttentionMessage.self, from: data)
+            guard applicationAdmitted else { throw RemiConnectionError.malformedMessage }
+            eventHandler(.subagentAttention(message))
         case "answer_result":
             let result = try decoder.decode(AnswerResultMessage.self, from: data)
             guard AnswerResultWireOutcome(rawValue: result.outcome) != nil else { throw RelayFailure.malformed }
@@ -1708,17 +1752,23 @@ public actor RemiConnection {
         }
     }
 
+    /// What every Hello asks for: `chat_acceptance` (#1818) and `subagent_board` (M2, the Board's
+    /// delegated-worker messages and attributed transcript rows, on every route; a takeover itself
+    /// still needs a signed direct route), plus `native_image_ingress` (#1313) on signed WSS.
+    static func helloCapabilities(advertiseNativeImages: Bool) -> [String] {
+        var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
+        if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
+        return capabilities
+    }
+
     private func sendHello(on task: URLSessionWebSocketTask) async throws {
-        var clientCapabilities = [HubCapability.chatAcceptance.rawValue]
         var advertiseNativeImages = configuration.relayPin == nil
             && configuration.secureTransport
             && imageTransportPolicy.directClaudeImages
         #if DEBUG
         advertiseNativeImages = advertiseNativeImages || ownedImageFixture
         #endif
-        if advertiseNativeImages {
-            clientCapabilities.append(PaneTransportPolicy.nativeImageIngressCapability)
-        }
+        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertiseNativeImages)
         let message = HelloMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
@@ -1734,6 +1784,7 @@ public actor RemiConnection {
 
     private func retireChatOrigin() {
         chatSocketID = nil
+        boardSocketID = nil
         chatSocketAuthenticated = false
         relayChatAcceptanceSessions.removeAll()
         relayKillRequests.removeAll()

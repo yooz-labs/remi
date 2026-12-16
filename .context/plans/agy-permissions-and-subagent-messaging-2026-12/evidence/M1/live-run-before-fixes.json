@@ -1,0 +1,192 @@
+{
+  "versions": {
+    "claude": "2.1.347 (Claude Code)",
+    "codex": "codex-cli 0.177.4",
+    "bun": "1.4.5",
+    "remiCommit": "3f24e6966d20a7d3eb4bacbf0b214e2d80332619",
+    "remiTreeClean": true,
+    "os": "darwin 27.2.0"
+  },
+  "checks": [
+    {
+      "name": "owner enrolls a Claude parent",
+      "ok": true,
+      "detail": "",
+      "atSeconds": 1
+    },
+    {
+      "name": "real Claude started the remi MCP shim from --mcp-config",
+      "ok": true,
+      "atSeconds": 27
+    },
+    {
+      "name": "the parent's live shim holds the credential exclusively",
+      "ok": true,
+      "detail": "credential in use",
+      "atSeconds": 30
+    },
+    {
+      "name": "exactly five tools, none answers a permission",
+      "ok": true,
+      "detail": ["spawn_agent", "send_message", "read_messages", "wait_agent", "close_agent"],
+      "atSeconds": 31
+    },
+    {
+      "name": "spawn_agent starts a Claude worker",
+      "ok": true,
+      "detail": "{\"outcome\":\"accepted\",\"agent_id\":\"agt_00IVPa35sZAr\",\"session_id\":\"128c1a29-f66f-4cec-bf80-874327f78f59\",\"harness\":\"claude\",\"directory\":\"<scratch>/remi-worktrees/repo-remi-agent-",
+      "atSeconds": 32
+    },
+    {
+      "name": "the worker runs at the host posture without the parent descriptor",
+      "ok": true,
+      "detail": "claude --permission-mode default --session-id <id> -n remi:47735",
+      "atSeconds": 32
+    },
+    {
+      "name": "a human client attaches to the delegated worker",
+      "ok": true,
+      "atSeconds": 32
+    },
+    {
+      "name": "raw human keystrokes on the worker set the human latch",
+      "ok": true,
+      "detail": {
+        "outcome": "refused",
+        "code": "human_active"
+      },
+      "atSeconds": 59
+    },
+    {
+      "name": "the owner hands the worker back",
+      "ok": true,
+      "detail": "",
+      "atSeconds": 59
+    },
+    {
+      "name": "turn 1: the first task waited for Claude's input view, then went through the inbox",
+      "ok": true,
+      "detail": {
+        "waitedSeconds": 0
+      },
+      "atSeconds": 59
+    },
+    {
+      "name": "turn 1 reply arrives in the mailbox",
+      "ok": true,
+      "detail": "PONG-1",
+      "atSeconds": 89
+    },
+    {
+      "name": "a human client still attaches after turn 1",
+      "ok": true,
+      "atSeconds": 89
+    },
+    {
+      "name": "turn 2 is accepted after the idle that ended turn 1",
+      "ok": true,
+      "detail": {
+        "outcome": "accepted",
+        "method": "pty"
+      },
+      "atSeconds": 89
+    },
+    {
+      "name": "the worker asks a human for the write (held card on the human client)",
+      "ok": true,
+      "detail": {
+        "options": ["Yes", "Yes, and switch to acceptEdits mode", "No"]
+      },
+      "atSeconds": 90
+    },
+    {
+      "name": "while the card is up, the parent is refused prompt_up",
+      "ok": true,
+      "detail": {
+        "outcome": "refused",
+        "code": "prompt_up"
+      },
+      "atSeconds": 90
+    },
+    {
+      "name": "no tool can answer the card",
+      "ok": true,
+      "atSeconds": 90
+    },
+    {
+      "name": "note.txt is not written before the human answers",
+      "ok": true,
+      "atSeconds": 90
+    },
+    {
+      "name": "the human answer applies: note.txt written",
+      "ok": true,
+      "atSeconds": 91
+    },
+    {
+      "name": "turn 2 reply arrives in the mailbox",
+      "ok": true,
+      "detail": "DONE-2",
+      "atSeconds": 91
+    },
+    {
+      "name": "spawn_agent starts a Codex worker",
+      "ok": true,
+      "detail": "{\"outcome\":\"accepted\",\"agent_id\":\"agt_JUkbJIXsgGsf\",\"session_id\":\"f0b098b4-c0c1-4243-8591-6a88e6cecb73\",\"harness\":\"codex\",\"directory\":\"<scratch>/remi-worktrees/repo-remi-agent-c",
+      "atSeconds": 91
+    },
+    {
+      "name": "the Codex worker runs at the host posture with no MCP override",
+      "ok": true,
+      "detail": "codex --no-alt-screen --ask-for-approval on-request --sandbox read-only",
+      "atSeconds": 91
+    },
+    {
+      "name": "the owner hands the Codex worker back after the human trusted its folder",
+      "ok": true,
+      "detail": "",
+      "atSeconds": 101
+    },
+    {
+      "name": "Codex: the first task was delivered on the bound thread",
+      "ok": true,
+      "atSeconds": 104
+    },
+    {
+      "name": "Codex: the turn reply arrives in the mailbox",
+      "ok": true,
+      "detail": "PONG-C",
+      "atSeconds": 104
+    },
+    {
+      "name": "Codex parent enrollment is refused while disabled",
+      "ok": true,
+      "detail": "Codex parents are not enabled on this hub until their isolation is verified live; enroll a Claude parent (Codex workers are supported)",
+      "atSeconds": 104
+    },
+    {
+      "name": "owner revocation succeeds",
+      "ok": true,
+      "detail": "",
+      "atSeconds": 104
+    },
+    {
+      "name": "after revocation the tools are refused",
+      "ok": true,
+      "detail": "credential refused",
+      "atSeconds": 104
+    },
+    {
+      "name": "the workers stay live as ordinary sessions",
+      "ok": true,
+      "atSeconds": 104
+    }
+  ],
+  "notes": [
+    "The parent's Claude asked a person to trust the scratch folder; answered by keys.",
+    "The worker's Claude asked a person to trust its fresh worktree; answered by keys.",
+    "The Codex worker asked a person to trust its fresh worktree; answered by keys.",
+    "Codex-parent checks (shared-server sibling, native fork and resume, thread rotation) not run: no owner-provisioned dedicated CODEX_HOME; Codex parents stay disabled (REMI_SUBAGENTS_CODEX_PARENT unset)."
+  ],
+  "seconds": 106
+}

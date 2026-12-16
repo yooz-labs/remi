@@ -129,8 +129,13 @@ export function createTrivialHandlers(deps: TrivialHandlerDeps) {
         log(`Terminal resize ignored: no session for connection ${connectionId}`);
         return;
       }
+      // A session without a terminal has nothing to resize (A3a).
+      if (!session.terminal) {
+        log(`Terminal resize ignored: session ${session.sessionId} has no terminal`);
+        return;
+      }
       try {
-        session.pty.resize({ cols, rows });
+        session.terminal.resize({ cols, rows });
       } catch (err) {
         log(`Failed to resize PTY for connection ${connectionId}: ${errorToString(err)}`);
       }

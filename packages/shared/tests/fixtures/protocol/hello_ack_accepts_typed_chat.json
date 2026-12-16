@@ -1,0 +1,13 @@
+{
+  "type": "hello_ack",
+  "id": "7c78cc87-dbb0-4528-9fdb-3b6f9d7a9c1e",
+  "timestamp": "2026-12-15T07:52:38.328Z",
+  "serverVersion": "1.0.0",
+  "protocolVersion": 1,
+  "sessionId": "fixture-session-id",
+  "harness": "agy",
+  "harnessSessionId": null,
+  "transcriptPath": null,
+  "acceptsTypedChat": false,
+  "capabilities": []
+}

@@ -603,6 +603,31 @@ export interface DiscoverableSession {
   /** True when the relay hub verified chat acceptance on this attachable child for this peer. */
   readonly chatAcceptance?: boolean;
 
+  /**
+   * Whether this session has a chat writer at all (#1881 P2): typed chat, or a structured writer
+   * (Codex). A static property of the session: `false` means remote chat is refused for the
+   * session's lifetime (an `agy` PTY session), so a client disables its composer and says to reply
+   * in the terminal. One route exception: the relay reports `false` for an `agy` ACP session,
+   * whose chat needs a signed direct connection (`relayChatView` in the daemon's
+   * `remote/child-proxy.ts`). Sent for the daemon's own sessions. Absent means an older daemon:
+   * a client keeps its earlier behavior (Claude and Codex as before).
+   */
+  readonly acceptsTypedChat?: boolean | undefined;
+
+  /**
+   * The Remi session id of the parent that delegated this live worker (M2, hub-delegated
+   * subagents). Sent by the worker's own daemon while its delegation lasts, and only when the
+   * parent is visible to this device under session and profile visibility. Absent for an ordinary
+   * session, a worker whose delegation ended, a hidden parent, and an older daemon.
+   */
+  readonly parentSessionId?: string | undefined;
+
+  /**
+   * A delegated worker's `human_active` latch (M2): true while a person has taken it over, so its
+   * parent cannot message it. Present only while the session is a live delegated worker.
+   */
+  readonly humanActive?: boolean | undefined;
+
   /** Whether this dead session can be resumed via Claude Code --resume */
   readonly canResume: boolean;
 

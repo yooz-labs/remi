@@ -48,6 +48,7 @@ import type {
   NotificationHostRequest,
   ProfileGuideRequestMessage,
   PushPreferences,
+  SubagentControlAction,
   UUID,
 } from '@remi/shared';
 import type { BrowserLinkReceiverRequest } from '../../../shared/src/browser-links.ts';
@@ -118,6 +119,9 @@ export interface ClientMessageEventArgs {
 
   /** Request compaction of the attached session (#1751). */
   onCompactRequest: [sessionId: UUID, requestId: UUID, instructions?: string];
+
+  /** Take over or hand back a delegated worker (M2); the host decides authority. */
+  onSubagentControl: [sessionId: UUID, requestId: UUID, action: SubagentControlAction];
 
   /** Answer to question received. `extra` carries the structured AskUserQuestion
    *  selections / cancel flag (#627); omitted for a plain single answer. */
@@ -204,6 +208,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onNotificationHostRequest',
   'onUserInput',
   'onCompactRequest',
+  'onSubagentControl',
   'onAnswer',
   'onBulletExpandRequest',
   'onSessionListRequest',
@@ -276,6 +281,7 @@ export type ClientMessageEvents = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
         ? void | Promise<void>
@@ -304,6 +310,7 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onImageUpload'
             | 'onImageInsert'
             | 'onStructuredChat'
+            | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
             | 'onFileDownload'
         ? void | Promise<void>

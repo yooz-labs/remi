@@ -113,6 +113,7 @@ const EXPECTED_EVENT: Partial<Record<keyof ProtocolMessageMap, string>> = {
   image_upload_cancel: 'onImageUpload',
   user_input: 'onUserInput',
   compact_request: 'onCompactRequest',
+  subagent_control_request: 'onSubagentControl',
   answer: 'onAnswer',
   bullet_expand_request: 'onBulletExpandRequest',
   session_list_request: 'onSessionListRequest',
@@ -173,6 +174,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
       },
       onUserInput: record('onUserInput'),
       onCompactRequest: record('onCompactRequest'),
+      onSubagentControl: record('onSubagentControl'),
       onAnswer: record('onAnswer'),
       onBulletExpandRequest: record('onBulletExpandRequest'),
       onSessionListRequest: record('onSessionListRequest'),
@@ -216,7 +218,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     await adapter.stop();
   });
 
-  test('every ClientToDaemonType has a fixture, and the set is exactly 47 types', () => {
+  test('every ClientToDaemonType has a fixture, and the set is exactly 48 types', () => {
     for (const type of C2D_TYPES) {
       expect(() => loadFixture(type)).not.toThrow();
     }
@@ -224,7 +226,7 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
     // hand-transcribed INBOUND_ROUTED list -- if this drifts, so should that
     // list, and a mismatch between the two is exactly the kind of silent
     // drift #899 exists to make loud.
-    expect(C2D_TYPES.length).toBe(47);
+    expect(C2D_TYPES.length).toBe(48);
   });
 
   test.each(['profile_usage_request', 'profile_usage_refresh_request'] as const)('%s refuses an unsigned socket', async (type) => {
@@ -262,7 +264,10 @@ describe('daemon inbound dispatch: real web client -> real daemon adapter confor
 
   describe.each(C2D_TYPES.filter((t) => EXPECTED_EVENT[t]))('%s', (type) => {
     test('real client send is routed to the correct real AdapterEvents callback', async () => {
-      const fixture = loadFixture(type);
+      // The golden subagent_control_request shares its id with compact_request's, and the daemon
+      // drops a repeated message id, so it is sent under a fresh one.
+      const fixture =
+        type === 'subagent_control_request' ? { ...loadFixture(type), id: generateId() } : loadFixture(type);
       const before = eventCalls.length;
       client.send(fixture);
 

@@ -456,8 +456,15 @@ struct PhoneLiveRootView: View {
             onPresentPreferences: { activeSheet = .preferences },
             onManageMachines: { activeSheet = .machines },
             onDismissError: store.clearLatestError,
-            onDismissNotice: dismissNotice
+            onDismissNotice: dismissNotice,
+            onSubagentControl: requestSubagentControl
         )
+    }
+
+    /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
+    /// lost or uncertain outcome reads the state again and never retries.
+    private func requestSubagentControl(_ session: RemiSessionSummary, _ action: SubagentControlAction) {
+        Task { await store.requestSubagentControl(machineID: session.machineID, sessionID: session.id, action: action) }
     }
 
     private func inboxContent(sessions: [RemiSessionSummary], machines: [RemiMachineSummary]) -> some View {
@@ -714,7 +721,10 @@ struct PhoneLiveRootView: View {
                         sessionID: session.sessionId
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
-                        machineID: machine.id, sessionID: session.sessionId))
+                        machineID: machine.id, sessionID: session.sessionId)),
+                    acceptsTypedChat: session.acceptsChat,
+                    subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
+                    subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
                 )
             }
         }
@@ -880,23 +890,8 @@ struct PhoneLiveRootView: View {
 
     private func confirmedTranscript(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         let key = store.sessionKey(machineID: machineID, sessionID: sessionID)
-        return (store.transcriptsBySession[key]?.entries ?? []).compactMap { message in
-            let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !content.isEmpty {
-                return message.role == "user"
-                    ? .user(id: message.entryUuid, text: content)
-                    : .agent(id: message.entryUuid, text: content)
-            }
-            guard let tool = message.contentBlocks?.first(where: {
-                $0.type == "tool_use" || $0.type == "tool_result"
-            }) else { return nil }
-            let summary = tool.toolInput ?? tool.toolOutput ?? ""
-            return .tool(
-                id: message.entryUuid,
-                name: tool.toolName ?? "Tool",
-                summary: String(summary.prefix(240))
-            )
-        }
+        // The shared display model (M2 sender attribution included), the same one the Mac uses.
+        return (store.transcriptsBySession[key]?.entries ?? []).compactMap(RemiTranscriptEntry.init(transcript:))
     }
 
     /// The latest of a session's conversation for its card on the board: the latest 24
@@ -1101,9 +1096,11 @@ struct PhoneLiveRootView: View {
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),
             initialPane: route.pane,
-            imageAttachment: imageAttachment(for: session)
+            imageAttachment: imageAttachment(for: session),
+            onSubagentControl: { requestSubagentControl(session, $0) }
         )
         .id(route)
+        .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: route.conversationID ?? session.id)) {
             store.ensureTranscript(machineID: session.machineID, sessionId: route.conversationID ?? session.id)
         }

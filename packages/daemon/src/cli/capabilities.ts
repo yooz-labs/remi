@@ -22,6 +22,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
   'workspaces',
   'session_profiles',
   'profile_usage',
+  'subagent_board',
 ];
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */

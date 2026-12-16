@@ -9,13 +9,14 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
 import { hapticImpact } from '@/lib/haptics';
 import type { ReplyContext } from '@/lib/reply-format';
-import type { UIMessage, UIQuestion, UISession } from '@/types';
+import { harnessLabel } from '@/lib/session-display';
+import type { ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { BrowserLinks, type BrowserLinksProps } from './BrowserLinks';
 import { FileDownload, type FileDownloadProps } from './FileDownload';
-import { ChatHeader } from './ChatHeader';
+import { ChatHeader, type ChatHeaderDelegation } from './ChatHeader';
 import { ImageUpload } from './ImageUpload';
 import { InputArea } from './InputArea';
 import { MessageList } from './MessageList';
@@ -24,6 +25,59 @@ import type { ImageUploadState } from './ImageUpload';
 
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
+
+/** The composer notice for an `agy` session reached through the relay (CP-FINAL seam finding 2). */
+export const AGY_RELAY_CHAT_UNAVAILABLE =
+  'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
+
+/**
+ * Why the composer is off for a session, or null when it is on (#1881 P2).
+ *
+ * The daemon's `acceptsTypedChat` decides first: `false` means the session has no chat writer
+ * (an `agy` PTY session), so the composer says to reply in the terminal. A Codex session then
+ * still waits for its structured-chat connection, as before. An older daemon omits the field:
+ * Claude and Codex behave as they did, and any other harness is read-only, because no harness
+ * but those two had a chat writer before the field existed. Over the relay, every `agy` session
+ * is off whatever the flag says, and the notice says so rather than pointing at a terminal a
+ * headless ACP session does not have: an ACP session's chat needs a signed direct connection, a
+ * current hub reports false there, and an older hub can still forward the child's own `true`
+ * (PR #1927 review finding 3), so the route is checked before the flag.
+ */
+export function chatUnavailableReason(
+  session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
+  connection:
+    | (Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'> &
+        Partial<Pick<ConnectionState, 'mode'>>)
+    | null
+    | undefined,
+): string | null {
+  if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
+  const legacyWriter =
+    session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
+  if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
+    return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
+  }
+  if (
+    session.harness === 'codex' &&
+    !connection?.structuredChatEnabled &&
+    !connection?.structuredChatSessions?.includes(session.id)
+  ) {
+    return 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.';
+  }
+  return null;
+}
+
+/**
+ * Whether the composer offers Reconnect (#1881 P2): a Codex session with a chat writer whose
+ * structured-chat connection needs a fresh socket. A read-only session never offers it.
+ */
+export function chatReconnectAvailable(
+  session: Pick<UISession, 'harness' | 'acceptsTypedChat'>,
+  connection: Pick<ConnectionState, 'structuredChatNeedsReconnect'> | null | undefined,
+): boolean {
+  return session.harness === 'codex' && session.acceptsTypedChat !== false &&
+    connection?.structuredChatNeedsReconnect === true;
+}
 
 interface ChatViewProps {
   readonly session: UISession;
@@ -70,6 +124,8 @@ interface ChatViewProps {
   readonly onDetach?: () => void;
   /** Stop (kill) the active session (#637). */
   readonly onEndSession?: () => void;
+  /** A delegated worker's badge and Take over / Hand back (M2). */
+  readonly delegation?: ChatHeaderDelegation | undefined;
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
@@ -112,6 +168,7 @@ export function ChatView({
   onBulletExpand,
   onDetach,
   onEndSession,
+  delegation,
   showTimestamps = true,
   imageUpload,
   browserLinks,
@@ -179,6 +236,7 @@ export function ChatView({
         onExportText={onExportText}
         onDetach={onDetach}
         onEndSession={onEndSession}
+        delegation={delegation}
       />
 
       {/* Read-only banner (#662/#663): another client holds the write lock.

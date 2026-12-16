@@ -219,6 +219,10 @@ export interface ProtocolMessageMap {
   user_input_result: UserInputResultMessage;
   compact_request: CompactRequestMessage;
   compact_result: CompactResultMessage;
+  subagent_session_state: SubagentSessionStateMessage;
+  subagent_control_request: SubagentControlRequestMessage;
+  subagent_control_result: SubagentControlResultMessage;
+  subagent_attention: SubagentAttentionMessage;
   edit: EditMessage;
   question: QuestionMessage;
   answer: AnswerMessage;
@@ -399,6 +403,10 @@ export const MESSAGE_DIRECTION = {
   user_input_result: 'd2c',
   compact_request: 'c2d',
   compact_result: 'd2c',
+  subagent_session_state: 'd2c',
+  subagent_control_request: 'c2d',
+  subagent_control_result: 'd2c',
+  subagent_attention: 'd2c',
   edit: 'd2c',
   question: 'd2c',
   answer: 'c2d',
@@ -583,6 +591,24 @@ export interface HelloAckMessage {
    */
   readonly harnesses?: readonly HarnessId[] | undefined;
   /**
+   * Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry
+   * (`DiscoverableSession.acceptsTypedChat`). Sent on an ack that names a session, so a direct
+   * client knows before the first `session_list_response`, reconnects included. Absent on a
+   * session-less ack and from an older daemon. False for an `agy` ACP session's ack forwarded
+   * over the relay, where its chat is refused.
+   */
+  readonly acceptsTypedChat?: boolean | undefined;
+  /**
+   * The delegating parent of the ack's session, when it is a live hub-delegated worker (M2) and
+   * the parent is visible to this device, as on its session-list entry. Absent otherwise.
+   */
+  readonly parentSessionId?: UUID | undefined;
+  /**
+   * The worker's `human_active` latch (M2): true while a person has taken it over, so its parent
+   * cannot message it. Present only while the ack's session is a live delegated worker.
+   */
+  readonly humanActive?: boolean | undefined;
+  /**
    * Absolute path to the .jsonl transcript file Claude writes to.
    * Pre-assigned alongside claudeSessionId; the file may not yet exist on
    * disk when this ack is sent. Null when claudeSessionId is null.
@@ -671,8 +697,11 @@ export interface AckMessage {
  * connection that sent the `user_input`, once, by a daemon that lists `chat_acceptance`.
  * `messageId` is that `user_input`'s own `id`.
  *
- * It is a positive signal only: its absence means unconfirmed, never refused, because the
- * daemon matches a prompt only by exact equality and says nothing when it cannot.
+ * For Claude it is a positive signal only: its absence means unconfirmed, never refused, because
+ * the daemon matches a prompt only by exact equality and says nothing when it cannot. An `agy`
+ * ACP session (A3b) also sends `uncertain` when that prompt's outcome was lost (no stop reason, a
+ * lost response, the process gone): the message may or may not have reached agy, and the client
+ * must not resend it. A client reads any outcome other than `accepted` as not delivered.
  */
 export interface UserInputResultMessage {
   readonly type: 'user_input_result';
@@ -683,8 +712,11 @@ export interface UserInputResultMessage {
   readonly outcome: UserInputResultOutcome;
 }
 
-/** The outcomes a `user_input_result` can name; `accepted` is the only one today (#1818). */
-export type UserInputResultOutcome = 'accepted';
+/**
+ * The outcomes a `user_input_result` can name: `accepted` (#1818), and `uncertain`, sent only by
+ * an `agy` ACP session whose prompt outcome was lost (A3b, PR #1927 review).
+ */
+export type UserInputResultOutcome = 'accepted' | 'uncertain';
 
 /** Maximum length of optional compaction instructions (#1751). */
 export const MAX_COMPACT_INSTRUCTIONS_LENGTH = 2000;
@@ -728,6 +760,77 @@ export interface CompactResultMessage {
   readonly code?: CompactResultCode | undefined;
   readonly reason?: string | undefined;
   readonly summary?: string | undefined;
+}
+
+/**
+ * A delegated worker's Board state (M2), pushed to the opted-in (`subagent_board` in
+ * `hello.clientCapabilities`) connections of the worker's own daemon: when its delegation binds,
+ * when its `human_active` latch changes, and when its delegation ends. Both fields absent means
+ * the session is no longer a delegated worker; a client clears what it showed.
+ */
+export interface SubagentSessionStateMessage {
+  readonly type: 'subagent_session_state';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly sessionId: UUID;
+  /** The delegating parent, omitted when it is hidden from this device or the delegation ended. */
+  readonly parentSessionId?: UUID | undefined;
+  /** The worker's `human_active` latch; omitted once the delegation ended. */
+  readonly humanActive?: boolean | undefined;
+}
+
+/** What `subagent_control_request` asks of a delegated worker (M2). */
+export const SUBAGENT_CONTROL_ACTIONS = ['take_over', 'hand_back'] as const;
+export type SubagentControlAction = (typeof SUBAGENT_CONTROL_ACTIONS)[number];
+
+/**
+ * Take over a delegated worker (set its `human_active` latch, so its parent cannot message it) or
+ * hand it back (M2). Honored only from an owner-authorized device on a signed direct connection
+ * attached to that live worker; anything else is refused. The `ack` receipt settles nothing.
+ */
+export interface SubagentControlRequestMessage {
+  readonly type: 'subagent_control_request';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly sessionId: UUID;
+  readonly action: SubagentControlAction;
+}
+
+export const SUBAGENT_CONTROL_OUTCOMES = ['applied', 'refused', 'uncertain'] as const;
+export type SubagentControlOutcome = (typeof SUBAGENT_CONTROL_OUTCOMES)[number];
+
+/**
+ * The outcome of one `subagent_control_request`, sent only to the connection that asked (M2).
+ * `uncertain` means the effect may or may not have happened: a client reads the state again and
+ * never retries on its own. `humanActive` is the latch after an applied action.
+ */
+export interface SubagentControlResultMessage {
+  readonly type: 'subagent_control_result';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly sessionId: UUID;
+  readonly requestId: UUID;
+  readonly outcome: SubagentControlOutcome;
+  readonly humanActive?: boolean | undefined;
+}
+
+export const SUBAGENT_ATTENTION_REASONS = ['completed', 'permission'] as const;
+export type SubagentAttentionReason = (typeof SUBAGENT_ATTENTION_REASONS)[number];
+
+/**
+ * One of a parent's delegated workers needs a look (M2): it finished a turn, or it asks a
+ * permission, which is answered on the worker itself. Sent by the parent's daemon to its opted-in
+ * connections; an in-app indication only, never a push, chat, or answer. `eventId` is stable, so
+ * a client shows a repeat once.
+ */
+export interface SubagentAttentionMessage {
+  readonly type: 'subagent_attention';
+  readonly id: UUID;
+  readonly timestamp: Timestamp;
+  readonly parentSessionId: UUID;
+  readonly sessionId: UUID;
+  readonly eventId: string;
+  readonly reason: SubagentAttentionReason;
 }
 
 /** Edit an existing message */
@@ -1494,6 +1597,12 @@ export interface TranscriptContentMessage {
   readonly isUpdate: boolean;
   /** Raw content blocks from the transcript entry (Text, ToolUse, ToolResult) */
   readonly contentBlocks?: readonly TranscriptContentBlock[];
+  /**
+   * Who submitted a `user` entry (M2): `agent` for input the delegating parent sent through the
+   * worker's inbox, `human` for a person's. Absent for unknown or historical provenance; `role`
+   * and the nested `message.sender` keep their meaning.
+   */
+  readonly sender?: 'agent' | 'human' | undefined;
 }
 
 /** A content block from the Claude Code transcript */
@@ -1804,7 +1913,12 @@ export interface DetachSessionMessage {
   readonly sessionId: UUID;
 }
 
-/** Acknowledgment that detach was processed; sent before the server closes the connection */
+/**
+ * Acknowledgment that a detach was processed. The daemon sends it to the requester and, for a
+ * successful detach, to every other client that was attached to the session (no request id ties
+ * it to a request; M2, RV-M2-r2 #4). It does not close the connection: a client that gets a
+ * successful one for its attached session treats that attachment as ended.
+ */
 export interface DetachSessionAckMessage {
   readonly type: 'detach_session_ack';
   readonly id: UUID;
@@ -2289,6 +2403,11 @@ function decodeProfileUsage(value: ProfileUsageMessage): ProfileUsageMessage | n
 
 const VALID_TYPES: ReadonlySet<string> = new Set(Object.keys(MESSAGE_DIRECTION));
 
+/** A non-empty identifier of at most 128 characters (session, request and event ids, M2). */
+function isWireId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128;
+}
+
 /**
  * Type guard to check if parsed JSON is a valid protocol message.
  *
@@ -2350,6 +2469,50 @@ export function isValidMessage(value: unknown): value is ProtocolMessage {
     }
     return true;
   }
+
+  if (obj['type'] === 'subagent_session_state') {
+    if (!isWireId(obj['sessionId'])) return false;
+    if (obj['parentSessionId'] !== undefined && !isWireId(obj['parentSessionId'])) return false;
+    if (obj['humanActive'] !== undefined && typeof obj['humanActive'] !== 'boolean') return false;
+    return true;
+  }
+
+  if (obj['type'] === 'subagent_control_request') {
+    return (
+      isWireId(obj['sessionId']) &&
+      typeof obj['action'] === 'string' &&
+      (SUBAGENT_CONTROL_ACTIONS as readonly string[]).includes(obj['action'])
+    );
+  }
+
+  if (obj['type'] === 'subagent_control_result') {
+    if (!isWireId(obj['sessionId']) || !isWireId(obj['requestId'])) return false;
+    if (
+      typeof obj['outcome'] !== 'string' ||
+      !(SUBAGENT_CONTROL_OUTCOMES as readonly string[]).includes(obj['outcome'])
+    )
+      return false;
+    if (obj['humanActive'] !== undefined && typeof obj['humanActive'] !== 'boolean') return false;
+    return true;
+  }
+
+  if (obj['type'] === 'subagent_attention') {
+    return (
+      isWireId(obj['parentSessionId']) &&
+      isWireId(obj['sessionId']) &&
+      isWireId(obj['eventId']) &&
+      typeof obj['reason'] === 'string' &&
+      (SUBAGENT_ATTENTION_REASONS as readonly string[]).includes(obj['reason'])
+    );
+  }
+
+  if (
+    obj['type'] === 'transcript_content' &&
+    obj['sender'] !== undefined &&
+    obj['sender'] !== 'agent' &&
+    obj['sender'] !== 'human'
+  )
+    return false;
 
   if (obj['type'] === 'compact_result') {
     if (typeof obj['requestId'] !== 'string' || obj['requestId'].length === 0) return false;
@@ -2466,6 +2629,12 @@ export interface CreateHelloAckOptions {
    * protocol version needs no option: every ack is stamped with `PROTOCOL_VERSION`.
    */
   capabilities?: readonly string[] | undefined;
+  /** Whether the ack's session has a chat writer (#1881 P2); omitted when unknown. */
+  acceptsTypedChat?: boolean | undefined;
+  /** The ack's session's visible delegating parent (M2); omitted when none or hidden. */
+  parentSessionId?: UUID | undefined;
+  /** The ack's session's `human_active` latch while it is a delegated worker (M2). */
+  humanActive?: boolean | undefined;
   /**
    * The harness this daemon hosts, for an ack with no `binding` (the brief window before its session
    * exists). Ignored when a binding is given, which names the harness itself. A hub hosts none and
@@ -2512,6 +2681,12 @@ export function createHelloAck(
     ...(attachState !== undefined && { attachState }),
     ...(daemonVersion !== undefined && { daemonVersion }),
     ...(harnesses !== undefined && { harnesses }),
+    ...(sessionId !== null &&
+      options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
+    ...(sessionId !== null &&
+      options.parentSessionId !== undefined && { parentSessionId: options.parentSessionId }),
+    ...(sessionId !== null &&
+      options.humanActive !== undefined && { humanActive: options.humanActive }),
     capabilities: capabilities ?? [],
     ...(machine !== undefined && { machine }),
     ...(options.profile !== undefined && { profile: options.profile }),
@@ -2587,7 +2762,8 @@ export function createAck(ack: Acknowledgment): AckMessage {
 }
 
 /**
- * Create the `user_input_result` that tells a sender Claude accepted its chat message (#1818).
+ * Create the `user_input_result` that tells a sender its agent accepted its chat message (#1818),
+ * or, for an `agy` ACP session, that the outcome was lost (`uncertain`).
  */
 export function createUserInputResult(
   sessionId: UUID,
@@ -2642,6 +2818,74 @@ export function createCompactResult(
     ...(options.code !== undefined && { code: options.code }),
     ...(options.reason !== undefined && { reason: options.reason }),
     ...(options.summary !== undefined && { summary: options.summary }),
+  };
+}
+
+/** Create a `subagent_session_state` (M2); both fields omitted clears the delegation state. */
+export function createSubagentSessionState(
+  sessionId: UUID,
+  state: {
+    readonly parentSessionId?: UUID | undefined;
+    readonly humanActive?: boolean | undefined;
+  },
+): SubagentSessionStateMessage {
+  return {
+    type: 'subagent_session_state',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    ...(state.parentSessionId !== undefined && { parentSessionId: state.parentSessionId }),
+    ...(state.humanActive !== undefined && { humanActive: state.humanActive }),
+  };
+}
+
+/** Create a `subagent_control_request` for a delegated worker (M2). */
+export function createSubagentControlRequest(
+  sessionId: UUID,
+  action: SubagentControlAction,
+): SubagentControlRequestMessage {
+  return {
+    type: 'subagent_control_request',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    action,
+  };
+}
+
+/** Create a `subagent_control_result` for the requesting connection (M2). */
+export function createSubagentControlResult(
+  requestId: UUID,
+  sessionId: UUID,
+  outcome: SubagentControlOutcome,
+  humanActive?: boolean,
+): SubagentControlResultMessage {
+  return {
+    type: 'subagent_control_result',
+    id: generateId(),
+    timestamp: now(),
+    sessionId,
+    requestId,
+    outcome,
+    ...(humanActive !== undefined && { humanActive }),
+  };
+}
+
+/** Create a `subagent_attention` for a parent's opted-in connections (M2). */
+export function createSubagentAttention(
+  parentSessionId: UUID,
+  sessionId: UUID,
+  eventId: string,
+  reason: SubagentAttentionReason,
+): SubagentAttentionMessage {
+  return {
+    type: 'subagent_attention',
+    id: generateId(),
+    timestamp: now(),
+    parentSessionId,
+    sessionId,
+    eventId,
+    reason,
   };
 }
 
@@ -3161,6 +3405,8 @@ export function createTranscriptContent(
     hadThinking?: boolean;
     usage?: TranscriptUsage;
     contentBlocks?: readonly TranscriptContentBlock[];
+    /** Who submitted a `user` entry (M2); omitted when unknown. */
+    sender?: 'agent' | 'human';
   },
 ): TranscriptContentMessage {
   return {
@@ -3179,6 +3425,7 @@ export function createTranscriptContent(
     ...(options?.usage != null && { usage: options.usage }),
     ...(options?.contentBlocks != null &&
       options.contentBlocks.length > 0 && { contentBlocks: options.contentBlocks }),
+    ...(options?.sender !== undefined && { sender: options.sender }),
   };
 }
 

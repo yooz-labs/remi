@@ -5,6 +5,7 @@
  */
 
 import { ChatView } from '@/components/chat';
+import { chatReconnectAvailable, chatUnavailableReason } from '@/components/chat/ChatView';
 import { AppLayout } from '@/components/layout';
 import { ConnectModal, NewSessionModal, SessionList } from '@/components/session';
 import { SettingsPanel } from '@/components/settings';
@@ -24,6 +25,17 @@ import {
 } from '@/lib/native-push-registration';
 import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
 import { chatSubmissionLabel } from '@/lib/structured-chat';
+import {
+  acpPendingFields,
+  applyAcpResult,
+  awaitingAcpSettlement,
+  connectionListsAcceptance,
+  noReceiptFor,
+  receiptFor,
+  refusalFor,
+  sendsAsAcpChat,
+  settleLostAcpSends,
+} from '@/lib/acp-chat';
 import type { RelayAnswerStatus } from '@/lib/relay-requests';
 import { getIdentityRevision, hasIdentity, isIdentityEncrypted, loadIdentity, unlockStoredIdentity } from '@/lib/identity-client';
 import {
@@ -34,14 +46,12 @@ import {
   sweepTimeouts,
   trackSend,
 } from '@/lib/message-ack-tracker';
-import { deduplicateMessage, replaceTranscriptMessage } from '@/lib/message-dedup';
-import { cleanPreviewText, stripProtocolTags } from '@/lib/message-filter';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { clearNativeRoute, setNativeRoute, syncNativeIdentity } from '@/lib/native-bridge';
 import { syncNativeStatusBarTheme } from '@/lib/native-theme';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
-import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
+import { markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
 import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
 import { ProfileUsageState, routeNotificationTap, usageConnectionLabel } from '@/lib/profile-usage';
 import { ProfileStatusState, shouldTrackProfileStatusHello } from '@/lib/profile-status';
@@ -74,7 +84,23 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
-import { dedupSessions } from '@/lib/session-dedup';
+import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '@/lib/session-list-state';
+import {
+  SUBAGENT_CONTROL_TIMEOUT_MS,
+  SubagentBoard,
+  type SubagentControlSettlement,
+  applySubagentSessionState,
+  delegationBadge,
+  sessionListBoard,
+  setWorkerHumanActive,
+  subagentControlView,
+} from '@/lib/subagent-board';
+import {
+  applyTranscriptContent,
+  transcriptAttribution,
+  transcriptHasContent,
+  updateSessionActivity,
+} from '@/lib/transcript-messages';
 import { sendNewSessionRequest } from '@/lib/profile-requests';
 import {
   EMPTY_PROFILE_SHARING_SOURCES,
@@ -96,7 +122,6 @@ import type {
   AppSettings,
   ConnectionId,
   ConnectionState,
-  UIBullet,
   UIMessage,
   UIQuestion,
   UISession,
@@ -108,7 +133,9 @@ import { NativeIdentityPanel } from '@/components/settings/NativeIdentityPanel';
 import { currentNativeIdentity, inspectNativeIdentity, unlockNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
 import {
   type HarnessId,
+  type SubagentControlAction,
   assertNever,
+  createSubagentControlRequest,
   hubSupport,
   isHarnessId,
   isValidMessage,
@@ -126,7 +153,7 @@ import {
   createUnregisterDeviceToken,
   generateId,
 } from '@remi/shared/protocol.ts';
-import type { Bullet, DiscoverableSession, UUID } from '@remi/shared/types.ts';
+import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 
 const LOCALSTORAGE_CONNECTIONS_KEY = 'remi-connections';
@@ -152,6 +179,8 @@ const RESYNC_FLUSH_DEBOUNCE_MS = 1500;
 // transcript_load_complete) re-arms RESYNC_FLUSH_DEBOUNCE_MS forever and the
 // failed bubble + Retry stay invisible for the whole turn (#687 review).
 const RESYNC_MAX_STASH_AGE_MS = 10000;
+// How long a delegated worker's notice (refused, unknown, lost) stays on its tile (M2).
+const SUBAGENT_NOTICE_MS = 8000;
 
 /**
  * Narrow an unknown JSON value to a non-empty string. Used at the
@@ -239,59 +268,6 @@ function loadSettings(): AppSettings {
 function applyTheme(theme: AppSettings['theme']) {
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme, prefersDark));
-}
-
-/** Convert shared Bullet[] to UIBullet[] */
-function toBullets(bullets: readonly Bullet[]): UIBullet[] {
-  return bullets.map((b) => ({
-    bulletId: b.bulletId,
-    type: b.type,
-    content: b.content,
-    originalNumber: b.originalNumber,
-    startLine: b.startLine,
-    endLine: b.endLine,
-    hasCodeBlock: b.hasCodeBlock,
-    isTruncated: b.isTruncated,
-    fullLength: b.fullLength,
-  }));
-}
-
-/** Map DiscoverableSession status to UISession agent status */
-function mapSessionStatus(status: string): 'executing' | 'idle' {
-  return status === 'active' ? 'executing' : 'idle';
-}
-
-/** Update a session's last-active time and bump unread if not active.
- *  Does NOT clear questionPending - that's only cleared when the question is answered. */
-function updateSessionActivity(
-  sessions: UISession[],
-  sessionId: UUID,
-  activeId: UUID | null,
-  preview?: string,
-): UISession[] {
-  return sessions.map((s) =>
-    s.id === sessionId
-      ? {
-          ...s,
-          lastActiveAt: new Date().toISOString(),
-          unreadCount: s.id === activeId ? s.unreadCount : s.unreadCount + 1,
-          preview: preview?.slice(0, 80) || s.preview,
-        }
-      : s,
-  );
-}
-
-/** Append " (2)", " (3)", etc. to sessions that share the same display name.
- *  The input array should already be sorted in priority order; the first session
- *  with a given name keeps the bare name, subsequent ones are numbered. */
-function disambiguateSessions(sessions: UISession[]): UISession[] {
-  const counts = new Map<string, number>();
-  return sessions.map((s) => {
-    const base = s.name;
-    const n = (counts.get(base) ?? 0) + 1;
-    counts.set(base, n);
-    return n === 1 ? s : { ...s, name: `${base} (${n})` };
-  });
 }
 
 function App() {
@@ -388,6 +364,8 @@ function App() {
   // updated every send/ack/tick and read by an interval, none of which
   // should trigger a re-render on their own.
   const pendingSendsRef = useRef<PendingSendMap>(EMPTY_PENDING_SENDS);
+  /** The socket each ACP send went out on (A3b); its result can arrive only there. */
+  const acpSentOnRef = useRef(new Map<string, object | null | undefined>());
   // Fallback timer so the new-session sheet leaves its loading state even if the
   // daemon never answers session_history_request (#638 review).
   const historyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -457,6 +435,57 @@ function App() {
     return () => mq.removeEventListener('change', handleChange);
   }, [settings.theme]);
 
+  // Board delegated workers (M2, lib/subagent-board): take-over requests in flight, their
+  // client deadlines, the short notice a worker shows after a failure, and parents' attention.
+  const subagentBoardRef = useRef(new SubagentBoard());
+  const [, setSubagentBoardRevision] = useState(0);
+  const subagentTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const subagentNoticeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const subagentBoardChanged = useCallback(() => {
+    setSubagentBoardRevision(subagentBoardRef.current.revision);
+  }, []);
+  useEffect(() => {
+    const timers = subagentTimersRef.current;
+    const noticeTimers = subagentNoticeTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      for (const timer of noticeTimers.values()) clearTimeout(timer);
+      noticeTimers.clear();
+    };
+  }, []);
+  /** Act on a settled take-over: apply the latch, or read the worker again (never retry). */
+  const settleSubagentControl = useCallback(
+    (settlement: SubagentControlSettlement) => {
+      const board = subagentBoardRef.current;
+      if (settlement.kind === 'ignore') return;
+      if (settlement.kind === 'applied' && settlement.humanActive !== null) {
+        const humanActive = settlement.humanActive;
+        setSessions((prev) => setWorkerHumanActive(prev, settlement.sessionId, humanActive));
+      }
+      if (settlement.kind === 'reread') {
+        requestSessionListRef.current?.(settlement.connectionId, true);
+      }
+      const sessionId = settlement.sessionId;
+      if (board.notice(sessionId) !== null) {
+        const timers = subagentNoticeTimersRef.current;
+        const previous = timers.get(sessionId);
+        if (previous) clearTimeout(previous);
+        timers.set(
+          sessionId,
+          setTimeout(() => {
+            timers.delete(sessionId);
+            board.dismissNotice(sessionId);
+            subagentBoardChanged();
+          }, SUBAGENT_NOTICE_MS),
+        );
+      }
+      subagentBoardChanged();
+    },
+    [subagentBoardChanged],
+  );
+  const settleSubagentControlRef = useRef(settleSubagentControl);
+  settleSubagentControlRef.current = settleSubagentControl;
   // Multi-daemon message handler. Empty deps intentional: state via functional updaters and refs.
   // `inReplay` (#798, mirrors the terminal client's #753 fix) is true only for
   // messages recursively dispatched from the `replay_batch` case below; every
@@ -677,60 +706,17 @@ function App() {
         if (bindingRotated(prevClaudeSessionId, ackClaudeSessionId)) {
           clearSessionForRebind(sessionId);
         }
-        setSessions((prev) => {
-          // On reconnect, remove stale sessions from this connection that have a different
-          // session ID (the daemon may have assigned a new session). Keep sessions from
-          // other connections and sessions matching the new ID untouched.
-          const cleaned = prev.filter(
-            (s) => relayConnection || s.connectionId !== connectionId || s.id === sessionId,
-          );
-
-          const exists = cleaned.some((s) => s.id === sessionId);
-          if (exists) {
-            return cleaned.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    connectionStatus: 'connected',
-                    connectionId,
-                    ...(ackClaudeSessionId !== undefined && { claudeSessionId: ackClaudeSessionId }),
-                    ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
-                    ...(message.harness !== undefined && { harness: message.harness }),
-                    ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
-                    profile: message.profile,
-                    profileDisplay,
-                    // #662/#663: refresh on EVERY hello_ack, not just the
-                    // first -- this also fires when a queued connection is
-                    // promoted (fresh hello_ack with attachState: 'attached'),
-                    // which is how the read-only banner clears.
-                    ...(message.attachState !== undefined && { attachState: message.attachState }),
-                  }
-                : s,
-            );
-          }
-          if (message.isResume) return cleaned;
-          return [
-            ...cleaned,
-            {
-              id: sessionId,
-              name: 'Claude Code Session',
-              createdAt: new Date().toISOString(),
-              lastActiveAt: new Date().toISOString(),
-              status: 'idle',
-              connectionStatus: 'connected',
-              connectionId,
-              unreadCount: 0,
-              preview: 'Connected',
-              ...(ackClaudeSessionId !== undefined && { claudeSessionId: ackClaudeSessionId }),
-              ...(ackTranscriptPath !== undefined && { transcriptPath: ackTranscriptPath }),
-              ...(message.harness !== undefined && { harness: message.harness }),
-                    ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
-              profile: message.profile,
-              profileDisplay,
-              ...(message.attachState !== undefined && { attachState: message.attachState }),
-            } satisfies UISession,
-          ];
-        });
+        setSessions((prev) =>
+          applyHelloAckSession(prev, {
+            connectionId,
+            sessionId,
+            relayConnection,
+            claudeSessionId: ackClaudeSessionId,
+            transcriptPath: ackTranscriptPath,
+            profileDisplay,
+            message,
+          }),
+        );
         localStorage.setItem(LOCALSTORAGE_SESSION_KEY, sessionId);
 
         // Pin sessionId -> daemon URL so cold-start push answers route to the
@@ -785,97 +771,18 @@ function App() {
       }
 
       case 'transcript_content': {
-        const { sessionId, entryUuid, role, content, isUpdate } = message;
-        const structuredMsg = message.message;
-
-        // Skip empty messages and strip protocol tags from user messages
-        const rawContent = structuredMsg.content || content;
-        if (!rawContent || !rawContent.trim()) break;
-        if (!isUpdate && role === 'user') {
-          const stripped = stripProtocolTags(rawContent);
-          if (!stripped) break;
-        }
-
-        const uiBullets = toBullets(structuredMsg.bullets);
-
-        setMessages((prev) => {
-          // Dedup by entryUuid
-          if (isUpdate) {
-            const idx = prev.findIndex((m) => m.entryUuid === entryUuid);
-            if (idx >= 0) {
-              return prev.map((m, i) =>
-                i === idx
-                  ? {
-                      ...m,
-                      content:
-                        role === 'user'
-                          ? stripProtocolTags(structuredMsg.content)
-                          : structuredMsg.content,
-                      isEditing: structuredMsg.isEditing,
-                      tool: structuredMsg.tool,
-                      bullets: uiBullets,
-                      firstBulletId: structuredMsg.firstBulletId,
-                      lastBulletId: structuredMsg.lastBulletId,
-                    }
-                  : m,
-              );
-            }
-          }
-
-          // Check if already exists (dedup on reconnect/replay)
-          if (prev.some((m) => m.entryUuid === entryUuid)) {
-            return prev;
-          }
-
-          const newSender = role === 'user' ? 'user' : 'agent';
-          const rawContent = structuredMsg.content || content;
-          // Strip protocol/XML tags from user messages (e.g. <local-command-stdout>)
-          const resolvedContent = newSender === 'user' ? stripProtocolTags(rawContent) : rawContent;
-
-          // Cross-type dedup via extracted pure function
-          const dedup = deduplicateMessage(prev, {
-            sessionId,
-            sender: newSender,
-            content: resolvedContent,
-            entryUuid,
-            source: 'transcript',
-          });
-
-          if (dedup.action === 'skip') {
-            return prev;
-          }
-
-          // Add new message
-          const uiMessage: UIMessage = {
-            id: structuredMsg.id,
-            sessionId,
-            connectionId,
-            sender: newSender,
-            content: resolvedContent,
-            timestamp: structuredMsg.createdAt || message.timestamp,
-            state: newSender === 'user' ? 'read' : 'delivered',
-            isEditing: structuredMsg.isEditing,
-            tool: structuredMsg.tool,
-            entryUuid,
-            source: 'transcript',
-            bullets: uiBullets.length > 0 ? uiBullets : undefined,
-            firstBulletId: structuredMsg.firstBulletId,
-            lastBulletId: structuredMsg.lastBulletId,
-            contentBlocks: message.contentBlocks,
-          };
-
-          if (dedup.action === 'replace') {
-            // Replace the optimistic/PTY duplicate with the transcript version,
-            // preserving the original id as React key to prevent remount flicker
-            const replaced = replaceTranscriptMessage(prev[dedup.replaceIndex], uiMessage);
-            return prev.map((m, i) => (i === dedup.replaceIndex ? replaced : m));
-          }
-
-          return [...prev, uiMessage];
-        });
-
+        const { sessionId } = message;
+        // The message list and the tile preview share one attribution (M2, lib/transcript-messages).
+        if (!transcriptHasContent(message)) break;
+        setMessages((prev) => applyTranscriptContent(prev, message, connectionId));
         setSessions((prev) =>
-          updateSessionActivity(prev, sessionId, activeSessionIdRef.current, structuredMsg.content),
+          updateSessionActivity(
+            prev,
+            sessionId,
+            activeSessionIdRef.current,
+            message.message.content,
+            transcriptAttribution(message),
+          ),
         );
         // A resync wipe is stashing survivors for this session (#687): each
         // arrival re-arms the debounce so the flush waits for the reload
@@ -1134,72 +1041,12 @@ function App() {
         const sessionProfilesEnabled = profileCapabilitiesRef.current.get(connectionId) ?? false;
         const profileDisplay = deriveProfileDisplay(sessionProfilesEnabled, profileSources);
         // Map, filter, and sort DiscoverableSession[] to UISession[]
-        const discovered: UISession[] = message.sessions
-          .filter((ds: DiscoverableSession) => {
-            // Always keep daemon-sourced sessions (our connection's sessions)
-            if (ds.source === 'daemon') return true;
-            // Filter out empty transcript sessions with no content
-            if (!ds.canAttach && (!ds.messageCount || ds.messageCount === 0) && !ds.lastMessage) {
-              return false;
-            }
-            return true;
-          })
-          .map((ds: DiscoverableSession) => {
-            // Clean preview text (strip XML/protocol tags)
-            const rawPreview = ds.lastMessage || '';
-            const cleanedPreview = cleanPreviewText(rawPreview);
-            // Only show resume for dead sessions (completed/orphaned), never for idle/active
-            const isDead = ds.status !== 'active' && ds.status !== 'idle';
-            const showResume = isDead && !ds.canAttach && ds.canResume;
-            // Sessions from the directly connected daemon (source 'daemon') are
-            // interactable. mDNS-discovered sessions (source 'transcript') are
-            // read-only until we separately connect to their daemon.
-            const isActiveSession = ds.sessionId === activeSessionIdRef.current;
-            const isAttachedViaHelloAck = ds.sessionId === helloAckSessionId;
-            const isDaemonSession = ds.source === 'daemon';
-            const isInteractable = isActiveSession || isAttachedViaHelloAck || isDaemonSession;
-            return {
-              id: ds.sessionId as UUID,
-              name: ds.name || ds.projectPath.split('/').pop() || 'Session',
-              connectionId,
-              createdAt: ds.lastActivity,
-              lastActiveAt: ds.lastActivity,
-              status: mapSessionStatus(ds.status),
-              connectionStatus: isInteractable ? ('connected' as const) : ('disconnected' as const),
-              unreadCount: 0,
-              cwd: ds.projectPath,
-              preview: cleanedPreview.slice(0, 100),
-              source: ds.source,
-              canResume: showResume,
-              profile: ds.profile,
-              profileDisplay,
-              ...(ds.claudeSessionId !== undefined && { claudeSessionId: ds.claudeSessionId }),
-              ...(ds.transcriptPath !== undefined && { transcriptPath: ds.transcriptPath }),
-              ...(ds.harness !== undefined && { harness: ds.harness }),
-              ...(ds.harnessSessionId !== undefined && { harnessSessionId: ds.harnessSessionId }),
-            };
-          })
-          // Dedup: same session ID from daemon + transcript → keep daemon version.
-          // Different session IDs in the same cwd are kept (parallel/sequential sessions).
-          .reduce<UISession[]>((acc, s) => {
-            const existingIdx = acc.findIndex((other) => other.id === s.id);
-            if (existingIdx === -1) {
-              acc.push(s);
-              return acc;
-            }
-            const existing = acc[existingIdx];
-            if (s.source === 'daemon' && existing.source !== 'daemon') {
-              acc[existingIdx] = s;
-            }
-            return acc;
-          }, [])
-          // Sort: connected first, then by last activity (most recent first)
-          .sort((a, b) => {
-            const aLive = a.connectionStatus === 'connected' ? 0 : 1;
-            const bLive = b.connectionStatus === 'connected' ? 0 : 1;
-            if (aLive !== bLive) return aLive - bLive;
-            return new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime();
-          });
+        const discovered = discoveredSessions(message.sessions, {
+          connectionId,
+          activeSessionId: activeSessionIdRef.current,
+          helloAckSessionId,
+          profileDisplay,
+        });
 
         // Phantom eviction (#577 Fix A): drop long-dead sessions this daemon no
         // longer knows, which is what stops the recurring NOT_FOUND retry loop
@@ -1247,48 +1094,10 @@ function App() {
           console.warn('[App] Evicted stale phantom sessions (#577):', evictedIds);
         }
 
-        // Multi-daemon merge: keep sessions from other connections, preserve attached session
-        // for this connection if not in discovered list, add all newly discovered sessions,
-        // sort live-first then by recency.
-        setSessions((prev) => {
-          const live = prev.filter((s) => !evictedSet.has(s.id));
-          const otherConnSessions = live.filter((s) => s.connectionId !== connectionId);
-          // Keep the attached session for this connection (from hello_ack)
-          const attachedSession = live.find(
-            (s) => s.connectionId === connectionId && s.connectionStatus === 'connected',
-          );
-          const discoveredIds = new Set(discovered.map((s) => s.id));
-          // Start with sessions from other connections
-          const result = [...otherConnSessions];
-          // Add attached session if not already in discovered list
-          if (attachedSession && !discoveredIds.has(attachedSession.id)) {
-            result.push(attachedSession);
-          }
-          result.push(...discovered.map(session => {
-            const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
-            return previous?.attachState ? { ...session, attachState: previous.attachState } : session;
-          }));
-          // Ensure the hello_ack session is always marked connected
-          if (helloAckSessionId) {
-            for (let i = 0; i < result.length; i++) {
-              if (
-                result[i].id === helloAckSessionId &&
-                result[i].connectionStatus !== 'connected'
-              ) {
-                result[i] = { ...result[i], connectionStatus: 'connected', source: 'daemon' };
-              }
-            }
-          }
-          const deduped = dedupSessions(result);
-          // Sort: live first, then by last activity
-          const sorted = deduped.sort((a, b) => {
-            const aLive = a.connectionStatus === 'connected' ? 0 : 1;
-            const bLive = b.connectionStatus === 'connected' ? 0 : 1;
-            if (aLive !== bLive) return aLive - bLive;
-            return new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime();
-          });
-          return disambiguateSessions(sorted);
-        });
+        // Multi-daemon merge (lib/session-list-state).
+        setSessions((prev) =>
+          mergeSessionList(prev, { connectionId, discovered, evicted: evictedSet, helloAckSessionId }),
+        );
 
         // Auto-connect to other daemon ports on the same machine.
         // Use setTimeout to run after this handler completes (avoids stale refs).
@@ -1717,7 +1526,7 @@ function App() {
           pendingSendsRef.current = rejectSend(pendingSendsRef.current, refusedMessageId);
           setMessages((prev) => prev.map((m) =>
             m.id === refusedMessageId && m.sender === 'user' && m.connectionId === connectionId
-              ? { ...m, state: 'failed' as const } : m,
+              ? refusalFor(m, errorText) : m,
           ));
         }
         // NOT_ACTIVE_CONNECTION (#662/#663): this connection is read-only --
@@ -1937,10 +1746,14 @@ function App() {
         const { pending, matched } = acknowledgeSend(pendingSendsRef.current, message.ack.messageId);
         pendingSendsRef.current = pending;
         if (matched) {
+          // An ACP send's ack is receipt only; it stays pending for its user_input_result.
+          const acceptanceListed = connectionListsAcceptance(
+            connectionsRef.current.find((c) => c.connectionId === connectionId),
+          );
           setMessages((prev) =>
             prev.map((m) =>
               m.id === message.ack.messageId && m.sender === 'user'
-                ? markInputReceipt(m)
+                ? receiptFor(m, acceptanceListed)
                 : m,
             ),
           );
@@ -2050,18 +1863,53 @@ function App() {
       case 'relay_device_revoke_response':
         break;
 
-      // #1818: a Claude session's confirmation that it submitted a sent chat message. The web
-      // bubble has no "agent acceptance unconfirmed" state to clear (its states are sent,
-      // delivered on the daemon's ack, and failed on a refusal), so there is nothing to update;
-      // the native apps consume it. The web client does not require the `chat_acceptance`
-      // capability.
+      // #1818 / A3b: a session's report on a sent chat message. An Antigravity ACP send stays
+      // pending until this arrives on its own connection (lib/acp-chat.ts): `accepted` reads
+      // delivered, `uncertain` (agy's outcome was lost) reads "Delivery unknown". A Claude
+      // bubble still reads delivered on the daemon's receipt ack, so a Claude result matches no
+      // pending ACP send and changes nothing.
       case 'user_input_result':
+        setMessages((prev) => applyAcpResult(prev, message, connectionId));
         break;
 
       // #1751: session compaction wire messages (UI sheet ships separately in A4).
       case 'compact_request':
       case 'compact_result':
         break;
+
+      // M2: a delegated worker's parent and latch changed, or its delegation ended (both fields
+      // absent). A take-over result that was in flight is now older than this state.
+      case 'subagent_session_state': {
+        subagentBoardRef.current.noteState(message.sessionId);
+        setSessions((prev) => applySubagentSessionState(prev, message));
+        break;
+      }
+
+      // Client to daemon only.
+      case 'subagent_control_request':
+        break;
+
+      // M2: the outcome of this client's take-over or hand-back, on the socket that asked.
+      case 'subagent_control_result': {
+        const timer = subagentTimersRef.current.get(message.requestId);
+        const settlement = subagentBoardRef.current.result(message, connectionId);
+        if (settlement.kind !== 'ignore' && timer) {
+          clearTimeout(timer);
+          subagentTimersRef.current.delete(message.requestId);
+        }
+        settleSubagentControlRef.current(settlement);
+        break;
+      }
+
+      // M2: a worker of a parent this client shows finished a turn or asks a permission. In-app
+      // only; a repeated eventId shows once.
+      case 'subagent_attention': {
+        const parentShown = sessionsRef.current.some(
+          (s) => s.id === message.parentSessionId && !s.isSubagent,
+        );
+        if (subagentBoardRef.current.attend(message, parentShown)) subagentBoardChanged();
+        break;
+      }
 
       // Keep-alive, both directions. lib/websocket-client.ts's own
       // `handleMessage` already auto-replies pong to an inbound ping before
@@ -2305,6 +2153,57 @@ function App() {
   requestSessionListRef.current = requestSessionList;
   requestTranscriptLoadRef.current = requestTranscriptLoad;
   connectionsRef.current = connections;
+
+  // M2: a take-over whose socket closed or was replaced (a genuine reconnect, not another
+  // hello_ack on the same socket) is settled as lost: a fresh read when it is back, no retry.
+  useEffect(() => {
+    for (const settlement of subagentBoardRef.current.reconcileSockets(connections)) {
+      settleSubagentControlRef.current(settlement);
+    }
+  }, [connections]);
+
+  // A3b: an ACP send whose socket closed or was replaced can no longer hear its result.
+  useEffect(() => {
+    setMessages((prev) => settleLostAcpSends(prev, connections, acpSentOnRef.current));
+    // Forget the socket of every send that has settled or left the list.
+    const sentOn = acpSentOnRef.current;
+    for (const id of sentOn.keys()) {
+      if (!messagesRef.current.some((m) => m.id === id && awaitingAcpSettlement(m))) sentOn.delete(id);
+    }
+  }, [connections]);
+
+  // M2: opening a parent or one of its workers clears the parent's attention indication.
+  useEffect(() => {
+    if (activeSessionId === null) return;
+    subagentBoardRef.current.opened(activeSessionId);
+    subagentBoardChanged();
+  }, [activeSessionId, subagentBoardChanged]);
+
+  /** Send Take over / Hand back on the connection attached to the worker; one at a time. */
+  const handleSubagentControl = useCallback(
+    (session: UISession, action: SubagentControlAction) => {
+      const board = subagentBoardRef.current;
+      const view = subagentControlView(session, connectionsRef.current, board.isPending(session.id));
+      if (view.kind !== 'ready' || view.pending || view.action !== action) return;
+      const request = createSubagentControlRequest(session.id, action);
+      if (!cmSendMessage(view.connectionId, request)) {
+        board.unsent(session.id);
+        subagentBoardChanged();
+        return;
+      }
+      if (!board.begin(request.id, session.id, view.connectionId, action, view.socket)) return;
+      subagentTimersRef.current.set(
+        request.id,
+        setTimeout(() => {
+          subagentTimersRef.current.delete(request.id);
+          settleSubagentControlRef.current(subagentBoardRef.current.timeout(request.id));
+        }, SUBAGENT_CONTROL_TIMEOUT_MS),
+      );
+      subagentBoardChanged();
+    },
+    [cmSendMessage, subagentBoardChanged],
+  );
+  const boardView = sessionListBoard(subagentBoardRef.current, connections, handleSubagentControl);
 
   // Derived connection status
   const hasAnyConnected = connections.some((c) => c.status === 'connected');
@@ -3149,6 +3048,14 @@ function App() {
       // lets an inbound ack find its bubble. Also what a retry reuses so
       // the daemon's MessageIdTracker dedups it.
 
+      // A3b: an ACP send is pending until its own result, refusal or lost socket settles it.
+      const acp = sendsAsAcpChat(sessionsRef.current.find((s) => s.id === activeSessionId));
+      if (acp) {
+        acpSentOnRef.current.set(
+          messageId,
+          connectionsRef.current.find((c) => c.connectionId === connId)?.socket,
+        );
+      }
       const newMessage: UIMessage = {
         id: messageId,
         sessionId: activeSessionId,
@@ -3159,6 +3066,7 @@ function App() {
         state: 'sending',
         isEditing: false,
         source: 'optimistic',
+        ...(acp && acpPendingFields()),
       };
 
       setMessages((prev) => [...prev, newMessage]);
@@ -3180,6 +3088,9 @@ function App() {
           content: wireContent,
           claudeSessionId: activeBinding,
           sentAt: Date.now(),
+          // A3b: an ACP send is never resent, even on a reconnected socket; no receipt by the
+          // deadline reads "Delivery unknown" (PR #1927 review finding 1).
+          ...(acp && { noRetry: true }),
         });
         // Reply context is consumed on send; the next message starts clean
         // unless the user explicitly long-presses another message.
@@ -3260,7 +3171,9 @@ function App() {
 
   // Ack-timeout sweep (#663): messages sent via handleSend/handleRetryMessage
   // that don't get an `ack` within ACK_TIMEOUT_MS get one automatic retry
-  // (same message id), then flip to 'failed' if that also times out. Runs
+  // (same message id), then flip to 'failed' if that also times out. An
+  // Antigravity ACP send (`noRetry`) is never resent: its first timeout
+  // settles it as "Delivery unknown" (A3b). Runs
   // more frequently than the timeout itself so the UI transition lands
   // close to the deadline rather than up to a full tick late.
   useEffect(() => {
@@ -3274,7 +3187,9 @@ function App() {
         if (outcome.kind === 'failed') {
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === outcome.entry.messageId ? { ...m, state: 'failed' as const } : m,
+              m.id === outcome.entry.messageId
+                ? noReceiptFor(m)
+                : m,
             ),
           );
           continue;
@@ -3297,7 +3212,11 @@ function App() {
             entry.messageId,
           ).pending;
           setMessages((prev) =>
-            prev.map((m) => (m.id === entry.messageId ? { ...m, state: 'failed' as const } : m)),
+            prev.map((m) =>
+              m.id === entry.messageId
+                ? noReceiptFor(m)
+                : m,
+            ),
           );
         }
       }
@@ -3830,6 +3749,18 @@ function App() {
 
   const effectiveStatus = modalConnection?.status ?? 'disconnected';
 
+  // M2: the open worker's badge and Take over / Hand back in the chat header.
+  const activeDelegationLabel = activeSession ? delegationBadge(activeSession, sessions) : null;
+  const activeDelegation =
+    activeSession && activeDelegationLabel !== null
+      ? {
+          label: activeDelegationLabel,
+          control: boardView.control(activeSession),
+          notice: boardView.notice(activeSession.id),
+          onControl: (action: SubagentControlAction) => handleSubagentControl(activeSession, action),
+        }
+      : undefined;
+
   // Sidebar content
   const sidebar = (
     <SessionList
@@ -3848,6 +3779,7 @@ function App() {
       onOpenNewSession={handleOpenNewSession}
       onKillSession={handleKillSession}
       onSettings={() => setShowSettings(true)}
+      board={boardView}
     />
   );
 
@@ -3867,10 +3799,8 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
-      chatUnavailable={activeSession.harness === 'codex' && !activeConnection?.structuredChatEnabled &&
-        !activeConnection?.structuredChatSessions?.includes(activeSession.id)
-        ? 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.' : null}
-      onReconnectChat={activeSession.harness === 'codex' && activeConnection?.structuredChatNeedsReconnect
+      chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
+      onReconnectChat={activeConnection && chatReconnectAvailable(activeSession, activeConnection)
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}
       onAnswer={handleAnswer}
       onAuqAnswer={handleAuqAnswer}
@@ -3888,6 +3818,7 @@ function App() {
       onBulletExpand={handleBulletExpand}
       onDetach={handleDetach}
       onEndSession={activeSession?.source === 'daemon' ? handleEndSession : undefined}
+      delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
       browserLinks={{
         state: activeConnection?.mode === 'relay'

@@ -16,7 +16,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { shellQuote } from '../../session/shell-quote.ts';
 
-export const AGY_HOOK_BRIDGE_FILENAME = 'agy-hook-bridge.mjs';
+export const AGY_HOOK_BRIDGE_FILENAME = 'agy-hook-bridge-v2.mjs';
+/** Non-secret per-session environment variable that isolates shared-workspace hooks (#1881). */
+export const AGY_INSTANCE_ID_ENV = 'REMI_AGY_INSTANCE_ID';
 
 /**
  * Single source of truth for the on-disk `.agents/hooks.json` command helper.
@@ -123,7 +125,18 @@ async function main() {
     return;
   }
 
-  if (!config || typeof config.url !== 'string' || typeof config.nonce !== 'string') {
+  if (
+    !config ||
+    typeof config.url !== 'string' ||
+    typeof config.nonce !== 'string' ||
+    typeof config.instanceId !== 'string' ||
+    config.instanceId.trim().length === 0
+  ) {
+    failSafe(isPreToolUse);
+    return;
+  }
+
+  if (process.env.REMI_AGY_INSTANCE_ID !== config.instanceId) {
     failSafe(isPreToolUse);
     return;
   }
@@ -271,7 +284,7 @@ export function resolveAgyBridgeRuntime(
   };
 }
 
-/** Ensure `<hooksDir>` exists with mode `0700` (not symlinked) and materialize `agy-hook-bridge.mjs` (`0700`). */
+/** Ensure `<hooksDir>` exists with mode `0700` (not symlinked) and materialize `agy-hook-bridge-v2.mjs` (`0700`). */
 export function ensureAgyHookBridgeScript(hooksDir: string): string {
   ensurePrivateHooksDir(hooksDir);
   const scriptPath = path.join(hooksDir, AGY_HOOK_BRIDGE_FILENAME);

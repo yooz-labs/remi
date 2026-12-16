@@ -257,8 +257,12 @@ struct MacLiveRootView: View {
                             initialDraft: liveDrafts.draft(for: session.key),
                             onDraftChange: { draftChanged($0, for: session.key) },
                             panes: sessionPanes(for: session),
-                            imageAttachment: sessionImageAttachment(for: session)
+                            imageAttachment: sessionImageAttachment(for: session),
+                            onSubagentControl: { requestSubagentControl(session, $0) }
                         )
+                        .task(id: session.key) {
+                            store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id)
+                        }
                         .id(notificationDestination ?? RemiNavigationDestination(
                             machineID: session.machineID,
                             sessionID: session.id
@@ -735,7 +739,8 @@ struct MacLiveRootView: View {
             onSubmit: { submitFromInbox(machineID: $0, sessionID: $1, questionID: $2, selections: $3) },
             onCancel: { cancelFromInbox(machineID: $0, sessionID: $1, questionID: $2) },
             onOpen: openFromBoard,
-            onSend: sendFromBoard
+            onSend: sendFromBoard,
+            onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")
         .toolbar {
@@ -1247,7 +1252,10 @@ struct MacLiveRootView: View {
                     sessionID: session.sessionId
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
-                        machineID: machine.id, sessionID: session.sessionId))
+                        machineID: machine.id, sessionID: session.sessionId)),
+                    acceptsTypedChat: session.acceptsChat,
+                    subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
+                    subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )
         }
     }
@@ -1380,22 +1388,15 @@ struct MacLiveRootView: View {
         return confirmed + pendingEntries(machineID: session.machineID, sessionID: session.id)
     }
 
+    /// The shared display model (M2 sender attribution included), the same one the iPhone uses.
     private func transcriptEntry(_ message: TranscriptContentMessage) -> RemiTranscriptEntry? {
-        let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !content.isEmpty {
-            return message.role == "user"
-                ? .user(id: message.entryUuid, text: content)
-                : .agent(id: message.entryUuid, text: content)
-        }
-        guard let tool = message.contentBlocks?.first(where: {
-            $0.type == "tool_use" || $0.type == "tool_result"
-        }) else { return nil }
-        let summary = tool.toolInput ?? tool.toolOutput ?? ""
-        return .tool(
-            id: message.entryUuid,
-            name: tool.toolName ?? "Tool",
-            summary: String(summary.prefix(240))
-        )
+        RemiTranscriptEntry(transcript: message)
+    }
+
+    /// Take over or hand back a delegated worker (M2). The store settles it from the result; a
+    /// lost or uncertain outcome reads the state again and never retries.
+    private func requestSubagentControl(_ session: RemiSessionSummary, _ action: SubagentControlAction) {
+        Task { await store.requestSubagentControl(machineID: session.machineID, sessionID: session.id, action: action) }
     }
 
     private func answerPath(_ value: QuestionAnswerPath?) -> RemiAnswerPath? {

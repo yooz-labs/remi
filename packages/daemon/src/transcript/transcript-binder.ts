@@ -457,7 +457,9 @@ export class TranscriptBinder {
     return classifySessionEvent({
       currentLock: this.currentBoundId,
       incomingSessionId,
-      mainPtyRunning: this.deps.sessionRegistry.getSession(this.sessionId)?.pty.isRunning ?? false,
+      // Liveness of the launch (A3a), not of a terminal.
+      mainPtyRunning:
+        this.deps.sessionRegistry.getSession(this.sessionId)?.runtime.isRunning ?? false,
       mainSessionEnded: this.mainSessionEnded,
     });
   }

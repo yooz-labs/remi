@@ -315,7 +315,7 @@ describe('profile configuration', () => {
     const result = config('');
     const { profiles, ...rest } = result;
     expect(profiles).toEqual({ entries: {}, notices: [] });
-    // Captured on origin/develop fbd2841d, updated for the hub autostart default.
+    // Captured on origin/develop fbd2841d, updated for the hub autostart and `[agy]` defaults (#1881).
     expect<unknown>(rest).toEqual(developBaseline);
   });
 });

@@ -4,6 +4,8 @@ import SwiftUI
 public enum RemiSessionInteractionState: Equatable, Sendable {
     case liveMain(promptWaiting: Bool)
     case liveSubagent
+    /// A live session with no chat writer (#1881 P2): read in the app, answered in the terminal.
+    case liveReadOnly(harness: String)
     case finished
 }
 
@@ -11,11 +13,21 @@ public extension RemiSessionInteractionState {
     static func resolve(
         sessionIsLive: Bool,
         selectedViewID: String,
-        hasWaitingQuestions: Bool
+        hasWaitingQuestions: Bool,
+        acceptsTypedChat: Bool = true,
+        harness: String = "claude"
     ) -> Self {
         guard sessionIsLive else { return .finished }
         guard selectedViewID.isEmpty else { return .liveSubagent }
+        guard acceptsTypedChat else { return .liveReadOnly(harness: harness) }
         return .liveMain(promptWaiting: hasWaitingQuestions)
+    }
+}
+
+/// The notice a live session without a chat writer shows in place of its composer (#1881 P2).
+public enum RemiReadOnlyChat {
+    public static func notice(harness: String) -> String {
+        "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi; reply in the terminal."
     }
 }
 
@@ -305,6 +317,12 @@ public struct RemiSessionInteractionBar: View {
                     "Subagent conversations are read-only",
                     systemImage: "eye"
                 )
+            case .liveReadOnly(let harness):
+                // Verbatim: the harness name comes from the machine, never a localization key.
+                Label(RemiReadOnlyChat.notice(harness: harness), systemImage: "terminal")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
             case .finished:
                 readOnlyLabel(
                     "Finished conversation · Read only",

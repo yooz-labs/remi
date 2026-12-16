@@ -36,6 +36,8 @@ import {
   prepareWorkspace,
 } from '../../workspace/worktree.ts';
 import {
+  type DelegatedSpawn,
+  DelegationStoppedError,
   ProfileRefusedError,
   spawnRemiDaemon as defaultSpawnRemiDaemon,
 } from '../daemon-manager.ts';
@@ -70,6 +72,7 @@ export type StartChildSession = (
   directory: string | undefined,
   extra?: CreateSessionExtra,
   policy?: ProfilePolicySnapshot,
+  delegated?: DelegatedSpawn,
 ) => Promise<StartSessionOutcome>;
 
 /** What a requester is told when the child could not be started: the cause is in the host's log (G8). */
@@ -261,6 +264,7 @@ export interface CreateSessionHandlerDeps {
     port: number,
     directory: string | undefined,
     extraArgs: string[],
+    delegated?: DelegatedSpawn,
   ) => Promise<SpawnResult>;
 }
 
@@ -277,7 +281,8 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
     inheritedArgs,
     send,
     findAvailableTcpPort = defaultFindAvailableTcpPort,
-    spawnDaemon = defaultSpawnRemiDaemon,
+    spawnDaemon = (port, directory, extraArgs, delegated) =>
+      defaultSpawnRemiDaemon(port, directory, extraArgs, undefined, delegated),
   } = deps;
 
   // Only serialize the snapshot/probe/reserve step. Child preparation and startup can take much
@@ -311,7 +316,12 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
    * resume through a hub, #1129). Never throws: a failure is a refusal with the generic text, and
    * the host's log has the cause.
    */
-  const startSession: StartChildSession = async (directory, extra, policy) => {
+  /**
+   * `delegated` is the hub's own launch descriptor for interactive subagents (M1): it adds the
+   * private IPC channel, and only the hub's subagent code passes it. A public create or resume
+   * request reaches this function without it, so it can never produce a delegated launch.
+   */
+  const startSession: StartChildSession = async (directory, extra, policy, delegated) => {
     // A worktree made for this request, so a failed spawn can say where it was left.
     let made: SessionWorkspace | undefined;
     try {
@@ -424,6 +434,23 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
         (harness === 'opencode' || harness === 'agy' || !configured[harness])
       )
         return { ok: false, error: 'This profile does not configure that harness.' };
+      // M1: a delegated launch's policy was resolved without a profile's arguments or environment,
+      // so it runs only on the built-in default profile; anything else is refused before a port.
+      // A delegated worker's worktree is made by the hub's pinned-checkout path, so a delegated
+      // launch never carries a workspace request of its own.
+      if (delegated !== undefined && workspaceRequest.workspace !== undefined) {
+        log('Session start refused: a delegated launch with a workspace request; nothing spawned');
+        return { ok: false, error: START_FAILED_TEXT };
+      }
+      if (delegated !== undefined && (chosen !== 'default' || configured !== undefined)) {
+        log(
+          'Session start refused: a delegated launch needs the built-in default profile; nothing spawned',
+        );
+        return {
+          ok: false,
+          error: `Interactive subagents run only on the built-in default profile; this folder uses profile ${chosen}.`,
+        };
+      }
       if (workspaceRequest.workspace?.worktree !== undefined && resumes(request.spawnArgs)) {
         log('Session start refused: a resume into a new worktree; nothing spawned');
         return { ok: false, error: RESUME_INTO_WORKTREE_TEXT };
@@ -473,11 +500,16 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : 'entries' in profiles && Object.keys(profiles.entries).length > 0
               ? chosen
               : undefined;
-        const result = await spawnDaemon(freePort, resolvedDirectory, [
-          ...inheritedArgs(),
-          ...(profile === undefined ? [] : ['--remi-profile', profile]),
-          ...request.spawnArgs,
-        ]);
+        const result = await spawnDaemon(
+          freePort,
+          resolvedDirectory,
+          [
+            ...inheritedArgs(),
+            ...(profile === undefined ? [] : ['--remi-profile', profile]),
+            ...request.spawnArgs,
+          ],
+          ...(delegated === undefined ? [] : [delegated]),
+        );
         try {
           await deps.rememberRepository?.(resolvedDirectory, workspace?.repository);
         } catch {
@@ -514,6 +546,10 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
             : `; the worktree it was made for stays at ${escapeUnsafeText(made.directory)} (nothing deletes a worktree, #1236)`
         }`,
       );
+      if (err instanceof DelegationStoppedError) {
+        log('Session start refused at the spawn: the delegation is no longer authorized');
+        return { ok: false, error: err.message };
+      }
       return {
         ok: false,
         error:

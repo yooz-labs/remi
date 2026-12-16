@@ -261,6 +261,11 @@ export class WebSocketAdapter implements ConnectionAdapter {
     return this.server?.getConnection(connectionId) !== undefined;
   }
 
+  /** Every connection the owned direct server holds (M2: the Board's pushed worker state). */
+  directConnections(): readonly Connection[] {
+    return this.server?.allConnections ?? [];
+  }
+
   /** Owned direct server lookup; adapter metadata and virtual relay peers cannot supply this object. */
   getDirectConnection(connectionId: UUID): Connection | undefined {
     return this.server?.getConnection(connectionId);

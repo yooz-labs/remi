@@ -8,10 +8,10 @@ import { SubagentViewRegistry } from '../../src/api/subagent-view-registry';
 import { IdentityStore } from '../../src/auth/identity-store';
 import { SubagentAlerter } from '../../src/auto-approve';
 import { ClaudeHarness } from '../../src/harness/claude';
-import type { HarnessSession } from '../../src/harness/types';
+import type { RegisteredHarnessSession } from '../../src/harness/types';
 import { ForeignSessionEscalator } from '../../src/hooks';
 import { SessionBindingStore } from '../../src/session/session-binding-store';
-import { SessionRegistry } from '../../src/session/session-registry';
+import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry';
 import { SessionRegistryFile } from '../../src/session/session-registry-file';
 import { SessionStore } from '../../src/session/session-store';
 import { TranscriptIndex } from '../../src/session/transcript-index';
@@ -36,7 +36,7 @@ async function component(name: string) {
     assert.strictEqual(a, b);
   };
   const id = crypto.randomUUID();
-  const runtimes = new Map<string, HarnessSession>();
+  const runtimes = new Map<string, RegisteredHarnessSession>();
   const notifications: object[] = [];
   let host!: FileDownloadSessionHost;
   const sessions = new SessionRegistry(
@@ -76,7 +76,7 @@ async function component(name: string) {
       if (value) notifications.push(value);
     },
   });
-  let runtime: HarnessSession | undefined;
+  let runtime: ReturnType<typeof normalizeHarnessSession> | undefined;
   try {
     const trust = new IdentityStore(home);
     await trust.generate();
@@ -133,7 +133,8 @@ async function component(name: string) {
       sessionNotifiers: new Map(),
     });
     const messageApi = new MessageAPI({ sessionId: id });
-    runtime = await harness.createSession({
+    // Normalized once, as cli.ts does (A3a).
+    const produced = await harness.createSession({
       sessionId: id,
       workingDirectory: work,
       extraArgs: [],
@@ -143,13 +144,14 @@ async function component(name: string) {
       sendAndRecord: () => {},
       sendMessage: () => {},
     });
+    runtime = normalizeHarnessSession(produced);
     runtimes.set(id, runtime);
     host.bindSession(id, runtime);
-    sessions.registerSession(id, work, runtime.pty, messageApi, true);
+    sessions.registerSession(id, work, runtime, messageApi, true);
     check(host.contextFor(id) === null);
     await runtime.start();
-    assert(runtime.pty.childPid);
-    fs.writeFileSync(join(home, '..', 'component-consumer-pid'), String(runtime.pty.childPid));
+    assert(runtime.runtime.childPid);
+    fs.writeFileSync(join(home, '..', 'component-consumer-pid'), String(runtime.runtime.childPid));
     host.started(id);
     const initial = host.contextFor(id);
     if (name === 'explicit-required') {
@@ -231,8 +233,8 @@ async function component(name: string) {
         sessions.closeSession(id, 'forced');
         check(host.contextFor(id) === null);
         check(await host.closeAll());
-        while (runtime.pty.sessionState !== 'exited') await Bun.sleep(5);
-        same(runtime.pty.isRunning, false);
+        while (runtime.terminal.sessionState !== 'exited') await Bun.sleep(5);
+        same(runtime.runtime.isRunning, false);
       } else {
         await Bun.sleep(0);
         same(notifications.length, 1);
@@ -243,7 +245,7 @@ async function component(name: string) {
     return () => checks;
   } finally {
     runtime?.dispose();
-    if (runtime?.pty.isRunning) await runtime.pty.close();
+    if (runtime?.runtime.isRunning) await runtime.runtime.close();
     await host.failed(id);
     check(await host.closeAll());
   }

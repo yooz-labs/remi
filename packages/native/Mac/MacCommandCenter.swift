@@ -22,6 +22,8 @@ struct MacCommandCenter: View {
     let onCancel: (_ machineID: String, _ sessionID: String, _ questionID: String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
     let onSend: (RemiSessionSummary, String) async -> Bool
+    /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
+    var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
     @AppStorage("remi.mac.board") private var boardStorage = ""
     @State private var board = RemiBoardState()
@@ -37,6 +39,9 @@ struct MacCommandCenter: View {
     @State private var boardNow = Date()
     @FocusState private var focus: String?
     @State private var focusTask: Task<Void, Never>?
+    /// The current cursor order (live tiles with a composer), read by `focusNext` after a send
+    /// returns, so it never targets a tile that turned read-only meanwhile (#1881 P2).
+    @State private var composerOrder: [String] = []
 
     private let spacing = RemiTheme.Spacing.s
     private let margin = RemiTheme.Spacing.m
@@ -169,7 +174,8 @@ struct MacCommandCenter: View {
     private func boardOrder(now: Date) -> (all: [RemiSessionSummary], visible: [RemiSessionSummary], held: [String: Int]) {
         // Only tiles on screen with a composer count: a draft left on a hidden or finished
         // tile must not freeze the board.
-        let composerKeys = Set(filtered.filter(\.isLive).map(RemiBoardOrder.key(for:)))
+        // Read-only live tiles (#1881 P2) have no text field, so focus never moves to one.
+        let composerKeys = Set(filtered.filter(\.hasComposer).map(RemiBoardOrder.key(for:)))
         let writing = RemiBoardOrder.isWriting(hasFocus: focus.map { composerKeys.contains($0) } ?? false, drafts: drafts, composerKeys: composerKeys)
         let held = writing ? RemiBoardOrder.held(from: shownOrder) : [:]
         let all = RemiBoardOrder.arrange(sessions, state: board, interactions: interactions, held: held, now: now)
@@ -206,7 +212,7 @@ struct MacCommandCenter: View {
         let ordering = boardOrder(now: now)
         let allKeys = ordering.all.map(RemiBoardOrder.key(for:))
         // The cursor goes only to a tile with a working composer.
-        let liveKeys = ordering.visible.filter(\.isLive).map(RemiBoardOrder.key(for:))
+        let liveKeys = ordering.visible.filter(\.hasComposer).map(RemiBoardOrder.key(for:))
         let frames = RemiBoardOrder.layout(
             sessions,
             state: board,
@@ -249,13 +255,13 @@ struct MacCommandCenter: View {
                     // Pin slots are stored against the same full order that lays out the canvas,
                     // so pinning from a filtered view cannot reposition a tile when the filter clears.
                     order: allKeys,
-                    liveOrder: liveKeys,
                     reader: reader
                 )
             }
             .scrollIndicators(.visible)
         }
         .onChange(of: allKeys, initial: true) { _, keys in shownOrder = keys }
+        .onChange(of: liveKeys, initial: true) { _, keys in composerOrder = keys }
     }
 
     private func boardCanvas(
@@ -263,7 +269,6 @@ struct MacCommandCenter: View {
         frames: [String: RemiBoardFrame],
         canvasSize: CGSize,
         order: [String],
-        liveOrder: [String],
         reader: ScrollViewProxy
     ) -> some View {
         ZStack(alignment: .topLeading) {
@@ -273,7 +278,6 @@ struct MacCommandCenter: View {
                     frame: item.frame,
                     frames: frames,
                     order: order,
-                    liveOrder: liveOrder,
                     reader: reader
                 )
                 .id(item.key)
@@ -314,14 +318,17 @@ struct MacCommandCenter: View {
             .offset(x: target.x, y: target.y)
     }
 
-    /// Moves the cursor to the next live tile, scrolling it into view before moving focus.
-    private func focusNext(after key: String, in liveOrder: [String], reader: ScrollViewProxy) {
-        guard let next = RemiBoardOrder.next(after: key, in: liveOrder) else { return }
+    /// Moves the cursor to the next live tile, scrolling it into view before moving focus. The
+    /// target comes from the composer order current when the send returns and is checked again
+    /// before focus moves, so a tile that turned read-only in either wait never takes focus (#1881 P2).
+    private func focusNext(after key: String, reader: ScrollViewProxy) {
+        guard let next = RemiBoardTileStateRules.focusAfterSend(from: key, composerOrder: composerOrder) else { return }
         reader.scrollTo(next, anchor: .center)
         // A second send inside the wait replaces the first, so the earlier one cannot overwrite it.
         focusTask?.cancel()
         focusTask = Task {
             guard (try? await Task.sleep(for: .milliseconds(60))) != nil else { return }
+            guard RemiBoardTileStateRules.canFocus(next, composerOrder: composerOrder) else { return }
             focus = next
         }
     }
@@ -331,7 +338,6 @@ struct MacCommandCenter: View {
         frame: RemiBoardFrame,
         frames: [String: RemiBoardFrame],
         order: [String],
-        liveOrder: [String],
         reader: ScrollViewProxy
     ) -> some View {
         let key = RemiBoardOrder.key(for: session)
@@ -370,7 +376,7 @@ struct MacCommandCenter: View {
                 if sent {
                     interactions[key] = Date()
                     // Straight on to the next tile, so a run of commands is type, Return, type.
-                    focusNext(after: key, in: liveOrder, reader: reader)
+                    focusNext(after: key, reader: reader)
                 }
                 return sent
             },
@@ -402,7 +408,10 @@ struct MacCommandCenter: View {
                     onCancel: { onCancel(card.machineID, card.sessionID, card.questionID) }
                 )
             },
-            extras: RemiBoardTileExtras(placement: placement)
+            extras: RemiBoardTileExtras(
+                placement: placement,
+                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } }
+            )
         )
     }
 

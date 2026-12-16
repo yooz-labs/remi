@@ -39,6 +39,12 @@ export interface PendingSend {
   readonly sentAt: number;
   /** 0 = original send, 1 = the one automatic retry already attempted. */
   readonly retryCount: number;
+  /**
+   * Never resend this one: its first timeout gives up at once. An Antigravity ACP send (A3b):
+   * the daemon dedups its ids only within one ACP runtime, so a resend on a later socket could
+   * run the prompt twice (PR #1927 review finding 1).
+   */
+  readonly noRetry?: boolean;
 }
 
 export type PendingSendMap = ReadonlyMap<string, PendingSend>;
@@ -99,7 +105,7 @@ export function rejectSend(pending: PendingSendMap, messageId: string): PendingS
 export type TimeoutOutcome =
   /** First timeout: resend `entry` (same messageId) and keep waiting. */
   | { readonly kind: 'retry'; readonly entry: PendingSend }
-  /** Second timeout (already retried once): give up. */
+  /** Second timeout (already retried once), or the first of a `noRetry` send: give up. */
   | { readonly kind: 'failed'; readonly entry: PendingSend };
 
 export interface SweepResult {
@@ -122,7 +128,7 @@ export function sweepTimeouts(
   for (const [id, entry] of pending) {
     if (now - entry.sentAt < timeoutMs) continue;
 
-    if (entry.retryCount === 0) {
+    if (entry.retryCount === 0 && entry.noRetry !== true) {
       const retried: PendingSend = { ...entry, sentAt: now, retryCount: entry.retryCount + 1 };
       next.set(id, retried);
       outcomes.push({ kind: 'retry', entry: retried });

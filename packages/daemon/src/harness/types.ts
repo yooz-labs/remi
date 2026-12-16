@@ -54,6 +54,14 @@ export interface HarnessLaunchContext {
   readonly sendMessage: (sessionId: UUID, message: ProtocolMessage) => void;
   /** Wrapper teardown hook run on local terminal write failure (#1885). */
   readonly onLocalWriteDetach?: () => void;
+  /**
+   * Harness arguments the HOST adds after the caller's arguments were validated (M1: a delegated
+   * parent's MCP wiring and posture flags, a delegated worker's posture flags). They arrive over
+   * the hub's private launch channel, never from a client request.
+   */
+  readonly hostArgs?: readonly string[] | undefined;
+  /** The harness's decoded terminal output, for a delegated worker's readiness read (M1). */
+  readonly observeOutput?: ((text: string) => void) | undefined;
 }
 
 /**
@@ -101,6 +109,12 @@ export interface DecisionChannel {
   forceRelease(reason: string): { resolved: number };
   /** The rendered-screen reads, when the harness has a screen to read. */
   readonly screen?: DecisionScreen | undefined;
+  /**
+   * A3b: why the harness itself just refused or closed an answer to `questionId` (its writer was
+   * busy, a permission was held, the workspace gained a hook, the qualified setup changed), for
+   * the person; undefined when the answer was refused for a generic reason.
+   */
+  answerRefusalMessage?(questionId: UUID): string | undefined;
 }
 
 /**
@@ -112,13 +126,25 @@ export interface DecisionChannel {
  * context's `sendAndRecord`, as Claude's transcript binder does, so a client that is connected
  * sees a new message without asking.
  */
+/**
+ * Where a replayed history entry's `createdAt` came from (M2, RV-M2-r2 #5). `timed: false` means
+ * the history carried no usable time for it and the harness put a stand-in there (Codex uses the
+ * reload time), so the entry must not be ordered against other rows by that time. Absent means
+ * the time is the entry's own.
+ */
+export interface HistoryEntryOrigin {
+  readonly timed: boolean;
+}
+
 export interface HarnessChat {
   /**
    * Replay the session's history oldest first through `emit`, one `transcript_content` per
    * message, as pages arrive. Resolves with the number of messages emitted; rejects when the
    * history cannot be read (what was emitted before stays emitted).
    */
-  readHistory(emit: (message: TranscriptContentMessage) => void): Promise<number>;
+  readHistory(
+    emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
+  ): Promise<number>;
 }
 
 /** Structured input never types an Enter into an unreadable harness modal (#1207). */
@@ -167,10 +193,40 @@ export interface CompactionOutcome {
 }
 
 /**
- * One launched session: the PTY (built, not yet started), how its pending
- * decisions are answered, and how to start and end it. `cli.ts` registers the
- * PTY with the session registry between construction and `start()`, which is
- * why they are separate.
+ * The lifecycle and identity of one launch (A3a), apart from whether it has a terminal. The
+ * instance itself is the identity: one per launch, created once at registration and never
+ * replaced, so an authority check captures it and compares it by reference later. `isRunning`
+ * and `childPid` are live reads; `close()` ends the launch, and once it has ended a further
+ * `close()` does nothing.
+ */
+export interface SessionRuntime {
+  readonly isRunning: boolean;
+  readonly childPid: number | null;
+  close(): Promise<void>;
+}
+
+/**
+ * The real terminal behind a session, for the operations only a terminal has: raw input,
+ * resize, attach, capture and view, the PTY transcript and compaction, image insertion and the
+ * browser and file tunnels' leases. Today every launch has one, the session's PTY.
+ */
+export type TerminalHandle = PTYSession;
+
+/**
+ * What the session registry holds for one launch: its runtime, and its terminal when it has one.
+ * Absent `terminal` means no terminal operation reaches the session; each one refuses or does
+ * nothing before it would touch a PTY.
+ */
+export interface SessionLaunch {
+  readonly runtime: SessionRuntime;
+  readonly terminal?: TerminalHandle | undefined;
+}
+
+/**
+ * One launched session as a harness builds it: the PTY (built, not yet started), how its pending
+ * decisions are answered, and how to start and end it. `cli.ts` normalizes it once into a
+ * `RegisteredHarnessSession` and registers that with the session registry between construction
+ * and `start()`, which is why they are separate.
  */
 export interface HarnessSession {
   readonly pty: PTYSession;
@@ -193,6 +249,17 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
+   * on an idle thread and refuses `busy` while one runs, never steering it.
+   */
+  readonly agentChat?: HarnessStructuredChat | undefined;
+  /**
+   * A3b: the session's idle-gated prompt writer (agy ACP), when it has one. Set, the chat handler
+   * sends authorized typed chat through it instead of a terminal, and a delegated worker's inbox
+   * writes through it.
+   */
+  readonly promptWriter?: HarnessPromptWriter | undefined;
   readonly compact?:
     | ((
         request: CompactionRequest,
@@ -213,6 +280,67 @@ export interface HarnessSession {
    * turn-filter registration). Safe to call twice.
    */
   dispose(): void;
+}
+
+/**
+ * A3b: the outcome of one prompt a strictly idle-gated writer sent (agy ACP `session/prompt`).
+ * `accepted` needs the harness's own correlated settlement of that exact prompt (an ACP
+ * `stopReason` for its request id), never a transport write. `rejected` is the harness's own
+ * correlated error for it: whether part of the turn ran first is unknown, so it is never reported
+ * delivered (a parent hears `uncertain`, a client an explicit not-delivered error). `uncertain` (a
+ * deadline, process loss, a broken link) is the same without the harness's answer. Both fence the
+ * writer for the rest of the runtime; neither is ever retried.
+ */
+export type PromptSendOutcome =
+  | { readonly kind: 'accepted'; readonly stopReason: string }
+  | { readonly kind: 'rejected'; readonly reason: string }
+  | { readonly kind: 'uncertain' };
+
+/** Why a prompt writer wrote nothing. `hook_present`: a workspace hook was found at the final check. */
+export type PromptWriterRefusal = 'busy' | 'prompt_up' | 'unavailable' | 'hook_present';
+
+export type PromptWriterReadiness = 'ready' | 'busy' | 'prompt_up' | 'unavailable';
+
+/** Who a normal prompt is from; an answer to a pending question has its own path (the decisions). */
+export type PromptWriterSource = 'human' | 'agent';
+
+export type PromptSendStart =
+  | { readonly kind: 'refused'; readonly code: PromptWriterRefusal }
+  | { readonly kind: 'sent'; readonly settled: Promise<PromptSendOutcome> };
+
+/**
+ * A3b: the single authoritative writer of a headless harness that takes a prompt only while idle
+ * (agy ACP). Human chat, a delegating parent's message and a pending question's answer all reach
+ * the harness through it, so one synchronous reservation decides between them.
+ *
+ * `send` is synchronous up to and including the frame write: readiness, the caller's `guard`
+ * (its authority checks), the workspace check and the reservation run in one tick with no await,
+ * and the reservation is held until the exact prompt settles. Busy, a held permission and a
+ * pending question refuse before anything is written.
+ */
+export interface HarnessPromptWriter {
+  /** An opaque key of the current verified runtime and binding; null while none is usable. */
+  incarnation(): string | null;
+  readiness(): PromptWriterReadiness;
+  send(text: string, source: PromptWriterSource, guard: () => boolean): PromptSendStart;
+  /** An authorized cancel of the running prompt (ACP `session/cancel`); false when none runs. */
+  cancel(): boolean;
+  /** True once the writer is fenced or its session ended: it never writes again. */
+  retired(): boolean;
+  /**
+   * The harness session id every prompt is written to (the ACP session id), or null before it is
+   * bound. Callers compare it with the durable binding at their effect boundary.
+   */
+  boundSessionId(): string | null;
+}
+
+/**
+ * A3b: a session with no terminal at all (agy ACP). It is produced with its runtime instead of a
+ * PTY; every terminal operation refuses or does nothing before it would touch one (A3a).
+ */
+export interface HeadlessHarnessSession extends Omit<HarnessSession, 'pty'> {
+  readonly pty?: undefined;
+  readonly runtime: SessionRuntime;
 }
 
 export interface Harness {
@@ -246,5 +374,19 @@ export interface Harness {
    * propagate, as the inline code did).
    */
   /** Rejected asynchronous construction owns and joins its not-yet-returned resources. */
-  createSession(ctx: HarnessLaunchContext): HarnessSession | Promise<HarnessSession>;
+  createSession(
+    ctx: HarnessLaunchContext,
+  ):
+    | HarnessSession
+    | HeadlessHarnessSession
+    | Promise<HarnessSession>
+    | Promise<HeadlessHarnessSession>;
 }
+
+/**
+ * A harness session after `cli.ts` normalized it (A3a): the same object reaches the per-session
+ * map and, as its `SessionLaunch`, the session registry, so both see one runtime and one
+ * terminal. The producer's `pty` is not carried over; lifecycle reads go through `runtime` and
+ * terminal operations through `terminal`.
+ */
+export interface RegisteredHarnessSession extends Omit<HarnessSession, 'pty'>, SessionLaunch {}

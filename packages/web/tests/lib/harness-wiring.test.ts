@@ -1,15 +1,19 @@
 /**
  * `App.tsx` copies the daemon's harness onto the session it shows (#1179): from
  * a `hello_ack` (an existing session's patch and a new session's entry) and from
- * each `session_list_response` entry. `App.tsx` has no component test, so this
- * is a source-wiring pin, the repo's idiom for a wiring line nothing else
- * exercises: it reads each handler's text and requires the copy in it.
+ * each `session_list_response` entry. The handlers apply the updates in
+ * `lib/session-list-state` (#1881 P2): a source pin checks each handler calls
+ * them, and the updates themselves run on real messages.
  */
 
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { HarnessId } from '@remi/shared';
+import type { DiscoverableSession } from '@remi/shared/types.ts';
+import { applyHelloAckSession, discoveredSessions } from '../../src/lib/session-list-state';
+import type { ConnectionId, UISession } from '../../src/types';
 
 const SOURCE = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'App.tsx'),
@@ -24,16 +28,29 @@ function caseBlock(type: string): string {
   return SOURCE.slice(start, next === -1 ? undefined : next);
 }
 
+const CONN = 'host:18765' as ConnectionId;
+const listed = (harness: HarnessId): DiscoverableSession =>
+  ({ sessionId: 's1', projectPath: '/p', status: 'idle', lastActivity: '2026-12-15T00:00:00.000Z',
+    source: 'daemon', harness }) as DiscoverableSession;
+const ack = (prev: UISession[], harness: HarnessId): UISession[] =>
+  applyHelloAckSession(prev, {
+    connectionId: CONN, sessionId: 's1', relayConnection: false, claudeSessionId: undefined,
+    transcriptPath: undefined, profileDisplay: undefined, message: { harness },
+  });
+
 describe('App.tsx copies the harness onto the sessions it shows (#1179)', () => {
   test('hello_ack: onto an existing session and onto a new one', () => {
-    const copy = '...(message.harness !== undefined && { harness: message.harness })';
-    // Two copies split the block into three parts.
-    expect(caseBlock('hello_ack').split(copy)).toHaveLength(3);
+    expect(caseBlock('hello_ack')).toContain('applyHelloAckSession(prev, {');
+    const created = ack([], 'codex');
+    expect(created.map((s) => s.harness)).toEqual(['codex']);
+    expect(ack(created, 'claude').map((s) => s.harness)).toEqual(['claude']);
   });
 
   test('session_list_response: onto every listed session', () => {
-    expect(caseBlock('session_list_response')).toContain(
-      '...(ds.harness !== undefined && { harness: ds.harness })',
-    );
+    expect(caseBlock('session_list_response')).toContain('discoveredSessions(message.sessions, {');
+    const discovered = discoveredSessions([listed('codex'), { ...listed('agy'), sessionId: 's2' }], {
+      connectionId: CONN, activeSessionId: null, helloAckSessionId: null, profileDisplay: undefined,
+    });
+    expect(discovered.map((s) => s.harness).sort()).toEqual(['agy', 'codex']);
   });
 });

@@ -29,7 +29,7 @@ import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
-import { SessionRegistry } from '../../src/session/session-registry.ts';
+import { SessionRegistry, ptySessionLaunch } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptIndex } from '../../src/session/transcript-index.ts';
 import {
@@ -40,14 +40,17 @@ import { until } from '../helpers/browser-link-service-fixture.ts';
 import { directTlsFixture } from '../helpers/direct-tls-fixture.ts';
 import { copyBuild } from '../helpers/stamped-build.ts';
 
-function core(longRoot = false) {
+/** `retireOnClose: false` leaves the host to notice a replaced launch by itself (A3a review). */
+function core(longRoot = false, retireOnClose = true) {
   const files = directTlsFixture();
   const id = crypto.randomUUID() as UUID;
   const binding = crypto.randomUUID();
   const registry = new SessionRegistry(
     {},
     {
-      onSessionClosed: (sessionId, reason) => host.retireSession(sessionId, reason !== 'pty_exit'),
+      onSessionClosed: (sessionId, reason) => {
+        if (retireOnClose) host.retireSession(sessionId, reason !== 'pty_exit');
+      },
     },
   );
   const store = new SessionStore(join(files.home, 'sessions.json'));
@@ -137,6 +140,32 @@ test('unstarted disposal refuses later start and removes launcher only with neve
     expect(() => launch.starting()).toThrow();
     await f.host.closeAll();
     expect(fs.existsSync(path)).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+test('readiness is withheld once the registry holds another runtime over the leased PTY (A3a)', async () => {
+  const f = core(false, false);
+  try {
+    await f.prepare();
+    const pty = await f.start();
+    const ready = f.host.contextFor(f.id);
+    expect(ready).not.toBeNull();
+    // Same id, same running PTY, another runtime: a replacement launch the host was never told of.
+    f.registry.handlePTYExit(f.id);
+    f.registry.registerSession(
+      f.id,
+      f.files.work,
+      ptySessionLaunch(pty),
+      new MessageAPI({ sessionId: f.id }),
+      true,
+    );
+    expect(pty.isRunning).toBe(true);
+    expect(f.registry.getSession(f.id)?.terminal).toBe(pty);
+    expect(f.host.contextFor(f.id)).toBeNull();
+    // A binding commit does not re-adopt the replacement either.
+    expect(() => f.bindings.update(f.id, f.binding)).toThrow('Browser link session unavailable');
+    expect(f.host.contextFor(f.id)).toBeNull();
   } finally {
     await f.close();
   }
