@@ -314,9 +314,10 @@ struct PairedNotificationTests {
         #expect(!store.updateNotificationPreferences(changed))
     }
 
-    /// An explicit relay Enable without an authenticated socket reconnects and commits
-    /// push trust only when that socket reaches `.connected` (after `hello_ack`), never
-    /// before, and never on a stale socket generation.
+    /// After Revoke removes a machine's push trust, an explicit relay Enable without an
+    /// authenticated socket reconnects and commits trust again only when that socket
+    /// reaches `.connected` (after `hello_ack`), never at READY, and never on a stale
+    /// socket generation.
     @MainActor @Test func relayEnableCommitsTrustOnlyAtItsSocketsAuthenticatedAdmission() async throws {
         try await Self.withIdentityContext { context, identity in
             let identity = try #require(identity)
@@ -327,10 +328,17 @@ struct PairedNotificationTests {
             let store = MachineStore(endpoints: [endpoint], identity: identity, clientVersion: "test",
                 clientId: "owned", pushStore: context.push)
             store.ownedSuppressConnectionStart = true
+            // Start from a trusted machine, then Revoke: the trust is gone before any Enable.
+            try context.push.commitMachine(room: room, machinePublicKey: machineKey, origin: "https://127.0.0.1:28932",
+                relayURL: pin.relayURL, authority: identity.pushAuthority, generation: try context.push.generation())
+            #expect(try context.push.machine(room: room) != nil)
             store.start()
             defer { store.stop() }
             #expect(store.updateRelayPushToken(Data(repeating: 0xab, count: 32), environment: "sandbox"))
             let stale = try #require(store.connectionGenerations[endpoint])
+            #expect(await store.revokePairedNotifications(on: endpoint) == false, "No running relay confirms it")
+            #expect(try context.push.machine(room: room) == nil, "Revoke removed the trust")
+            #expect(store.pairedNotificationState(for: endpoint) == .disabled)
 
             await store.enableRelayNotifications(on: endpoint)
             let fresh = try #require(store.connectionGenerations[endpoint])
@@ -430,6 +438,37 @@ struct PairedNotificationTests {
             #expect(probe.requests[0].renewExpired == true)
             #expect(probe.requests[1].token == RelayCrypto.hex(newer))
             #expect(probe.requests[1].renewExpired == true, "The follow-up dropped the explicit Continue")
+        }
+    }
+
+    /// Forget clears an explicit Continue that no request carried yet, so pairing the same
+    /// endpoint again never sends `renewExpired` from an automatic registration.
+    @MainActor @Test func forgetClearsAnUnsentRenewalIntent() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let (store, endpoint, _) = try Self.admittedRelayStore(context, identity: try #require(identity), port: 28_936)
+            defer { store.ownedBeforeRelayRegisterExchange = nil; store.stop() }
+            let probe = RelayRegisterProbe()
+            // A newer token refuses the first request before the channel, so the Continue
+            // stays unsent; Forget lands while it is still pending.
+            store.ownedBeforeRelayRegisterExchange = { [weak store] request in
+                probe.requests.append(request)
+                guard probe.requests.count == 1 else { return }
+                _ = store?.updateRelayPushToken(Data(repeating: 0xcd, count: 32), environment: "sandbox")
+                store?.removeMachine(endpoint)
+            }
+            await store.ensurePushSubscription(for: endpoint, continueAfterInactivity: true, waitForInFlight: true)
+            #expect(probe.requests.first?.renewExpired == true)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(probe.requests.count == 1, "A forgotten machine registered again")
+
+            // Pairing the same endpoint again registers automatically without `renewExpired`.
+            store.addMachine(endpoint)
+            let generation = try #require(store.connectionGenerations[endpoint])
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            await store.ensurePushSubscription(for: endpoint, waitForInFlight: true)
+            try await Self.wait("the re-paired registration") { probe.requests.count >= 2 }
+            #expect(probe.requests.dropFirst().allSatisfy { $0.renewExpired != true },
+                    "An automatic registration after Forget sent renewExpired")
         }
     }
 
