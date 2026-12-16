@@ -100,7 +100,8 @@ public final class NativeRelayNotifications {
     private var fixtureRequested: Bool { fixtureRequestedForTesting || NativeFixtureKeychainScope.requested }
     #endif
     @ObservationIgnored private var ownedSession: URLSession?
-    @ObservationIgnored private var ownedNotificationAuthorization: Bool?
+    /// The OS permission an owned test reports; a test changes it to stand in for Settings.
+    @ObservationIgnored package var ownedNotificationAuthorization: Bool?
     @ObservationIgnored private var ownedAPNsEnvironment: String?
     /// Stands in for an unsigned process's missing APNs entitlement, which a test cannot sign.
     @ObservationIgnored package var ownedAPNsEnvironmentUnavailable = false
@@ -417,7 +418,7 @@ public final class NativeRelayNotifications {
         // A first host can be paired later in this scene. Token acquisition is
         // independent of that host's foreground-route census (#1680).
         registerWithAPNs()
-        if let latestToken { acceptPushToken(latestToken) }
+        replayCachedToken()
     }
 
     /// Retries foreground identity loading after a protected store or provider
@@ -438,6 +439,9 @@ public final class NativeRelayNotifications {
         foreground = false
         pendingForegroundRecovery = false
         lifecycle = UUID()
+        // The person may revoke permission in Settings while Remi is away. Until the next
+        // foreground read, an automatic relay refresh must not use the old answer.
+        notificationsAuthorized = false
         cancelEnable()
         automaticTask?.cancel(); automaticTask = nil
         tokenTask?.cancel(); tokenTask = nil
@@ -683,19 +687,19 @@ public final class NativeRelayNotifications {
         guard foreground, store != nil else { return }
         notificationsAuthorized = true
         registerWithAPNs(force: true)
-        if let latestToken { acceptPushToken(latestToken) }
+        replayCachedToken()
     }
 
     /// The Retry beside `registrationIssue`: asks APNs for the token again, and resolves the
-    /// signed environment again for a token already received. The issue stays until a token
-    /// arrives or the attempt fails again.
+    /// signed environment again for a token already received. The issue stays until APNs
+    /// delivers a token (`acceptPushToken`); replaying the cached one does not clear it.
     public func retryAPNsRegistration() {
         #if os(macOS) && DEBUG
         guard !fixtureRequested else { return }
         #endif
         guard foreground, store != nil else { return }
         registerWithAPNs(force: true)
-        if let latestToken { acceptPushToken(latestToken) }
+        replayCachedToken()
     }
 
     public func hasRelayNotificationIntent(for endpoint: MachineEndpoint) -> Bool {
@@ -755,7 +759,7 @@ public final class NativeRelayNotifications {
                 }
                 return
             }
-            guard let environment = await RemiPushStore.runtimeAPNsEnvironment(stillCurrent: { [weak self, weak current] in
+            guard let environment = await self.resolveAPNsEnvironment(stillCurrent: { [weak self, weak current] in
                 guard let self, let current else { return false }
                 return self.isEnableCurrent(current, epoch, attempt, endpoint) && !Task.isCancelled
             }), self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else {
@@ -766,6 +770,9 @@ public final class NativeRelayNotifications {
                 return
             }
             self.installPushToken(token, environment: environment, on: current)
+            // The token and preferences this Enable registers with. A change while it runs
+            // resets the backoff for the new inputs; this attempt's result is then stale.
+            let inputs = current.notificationInputsGeneration
             let connected = current.machines.contains { $0.endpoint == endpoint && $0.status == .connected }
             let admission = current.notificationAdmissionEpoch(for: endpoint)
             let reconnecting = endpoint.relayPin != nil && !connected
@@ -782,16 +789,20 @@ public final class NativeRelayNotifications {
             }
             guard self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else { return }
             let state = current.pairedNotificationState(for: endpoint)
+            let stale = current.notificationInputsGeneration != inputs
             if let host = current.machines.first(where: { $0.endpoint == endpoint })?.id {
                 self.disabledHosts.remove(host); self.pendingRevocations.remove(host)
-                self.retryPolicy.record(host: host, state: state, admission: admission, now: Date())
+                // A stale attempt's failure must not park the newer token or preferences.
+                if !stale { self.retryPolicy.record(host: host, state: state, admission: admission, now: Date()) }
                 self.saveDisabledHosts()
             }
             self.intents.insert(endpoint.id)
             self.saveIntents()
-            // Keep a failure visible; a registration that completed, or a relay that is
-            // still reconnecting to register, clears it.
-            self.notice = reconnecting ? nil : state.flatMap { state in state.guidance.map { "\(state.title): \($0)" } }
+            // Keep a failure visible; a registration that completed, a relay that is still
+            // reconnecting to register, or an attempt the newer inputs superseded (the
+            // automatic refresh registers those) clears it.
+            self.notice = reconnecting || stale ? nil
+                : state.flatMap { state in state.guidance.map { "\(state.title): \($0)" } }
             self.enabling = false
         }
     }
@@ -841,38 +852,40 @@ public final class NativeRelayNotifications {
         saveDisabledHosts()
     }
 
+    /// The APNs registration success callback. Only this clears `registrationIssue`: a token
+    /// APNs has just delivered is the evidence the registration works.
     public func acceptPushToken(_ token: Data) {
         #if os(macOS) && DEBUG
         guard !fixtureRequested else { return }
         fixtureEntryProbe?("token")
         #endif
         guard !token.isEmpty, token.count <= 256 else { finishToken(nil); return }
-        latestToken = token
         registrationIssue = nil
+        applyPushToken(token)
+    }
+
+    /// Activation, a granted permission and Retry resolve the cached token's environment again.
+    /// That token is not a new APNs success, so a published `registrationIssue` stays until the
+    /// APNs callback delivers one.
+    private func replayCachedToken() {
+        if let latestToken { applyPushToken(latestToken) }
+    }
+
+    private func applyPushToken(_ token: Data) {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        #endif
+        latestToken = token
         finishToken(token)
         guard foreground, let current = store else { return }
         let epoch = lifecycle
         tokenTask?.cancel()
         tokenTask = Task { [weak self, weak current] in
             guard let self, let current else { return }
-            let environment: String?
-            #if DEBUG
-            if self.ownedTesting, self.ownedAPNsEnvironmentUnavailable {
-                environment = nil
-            } else if self.ownedTesting, let owned = self.ownedAPNsEnvironment {
-                environment = owned
-            } else {
-                environment = await RemiPushStore.runtimeAPNsEnvironment(stillCurrent: { [weak self, weak current] in
-                    guard let self, let current else { return false }
-                    return self.isCurrent(current, epoch) && self.latestToken == token && !Task.isCancelled
-                })
-            }
-            #else
-            environment = await RemiPushStore.runtimeAPNsEnvironment(stillCurrent: { [weak self, weak current] in
-                      guard let self, let current else { return false }
-                      return self.isCurrent(current, epoch) && self.latestToken == token && !Task.isCancelled
-                  })
-            #endif
+            let environment = await self.resolveAPNsEnvironment(stillCurrent: { [weak self, weak current] in
+                guard let self, let current else { return false }
+                return self.isCurrent(current, epoch) && self.latestToken == token && !Task.isCancelled
+            })
             guard self.isCurrent(current, epoch), self.latestToken == token, !Task.isCancelled else { return }
             guard let environment else {
                 // An explicit Enable reports this in its own notice.
@@ -881,6 +894,15 @@ public final class NativeRelayNotifications {
             }
             self.installPushToken(token, environment: environment, on: current)
         }
+    }
+
+    /// The signed APNs environment, or an owned test's stand-in for the entitlement it cannot sign.
+    private func resolveAPNsEnvironment(stillCurrent: @escaping @MainActor () -> Bool) async -> String? {
+        #if DEBUG
+        if ownedTesting, ownedAPNsEnvironmentUnavailable { return nil }
+        if ownedTesting, let owned = ownedAPNsEnvironment { return owned }
+        #endif
+        return await RemiPushStore.runtimeAPNsEnvironment(stillCurrent: stillCurrent)
     }
 
     static let registrationFailed =
@@ -1130,6 +1152,7 @@ public final class NativeRelayNotifications {
     }
     private func refreshPairedNotifications() async {
         guard foreground, let current = store, !enabling else { return }
+        let epoch = lifecycle
         let allowed: Bool
         #if DEBUG
         if ownedTesting, let owned = ownedNotificationAuthorization {
@@ -1142,7 +1165,8 @@ public final class NativeRelayNotifications {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
         #endif
-        guard foreground, store === current, !Task.isCancelled else { return }
+        // A read that began before a background entry is not this foreground's answer.
+        guard foreground, lifecycle == epoch, store === current, !Task.isCancelled else { return }
         notificationsAuthorized = allowed
         for machine in current.machines where machine.status == .connected {
             let host = machine.id, endpoint = machine.endpoint
@@ -1239,6 +1263,9 @@ public final class NativeRelayNotifications {
         #endif
     }
     private func requestPermission() async -> Bool {
+        #if DEBUG
+        if ownedTesting, let owned = ownedNotificationAuthorization { return owned }
+        #endif
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

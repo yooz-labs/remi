@@ -541,7 +541,7 @@ struct PairedNotificationTests {
     /// The Preferences sheet asks APNs for a token right after the OS grants permission,
     /// without an Enable running. A failure from that path, or a token whose signed APNs
     /// environment cannot be resolved, is published for the sheet's Retry instead of being
-    /// dropped, and a token clears it (CP-FINAL).
+    /// dropped, and only a token from APNs clears it (CP-FINAL).
     @MainActor @Test func apnsRegistrationIssueIsPublishedOutsideAnExplicitEnable() async throws {
         try await Self.withIdentityContext { context, _ in
             let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
@@ -572,9 +572,109 @@ struct PairedNotificationTests {
 
             coordinator.ownedAPNsEnvironmentUnavailable = false
             coordinator.retryAPNsRegistration()
-            #expect(coordinator.registrationIssue == nil)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.signedEnvironmentUnavailable,
+                    "Replaying the cached token is not an APNs success")
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            #expect(coordinator.registrationIssue == nil, "The APNs callback clears the issue")
             try await Task.sleep(for: .milliseconds(200))
             #expect(coordinator.registrationIssue == nil, "A resolved environment does not publish the issue again")
+        }
+    }
+
+    /// Retry and foreground activation replay the cached token. Neither is APNs confirming a
+    /// registration, so a failure stays visible until the APNs success callback arrives.
+    @MainActor @Test func aReplayedCachedTokenKeepsTheRegistrationIssue() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            coordinator.activate()
+            defer { coordinator.background() }
+            let token = Data(repeating: 0xab, count: 32)
+            coordinator.acceptPushToken(token)
+            coordinator.pushRegistrationFailed()
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.registrationFailed)
+
+            coordinator.retryAPNsRegistration()
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.registrationFailed, "Retry cleared it")
+            coordinator.notificationAuthorizationGranted()
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.registrationFailed, "A grant cleared it")
+            coordinator.background()
+            coordinator.activate()
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.registrationFailed,
+                    "Foreground activation cleared it")
+
+            coordinator.acceptPushToken(token)
+            #expect(coordinator.registrationIssue == nil, "The APNs success callback clears it")
+        }
+    }
+
+    /// Backgrounding forgets the cached OS permission: the person may revoke it in Settings
+    /// meanwhile, and a relay refresh admitted on return, before the fresh read lands, would
+    /// otherwise register on the stale answer.
+    @MainActor @Test func backgroundingForgetsTheCachedNotificationPermission() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let (coordinator, store, endpoint, _) = try Self.relayCoordinator(context,
+                identity: try #require(identity), port: 28_940, suite: suite, authorized: true, enabled: true)
+            defer { coordinator.background() }
+            let admit = try #require(store.automaticRelayRefreshAdmission)
+            try await Self.wait("the foreground permission read") { admit(endpoint) != nil }
+
+            coordinator.background()
+            coordinator.ownedNotificationAuthorization = false
+            coordinator.activate()
+            // The refresh's fresh read has not run yet; the old answer must not stand in for it.
+            #expect(admit(endpoint) == nil, "A refresh was admitted on the permission read before backgrounding")
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(admit(endpoint) == nil)
+        }
+    }
+
+    /// An explicit Enable on a direct route whose token changes while its registration runs:
+    /// that attempt, which carries the old token, neither publishes `.failed` nor records its
+    /// failure in the backoff, so the new token registers at once (CP-FINAL).
+    @MainActor @Test func aStaleDirectEnableAttemptCannotPublishFailureOrParkNewInputs() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28_941)
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            let store = try #require(coordinator.store)
+            store.ownedSuppressConnectionStart = true
+            coordinator.activate()
+            let probe = RelayRegisterProbe()
+            defer { probe.released = true; store.ownedBeforePairedNotificationExchange = nil; coordinator.background() }
+            var attempts = 0
+            store.ownedBeforePairedNotificationExchange = {
+                attempts += 1
+                if attempts == 1 { while !probe.released { try? await Task.sleep(for: .milliseconds(10)) } }
+            }
+            let generation = try #require(store.connectionGenerations[endpoint])
+            let hello = try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited(
+                "hello_ack_profile", ["profile": nil, "sessionId": nil, "capabilities": ["notifications"]]))
+            store.receive(.hello(hello, authorityPublicKey: nil), from: endpoint, generation: generation)
+            #expect(store.machines[0].capabilities.contains("notifications"))
+
+            coordinator.enable(on: endpoint)
+            try await Task.sleep(for: .milliseconds(50))
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            try await Self.wait("the Enable's registration in flight") { attempts == 1 }
+            #expect(store.pairedNotificationState(for: endpoint) == .registering)
+
+            #expect(coordinator.installPushToken(Data(repeating: 0xcd, count: 32), environment: "sandbox", on: store))
+            probe.released = true
+            try await Self.wait("the Enable to finish") { !coordinator.enabling }
+            #expect(store.pairedNotificationState(for: endpoint) != .failed, "The stale attempt published .failed")
+            #expect(coordinator.notice == nil, "The stale attempt's failure was announced")
+            try await Self.wait("the new token's registration") { attempts == 2 }
         }
     }
 

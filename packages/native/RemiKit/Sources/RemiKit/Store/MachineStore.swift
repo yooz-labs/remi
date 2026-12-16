@@ -696,6 +696,8 @@ public final class MachineStore {
     @ObservationIgnored var ownedPairedNotificationAttemptCount = 0
     /// Observes each relay registration request just before its exchange, under the attempt.
     @ObservationIgnored var ownedBeforeRelayRegisterExchange: (@MainActor (RelayPushRequest) async -> Void)?
+    /// Runs at the start of each direct registration attempt, under the attempt, before any check.
+    @ObservationIgnored var ownedBeforePairedNotificationExchange: (@MainActor () async -> Void)?
     #endif
     @ObservationIgnored private let pushStore: RemiPushStore?
     @ObservationIgnored private var pushTrustIntents: Set<MachineEndpoint> = []
@@ -1165,13 +1167,17 @@ public final class MachineStore {
             pairedNotificationStates[host] = .unsupported; return
         }
         let attempt = UUID()
+        // The token and preferences this attempt carries. A change while it runs makes its
+        // failure stale: it must not publish `.failed` over the state the new inputs start from.
+        let inputs = notificationInputsGeneration
+        let prior = pairedNotificationStates[host].flatMap { $0 == .registering ? nil : $0 }
         notificationAttempts[host] = attempt; pairedNotificationStates[host] = .registering
         defer {
             if notificationAttempts[host] == attempt {
                 notificationAttempts[host] = nil
                 if pairedNotificationStates[host] == .registering,
                    machines.contains(where: { $0.id == host && $0.pairingLifetime == pairing }) {
-                    pairedNotificationStates[host] = .failed
+                    pairedNotificationStates[host] = notificationInputsGeneration == inputs ? .failed : prior
                 }
             }
         }
@@ -1188,6 +1194,9 @@ public final class MachineStore {
                 machines[found].id == host && machines[found].pairingLifetime == pairing && running && enableFence()
         }
         do {
+            #if DEBUG
+            if let observe = ownedBeforePairedNotificationExchange { await observe() }
+            #endif
             try validate()
             let (key, validateConnection) = try await connection.notificationHostPermit()
             guard current() else { throw RemiPushError.changed }
@@ -1226,7 +1235,8 @@ public final class MachineStore {
             guard current() else { throw RemiPushError.changed }
             pairedNotificationStates[host] = .pushRegistration(success: registered.success, error: registered.error)
         } catch {
-            if current() { pairedNotificationStates[host] = .failed }
+            // A stale attempt leaves the result to the deferred restore above.
+            if current(), notificationInputsGeneration == inputs { pairedNotificationStates[host] = .failed }
         }
     }
 
