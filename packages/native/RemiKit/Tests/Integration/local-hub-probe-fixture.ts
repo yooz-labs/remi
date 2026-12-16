@@ -1,5 +1,5 @@
 /** Owned loopback-only hub and HTTP boundary controls for MH1. */
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 
@@ -11,6 +11,22 @@ const state = join(directory, 'state');
 process.env['REMI_HOME'] = state;
 const { IdentityStore } = await import('../../../../daemon/src/auth/identity-store.ts');
 const lifecycle = createFixtureLifecycle();
+const settingsMode = process.argv.includes('--settings');
+const cli = resolve(import.meta.dir, '../../../../daemon/src/cli.ts');
+const environment = {
+  HOME: directory,
+  REMI_HOME: state,
+  NODE_ENV: 'test',
+  PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+};
+const configPath = join(state, 'config.toml');
+const unrelated =
+  '# Preserve the spelling and spacing here.\n[display]\nfuture_option = "fixture"\n\n[awake]\n# Keep this comment.\n';
+const handEdit = '# Edited in Terminal.\n';
+if (settingsMode) {
+  mkdirSync(state, { mode: 0o700 });
+  writeFileSync(configPath, `${unrelated}question_hold_minutes = 45\n`, { mode: 0o600 });
+}
 const emit = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
 function freePort(excluded?: number): number {
@@ -41,7 +57,7 @@ const hub = lifecycle.spawnTracked(() =>
   Bun.spawn(
     [
       process.execPath,
-      resolve(import.meta.dir, '../../../../daemon/src/cli.ts'),
+      cli,
       'serve',
       '--port',
       String(port),
@@ -53,12 +69,7 @@ const hub = lifecycle.spawnTracked(() =>
     ],
     {
       cwd: directory,
-      env: {
-        HOME: directory,
-        REMI_HOME: state,
-        NODE_ENV: 'test',
-        PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
-      },
+      env: environment,
       stdout: 'ignore',
       stderr: 'inherit',
     },
@@ -147,6 +158,43 @@ try {
         await store.authorizePendingKey(value, 'Remi for Mac');
         emit({ approved: true });
         break;
+      case 'grant-settings': {
+        if (!settingsMode || !value || !/^[a-f0-9]{16}$/.test(value))
+          throw new Error('owned settings fingerprint required');
+        const grant = lifecycle.spawnTracked(() =>
+          Bun.spawn([process.execPath, cli, 'keys', 'grant', value, 'settings'], {
+            cwd: directory,
+            env: environment,
+            stdout: 'ignore',
+            stderr: 'inherit',
+          }),
+        );
+        emit({ granted: (await grant.exited) === 0 });
+        break;
+      }
+      case 'hand-edit': {
+        if (!settingsMode) throw new Error('owned settings fixture required');
+        const prior = readFileSync(configPath, 'utf8');
+        if (prior !== `${unrelated}question_hold_minutes = 63\n`)
+          throw new Error('settings write altered unrelated bytes or did not commit');
+        writeFileSync(configPath, handEdit + prior);
+        emit({ edited: true });
+        break;
+      }
+      case 'check-reset':
+        if (!settingsMode) throw new Error('owned settings fixture required');
+        emit({ bytesPreserved: readFileSync(configPath, 'utf8') === handEdit + unrelated });
+        break;
+      case 'pause-hub':
+        if (!settingsMode) throw new Error('owned settings fixture required');
+        hub.kill('SIGSTOP');
+        emit({ paused: true });
+        break;
+      case 'resume-hub':
+        if (!settingsMode) throw new Error('owned settings fixture required');
+        hub.kill('SIGCONT');
+        emit({ resumed: true });
+        break;
       case 'mode':
         if (!value) throw new Error('missing HTTP mode');
         mode = value;
@@ -162,5 +210,6 @@ try {
   }
   lifecycle.markNormalExit();
 } finally {
+  if (settingsMode && hub.exitCode === null) hub.kill('SIGCONT');
   await lifecycle.cleanup();
 }

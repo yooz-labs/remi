@@ -40,6 +40,7 @@ struct MacLiveNeedsYouMenu: View {
                     }
                     Divider()
                     MacThisMacCard(store: store, discovery: localDiscovery)
+                    MacThisMacStatus(store: store, discovery: localDiscovery)
                 }
                 .padding(RemiTheme.Spacing.m)
             }

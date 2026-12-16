@@ -55,6 +55,10 @@ struct MacLiveRootView: View {
             )
             boardRow
             inboxRow
+            MacThisMacStatus(store: store, discovery: localDiscovery)
+                .task(id: scenePhase) {
+                    if scenePhase == .active { await localDiscovery.scanWhileVisible() }
+                }
             ForEach(store.machines) { machine in
                 MacMachineSidebarRow(
                     machine: machinePresentation(machine),

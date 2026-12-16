@@ -44,6 +44,31 @@ record the screenshot filename, device, OS, appearance, text size, result, and
 any accepted limitation in the pull request. Evidence without a matching bundle
 commit and receipt is stale and must be rejected.
 
+## CP-MAC menu bar, Dock and This Mac settings
+
+The manager or owner records an announced run from the exact head on a reserved
+loopback port (18790–18799) and an owned scratch hub.
+Attach the exact build receipt and the ad hoc signed Debug Mac entitlement receipt.
+For a launch that needs isolated Keychain identity, use the provisioned fixture
+below.
+
+- Capture warning, disconnected, calm and needs-you states in light and dark,
+  at standard and increased contrast. Check the count and lower-right hold dot
+  at 1x and 2x, including beside nearby menu bar items.
+- Record the VoiceOver sentence and tooltip. Confirm that the dot disappears
+  when the matched hub disconnects, is replaced, or supplies an older or
+  unknown status. Record which Level 1 states came from protocol fixtures.
+- Record the Dock menu and main sidebar with the menu item both shown and hidden.
+  Confirm Settings remains reachable when hidden, and verify keyboard focus and
+  accessibility names for Save and Reset.
+- In Settings → This Mac, capture read-only without a grant, granted Save and
+  Reset, invalid config and a hand-edit conflict followed by a reread.
+  Inspect the old, absent or replaced hub states as well.
+
+Headless component renders and unsigned builds are separate receipts. The
+ad hoc signature records the build and effective entitlements. A provisioned
+runtime run, a physical hold and distribution each need their own evidence.
+
 ## Isolated Mac Debug fixture
 
 Do not launch a Mac fixture until N2 passes and the owner has provisioned and

@@ -97,6 +97,72 @@ struct RemiThisMacPresentationTests {
         #expect(unsupported.actions.isEmpty)
     }
 
+    @Test @MainActor func onlyCurrentMatchedHubAndCapabilityCanShowAnObservedHold() throws {
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: responder.port, expectedFingerprint: hub.fingerprint)
+        let store = MachineStore(endpoints: [endpoint], identity: app, clientVersion: "MH2B", clientId: "owned-status")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+        let generation = try #require(store.connectionGenerations[endpoint])
+        let decoder = JSONDecoder()
+        var oldHello = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("hello_ack_config")) as? [String: Any])
+        oldHello["capabilities"] = nil
+        oldHello["protocolVersion"] = nil
+        let legacy = try decoder.decode(HelloAckMessage.self, from: JSONSerialization.data(withJSONObject: oldHello))
+        let capable = try decoder.decode(HelloAckMessage.self, from: FixtureConformanceTests.fixture("hello_ack_config"))
+        let holding = try decoder.decode(LocalHubStatus.self, from: FixtureConformanceTests.fixture("hub_status_keep_awake"))
+        store.ownedObserveParentHello(endpoint, key: hub.publicKeyRaw)
+        let epoch = try #require(store.ownedParentEpoch(endpoint))
+        func hello(_ ack: HelloAckMessage) {
+            store.receive(.hello(ack, authorityPublicKey: hub.publicKeyRaw),
+                from: endpoint, generation: generation, callbackEpoch: epoch)
+        }
+        func status(_ status: LocalHubStatus) {
+            store.receive(.hubStatus(status), from: endpoint, generation: generation, callbackEpoch: epoch)
+        }
+        hello(legacy)
+        status(holding)
+        #expect(store.localHubLevel1(responder) == .unknown)
+        #expect(store.localHubConfigRoute(responder) == nil)
+
+        hello(capable)
+        status(holding)
+        #expect(store.localHubLevel1(responder) == .holding)
+        #expect(store.localHubConfigRoute(responder) != nil)
+        let changed = LocalHubResponder(port: responder.port, authRequired: true, fingerprint: app.fingerprint)
+        let moved = LocalHubResponder(port: 18798, authRequired: true, fingerprint: hub.fingerprint)
+        for different in [changed, moved, nil] {
+            #expect(store.localHubLevel1(different) == .unknown)
+            #expect(store.localHubConfigRoute(different) == nil)
+        }
+
+        for malformed in [
+            #"{"keepAwake":{"level1":"future"}}"#,
+            #"{"keepAwake":{"level1":"holding","level1Sessions":"1"}}"#,
+            #"{"keepAwake":{"level1":"holding","level1Sessions":null}}"#,
+            #"{"keepAwake":false}"#,
+            #"{}"#
+        ] {
+            status(try decoder.decode(LocalHubStatus.self, from: Data(malformed.utf8)))
+            #expect(store.localHubLevel1(responder) == .unknown)
+        }
+        status(holding)
+        store.ownedResetParentHello(endpoint)
+        status(holding)
+        #expect(store.localHubLevel1(responder) == .unknown)
+        #expect(store.localHubConfigRoute(responder) == nil)
+    }
+
+    @Test(arguments: LocalHubStatus.Level1.allCases)
+    func levelOneHasAPlainLanguageLabel(_ level1: LocalHubStatus.Level1) {
+        let labels: [LocalHubStatus.Level1: String] = [
+            .holding: "Keeping this Mac awake", .idle: "Idle", .off: "Off",
+            .unknown: "Unknown", .unsupported: "Unsupported"
+        ]
+        #expect(RemiThisMacPresentation.keepAwakeState(level1) == labels[level1])
+    }
+
     private func resolve(_ match: LocalHubMatch, observation: LocalHubResponder?) -> RemiThisMacPresentation {
         RemiThisMacPresentation.resolve(observation, match: match, appFingerprint: app.fingerprint)
     }

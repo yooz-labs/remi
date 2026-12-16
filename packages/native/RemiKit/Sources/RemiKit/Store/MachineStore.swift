@@ -457,6 +457,11 @@ public final class MachineStore {
     public private(set) var machines: [MachineState]
     public private(set) var pairingAttempts: [PairingAttemptState] = []
     /// Per-endpoint latest verified `hello_ack`, including child session daemons (#1641).
+    private var localConfig = LocalHubConfigState()
+    @ObservationIgnored private var localConfigResponder: LocalHubResponder?
+    @ObservationIgnored private var localConfigSend: Task<Void, Never>?
+    @ObservationIgnored private var localConfigTimeout: Task<Void, Never>?
+
     var helloAcksByEndpoint: [MachineEndpoint: EndpointHelloRecord] = [:]
     /// One read-only terminal view per session while its pane is open (#1639).
     public internal(set) var terminalViews: [MachineSessionKey: TerminalViewController] = [:]
@@ -1986,6 +1991,7 @@ public final class MachineStore {
 
     private func retireForeground(invalidateAnswers: Bool) {
         let activeConnections = retireForegroundState(invalidateAnswers: invalidateAnswers).connections
+        selectLocalHubConfig(nil)
         guard !activeConnections.isEmpty else { return }
         Task {
             for connection in activeConnections {
@@ -3904,6 +3910,7 @@ public final class MachineStore {
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let index = machineIndex(containing: parent)
         else { return }
+        defer { if endpoint == parent { invalidateLocalConfigIfStale() } }
         if case .connected = state {
             // A new socket generation invalidates the previous attach snapshot before child-state handling can return.
             machines[index].questionConnectionGenerations[endpoint.id] = .init(
@@ -4055,6 +4062,9 @@ public final class MachineStore {
             }
         }
 
+        defer {
+            if case .hello = event, endpoint == parent { invalidateLocalConfigIfStale() }
+        }
         switch event {
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
@@ -4063,6 +4073,41 @@ public final class MachineStore {
                   hello.socketEpoch == callbackEpoch, hello.isSessionlessHub,
                   hello.authorityKey != nil else { return }
             helloAcksByEndpoint[endpoint]?.localHubStatus = status
+        case .hubConfigRead(let response):
+            guard endpoint == parent, let route = currentLocalConfigRoute(endpoint, generation, callbackEpoch),
+                  case .read? = localConfig.pending?.work,
+                  localConfig.take(response.requestId, on: route) != nil else { return }
+            finishLocalConfigRequest()
+            localConfig.snapshot = response.snapshot
+            if response.snapshot == nil {
+                localConfig.notice = LocalHubConfigState.notice(response.error, key: nil,
+                    fallback: "Could not read this Mac's settings.")
+            }
+        case .hubConfigWrite(let response):
+            guard endpoint == parent, let route = currentLocalConfigRoute(endpoint, generation, callbackEpoch),
+                  case .write(let change, let revision, let dryRun)? = localConfig.pending?.work,
+                  localConfig.take(response.requestId, on: route) != nil else { return }
+            finishLocalConfigRequest()
+            if response.ok {
+                guard response.dryRun == dryRun, response.confirms(change),
+                      !dryRun || response.revision == revision else {
+                    recoverLocalConfig(route, key: change.key, message: "The hub returned an unexpected result. Check the current settings.")
+                    return
+                }
+                if dryRun {
+                    guard localConfig.permits(change, revision: revision) else { return }
+                    sendLocalConfig(.write(change: change, revision: revision, dryRun: false), on: route)
+                } else {
+                    rereadLocalConfig(route)
+                }
+            } else {
+                let problem = response.errors.first
+                localConfig.notice = LocalHubConfigState.notice(problem, key: change.key,
+                    fallback: "The hub did not accept this change.")
+                if response.errors.contains(where: {
+                    ["CONFIG_CONFLICT", "CONFIG_NOT_PERMITTED", "CONFIG_FILE_INVALID"].contains($0.code)
+                }) { rereadLocalConfig(route) }
+            }
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             // An ended session is no longer this socket's attachment (M2).
@@ -4175,7 +4220,7 @@ public final class MachineStore {
                 authorityKey: authority,
                 socketEpoch: callbackEpoch,
                 isSessionlessHub: acknowledgment.isSessionlessHub,
-                localHubStatus: previousHello?.socketEpoch == callbackEpoch && acknowledgment.isSessionlessHub
+                localHubStatus: previousHello?.socketEpoch == callbackEpoch && !identityChanged && acknowledgment.isSessionlessHub
                     ? previousHello?.localHubStatus : nil,
                 attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
@@ -5527,10 +5572,7 @@ extension MachineStore {
             }
             let active = saved.endpoint
             var admission: LocalHubMatch.Admission?
-            if saved.status == .connected, active.isThisMacProbeRoute, active.port == responder.port,
-               let hello = helloAcksByEndpoint[active], connectionGenerations[active] == hello.generation,
-               let epoch = hello.socketEpoch, directParentHelloFences[active]?.isCurrent(epoch) == true,
-               let key = hello.authorityKey, ClientIdentity.fingerprint(ofPublicKeyRaw: key) == fingerprint {
+            if let hello = matchedLocalHello(responder, machine: saved) {
                 admission = hello.isSessionlessHub
                     ? .hub(support: HubSupport.check(hello.ack), facts: hello.localHubStatus)
                     : .standalone
@@ -5545,6 +5587,137 @@ extension MachineStore {
                 && saved.durableMachinePublicKey != nil && saved.connectionPreference.permits(responder.endpoint))
         }
         return .unsaved
+    }
+
+    private func matchedLocalHello(_ responder: LocalHubResponder, machine: MachineState) -> EndpointHelloRecord? {
+        let active = machine.endpoint
+        guard machine.status == .connected, active.isThisMacProbeRoute, active.port == responder.port,
+              let hello = helloAcksByEndpoint[active], connectionGenerations[active] == hello.generation,
+              let epoch = hello.socketEpoch, let fence = directParentHelloFences[active],
+              let key = hello.authorityKey, let fingerprint = responder.fingerprint,
+              ClientIdentity.fingerprint(ofPublicKeyRaw: key) == fingerprint else { return nil }
+        let current = fence.snapshot()
+        guard current.0 == epoch, case .admitted(let liveKey) = current.1, liveKey == key else { return nil }
+        return hello
+    }
+
+    public func localHubLevel1(_ responder: LocalHubResponder?) -> LocalHubStatus.Level1 {
+        guard let responder, case .saved(let id, .connected, .hub) = localHubMatch(responder),
+              let machine = machine(withIdentifier: id), let hello = matchedLocalHello(responder, machine: machine),
+              HubSupport.check(hello.ack, needs: [HubConfigCapability.keepAwake]).isSupported else { return .unknown }
+        return hello.localHubStatus?.keepAwake?.level1 ?? .unknown
+    }
+
+    public func localHubConfigRoute(_ responder: LocalHubResponder?) -> LocalHubConfigRoute? {
+        guard let responder, let fingerprint = responder.fingerprint, LocalHubProbe.ports.contains(responder.port),
+              case .saved(let id, .connected, .hub) = localHubMatch(responder),
+              let machine = machine(withIdentifier: id),
+              let hello = matchedLocalHello(responder, machine: machine),
+              HubSupport.check(hello.ack, needs: [HubConfigCapability.settings]).isSupported,
+              let key = hello.authorityKey, let epoch = hello.socketEpoch,
+              localFingerprint(of: machine, route: machine.endpoint) == fingerprint else { return nil }
+        return .init(endpoint: machine.endpoint, generation: hello.generation, epoch: epoch,
+            lifetime: machine.pairingLifetime, key: key)
+    }
+
+    public func localHubConfig(_ responder: LocalHubResponder?) -> LocalHubConfigState {
+        guard let route = localHubConfigRoute(responder), localConfig.route == route else { return .init() }
+        return localConfig
+    }
+
+    /// The Mac settings page supplies the currently visible discovery match.
+    public func selectLocalHubConfig(_ responder: LocalHubResponder?) {
+        localConfigResponder = responder
+        let route = localHubConfigRoute(responder)
+        guard localConfig.route != route else { return }
+        finishLocalConfigRequest()
+        localConfig.select(route)
+        if let route { rereadLocalConfig(route) }
+    }
+
+    public func refreshLocalHubConfig(_ responder: LocalHubResponder?) {
+        let prior = localConfig.route
+        selectLocalHubConfig(responder)
+        guard let route = localConfig.route, route == prior, !localConfig.isBusy else { return }
+        localConfig.notice = nil
+        rereadLocalConfig(route)
+    }
+
+    public func editLocalHubConfig(_ change: HubConfigChange, revision: String, responder: LocalHubResponder?) {
+        guard let route = localHubConfigRoute(responder), route == localConfig.route, !localConfig.isBusy,
+              localConfig.permits(change, revision: revision), (1...64).contains(change.key.utf8.count) else { return }
+        localConfig.notice = nil
+        sendLocalConfig(.write(change: change, revision: revision, dryRun: true), on: route)
+    }
+
+    private func invalidateLocalConfigIfStale() {
+        guard localConfig.route != nil, localHubConfigRoute(localConfigResponder) != localConfig.route else { return }
+        finishLocalConfigRequest()
+        localConfig.select(nil)
+    }
+
+    private func currentLocalConfigRoute(_ endpoint: MachineEndpoint, _ generation: UUID,
+                                         _ epoch: UUID?) -> LocalHubConfigRoute? {
+        guard let route = localHubConfigRoute(localConfigResponder), route == localConfig.route,
+              route.endpoint == endpoint, route.generation == generation, route.epoch == epoch else { return nil }
+        return route
+    }
+
+    private func finishLocalConfigRequest() {
+        localConfigSend?.cancel()
+        localConfigTimeout?.cancel()
+        localConfigSend = nil
+        localConfigTimeout = nil
+    }
+
+    private func rereadLocalConfig(_ route: LocalHubConfigRoute) {
+        localConfig.snapshot = nil
+        sendLocalConfig(.read, on: route)
+    }
+
+    private func recoverLocalConfig(_ route: LocalHubConfigRoute, key: String?, message: String) {
+        localConfig.notice = .init(key: key, message: message)
+        rereadLocalConfig(route)
+    }
+
+    private func sendLocalConfig(_ work: LocalHubConfigState.Work, on route: LocalHubConfigRoute) {
+        guard localHubConfigRoute(localConfigResponder) == route, let connection = connections[route.endpoint] else { return }
+        let pending = localConfig.begin(work)
+        localConfigSend = Task { [weak self] in
+            guard !Task.isCancelled, self?.localHubConfigRoute(self?.localConfigResponder) == route else { return }
+            let timestamp = Date().ISO8601Format()
+            let result: RemiConnection.ChatSendResult
+            switch work {
+            case .read:
+                result = await connection.sendHubConfig(HubConfigReadRequest(id: pending.id, timestamp: timestamp), on: route)
+            case .write(let change, let revision, let dryRun):
+                let request = HubConfigWriteRequest(id: pending.id, timestamp: timestamp, revision: revision,
+                    dryRun: dryRun, changes: [change])
+                result = await connection.sendHubConfig(request, on: route)
+            }
+            if result != .handedOff, !Task.isCancelled {
+                self?.expireLocalConfig(pending, on: route, notInvoked: result == .notInvoked)
+            }
+        }
+        localConfigTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            self?.expireLocalConfig(pending, on: route, notInvoked: false)
+        }
+    }
+
+    private func expireLocalConfig(_ pending: LocalHubConfigState.Pending, on route: LocalHubConfigRoute, notInvoked: Bool) {
+        guard localHubConfigRoute(localConfigResponder) == route,
+              let work = localConfig.take(pending.id, on: route) else { return }
+        finishLocalConfigRequest()
+        switch work {
+        case .read:
+            localConfig.notice = localConfig.notice ?? .init(key: nil, message: "Could not read settings. Refresh to try again.")
+        case .write(let change, _, let dryRun):
+            let message = dryRun || notInvoked
+                ? "The change could not be sent or validated. Review the current settings before trying again."
+                : "The hub did not confirm the change. Check the current value before trying again."
+            recoverLocalConfig(route, key: change.key, message: message)
+        }
     }
 
     /// This is only called by the person's Add action. Recheck address ownership at the point of use.

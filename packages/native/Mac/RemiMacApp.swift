@@ -6,6 +6,7 @@ import SwiftUI
 struct RemiMacApp: App {
     @NSApplicationDelegateAdaptor(MacNotificationDelegate.self) private var notificationDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("remi.mac.show-menu-bar") private var showMenuBar = true
     @State private var localDiscovery: MacThisMacDiscovery
     @State private var notifications: NativeRelayNotifications
 
@@ -31,6 +32,7 @@ struct RemiMacApp: App {
                     identityUnavailableView
                 }
             }
+            .background(MacDelegateWindowLink(delegate: notificationDelegate, discovery: localDiscovery))
             // Three columns (210 + 380 + the conversation) need about 900 points; narrower left the
             // conversation roughly 170 points wide.
             .frame(minWidth: 900, minHeight: 560)
@@ -44,14 +46,14 @@ struct RemiMacApp: App {
         .keyboardShortcut(nil)
         .commands { MacCommands() }
 
-        MenuBarExtra {
+        MenuBarExtra(isInserted: $showMenuBar) {
             if let store = notifications.store {
                 MacLiveNeedsYouMenu(store: store, localDiscovery: localDiscovery)
             } else {
                 Text("Device identity unavailable")
             }
         } label: {
-            MacMenuBarLabel(store: notifications.store)
+            MacMenuBarLabel(store: notifications.store, discovery: localDiscovery)
         }
         .menuBarExtraStyle(.window)
 
@@ -60,7 +62,11 @@ struct RemiMacApp: App {
                 if let store = notifications.store {
                     MacPreferencesView(store: store, localDiscovery: localDiscovery)
                 } else {
-                    identityUnavailableView
+                    VStack(spacing: 16) {
+                        identityUnavailableView
+                        Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
+                    }
+                    .padding()
                     .frame(width: 520, height: 360)
                 }
             }
@@ -80,4 +86,19 @@ struct RemiMacApp: App {
         }
     }
 
+}
+
+/// Keep Dock status and notification navigation available when the menu extra is hidden.
+private struct MacDelegateWindowLink: View {
+    @Environment(\.openWindow) private var openWindow
+    let delegate: MacNotificationDelegate
+    let discovery: MacThisMacDiscovery
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .onAppear {
+                delegate.localDiscovery = discovery
+                delegate.openMainWindow = { [openWindow] in openWindow(id: "main") }
+            }
+    }
 }

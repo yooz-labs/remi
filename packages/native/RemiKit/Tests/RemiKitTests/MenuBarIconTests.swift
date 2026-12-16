@@ -2,40 +2,6 @@ import Foundation
 import Testing
 @testable import RemiUI
 
-@Suite struct MenuBarStatusTests {
-    private func label(_ status: RemiMenuBarStatus) -> String { String(localized: status.accessibilityLabel) }
-
-    @Test func nothingWaitingIsIdleWithNoCount() {
-        let status = RemiMenuBarStatus(pendingCount: 0, identityAvailable: true)
-        #expect(!status.needsYou)
-        #expect(status.count == nil)
-        #expect(label(status) == "Remi, no pending requests")
-    }
-
-    @Test func waitingRequestsFillTheIconAndShowTheCount() {
-        let one = RemiMenuBarStatus(pendingCount: 1, identityAvailable: true)
-        #expect(one.needsYou)
-        #expect(one.count == 1)
-        #expect(label(one) == "Remi, 1 pending request")
-        let several = RemiMenuBarStatus(pendingCount: 4, identityAvailable: true)
-        #expect(several.count == 4)
-        #expect(label(several) == "Remi, 4 pending requests")
-    }
-
-    @Test func withoutAnIdentityNothingCanBeAnswered() {
-        let status = RemiMenuBarStatus(pendingCount: 3, identityAvailable: false)
-        #expect(!status.needsYou)
-        #expect(status.count == nil)
-        #expect(label(status) == "Remi unavailable")
-    }
-
-    @Test func aNegativeCountIsNone() {
-        let status = RemiMenuBarStatus(pendingCount: -2, identityAvailable: true)
-        #expect(status.pendingCount == 0)
-        #expect(!status.needsYou)
-    }
-}
-
 #if canImport(AppKit)
 import AppKit
 
@@ -49,11 +15,14 @@ import AppKit
         return try #require(NSImage(contentsOf: url), "the menu bar glyph mask is missing from the Mac asset catalog")
     }
 
-    /// The icon drawn into a 2x bitmap (36 by 36 pixels): the alpha of every pixel.
     private func alphas(needsYou: Bool) throws -> [[Double]] {
+        try alphas(base: needsYou ? .needsYou : .calm, scale: 2)
+    }
+
+    private func alphas(base: RemiMenuBarStatus.Base, scale: Int, hold: Bool = false, contrast: Bool = false) throws -> [[Double]] {
         let mask = try mask()
-        let image = try #require(RemiMenuBarIcon.image(needsYou: needsYou, mask: mask))
-        let side = 36
+        let image = try #require(RemiMenuBarIcon.image(base: base, mask: mask, holding: hold, increasedContrast: contrast))
+        let side = Int(RemiMenuBarIcon.size.width) * scale
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -117,6 +86,39 @@ import AppKit
         // And it is a good part of the square, not a speck, but with room round it: a little over a
         // half of the 16 pt square, which is 18 pixels at 2x.
         #expect(bottom - top + 1 >= 17 && bottom - top + 1 <= 19)
+    }
+
+    @Test(arguments: [1, 2])
+    func disconnectedHasGapsAndIncreaseContrastStrengthensTheGlyph(scale: Int) throws {
+        let calm = try alphas(base: .calm, scale: scale)
+        let normal = try alphas(base: .offline, scale: scale)
+        let contrast = try alphas(base: .offline, scale: scale, contrast: true)
+        let edge = normal[scale]
+        #expect(edge[(4 * scale)..<(14 * scale)].contains { $0 < 0.1 })
+        #expect(edge[(4 * scale)..<(14 * scale)].contains { $0 > 0.7 })
+        #expect(edge == contrast[scale])
+        let middle = (5 * scale)..<(13 * scale)
+        let standardGlyph = middle.flatMap { y in middle.map { x in normal[y][x] } }
+        let contrastGlyph = middle.flatMap { y in middle.map { x in contrast[y][x] } }
+        #expect((standardGlyph.max() ?? 0) < 0.61)
+        #expect((contrastGlyph.max() ?? 0) > 0.9)
+        #expect(calm != normal)
+    }
+
+    @Test(arguments: [1, 2], [false, true])
+    func holdDotHasAHaloAndOnlyAppearsOnConnectedStates(scale: Int, contrast: Bool) throws {
+        for base in [RemiMenuBarStatus.Base.calm, .needsYou, .offline, .unavailable] {
+            let ordinary = try alphas(base: base, scale: scale, contrast: contrast)
+            let hold = try alphas(base: base, scale: scale, hold: true, contrast: contrast)
+            if base == .calm || base == .needsYou {
+                #expect(ordinary != hold)
+                let nearDot = hold[(15 * scale)..<(17 * scale)].flatMap { $0[(14 * scale)..<(17 * scale)] }
+                #expect(nearDot.contains { $0 > 0.95 })
+                #expect(hold[15 * scale][11 * scale] == ordinary[15 * scale][11 * scale])
+            } else {
+                #expect(ordinary == hold)
+            }
+        }
     }
 
     @Test func theEmptyStateHasAnEmptyMiddleAndTheWaitingStateAFilledOne() throws {

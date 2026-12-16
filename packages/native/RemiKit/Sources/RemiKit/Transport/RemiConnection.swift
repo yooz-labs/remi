@@ -169,6 +169,8 @@ public enum RemiConnectionState: Sendable, Equatable {
 public enum RemiInboundEvent: Sendable, Equatable {
     case hello(HelloAckMessage, authorityPublicKey: Data? = nil)
     case hubStatus(LocalHubStatus)
+    case hubConfigRead(HubConfigReadResponse)
+    case hubConfigWrite(HubConfigWriteResponse)
     case sessions(SessionListResponse)
     case question(QuestionMessage)
     case questionResolved(QuestionResolvedMessage)
@@ -731,6 +733,30 @@ public actor RemiConnection {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
         }
+    }
+
+    /// Sends once, directly to the same signed local hub that admitted the editor.
+    func sendHubConfig<T: Encodable & Sendable>(_ message: T, on route: LocalHubConfigRoute) async -> ChatSendResult {
+        guard !Task.isCancelled, let origin = chatOrigin(),
+              let socket, isHubConfigSocket, authenticatedServerPublicKey == route.key,
+              directParentHelloFence.isCurrent(route.epoch) else { return .notInvoked }
+        let attempt = ChatAttempt(origin: origin)
+        do {
+            let data = try encoder.encode(message)
+            guard data.count <= 16 * 1024 else { return .notInvoked }
+            // The actor owns the socket and no suspension separates these checks from send.
+            try validateChatOrigin(attempt)
+            attempt.invoked = true
+            try await socket.send(.data(data))
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
+    }
+
+    private var isHubConfigSocket: Bool {
+        guard applicationAdmitted, configuration.relayPin == nil, configuration.url.scheme == "ws",
+              configuration.url.host == "127.0.0.1" || configuration.url.host?.lowercased() == "localhost",
+              authenticatedServerPublicKey != nil, let hello = admittedHello, hello.isSessionlessHub else { return false }
+        return HubSupport.check(.init(hello), needs: [HubConfigCapability.settings]).isSupported
     }
 
     /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
@@ -1580,6 +1606,14 @@ public actor RemiConnection {
             if chatSocketAuthenticated, admittedHello?.isSessionlessHub == true,
                let status = try? decoder.decode(LocalHubStatus.self, from: data) {
                 eventHandler(.hubStatus(status))
+            }
+        case "config_read_response":
+            if isHubConfigSocket, let response = try? decoder.decode(HubConfigReadResponse.self, from: data) {
+                eventHandler(.hubConfigRead(response))
+            }
+        case "config_write_response":
+            if isHubConfigSocket, let response = try? decoder.decode(HubConfigWriteResponse.self, from: data) {
+                eventHandler(.hubConfigWrite(response))
             }
         case "session_list_response":
             let message = try decoder.decode(SessionListResponse.self, from: data)
