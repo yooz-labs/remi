@@ -177,13 +177,15 @@ struct PhonePreferencesSheet: View {
     @ViewBuilder private var backgroundPushSection: some View {
         if let store, let relayNotifications, !store.machines.isEmpty {
             Section {
+                let eligible = Set(store.notificationEligibleEndpoints)
                 ForEach(store.machines) { machine in
                     PhonePushStatusRow(
                         name: machine.displayName,
                         state: store.pairedNotificationState(for: machine.endpoint),
+                        eligible: eligible.contains(machine.endpoint),
                         connected: machine.status == .connected,
                         busy: relayNotifications.enabling,
-                        retry: { relayNotifications.enable(on: machine.endpoint) }
+                        enable: { relayNotifications.enable(on: machine.endpoint) }
                     )
                 }
                 if let notice = relayNotifications.notice {
@@ -203,9 +205,11 @@ struct PhonePreferencesSheet: View {
 private struct PhonePushStatusRow: View {
     let name: String
     let state: PairedNotificationState?
+    /// A relay pairing still waiting for its first READY cannot hold a registration yet.
+    let eligible: Bool
     let connected: Bool
     let busy: Bool
-    let retry: () -> Void
+    let enable: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
@@ -225,9 +229,12 @@ private struct PhonePushStatusRow: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if state?.offersRetry == true {
-                Button(PairedNotificationControls.enableTitle(for: state), systemImage: "arrow.clockwise", action: retry)
-                    .disabled(busy || !connected)
+            // The Mac and iPhone machine menus' rules: Enable for an unregistered or revoked
+            // machine, Retry or Continue where the host may now accept it.
+            if eligible, PairedNotificationControls.showsEnable(for: state) {
+                Button(PairedNotificationControls.enableTitle(for: state),
+                       systemImage: PairedNotificationControls.enableSystemImage(for: state), action: enable)
+                    .disabled(PairedNotificationControls.enableDisabled(for: state, busy: busy, connected: connected))
             }
         }
         .frame(minHeight: RemiTheme.Size.minimumTapTarget)

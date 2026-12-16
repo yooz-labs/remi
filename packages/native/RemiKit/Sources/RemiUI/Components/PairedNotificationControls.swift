@@ -18,14 +18,28 @@ public struct PairedNotificationControls: View {
             Text(state.title).foregroundStyle(.secondary)
             if let guidance = state.guidance { Text(guidance).foregroundStyle(.secondary) }
         }
-        if state != .registered {
-            Button(Self.enableTitle(for: state), systemImage: state?.offersRetry == true ? "arrow.clockwise" : "bell.badge",
-                   action: enable)
-                .disabled(busy || !connected || state == .registering)
+        if Self.showsEnable(for: state) {
+            Button(Self.enableTitle(for: state), systemImage: Self.enableSystemImage(for: state), action: enable)
+                .disabled(Self.enableDisabled(for: state, busy: busy, connected: connected))
         }
         if state != .disabled {
             Button("Revoke notifications", systemImage: "bell.slash", action: revoke).disabled(busy)
         }
+    }
+
+    /// Whether the Enable, Retry or Continue action is offered: for every state but
+    /// `.registered`, including an unregistered (`nil`) or revoked (`.disabled`) machine.
+    public static func showsEnable(for state: PairedNotificationState?) -> Bool {
+        state != .registered
+    }
+
+    /// The action needs a connected machine and no registration already running.
+    public static func enableDisabled(for state: PairedNotificationState?, busy: Bool, connected: Bool) -> Bool {
+        busy || !connected || state == .registering
+    }
+
+    public static func enableSystemImage(for state: PairedNotificationState?) -> String {
+        state?.offersRetry == true ? "arrow.clockwise" : "bell.badge"
     }
 
     public static func enableTitle(for state: PairedNotificationState?) -> String {

@@ -216,6 +216,19 @@ struct PairedNotificationTests {
         #expect(PairedNotificationControls.enableTitle(for: .failed) == "Retry notifications")
         #expect(PairedNotificationControls.enableTitle(for: .renewalRequired) == "Continue notifications")
         #expect(PairedNotificationControls.enableTitle(for: nil) == "Enable notifications")
+        #expect(PairedNotificationControls.enableTitle(for: .disabled) == "Enable notifications")
+        // An unregistered or revoked machine is offered Enable, like the Retry states.
+        for state in [nil, PairedNotificationState.disabled, .hostSetupRequired, .failed, .renewalRequired, .unsupported] {
+            #expect(PairedNotificationControls.showsEnable(for: state), "\(String(describing: state)) has no Enable action")
+        }
+        #expect(!PairedNotificationControls.showsEnable(for: .registered))
+        #expect(PairedNotificationControls.enableSystemImage(for: nil) == "bell.badge")
+        #expect(PairedNotificationControls.enableSystemImage(for: .failed) == "arrow.clockwise")
+        let revokedConnected = PairedNotificationControls.enableDisabled(for: .disabled, busy: false, connected: true)
+        let offline = PairedNotificationControls.enableDisabled(for: nil, busy: false, connected: false)
+        let running = PairedNotificationControls.enableDisabled(for: .registering, busy: false, connected: true)
+        #expect(revokedConnected == false, "A connected revoked machine can be enabled")
+        #expect(offline && running)
         #expect(PairedNotificationStatusLabel.systemImage(for: .registered) == "checkmark.circle.fill")
         #expect(PairedNotificationStatusLabel.systemImage(for: .hostSetupRequired) == "exclamationmark.triangle.fill")
     }
