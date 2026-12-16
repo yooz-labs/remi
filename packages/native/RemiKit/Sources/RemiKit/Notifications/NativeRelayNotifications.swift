@@ -119,6 +119,9 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var pendingRevocations: Set<String> = []
     @ObservationIgnored private var retryPolicy = PairedNotificationRetryPolicy()
     @ObservationIgnored private var permissionRevokedHosts: Set<String> = []
+    /// The OS notification permission as last read (the automatic refresh, or an Enable or
+    /// authorization the person granted). An automatic relay refresh needs it allowed.
+    @ObservationIgnored private var notificationsAuthorized = false
     @ObservationIgnored private var lastRevocations: [String: Date] = [:]
     @ObservationIgnored private var lastAPNsRegistration: Date?
     #if DEBUG
@@ -385,6 +388,10 @@ public final class NativeRelayNotifications {
             }
         }
         guard let store, let preferences else { return }
+        store.automaticRelayRefreshAdmission = { [weak self, weak store] endpoint in
+            guard let self, let store else { return nil }
+            return self.admitAutomaticRelayRefresh(endpoint, on: store)
+        }
         onForegroundActivate?(store)
         if store.updateNotificationPreferences(NativeNotificationPreferences.read(from: preferences)) { retryPolicy.resetAll() }
         let alreadyStarted = started
@@ -674,6 +681,7 @@ public final class NativeRelayNotifications {
         guard !fixtureRequested else { return }
         #endif
         guard foreground, store != nil else { return }
+        notificationsAuthorized = true
         registerWithAPNs(force: true)
         if let latestToken { acceptPushToken(latestToken) }
     }
@@ -735,6 +743,7 @@ public final class NativeRelayNotifications {
             guard self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else { return }
             let allowed = await self.requestPermission()
             guard self.isEnableCurrent(current, epoch, attempt, endpoint), !Task.isCancelled else { return }
+            self.notificationsAuthorized = allowed
             guard allowed else {
                 self.notice = "Notification permission is unavailable. Review Remi in system notification settings."
                 self.enabling = false; return
@@ -1134,30 +1143,71 @@ public final class NativeRelayNotifications {
         allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
         #endif
         guard foreground, store === current, !Task.isCancelled else { return }
+        notificationsAuthorized = allowed
         for machine in current.machines where machine.status == .connected {
             let host = machine.id, endpoint = machine.endpoint
             if !allowed || disabledHosts.contains(host) {
                 if !allowed, permissionRevokedHosts.insert(host).inserted { pendingRevocations.insert(host) }
                 if pendingRevocations.contains(host), Date().timeIntervalSince(lastRevocations[host] ?? .distantPast) >= 60 {
                     lastRevocations[host] = Date()
-                    if await current.revokePairedNotifications(on: endpoint) { pendingRevocations.remove(host) }
+                    if await current.revokePairedNotifications(on: endpoint, announce: false) {
+                        pendingRevocations.remove(host)
+                    }
                 }
                 continue
             }
             if permissionRevokedHosts.remove(host) != nil { retryPolicy.reset(host: host) }
             guard tokenEnvironment != nil, latestToken != nil else { registerWithAPNs(); continue }
+            // A machine whose registration is already in flight is skipped, not raced, and
+            // the skip is not an attempt.
+            guard !current.notificationAttemptInFlight(for: endpoint) else { continue }
             let admission = current.notificationAdmissionEpoch(for: endpoint)
             guard retryPolicy.shouldAttempt(host: host, state: current.pairedNotificationState(for: endpoint),
                                             admission: admission, now: Date()) else { continue }
             // Direct and relay routes share this path; a relay route registers on its
-            // active socket and is never torn down here. A machine whose registration
-            // is already in flight is skipped, not raced.
+            // active socket and is never torn down here.
+            let inputs = current.notificationInputsGeneration
             await current.ensurePushSubscription(for: endpoint)
             guard foreground, store === current, !Task.isCancelled else { return }
-            retryPolicy.record(host: host, state: current.pairedNotificationState(for: endpoint),
-                               admission: admission, now: Date())
+            recordAutomaticAttempt(host: host, endpoint: endpoint, admission: admission, inputs: inputs, on: current)
         }
     }
+
+    /// The store's own token, preference, READY and admission refreshes of an enabled relay
+    /// route pass the same permission, Disable and backoff checks as the refresh above, and
+    /// are recorded the same way. Nil skips the refresh.
+    private func admitAutomaticRelayRefresh(_ endpoint: MachineEndpoint,
+                                            on current: MachineStore) -> (@MainActor () -> Void)? {
+        guard foreground, store === current, notificationsAuthorized,
+              let host = current.notificationHostID(for: endpoint), !disabledHosts.contains(host) else { return nil }
+        let admission = current.notificationAdmissionEpoch(for: endpoint)
+        guard retryPolicy.shouldAttempt(host: host, state: current.pairedNotificationState(for: endpoint),
+                                        admission: admission, now: Date()) else { return nil }
+        let inputs = current.notificationInputsGeneration
+        return { [weak self, weak current] in
+            guard let self, let current, self.store === current else { return }
+            self.recordAutomaticAttempt(host: host, endpoint: endpoint, admission: admission, inputs: inputs, on: current)
+        }
+    }
+
+    /// Records an automatic attempt in the host's backoff, unless the token or the preferences
+    /// changed while it ran. That change reset the backoff for the new inputs, and the stale
+    /// attempt, which carried the old ones, must not park them for another minute.
+    private func recordAutomaticAttempt(host: String, endpoint: MachineEndpoint, admission: Int?,
+                                        inputs: Int, on current: MachineStore) {
+        guard current.notificationInputsGeneration == inputs else { return }
+        retryPolicy.record(host: host, state: current.pairedNotificationState(for: endpoint),
+                           admission: admission, now: Date())
+    }
+
+    #if DEBUG
+    /// Whether the backoff lets the automatic refresh register this route's machine now.
+    func ownedAutomaticAttemptAllowed(for endpoint: MachineEndpoint) -> Bool {
+        guard let current = store, let host = current.notificationHostID(for: endpoint) else { return false }
+        return retryPolicy.shouldAttempt(host: host, state: current.pairedNotificationState(for: endpoint),
+                                         admission: current.notificationAdmissionEpoch(for: endpoint), now: Date())
+    }
+    #endif
     private func clientID() -> String {
         guard let preferences else { return UUID().uuidString.lowercased() }
         let key = "remi.native.client-id"

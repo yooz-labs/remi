@@ -511,6 +511,33 @@ struct PairedNotificationTests {
         }
     }
 
+    /// A coordinator whose store holds one relay route on an admitted, never-started socket,
+    /// with the token accepted. `authorized` is the OS permission its refresh reads; with
+    /// `enabled`, push trust is committed and the route's relay registration is restored, so
+    /// the store's own token, preference and READY refreshes apply to it.
+    @MainActor private static func relayCoordinator(
+        _ context: OwnedIdentityContext, identity: ClientIdentity, port: Int, suite: String,
+        authorized: Bool, enabled: Bool
+    ) throws -> (coordinator: NativeRelayNotifications, store: MachineStore, endpoint: MachineEndpoint, generation: UUID) {
+        let machineKey = ClientIdentity().publicKeyRaw
+        let pin = try RelayMachinePin(relayURL: "wss://127.0.0.1:\(port)", machinePublicKey: RelayCrypto.b64(machineKey))
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: port, relayPin: pin)
+        if enabled {
+            try context.push.commitMachine(room: RelayCrypto.room(machineKey), machinePublicKey: machineKey,
+                origin: "https://127.0.0.1:\(port)", relayURL: pin.relayURL, authority: identity.pushAuthority,
+                generation: try context.push.generation())
+        }
+        let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+            defaultsSuite: suite, ownedForegroundEndpoints: [endpoint],
+            ownedNotificationAuthorization: authorized, ownedAPNsEnvironment: "sandbox")
+        let store = try #require(coordinator.store)
+        store.ownedSuppressConnectionStart = true
+        if enabled { #expect(store.restoreRelayNotificationIntent(on: endpoint)) }
+        coordinator.activate()
+        let generation = try #require(store.connectionGenerations[endpoint])
+        return (coordinator, store, endpoint, generation)
+    }
+
     /// The Preferences sheet asks APNs for a token right after the OS grants permission,
     /// without an Enable running. A failure from that path, or a token whose signed APNs
     /// environment cannot be resolved, is published for the sheet's Retry instead of being
@@ -548,6 +575,100 @@ struct PairedNotificationTests {
             #expect(coordinator.registrationIssue == nil)
             try await Task.sleep(for: .milliseconds(200))
             #expect(coordinator.registrationIssue == nil, "A resolved environment does not publish the issue again")
+        }
+    }
+
+    /// The store's own token and READY refreshes of an enabled relay route pass the
+    /// coordinator's backoff, and none of them raises `relayNotificationNotice`, which is
+    /// for explicit actions only (CP-FINAL).
+    @MainActor @Test func automaticRelayRefreshesRespectBackoffAndRaiseNoBanner() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let (coordinator, store, endpoint, generation) = try Self.relayCoordinator(context,
+                identity: try #require(identity), port: 28_937, suite: suite, authorized: true, enabled: true)
+            defer { store.ownedBeforeRelayRegisterExchange = nil; coordinator.background() }
+            let probe = RelayRegisterProbe()
+            store.ownedBeforeRelayRegisterExchange = { probe.requests.append($0) }
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+
+            // The new token's refresh registers once; the relay is not ready, so it fails.
+            try await Self.wait("the token's registration") {
+                probe.requests.count == 1 && store.pairedNotificationState(for: endpoint) == .failed
+            }
+            #expect(!coordinator.ownedAutomaticAttemptAllowed(for: endpoint), "The failure is in the backoff")
+
+            // READY for the parked host waits out its backoff.
+            store.receive(.relayReady, from: endpoint, generation: generation)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(probe.requests.count == 1, "A READY refresh bypassed the backoff")
+            #expect(store.relayNotificationNotice == nil, "An automatic refresh raised a banner")
+            #expect(coordinator.notice == nil)
+        }
+    }
+
+    /// Without OS permission, the store's own token and READY refreshes do not register, and
+    /// the automatic revocation that follows raises no banner either (CP-FINAL).
+    @MainActor @Test func automaticRelayRefreshesNeedPermissionAndRevokeQuietly() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let (coordinator, store, endpoint, generation) = try Self.relayCoordinator(context,
+                identity: try #require(identity), port: 28_938, suite: suite, authorized: false, enabled: true)
+            defer { store.ownedBeforeRelayRegisterExchange = nil; coordinator.background() }
+            let probe = RelayRegisterProbe()
+            store.ownedBeforeRelayRegisterExchange = { probe.requests.append($0) }
+            // The refresh's first pass sees no connected machine, so nothing is revoked yet.
+            try await Task.sleep(for: .milliseconds(200))
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            store.receive(.relayReady, from: endpoint, generation: generation)
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(probe.requests.isEmpty, "An automatic refresh registered without OS permission")
+
+            // The next pass (every three seconds) revokes the connected machine without a banner.
+            try await Self.wait("the automatic revocation") { store.pairedNotificationState(for: endpoint) == .disabled }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(probe.requests.isEmpty)
+            #expect(store.relayNotificationNotice == nil, "The automatic revocation raised a banner")
+            #expect(coordinator.notice == nil)
+        }
+    }
+
+    /// A new token resets the backoff while a registration is in flight. That attempt, which
+    /// carries the old token, fails, and its failure must not park the new token for a minute:
+    /// the new token registers at once (CP-FINAL).
+    @MainActor @Test func aStaleAttemptCannotUndoATokenResetOfTheBackoff() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            // Not yet enabled: the first registration is the coordinator's refresh itself.
+            let (coordinator, store, endpoint, generation) = try Self.relayCoordinator(context,
+                identity: try #require(identity), port: 28_939, suite: suite, authorized: true, enabled: false)
+            let probe = RelayRegisterProbe()
+            defer { probe.released = true; probe.releasedAll = true; store.ownedBeforeRelayRegisterExchange = nil; coordinator.background() }
+            // Every registration is held: the first until the token changes, the new token's
+            // follow-up until the end, so only the stale attempt can touch the backoff.
+            store.ownedBeforeRelayRegisterExchange = { request in
+                probe.requests.append(request)
+                let first = probe.requests.count == 1
+                while !(first ? probe.released : probe.releasedAll) { try? await Task.sleep(for: .milliseconds(10)) }
+            }
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            try await Self.wait("the refresh's registration in flight") { probe.requests.count == 1 }
+            #expect(probe.requests[0].token == String(repeating: "ab", count: 32))
+
+            let newer = Data(repeating: 0xcd, count: 32)
+            #expect(coordinator.installPushToken(newer, environment: "sandbox", on: store))
+            probe.released = true
+            try await Self.wait("the stale attempt's failure") { store.pairedNotificationState(for: endpoint) == .failed }
+            try await Self.wait("the new token's registration") { probe.requests.count == 2 }
+            #expect(probe.requests[1].token == RelayCrypto.hex(newer))
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(coordinator.ownedAutomaticAttemptAllowed(for: endpoint),
+                    "The stale attempt's failure parked the new token")
         }
     }
 
@@ -914,4 +1035,5 @@ struct PairedNotificationTests {
 @MainActor private final class RelayRegisterProbe {
     var requests: [RelayPushRequest] = []
     var released = false
+    var releasedAll = false
 }
