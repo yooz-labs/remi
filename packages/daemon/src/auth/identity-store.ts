@@ -54,7 +54,33 @@ export interface PendingKey {
 }
 const PENDING_TTL_MS = 600_000;
 const MAX_PENDING_KEYS = 32;
-type StoredAuthorizedKey = AuthorizedKey & { readonly authorizationEpoch?: string };
+type StoredAuthorizedKey = AuthorizedKey & {
+  readonly authorizationEpoch?: string;
+  /**
+   * The `settings` scope (#1805, ADR 0052): present only after `remi keys grant <fp> settings`, a
+   * fresh generation per grant, removed by `remi keys revoke <fp> settings` and absent on every
+   * record approved without it. A settings write re-reads it under this store's lock and refuses
+   * when it is gone or differs from the one the write started with.
+   */
+  readonly settingsGrant?: string;
+};
+
+/** The settings authority of one device key, read under the store's lock. */
+export interface SettingsAuthority {
+  readonly fingerprint: string;
+  readonly label: string;
+  /** The device's grant generation; null when the key is not authorized. */
+  readonly authorizationEpoch: string | null;
+  /** The settings grant generation; null without the scope. */
+  readonly settingsGrant: string | null;
+}
+
+export class UnknownAuthorizedKeyError extends Error {
+  constructor(fingerprint: string) {
+    super(`No authorized key with exact fingerprint ${fingerprint}`);
+    this.name = 'UnknownAuthorizedKeyError';
+  }
+}
 /**
  * Pending slots only a pairing claim may take (#1275 review): a flood of unknown keys cannot keep a
  * phone the person is pairing out of the queue. Ordinary first connections get the other 28.
@@ -282,6 +308,7 @@ export class IdentityStore {
         !validDate(key['addedAt']) ||
         (key['lastUsedAt'] !== null && !validDate(key['lastUsedAt'])) ||
         ('authorizationEpoch' in key && !isAuthorityEpoch(key['authorizationEpoch'])) ||
+        ('settingsGrant' in key && !isAuthorityEpoch(key['settingsGrant'])) ||
         seen.has(key['fingerprint'] as string)
       )
         throw new Error('Authorized keys file has invalid records');
@@ -511,6 +538,84 @@ export class IdentityStore {
   }
   listAuthorizedKeys(): readonly AuthorizedKey[] {
     return this.loadAuthorizedKeys().keys;
+  }
+
+  // -- The settings scope (#1805, ADR 0052) --
+
+  /** Whether the authorized key with this exact fingerprint holds the settings scope. */
+  hasSettingsGrant(fingerprint: string): boolean {
+    const key = this.loadAuthorizedKeys().keys.find((k) => k.fingerprint === fingerprint) as
+      | StoredAuthorizedKey
+      | undefined;
+    return key?.settingsGrant !== undefined;
+  }
+
+  /**
+   * Grant the settings scope to an authorized key, at the terminal only (no wire message calls
+   * this). A key that already holds it keeps its generation; returns false then.
+   */
+  grantSettings(fingerprint: string): boolean {
+    return this.transaction(() => {
+      const file = this.loadAuthorizedKeys();
+      const key = file.keys.find((k) => k.fingerprint === fingerprint) as
+        | StoredAuthorizedKey
+        | undefined;
+      if (!key) throw new UnknownAuthorizedKeyError(fingerprint);
+      if (key.settingsGrant !== undefined) return false;
+      const updated: StoredAuthorizedKey = {
+        ...key,
+        authorizationEpoch: key.authorizationEpoch ?? newAuthorityEpoch(),
+        settingsGrant: newAuthorityEpoch(),
+      };
+      this.writeAuthorizedKeys({
+        ...file,
+        keys: file.keys.map((k) => (k === key ? updated : k)),
+      });
+      return true;
+    });
+  }
+
+  /** Remove the settings scope; false when the key did not hold it. */
+  revokeSettings(fingerprint: string): boolean {
+    return this.transaction(() => {
+      const file = this.loadAuthorizedKeys();
+      const key = file.keys.find((k) => k.fingerprint === fingerprint) as
+        | StoredAuthorizedKey
+        | undefined;
+      if (!key) throw new UnknownAuthorizedKeyError(fingerprint);
+      if (key.settingsGrant === undefined) return false;
+      const { settingsGrant: _removed, ...rest } = key;
+      this.writeAuthorizedKeys({
+        ...file,
+        keys: file.keys.map((k) => (k === key ? (rest as StoredAuthorizedKey) : k)),
+      });
+      return true;
+    });
+  }
+
+  /**
+   * Read a device key's settings authority and run one synchronous decision under the store's
+   * lock, so an approval, a revoke or a scope change cannot interleave with the effect. A legacy
+   * record without a grant generation gets one (the same lazy migration as
+   * {@link captureAuthorizationEpoch}); nothing else is written.
+   */
+  withSettingsAuthority<T>(
+    publicKey: string,
+    operation: (authority: SettingsAuthority | null) => T,
+  ): T {
+    return this.transaction(() => {
+      this.decideAuthorizationEpoch(publicKey, () => null, true);
+      const key = this.loadAuthorizedKeys().keys.find((k) => k.publicKey === publicKey) as
+        | StoredAuthorizedKey
+        | undefined;
+      if (!key) return operation(null);
+      return operation({
+        fingerprint: key.fingerprint,
+        label: key.label,
+        authorizationEpoch: key.authorizationEpoch ?? null,
+        settingsGrant: key.settingsGrant ?? null,
+      });
+    });
   }
 
   // -- Pairing records (#1275, ADR 0037) --

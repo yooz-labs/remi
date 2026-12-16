@@ -855,6 +855,7 @@ if (cliSubcommand === 'pair') {
         ...(cliPublicOnly !== undefined && { publicOnly: cliPublicOnly }),
         ...(cliLabel !== undefined && { label: cliLabel }),
         ...(cliRemoveFingerprint !== undefined && { removeFingerprint: cliRemoveFingerprint }),
+        subcommandArgs: parsedArgs.subcommandArgs,
       }),
     );
   }
