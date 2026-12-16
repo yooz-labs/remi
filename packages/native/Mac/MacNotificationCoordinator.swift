@@ -14,36 +14,6 @@ final class MacNotificationRouter {
     var notice: String?
 }
 
-@MainActor
-private final class MacLocalQuestionActions {
-    static let shared = MacLocalQuestionActions()
-    private struct Binding {
-        let plan: LocalQuestionNotificationPlan
-        let store: MachineStore
-        let title: String
-    }
-    private var bindings: [String: Binding] = [:]
-
-    func bind(id: String, plan: LocalQuestionNotificationPlan, store: MachineStore, title: String) -> Bool {
-        guard bindings.count < 128 else { return false }
-        bindings[id] = Binding(plan: plan, store: store, title: title)
-        return true
-    }
-
-    func remove(ids: [String]) {
-        for id in ids { bindings.removeValue(forKey: id) }
-    }
-
-    func answer(id: String, category: String, identifier: String, title: String, body: String,
-                destination: RemiNavigationDestination) async -> LocalNotificationAnswerOutcome {
-        guard category == LocalQuestionNotificationPlan.categoryIdentifier,
-              let binding = bindings.removeValue(forKey: id), binding.plan.destination == destination,
-              binding.title == title, binding.plan.body == body,
-              binding.store === NativeRelayNotifications.shared.store else { return .refused }
-        return await binding.store.answerLocalNotification(binding.plan, identifier: identifier)
-    }
-}
-
 enum MacNotificationAccess: Sendable, Equatable {
     case unknown
     case notDetermined
@@ -148,17 +118,14 @@ final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNoti
         guard let destination = MacNotificationCoordinator.destination(
             from: response.notification.request.content.userInfo
         ) else { return }
-        if response.actionIdentifier == LocalQuestionNotificationPlan.yesIdentifier ||
-            response.actionIdentifier == LocalQuestionNotificationPlan.noIdentifier {
+        if LocalQuestionNotificationActions.isAnswerAction(response.actionIdentifier) {
             let content = response.notification.request.content
-            let outcome = await MacLocalQuestionActions.shared.answer(id: response.notification.request.identifier,
+            let outcome = await LocalQuestionNotificationActions.shared.answer(id: response.notification.request.identifier,
                 category: content.categoryIdentifier, identifier: response.actionIdentifier,
                 title: content.title, body: content.body, destination: destination)
-            guard outcome != .delivered else { return }
+            guard let notice = LocalQuestionNotificationActions.notice(for: outcome) else { return }
             await MainActor.run {
-                MacNotificationRouter.shared.notice = outcome == .uncertain
-                    ? "Delivery couldn't be confirmed. Check the current request before answering again."
-                    : "This notification can no longer answer the request. Review it in Remi."
+                MacNotificationRouter.shared.notice = notice
                 MacNotificationRouter.shared.destination = destination
             }
             return
@@ -180,39 +147,29 @@ enum MacNotificationCoordinator {
         store: MachineStore
     ) async {
         guard NativeNotificationPreferences.read(from: .standard).questions else { return }
-        let plan = store.localQuestionNotification(for: destination)
-        let actionsPublished: Bool
-        if plan != nil {
-            actionsPublished = await NativeRelayNotifications.shared.mergeLocalNotificationCategories(
-                [LocalQuestionNotificationPlan.category])
-        } else { actionsPublished = false }
+        let actions = LocalQuestionNotificationActions.shared
+        let plan = await actions.actionablePlan(for: destination, store: store)
         let summariesEnabled = UserDefaults.standard.object(
             forKey: QuestionNotificationSummarizer.preferenceKey
         ) as? Bool ?? true
-        let summarizedBody: String
-        if let plan, actionsPublished { summarizedBody = plan.body }
+        // A body behind Yes/No buttons is the exact question, never a summary.
+        let shownBody: String
+        if let plan { shownBody = plan.body }
         else {
-            summarizedBody = summariesEnabled
+            shownBody = summariesEnabled
                 ? await QuestionNotificationSummarizer.shared.summary(questionID: id, text: body)
                 : QuestionNotificationSummarizer.fallback(for: body)
         }
         guard NativeNotificationPreferences.read(from: .standard).questions,
               store.machine(withIdentifier: destination.machineID)?.questions.contains(message) == true else { return }
         let content = UNMutableNotificationContent()
-        content.title = PushDisplayText.escape(title)
-        content.body = PushDisplayText.escape(summarizedBody)
-        if let plan, actionsPublished, store.localQuestionNotification(for: destination) == plan,
-           MacLocalQuestionActions.shared.bind(id: id, plan: plan, store: store, title: content.title) {
-            content.categoryIdentifier = LocalQuestionNotificationPlan.categoryIdentifier
-            content.body = plan.body
-        }
+        actions.apply(id: id, title: title, body: shownBody, plan: plan, destination: destination,
+            store: store, to: content)
         RemiPushPresentation.apply(.question, sessionID: destination.sessionID, to: content)
         content.userInfo = destinationUserInfo(destination)
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        do { try await UNUserNotificationCenter.current().add(request) }
-        catch {
-            MacLocalQuestionActions.shared.remove(ids: [id])
-            MacNotificationRouter.shared.notice = "The notification couldn't be shown. The request is still available in Remi."
+        if await !actions.deliver(request) {
+            MacNotificationRouter.shared.notice = LocalQuestionNotificationActions.unshownNotice
         }
     }
 
@@ -235,7 +192,7 @@ enum MacNotificationCoordinator {
     }
 
     @MainActor static func remove(ids: [String]) {
-        MacLocalQuestionActions.shared.remove(ids: ids)
+        LocalQuestionNotificationActions.shared.remove(ids: ids)
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)

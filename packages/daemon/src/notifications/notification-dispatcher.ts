@@ -315,10 +315,46 @@ export function buildSecurePushText(
     const body = points.length <= 160 ? preview : `${points.slice(0, 157).join('').trimEnd()}...`;
     return { title, body, reviewOnly: true };
   }
-  return {
-    title,
-    body: detail && detail !== ask ? `${ask}\n${detail}` : ask,
-  };
+  const shown = detail && detail !== ask ? `${ask}\n${detail}` : ask;
+  if (pushCategoryFor(question) !== 'REMI_YNA') return { title, body: shown };
+  // The lock-screen button for a standing grant is a short scope ("Allow · This session"), so the
+  // signed body ends with the exact rule it grants (ADR 0031). The native app shows that short
+  // button only when the body ends with this line, and a body the relay would cut is review-only.
+  // A rule `hook-event-bridge.ts` shortened with "..." is review-only too: the person would grant
+  // a rule they saw only in part.
+  const grantLine = secureGrantLine(question.options[1] as QuestionOption);
+  const body = `${shown}\n${grantLine}`;
+  if (
+    isTruncatedGrantLine(grantLine) ||
+    new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES
+  ) {
+    return { title, body: ask, reviewOnly: true };
+  }
+  return { title, body };
+}
+
+/** The secure relay's display bound for a signed body (`secure-push-contexts.ts`). */
+const SECURE_BODY_MAX_BYTES = 512;
+
+/** The last line of a signed `REMI_YNA` body: the standing option exactly as the app shows it.
+ *  `RemiPushActions.swift` (`NativePushActionPolicy.grantLine`) builds the same line. */
+export function secureGrantLine(option: QuestionOption): string {
+  return option.description ? `${option.label} (${option.description})` : option.label;
+}
+
+/**
+ * Whether a grant line carries the hook bridge's truncation marks: `truncateLabel` ends a label
+ * with "...", and an `addRules` label cut in its rule reads "... for this session", followed by
+ * " (" when a description or a `disambiguateLabels` suffix comes after it. A complete rule that
+ * merely contains "..." (`git diff main...HEAD`) is not truncated. `RemiPushActions.swift` matches
+ * the same marks.
+ */
+export function isTruncatedGrantLine(line: string): boolean {
+  return (
+    line.endsWith('...') ||
+    line.endsWith('... for this session') ||
+    line.includes('... for this session (')
+  );
 }
 
 /** Why the phone is told to answer at the terminal (#1126); see

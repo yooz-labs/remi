@@ -225,7 +225,10 @@ struct PhoneLiveRootView: View {
             PhoneNotificationCoordinator.remove(ids: Array(update.identitiesToRemove))
             for id in update.identitiesToPost {
                 guard let question = allQuestions.first(where: { $0.id == id }),
-                      let destination = destination(forQuestionIdentity: id)
+                      let destination = destination(forQuestionIdentity: id),
+                      let questionID = destination.questionID,
+                      let message = rawQuestion(machineID: destination.machineID,
+                          sessionID: destination.sessionID, questionID: questionID)
                 else { continue }
                 Task {
                     await PhoneNotificationCoordinator.notify(
@@ -234,7 +237,9 @@ struct PhoneLiveRootView: View {
                         // so the machine prefix is what says where the session runs (#1647).
                         title: "\(question.sessionName) needs you",
                         body: question.text,
-                        destination: destination
+                        destination: destination,
+                        message: message,
+                        store: store
                     )
                 }
             }
@@ -431,6 +436,20 @@ struct PhoneLiveRootView: View {
             inboxContent(sessions: sessions, machines: machines)
         case .session(let route):
             sessionContent(route, sessions: sessions)
+                .safeAreaInset(edge: .top, spacing: 0) { sessionNoticeBanner }
+        }
+    }
+
+    /// The Board and the Inbox draw `noticeMessage` in their own headers; a session screen has none,
+    /// so the shell draws it above one. A failed notification answer opens its session and sets a
+    /// notice, which would otherwise stay hidden there.
+    @ViewBuilder
+    private var sessionNoticeBanner: some View {
+        if let noticeMessage {
+            RemiFeedbackBanner(message: noticeMessage, tone: .information, onDismiss: dismissNotice)
+                .padding(.horizontal)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .background(.bar)
         }
     }
 
@@ -441,7 +460,7 @@ struct PhoneLiveRootView: View {
             loadedMachines: Set(store.machines.filter { $0.status == .connected && $0.hasLoadedSessions }.map(\.id)),
             questions: allQuestions,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
-            noticeMessage: store.latestOperationNotice ?? relayNotifications.notice ?? store.relayNotificationNotice,
+            noticeMessage: noticeMessage,
             transcript: boardEntries,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
@@ -474,7 +493,7 @@ struct PhoneLiveRootView: View {
             machines: machines,
             sessionMachines: store.machines,
             errorMessage: store.latestOperationError ?? store.latestError?.message,
-            noticeMessage: store.latestOperationNotice ?? relayNotifications.notice ?? store.relayNotificationNotice,
+            noticeMessage: noticeMessage,
             onAnswer: { answer(machineID: $0, sessionId: $1, questionId: $2, value: $3) },
             onSubmit: { submit(machineID: $0, sessionId: $1, questionId: $2, values: $3) },
             onCancel: { cancel(machineID: $0, sessionId: $1, questionId: $2) },
@@ -661,8 +680,16 @@ struct PhoneLiveRootView: View {
         store.machines.filter { $0.status == .connected }
     }
 
+    /// The notice the Board, the Inbox and a session screen show, one at a time, in the order `dismissNotice` clears them.
+    private var noticeMessage: String? {
+        notificationRouter.notice ?? store.latestOperationNotice ?? relayNotifications.notice
+            ?? store.relayNotificationNotice
+    }
+
     private func dismissNotice() {
-        if store.latestOperationNotice != nil {
+        if notificationRouter.notice != nil {
+            notificationRouter.notice = nil
+        } else if store.latestOperationNotice != nil {
             store.clearLatestError()
         } else if relayNotifications.notice != nil {
             relayNotifications.clearNotice()
