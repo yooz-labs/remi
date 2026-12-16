@@ -371,6 +371,12 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         routes.append(route)
     }
 
+    mutating func preferNewLocalRoute(_ route: MachineEndpoint) {
+        let currentID = id
+        routes.insert(route, at: 0)
+        preserveNavigationID(currentID)
+    }
+
     mutating func replaceRoute(_ route: MachineEndpoint) {
         guard admitsRoute(route), let index = routes.firstIndex(where: { $0.id == route.id }) else { return }
         routes[index] = route
@@ -436,6 +442,9 @@ public final class MachineStore {
         let harnessSessionId: String?
         let sessionId: String?
         let authorityKey: Data?
+        let socketEpoch: UUID?
+        let isSessionlessHub: Bool
+        var localHubStatus: LocalHubStatus?
         /// The session this socket is attached to (M2): the ack's session when its `attachState` is
         /// `attached`, nil for a query, queued or failed attach, and cleared when the session ends.
         var attachedSessionID: String?
@@ -1830,7 +1839,8 @@ public final class MachineStore {
             latestOperationNotice = "The connection changed. Pending answers, Cancel, chat and session requests may be uncertain. Check the current session before trying again."
         }
         let adoption = PairingAdoption(endpoint: admitted, generation: generation, profileID: machines[index].id)
-        receive(.hello(hello, authorityPublicKey: key), from: admitted, generation: generation)
+        receive(.hello(hello, authorityPublicKey: key), from: admitted, generation: generation,
+            callbackEpoch: directParentHelloFences[admitted]?.snapshot().0)
         // The pairing socket completed admission before this route owned it.
         noteNotificationAdmission(admitted, generation: generation)
         if admitted.relayPin != nil, pushEnabled.contains(admitted.id) { Task { await refreshRelayRegistration(on: admitted, generation: generation) } }
@@ -2329,7 +2339,8 @@ public final class MachineStore {
         parentByConnection[endpoint] = endpoint
         if endpoint.relayPin == nil { directParentHelloFences[endpoint] = connection.directParentHelloFence }
         let adoption = PairingAdoption(endpoint: endpoint, generation: generation, profileID: machines[index].id)
-        receive(.hello(hello, authorityPublicKey: authority), from: endpoint, generation: generation)
+        receive(.hello(hello, authorityPublicKey: authority), from: endpoint, generation: generation,
+            callbackEpoch: directParentHelloFences[endpoint]?.snapshot().0)
         recovery().start()
         return adoption
     }
@@ -4041,6 +4052,13 @@ public final class MachineStore {
         }
 
         switch event {
+        case .hubStatus(let status):
+            guard endpoint == parent, endpoint.isThisMacProbeRoute,
+                  machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
+                  let hello = helloAcksByEndpoint[endpoint], hello.generation == generation,
+                  hello.socketEpoch == callbackEpoch, hello.isSessionlessHub,
+                  hello.authorityKey != nil else { return }
+            helloAcksByEndpoint[endpoint]?.localHubStatus = status
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             // An ended session is no longer this socket's attachment (M2).
@@ -4151,6 +4169,10 @@ public final class MachineStore {
                 harnessSessionId: acknowledgment.harnessSessionId,
                 sessionId: acknowledgment.sessionId,
                 authorityKey: authority,
+                socketEpoch: callbackEpoch,
+                isSessionlessHub: acknowledgment.isSessionlessHub,
+                localHubStatus: previousHello?.socketEpoch == callbackEpoch && acknowledgment.isSessionlessHub
+                    ? previousHello?.localHubStatus : nil,
                 attachedSessionID: acknowledgment.attachState == "attached" ? acknowledgment.sessionId : nil
             )
             applyAckChatAcceptance(acknowledgment, machineIndex: index)
@@ -5479,6 +5501,89 @@ extension MachineStore {
         observation.loopbackPermittedForOwnedFixture = ownedSecureFixtureAdmissionControl
         #endif
         return observation
+    }
+}
+
+// MARK: - This Mac (#1805)
+
+private extension MachineEndpoint {
+    var isThisMacProbeRoute: Bool {
+        relayPin == nil && !secure && (host == "127.0.0.1" || host.lowercased() == "localhost")
+    }
+}
+
+extension MachineStore {
+    public func localHubMatch(_ responder: LocalHubResponder) -> LocalHubMatch {
+        guard responder.canAdd, let fingerprint = responder.fingerprint else { return .unsaved }
+        let localMachines = machines.filter { $0.routingRoutes.contains(where: \.isThisMacProbeRoute) }
+        if let saved = localMachines.first(where: { localRoute(in: $0, port: responder.port) != nil }),
+           let route = localRoute(in: saved, port: responder.port) {
+            if let expected = localFingerprint(of: saved, route: route), expected != fingerprint {
+                return .changed(machineID: saved.id, savedFingerprint: expected)
+            }
+            let active = saved.endpoint
+            var admission: LocalHubMatch.Admission?
+            if saved.status == .connected, active.isThisMacProbeRoute, active.port == responder.port,
+               let hello = helloAcksByEndpoint[active], connectionGenerations[active] == hello.generation,
+               let epoch = hello.socketEpoch, directParentHelloFences[active]?.isCurrent(epoch) == true,
+               let key = hello.authorityKey, ClientIdentity.fingerprint(ofPublicKeyRaw: key) == fingerprint {
+                admission = hello.isSessionlessHub
+                    ? .hub(support: HubSupport.check(hello.ack), facts: hello.localHubStatus)
+                    : .standalone
+            }
+            return .saved(machineID: saved.id, status: active.isThisMacProbeRoute && active.port == responder.port
+                ? saved.status : .disconnected, admission: admission)
+        }
+        if let saved = localMachines.first(where: { machine in
+            machine.routes.contains { $0.isThisMacProbeRoute && localFingerprint(of: machine, route: $0) == fingerprint }
+        }) {
+            return .moved(machineID: saved.id, allowsLocalConnection: saved.configurationIssue == nil
+                && saved.durableMachinePublicKey != nil && saved.connectionPreference.permits(responder.endpoint))
+        }
+        return .unsaved
+    }
+
+    /// This is only called by the person's Add action. Recheck address ownership at the point of use.
+    @discardableResult
+    public func addThisMac(_ responder: LocalHubResponder) -> Bool {
+        guard LocalHubProbe.ports.contains(responder.port), responder.canAdd, localHubMatch(responder) == .unsaved else { return false }
+        addMachine(responder.endpoint)
+        return true
+    }
+
+    /// An explicit port change uses the same configured profile and its existing pin and policy.
+    @discardableResult
+    public func connectToMovedLocalHub(_ responder: LocalHubResponder) -> Bool {
+        guard LocalHubProbe.ports.contains(responder.port), case .moved(let id, true) = localHubMatch(responder),
+              let index = machines.firstIndex(where: { $0.id == id }),
+              let encoded = machines[index].durableMachinePublicKey,
+              let key = try? RelayCrypto.unb64(encoded) else { return false }
+        let route = MachineEndpoint(host: responder.endpoint.host, port: responder.port,
+            expectedFingerprint: responder.fingerprint, expectedPublicKey: key.base64EncodedString())
+        if pairingOriginLifetime == machines[index].pairingLifetime { pairingCoordinator?.cancel() }
+        recoveryCoordinator?.invalidate()
+        machines[index].recoveryRevision &+= 1
+        retireProfileConnections(machineIndex: index,
+            reason: "This Mac's connection changed. Check the session before trying again.")
+        machines[index].preferNewLocalRoute(route)
+        machines[index].activate(route)
+        machines[index].lastHealthyRouteID = nil
+        machines[index].status = .connecting
+        machines[index].recoveryProgress = nil
+        machines[index].sessionConnectionIssue = nil
+        running = true
+        connect(route, parent: route)
+        return true
+    }
+
+    private func localRoute(in machine: MachineState, port: Int) -> MachineEndpoint? {
+        machine.routingRoutes.first { $0.isThisMacProbeRoute && $0.port == port }
+    }
+
+    private func localFingerprint(of machine: MachineState, route: MachineEndpoint) -> String? {
+        let key = machine.durableMachinePublicKey.flatMap { try? RelayCrypto.unb64($0) }
+            ?? route.expectedPublicKey.flatMap { Data(base64Encoded: $0) }
+        return key.map(ClientIdentity.fingerprint(ofPublicKeyRaw:)) ?? route.expectedFingerprint
     }
 }
 

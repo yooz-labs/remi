@@ -30,6 +30,23 @@ struct FixtureConformanceTests {
         }
     }
 
+    @Test func hubStatusDecodesOnlyVersionAndOptionalAutostart() throws {
+        let data = try Self.fixture("hub_status")
+        let decoded = try JSONDecoder().decode(LocalHubStatus.self, from: data)
+        #expect(decoded.hubVersion == "0.7.4-dev.1")
+        #expect(decoded.autostart == .installed)
+        var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        older["autostart"] = nil
+        let legacy = try JSONDecoder().decode(LocalHubStatus.self, from: JSONSerialization.data(withJSONObject: older))
+        #expect(legacy.hubVersion == decoded.hubVersion)
+        #expect(legacy.autostart == nil)
+        older["autostart"] = "future"
+        older["hubVersion"] = nil
+        let future = try JSONDecoder().decode(LocalHubStatus.self, from: JSONSerialization.data(withJSONObject: older))
+        #expect(future.hubVersion == nil)
+        #expect(future.autostart == nil)
+    }
+
     @Test func questionDecodes() throws {
         let message = try JSONDecoder().decode(QuestionMessage.self, from: Self.fixture("question"))
         #expect(message.type == "question")

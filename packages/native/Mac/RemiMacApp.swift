@@ -6,6 +6,7 @@ import SwiftUI
 struct RemiMacApp: App {
     @NSApplicationDelegateAdaptor(MacNotificationDelegate.self) private var notificationDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @State private var localDiscovery: MacThisMacDiscovery
     @State private var notifications: NativeRelayNotifications
 
     init() {
@@ -16,13 +17,16 @@ struct RemiMacApp: App {
         }
         #endif
         _notifications = State(initialValue: NativeRelayNotifications.shared)
+        let localDiscovery = MacThisMacDiscovery()
+        _localDiscovery = State(initialValue: localDiscovery)
+        Task { await localDiscovery.scan() }
     }
 
     var body: some Scene {
         WindowGroup("Remi", id: "main") {
             Group {
                 if let store = notifications.store {
-                    MacLiveRootView(store: store)
+                    MacLiveRootView(store: store, localDiscovery: localDiscovery)
                 } else {
                     identityUnavailableView
                 }
@@ -42,7 +46,7 @@ struct RemiMacApp: App {
 
         MenuBarExtra {
             if let store = notifications.store {
-                MacLiveNeedsYouMenu(store: store)
+                MacLiveNeedsYouMenu(store: store, localDiscovery: localDiscovery)
             } else {
                 Text("Device identity unavailable")
             }
@@ -54,7 +58,7 @@ struct RemiMacApp: App {
         Settings {
             Group {
                 if let store = notifications.store {
-                    MacPreferencesView(store: store)
+                    MacPreferencesView(store: store, localDiscovery: localDiscovery)
                 } else {
                     identityUnavailableView
                     .frame(width: 520, height: 360)
