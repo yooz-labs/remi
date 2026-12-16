@@ -511,6 +511,46 @@ struct PairedNotificationTests {
         }
     }
 
+    /// The Preferences sheet asks APNs for a token right after the OS grants permission,
+    /// without an Enable running. A failure from that path, or a token whose signed APNs
+    /// environment cannot be resolved, is published for the sheet's Retry instead of being
+    /// dropped, and a token clears it (CP-FINAL).
+    @MainActor @Test func apnsRegistrationIssueIsPublishedOutsideAnExplicitEnable() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            coordinator.activate()
+            defer { coordinator.background() }
+
+            coordinator.notificationAuthorizationGranted()
+            #expect(!coordinator.enabling)
+            coordinator.pushRegistrationFailed()
+            #expect(coordinator.registrationIssue == NativeRelayNotifications.registrationFailed)
+            #expect(coordinator.notice == nil, "The automatic path raises no banner")
+
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            #expect(coordinator.registrationIssue == nil, "A token clears the failure")
+
+            coordinator.ownedAPNsEnvironmentUnavailable = true
+            let requests = coordinator.ownedPushRegistrationRequestCount
+            coordinator.retryAPNsRegistration()
+            #expect(coordinator.ownedPushRegistrationRequestCount == requests + 1, "Retry asks APNs again at once")
+            try await Self.wait("the missing signed environment") {
+                coordinator.registrationIssue == NativeRelayNotifications.signedEnvironmentUnavailable
+            }
+            #expect(coordinator.notice == nil)
+
+            coordinator.ownedAPNsEnvironmentUnavailable = false
+            coordinator.retryAPNsRegistration()
+            #expect(coordinator.registrationIssue == nil)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(coordinator.registrationIssue == nil, "A resolved environment does not publish the issue again")
+        }
+    }
+
     @Test func currentGoldenHostResponsesAndRequestsMatchTheWire() throws {
         let response = try NotificationHostResponse.decode(FixtureConformanceTests.fixture("notification_host_response"))
         #expect(response.success && response.state == "registration_required")

@@ -76,6 +76,8 @@ struct PhonePreferencesSheet: View {
                             Task { await PhoneNotificationCoordinator.openSystemSettings() }
                         }
                     }
+
+                    apnsRegistrationIssue
                 } header: {
                     Label("Notifications", systemImage: "bell.badge")
                 } footer: {
@@ -171,6 +173,23 @@ struct PhonePreferencesSheet: View {
     private func requestAuthorization() async {
         authorizationState = await PhoneNotificationCoordinator.requestAuthorization()
         if authorizationState.isAllowed { relayNotifications?.notificationAuthorizationGranted() }
+    }
+
+    /// An APNs registration failure or a missing signed environment, from this sheet's own
+    /// post-authorization request or the automatic refresh, neither of which raises a banner.
+    /// It clears once a token arrives.
+    @ViewBuilder private var apnsRegistrationIssue: some View {
+        if anyNotificationsEnabled, let relayNotifications, let issue = relayNotifications.registrationIssue {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Retry", systemImage: "arrow.clockwise") {
+                    relayNotifications.retryAPNsRegistration()
+                }
+            }
+            .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+        }
     }
 
     /// Each paired machine's push registration, with what to do when it is not active.

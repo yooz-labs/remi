@@ -54,6 +54,11 @@ public final class NativeRelayNotifications {
     public private(set) var store: MachineStore?
     public private(set) var startupError: String?
     public private(set) var notice: String?
+    /// Why this device has no usable APNs registration, from any path: an explicit Enable, the
+    /// Preferences sheet's post-authorization request or the automatic refresh. `notice` is a
+    /// one-off banner for an explicit Enable; this stays until a token arrives, so a screen can
+    /// show it with a Retry (`retryAPNsRegistration`).
+    public private(set) var registrationIssue: String?
     public private(set) var enabling = false
     public private(set) var notificationPresentationID: UUID?
     public private(set) var notificationSessionNavigation: MachineSessionKey?
@@ -97,6 +102,8 @@ public final class NativeRelayNotifications {
     @ObservationIgnored private var ownedSession: URLSession?
     @ObservationIgnored private var ownedNotificationAuthorization: Bool?
     @ObservationIgnored private var ownedAPNsEnvironment: String?
+    /// Stands in for an unsigned process's missing APNs entitlement, which a test cannot sign.
+    @ObservationIgnored package var ownedAPNsEnvironmentUnavailable = false
     @ObservationIgnored public var ownedBeforeActionSend: (@Sendable (String) async throws -> Void)?
     @ObservationIgnored public var ownedBeforeActionAnswer: (@Sendable () async -> Void)?
     #endif
@@ -671,6 +678,18 @@ public final class NativeRelayNotifications {
         if let latestToken { acceptPushToken(latestToken) }
     }
 
+    /// The Retry beside `registrationIssue`: asks APNs for the token again, and resolves the
+    /// signed environment again for a token already received. The issue stays until a token
+    /// arrives or the attempt fails again.
+    public func retryAPNsRegistration() {
+        #if os(macOS) && DEBUG
+        guard !fixtureRequested else { return }
+        #endif
+        guard foreground, store != nil else { return }
+        registerWithAPNs(force: true)
+        if let latestToken { acceptPushToken(latestToken) }
+    }
+
     public func hasRelayNotificationIntent(for endpoint: MachineEndpoint) -> Bool {
         intents.contains(endpoint.id)
     }
@@ -820,6 +839,7 @@ public final class NativeRelayNotifications {
         #endif
         guard !token.isEmpty, token.count <= 256 else { finishToken(nil); return }
         latestToken = token
+        registrationIssue = nil
         finishToken(token)
         guard foreground, let current = store else { return }
         let epoch = lifecycle
@@ -828,7 +848,9 @@ public final class NativeRelayNotifications {
             guard let self, let current else { return }
             let environment: String?
             #if DEBUG
-            if self.ownedTesting, let owned = self.ownedAPNsEnvironment {
+            if self.ownedTesting, self.ownedAPNsEnvironmentUnavailable {
+                environment = nil
+            } else if self.ownedTesting, let owned = self.ownedAPNsEnvironment {
                 environment = owned
             } else {
                 environment = await RemiPushStore.runtimeAPNsEnvironment(stillCurrent: { [weak self, weak current] in
@@ -842,10 +864,20 @@ public final class NativeRelayNotifications {
                       return self.isCurrent(current, epoch) && self.latestToken == token && !Task.isCancelled
                   })
             #endif
-            guard let environment, self.isCurrent(current, epoch), self.latestToken == token, !Task.isCancelled else { return }
+            guard self.isCurrent(current, epoch), self.latestToken == token, !Task.isCancelled else { return }
+            guard let environment else {
+                // An explicit Enable reports this in its own notice.
+                if !self.enabling { self.registrationIssue = Self.signedEnvironmentUnavailable }
+                return
+            }
             self.installPushToken(token, environment: environment, on: current)
         }
     }
+
+    static let registrationFailed =
+        "APNs registration failed, so alerts cannot reach this device while Remi is closed."
+    static let signedEnvironmentUnavailable =
+        "The signed APNs environment is unavailable. Notifications require a signed app."
 
     /// The one token update for both an explicit Enable and the APNs callback. The OS
     /// repeats an unchanged token on every activation, so only a new token resets the
@@ -865,7 +897,14 @@ public final class NativeRelayNotifications {
         fixtureEntryProbe?("failure")
         #endif
         finishToken(nil)
-        if enabling { notice = "APNs registration failed. Try enabling notifications again." }
+        // An explicit Enable reports the failure in its own notice; every other path (the
+        // Preferences sheet's post-authorization request, the automatic refresh) would
+        // otherwise drop it, so it is kept where a screen can show it with a Retry.
+        if enabling {
+            notice = "APNs registration failed. Try enabling notifications again."
+        } else {
+            registrationIssue = Self.registrationFailed
+        }
     }
 
     /// Default taps reopen the original capsule. Stale action identifiers and
