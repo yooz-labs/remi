@@ -944,7 +944,8 @@ public final class MachineStore {
         }
         if continueAfterInactivity { pushRenewalIntents.insert(endpoint) }
         pushEnabled.insert(endpoint.id)
-        await registerRelayToken(on: endpoint, generation: generation)
+        // The per-machine state carries the result; no banner on every renewal.
+        await registerRelayToken(on: endpoint, generation: generation, announce: false)
     }
 
     public func enableRelayNotifications(on endpoint: MachineEndpoint) async {
@@ -1149,7 +1150,7 @@ public final class MachineStore {
         }
     }
 
-    private func registerRelayToken(on endpoint: MachineEndpoint, generation: UUID) async {
+    private func registerRelayToken(on endpoint: MachineEndpoint, generation: UUID, announce: Bool = true) async {
         guard connectionGenerations[endpoint] == generation, pushEnabled.contains(endpoint.id),
               let tokenRegistration, let pushStore, let pin = endpoint.relayPin, let connection = connections[endpoint] else { return }
         let epoch = registrationEpoch.capture()
@@ -1179,14 +1180,16 @@ public final class MachineStore {
             let state = PairedNotificationState.pushRegistration(success: result.success, error: result.error)
             if let index = machineIndex(containing: endpoint) { pairedNotificationStates[machines[index].id] = state }
             guard result.success else {
-                relayNotificationNotice = state == .hostSetupRequired ? state.guidance
-                    : "Relay notifications could not be registered. Enable them again to retry."
+                if announce {
+                    relayNotificationNotice = state == .hostSetupRequired ? state.guidance
+                        : "Relay notifications could not be registered. Enable them again to retry."
+                }
                 return
             }
-            relayNotificationNotice = "Relay notifications enabled."
+            if announce { relayNotificationNotice = "Relay notifications enabled." }
         } catch {
             guard connectionGenerations[endpoint] == generation else { return }
-            relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry."
+            if announce { relayNotificationNotice = "Relay notifications could not be registered. Enable them again to retry." }
             // A newer token, preference or revoke owns the state once the epoch moves.
             if registrationEpoch.matches(epoch), let index = machineIndex(containing: endpoint) {
                 pairedNotificationStates[machines[index].id] = .failed

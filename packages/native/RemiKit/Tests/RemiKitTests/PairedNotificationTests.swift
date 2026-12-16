@@ -470,7 +470,7 @@ struct PairedNotificationTests {
             #expect(store.connectionGenerations == generations, "The active relay socket was not replaced")
             #expect(store.machines[0].status == .connected && store.machines[0].endpoint == endpoint)
             #expect(try context.push.machine(room: room)?.notificationOnly == false)
-            #expect(current.notice == nil)
+            #expect(current.notice == nil && store.relayNotificationNotice == nil, "Automatic registration raises no banner")
             current.background(); try await fixture.stop()
         } catch { coordinator?.background(); try? await fixture.stop(); throw error }
     }
