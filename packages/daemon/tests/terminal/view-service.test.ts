@@ -82,6 +82,32 @@ test('a session without a terminal is refused before its capture context or runt
   }
 });
 
+test('a headless agy (ACP) session with a valid agy binding is refused; its PTY launch is admitted', async () => {
+  const f = await fixture({ harness: 'agy' });
+  const peer = await f.client();
+  // The agy PTY launch: a real terminal behind an agy binding is available.
+  expect(f.service.isAvailable(peer.id)).toBe(true);
+  // The same agy binding, now an ACP launch with no terminal behind it.
+  f.registry.handlePTYExit(f.sessionId);
+  const launch = headlessLaunch(4243);
+  f.registry.registerSession(
+    f.sessionId,
+    f.files.work,
+    launch,
+    new MessageAPI({ sessionId: f.sessionId }),
+    true,
+  );
+  f.registry.attachConnection(f.sessionId, peer.id);
+  expect(f.bindings.getIdentity(f.sessionId)?.harness).toBe('agy');
+  expect(f.service.isAvailable(peer.id)).toBe(false);
+  const request = peer.open();
+  f.service.handle(peer.id, { kind: 'request', request });
+  await Bun.sleep(40);
+  expect(peer.frames.some((frame) => frame.type === 'session_terminal_opened')).toBe(false);
+  expect(views(f)).toHaveLength(0);
+  expect(launch.runtime.closeCalls).toBe(0);
+});
+
 test('overdue actual maintenance preserves a new Open until its first native response', async () => {
   const f = await fixture();
   const peer = await f.client();
@@ -1029,7 +1055,7 @@ test('actual native close reaches its observer after logical map removal', async
   ).toBeNull();
 });
 
-for (const harness of ['claude', 'codex'] as const)
+for (const harness of ['claude', 'codex', 'agy'] as const)
   test(`actual signed WSS ${harness} opens, reads, coalesces and closes its launch-captured PTY`, async () => {
     const f = await fixture({ harness });
     const peer = await f.client();
@@ -1124,7 +1150,7 @@ for (const change of ['runtime', 'attachment', 'binding'] as const)
     expect(peer.connection()?.isConnected).toBe(true);
   });
 
-for (const harness of ['claude', 'codex'] as const)
+for (const harness of ['claude', 'codex', 'agy'] as const)
   test(`isAvailable and startup enabled gate qualify ${harness} on signed WSS and fail closed otherwise`, async () => {
     const f = await fixture({ harness });
     const peer = await f.client();

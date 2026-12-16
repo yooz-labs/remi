@@ -165,7 +165,7 @@ struct SessionScreen: View {
         .navigationTitle(session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if session.canTerminate || panes.availability.hasAnyPane {
+            if showsSessionActions {
                 ToolbarItem(placement: .topBarTrailing) { sessionActions }
             }
         }
@@ -370,7 +370,7 @@ struct SessionScreen: View {
                     }
                     .visibilityPriority(.high)
                 }
-                if session.canTerminate || panes.availability.hasAnyPane {
+                if showsSessionActions {
                     ToolbarItem(placement: .topBarTrailing) {
                         sessionActions
                     }
@@ -385,7 +385,7 @@ struct SessionScreen: View {
                         searchButton
                     }
                 }
-                if session.canTerminate || panes.availability.hasAnyPane {
+                if showsSessionActions {
                     ToolbarItem(placement: .topBarTrailing) {
                         sessionActions
                     }
@@ -489,12 +489,34 @@ struct SessionScreen: View {
                     }
                 }
             }
+            // Terminal is never silently missing: when it cannot be offered, say why (T1).
+            if !offered.contains(.terminal), let reason = terminalUnavailableReason {
+                Button {} label: {
+                    Label(PanePicker.title(.terminal), systemImage: PanePicker.systemImage(.terminal))
+                    Text(reason)
+                }
+                .disabled(true)
+            }
             if session.canTerminate {
                 Button("Exit session", systemImage: "xmark.circle", role: .destructive) {
                     confirmingTermination = true
                 }
             }
         }
+    }
+
+    /// Why Terminal is not offered for this session, nil when it is.
+    private var terminalUnavailableReason: String? {
+        panes.availability.terminalUnavailableReason(
+            isLiveSession: session.isLive,
+            harness: session.harness,
+            acceptsTypedChat: session.acceptsTypedChat
+        )
+    }
+
+    /// The menu has something to hold: a pane switch, Exit, or Terminal's reason.
+    private var showsSessionActions: Bool {
+        session.canTerminate || panes.availability.hasAnyPane || terminalUnavailableReason != nil
     }
 
     private var latestActivityID: String? {

@@ -36,7 +36,7 @@ import { terminalPacketPeer } from './terminal-packet-peer.ts';
 export { until };
 export async function terminalServiceFixture(
   options: {
-    harness?: 'claude' | 'codex';
+    harness?: TerminalViewBinding['harness'];
     tls?: boolean;
     files?: ReturnType<typeof directTlsFixture>;
     deferredCapture?: boolean;
@@ -90,7 +90,7 @@ export async function terminalServiceFixture(
       remiSessionId: sessionId,
       harness: binding.harness,
       claudeSessionId: binding.harness === 'claude' ? binding.harnessSessionId : null,
-      ...(binding.harness === 'codex' && { harnessSessionId: binding.harnessSessionId }),
+      ...(binding.harness !== 'claude' && { harnessSessionId: binding.harnessSessionId }),
       projectPath: files.work,
       port: 1,
       pid: process.pid,

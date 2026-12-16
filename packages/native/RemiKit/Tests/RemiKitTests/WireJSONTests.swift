@@ -75,4 +75,31 @@ struct WireJSONTests {
         let body = String(repeating: "a", count: 65_536 - 2)
         #expect((try? WireJSON.parse("\"\(body)\"")) != nil)
     }
+
+    /// A binding may name `agy` for a terminal view (its PTY launch), never for a file fetch.
+    @Test func agyBindingIsTerminalOnly() throws {
+        let header = #""id":"00000000-0000-4000-8000-000000000001","timestamp":"2026-10-31T00:00:00.000Z","sessionId":"00000000-0000-4000-8000-000000000003""#
+        let binding = { (harness: String) in #""binding":{"harness":"\#(harness)","harnessSessionId":"h"}"# }
+        for harness in ["claude", "codex", "agy"] {
+            guard case .open(let open) = try TerminalViewMessage.decode(
+                #"{"type":"session_terminal_open",\#(header),\#(binding(harness))}"#)
+            else { Issue.record("not an open"); continue }
+            #expect(open.binding.harness.rawValue == harness)
+        }
+        for harness in ["opencode", "Agy"] {
+            #expect(throws: (any Error).self) {
+                try TerminalViewMessage.decode(#"{"type":"session_terminal_open",\#(header),\#(binding(harness))}"#)
+            }
+        }
+        for harness in ["claude", "codex"] {
+            #expect(throws: Never.self) {
+                try FileFetchMessage.decode(
+                    #"{"type":"file_fetch_begin",\#(header),\#(binding(harness)),"relativePath":"a.txt"}"#)
+            }
+        }
+        #expect(throws: WireFrameError.invalid("binding")) {
+            try FileFetchMessage.decode(
+                #"{"type":"file_fetch_begin",\#(header),\#(binding("agy")),"relativePath":"a.txt"}"#)
+        }
+    }
 }
