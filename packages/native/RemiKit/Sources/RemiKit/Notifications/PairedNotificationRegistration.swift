@@ -49,9 +49,10 @@ public enum PairedNotificationState: Sendable, Equatable {
 }
 
 /// When the automatic refresh may register a host again.
-/// `.hostSetupRequired` and `.unsupported` do not retry on the same connection
-/// generation: only a reconnect, a token or preference change (`resetAll`) or an
-/// explicit Retry (`reset`) tries again. `.failed` waits one minute, doubling up to
+/// `.hostSetupRequired` and `.unsupported` do not retry within the same authenticated
+/// admission (`MachineStore.notificationAdmissionEpoch`): only a new admission (any
+/// reconnect, including one inside the same connection), a token or preference
+/// change (`resetAll`) or an explicit Retry (`reset`) tries again. `.failed` waits one minute, doubling up to
 /// fifteen; `.registered` renews every fifteen minutes. `.renewalRequired` and
 /// `.registering` never retry automatically.
 struct PairedNotificationRetryPolicy {
@@ -61,18 +62,18 @@ struct PairedNotificationRetryPolicy {
 
     private struct Attempt {
         var at: Date
-        var generation: UUID?
+        var admission: Int?
         var failures: Int
     }
     private var attempts: [String: Attempt] = [:]
 
-    func shouldAttempt(host: String, state: PairedNotificationState?, generation: UUID?, now: Date) -> Bool {
+    func shouldAttempt(host: String, state: PairedNotificationState?, admission: Int?, now: Date) -> Bool {
         if state == .renewalRequired || state == .registering { return false }
         guard let last = attempts[host] else { return true }
         let wait: TimeInterval
         switch state {
         case .hostSetupRequired, .unsupported:
-            return last.generation != generation
+            return last.admission != admission
         case .registered:
             wait = Self.renewalInterval
         case .failed:
@@ -84,9 +85,9 @@ struct PairedNotificationRetryPolicy {
         return now.timeIntervalSince(last.at) >= wait
     }
 
-    mutating func record(host: String, state: PairedNotificationState?, generation: UUID?, now: Date) {
+    mutating func record(host: String, state: PairedNotificationState?, admission: Int?, now: Date) {
         let failures = state == .failed ? (attempts[host]?.failures ?? 0) + 1 : 0
-        attempts[host] = Attempt(at: now, generation: generation, failures: failures)
+        attempts[host] = Attempt(at: now, admission: admission, failures: failures)
     }
 
     mutating func reset(host: String) { attempts[host] = nil }

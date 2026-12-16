@@ -160,46 +160,46 @@ struct PairedNotificationTests {
     }
 
     @Test func hostSetupAndUnsupportedWaitForANewConnectionOrAnExplicitRetry() {
-        let start = Date(timeIntervalSince1970: 1_000_000), connection = UUID()
+        let start = Date(timeIntervalSince1970: 1_000_000), connection = 1
         for state in [PairedNotificationState.hostSetupRequired, .unsupported] {
             var policy = PairedNotificationRetryPolicy()
-            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start))
-            policy.record(host: "studio", state: state, generation: connection, now: start)
+            #expect(policy.shouldAttempt(host: "studio", state: state, admission: connection, now: start))
+            policy.record(host: "studio", state: state, admission: connection, now: start)
             for minutes in [1.0, 15.0, 60.0, 1_440.0] {
-                #expect(!policy.shouldAttempt(host: "studio", state: state, generation: connection,
+                #expect(!policy.shouldAttempt(host: "studio", state: state, admission: connection,
                                               now: start.addingTimeInterval(minutes * 60)), "\(state) retried after \(minutes) minutes")
             }
-            #expect(policy.shouldAttempt(host: "studio", state: state, generation: UUID(), now: start.addingTimeInterval(1)),
-                    "A reconnect tries again")
-            #expect(policy.shouldAttempt(host: "laptop", state: state, generation: connection, now: start))
+            #expect(policy.shouldAttempt(host: "studio", state: state, admission: connection + 1, now: start.addingTimeInterval(1)),
+                    "A new authenticated admission tries again")
+            #expect(policy.shouldAttempt(host: "laptop", state: state, admission: connection, now: start))
             policy.reset(host: "studio")
-            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start.addingTimeInterval(1)),
+            #expect(policy.shouldAttempt(host: "studio", state: state, admission: connection, now: start.addingTimeInterval(1)),
                     "An explicit Retry tries again")
-            policy.record(host: "studio", state: state, generation: connection, now: start)
+            policy.record(host: "studio", state: state, admission: connection, now: start)
             policy.resetAll()
-            #expect(policy.shouldAttempt(host: "studio", state: state, generation: connection, now: start.addingTimeInterval(1)),
+            #expect(policy.shouldAttempt(host: "studio", state: state, admission: connection, now: start.addingTimeInterval(1)),
                     "A token or preference change tries again")
         }
     }
 
     @Test func failedRegistrationsBackOffAndRegisteredOnesRenewSlowly() {
-        let start = Date(timeIntervalSince1970: 1_000_000), connection = UUID()
+        let start = Date(timeIntervalSince1970: 1_000_000), connection = 1
         var policy = PairedNotificationRetryPolicy()
         var now = start
         for delay in [60.0, 120, 240, 480, 900, 900] {
-            policy.record(host: "studio", state: .failed, generation: connection, now: now)
-            #expect(!policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(delay - 1)))
-            #expect(policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(delay)))
+            policy.record(host: "studio", state: .failed, admission: connection, now: now)
+            #expect(!policy.shouldAttempt(host: "studio", state: .failed, admission: connection, now: now.addingTimeInterval(delay - 1)))
+            #expect(policy.shouldAttempt(host: "studio", state: .failed, admission: connection, now: now.addingTimeInterval(delay)))
             now = now.addingTimeInterval(delay)
         }
-        policy.record(host: "studio", state: .registered, generation: connection, now: now)
-        #expect(!policy.shouldAttempt(host: "studio", state: .registered, generation: connection, now: now.addingTimeInterval(14 * 60)))
-        #expect(policy.shouldAttempt(host: "studio", state: .registered, generation: connection, now: now.addingTimeInterval(15 * 60)))
-        policy.record(host: "studio", state: .failed, generation: connection, now: now)
-        #expect(policy.shouldAttempt(host: "studio", state: .failed, generation: connection, now: now.addingTimeInterval(60)),
+        policy.record(host: "studio", state: .registered, admission: connection, now: now)
+        #expect(!policy.shouldAttempt(host: "studio", state: .registered, admission: connection, now: now.addingTimeInterval(14 * 60)))
+        #expect(policy.shouldAttempt(host: "studio", state: .registered, admission: connection, now: now.addingTimeInterval(15 * 60)))
+        policy.record(host: "studio", state: .failed, admission: connection, now: now)
+        #expect(policy.shouldAttempt(host: "studio", state: .failed, admission: connection, now: now.addingTimeInterval(60)),
                 "A success resets the failure backoff")
         for state in [PairedNotificationState.renewalRequired, .registering] {
-            #expect(!PairedNotificationRetryPolicy().shouldAttempt(host: "new", state: state, generation: connection, now: now))
+            #expect(!PairedNotificationRetryPolicy().shouldAttempt(host: "new", state: state, admission: connection, now: now))
         }
     }
 
@@ -246,6 +246,108 @@ struct PairedNotificationTests {
             coordinator.notificationAuthorizationGranted()
             #expect(coordinator.ownedPushRegistrationRequestCount == 2, "The 30-second throttle does not delay a new grant")
             coordinator.background()
+        }
+    }
+
+    /// A socket that reconnects inside the same `RemiConnection` keeps its connection
+    /// generation, so the coordinator's backoff follows the store's admission epoch: a
+    /// host parked as `.unsupported` is tried again only after a new admission.
+    @MainActor @Test func parkedHostRetriesAfterAReconnectOnTheSameConnection() async throws {
+        try await Self.withIdentityContext { context, _ in
+            let suite = "live.yooz.remi.tests.notifications.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28_931)
+            let coordinator = try NativeRelayNotifications(ownedPushStore: context.push, ownedIdentityStore: context.store,
+                defaultsSuite: suite, ownedForegroundEndpoints: [endpoint],
+                ownedNotificationAuthorization: true, ownedAPNsEnvironment: "sandbox")
+            let store = try #require(coordinator.store)
+            store.ownedSuppressConnectionStart = true
+            coordinator.activate()
+            defer { coordinator.background() }
+            coordinator.acceptPushToken(Data(repeating: 0xab, count: 32))
+            let generation = try #require(store.connectionGenerations[endpoint])
+            @MainActor func wait(_ label: String, until condition: @MainActor () -> Bool) async throws {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while !condition() {
+                    guard .now < deadline else { Issue.record("Timed out: \(label)"); throw RemiPushError.unavailable }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            }
+
+            // First admission: a session-port host without the notifications capability.
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            let first = try #require(store.notificationAdmissionEpoch(for: endpoint))
+            try await wait("first registration") { store.pairedNotificationState(for: endpoint) == .unsupported }
+            #expect(store.ownedPairedNotificationAttemptCount == 1)
+
+            // The refresh polls every three seconds; the parked host is not tried again.
+            try await Task.sleep(for: .seconds(4))
+            #expect(store.ownedPairedNotificationAttemptCount == 1, "A parked host retried on the same admission")
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            #expect(store.notificationAdmissionEpoch(for: endpoint) == first, "A repeated hello_ack is not a new admission")
+
+            // The socket drops and reconnects on the same connection and generation.
+            store.receive(.retrying(attempt: 1, delaySeconds: 1), from: endpoint, generation: generation)
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+            #expect(store.connectionGenerations[endpoint] == generation, "The reconnect kept the connection generation")
+            let second = try #require(store.notificationAdmissionEpoch(for: endpoint))
+            #expect(second != first)
+            try await wait("retry after the reconnect") { store.ownedPairedNotificationAttemptCount == 2 }
+            #expect(store.pairedNotificationState(for: endpoint) == .unsupported)
+        }
+    }
+
+    /// The OS repeats an unchanged token, and the preferences sheet an unchanged
+    /// snapshot; neither is a change, so neither resets backoff or re-registers.
+    @MainActor @Test func repeatedTokensAndPreferencesAreNotChanges() {
+        let store = MachineStore(endpoints: [], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        let token = Data(repeating: 0xab, count: 32)
+        #expect(store.updateRelayPushToken(token, environment: "sandbox"))
+        #expect(!store.updateRelayPushToken(token, environment: "sandbox"))
+        #expect(store.updateRelayPushToken(token, environment: "production"), "A new environment is a change")
+        #expect(store.updateRelayPushToken(Data(repeating: 0xcd, count: 32), environment: "production"))
+        #expect(!store.updateRelayPushToken(Data(), environment: "production"), "A refused token is not a change")
+        #expect(!store.updateNotificationPreferences(store.notificationPreferences))
+        let changed = NativeNotificationPreferences(questions: !store.notificationPreferences.questions,
+                                                    turnComplete: store.notificationPreferences.turnComplete)
+        #expect(store.updateNotificationPreferences(changed))
+        #expect(!store.updateNotificationPreferences(changed))
+    }
+
+    /// An explicit relay Enable without an authenticated socket reconnects and commits
+    /// push trust only when that socket reaches `.connected` (after `hello_ack`), never
+    /// before, and never on a stale socket generation.
+    @MainActor @Test func relayEnableCommitsTrustOnlyAtItsSocketsAuthenticatedAdmission() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let identity = try #require(identity)
+            let machineKey = ClientIdentity().publicKeyRaw
+            let pin = try RelayMachinePin(relayURL: "wss://127.0.0.1:28932", machinePublicKey: RelayCrypto.b64(machineKey))
+            let endpoint = MachineEndpoint(host: "127.0.0.1", port: 28_932, relayPin: pin)
+            let room = RelayCrypto.room(machineKey)
+            let store = MachineStore(endpoints: [endpoint], identity: identity, clientVersion: "test",
+                clientId: "owned", pushStore: context.push)
+            store.ownedSuppressConnectionStart = true
+            store.start()
+            defer { store.stop() }
+            #expect(store.updateRelayPushToken(Data(repeating: 0xab, count: 32), environment: "sandbox"))
+            let stale = try #require(store.connectionGenerations[endpoint])
+
+            await store.enableRelayNotifications(on: endpoint)
+            let fresh = try #require(store.connectionGenerations[endpoint])
+            #expect(fresh != stale, "Enable reconnects a route with no authenticated socket")
+            #expect(try context.push.machine(room: room) == nil, "No trust before the socket is admitted")
+
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: stale)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(try context.push.machine(room: room) == nil, "A stale socket's admission does not commit trust")
+
+            store.receive(.connected(sessionId: nil), from: endpoint, generation: fresh)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while try context.push.machine(room: room) == nil {
+                try #require(.now < deadline, "The admitted socket never committed trust")
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(try context.push.machine(room: room)?.notificationOnly == false)
         }
     }
 
