@@ -8,16 +8,21 @@
  * `/private/tmp` (both deleted at the end); the hub runs on its own ports with authentication on.
  * Costs a few short model turns.
  *
- * Worker homes (ADV-M1). A worker is refused unless everything its harness reads is verified: no
- * allow rule, hook, environment override, MCP server, plugin, helper command or unknown setting.
- * The owner's everyday homes carry such things, so the worker turns need owner-provisioned,
- * isolated, signed-in homes whose settings carry none of them:
- *   REMI_M1_WORKER_CLAUDE_DIR   a `CLAUDE_CONFIG_DIR` (the hub, and so parent and workers, use it)
- *   REMI_M1_WORKER_CODEX_HOME   a `CODEX_HOME` for Codex workers
+ * Isolated homes & evidence destination (ADV-M1). A worker is refused unless everything its
+ * harness reads is verified: no allow rule, hook, environment override, MCP server, plugin,
+ * helper command or unknown setting. Because the owner's everyday homes carry such things, this
+ * live script never runs against everyday homes — it requires owner-provisioned, isolated,
+ * signed-in homes and a fresh private receipt path up front:
+ *   REMI_M1_WORKER_CLAUDE_DIR   a `CLAUDE_CONFIG_DIR` (used by the hub, parent, and Claude worker)
+ *   REMI_M1_WORKER_CODEX_HOME   a `CODEX_HOME` for the Codex worker
  *   REMI_M1_EVIDENCE            fresh absolute JSON path where the redacted receipt is written
- * All three must be supplied and valid (homes isolated from everyday ~/.claude and ~/.codex,
- * fresh evidence destination outside the historical M1 directory) before checking binaries,
- * touching homes or starting processes; missing inputs exit 3 and explicit invalid paths exit 1.
+ * All three must be supplied and valid (homes isolated from everyday ~/.claude, ~/.codex, and any
+ * inherited CLAUDE_CONFIG_DIR/CODEX_HOME, with no symlinks resolving into them; writable fresh
+ * evidence destination outside the historical M1 directory and everyday/isolated homes) before
+ * checking binaries, touching homes or starting processes; missing inputs exit 3 and explicit
+ * invalid paths exit 1. The everyday-home refusal negative check is covered by this preflight
+ * isolation gate and the daemon fixture suites (`delegated-session.test.ts`,
+ * `interactive-subagents.test.ts`).
  *
  * What it checks, in order:
  * 1. Versions of the binaries and of this checkout.
@@ -32,13 +37,15 @@
  *    human answers and the turn completes.
  * 4. A real Codex worker gets the host posture on its command line and the first task is
  *    delivered on its bound thread through the structured writer.
- * 5. Owner revocation ends the parent's tools; the workers stay live.
+ * 5. Owner takeover -> blocked agent input (`human_active`) -> hand-back -> resumed agent turn,
+ *    Codex-parent disabled refusal, and owner revocation (parent tools refused; workers stay live).
  * The Codex-parent checks (a sibling on the ordinary server, native fork and resume) need an
  * owner-provisioned dedicated `CODEX_HOME`; with `REMI_M1_CODEX_HOME` unset they are recorded as
  * not run, and Codex parents stay disabled on the hub.
  *
- * Evidence: a redacted JSON summary (no paths under the scratch root or the home directory, no
- * credential values, message texts cut to 200 characters) is written to the M1 evidence folder.
+ * Evidence: a redacted JSON summary (no paths under the scratch root, either isolated home, or
+ * the user home directory, no credential values, message texts cut to 200 characters) is written
+ * exclusively (`wx`, `0600`) to `REMI_M1_EVIDENCE` (never into the historical M1 evidence folder).
  */
 
 import { spawnSync } from 'node:child_process';
@@ -64,48 +71,208 @@ const HISTORICAL_EVIDENCE_DIR = path.resolve(
   DAEMON,
   '../../.context/plans/agy-permissions-and-subagent-messaging-2026-12/evidence/M1',
 );
+const CODEX_PARENT_DISABLED_REASON =
+  'Codex parents are not enabled on this hub until their isolation is verified live';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const started = Date.now();
 const checks: Array<{ name: string; ok: boolean; detail?: unknown; atSeconds: number }> = [];
 const notes: string[] = [];
-/** Worker harnesses whose turns could not run: kept for receipt schema compatibility. */
-const incomplete: string[] = [];
 let root = '';
+const redactionRoots: Array<{ path: string; replacement: string }> = [];
 
 class OwnerGateExit extends Error {}
 
-function sanitizeText(text: string): string {
-  const home = os.homedir();
-  let realHome = home;
-  try {
-    realHome = fs.realpathSync(home);
-  } catch {
-    // keep lexical home
-  }
-  return text.split(realHome).join('~').split(home).join('~');
+function isFilesystemRoot(target: string): boolean {
+  const resolved = path.resolve(target);
+  return path.dirname(resolved) === resolved;
 }
 
 function sameOrNestedPath(a: string, b: string): boolean {
   const normA = path.resolve(a);
   const normB = path.resolve(b);
-  return (
-    normA === normB ||
-    normA.startsWith(`${normB}${path.sep}`) ||
-    normB.startsWith(`${normA}${path.sep}`)
-  );
+  const withSep = (p: string) => (p.endsWith(path.sep) ? p : `${p}${path.sep}`);
+  return normA === normB || normA.startsWith(withSep(normB)) || normB.startsWith(withSep(normA));
 }
 
-function realOrResolved(target: string): string {
+function canonicalizePath(target: string, depth = 0): string {
   const resolved = path.resolve(target);
+  if (depth > 40) return resolved;
   try {
     return fs.realpathSync(resolved);
   } catch {
+    try {
+      const lstat = fs.lstatSync(resolved);
+      if (lstat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(resolved);
+        return canonicalizePath(path.resolve(path.dirname(resolved), linkTarget), depth + 1);
+      }
+    } catch {
+      // Not an existing symlink; fall through to canonicalize parent.
+    }
     const parent = path.dirname(resolved);
     if (parent !== resolved) {
-      return path.join(realOrResolved(parent), path.basename(resolved));
+      return path.join(canonicalizePath(parent, depth + 1), path.basename(resolved));
     }
     return resolved;
+  }
+}
+
+function registerRedactionPath(target: string, replacement: string): void {
+  const trimmed = target.trim();
+  if (!trimmed) return;
+  for (const candidate of [trimmed, path.resolve(trimmed), canonicalizePath(trimmed)]) {
+    if (candidate.length <= 1 || isFilesystemRoot(candidate)) continue;
+    if (!redactionRoots.some((entry) => entry.path === candidate)) {
+      redactionRoots.push({ path: candidate, replacement });
+    }
+  }
+}
+
+function redactText(text: string): string {
+  const replacements: Array<{ path: string; replacement: string }> = [...redactionRoots];
+  if (root) {
+    for (const candidate of [root, canonicalizePath(root)]) {
+      if (candidate.length > 1 && !isFilesystemRoot(candidate)) {
+        replacements.push({ path: candidate, replacement: '<scratch>' });
+      }
+    }
+  }
+  const home = os.homedir();
+  const realHome = canonicalizePath(home);
+  for (const candidate of [realHome, home]) {
+    if (candidate.length > 1 && !isFilesystemRoot(candidate)) {
+      replacements.push({ path: candidate, replacement: '~' });
+    }
+  }
+  // Apply longest paths first so isolated homes or scratch roots inside `~` keep specific labels.
+  const seen = new Set<string>();
+  const ordered = replacements
+    .filter((entry) => {
+      if (seen.has(entry.path)) return false;
+      seen.add(entry.path);
+      return true;
+    })
+    .sort((a, b) => b.path.length - a.path.length);
+
+  let out = text;
+  for (const { path: target, replacement } of ordered) {
+    out = out.split(target).join(replacement);
+  }
+  return out;
+}
+
+function redact(value: unknown): unknown {
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map((item) => redact(item));
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) out[redactText(k)] = redact(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+interface EverydayHome {
+  readonly label: string;
+  readonly lexical: string;
+  readonly real: string;
+}
+
+function collectEverydayHomes(userHome: string): EverydayHome[] {
+  const homes: EverydayHome[] = [
+    {
+      label: '~/.claude',
+      lexical: path.join(userHome, '.claude'),
+      real: canonicalizePath(path.join(userHome, '.claude')),
+    },
+    {
+      label: '~/.codex',
+      lexical: path.join(userHome, '.codex'),
+      real: canonicalizePath(path.join(userHome, '.codex')),
+    },
+  ];
+  for (const envName of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const) {
+    const raw = process.env[envName]?.trim();
+    if (!raw) continue;
+    const lexical = path.resolve(raw);
+    homes.push({
+      label: `inherited ${envName}`,
+      lexical,
+      real: canonicalizePath(lexical),
+    });
+  }
+  return homes;
+}
+
+function assertNoSymlinksIntoEverydayHomes(
+  name: string,
+  rootDirReal: string,
+  userHome: string,
+  userHomeReal: string,
+  everydayHomes: readonly EverydayHome[],
+): void {
+  const visited = new Set<string>([rootDirReal]);
+  const stack: string[] = [rootDirReal];
+  while (stack.length > 0) {
+    const current = stack.pop() as string;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      throw new Error(
+        `${name} directory is unreadable during symlink scan: ${redactText(current)}`,
+      );
+    }
+    for (const entry of entries) {
+      const entryPath = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        let rawTarget: string;
+        try {
+          rawTarget = fs.readlinkSync(entryPath);
+        } catch {
+          throw new Error(`${name} contains an unreadable symlink: ${redactText(entryPath)}`);
+        }
+        const lexicalTarget = path.resolve(current, rawTarget);
+        const realTarget = canonicalizePath(entryPath);
+        if (
+          isFilesystemRoot(lexicalTarget) ||
+          isFilesystemRoot(realTarget) ||
+          lexicalTarget === userHome ||
+          realTarget === userHomeReal
+        ) {
+          throw new Error(
+            `${name} contains a symlink resolving to a forbidden root or user home: ${redactText(entryPath)}`,
+          );
+        }
+        for (const everyday of everydayHomes) {
+          if (
+            sameOrNestedPath(lexicalTarget, everyday.lexical) ||
+            sameOrNestedPath(realTarget, everyday.real)
+          ) {
+            throw new Error(
+              `${name} contains a symlink resolving into everyday ${everyday.label}: ${redactText(entryPath)}`,
+            );
+          }
+        }
+        try {
+          if (fs.statSync(entryPath).isDirectory() && !visited.has(realTarget)) {
+            visited.add(realTarget);
+            stack.push(realTarget);
+          }
+        } catch {
+          // Dangling symlink whose target is outside everyday homes; ignore.
+        }
+      } else if (entry.isDirectory()) {
+        const subReal = canonicalizePath(entryPath);
+        if (!visited.has(subReal)) {
+          visited.add(subReal);
+          stack.push(subReal);
+        }
+      }
+    }
   }
 }
 
@@ -114,24 +281,60 @@ function resolveExistingDirectory(
   rawPath: string,
 ): { lexical: string; real: string } {
   if (!path.isAbsolute(rawPath)) {
-    throw new Error(`${name} must be an absolute path: ${sanitizeText(rawPath)}`);
+    throw new Error(`${name} must be an absolute path: ${redactText(rawPath)}`);
   }
   const lexical = path.resolve(rawPath);
   let stat: fs.Stats;
   try {
     stat = fs.statSync(lexical);
   } catch {
-    throw new Error(`${name} does not exist or is unreadable: ${sanitizeText(rawPath)}`);
+    throw new Error(`${name} does not exist or is unreadable: ${redactText(rawPath)}`);
   }
   if (!stat.isDirectory()) {
-    throw new Error(`${name} must point to a directory: ${sanitizeText(rawPath)}`);
+    throw new Error(`${name} must point to a directory: ${redactText(rawPath)}`);
   }
   return { lexical, real: fs.realpathSync(lexical) };
 }
 
+function assertSafeEvidenceDestination(
+  evidencePath: string,
+  isolatedClaude: { lexical: string; real: string },
+  isolatedCodex: { lexical: string; real: string },
+  everydayHomes: readonly EverydayHome[],
+): void {
+  const lexicalEvidence = path.resolve(evidencePath);
+  const realEvidence = canonicalizePath(lexicalEvidence);
+  const historicalReal = canonicalizePath(HISTORICAL_EVIDENCE_DIR);
+  if (
+    sameOrNestedPath(lexicalEvidence, HISTORICAL_EVIDENCE_DIR) ||
+    sameOrNestedPath(realEvidence, historicalReal)
+  ) {
+    throw new Error(
+      'REMI_M1_EVIDENCE must not target or modify the historical M1 evidence directory',
+    );
+  }
+  for (const everyday of everydayHomes) {
+    if (
+      sameOrNestedPath(lexicalEvidence, everyday.lexical) ||
+      sameOrNestedPath(realEvidence, everyday.real)
+    ) {
+      throw new Error(`REMI_M1_EVIDENCE must not target everyday ${everyday.label}`);
+    }
+  }
+  if (
+    sameOrNestedPath(lexicalEvidence, isolatedClaude.lexical) ||
+    sameOrNestedPath(realEvidence, isolatedClaude.real) ||
+    sameOrNestedPath(lexicalEvidence, isolatedCodex.lexical) ||
+    sameOrNestedPath(realEvidence, isolatedCodex.real)
+  ) {
+    throw new Error('REMI_M1_EVIDENCE must not reside inside either isolated harness home');
+  }
+}
+
 interface LiveInputs {
-  isolatedClaude: string;
-  isolatedCodex: string;
+  isolatedClaude: { lexical: string; real: string };
+  isolatedCodex: { lexical: string; real: string };
+  everydayHomes: readonly EverydayHome[];
   evidencePath: string;
 }
 
@@ -154,24 +357,23 @@ function validateInputs(): LiveInputs {
   const codexDir = resolveExistingDirectory('REMI_M1_WORKER_CODEX_HOME', rawCodex);
 
   const userHome = path.resolve(os.homedir());
-  const userHomeReal = realOrResolved(userHome);
-  const everydayHomes = [
-    { label: '~/.claude', path: path.join(userHome, '.claude') },
-    { label: '~/.codex', path: path.join(userHome, '.codex') },
-  ];
+  const userHomeReal = canonicalizePath(userHome);
+  const everydayHomes = collectEverydayHomes(userHome);
 
   for (const [name, dir] of [
     ['REMI_M1_WORKER_CLAUDE_DIR', claudeDir],
     ['REMI_M1_WORKER_CODEX_HOME', codexDir],
   ] as const) {
+    if (isFilesystemRoot(dir.lexical) || isFilesystemRoot(dir.real)) {
+      throw new Error(`${name} must not resolve to a filesystem root`);
+    }
     if (dir.lexical === userHome || dir.real === userHomeReal) {
       throw new Error(`${name} must not resolve to the user home directory (~)`);
     }
     for (const everyday of everydayHomes) {
-      const everydayReal = realOrResolved(everyday.path);
       if (
-        sameOrNestedPath(dir.lexical, everyday.path) ||
-        sameOrNestedPath(dir.real, everydayReal)
+        sameOrNestedPath(dir.lexical, everyday.lexical) ||
+        sameOrNestedPath(dir.real, everyday.real)
       ) {
         throw new Error(`${name} must not alias or overlap everyday ${everyday.label}`);
       }
@@ -187,26 +389,31 @@ function validateInputs(): LiveInputs {
     );
   }
 
+  registerRedactionPath(rawClaude, '<isolated-claude>');
+  registerRedactionPath(rawCodex, '<isolated-codex>');
+
+  assertNoSymlinksIntoEverydayHomes(
+    'REMI_M1_WORKER_CLAUDE_DIR',
+    claudeDir.real,
+    userHome,
+    userHomeReal,
+    everydayHomes,
+  );
+  assertNoSymlinksIntoEverydayHomes(
+    'REMI_M1_WORKER_CODEX_HOME',
+    codexDir.real,
+    userHome,
+    userHomeReal,
+    everydayHomes,
+  );
+
   if (!path.isAbsolute(rawEvidence)) {
-    throw new Error(`REMI_M1_EVIDENCE must be an absolute path: ${sanitizeText(rawEvidence)}`);
+    throw new Error(`REMI_M1_EVIDENCE must be an absolute path: ${redactText(rawEvidence)}`);
   }
   const lexicalEvidence = path.resolve(rawEvidence);
-  const realEvidence = realOrResolved(lexicalEvidence);
-  const historicalReal = realOrResolved(HISTORICAL_EVIDENCE_DIR);
-  if (
-    sameOrNestedPath(lexicalEvidence, HISTORICAL_EVIDENCE_DIR) ||
-    sameOrNestedPath(realEvidence, historicalReal)
-  ) {
-    throw new Error(
-      'REMI_M1_EVIDENCE must not target or modify the historical M1 evidence directory',
-    );
-  }
-  if (
-    sameOrNestedPath(realEvidence, claudeDir.real) ||
-    sameOrNestedPath(realEvidence, codexDir.real)
-  ) {
-    throw new Error('REMI_M1_EVIDENCE must not reside inside either isolated harness home');
-  }
+  const realEvidence = canonicalizePath(lexicalEvidence);
+  assertSafeEvidenceDestination(lexicalEvidence, claudeDir, codexDir, everydayHomes);
+
   for (const candidate of [lexicalEvidence, realEvidence]) {
     let exists = false;
     try {
@@ -217,42 +424,64 @@ function validateInputs(): LiveInputs {
     }
     if (exists) {
       throw new Error(
-        `REMI_M1_EVIDENCE must be a fresh path that does not exist yet: ${sanitizeText(rawEvidence)}`,
+        `REMI_M1_EVIDENCE must be a fresh path that does not exist yet: ${redactText(rawEvidence)}`,
       );
     }
   }
+
   let ancestor = path.dirname(lexicalEvidence);
-  while (ancestor !== path.dirname(ancestor)) {
+  for (;;) {
+    let stat: fs.Stats;
     try {
-      const stat = fs.statSync(ancestor);
-      if (!stat.isDirectory()) {
-        throw new Error(
-          `REMI_M1_EVIDENCE parent path is not a directory: ${sanitizeText(ancestor)}`,
-        );
-      }
-      break;
+      stat = fs.statSync(ancestor);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        ancestor = path.dirname(ancestor);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        const next = path.dirname(ancestor);
+        if (next === ancestor) {
+          throw new Error(`REMI_M1_EVIDENCE parent path is invalid: ${redactText(rawEvidence)}`);
+        }
+        ancestor = next;
         continue;
       }
-      throw new Error(`REMI_M1_EVIDENCE parent path is invalid: ${sanitizeText(rawEvidence)}`);
+      if (code === 'ENOTDIR') {
+        throw new Error(`REMI_M1_EVIDENCE parent path is not a directory: ${redactText(ancestor)}`);
+      }
+      throw new Error(`REMI_M1_EVIDENCE parent path is invalid: ${redactText(rawEvidence)}`);
     }
+    if (!stat.isDirectory()) {
+      throw new Error(`REMI_M1_EVIDENCE parent path is not a directory: ${redactText(ancestor)}`);
+    }
+    try {
+      fs.accessSync(ancestor, fs.constants.W_OK | fs.constants.X_OK);
+    } catch {
+      throw new Error(`REMI_M1_EVIDENCE parent directory is not writable: ${redactText(ancestor)}`);
+    }
+    break;
   }
 
   return {
-    isolatedClaude: claudeDir.real,
-    isolatedCodex: codexDir.real,
+    isolatedClaude: claudeDir,
+    isolatedCodex: codexDir,
+    everydayHomes,
     evidencePath: lexicalEvidence,
   };
 }
 
-function redact(value: unknown): unknown {
-  const text = JSON.stringify(value) ?? 'null';
-  let out = text;
-  if (root) out = out.split(root).join('<scratch>').split(fs.realpathSync(root)).join('<scratch>');
-  out = out.split(os.homedir()).join('~');
-  return JSON.parse(out);
+function writeEvidenceReceipt(
+  evidencePath: string,
+  isolatedClaude: { lexical: string; real: string },
+  isolatedCodex: { lexical: string; real: string },
+  everydayHomes: readonly EverydayHome[],
+  payload: Record<string, unknown>,
+): void {
+  assertSafeEvidenceDestination(evidencePath, isolatedClaude, isolatedCodex, everydayHomes);
+  fs.mkdirSync(path.dirname(evidencePath), { recursive: true });
+  assertSafeEvidenceDestination(evidencePath, isolatedClaude, isolatedCodex, everydayHomes);
+  fs.writeFileSync(evidencePath, `${JSON.stringify(redact(payload), null, 2)}\n`, {
+    flag: 'wx',
+    mode: 0o600,
+  });
 }
 function check(name: string, ok: boolean, detail?: unknown): void {
   checks.push({
@@ -361,7 +590,11 @@ async function acceptFolderTrust(human: Human, sessionId: string): Promise<'card
 // --------------------------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const { isolatedClaude, isolatedCodex, evidencePath } = validateInputs();
+  const { isolatedClaude, isolatedCodex, everydayHomes, evidencePath } = validateInputs();
+
+  notes.push(
+    'Everyday-home refusal negative check is covered by preflight isolation validation and daemon fixture suites (delegated-session.test.ts, interactive-subagents.test.ts).',
+  );
 
   const results: Record<string, unknown> = {
     versions: {
@@ -380,7 +613,7 @@ async function main(): Promise<void> {
       os: `${os.platform()} ${os.release()}`,
     },
   };
-  console.log(JSON.stringify(results['versions']));
+  console.log(JSON.stringify(redact(results['versions'])));
 
   root = fs.mkdtempSync('/private/tmp/remi-m1-live-');
   // /private/tmp: no ambient CLAUDE.md imports to confirm, unlike a checkout under /Volumes/S1.
@@ -402,8 +635,8 @@ async function main(): Promise<void> {
     ...process.env,
     REMI_HOME: remiHome,
     REMI_PORT: String(base),
-    CLAUDE_CONFIG_DIR: isolatedClaude,
-    CODEX_HOME: isolatedCodex,
+    CLAUDE_CONFIG_DIR: isolatedClaude.real,
+    CODEX_HOME: isolatedCodex.real,
   };
   for (const name of ['REMI_SPAWNED_CHILD']) delete env[name];
   const hubLog = fs.openSync(path.join(root, 'hub.log'), 'a');
@@ -789,6 +1022,79 @@ async function main(): Promise<void> {
         String(codexOutcome['text'] ?? '').includes('PONG-C'),
         short(codexOutcome['text']),
       );
+
+      // 5a. Full takeover -> blocked agent input -> hand-back -> resumed delivery round trip.
+      const take = owner('takeover', codexId);
+      const takeOutcome =
+        take.code === 0
+          ? ((JSON.parse(take.out) as { result?: { outcome?: string } }).result?.outcome ?? null)
+          : null;
+      check(
+        'owner takeover pauses agent input on the worker',
+        take.code === 0 && takeOutcome === 'accepted',
+        short(take.err || take.out),
+      );
+      const blockedByTakeover = await mcp.call('send_message', {
+        agent_id: codexAgent,
+        message: 'Reply with BLOCKED.',
+        request_id: 'takeover-blocked',
+      });
+      check(
+        'while taken over, parent agent input is refused human_active',
+        blockedByTakeover.value['outcome'] === 'refused' &&
+          blockedByTakeover.value['code'] === 'human_active',
+        blockedByTakeover.value,
+      );
+      const handedBack = owner('handback', codexId);
+      const handbackOutcome =
+        handedBack.code === 0
+          ? ((JSON.parse(handedBack.out) as { result?: { outcome?: string } }).result?.outcome ??
+            null)
+          : null;
+      check(
+        'owner hand-back restores agent input on the worker',
+        handedBack.code === 0 && handbackOutcome === 'accepted',
+        short(handedBack.err || handedBack.out),
+      );
+      const resumed = await mcp.call('send_message', {
+        agent_id: codexAgent,
+        message: 'Reply with exactly PONG-C2 and nothing else.',
+        request_id: 'after-handback',
+      });
+      check(
+        'after hand-back, parent agent input is accepted again',
+        resumed.value['outcome'] === 'accepted',
+        resumed.value,
+      );
+      const codexTurn2 = await until(
+        async () => {
+          await mcp.call('wait_agent', {
+            agent_id: codexAgent,
+            cursor: codexCursor,
+            timeout_seconds: 30,
+          });
+          const read = await mcp.call('read_messages', {
+            agent_id: codexAgent,
+            ...(codexCursor && { cursor: codexCursor }),
+          });
+          for (const e of (read.value['entries'] as Array<Record<string, unknown>>) ?? [])
+            codexEntries.push(e);
+          if (typeof read.value['cursor'] === 'string') codexCursor = read.value['cursor'];
+          return codexEntries.find(
+            (e) => e['kind'] === 'turn' && String(e['text'] ?? '').includes('PONG-C2'),
+          );
+        },
+        240_000,
+        'the resumed Codex turn after hand-back',
+      );
+      check(
+        'after hand-back, the resumed turn completes and the blocked message never landed',
+        String(codexTurn2['text'] ?? '').includes('PONG-C2') &&
+          !codexEntries.some(
+            (e) => e['kind'] === 'input' && String(e['text'] ?? '').includes('BLOCKED'),
+          ),
+        short(codexTurn2['text']),
+      );
     }
 
     // Codex parents.
@@ -813,11 +1119,12 @@ async function main(): Promise<void> {
     );
     check(
       'Codex parent enrollment is refused while disabled',
-      refusedCodexParent.code !== 0,
-      short(refusedCodexParent.err.trim()),
+      refusedCodexParent.code === 1 &&
+        refusedCodexParent.err.includes(CODEX_PARENT_DISABLED_REASON),
+      { code: refusedCodexParent.code, err: short(refusedCodexParent.err.trim()) },
     );
 
-    // 5. Revocation.
+    // 5b. Revocation.
     const revoke = owner('revoke', parent.session_id);
     check('owner revocation succeeds', revoke.code === 0, short(revoke.err || revoke.out));
     const revoked = JSON.parse(revoke.out) as {
@@ -839,51 +1146,49 @@ async function main(): Promise<void> {
       );
     }
   } finally {
-    for (const m of mcps) m.kill();
-    for (const h of humans) h.close();
-    for (const e of live()) {
-      try {
-        process.kill(e.pid, 'SIGTERM');
-      } catch {
-        // gone
+    try {
+      for (const m of mcps) m.kill();
+      for (const h of humans) h.close();
+      for (const e of live()) {
+        try {
+          process.kill(e.pid, 'SIGTERM');
+        } catch {
+          // gone
+        }
       }
-    }
-    hub.kill('SIGTERM');
-    await Promise.race([hub.exited, sleep(5_000)]);
-    await sleep(2_000);
-    for (const e of live()) {
-      try {
-        process.kill(e.pid, 'SIGKILL');
-      } catch {
-        // gone
+      hub.kill('SIGTERM');
+      await Promise.race([hub.exited, sleep(5_000)]);
+      await sleep(2_000);
+      for (const e of live()) {
+        try {
+          process.kill(e.pid, 'SIGKILL');
+        } catch {
+          // gone
+        }
       }
+      writeEvidenceReceipt(evidencePath, isolatedClaude, isolatedCodex, everydayHomes, {
+        ...results,
+        checks,
+        notes,
+        seconds: Math.round((Date.now() - started) / 1000),
+      });
+    } finally {
+      if (process.env['REMI_M1_KEEP'] !== '1') fs.rmSync(root, { recursive: true, force: true });
     }
-    fs.mkdirSync(path.dirname(evidencePath), { recursive: true });
-    fs.writeFileSync(
-      evidencePath,
-      `${JSON.stringify(redact({ ...results, checks, notes, incomplete, seconds: Math.round((Date.now() - started) / 1000) }), null, 2)}\n`,
-    );
-    if (process.env['REMI_M1_KEEP'] !== '1') fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
 try {
   await main();
   console.log(`M1 live: ${checks.length} checks passed`);
-  if (incomplete.length > 0) {
-    console.error(
-      `M1 live acceptance incomplete: no isolated signed-in home for the ${incomplete.join(' and ')} worker turns`,
-    );
-    process.exit(3);
-  }
   process.exit(0);
 } catch (error) {
   if (error instanceof OwnerGateExit) {
-    console.error(sanitizeText(error.message));
+    console.error(redactText(error.message));
     process.exit(3);
   }
   console.error(
-    `M1 live failed: ${sanitizeText(error instanceof Error ? error.message : String(error))}`,
+    `M1 live failed: ${redactText(error instanceof Error ? error.message : String(error))}`,
   );
   process.exit(1);
 }
