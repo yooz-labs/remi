@@ -320,8 +320,11 @@ export function buildSecurePushText(
   // The lock-screen button for a standing grant is a short scope ("Allow · This session"), so the
   // signed body ends with the exact rule it grants (ADR 0031). The native app shows that short
   // button only when the body ends with this line, and a body the relay would cut is review-only.
-  const body = `${shown}\n${secureGrantLine(question.options[1] as QuestionOption)}`;
-  if (new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES) {
+  // A rule `hook-event-bridge.ts` shortened with "..." is review-only too: the person would grant
+  // a rule they saw only in part.
+  const grantLine = secureGrantLine(question.options[1] as QuestionOption);
+  const body = `${shown}\n${grantLine}`;
+  if (grantLine.includes('...') || new TextEncoder().encode(body).length > SECURE_BODY_MAX_BYTES) {
     return { title, body: ask, reviewOnly: true };
   }
   return { title, body };
