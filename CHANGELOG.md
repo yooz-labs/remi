@@ -5,7 +5,7 @@ All notable changes to Remi are documented here.
 ## [Unreleased]
 
 - **Antigravity permission cards (`#1919`, for #1881):** A new `[agy] permission_cards` setting (`auto` by default, or `always` or `never`) decides which held `PreToolUse` cards an agy session installs.
-  Under `auto`, `--mode auto`, `--dangerously-skip-permissions` and a local terminal without an explicit `--mode` produce no held cards, with a startup notice that names the setting.
+  Under `auto`, `--mode auto`, `--dangerously-skip-permissions` and a local terminal without an explicit `--mode` produce no held cards; the local terminal case prints a startup notice that names the setting.
   Each agy session gets its own instance id, so two agy sessions sharing a repository no longer answer each other's hooks.
 - **Server-driven composer availability (`#1921`, for #1881):** Session rows and session-bearing `hello_ack` messages carry an optional `acceptsTypedChat`.
   Web and the native apps disable the composer for a session without a chat writer, such as an agy PTY session, and tell the person to reply in the terminal. `protocolVersion` stays at 1.
@@ -13,7 +13,7 @@ All notable changes to Remi are documented here.
   Every worker is an ordinary live session whose cards a person answers separately. Codex parents stay disabled, and the live worker turns have not been run.
 - **Board hierarchy and takeover (`#1926`):** With the `subagent_board` capability, the Board on Web, iPhone, iPad and Mac shows delegated workers under their parent, labels input the parent sent as `agent`, and lets a signed direct device take over a worker or hand it back.
   The hub path is tested with fixture daemons; no live end-to-end run with a real hub, harness and client has been done.
-- **Antigravity remote chat over ACP (`#1925`, opt-in):** `[agy] hub_backend = "acp"` or `remi agy --backend acp` runs agy headless over ACP, and a signed direct connection can send it chat from Web, iPhone, iPad or a parent agent.
+- **Antigravity remote chat over ACP (`#1925`, opt-in):** With `[agy] acp_home` set, `[agy] hub_backend = "acp"` (sessions the hub starts) or `remi agy --backend acp --daemon` runs agy headless over ACP, and a signed direct connection can send it chat from Web, iPhone, iPad or a parent agent.
   A message reads delivered only after agy settles that prompt (`user_input_result`); a refused message says why, and a lost outcome reads as unknown. The relay reports these sessions as read-only. PTY agy stays the default.
   ACP stays unavailable on a host until the owner-provisioned policy run writes its receipt; that live acceptance has not been run.
 
