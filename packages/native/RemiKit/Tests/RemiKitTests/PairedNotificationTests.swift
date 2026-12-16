@@ -351,6 +351,61 @@ struct PairedNotificationTests {
         }
     }
 
+    /// A relay store on its own port with a connected, admitted, never-started socket.
+    @MainActor private static func admittedRelayStore(
+        _ context: OwnedIdentityContext, identity: ClientIdentity, port: Int
+    ) throws -> (store: MachineStore, endpoint: MachineEndpoint, room: Data) {
+        let machineKey = ClientIdentity().publicKeyRaw
+        let pin = try RelayMachinePin(relayURL: "wss://127.0.0.1:\(port)", machinePublicKey: RelayCrypto.b64(machineKey))
+        let endpoint = MachineEndpoint(host: "127.0.0.1", port: port, relayPin: pin)
+        let store = MachineStore(endpoints: [endpoint], identity: identity, clientVersion: "test",
+            clientId: "owned", pushStore: context.push)
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        #expect(store.updateRelayPushToken(Data(repeating: 0xab, count: 32), environment: "sandbox"))
+        let generation = try #require(store.connectionGenerations[endpoint])
+        store.receive(.connected(sessionId: nil), from: endpoint, generation: generation)
+        return (store, endpoint, RelayCrypto.room(machineKey))
+    }
+
+    @MainActor private static func wait(_ label: String, until condition: @MainActor () throws -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while try !condition() {
+            guard .now < deadline else { Issue.record("Timed out: \(label)"); throw RemiPushError.unavailable }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// Revoke clears the machine's attempt, which wakes an Enable queued behind it. That
+    /// Enable was made before the Revoke and must not reinstall the trust it removed.
+    @MainActor @Test func aQueuedEnableCannotUndoRevoke() async throws {
+        try await Self.withIdentityContext { context, identity in
+            let (store, endpoint, room) = try Self.admittedRelayStore(context, identity: try #require(identity), port: 28_933)
+            defer { store.ownedBeforeRelayRegisterExchange = nil; store.stop() }
+            let probe = RelayRegisterProbe()
+            store.ownedBeforeRelayRegisterExchange = { request in
+                probe.requests.append(request)
+                // Hold the first registration in flight, as a slow relay would.
+                if probe.requests.count == 1 { while !probe.released { try? await Task.sleep(for: .milliseconds(10)) } }
+            }
+            let first = Task { await store.ensurePushSubscription(for: endpoint, waitForInFlight: true) }
+            try await Self.wait("first registration in flight") { probe.requests.count == 1 }
+            #expect(try context.push.machine(room: room) != nil)
+
+            let queued = Task { await store.enableRelayNotifications(on: endpoint) }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(probe.requests.count == 1, "The explicit Enable waits for the registration in flight")
+            #expect(await store.revokePairedNotifications(on: endpoint) == false, "No running relay confirms it")
+            await queued.value
+            probe.released = true
+            await first.value
+
+            #expect(try context.push.machine(room: room) == nil, "The queued Enable reinstalled trust after Revoke")
+            #expect(probe.requests.count == 1, "The queued Enable registered after Revoke")
+            #expect(store.pairedNotificationState(for: endpoint) == .disabled)
+        }
+    }
+
     @Test func currentGoldenHostResponsesAndRequestsMatchTheWire() throws {
         let response = try NotificationHostResponse.decode(FixtureConformanceTests.fixture("notification_host_response"))
         #expect(response.success && response.state == "registration_required")
@@ -709,3 +764,9 @@ struct PairedNotificationTests {
     }
 }
 #endif
+
+/// Records relay registration requests at the store's pre-exchange seam.
+@MainActor private final class RelayRegisterProbe {
+    var requests: [RelayPushRequest] = []
+    var released = false
+}
