@@ -126,6 +126,9 @@ extension MachineStore {
         guard let binding = attachedBinding(of: machine, sessionID: sessionID) else {
             return .blocked("This session has not reported its conversation yet. Try again in a moment.")
         }
+        if capability == .fileDownload, !AttachedHarness.fileFetch.contains(binding.harness) {
+            return .blocked("File downloads are not available for this session.")
+        }
         if capability == .terminalView {
             if let helloHarness = hello.harness, !WireGuards.same(helloHarness, binding.harness.rawValue) {
                 return .blocked("This session is still syncing its conversation. Try again in a moment.")
@@ -517,6 +520,28 @@ extension FileFetchMessage {
         case .cancel(let m): m.header.sessionId
         case .cancelResult(let m): m.header.sessionId
         case .refused(let m): m.header.sessionId
+        }
+    }
+}
+
+/// Which transport gate produced a terminal-pane block (T1), so a menu can name the fix in a few
+/// words. Classified from the exact reason `MachineStore.paneBlock` returned, never a second copy
+/// of the gate: nil means the block came from somewhere else (capability, binding, connection).
+public enum PaneTransportBlock: Sendable, Equatable {
+    /// The route is a relay, which carries no terminal view (`PaneTransportPolicy`).
+    case relay
+    /// The route is plain `ws://`, or a secure profile `SecureDirectAdmission` did not admit.
+    case notSecureDirect
+
+    public init?(terminalBlock reason: String) {
+        if reason == PaneTransportPolicy.relayBlockedReason {
+            self = .relay
+        } else if reason == PaneTransportPolicy.insecureDirectReason
+            || reason == SecureDirectIneligibility.notSecureProfile.unavailableMessage
+            || reason == SecureDirectIneligibility.loopbackCompanion.unavailableMessage {
+            self = .notSecureDirect
+        } else {
+            return nil
         }
     }
 }

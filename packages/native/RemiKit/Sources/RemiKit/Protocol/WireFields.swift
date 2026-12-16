@@ -84,10 +84,13 @@ enum WireGuards {
     static func same(_ left: String, _ right: String) -> Bool { left.utf8.elementsEqual(right.utf8) }
 }
 
-/// The harness a session is attached to (ADR 0045, 0047). Image operations accept `claude` only.
+/// The harness a session is attached to (ADR 0045, 0047). Image operations accept `claude` only;
+/// file fetch accepts `claude` and `codex` (`AttachedHarness.fileFetch`). `agy` is a terminal-view
+/// binding for its PTY launch; a headless `agy` (ACP) session has no terminal and the host refuses it.
 public enum AttachedHarness: String, Sendable, Equatable, CaseIterable {
     case claude
     case codex
+    case agy
 }
 
 /// `{harness, harnessSessionId}`: the live binding a request names. The id is opaque, not a UUID.
@@ -192,11 +195,16 @@ struct WireFields {
         return match
     }
 
-    func binding(_ key: String, claudeOnly: Bool = false) throws -> AttachedBinding {
+    /// `allowed` narrows the harnesses a family accepts; `claudeOnly` is the image families' narrowing.
+    func binding(
+        _ key: String, claudeOnly: Bool = false, allowed: Set<AttachedHarness> = Set(AttachedHarness.allCases)
+    ) throws -> AttachedBinding {
         let fields = try WireFields(try member(key), keys: ["harness", "harnessSessionId"])
         let harness = try fields.oneOf("harness", AttachedHarness.self)
         let sessionId = try fields.string("harnessSessionId")
-        guard WireGuards.isHarnessSessionId(sessionId), !claudeOnly || harness == .claude else {
+        guard WireGuards.isHarnessSessionId(sessionId), !claudeOnly || harness == .claude,
+              allowed.contains(harness)
+        else {
             throw WireFrameError.invalid(key)
         }
         return AttachedBinding(harness: harness, harnessSessionId: sessionId)

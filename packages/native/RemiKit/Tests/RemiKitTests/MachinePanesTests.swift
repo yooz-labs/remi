@@ -235,6 +235,27 @@ struct MachinePanesTests {
         #expect(open.binding == AttachedBinding(harness: .codex, harnessSessionId: "codex-1"))
     }
 
+    @Test func agyPTYOpensTerminalOnASecureDirectRoute() throws {
+        let f = try fixture(a: ["harness": "agy", "harnessSessionId": "agy-1", "claudeSessionId": NSNull()])
+        defer { f.cleanup() }
+        #expect(f.store.paneBlock(machineID: f.machine, sessionID: Self.sessionA, needs: .terminalView) == nil)
+        #expect(f.store.openTerminal(machineID: f.machine, sessionID: Self.sessionA) == .started)
+        guard case .open(let open)? = try f.decodedTerminal().first else { Issue.record("no open"); return }
+        #expect(open.binding == AttachedBinding(harness: .agy, harnessSessionId: "agy-1"))
+    }
+
+    @Test func agyNeverStartsAFileDownload() throws {
+        let f = try fixture(
+            allowFileDownloads: true, a: ["harness": "agy", "harnessSessionId": "agy-1", "claudeSessionId": NSNull()])
+        defer { f.cleanup() }
+        guard case .blocked(let reason) = f.store.beginFileDownload(
+            machineID: f.machine, sessionID: Self.sessionA, path: "src/report.txt")
+        else { Issue.record("agy file download started"); return }
+        #expect(reason == "File downloads are not available for this session.")
+        #expect(f.sent.frames.isEmpty)
+        #expect(AttachedHarness.fileFetch == [.claude, .codex])
+    }
+
     @Test func codexWithoutAHarnessSessionIdDoesNotBorrowClaudesId() throws {
         let f = try fixture(a: ["harness": "codex", "claudeSessionId": "claude-a"])
         defer { f.cleanup() }
