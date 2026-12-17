@@ -4,21 +4,24 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
-## [0.9.5]
+## [0.9.5] - 2026-12-16
 
-- **Native notifications and terminal view (`#1933`):** Shared iPhone and Mac notification actions correct the Claude `REMI_YNA` handling, and paired notification registration and diagnostics are consolidated.
-  The native Terminal view gains a menu item and supports agy PTY sessions.
+- **Native notifications and terminal view (`#1933`):** Awake iPhone and iPad WebSocket alerts gain working Yes/No actions; daemon `addRules` labels show `toolName(ruleContent)`, and truncated or oversized standing rules fail closed to review-only (`REMI_YNA`).
+  Relay-pinned machines register for APNS automatically once alert permission is granted (relay remains off by default; enrolling over relay permanently disables legacy plaintext push for the machine).
+  The native Terminal view adds a disabled menu item explaining why Terminal is unavailable (instead of hiding it silently) and supports `agy` PTY sessions (headless `agy` ACP remains refused).
+  Verification was on the Simulator and with unsigned builds.
 - **Local hub settings and Mac controls (`#1941`, `#1942`, `#1943`, for #1805):** The hub exposes scoped `[awake]` and `[display]` settings, an audit log, terminal-only settings grants and Level 1 hold status.
   The Mac app discovers the local hub, shows its status and setup actions, and provides menu-bar and Dock status and a This Mac settings editor.
   Visual and signed Mac app acceptance remain owner gates.
-- **Port selection (`#1935`, for #1854):** On Darwin, port probes check the IPv4 loopback and wildcard counterparts to prevent cross-home port shadowing.
+- **Port selection (`#1935`, for #1854):** On Darwin, port probes check the IPv4 loopback and wildcard counterparts when the bind host is `127.0.0.1` or `0.0.0.0` to prevent cross-home port shadowing.
 - **Daemon resume (`#1937`, for #1810):** `remi --daemon` refuses a top-level `--resume` with exit 2 and guidance for arguments after `--`.
-- **Interactive subagents (`#1938`, for #1801):** Board replay validation is opt-in, and the isolated live runner fails closed.
+- **Interactive subagents (`#1938`, for #1801):** Test and validation coverage only (no runtime change): tests confirm board replay reaches only opted-in clients, and the isolated live runner refuses to start without explicitly isolated Claude and Codex homes (exit 3 when missing, exit 1 when invalid).
   An isolated-account live run remains an owner gate.
 - **Test and CI reliability (`#1939`, `#1940`):** Native completion, pairing retirement and relay broker tests use deterministic coordination; CI Scope accepts current and historical input pin variants.
-- **Release evidence:** The frozen source passed 1,566 native tests with `PairingSourceTests` excluded and four unsigned local builds.
-  App metadata advances to build 33 (`0.2.0`); signing, notarization, distribution, deployment and physical-device acceptance remain separate owner gates.
-  The installed iPad check (#1820), live agy PTY receipt (#1881), physical CP1 soak (B3), MacBook keep-awake checks (L2), public docs handoff (P2D) and owner-provisioned ACP acceptance remain open.
+- **Release evidence and changelog (`#1936`):** `#1936` filed the v0.9.4 `#1928` notes under `[0.9.4]`.
+  The frozen source passed 1,566 native tests as a local serial (`--no-parallel`) Mac checkpoint with `PairingSourceTests` excluded, alongside four unsigned local builds.
+  App metadata advances to build 33 (`0.2.0`); native app source changes ship via separate signed app builds rather than this CLI release, and signing, notarization, distribution, deployment and physical-device acceptance remain separate owner gates.
+  The installed iPad check (#1820), live `agy` PTY receipt (#1881), iOS background keepalive soak, MacBook keep-awake Level 2 checks (#1773), external Profiles docs handoff (#1816) and owner-provisioned ACP acceptance remain open.
 
 ## [0.9.4] - 2026-12-14
 
