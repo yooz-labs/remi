@@ -23,8 +23,10 @@ All notable changes to Remi are documented here.
 - **Antigravity (`agy`) PTY chat (characterization only, no runtime change):** An isolated characterization of `agy 1.5.32` found no modal-safe way to submit into the live PTY composer and no per-submission ID on the `PreInvocation` hook.
   `agy` PTY sessions stay `acceptsTypedChat: false`; the opt-in headless ACP path is unchanged.
   A signed-in composer run was not possible without a provisioned account. Follow-ups: #1950, #1951.
+- **Release pipeline (`#1953`):** The Homebrew update job now waits for npm propagation using cache-busted probes over a 12-minute window so early 404 responses are not cached on the canonical tarball URLs; formula checksum downloads retry and reject empty responses while keeping canonical URLs in the generated formula.
 - **Release evidence and open acceptance:** On the integrated `develop` head (`5101ef25`), Biome, all four typechecks, the web build and `typos` passed, as did 87 focused and 1,586 serial (`--no-parallel`, `PairingSourceTests` excluded) native `RemiKit` tests and four unsigned local Xcode builds (`RemiMac` and `RemiPhone`, Debug and Release).
-  A local Bun coverage replay measured 89.92% line coverage (CI minimum 60%) but recorded 8 failures while it overlapped the native runs; the two files whose failures reproduced in isolation (peer `hello_ack` timeouts in `pane-policy` and `terminal-capture-cli`) passed when rerun alone, and PR CI for `#1946` and `#1948` passed.
+  A local Bun coverage replay measured 89.92% line coverage (CI minimum 60%) but recorded 8 failures while it overlapped the native runs; on `5101ef25`, 3 of those 8 reproduced in isolation (peer `hello_ack` timeouts in `pane-policy` and `terminal-capture-cli`), so these failures are intermittent rather than resolved.
+  A later quiet rerun of `pane-policy.test.ts` and `terminal-capture-cli.test.ts` alone passed 14 of 14, and hosted PR CI passed for all four feature PRs (`#1946` to `#1949`) as well as `#1952` and `#1953`.
   `#1949`'s review inspected 28 headless Mac and iPhone renders.
   App metadata advances to build 34 (`0.2.0`); native app source changes ship via separate signed app builds rather than this CLI release, and signed physical Mac and iPhone acceptance, a real-Codex native first turn, and lifecycle and power checks remain separate owner gates.
 
