@@ -4,6 +4,7 @@
  * Chat input with expanding textarea, send button, and quick actions.
  */
 
+import { composerDraftAfterSend } from '@/lib/codex-composer-send';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -19,7 +20,9 @@ import {
 } from 'react';
 
 interface InputAreaProps {
-  readonly onSend: (message: string) => void;
+  /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
+  readonly onSend: (message: string) => boolean | void;
+  readonly onDraftChange?: () => void;
   /** Enables a separate explicit Send for a confirmed image already in the terminal draft. */
   readonly hasImageDraft?: boolean;
   /** Answer the active question (#401). Quick-response chips route here so
@@ -79,6 +82,7 @@ function QuickResponse({
 
 export function InputArea({
   onSend,
+  onDraftChange,
   hasImageDraft = false,
   onAnswer,
   onCancel,
@@ -159,11 +163,12 @@ export function InputArea({
     adjustHeight();
   }, [value, adjustHeight]);
 
-  // Handle input change - ignore if we're in the process of sending
+  // Handle input change - ignore if we're in the process of clearing a started send
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     if (sendingRef.current) {
       return;
     }
+    onDraftChange?.();
     setValue(e.target.value);
   };
 
@@ -178,22 +183,23 @@ export function InputArea({
         return;
       }
 
-      // Set flag to block onChange during send
+      // Set flag to block onChange only while clearing an accepted handoff
       sendingRef.current = true;
+      const next = composerDraftAfterSend(value, onSend(trimmed));
+      if (!next.accepted) {
+        sendingRef.current = false;
+        return;
+      }
 
-      // Send message
       hapticImpact('light');
-      onSend(trimmed);
-
-      // Clear input
-      setValue('');
+      setValue(next.draft);
 
       // Reset textarea height
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
       }
 
-      // Reset flag after a brief delay
+      // Let the keyboard's trailing Enter input event pass before accepting changes again.
       setTimeout(() => {
         sendingRef.current = false;
       }, 50);
@@ -212,9 +218,13 @@ export function InputArea({
       return;
     }
 
+    const next = composerDraftAfterSend(value, onSend(trimmed));
+    if (!next.accepted) {
+      return;
+    }
+
     hapticImpact('light');
-    onSend(trimmed);
-    setValue('');
+    setValue(next.draft);
 
     // Reset height
     if (textareaRef.current) {

@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import RemiUI
 import Testing
 @testable import RemiKit
 
@@ -115,8 +116,8 @@ struct DeliverySourceTests {
         }
     }
 
-    @Test(arguments: ["refuse", "allow", "partial"])
-    func actualSourceInputOutcomesAreRetainedWithoutReplay(_ mode: String) async throws {
+    @Test(arguments: ["refuse", "allow", "partial", "acp-allow", "codex-terminal", "codex-legacy", "codex-hello"])
+    func actualSourceInputFollowsNativeChatPolicy(_ mode: String) async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
         let identity = ClientIdentity()
@@ -143,12 +144,94 @@ struct DeliverySourceTests {
             let port = try #require(ready["port"] as? Int)
             let session = try #require(ready["sessionId"] as? String)
             #expect(port != 18765)
-            try await exerciseStore(mode: mode, port: port, session: session, identity: identity, log: log, peer: peer)
+            if mode.hasPrefix("codex-") {
+                try await checkCodexRefusal(mode: mode, port: port, session: session, identity: identity,
+                    ready: ready, directory: own, peer: peer)
+            } else if mode == "acp-allow" {
+                let key = try #require(ready["publicKey"] as? String)
+                try await checkSignedACP(port: port, sessionID: session, identity: identity, key: key, peer: peer)
+            } else {
+                try await exerciseStore(mode: mode, port: port, session: session, identity: identity, log: log, peer: peer)
+            }
             await stop()
         } catch {
             await stop()
             throw error
         }
+    }
+
+    @MainActor
+    private func checkCodexRefusal(mode: String, port: Int, session: String, identity: ClientIdentity,
+                                   ready: [String: Any], directory: URL, peer: OwnedFixtureProcess) async throws {
+        let secure = mode == "codex-terminal"
+        let publicKey = try #require(ready["publicKey"] as? String)
+        let store = MachineStore(endpoints: [], identity: identity, clientVersion: "owned-codex-delivery",
+            clientId: UUID().uuidString)
+        var tlsSession: URLSession?
+        defer {
+            store.stop()
+            tlsSession?.invalidateAndCancel()
+        }
+        let endpoint: MachineEndpoint
+        if secure {
+            let ca = try OwnedRelayCA(path: #require(ready["certPath"] as? String))
+            let urlSession = URLSession(configuration: .ephemeral, delegate: ca, delegateQueue: nil)
+            tlsSession = urlSession
+            store.useOwnedTestSession(urlSession)
+            store.ownedSecureFixtureAdmissionControl = true
+            store.reconcileSecureProfiles(from: SecureDirectProfileStore(directory: directory))
+            endpoint = .secureDirect(host: "127.0.0.1", port: port, expectedPublicKey: publicKey)
+        } else {
+            endpoint = MachineEndpoint(host: "127.0.0.1", port: port, expectedPublicKey: publicKey)
+        }
+        store.start()
+        store.addMachine(endpoint, displayName: "Owned Codex fixture")
+        try await until("Codex source session") {
+            store.machines.first?.activeSessions.contains { $0.sessionId == session } == true
+        }
+        let machine = try #require(store.machines.first)
+        let row = try #require(machine.activeSessions.first { $0.sessionId == session })
+        #expect(row.harness == (mode == "codex-hello" ? nil : "codex"))
+        #expect(row.acceptsTypedChat == (secure ? true : nil))
+        #expect(store.nativeChatHarness(machineID: machine.id, session: row) == "codex")
+        let inputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: session)
+        let panes = RemiPaneAvailability(ack: inputs.ack, isConnected: inputs.isConnected,
+            terminalBlock: inputs.terminalBlock, filesBlock: inputs.filesBlock)
+        #expect(panes.terminal.isAvailable == secure)
+        let key = store.sessionKey(machineID: machine.id, sessionID: session)
+        let connection = try #require(store.connection(for: key))
+        let origin = try #require(await connection.chatOrigin())
+        #expect(await !store.sendChat(machineID: machine.id, sessionId: session, content: "owned unsent Codex draft"))
+        #expect(store.outgoingMessages(machineID: machine.id, sessionID: session).isEmpty)
+        #expect(store.outgoingHistory.isEmpty)
+        #expect(await connection.chatOrigin() == origin)
+        try await peer.writeLine("stats")
+        let stats = try await peer.readJSONObject()
+        #expect(stats["inputs"] as? Int == 0)
+        #expect(stats["outputBytes"] as? Int == 0)
+        print("C0-NATIVE direct \(mode): signed route, Terminal \(panes.terminal.isAvailable), \(stats["inputs"] ?? "?") legacy inputs")
+    }
+
+    @MainActor
+    private func checkSignedACP(port: Int, sessionID: String, identity: ClientIdentity, key: String,
+                                peer: OwnedFixtureProcess) async throws {
+        let route = MachineEndpoint(host: "127.0.0.1", port: port, expectedPublicKey: key)
+        let store = MachineStore(endpoints: [route], identity: identity, clientVersion: "owned-acp", clientId: UUID().uuidString)
+        store.start()
+        defer { store.stop() }
+        try await until("signed Direct agy ACP") {
+            guard let machine = store.machines.first, let row = machine.activeSessions.first else { return false }
+            return row.harness == "agy" && store.nativeChatAvailable(machineID: machine.id, session: row)
+        }
+        let machine = try #require(store.machines.first)
+        #expect(await store.sendChat(machineID: machine.id, sessionId: sessionID, content: "owned ACP input"))
+        try await until("ACP writer's acceptance") { store.outgoingMessages(machineID: machine.id, sessionID: sessionID).last?.delivery == .accepted }
+        try await peer.writeLine("stats")
+        let stats = try await peer.readJSONObject()
+        #expect(stats["inputs"] as? Int == 1)
+        #expect(stats["prompts"] as? Int == 1)
+        #expect(stats["outputBytes"] as? Int == 0)
+        print("Signed Direct agy ACP: one legacy input, one ACP prompt, zero PTY bytes")
     }
 
     @MainActor
@@ -164,6 +247,9 @@ struct DeliverySourceTests {
         catch {
             print("Owned delivery connection: \(String(describing: active.machines.first?.status)); source \(log.path)"); throw error }
         let machine = try #require(active.machines.first?.id)
+        if mode == "allow" {
+            #expect(active.machines.first?.activeSessions.first { $0.sessionId == session }?.harness == "claude")
+        }
         let key = active.sessionKey(machineID: machine, sessionID: session)
         let connection = try #require(active.connection(for: key))
         let gate = DeliverySendGate()

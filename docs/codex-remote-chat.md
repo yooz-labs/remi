@@ -119,6 +119,15 @@ The host retains32 recent receipts per pair, at most64 pairs per connection and1
 It never evicts a pair's sequence watermark to make room.
 Context changes clear receipts without resetting that watermark or making old input executable.
 The caller sends once and receives accepted/refused/uncertain separately from transport delivery.
+The web composer projects one readiness state (`connecting`, `waiting_for_thread`, `submitting`, `ready`, `needs_reconnect`, or `unavailable`)
+from the selected connection, child/session and binding,
+revalidates formatted wire text and live route context synchronously before consuming a sequence or invoking transport,
+and preserves the draft and reply with a visible reason on pre-invocation refusal.
+It clears the draft and reply once the controller takes ownership.
+When a Codex session daemon commits its first thread or rotates, it pushes a capability-scoped `hello_ack` to each attached connection (including Relay `ChildProxy` sockets) and broadcasts an unsolicited `session_list_response`, so connected Direct and Relay clients transition from `waiting_for_thread` to `ready` without manual polling or re-selecting the session.
+The native Mac and iPhone clients consume the same pushed `hello_ack` and `session_list_response` frames as web clients; the native source fixtures simulate this push rather than calling the daemon's, so no test yet crosses the daemon push into `RemiKit`.
+Only `needs_reconnect` offers Reconnect, and a stalled thread wait or relay attach offers Check session with host-terminal guidance.
+Web also captures verified per-session `create_session_response.notice` lines and Codex daemon `structured_agent_output` (`sender: 'system'`) notices in `ChatView` with a Dismiss control, framing host-attach commands as host-local over Relay and auto-clearing transient startup-wait copy once the first thread binds while preserving joined workspace warnings and post-bind daemon notices.
 Unknown delivery is retained and requires checking the session and reconnecting before another explicit intent; no automatic resend or blind Retry is offered.
 Live transcript replacement preserves the submission status; matching text alone does not turn uncertainty into acceptance.
 
@@ -172,14 +181,16 @@ The rendered App check additionally pauses its owned hub courier: delivery becom
 These are admission/UI controls, not model completion, deployment acceptance or native app conformance.
 
 
-## Native integration handoff
+## Native client contract
 
 Consume the existing [strict codec](../packages/shared/src/structured-chat.ts),
 [17 positive/213 negative vectors](../packages/shared/tests/fixtures/structured-chat/vectors.json)
 and [ADR 0043](../.context/decisions/0043-structured-chat-submission.md).
 Web reference callers are `packages/web/src/lib/structured-chat.ts`,
 `relay-transport.ts` and `hooks/useConnectionManager.ts`.
-The native developer owns RemiKit/SwiftUI integration; this handoff changes no native files.
+RemiKit supplies the strict codec and one submission controller per verified transport.
+Mac and iPhone detail and Board use the same `MachineStore` readiness projection.
+Codex composers send text only.
 
 ### Client behavior
 
@@ -194,12 +205,19 @@ The native developer owns RemiKit/SwiftUI integration; this handoff changes no n
 9. Preserve the owner-selected existing full-access default and explicit narrower thread settings. The host writer sends no per-turn policy overrides. A new explicit message can start after native systemError; never automatically replay the failed turn.
 10. Reuse existing app foreground/background lifecycle. This contract needs no extra background polling, permanent socket wake-up or push transmission of chat text. Codex image input is outside this text-only contract; keep its image insertion UI unavailable.
 
-### Native acceptance still required
+### Native verification
 
-Run the strict corpus, first bound turn, start/steer, held-prompt refusal, direct
-and relay routes, uncertainty/no replay/transcript retention, two rapid reconnect
-actions, child switching without counter mixing, revoke/regrant, detach/rebind and
-child-owner loss. Check rendered Mac/iPhone UI and lifecycle power separately.
+**Verified (source fixtures and headless renders).**
+Owned signed Direct and encrypted Relay source fixtures (the production Worker, HubRelay and ChildProxy with inert PTYs) passed the 17 positive and 213 negative shared vectors,
+start and steer, held-prompt and stale-binding refusal, per-child sequencing, authorization changes, retained uncertainty with no replay,
+metadata-only reconnect and wrong-direction rejection.
+The first bound turn ran only against the fixture app-server;
+an installed accountless Codex with an owned loopback provider was used only to reproduce `systemError` and confirm that the next explicit message starts at sequence 1.
+Headless Mac and iPhone renders of detail and Board passed inspection.
+
+**Open (not run).**
+A real-Codex native first turn, lifecycle and power behavior,
+and acceptance on signed physical Mac and iPhone devices remain open ([ADR 0011](../.context/decisions/0011-verify-before-you-describe.md)).
 
 Installed accountless server admission and rendered web at 390/1024/1440-pixel widths are
 existing evidence, not native app/device acceptance. The bounded model check

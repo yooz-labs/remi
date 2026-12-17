@@ -22,6 +22,10 @@ struct MacCommandCenter: View {
     let onCancel: (_ machineID: String, _ sessionID: String, _ questionID: String) -> Void
     let onOpen: (RemiSessionSummary) -> Void
     let onSend: (RemiSessionSummary, String) async -> Bool
+    /// Requests structured chat metadata for the tile's session.
+    var onPrepareStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    /// Reconnects structured chat for the tile's session.
+    var onReconnectStructuredChat: ((RemiSessionSummary) -> Void)? = nil
     /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -410,7 +414,9 @@ struct MacCommandCenter: View {
             },
             extras: RemiBoardTileExtras(
                 placement: placement,
-                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } }
+                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
+                onPrepareStructuredChat: onPrepareStructuredChat.map { prepare in { prepare(session) } },
+                onReconnectStructuredChat: onReconnectStructuredChat.map { reconnect in { reconnect(session) } }
             )
         )
     }

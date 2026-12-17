@@ -51,8 +51,9 @@ import type { StoredSession } from '../../session/session-store.ts';
  * shared with the user's other Codex windows. The client polls the socket with
  * backoff; if no connection is ready 30 s after the spawn (or after a drop that
  * stays), one log line and one system message say so, and the session carries on
- * as a plain terminal session. The message is a system-sender message that some
- * clients, the web client today, do not show.
+ * as a plain terminal session. The message is emitted as a system-sender
+ * `structured_agent_output` notice; the web client surfaces Codex system notices
+ * in the session view.
  */
 
 import { generateId, now } from '@remi/shared';

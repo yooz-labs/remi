@@ -28,6 +28,8 @@ struct SessionScreen: View {
     let panes: SessionPanes
     /// Direct Claude image attachment state and actions for this session (#1313).
     let imageAttachment: SessionImageAttachment?
+    /// Reconnects structured chat for this session.
+    let onStructuredChatReconnect: (() -> Void)?
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
@@ -78,8 +80,10 @@ struct SessionScreen: View {
         panes: SessionPanes = .chatOnly,
         initialPane: PhoneSessionPane = .chat,
         imageAttachment: SessionImageAttachment? = nil,
+        onStructuredChatReconnect: (() -> Void)? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
+        self.onStructuredChatReconnect = onStructuredChatReconnect
         self.onSubagentControl = onSubagentControl
         self.panes = panes
         self.imageAttachment = imageAttachment
@@ -341,6 +345,9 @@ struct SessionScreen: View {
         .remiSessionInteractionBar(
             draft: $draft,
             state: interactionState,
+            terminalAvailable: panes.availability.terminal.isAvailable,
+            structuredChat: session.structuredChat,
+            onReconnect: onStructuredChatReconnect,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
             imageAttachment: imageAttachmentActions,
@@ -559,7 +566,7 @@ struct SessionScreen: View {
             sessionIsLive: session.isLive,
             selectedViewID: selectedViewID,
             hasWaitingQuestions: !questions.isEmpty,
-            acceptsTypedChat: session.acceptsTypedChat,
+            acceptsTypedChat: session.hasComposer,
             harness: session.harness
         )
     }

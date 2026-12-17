@@ -3,9 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type DiscoverableSession,
   type ProtocolMessage,
   createHelloAck,
   createSessionListResponse,
+  generateId,
+  now,
   relayV2,
 } from '@remi/shared';
 import { IdentityStore } from '../../../../daemon/src/auth/identity-store';
@@ -19,6 +22,7 @@ import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 const lifecycle = createFixtureLifecycle();
 const publicKey = process.argv[2];
 if (!publicKey) throw new Error('owned public identity required');
+const codexCensus = process.argv[3] === 'codex';
 console.log = (...args) => console.error(...args);
 const directory = mkdtempSync(join(tmpdir(), 'remi-delivery-relay-'));
 lifecycle.addCleanup(() => rmSync(directory, { recursive: true, force: true }));
@@ -27,6 +31,31 @@ await trust.generate();
 await trust.addAuthorizedKey(publicKey, 'owned-native-delivery');
 await new RelayDeviceStore(directory, trust).add(publicKey, 'owned-native-delivery');
 const identity = await trust.unlock();
+// These rows exercise native decoding over the real encrypted census without running a provider.
+// The hub's production relay projection also strips direct-only agy ACP chat.
+const fixtureSession = (
+  harness: 'codex' | 'agy',
+  acceptsTypedChat?: boolean,
+): DiscoverableSession => ({
+  sessionId: generateId(),
+  projectPath: directory,
+  status: 'idle',
+  lastActivity: now(),
+  messageCount: 0,
+  source: 'daemon',
+  canAttach: true,
+  canResume: false,
+  harness,
+  acceptsTypedChat,
+});
+const sessions = codexCensus
+  ? [
+      fixtureSession('codex', true),
+      fixtureSession('codex'),
+      fixtureSession('codex', false),
+      fixtureSession('agy', true),
+    ]
+  : [];
 const worker = await startWorker();
 lifecycle.addCleanup(() => Promise.race([worker.stop(), Bun.sleep(10000)]));
 let admissions = 0;
@@ -48,7 +77,7 @@ const relay = new HubRelay(
       relay.sendRaw(id, createHelloAck('owned-delivery-relay', null));
     },
     onSessionListRequest: (id, request) => {
-      relay.sendRaw(id, createSessionListResponse([], request));
+      relay.sendRaw(id, createSessionListResponse(sessions, request));
     },
   },
 );

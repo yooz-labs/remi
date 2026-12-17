@@ -24,7 +24,11 @@ import {
   validateNativePushRegistration,
 } from '@/lib/native-push-registration';
 import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
-import { chatSubmissionLabel } from '@/lib/structured-chat';
+import {
+  chatSubmissionLabel,
+  projectCodexComposerReadiness,
+} from '@/lib/structured-chat';
+import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
 import {
   acpPendingFields,
   applyAcpResult,
@@ -84,6 +88,25 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
+import {
+  type CodexNoticeStore,
+  type PendingCreateRequestStore,
+  clearTransientCodexNoticesOnBind,
+  consumePendingCreateRequest,
+  createEmptyCodexNoticeStore,
+  createEmptyPendingCreateRequests,
+  dismissCodexSessionNotice,
+  dropPendingCreateRequestsForConnection,
+  evictCodexNoticesForConnection,
+  evictCodexNoticesForSessions,
+  isKnownCodexSession,
+  isKnownCodexSessionBound,
+  recordCodexCreateNotice,
+  recordCodexDaemonNotice,
+  resolveCreateNoticeConnectionId,
+  selectVisibleCodexNotice,
+  trackPendingCreateRequest,
+} from '@/lib/codex-startup-notice';
 import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '@/lib/session-list-state';
 import {
   SUBAGENT_CONTROL_TIMEOUT_MS,
@@ -302,6 +325,14 @@ function App() {
   const [recentDirectories, setRecentDirectories] = useState<readonly RecentDirectory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
+  const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
+  const [codexNotices, setCodexNotices] = useState<CodexNoticeStore>(createEmptyCodexNoticeStore);
+  const pendingCreateRequestsRef = useRef<PendingCreateRequestStore>(
+    createEmptyPendingCreateRequests(),
+  );
+  const previousConnectionStatusesRef = useRef<Map<ConnectionId, ConnectionState['status']>>(
+    new Map(),
+  );
   const [showSettings, setShowSettings] = useState(false);
   const [usageRevision, setUsageRevision] = useState(0);
   const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
@@ -717,6 +748,9 @@ function App() {
             message,
           }),
         );
+        if (typeof message.harnessSessionId === 'string' && message.harnessSessionId.length > 0) {
+          setCodexNotices((prev) => clearTransientCodexNoticesOnBind(prev, connectionId, sessionId));
+        }
         localStorage.setItem(LOCALSTORAGE_SESSION_KEY, sessionId);
 
         // Pin sessionId -> daemon URL so cold-start push answers route to the
@@ -753,6 +787,9 @@ function App() {
             setActiveSessionId(evictIfActive(activeSessionIdRef.current, oldActive));
             setMessages((prev) => prev.filter((m) => m.sessionId !== oldActive));
             setQuestions((prev) => clearSessionQuestions(prev, oldActive));
+            setCodexNotices((prev) =>
+              evictCodexNoticesForSessions(prev, new Set([oldActive]), connectionId),
+            );
           }
         }
         // The child daemon a resume through a hub started has said hello (#1129): open its
@@ -795,13 +832,42 @@ function App() {
 
       case 'structured_agent_output': {
         // PTY stream: use ONLY for status updates, NOT for message content.
-        // All chat messages come from transcript_content (clean JSONL data).
+        // All chat messages come from transcript_content (clean JSONL data),
+        // except Codex daemon system notices (`sender === 'system'`) which surface
+        // as session-scoped diagnostic notices in ChatView.
         const structuredMsg = message.message;
         setSessions((prev) =>
           prev.map((s) =>
             s.id === structuredMsg.sessionId ? { ...s, lastActiveAt: new Date().toISOString() } : s,
           ),
         );
+        if (
+          structuredMsg.sender === 'system' &&
+          typeof structuredMsg.content === 'string' &&
+          structuredMsg.content.trim().length > 0 &&
+          isKnownCodexSession(
+            sessionsRef.current,
+            connectionsRef.current,
+            connectionId,
+            structuredMsg.sessionId,
+          )
+        ) {
+          const isBound = isKnownCodexSessionBound(
+            sessionsRef.current,
+            connectionsRef.current,
+            connectionId,
+            structuredMsg.sessionId,
+          );
+          setCodexNotices((prev) =>
+            recordCodexDaemonNotice(
+              prev,
+              connectionId,
+              structuredMsg.sessionId,
+              structuredMsg.content,
+              { inReplay, isBound },
+            ),
+          );
+        }
         break;
       }
 
@@ -1091,7 +1157,26 @@ function App() {
           // path: a phantom sweep can only clear the active session, never
           // swap it for a different live one.
           setActiveSessionId(evictManyIfActive(activeSessionIdRef.current, evictedSet));
+          setCodexNotices((prev) => evictCodexNoticesForSessions(prev, evictedSet, connectionId));
           console.warn('[App] Evicted stale phantom sessions (#577):', evictedIds);
+        }
+
+        const boundSessionIds = message.sessions
+          .filter(
+            (ds: DiscoverableSession) =>
+              ds.source === 'daemon' &&
+              typeof ds.harnessSessionId === 'string' &&
+              ds.harnessSessionId.length > 0,
+          )
+          .map((ds: DiscoverableSession) => ds.sessionId);
+        if (boundSessionIds.length > 0) {
+          setCodexNotices((prev) => {
+            let next = prev;
+            for (const boundId of boundSessionIds) {
+              next = clearTransientCodexNoticesOnBind(next, connectionId, boundId);
+            }
+            return next;
+          });
         }
 
         // Multi-daemon merge (lib/session-list-state).
@@ -1141,6 +1226,7 @@ function App() {
           // slice later (#687 review finding 3).
           if (killedSessionId) {
             discardResyncStash(killedSessionId);
+            setCodexNotices((prev) => evictCodexNoticesForSessions(prev, new Set([killedSessionId])));
           }
           // Session torn down; refresh the list so the dead session drops off.
           const reqList = requestSessionListRef.current;
@@ -1201,6 +1287,12 @@ function App() {
       }
 
       case 'create_session_response': {
+        const pendingCreate = consumePendingCreateRequest(
+          pendingCreateRequestsRef.current,
+          message.requestId,
+          connectionId,
+        );
+        pendingCreateRequestsRef.current = pendingCreate.store;
         dispatchProfileSheet({
           type: 'create-response',
           requestId: message.requestId,
@@ -1208,6 +1300,22 @@ function App() {
           error: message.error,
         });
         if (message.success && message.sessionId) {
+          if (
+            pendingCreate.matched &&
+            typeof message.notice === 'string' &&
+            message.notice.trim().length > 0
+          ) {
+            const targetConnectionId = resolveCreateNoticeConnectionId(
+              connectionId,
+              directConnectionUrlRef.current?.(connectionId),
+              message.port,
+            );
+            const createdSessionId = message.sessionId;
+            const createNotice = message.notice;
+            setCodexNotices((prev) =>
+              recordCodexCreateNotice(prev, targetConnectionId, createdSessionId, createNotice),
+            );
+          }
           // New session created; it will appear via hello_ack. Refresh session list.
           const reqList = requestSessionListRef.current;
           if (reqList) {
@@ -2020,6 +2128,7 @@ function App() {
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
+    setSendRefusal(null);
   }, [activeSessionId]);
 
   useEffect(() => {
@@ -2996,17 +3105,26 @@ function App() {
   }, [activeSessionId, getActiveConnectionId, sendEscape, sessions]);
 
   // Send a regular user input message, optionally with a reply context.
-  // Always routes through sendInput regardless of pending question state
-  // (#401 bug fix). The QuestionCard owns the answer flow via handleAnswer.
+  // Codex sends validate formatted wire text and live readiness synchronously before
+  // claiming the draft/reply or adding an optimistic row; Claude/agy keep legacy paths (#401).
   const handleSend = useCallback(
-    (content: string) => {
-      if (!activeSessionId) return;
+    (content: string): boolean => {
+      if (!activeSessionId) return false;
       // Subagent views are read-only monitoring: their id is an agentId, not a
       // real daemon session, so input would route nowhere. Block the send
       // (the input is also hidden in ChatView) (#499 phase 3).
-      if (sessionsRef.current.find((s) => s.id === activeSessionId)?.isSubagent) return;
-      const connId = getActiveConnectionId();
+      const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
+      if (selected?.isSubagent) return false;
+      const connId = selected?.connectionId ?? getActiveConnectionId();
       if (!connId) {
+        if (selected?.harness === 'codex') {
+          setSendRefusal({
+            sessionId: activeSessionId,
+            message: 'Cannot send: not connected to daemon.',
+            kind: 'route',
+          });
+          return false;
+        }
         const systemMsg: UIMessage = {
           id: generateId(),
           sessionId: activeSessionId,
@@ -3017,37 +3135,45 @@ function App() {
           isEditing: false,
         };
         setMessages((prev) => [...prev, systemMsg]);
-        return;
+        return true;
       }
 
-      if (sessionsRef.current.find((s) => s.id === activeSessionId)?.harness === 'codex') {
-        const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
+      if (selected?.harness === 'codex') {
         const messageId = generateId();
-        const reply = replyContextsRef.current.get(activeSessionId);
-        const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
-        setMessages((prev) => [...prev, {
-          id: messageId, sessionId: activeSessionId, connectionId: connId, sender: 'user',
-          content: wireContent, timestamp: new Date().toISOString(), state: 'sending',
-          isEditing: false, source: 'optimistic',
-          chatSubmission: {outcome: 'pending', label: 'Sending to Codex…'},
-        }]);
-        void submitStructuredChat(connId, activeSessionId, selected?.harnessSessionId ?? '', wireContent, messageId)
-          .then((outcome) => {
-            setMessages((prev) => prev.map((message) => message.id === messageId ? {...message,
-              state: outcome.outcome === 'accepted' ? 'delivered' : 'failed',
-              chatSubmission: {outcome: outcome.outcome, label: chatSubmissionLabel(outcome)},
-            } : message));
-          });
-        if (reply) setReplyContexts((prev) => {
+        const send = beginCodexComposerSend(
+          {
+            sessionId: activeSessionId,
+            connectionId: connId,
+            id: messageId,
+            timestamp: new Date().toISOString(),
+          },
+          content,
+          replyContextsRef.current.get(activeSessionId),
+          (wireContent, id) => submitStructuredChat(connId, selected, wireContent, id),
+        );
+        if (!send.started) {
+          setSendRefusal(send.refusal);
+          return false;
+        }
+        setSendRefusal(null);
+        setMessages((prev) => [...prev, send.optimisticMessage]);
+        if (send.clearReply) setReplyContexts((prev) => {
           const next = new Map(prev); next.delete(activeSessionId); return next;
         });
-        return;
+        void send.result.then((outcome) => {
+          setMessages((prev) => prev.map((message) => message.id === messageId ? {
+            ...message,
+            state: outcome.outcome === 'accepted' ? 'delivered' : 'failed',
+            chatSubmission: { outcome: outcome.outcome, label: chatSubmissionLabel(outcome) },
+          } : message));
+        });
+        return true;
       }
 
       // Claim the confirmed image Send once before queuing ordinary input (including an empty image-only turn).
       const messageId = generateId();
       const hasImageDraft = takeImageDraftForSend(connId, activeSessionId, messageId);
-      if (!content && !hasImageDraft) return;
+      if (!content && !hasImageDraft) return false;
       const reply = replyContextsRef.current.get(activeSessionId);
       const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
       // Same id for the UI bubble AND the wire message (#663): the daemon's
@@ -3056,7 +3182,7 @@ function App() {
       // the daemon's MessageIdTracker dedups it.
 
       // A3b: an ACP send is pending until its own result, refusal or lost socket settles it.
-      const acp = sendsAsAcpChat(sessionsRef.current.find((s) => s.id === activeSessionId));
+      const acp = sendsAsAcpChat(selected);
       if (acp) {
         acpSentOnRef.current.set(
           messageId,
@@ -3127,6 +3253,7 @@ function App() {
         };
         setMessages((prev) => [...prev, errorMsg]);
       }
+      return true;
     },
     [activeSessionId, getActiveConnectionId, sendInput, submitStructuredChat, sessions, takeImageDraftForSend],
   );
@@ -3248,6 +3375,7 @@ function App() {
 
   const handleClearReply = useCallback(() => {
     if (!activeSessionId) return;
+    setSendRefusal((prev) => (prev?.sessionId === activeSessionId ? null : prev));
     setReplyContexts((prev) => {
       if (!prev.has(activeSessionId)) return prev;
       const next = new Map(prev);
@@ -3340,6 +3468,11 @@ function App() {
   const handleDisconnect = useCallback(
     (connectionId: ConnectionId) => {
       const finish = (): void => {
+        pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
+          pendingCreateRequestsRef.current,
+          connectionId,
+        );
+        setCodexNotices((prev) => evictCodexNoticesForConnection(prev, connectionId));
         disconnectConnection(connectionId);
         try {
           const stored = localStorage.getItem(LOCALSTORAGE_CONNECTIONS_KEY);
@@ -3426,6 +3559,8 @@ function App() {
       }
     }
     disconnectAll();
+    pendingCreateRequestsRef.current = createEmptyPendingCreateRequests();
+    setCodexNotices(createEmptyCodexNoticeStore());
     setSessions([]);
     setMessages([]);
     setActiveSessionId(null);
@@ -3627,6 +3762,11 @@ function App() {
       }
       if (!conn) return;
       if (!requestId) return;
+      pendingCreateRequestsRef.current = trackPendingCreateRequest(
+        pendingCreateRequestsRef.current,
+        requestId,
+        conn.connectionId,
+      );
       if (profileId !== undefined) {
         dispatchProfileSheet({
           type: 'create-started',
@@ -3797,6 +3937,61 @@ function App() {
   );
 
   const sessionReplyContext = activeSessionId ? (replyContexts.get(activeSessionId) ?? null) : null;
+  const activeCodexReadiness = activeSession?.harness === 'codex'
+    ? projectCodexComposerReadiness(activeSession, activeConnection)
+    : null;
+  const activeCodexStatus = activeCodexReadiness?.status ?? null;
+  useEffect(() => {
+    if (activeCodexStatus === 'ready') {
+      setSendRefusal((prev) =>
+        prev?.sessionId === activeSessionId && prev.kind === 'route'
+          ? null
+          : prev,
+      );
+    }
+  }, [activeCodexStatus, activeSessionId]);
+
+  useEffect(() => {
+    const prevStatuses = previousConnectionStatusesRef.current;
+    const currentById = new Map<ConnectionId, ConnectionState['status']>();
+    for (const conn of connections) {
+      currentById.set(conn.connectionId, conn.status);
+    }
+    const dropped: ConnectionId[] = [];
+    for (const [connId, prevStatus] of prevStatuses) {
+      const nextStatus = currentById.get(connId);
+      const wentTerminal =
+        nextStatus === undefined ||
+        nextStatus === 'disconnected' ||
+        nextStatus === 'unreachable' ||
+        nextStatus === 'error';
+      if (prevStatus === 'connected' && wentTerminal) {
+        dropped.push(connId);
+      }
+    }
+    previousConnectionStatusesRef.current = currentById;
+    if (dropped.length > 0) {
+      for (const connId of dropped) {
+        pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
+          pendingCreateRequestsRef.current,
+          connId,
+        );
+      }
+      setCodexNotices((prev) => {
+        let next = prev;
+        for (const connId of dropped) {
+          next = evictCodexNoticesForConnection(next, connId);
+        }
+        return next;
+      });
+    }
+  }, [connections]);
+
+  const activeCodexNotice = selectVisibleCodexNotice(
+    codexNotices,
+    activeSession,
+    activeConnection?.mode === 'relay' ? 'relay' : 'direct',
+  );
 
   // Main content
   const main = activeSession ? (
@@ -3806,6 +4001,24 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
+      codexReadiness={activeCodexReadiness}
+      codexNotice={activeCodexNotice}
+      onDismissCodexNotice={() =>
+        setCodexNotices((prev) =>
+          dismissCodexSessionNotice(prev, activeSession.connectionId, activeSession.id),
+        )
+      }
+      sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      onDismissSendRefusal={() => setSendRefusal(null)}
+      onDraftChange={() =>
+        setSendRefusal((prev) => (prev?.sessionId === activeSession.id ? null : prev))
+      }
+      onRefreshSession={() => {
+        if (activeConnection?.mode === 'relay') {
+          requestSessionAttach(activeSession.connectionId, activeSession.id);
+        }
+        requestSessionList(activeSession.connectionId, true);
+      }}
       chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
       onReconnectChat={activeConnection && chatReconnectAvailable(activeSession, activeConnection)
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}

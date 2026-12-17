@@ -20,6 +20,12 @@ import type { Connection } from '../../server/connection';
 import type { SessionBindingStore } from '../../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../../session/session-registry';
 
+export type AuthorizationEpochAcquirer = <T>(
+  publicKey: string,
+  operation: (current: string | null) => T,
+  migrate?: boolean,
+) => T;
+
 interface Host {
   readonly identityStore: IdentityStore;
   readonly sessions: SessionRegistry;
@@ -209,18 +215,23 @@ export class StructuredChatService {
     }
   }
 
-  isAvailable(id: UUID): boolean {
+  isAvailable(id: UUID, options?: { readonly acquire?: AuthorizationEpochAcquirer }): boolean {
     // Availability describes this actual handler/writer; first-turn binding can
     // arrive after hello. Admission still requires a live exact bound context.
     try {
       const connection = this.direct(id);
       const publicKey = this.publicKey(connection);
       if (this.closed || !connection || !publicKey) return false;
-      return this.host.identityStore.withAuthorizationEpochNonblocking(
+      const acquire: AuthorizationEpochAcquirer =
+        options?.acquire ??
+        ((key, operation, migrate) =>
+          this.host.identityStore.withAuthorizationEpochNonblocking(key, operation, migrate));
+      return acquire(
         publicKey,
         (grant) => {
           const session = this.host.sessions.getSessionForConnection(id);
           return !!(
+            !this.closed &&
             grant &&
             this.identity(connection, grant) &&
             connection === this.direct(id) &&
