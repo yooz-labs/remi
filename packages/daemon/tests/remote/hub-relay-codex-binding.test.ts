@@ -569,6 +569,92 @@ describe('Direct live Codex binding propagation', () => {
     });
     expect(turnStarts).toHaveLength(1);
   }, 60000);
+
+  test('auth-on daemon omits structured_chat on pushed hello_ack when the device grant is revoked before bind', async () => {
+    const { home, work } = makeIsolatedDirs();
+    const remiDir = path.join(home, '.remi');
+    fs.mkdirSync(remiDir, { recursive: true, mode: 0o700 });
+    const trust = new IdentityStore(remiDir);
+    await trust.generate();
+    const device = await unlockIdentity(await createIdentity());
+    await trust.addAuthorizedKey(device.publicKeyRaw, 'revoked-before-bind');
+
+    const agents = installFakeAgents(home, { codex: true });
+    const server = FakeAppServer.start();
+    const port = await reserveRange(1, 50, '127.0.0.1');
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        CLI_TS,
+        '--daemon',
+        '--port',
+        String(port),
+        '--no-relay',
+        '--no-telegram',
+        '--no-mdns',
+        '--auth',
+        '--harness',
+        'codex',
+      ],
+      {
+        cwd: work,
+        env: isolatedEnv(home, { ...agents.env, CODEX_HOME: server.codexHome }),
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    );
+    const output = { text: '' };
+    collect(proc.stdout, output);
+    collect(proc.stderr, output);
+    cleanups.push(async () => {
+      await cleanupHub({ proc, home, work, port });
+      await server.stop();
+    });
+
+    await pollUntil(
+      () => {
+        if (proc.exitCode !== null)
+          throw new Error(`Signed daemon exited early (${proc.exitCode}): ${output.text}`);
+        const id = server.clientIds()[0];
+        return id !== undefined && server.framesFrom(id).some((f) => f['method'] === 'initialized');
+      },
+      20000,
+      'signed daemon initialized',
+    );
+
+    const client = await connectAuthenticatedDirect(port, device);
+    cleanups.push(async () => client.ws.close());
+
+    const initialAck = client.received.find(isAck) as HelloAckMessage;
+    expect(initialAck.harness).toBe('codex');
+    expect(initialAck.harnessSessionId).toBeNull();
+    expect(initialAck.capabilities).toContain(STRUCTURED_CHAT_CAPABILITY);
+
+    // Revoke the device grant before the Codex thread binds.
+    expect(trust.removeAuthorizedKey(device.fingerprint)).toBe(true);
+    const acksBeforeBind = client.received.filter(isAck).length;
+
+    server.emit(
+      threadStartedFrame('tui', {
+        id: THREAD_A,
+        cwd: fs.realpathSync(work),
+        createdAtSec: Math.floor(Date.now() / 1000),
+      }),
+      { broadcast: true },
+    );
+    server.createRollout(THREAD_A);
+
+    await pollUntil(
+      () => client.received.filter(isAck).length > acksBeforeBind,
+      10000,
+      'pushed hello_ack after grant revocation',
+    );
+    const pushedAck = client.received.filter(isAck).at(-1) as HelloAckMessage;
+    expect(pushedAck.harness).toBe('codex');
+    expect(pushedAck.harnessSessionId).toBe(THREAD_A);
+    expect(pushedAck.capabilities).not.toContain(STRUCTURED_CHAT_CAPABILITY);
+  }, 60000);
 });
 
 describe('Encrypted Relay live Codex binding propagation', () => {

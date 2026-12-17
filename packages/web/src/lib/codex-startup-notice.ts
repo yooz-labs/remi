@@ -224,14 +224,34 @@ export function recordCodexCreateNotice(
   return withBoundedRecord(store, key, nextRecord);
 }
 
-/** Record a Codex daemon `structured_agent_output` (`sender === 'system'`) notice. */
+export interface RecordCodexDaemonNoticeOptions {
+  /** True when the frame arrived inside a `replay_batch` rather than live. */
+  readonly inReplay?: boolean;
+  /** True when the session already has a bound non-empty `harnessSessionId`. */
+  readonly isBound?: boolean;
+}
+
+/**
+ * Record a Codex daemon `structured_agent_output` (`sender === 'system'`) notice.
+ *
+ * Replayed frames (`inReplay: true`) never re-surface persistent notices (such as rotation
+ * or link-status banners that the user already saw or dismissed); only transient pre-bind
+ * startup notices (`noThread`, `FIRST_BIND_BLOCKED`) are kept on replay while the session
+ * is still unbound.
+ */
 export function recordCodexDaemonNotice(
   store: CodexNoticeStore,
   connectionId: ConnectionId,
   sessionId: string,
   rawContent: string,
+  options?: RecordCodexDaemonNoticeOptions,
 ): CodexNoticeStore {
-  const lines = splitNoticeLines(rawContent);
+  const inReplay = options?.inReplay === true;
+  const isBound = options?.isBound === true;
+  const lines = splitNoticeLines(rawContent).filter((line) => {
+    if (!inReplay) return true;
+    return !isBound && isTransientDaemonStartupNotice(line);
+  });
   if (lines.length === 0) return store;
   const key = codexNoticeKey(connectionId, sessionId);
   const existing = store.get(key);
@@ -378,6 +398,42 @@ export function isKnownCodexSession(
   );
 }
 
+/**
+ * Determine whether a known Codex session already has a bound thread id.
+ */
+export function isKnownCodexSessionBound(
+  sessions: readonly Pick<UISession, 'id' | 'connectionId' | 'harness' | 'harnessSessionId'>[],
+  connections: readonly Pick<
+    ConnectionState,
+    'connectionId' | 'mode' | 'sessionId' | 'harness' | 'harnessSessionId' | 'structuredChatRelayChildren'
+  >[],
+  connectionId: ConnectionId,
+  sessionId: string,
+): boolean {
+  const session = sessions.find((s) => s.id === sessionId && s.connectionId === connectionId);
+  if (session) {
+    return (
+      session.harness === 'codex' &&
+      typeof session.harnessSessionId === 'string' &&
+      session.harnessSessionId.length > 0
+    );
+  }
+  const conn = connections.find((c) => c.connectionId === connectionId);
+  if (!conn) return false;
+  if (conn.mode === 'direct') {
+    return (
+      conn.sessionId === sessionId &&
+      conn.harness === 'codex' &&
+      typeof conn.harnessSessionId === 'string' &&
+      conn.harnessSessionId.length > 0
+    );
+  }
+  const child = conn.structuredChatRelayChildren?.find(
+    (entry) => entry.sessionId === sessionId && entry.harness === 'codex',
+  );
+  return typeof child?.threadId === 'string' && child.threadId.length > 0;
+}
+
 const ATTACH_HOST_TARGET = /`remi attach <host>:(\d+\/[0-9a-f]{8})`/i;
 
 /**
@@ -385,9 +441,10 @@ const ATTACH_HOST_TARGET = /`remi attach <host>:(\d+\/[0-9a-f]{8})`/i;
  *
  * On Direct, the daemon's exact text is kept verbatim.
  * On Relay, any `<host>:<port>/<id8>` attach instruction is framed honestly as running on
- * the host machine (or another machine that can reach that host port), never presenting the
- * host port as directly reachable from this browser. Non-attach lines (such as workspace
- * warnings, rotation notices, and wrapper terminal wording) pass through verbatim.
+ * the host machine with `localhost:<port>/<id8>`, never presenting the host port as directly
+ * reachable from this browser and preserving the daemon's unverified-answer hedge (ADR 0011).
+ * Non-attach lines (such as workspace warnings, rotation notices, and wrapper terminal
+ * wording) pass through verbatim.
  */
 export function formatCodexNoticeForRoute(line: string, mode: 'direct' | 'relay'): string {
   if (mode !== 'relay') return line;
@@ -395,23 +452,26 @@ export function formatCodexNoticeForRoute(line: string, mode: 'direct' | 'relay'
   if (!match) return line;
   const target = match[1];
   if (/^If it does not respond,\s*`remi attach <host>:/i.test(line)) {
-    return `If it does not respond, run \`remi attach localhost:${target}\` on the host machine (or a machine that can reach that host port) to check Codex or clear an Update or Trust prompt; this browser cannot reach that host port directly.`;
+    const hedge = /has not been checked against a real Codex/i.test(line)
+      ? '; that this lets you answer such a prompt has not been checked against a real Codex'
+      : '';
+    return `If it does not respond, run \`remi attach localhost:${target}\` on the host machine to see it (this browser cannot reach that host port directly)${hedge}.`;
   }
   if (/could not find this session's Codex thread/i.test(line)) {
     return line.replace(
       /`remi attach <host>:\d+\/[0-9a-f]{8}` shows it/i,
-      `run \`remi attach localhost:${target}\` on the host machine (or a machine that can reach that host port) to view it; this browser cannot reach that host port directly`,
+      `run \`remi attach localhost:${target}\` on the host machine to see it (this browser cannot reach that host port directly)`,
     );
   }
   if (/shows it\.?$/i.test(line)) {
     return line.replace(
       /`remi attach <host>:\d+\/[0-9a-f]{8}` shows it/i,
-      `running \`remi attach localhost:${target}\` on the host machine (or a machine that can reach that host port) shows it`,
+      `running \`remi attach localhost:${target}\` on the host machine shows it (this browser cannot reach that host port directly)`,
     );
   }
   return line.replace(
     ATTACH_HOST_TARGET,
-    `\`remi attach localhost:${target}\` on the host machine (or a machine that can reach that host port)`,
+    `\`remi attach localhost:${target}\` on the host machine (this browser cannot reach that host port directly)`,
   );
 }
 

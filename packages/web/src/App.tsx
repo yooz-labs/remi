@@ -100,6 +100,7 @@ import {
   evictCodexNoticesForConnection,
   evictCodexNoticesForSessions,
   isKnownCodexSession,
+  isKnownCodexSessionBound,
   recordCodexCreateNotice,
   recordCodexDaemonNotice,
   resolveCreateNoticeConnectionId,
@@ -851,8 +852,20 @@ function App() {
             structuredMsg.sessionId,
           )
         ) {
+          const isBound = isKnownCodexSessionBound(
+            sessionsRef.current,
+            connectionsRef.current,
+            connectionId,
+            structuredMsg.sessionId,
+          );
           setCodexNotices((prev) =>
-            recordCodexDaemonNotice(prev, connectionId, structuredMsg.sessionId, structuredMsg.content),
+            recordCodexDaemonNotice(
+              prev,
+              connectionId,
+              structuredMsg.sessionId,
+              structuredMsg.content,
+              { inReplay, isBound },
+            ),
           );
         }
         break;

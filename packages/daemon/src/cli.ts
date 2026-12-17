@@ -204,7 +204,10 @@ import {
   sessionHasChatWriter,
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
-import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
+import {
+  type AuthorizationEpochAcquirer,
+  StructuredChatService,
+} from './cli/handlers/structured-chat-events.ts';
 import { createSubagentBoard } from './cli/handlers/subagent-board-events.ts';
 import {
   type SubagentControlReply,
@@ -1683,7 +1686,7 @@ const canServeNativeImageIngress = (id: UUID): boolean => {
 };
 const capabilitiesForConnection = (
   id: UUID,
-  options?: { terminalView?: boolean; structuredChat?: boolean },
+  options?: { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer },
 ): readonly string[] => [
   ...DAEMON_CAPABILITIES,
   ...(serveMode ? HUB_CAPABILITIES : []),
@@ -1702,7 +1705,10 @@ const capabilitiesForConnection = (
           ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
         ]
       : []),
-  ...((options?.structuredChat ?? structuredChatService?.isAvailable(id))
+  ...(structuredChatService?.isAvailable(
+    id,
+    options?.structuredChatAcquire ? { acquire: options.structuredChatAcquire } : undefined,
+  )
     ? [STRUCTURED_CHAT_CAPABILITY]
     : []),
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
@@ -1813,6 +1819,33 @@ let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
 /** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
 let delegatedInputView: ClaudeInputView | null = null;
 const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
+/**
+ * Connections already refreshed via `publishSessionReadiness` during the currently flushing
+ * Codex binding commit, so every attached peer receives at most one scoped `hello_ack` per
+ * commit whether or not TLS/Relay readiness hosts (`fileDownloadSessionHost`, `terminalView`)
+ * are enabled.
+ */
+const pendingCodexBindingPush = new Map<
+  UUID,
+  { readonly threadId: string; readonly sent: Set<UUID> }
+>();
+const sessionListBroadcastDeps = () => ({
+  sessionRegistry,
+  bindingStore,
+  transcriptDiscovery,
+  harness,
+  profiles: remotePolicy.profiles,
+  sidecar: remotePolicy.sidecar,
+  profileOfSession: (sid: UUID) => sessionStore.findByRemiSessionId(sid),
+  limitWait: currentProfileLimitWait,
+  acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
+  withholdTranscriptPaths: selectedProfile !== undefined,
+  currentPort: () => PORT,
+  getLivePorts: visibleLivePorts,
+  machine: machineDescriptor,
+  broadcast: (message: ProtocolMessage) => registry.broadcast(message),
+});
 const bindingStore = new SessionBindingStore(
   sessionStore,
   transcriptIndex,
@@ -1837,36 +1870,41 @@ const bindingStore = new SessionBindingStore(
         },
         afterHarnessIdentityCommit: (id, committedHarness, expected, committed) => {
           delegatedSession?.noteIncarnation();
-          if (!serveMode && committedHarness === 'codex' && expected !== null) {
-            // Defer one microtask so `codex-session.ts` and `ThreadTracker.commit` finish
-            // updating `trackedId`, `chatEpoch`, and `tracker.current` before clients react.
+          // Track per-commit readiness deliveries BEFORE queuing any readiness microtasks
+          // so `publishSessionReadiness` (file_download / terminal_view) runs first and
+          // records which attached connections it already refreshed with the new binding.
+          const codexPush =
+            !serveMode && committedHarness === 'codex' && expected !== null
+              ? { threadId: expected, sent: new Set<UUID>() }
+              : null;
+          if (codexPush) pendingCodexBindingPush.set(id, codexPush);
+          if (bindingObserversWanted) {
+            fileDownloadSessionHost?.afterHarnessIdentityCommit(
+              id,
+              committedHarness,
+              expected,
+              committed,
+            );
+            if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
+          }
+          if (codexPush && expected !== null) {
+            // Defer one microtask (queued after any readiness microtasks above) so
+            // `codex-session.ts` / `ThreadTracker.commit` update `trackedId`/`chatEpoch`
+            // and any readiness refresh deduplicates into `codexPush.sent`.
             queueMicrotask(() => {
               try {
                 remotePolicy.run(() =>
                   pushCodexBindingCommit(
                     {
-                      sessionRegistry,
-                      bindingStore,
-                      transcriptDiscovery,
-                      harness,
-                      profiles: remotePolicy.profiles,
-                      sidecar: remotePolicy.sidecar,
-                      profileOfSession: (sid) => sessionStore.findByRemiSessionId(sid),
-                      limitWait: currentProfileLimitWait,
-                      acceptsTypedChat: sessionAcceptsChat,
-                      subagentBoard: subagentBoardFor,
-                      withholdTranscriptPaths: selectedProfile !== undefined,
+                      ...sessionListBroadcastDeps(),
                       currentOwnedSession,
-                      currentPort: () => PORT,
-                      getLivePorts: visibleLivePorts,
-                      machine: machineDescriptor,
                       buildHelloAck: (connId, sid, current) =>
                         createConnectionHello(
                           {
                             machine: machineDescriptor,
                             capabilitiesForConnection: (connectionId) =>
                               capabilitiesForConnection(connectionId, {
-                                structuredChat: structuredChatAvailableForBindingPush(connectionId),
+                                structuredChatAcquire: withReadinessGrant,
                               }),
                             harnesses: () => harnessRegistry.available(),
                             remiVersion: REMI_VERSION,
@@ -1885,28 +1923,24 @@ const bindingStore = new SessionBindingStore(
                           },
                         ),
                       send: sendToConnection,
-                      broadcast: (message) => registry.broadcast(message),
                     },
                     id,
                     expected,
                     committed,
+                    codexPush.sent,
                   ),
                 );
               } catch (err) {
                 logError(
                   `[CodexBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
                 );
+              } finally {
+                if (pendingCodexBindingPush.get(id) === codexPush) {
+                  pendingCodexBindingPush.delete(id);
+                }
               }
             });
           }
-          if (!bindingObserversWanted) return;
-          fileDownloadSessionHost?.afterHarnessIdentityCommit(
-            id,
-            committedHarness,
-            expected,
-            committed,
-          );
-          if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
         },
       }
     : undefined,
@@ -1931,28 +1965,7 @@ const pendingQuestionCreatedAt = new PendingQuestionCreatedAtTracker();
 const workspaceCache = new WorkspaceCache({
   log: (line) => log(`[Workspace] ${line}`),
   onChange: (directory) =>
-    remotePolicy.run(() =>
-      broadcastWorkspaceChange(
-        {
-          sessionRegistry,
-          bindingStore,
-          transcriptDiscovery,
-          harness,
-          profiles: remotePolicy.profiles,
-          sidecar: remotePolicy.sidecar,
-          profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
-          limitWait: currentProfileLimitWait,
-          acceptsTypedChat: sessionAcceptsChat,
-          subagentBoard: subagentBoardFor,
-          withholdTranscriptPaths: selectedProfile !== undefined,
-          currentPort: () => PORT,
-          getLivePorts: visibleLivePorts,
-          machine: machineDescriptor,
-          broadcast: (message) => registry.broadcast(message),
-        },
-        directory,
-      ),
-    ),
+    remotePolicy.run(() => broadcastWorkspaceChange(sessionListBroadcastDeps(), directory)),
 });
 
 const sessionRegistry = new SessionRegistry(
@@ -4164,37 +4177,6 @@ function withReadinessGrant<T>(
     }
   }
 }
-/**
- * Check `structured_chat` availability for an asynchronous binding push using the same
- * bounded 50 ms interprocess lock-contention grace (`withReadinessGrant`) that readiness
- * pushes use, so a hub checking `authorized_keys.json.lock` for a concurrent status frame
- * does not transiently drop `structured_chat` from a Relay child's pushed `hello_ack`.
- */
-function structuredChatAvailableForBindingPush(id: UUID): boolean {
-  if (!structuredChatService) return false;
-  const connection = directConnectionFor(id);
-  const key = connection?.isConnected ? connectionDeviceKey(connection) : null;
-  if (!connection || !key) return false;
-  try {
-    return withReadinessGrant(
-      key,
-      (grant) => {
-        const session = sessionRegistry.getSessionForConnection(id);
-        return Boolean(
-          grant &&
-            connectionDeviceIdentityInsideLock(connection, grant, relayChildAuthority) &&
-            directConnectionFor(id) === connection &&
-            session?.runtime.isRunning &&
-            harnessSessions.get(session.sessionId)?.structuredChat &&
-            sessionRegistry.getAttachmentToken(id),
-        );
-      },
-      true,
-    );
-  } catch {
-    return false;
-  }
-}
 /** Refresh only an attached original actor with current service-specific readiness. */
 function publishSessionReadiness(
   sessionId: UUID,
@@ -4237,10 +4219,10 @@ function publishSessionReadiness(
       );
       const current = currentOwnedSession();
       if (!original || current?.sessionId !== sessionId) continue;
-      const capabilities = capabilitiesForConnection(
-        id,
-        feature === 'terminal_view' ? { terminalView: true } : undefined,
-      );
+      const capabilities = capabilitiesForConnection(id, {
+        ...(feature === 'terminal_view' && { terminalView: true }),
+        structuredChatAcquire: withReadinessGrant,
+      });
       if (!capabilities.includes(feature)) continue;
       const message = createConnectionHello(
         {
@@ -4256,6 +4238,7 @@ function publishSessionReadiness(
         {
           attachState: 'attached',
           binding: { identity: current.identity, transcriptPath: current.transcriptPath },
+          ...(current.profile && { profile: current.profile }),
         },
       );
       withReadinessGrant(key, (epoch) => {
@@ -4278,6 +4261,14 @@ function publishSessionReadiness(
         )
           return;
         sendToConnection(id, message);
+        const pendingPush = pendingCodexBindingPush.get(sessionId);
+        if (
+          pendingPush &&
+          current.identity.harness === 'codex' &&
+          current.identity.harnessSessionId === pendingPush.threadId
+        ) {
+          pendingPush.sent.add(id);
+        }
       });
     } catch {
       // Best-effort metadata only; failure grants no capability and sends no stale snapshot.

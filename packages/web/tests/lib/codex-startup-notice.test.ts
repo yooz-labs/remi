@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { createReplayBatch, createStructuredAgentOutput, generateId } from '@remi/shared';
 import {
   MAX_CODEX_DAEMON_NOTICES,
   MAX_CODEX_NOTICE_SESSIONS,
@@ -13,6 +14,7 @@ import {
   evictCodexNoticesForSessions,
   formatCodexNoticeForRoute,
   isKnownCodexSession,
+  isKnownCodexSessionBound,
   recordCodexCreateNotice,
   recordCodexDaemonNotice,
   resolveCreateNoticeConnectionId,
@@ -172,21 +174,29 @@ describe('create and daemon notice lifecycle', () => {
     expect(visible?.coversStalledWait).toBe(true);
   });
 
-  test('Relay formatting frames host attach guidance honestly on the host machine and preserves workspace and wrapper wording', () => {
+  test('Relay formatting preserves the unverified-answer hedge, keeps localhost host-only, and preserves workspace and wrapper wording', () => {
     const relayLine = formatCodexNoticeForRoute(HEADLESS_NOTICE.split('\n')[1]!, 'relay');
     expect(relayLine).toContain('`remi attach localhost:18766/11111111`');
-    expect(relayLine).toContain('on the host machine');
+    expect(relayLine).toContain('on the host machine to see it');
     expect(relayLine).toContain('this browser cannot reach that host port directly');
+    expect(relayLine).toContain(
+      'that this lets you answer such a prompt has not been checked against a real Codex',
+    );
+    expect(relayLine).not.toContain('clear an Update or Trust prompt');
+    expect(relayLine).not.toContain('or a machine that can reach');
     expect(relayLine).not.toContain('address you reached this daemon at');
 
     const relayNoThread = formatCodexNoticeForRoute(HEADLESS_NO_THREAD, 'relay');
     expect(relayNoThread).toContain('`remi attach localhost:18766/11111111`');
-    expect(relayNoThread).toContain('on the host machine');
+    expect(relayNoThread).toContain('on the host machine to see it');
     expect(relayNoThread).toContain('this browser cannot reach that host port directly');
+    expect(relayNoThread).not.toContain('or a machine that can reach');
 
     const relayLink = formatCodexNoticeForRoute(LINK_UNAVAILABLE_HEADLESS, 'relay');
     expect(relayLink).toContain('`remi attach localhost:18766/11111111`');
-    expect(relayLink).toContain('on the host machine');
+    expect(relayLink).toContain('on the host machine shows it');
+    expect(relayLink).toContain('this browser cannot reach that host port directly');
+    expect(relayLink).not.toContain('or a machine that can reach');
 
     // Wrapper wording, workspace warnings, and rotation notices pass through verbatim on Relay.
     expect(formatCodexNoticeForRoute(WRAPPER_NO_THREAD, 'relay')).toBe(WRAPPER_NO_THREAD);
@@ -198,6 +208,155 @@ describe('create and daemon notice lifecycle', () => {
     expect(formatCodexNoticeForRoute(HEADLESS_NOTICE.split('\n')[1]!, 'direct')).toBe(
       HEADLESS_NOTICE.split('\n')[1]!,
     );
+  });
+
+  test('replay_batch does not resurface dismissed persistent daemon system notices on reconnect', () => {
+    const boundSession = {
+      id: SID,
+      connectionId: CHILD_CONN,
+      harness: 'codex' as const,
+      harnessSessionId: THREAD_A,
+    };
+    const unboundSession = {
+      id: SID,
+      connectionId: CHILD_CONN,
+      harness: 'codex' as const,
+      harnessSessionId: null,
+    };
+    const connections: Pick<
+      ConnectionState,
+      | 'connectionId'
+      | 'mode'
+      | 'sessionId'
+      | 'harness'
+      | 'harnessSessionId'
+      | 'structuredChatRelayChildren'
+    >[] = [
+      {
+        connectionId: CHILD_CONN,
+        mode: 'direct',
+        sessionId: SID,
+        harness: 'codex',
+        harnessSessionId: THREAD_A,
+      },
+      {
+        connectionId: RELAY_CONN,
+        mode: 'relay',
+        sessionId: null,
+        structuredChatRelayChildren: [
+          {
+            sessionId: SID,
+            harness: 'codex',
+            threadId: THREAD_A,
+            attachState: 'attached',
+            capabilitySupported: true,
+          },
+        ],
+      },
+    ];
+    expect(isKnownCodexSessionBound([boundSession], connections, CHILD_CONN, SID)).toBe(true);
+    expect(isKnownCodexSessionBound([unboundSession], connections, CHILD_CONN, SID)).toBe(false);
+    expect(isKnownCodexSessionBound([], connections, RELAY_CONN, SID)).toBe(true);
+
+    // Live persistent notices arrive, then the user dismisses them.
+    let store = createEmptyCodexNoticeStore();
+    store = recordCodexDaemonNotice(store, CHILD_CONN, SID, ROTATION_NOTICE, {
+      inReplay: false,
+      isBound: true,
+    });
+    store = recordCodexDaemonNotice(store, CHILD_CONN, SID, LINK_UNAVAILABLE_HEADLESS, {
+      inReplay: false,
+      isBound: true,
+    });
+    expect(selectVisibleCodexNotice(store, boundSession, 'direct')?.lines).toEqual([
+      ROTATION_NOTICE,
+      LINK_UNAVAILABLE_HEADLESS,
+    ]);
+    store = dismissCodexSessionNotice(store, CHILD_CONN, SID);
+    expect(selectVisibleCodexNotice(store, boundSession, 'direct')).toBeNull();
+
+    // On reconnect, the daemon replays its ring buffer inside a replay_batch.
+    const stamp = new Date().toISOString();
+    const systemMsg = (content: string) =>
+      createStructuredAgentOutput(
+        {
+          id: generateId(),
+          sessionId: SID,
+          sender: 'system',
+          content,
+          createdAt: stamp,
+          state: 'delivered',
+          stateChangedAt: stamp,
+          isEditing: false,
+          bullets: [],
+        },
+        false,
+      );
+    const batch = createReplayBatch(
+      SID,
+      [
+        systemMsg(ROTATION_NOTICE),
+        systemMsg(LINK_UNAVAILABLE_HEADLESS),
+        systemMsg(HEADLESS_NO_THREAD),
+      ],
+      true,
+    );
+
+    for (const replayMsg of batch.messages) {
+      if (
+        replayMsg.type === 'structured_agent_output' &&
+        replayMsg.message.sender === 'system' &&
+        isKnownCodexSession([boundSession], connections, CHILD_CONN, replayMsg.message.sessionId)
+      ) {
+        store = recordCodexDaemonNotice(
+          store,
+          CHILD_CONN,
+          replayMsg.message.sessionId,
+          replayMsg.message.content,
+          {
+            inReplay: true,
+            isBound: isKnownCodexSessionBound(
+              [boundSession],
+              connections,
+              CHILD_CONN,
+              replayMsg.message.sessionId,
+            ),
+          },
+        );
+      }
+    }
+    // Bound session after dismiss: nothing reappears from replay_batch.
+    expect(selectVisibleCodexNotice(store, boundSession, 'direct')).toBeNull();
+
+    // A fresh client connecting to an already-stalled UNBOUND session still receives the
+    // replayed transient startup notice, while persistent notices in the batch stay skipped.
+    let freshUnboundStore = createEmptyCodexNoticeStore();
+    for (const replayMsg of batch.messages) {
+      if (
+        replayMsg.type === 'structured_agent_output' &&
+        replayMsg.message.sender === 'system' &&
+        isKnownCodexSession([unboundSession], connections, CHILD_CONN, replayMsg.message.sessionId)
+      ) {
+        freshUnboundStore = recordCodexDaemonNotice(
+          freshUnboundStore,
+          CHILD_CONN,
+          replayMsg.message.sessionId,
+          replayMsg.message.content,
+          {
+            inReplay: true,
+            isBound: isKnownCodexSessionBound(
+              [unboundSession],
+              connections,
+              CHILD_CONN,
+              replayMsg.message.sessionId,
+            ),
+          },
+        );
+      }
+    }
+    expect(selectVisibleCodexNotice(freshUnboundStore, unboundSession, 'direct')?.lines).toEqual([
+      HEADLESS_NO_THREAD,
+    ]);
   });
 
   test('ignores non-Codex sessions and enforces bounds and eviction on disconnect/session drop', () => {

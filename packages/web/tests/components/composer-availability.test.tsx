@@ -842,8 +842,13 @@ describe('Codex automatic late-bind, rotation, and startup notice rendering', ()
       />,
     );
     expect(relayHtml).toContain('remi attach localhost:18766/11111111');
-    expect(relayHtml).toContain('on the host machine');
+    expect(relayHtml).toContain('on the host machine to see it');
     expect(relayHtml).toContain('this browser cannot reach that host port directly');
+    expect(relayHtml).toContain(
+      'that this lets you answer such a prompt has not been checked against a real Codex',
+    );
+    expect(relayHtml).not.toContain('clear an Update or Trust prompt');
+    expect(relayHtml).not.toContain('or a machine that can reach');
     expect(relayHtml).toContain('The worktree was made, but git reported an error');
 
     // After binding, transient startup-wait lines clear while workspace warning and rotation notice stay.
