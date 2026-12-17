@@ -32,8 +32,14 @@ import { RelayFileDownloads } from '@/lib/relay-file-download';
 import { FileDownloadController } from '@/lib/file-download';
 import { FileDownloadSave } from '@/lib/file-download-save';
 import type { FileDownloadBinding } from '../../../shared/src/file-download.ts';
-import { StructuredChatController } from '@/lib/structured-chat';
-import type { ChatSubmitOutcome } from '@remi/shared';
+import {
+  type ChatSubmitHandoff,
+  type CodexComposerSession,
+  StructuredChatController,
+  chatSubmissionLabel,
+  projectCodexComposerReadiness,
+} from '@/lib/structured-chat';
+import { type ChatSubmitOutcome, STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
 import { currentNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
@@ -346,8 +352,13 @@ export interface UseConnectionManagerReturn {
   receiveBrowserLinks: (connectionId: ConnectionId, sessionId?: UUID) => void;
   stopBrowserLinks: (connectionId: ConnectionId, sessionId?: UUID) => void;
   openBrowserLink: (connectionId: ConnectionId, id: string, sessionId?: UUID) => void;
-  submitStructuredChat: (connectionId: ConnectionId, sessionId: UUID, threadId: string,
-    content: string, id: UUID) => Promise<ChatSubmitOutcome>;
+  /** Validate Codex readiness on the live connection and synchronously start a structured send. */
+  submitStructuredChat: (
+    connectionId: ConnectionId,
+    session: CodexComposerSession,
+    content: string,
+    id: UUID,
+  ) => ChatSubmitHandoff;
   /** Send a bare Esc keystroke to the session (interrupt / escape any prompt). */
   sendEscape: (connectionId: ConnectionId, sessionId: UUID, claudeSessionId?: UUID) => boolean;
   /** Send answer to a question via the correct connection */
@@ -423,8 +434,28 @@ async function signChallenge(
   return createAuthResponse(identity.publicKeyRaw, signature, identity.fingerprint);
 }
 
-/** Derive ConnectionState from ManagedConnection (for React state) */
+/** Derive ConnectionState from ManagedConnection (for React state and send-time admission) */
 function toConnectionState(mc: ManagedConnection): ConnectionState {
+  const liveGeneration =
+    mc.mode === 'relay'
+      ? (mc.client.structuredChatGeneration ?? null)
+      : mc.client instanceof WebSocketClient
+        ? mc.client.imageUploadGeneration
+        : null;
+  mc.structuredChatController?.syncGeneration(liveGeneration);
+  const relayChildren =
+    mc.mode === 'relay'
+      ? [...(mc.relayChatSessions ?? [])].map(([sessionId, value]) => ({
+          sessionId,
+          harness: value.harness,
+          threadId: value.threadId,
+          attachState: value.attachState,
+          capabilitySupported: hubSupport(
+            { protocolVersion: value.protocolVersion, capabilities: value.capabilities },
+            [STRUCTURED_CHAT_CAPABILITY],
+          ).supported,
+        }))
+      : undefined;
   return {
     connectionId: mc.connectionId,
     url: mc.url,
@@ -459,6 +490,10 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     structuredChatSessions: [...mc.relayChatSessions ?? []].filter(([id, value]) =>
       !!value.threadId && mc.structuredChatController?.canSubmit(id, value.threadId)).map(([id]) => id),
     structuredChatNeedsReconnect: mc.structuredChatController?.needsReconnect ?? false,
+    structuredChatPending: mc.structuredChatController?.pendingTarget ?? null,
+    structuredChatRelayResumingSessionId:
+      mc.mode === 'relay' ? (mc.relayResumeSessionId ?? null) : null,
+    ...(relayChildren !== undefined && { structuredChatRelayChildren: relayChildren }),
     approval: mc.approval.snapshot,
     relayPin: mc.relayPin,
     relayConfirmation: mc.relayConfirmation,
@@ -924,6 +959,7 @@ export function useConnectionManager(
           mc.imageUploadController?.endSession(message.session.id);
           mc.structuredChatController?.invalidateSession(message.session.id);
           mc.relayChatSessions?.delete(message.session.id);
+          if (mc.relayResumeSessionId === message.session.id) mc.relayResumeSessionId = undefined;
         }
 
         if (
@@ -1500,9 +1536,11 @@ export function useConnectionManager(
     const mc = connectionsMapRef.current.get(connectionId);
     if (!mc || mc.mode !== 'relay') return false;
     mc.relayResumeSessionId = sessionId;
-    return mc.client.send(createHello(clientId, clientVersion, { resumeSessionId: sessionId,
+    const sent = mc.client.send(createHello(clientId, clientVersion, { resumeSessionId: sessionId,
       deviceId: getOrCreateDeviceId(window.localStorage), clientCapabilities: WEB_CLIENT_CAPABILITIES }));
-  }, [clientId, clientVersion]);
+    syncState();
+    return sent;
+  }, [clientId, clientVersion, syncState]);
   const listRelayDevices = useCallback((connectionId: ConnectionId) => {
     const requests = connectionsMapRef.current.get(connectionId)?.relayRequests;
     return requests ? requests.devices() : Promise.reject(new Error('Relay connection unavailable.'));
@@ -1715,13 +1753,47 @@ export function useConnectionManager(
     [sendToConnection],
   );
 
-  const submitStructuredChat = useCallback(async (connectionId: ConnectionId, sessionId: UUID,
-    threadId: string, content: string, id: UUID): Promise<ChatSubmitOutcome> => {
+  const submitStructuredChat = useCallback((
+    connectionId: ConnectionId,
+    session: CodexComposerSession,
+    content: string,
+    id: UUID,
+  ): ChatSubmitHandoff => {
     const mc = connectionsMapRef.current.get(connectionId);
-    if (!mc?.structuredChatController) return {outcome: 'refused', code: 'unsupported'};
-    const pending = mc.structuredChatController.submit(sessionId, threadId, content, id);
+    if (!mc?.structuredChatController) {
+      const outcome = { outcome: 'refused', code: 'unsupported' } as const;
+      return { started: false, outcome, reason: chatSubmissionLabel(outcome) };
+    }
+    const liveConnection = toConnectionState(mc);
+    const readiness = projectCodexComposerReadiness(session, liveConnection);
+    if (readiness.status !== 'ready') {
+      syncState();
+      const code: Extract<ChatSubmitOutcome, { readonly outcome: 'refused' }>['code'] =
+        readiness.status === 'submitting' || readiness.status === 'needs_reconnect'
+          ? 'busy'
+          : readiness.status === 'unavailable' && readiness.reason === 'binding_mismatch'
+            ? 'binding_changed'
+            : readiness.status === 'unavailable' &&
+                (readiness.reason === 'unsupported' || readiness.reason === 'read_only')
+              ? 'unsupported'
+              : 'unavailable';
+      return {
+        started: false,
+        outcome: { outcome: 'refused', code },
+        reason: readiness.message,
+      };
+    }
+    const handoff = mc.structuredChatController.beginSubmit(
+      session.id,
+      readiness.threadId,
+      content,
+      id,
+    );
     syncState();
-    try { return await pending; } finally { syncState(); }
+    if (handoff.started) {
+      void handoff.result.finally(() => syncState());
+    }
+    return handoff;
   }, [syncState]);
 
   const requestBulletExpand = useCallback(

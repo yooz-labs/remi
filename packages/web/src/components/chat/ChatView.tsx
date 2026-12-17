@@ -10,10 +10,17 @@ import { useKeyboard } from '@/hooks/useKeyboard';
 import { hapticImpact } from '@/lib/haptics';
 import type { ReplyContext } from '@/lib/reply-format';
 import { harnessLabel } from '@/lib/session-display';
+import {
+  type CodexComposerConnection,
+  type CodexComposerReadiness,
+  type CodexComposerSession,
+  type CodexReadinessOptions,
+  projectCodexComposerReadiness,
+} from '@/lib/structured-chat';
 import type { ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { BrowserLinks, type BrowserLinksProps } from './BrowserLinks';
 import { FileDownload, type FileDownloadProps } from './FileDownload';
 import { ChatHeader, type ChatHeaderDelegation } from './ChatHeader';
@@ -30,26 +37,41 @@ export type ViewMode = 'compact' | 'chat';
 export const AGY_RELAY_CHAT_UNAVAILABLE =
   'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
 
+/** Default time before an unbound Codex thread wait surfaces host guidance. */
+export const DEFAULT_CODEX_THREAD_STALL_MS = 10_000;
+
+export type ComposerAvailabilityConnection = Partial<ConnectionState> &
+  Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'>;
+
+function hasFullCodexRouteState(
+  connection: ConnectionState | ComposerAvailabilityConnection,
+): connection is CodexComposerConnection {
+  return connection.status !== undefined && connection.mode !== undefined;
+}
+
 /**
- * Why the composer is off for a session, or null when it is on (#1881 P2).
+ * Why the composer is off for a session, or null when it is ready (#1881 P2).
  *
- * The daemon's `acceptsTypedChat` decides first: `false` means the session has no chat writer
- * (an `agy` PTY session), so the composer says to reply in the terminal. A Codex session then
- * still waits for its structured-chat connection, as before. An older daemon omits the field:
- * Claude and Codex behave as they did, and any other harness is read-only, because no harness
- * but those two had a chat writer before the field existed. Over the relay, every `agy` session
- * is off whatever the flag says, and the notice says so rather than pointing at a terminal a
- * headless ACP session does not have: an ACP session's chat needs a signed direct connection, a
- * current hub reports false there, and an older hub can still forward the child's own `true`
- * (PR #1927 review finding 3), so the route is checked before the flag.
+ * The daemon's `acceptsTypedChat` decides first: `false` means the session has no chat writer,
+ * so the composer says to reply in the terminal. Over the relay, every `agy` session is off
+ * whatever the flag says, and the notice says so rather than pointing at a terminal a headless ACP
+ * session does not have. For Codex, readiness comes from the shared `projectCodexComposerReadiness`
+ * projection (connecting, waiting for thread, submitting, ready, needs reconnect, or unavailable).
  */
 export function chatUnavailableReason(
-  session: Pick<UISession, 'id' | 'harness' | 'acceptsTypedChat'>,
-  connection:
-    | (Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'> &
-        Partial<Pick<ConnectionState, 'mode'>>)
-    | null
-    | undefined,
+  session: Pick<
+    UISession,
+    | 'id'
+    | 'connectionId'
+    | 'harness'
+    | 'harnessSessionId'
+    | 'acceptsTypedChat'
+    | 'attachState'
+    | 'connectionStatus'
+    | 'source'
+  >,
+  connection: ConnectionState | ComposerAvailabilityConnection | null | undefined,
+  options?: CodexReadinessOptions,
 ): string | null {
   if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
   const legacyWriter =
@@ -57,26 +79,56 @@ export function chatUnavailableReason(
   if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
     return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
   }
-  if (
-    session.harness === 'codex' &&
-    !connection?.structuredChatEnabled &&
-    !connection?.structuredChatSessions?.includes(session.id)
-  ) {
-    return 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.';
+  if (session.harness === 'codex') {
+    if (!connection) {
+      const readiness = projectCodexComposerReadiness(session as CodexComposerSession, null, options);
+      return readiness.status === 'ready' ? null : readiness.message;
+    }
+    if (hasFullCodexRouteState(connection)) {
+      const readiness = projectCodexComposerReadiness(
+        session as CodexComposerSession,
+        connection,
+        options,
+      );
+      return readiness.status === 'ready' ? null : readiness.message;
+    }
+    if (!connection.structuredChatEnabled && !connection.structuredChatSessions?.includes(session.id)) {
+      return connection.structuredChatNeedsReconnect === true
+        ? 'Delivery unknown. Check the session, then reconnect before sending again.'
+        : 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.';
+    }
+    return null;
   }
   return null;
 }
 
 /**
- * Whether the composer offers Reconnect (#1881 P2): a Codex session with a chat writer whose
- * structured-chat connection needs a fresh socket. A read-only session never offers it.
+ * Whether the composer offers Reconnect (#1881 P2): only an active Codex session with a chat
+ * writer whose current socket generation is blocked after an unknown delivery (`needs_reconnect`).
+ * Read-only, startup, waiting, in-flight, and wrong-child/binding states never offer Reconnect.
  */
 export function chatReconnectAvailable(
-  session: Pick<UISession, 'harness' | 'acceptsTypedChat'>,
-  connection: Pick<ConnectionState, 'structuredChatNeedsReconnect'> | null | undefined,
+  session: Pick<
+    UISession,
+    | 'id'
+    | 'connectionId'
+    | 'harness'
+    | 'harnessSessionId'
+    | 'acceptsTypedChat'
+    | 'attachState'
+    | 'connectionStatus'
+    | 'source'
+  >,
+  connection: ConnectionState | ComposerAvailabilityConnection | null | undefined,
 ): boolean {
-  return session.harness === 'codex' && session.acceptsTypedChat !== false &&
-    connection?.structuredChatNeedsReconnect === true;
+  if (session.harness !== 'codex' || session.acceptsTypedChat === false || !connection) return false;
+  if (hasFullCodexRouteState(connection)) {
+    return (
+      projectCodexComposerReadiness(session as CodexComposerSession, connection).status ===
+      'needs_reconnect'
+    );
+  }
+  return connection.structuredChatNeedsReconnect === true;
 }
 
 interface ChatViewProps {
@@ -87,8 +139,17 @@ interface ChatViewProps {
   readonly questions?: readonly UIQuestion[];
   readonly error?: string | null;
   /** Send a regular user input message. Reply context (when set) is wrapped
-   *  into a markdown blockquote inside this callback's caller (#401). */
-  readonly onSend: (message: string) => void;
+   *  into a markdown blockquote inside this callback's caller (#401). Returning
+   *  `false` indicates a pre-invocation refusal and keeps the draft. */
+  readonly onSend: (message: string) => boolean | void;
+  readonly codexReadiness?: CodexComposerReadiness | null | undefined;
+  readonly sendRefusal?: string | null | undefined;
+  readonly onDismissSendRefusal?: (() => void) | undefined;
+  readonly onDraftChange?: (() => void) | undefined;
+  readonly onRefreshSession?: (() => void) | undefined;
+  readonly terminalAvailable?: boolean | undefined;
+  readonly onOpenTerminal?: (() => void) | undefined;
+  readonly codexThreadStallMs?: number | undefined;
   readonly chatUnavailable?: string | null;
   readonly onReconnectChat?: (() => void) | undefined;
   /** Answer a specific pending question. Routes through sendAnswer keyed by the
@@ -147,6 +208,14 @@ export function ChatView({
   questions,
   error,
   onSend,
+  codexReadiness,
+  sendRefusal,
+  onDismissSendRefusal,
+  onDraftChange,
+  onRefreshSession,
+  terminalAvailable = false,
+  onOpenTerminal,
+  codexThreadStallMs = DEFAULT_CODEX_THREAD_STALL_MS,
   chatUnavailable,
   onReconnectChat,
   onAnswer,
@@ -216,6 +285,62 @@ export function ChatView({
   }, [onBack]);
   const swipeBackHandlers = useEdgeSwipeBack(handleEdgeSwipeBack);
 
+  const [threadWaitStalled, setThreadWaitStalled] = useState(false);
+  const waitingForThread = codexReadiness?.status === 'waiting_for_thread';
+  useEffect(() => {
+    setThreadWaitStalled(false);
+    if (!waitingForThread) return;
+    const timer = setTimeout(() => setThreadWaitStalled(true), codexThreadStallMs);
+    return () => clearTimeout(timer);
+  }, [waitingForThread, session.id, session.connectionId, codexThreadStallMs]);
+
+  const codexStatusMessage = codexReadiness
+    ? codexReadiness.status === 'ready'
+      ? null
+      : codexReadiness.status === 'waiting_for_thread'
+        ? threadWaitStalled
+          ? codexReadiness.stalledMessage
+          : codexReadiness.message
+        : codexReadiness.message
+    : (chatUnavailable ?? null);
+  const showReconnectButton = codexReadiness
+    ? codexReadiness.status === 'needs_reconnect' && Boolean(onReconnectChat)
+    : Boolean(chatUnavailable && onReconnectChat);
+  const showTerminalAction =
+    codexReadiness?.status === 'waiting_for_thread' &&
+    threadWaitStalled &&
+    terminalAvailable &&
+    Boolean(onOpenTerminal);
+  const showRefreshAction =
+    codexReadiness?.status === 'waiting_for_thread' &&
+    threadWaitStalled &&
+    !showTerminalAction &&
+    Boolean(onRefreshSession);
+  const composerUnavailable = codexReadiness
+    ? codexReadiness.status !== 'ready'
+    : Boolean(chatUnavailable);
+  const composerPlaceholder = !isConnected
+    ? 'Not connected'
+    : isQueued
+      ? 'Read-only'
+      : codexReadiness
+        ? codexReadiness.status === 'ready'
+          ? 'Message Codex…'
+          : codexReadiness.status === 'connecting'
+            ? 'Connecting to Codex…'
+            : codexReadiness.status === 'waiting_for_thread'
+              ? 'Waiting for Codex thread…'
+              : codexReadiness.status === 'submitting'
+                ? 'Sending…'
+                : codexReadiness.status === 'needs_reconnect'
+                  ? 'Reconnect required before sending…'
+                  : codexReadiness.reason === 'read_only' || codexReadiness.reason === 'queued'
+                    ? 'Read-only'
+                    : codexReadiness.reason === 'offline'
+                      ? 'Not connected'
+                      : 'Unavailable'
+        : 'Type a message...';
+
   return (
     <div
       {...(onBack ? swipeBackHandlers : {})}
@@ -282,16 +407,66 @@ export function ChatView({
           real daemon session), so there is no input to route (#499 phase 3). */}
       {!session.isSubagent && (
         <>
-          {chatUnavailable && <div role="status" className="flex items-center gap-3 px-4 py-2 text-xs text-[var(--color-text-muted)]">
-            <p className="flex-1">{chatUnavailable}</p>
-            {onReconnectChat && <button type="button" onClick={onReconnectChat}
-              className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]">Reconnect</button>}
-          </div>}
+          {codexStatusMessage && (
+            <div
+              role="status"
+              data-codex-status={codexReadiness?.status ?? 'unavailable'}
+              className="flex items-center gap-3 px-4 py-2 text-xs text-[var(--color-text-muted)]"
+            >
+              <p className="flex-1">{codexStatusMessage}</p>
+              {showTerminalAction && onOpenTerminal && (
+                <button
+                  type="button"
+                  onClick={onOpenTerminal}
+                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+                >
+                  Open Terminal
+                </button>
+              )}
+              {showRefreshAction && onRefreshSession && (
+                <button
+                  type="button"
+                  onClick={onRefreshSession}
+                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+                >
+                  Check session
+                </button>
+              )}
+              {showReconnectButton && onReconnectChat && (
+                <button
+                  type="button"
+                  onClick={onReconnectChat}
+                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+                >
+                  Reconnect
+                </button>
+              )}
+            </div>
+          )}
+          {sendRefusal && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 border-t border-[var(--color-error)]/30 bg-[var(--color-error)]/10 px-4 py-2 text-xs text-[var(--color-error)]"
+            >
+              <p className="flex-1">{sendRefusal}</p>
+              {onDismissSendRefusal && (
+                <button
+                  type="button"
+                  onClick={onDismissSendRefusal}
+                  className="rounded px-2 py-1 font-medium hover:bg-[var(--color-error)]/10"
+                  aria-label="Dismiss refusal"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
           {browserLinks && <BrowserLinks {...browserLinks} />}
           {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
           {imageUpload && (session.harness === undefined || session.harness === 'claude') && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
           <InputArea
             onSend={onSend}
+            onDraftChange={onDraftChange}
             hasImageDraft={
               imageUpload?.state.phase === 'staged' && imageUpload.state.draft?.phase === 'inserted'
             }
@@ -303,7 +478,7 @@ export function ChatView({
             isAgentBusy={isAgentBusy}
             disabled={
               !isConnected ||
-              !!chatUnavailable ||
+              composerUnavailable ||
               isQueued ||
               (imageUpload?.state.phase === 'staged' && imageUpload.state.draft?.phase === 'inserting')
             }
@@ -313,7 +488,7 @@ export function ChatView({
             // app suspension on iOS (#226) and switching to a different session
             // doesn't leak the draft across.
             draftKey={`remi-draft-${session.id}`}
-            placeholder={!isConnected ? 'Not connected' : isQueued ? 'Read-only' : 'Type a message...'}
+            placeholder={composerPlaceholder}
           />
         </>
       )}

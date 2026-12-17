@@ -21,6 +21,7 @@ import {
   discoveredSessions,
   mergeSessionList,
 } from '../../src/lib/session-list-state';
+import { projectCodexComposerReadiness } from '../../src/lib/structured-chat';
 import type { ConnectionId, ConnectionState, UISession } from '../../src/types';
 
 const ID = '11111111-1111-4111-8111-111111111111' as UISession['id'];
@@ -38,8 +39,31 @@ const session = (harness?: HarnessId, acceptsTypedChat?: boolean): UISession => 
   ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
 });
 
+const THREAD_ID = '22222222-2222-4222-8222-222222222222';
 const READY = { structuredChatEnabled: true, structuredChatSessions: [ID] } as const;
 const NOT_READY = { structuredChatEnabled: false, structuredChatSessions: [] } as const;
+
+const codexConnection = (overrides: Partial<ConnectionState> = {}): ConnectionState => ({
+  connectionId: 'host:18765' as ConnectionId,
+  url: 'ws://127.0.0.1:18765/ws',
+  status: 'connected',
+  mode: 'direct',
+  needsPassphrase: false,
+  serverFingerprint: null,
+  error: null,
+  sessionId: ID,
+  attachState: 'attached',
+  capabilities: ['structured_chat'],
+  protocolVersion: 1,
+  signedDirect: true,
+  harness: 'codex',
+  harnessSessionId: THREAD_ID,
+  imageUploadState: { phase: 'idle' },
+  imageUploadEnabled: false,
+  structuredChatNeedsReconnect: false,
+  structuredChatPending: null,
+  ...overrides,
+});
 
 /** The real ChatView, with the reason App.tsx computes for it. */
 function render(s: UISession, connection = READY): string {
@@ -100,13 +124,25 @@ describe('chatUnavailableReason', () => {
     expect(chatUnavailableReason(session('agy'), READY)).toContain('read-only');
   });
 
-  test('a Codex session with a writer still waits for its structured-chat connection', () => {
-    expect(chatUnavailableReason(session('codex', true), READY)).toBeNull();
-    expect(chatUnavailableReason(session('codex', true), NOT_READY)).toContain(
-      'Codex chat is waiting',
-    );
+  test('a Codex session with a writer reflects connecting, waiting, submitting, ready, unavailable and reconnect states', () => {
+    expect(chatUnavailableReason(session('codex', true), codexConnection())).toBeNull();
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ status: 'connecting' })),
+    ).toContain('Connecting to Codex');
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ harnessSessionId: null })),
+    ).toContain('Waiting for Codex thread');
+    expect(
+      chatUnavailableReason(
+        session('codex', true),
+        codexConnection({ structuredChatPending: { sessionId: ID, threadId: THREAD_ID } }),
+      ),
+    ).toContain('Sending to Codex');
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ capabilities: ['workspaces'] })),
+    ).toContain('not available');
     expect(chatUnavailableReason(session('codex'), NOT_READY)).toContain('Codex chat is waiting');
-    expect(chatUnavailableReason(session('codex'), undefined)).toContain('Codex chat is waiting');
+    expect(chatUnavailableReason(session('codex'), undefined)).toContain('Codex connection is offline');
   });
 });
 
@@ -235,27 +271,109 @@ describe('acks and lists through the production session state', () => {
   });
 
   test('a Codex session that needs a fresh socket renders the Reconnect button', () => {
-    const codex = ack({ harness: 'codex', acceptsTypedChat: true });
+    const codex = ack({ harness: 'codex', harnessSessionId: THREAD_ID, acceptsTypedChat: true });
     let sessions = onAck([], codex);
     sessions = onList(sessions, list('codex', undefined));
     sessions = onAck(sessions, codex);
     expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(true);
-    const waiting: Conn = {
-      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
-    };
-    const html = renderActive(sessions, waiting);
-    expect(html).toContain('Codex chat is waiting');
+    const waiting = codexConnection({
+      sessionId: SID,
+      structuredChatNeedsReconnect: true,
+    });
+    const active = sessions.find((s) => s.id === SID)!;
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, waiting)}
+        chatUnavailable={chatUnavailableReason(active, waiting)}
+        onReconnectChat={chatReconnectAvailable(active, waiting) ? () => {} : undefined}
+      />,
+    );
+    expect(html).toContain('Delivery unknown');
     expect(reconnectButton(html)).toBe(true);
-    // Once the connection no longer needs a fresh socket, the button goes.
-    expect(reconnectButton(renderActive(sessions, { ...waiting, structuredChatNeedsReconnect: false })))
-      .toBe(false);
+    const cleared = codexConnection({ sessionId: SID, structuredChatNeedsReconnect: false });
+    const readyHtml = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, cleared)}
+        chatUnavailable={chatUnavailableReason(active, cleared)}
+        onReconnectChat={chatReconnectAvailable(active, cleared) ? () => {} : undefined}
+      />,
+    );
+    expect(reconnectButton(readyHtml)).toBe(false);
+    expect(disabledTextarea(readyHtml)).toBe(false);
+    expect(readyHtml).toContain('Message Codex…');
+  });
+
+  test('startup, waiting, submitting, unsupported, and wrong-child Codex states never offer Reconnect', () => {
+    const active = { ...session('codex', true), harnessSessionId: THREAD_ID };
+    for (const [label, s, conn] of [
+      ['connecting', { ...active, harnessSessionId: null }, codexConnection({ status: 'authenticating', harnessSessionId: null })],
+      ['waiting_for_thread', { ...active, harnessSessionId: null }, codexConnection({ harnessSessionId: null })],
+      ['submitting', active, codexConnection({ structuredChatPending: { sessionId: ID, threadId: THREAD_ID } })],
+      ['unsupported', active, codexConnection({ capabilities: ['workspaces'], structuredChatNeedsReconnect: true })],
+      ['wrong_child', active, codexConnection({ sessionId: 'other-session', structuredChatNeedsReconnect: true })],
+      ['wrong_binding', { ...active, harnessSessionId: 'other-thread' }, codexConnection({ structuredChatNeedsReconnect: true })],
+    ] as const) {
+      const readiness = projectCodexComposerReadiness(s, conn);
+      expect(chatReconnectAvailable(s, conn), label).toBe(false);
+      const html = renderToStaticMarkup(
+        <ChatView
+          session={s}
+          messages={[]}
+          onSend={() => {}}
+          onAnswer={() => {}}
+          codexReadiness={readiness}
+          chatUnavailable={chatUnavailableReason(s, conn)}
+          onReconnectChat={chatReconnectAvailable(s, conn) ? () => {} : undefined}
+        />,
+      );
+      expect(disabledTextarea(html), label).toBe(true);
+      expect(reconnectButton(html), label).toBe(false);
+    }
+  });
+
+  test('ChatView shows visible local refusal alert alongside preserved reply context', () => {
+    const active = { ...session('codex', true), harnessSessionId: THREAD_ID };
+    const conn = codexConnection();
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, conn)}
+        sendRefusal="Not sent. Message with quoted reply exceeds 16 KiB; shorten it or clear the reply."
+        replyContext={{ messageId: ID, content: 'Quoted parent message' }}
+      />,
+    );
+    expect(disabledTextarea(html)).toBe(false);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('exceeds 16 KiB');
+    expect(html).toContain('Replying to');
   });
 
   test('a read-only Codex session never offers Reconnect', () => {
     const sessions = onAck([], ack({ harness: 'codex', acceptsTypedChat: false }));
-    const html = renderActive(sessions, {
-      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
-    });
+    const active = sessions.find((s) => s.id === SID)!;
+    const conn = codexConnection({ sessionId: SID, structuredChatNeedsReconnect: true });
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, conn)}
+        chatUnavailable={chatUnavailableReason(active, conn)}
+        onReconnectChat={chatReconnectAvailable(active, conn) ? () => {} : undefined}
+      />,
+    );
     expect(html).toContain('read-only from Remi');
     expect(reconnectButton(html)).toBe(false);
   });

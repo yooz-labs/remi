@@ -51,6 +51,21 @@ export type ConnectionStatus =
 /** Unique identifier for a daemon connection (e.g. "localhost:18765") */
 export type ConnectionId = string & { readonly __brand: 'ConnectionId' };
 
+/** Per-child structured chat route state tracked on a relay connection. */
+export interface StructuredChatChildRoute {
+  readonly sessionId: string;
+  readonly harness: string;
+  readonly threadId: string | null;
+  readonly attachState: 'attached' | 'queued' | undefined;
+  readonly capabilitySupported: boolean;
+}
+
+/** Currently in-flight structured chat submission on a connection. */
+export interface StructuredChatPendingTarget {
+  readonly sessionId: string;
+  readonly threadId: string;
+}
+
 /** Per-connection state tracked by the connection manager */
 export interface ConnectionState {
   /** Own public identity after manual-approval refusal (#873). */
@@ -103,6 +118,12 @@ export interface ConnectionState {
   readonly structuredChatEnabled?: boolean;
   readonly structuredChatSessions?: readonly string[];
   readonly structuredChatNeedsReconnect?: boolean;
+  /** In-flight structured chat submission target on this connection's controller, if any. */
+  readonly structuredChatPending?: StructuredChatPendingTarget | null;
+  /** Relay session currently awaiting its child attach `hello_ack`, if any. */
+  readonly structuredChatRelayResumingSessionId?: string | null;
+  /** Per-child structured chat route snapshots observed on a relay connection. */
+  readonly structuredChatRelayChildren?: readonly StructuredChatChildRoute[];
   /** Protocol version on this connection's latest hello_ack, for `hubSupport` (M2). */
   readonly protocolVersion?: unknown;
   /**
