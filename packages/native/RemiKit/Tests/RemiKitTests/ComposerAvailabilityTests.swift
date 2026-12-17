@@ -3,9 +3,7 @@ import Testing
 @testable import RemiKit
 @testable import RemiUI
 
-/// Server-driven composer availability (#1881 P2): the daemon's `acceptsTypedChat` decides whether
-/// a live session gets a composer. Decoding runs against the real golden fixtures; the gates are
-/// the same pure rules the session screens and Board tiles call.
+/// Wire writer evidence and the native Board and detail composer policy.
 struct ComposerAvailabilityTests {
     private func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T {
         try JSONDecoder().decode(type, from: FixtureConformanceTests.fixture(name))
@@ -47,6 +45,38 @@ struct ComposerAvailabilityTests {
     }
 
     // MARK: session screen
+
+    @Test(arguments: [nil, true, false] as [Bool?])
+    func codexWriterFlagDoesNotOfferANativeComposer(_ flag: Bool?) throws {
+        var payload = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("session_list_response_accepts_typed_chat")) as? [String: Any])
+        var sessions = try #require(payload["sessions"] as? [[String: Any]])
+        sessions[0]["harness"] = "codex"
+        sessions[0]["acceptsTypedChat"] = flag
+        payload["sessions"] = sessions
+        let list = try JSONDecoder().decode(SessionListResponse.self, from: JSONSerialization.data(withJSONObject: payload))
+        let codex = try #require(list.sessions.first)
+        #expect(codex.acceptsTypedChat == flag)
+        let nativeChat = DiscoverableSession.supportsNativeChat(harness: codex.harness, hasWriter: codex.acceptsChat)
+        let summary = RemiSessionSummary(id: codex.id, machineName: "Fixture", name: "Owned Codex",
+            harness: "codex", project: "Fixture", status: .idle, isLive: true, acceptsTypedChat: nativeChat)
+        #expect(!summary.hasComposer)
+        #expect(!RemiBoardTileStateRules.canSend(draft: "keep this", isLive: summary.isLive,
+            state: RemiBoardTileSendState(), acceptsTypedChat: summary.acceptsTypedChat))
+        #expect(RemiSessionInteractionState.resolve(sessionIsLive: summary.isLive, selectedViewID: "",
+            hasWaitingQuestions: false, acceptsTypedChat: summary.hasComposer, harness: summary.harness)
+            == .liveReadOnly(harness: "codex"))
+    }
+
+    @Test func codexNoticeOnlyPointsToEligibleTerminal() {
+        let web = "Codex chat is available in Remi Web on a compatible connection."
+        #expect(RemiReadOnlyChat.notice(harness: "codex") == web)
+        #expect(RemiReadOnlyChat.notice(harness: "codex", terminalAvailable: true)
+            == web + " Terminal view is also available.")
+        #expect(DiscoverableSession.supportsNativeChat(harness: "claude"))
+        #expect(DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: true))
+        #expect(!DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: false))
+    }
 
     @Test func aLiveSessionWithoutAWriterIsReadOnly() {
         #expect(RemiSessionInteractionState.resolve(

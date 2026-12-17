@@ -57,12 +57,14 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// Whether this row is a live delegated worker (M2): either delegation field is present.
     public var isDelegatedWorker: Bool { parentSessionId != nil || humanActive != nil }
 
-    /// Whether the app offers a composer for this session (#1881 P2). The daemon's
-    /// `acceptsTypedChat` decides. An older daemon omits it: Claude (or no harness) and Codex keep
-    /// their composer as before, and any other harness is read-only, because no harness but those
-    /// two had a chat writer before the field existed.
+    /// The daemon's writer flag, with the historical harness fallback for older daemons.
     public var acceptsChat: Bool {
         acceptsTypedChat ?? Self.legacyHarnessHasChatWriter(harness)
+    }
+
+    /// Native Send uses user_input. Codex requires structured chat even when a writer is advertised.
+    public static func supportsNativeChat(harness: String?, hasWriter: Bool = true) -> Bool {
+        hasWriter && harness?.lowercased() != "codex"
     }
 
     /// The fallback for a daemon that omits `acceptsTypedChat`.

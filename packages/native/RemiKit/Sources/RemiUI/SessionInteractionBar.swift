@@ -1,10 +1,11 @@
 import Observation
+import RemiKit
 import SwiftUI
 
 public enum RemiSessionInteractionState: Equatable, Sendable {
     case liveMain(promptWaiting: Bool)
     case liveSubagent
-    /// A live session with no chat writer (#1881 P2): read in the app, answered in the terminal.
+    /// A live session without chat delivery from this app.
     case liveReadOnly(harness: String)
     case finished
 }
@@ -24,10 +25,18 @@ public extension RemiSessionInteractionState {
     }
 }
 
-/// The notice a live session without a chat writer shows in place of its composer (#1881 P2).
+/// The notice shown in place of the native composer.
 public enum RemiReadOnlyChat {
-    public static func notice(harness: String) -> String {
-        "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi; reply in the terminal."
+    public static func notice(harness: String, terminalAvailable: Bool = false) -> String {
+        if !DiscoverableSession.supportsNativeChat(harness: harness) {
+            let web = "Codex chat is available in Remi Web on a compatible connection."
+            return terminalAvailable ? web + " Terminal view is also available." : web
+        }
+        return "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi; reply in the terminal."
+    }
+
+    static func symbol(harness: String) -> String {
+        DiscoverableSession.supportsNativeChat(harness: harness) ? "terminal" : "eye"
     }
 }
 
@@ -238,6 +247,7 @@ public struct RemiSessionInteractionBar: View {
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @Binding private var draft: String
     private let state: RemiSessionInteractionState
+    private let terminalAvailable: Bool
     private let onSend: (String) async -> Bool
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
@@ -253,6 +263,7 @@ public struct RemiSessionInteractionBar: View {
     public init(
         draft: Binding<String>,
         state: RemiSessionInteractionState,
+        terminalAvailable: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
@@ -262,6 +273,7 @@ public struct RemiSessionInteractionBar: View {
     ) {
         _draft = draft
         self.state = state
+        self.terminalAvailable = terminalAvailable
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.imageAttachment = imageAttachment
@@ -319,7 +331,10 @@ public struct RemiSessionInteractionBar: View {
                 )
             case .liveReadOnly(let harness):
                 // Verbatim: the harness name comes from the machine, never a localization key.
-                Label(RemiReadOnlyChat.notice(harness: harness), systemImage: "terminal")
+                Label(
+                    RemiReadOnlyChat.notice(harness: harness, terminalAvailable: terminalAvailable),
+                    systemImage: RemiReadOnlyChat.symbol(harness: harness)
+                )
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
@@ -419,6 +434,7 @@ public extension View {
     func remiSessionInteractionBar(
         draft: Binding<String>,
         state: RemiSessionInteractionState,
+        terminalAvailable: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
@@ -431,6 +447,7 @@ public extension View {
                 RemiSessionInteractionBar(
                     draft: draft,
                     state: state,
+                    terminalAvailable: terminalAvailable,
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
                     imageAttachment: imageAttachment,

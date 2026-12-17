@@ -101,6 +101,35 @@ struct SessionAddressingTests {
             from: JSONSerialization.data(withJSONObject: payload))
     }
 
+    @Test func codexHelloOnlyIdentifiesItsOwnSessionOnItsCurrentRoute() throws {
+        let fixture = try twoMachines()
+        defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }
+        let store = fixture.store
+        let route = fixture.routes[0]
+        let generation = try #require(store.connectionGenerations[route])
+        let list = try decode("session_list_response_accepts_typed_chat", as: SessionListResponse.self)
+        let row = try #require(list.sessions.dropFirst().first)
+        try #require(row.harness == "claude")
+        for endpoint in fixture.routes {
+            let current = try #require(store.connectionGenerations[endpoint])
+            store.receive(.sessions(list), from: endpoint, generation: current)
+        }
+        var payload = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("hello_ack_legacy")) as? [String: Any])
+        payload["sessionId"] = row.id
+        payload["harness"] = "codex"
+        let ack = try JSONDecoder().decode(HelloAckMessage.self, from: JSONSerialization.data(withJSONObject: payload))
+        let authority = try #require(store.helloAcksByEndpoint[route]?.authorityKey)
+        store.ownedObserveParentHello(route, key: authority)
+        store.receive(.hello(ack, authorityPublicKey: authority), from: route, generation: generation)
+        #expect(store.nativeChatHarness(machineID: fixture.ids.a, session: row) == "codex")
+        #expect(store.nativeChatHarness(machineID: fixture.ids.b, session: row) == "claude")
+        let another = try #require(list.sessions.first)
+        #expect(store.nativeChatHarness(machineID: fixture.ids.a, session: another) == another.harness)
+        store.ownedReplaceConnectionGeneration(route)
+        #expect(store.nativeChatHarness(machineID: fixture.ids.a, session: row) == "claude")
+    }
+
     @Test func transcriptsAreKeptPerMachine() throws {
         let fixture = try twoMachines()
         defer { fixture.store.stop(); fixture.sockets.forEach { Darwin.close($0) } }

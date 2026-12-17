@@ -22,8 +22,10 @@ const lifecycle = createFixtureLifecycle();
 
 const mode = process.argv[2];
 const publicKey = process.argv[3];
-if (!['refuse', 'allow', 'partial', 'image', 'image-tls'].includes(mode ?? '') || !publicKey)
-  throw new Error('owned arguments required');
+const codex = mode === 'codex-capable' || mode === 'codex-legacy' || mode === 'codex-hello';
+if (!codex && !['refuse', 'allow', 'partial', 'image', 'image-tls'].includes(mode ?? ''))
+  throw new Error('owned mode required');
+if (!publicKey) throw new Error('owned arguments required');
 // Metadata only on stdout; source logger output stays in the retained stderr log.
 console.log = (...args) => console.error(...args);
 const directory = mkdtempSync(join(tmpdir(), 'remi-delivery-source-'));
@@ -35,7 +37,7 @@ const sessionId = generateId();
 const imageBinding = generateId();
 const certPath = join(directory, 'image-fixture-cert.pem');
 let tls: { key: string; cert: string } | undefined;
-if (mode === 'image-tls') {
+if (mode === 'image-tls' || mode === 'codex-capable') {
   const configPath = join(directory, 'image-fixture-openssl.cnf');
   const keyPath = join(directory, 'image-fixture-key.pem');
   writeFileSync(
@@ -99,7 +101,7 @@ const handlers = createInputHandlers({
   send: (id, message) => {
     server.sendTo(id, message);
   },
-  acceptsTypedChat: () => mode !== 'refuse',
+  acceptsTypedChat: () => !codex && mode !== 'refuse',
   promptUp: () => (prompt ? 'held' : null),
 });
 const server = new WebSocketServer(
@@ -115,21 +117,41 @@ const server = new WebSocketServer(
   {
     onClientConnect(connection) {
       registry.attachConnection(sessionId, connection.id);
-      const ack = createHelloAck(
-        'owned-delivery-test',
-        sessionId,
-        mode === 'image-tls'
-          ? { capabilities: ['image_staging', 'image_insertion'], harness: 'claude' }
-          : {},
-      );
+      const ack = createHelloAck('owned-delivery-test', sessionId, {
+        ...(mode === 'image-tls' && {
+          capabilities: ['image_staging', 'image_insertion'],
+          harness: 'claude',
+        }),
+        ...(mode === 'allow' && { harness: 'claude' }),
+        ...(codex && mode !== 'codex-legacy' && { harness: 'codex' }),
+        ...(mode === 'codex-capable' && {
+          capabilities: ['terminal_view', 'structured_chat'],
+          attachState: 'attached',
+          acceptsTypedChat: true,
+        }),
+      });
+      if (mode === 'codex-legacy' || mode === 'codex-hello') {
+        // Old peers can name the harness without protocol capabilities or the writer flag.
+        const { protocolVersion: _version, capabilities: _capabilities, ...legacy } = ack;
+        connection.send(legacy as typeof ack);
+        return;
+      }
       connection.send(
         mode === 'image-tls'
           ? { ...ack, harnessSessionId: imageBinding, claudeSessionId: imageBinding }
-          : ack,
+          : mode === 'codex-capable'
+            ? { ...ack, harnessSessionId: imageBinding }
+            : ack,
       );
     },
     onSessionListRequest(id, request) {
-      server.sendTo(id, createSessionListResponse(registry.listSessions(), request));
+      const rows = registry.listSessions().map((row) => ({
+        ...row,
+        ...(mode === 'allow' && { harness: 'claude' as const }),
+        ...(codex && mode !== 'codex-hello' && { harness: 'codex' as const }),
+        ...(mode === 'codex-capable' && { acceptsTypedChat: true, harnessSessionId: imageBinding }),
+      }));
+      server.sendTo(id, createSessionListResponse(rows, request));
     },
     async onUserInput(...args) {
       inputs++;

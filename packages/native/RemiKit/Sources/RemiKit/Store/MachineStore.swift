@@ -2942,6 +2942,22 @@ public final class MachineStore {
         outgoingBySession[sessionKey(machineID: machineID, sessionID: sessionID)]?.items ?? []
     }
 
+    /// A current Hello can identify Codex before the same session's list row does.
+    public func nativeChatHarness(machineID: String, session: DiscoverableSession) -> String? {
+        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
+        return nativeChatHarness(for: key, listedHarness: session.harness)
+    }
+
+    private func nativeChatHarness(for key: MachineSessionKey, listedHarness: String?) -> String? {
+        if let endpoint = routeBySession[key],
+           let hello = helloAcksByEndpoint[endpoint], hello.generation == connectionGenerations[endpoint],
+           let sessionID = hello.sessionId, WireGuards.same(sessionID, key.sessionID),
+           !DiscoverableSession.supportsNativeChat(harness: hello.harness) {
+            return hello.harness
+        }
+        return listedHarness
+    }
+
     @discardableResult
     public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
@@ -2953,6 +2969,12 @@ public final class MachineStore {
             return false
         }
         guard let machine = machine(withIdentifier: key.machineID) else { return false }
+        let listedHarness = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }?.harness
+        guard DiscoverableSession.supportsNativeChat(harness: nativeChatHarness(for: key, listedHarness: listedHarness))
+        else {
+            latestOperationError = "Use Remi Web on a compatible connection to send Codex chat."
+            return false
+        }
         let scope = ensureOutgoingScope(for: machine)
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
         let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: chat.socket)
