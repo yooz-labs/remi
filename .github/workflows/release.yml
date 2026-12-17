@@ -256,33 +256,44 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           PLATFORMS=("darwin-arm64" "linux-arm64" "linux-x64")
+
+          probe_tarball() {
+            local status
+            status=$(curl -sfI --max-time 15 --output /dev/null --write-out '%{http_code}' "$1") && [[ "$status" == 200 ]]
+          }
+
           echo "Waiting for all platform tarballs on npm..."
-          for i in $(seq 1 30); do
-            ALL_READY=true
+          sleep 15
+          for ((i = 1; i <= 48; i++)); do
+            NEXT_PROBE=$((SECONDS + 15))
+            NONCE="${i}-$(date +%s)"
+            PIDS=()
+            # Probe together so slow responses do not stack across platforms.
             for PLAT in "${PLATFORMS[@]}"; do
               URL="https://registry.npmjs.org/@yooz-labs/remi-${PLAT}/-/remi-${PLAT}-${VERSION}.tgz"
-              if ! curl -sfI "$URL" > /dev/null 2>&1; then
-                ALL_READY=false
-                break
+              # Keep negative responses off the canonical tarball URL's cache key.
+              probe_tarball "${URL}?cb=${NONCE}" &
+              PIDS+=("$!")
+            done
+            MISSING=()
+            for INDEX in "${!PIDS[@]}"; do
+              if ! wait "${PIDS[$INDEX]}"; then
+                MISSING+=("${PLATFORMS[$INDEX]}")
               fi
             done
-            if [[ "$ALL_READY" == true ]]; then
-              echo "All packages available after ${i}0 seconds"
+            if [[ ${#MISSING[@]} -eq 0 ]]; then
+              echo "All packages available on attempt ${i}/48"
               break
             fi
-            if [[ $i -eq 30 ]]; then
-              echo "ERROR: Timed out waiting for npm packages" >&2
-              for PLAT in "${PLATFORMS[@]}"; do
-                URL="https://registry.npmjs.org/@yooz-labs/remi-${PLAT}/-/remi-${PLAT}-${VERSION}.tgz"
-                if curl -sfI "$URL" > /dev/null 2>&1; then
-                  echo "  $PLAT: ready"
-                else
-                  echo "  $PLAT: NOT READY"
-                fi
-              done
+            echo "Attempt ${i}/48, still waiting for: ${MISSING[*]}"
+            if [[ $i -eq 48 ]]; then
+              echo "ERROR: Timed out waiting for npm packages: ${MISSING[*]}" >&2
               exit 1
             fi
-            sleep 10
+            REMAINING=$((NEXT_PROBE - SECONDS))
+            if ((REMAINING > 0)); then
+              sleep "$REMAINING"
+            fi
           done
 
       - name: Update Homebrew formula

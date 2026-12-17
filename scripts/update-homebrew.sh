@@ -9,20 +9,34 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
   exit 1
 fi
 
-PLATFORMS=("darwin-arm64" "linux-arm64" "linux-x64")
-declare -A SHAS
+fetch_sha256() {
+  local platform="$1" url download_url sha attempt
+  local empty_sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  url="https://registry.npmjs.org/@yooz-labs/remi-${platform}/-/remi-${platform}-${VERSION}.tgz"
+  download_url="$url"
+
+  for ((attempt = 1; attempt <= 5; attempt++)); do
+    if sha=$(curl -sfL --max-time 60 "$download_url" | shasum -a 256 | cut -d' ' -f1) &&
+      [[ "$sha" =~ ^[[:xdigit:]]{64}$ && "$sha" != "$empty_sha" ]]; then
+      echo "  $platform: $sha" >&2
+      printf '%s\n' "$sha"
+      return 0
+    fi
+    if ((attempt < 5)); then
+      echo "  $platform: attempt ${attempt}/5 failed, retrying in 5 seconds" >&2
+      sleep 5
+      download_url="${url}?cb=${attempt}-$(date +%s)"
+    fi
+  done
+
+  echo "Error: Failed to fetch a non-empty tarball from $url after 5 attempts" >&2
+  return 1
+}
 
 echo "==> Fetching SHA-256 hashes from npm registry..." >&2
-for PLAT in "${PLATFORMS[@]}"; do
-  URL="https://registry.npmjs.org/@yooz-labs/remi-${PLAT}/-/remi-${PLAT}-${VERSION}.tgz"
-  SHA=$(curl -sfL "$URL" | shasum -a 256 | cut -d' ' -f1)
-  if [[ -z "$SHA" ]]; then
-    echo "Error: Failed to fetch $URL" >&2
-    exit 1
-  fi
-  SHAS[$PLAT]="$SHA"
-  echo "  $PLAT: $SHA" >&2
-done
+DARWIN_ARM64_SHA=$(fetch_sha256 darwin-arm64)
+LINUX_ARM64_SHA=$(fetch_sha256 linux-arm64)
+LINUX_X64_SHA=$(fetch_sha256 linux-x64)
 
 FORMULA="class Remi < Formula
   desc \"Remote monitor for Claude Code CLI sessions\"
@@ -33,16 +47,16 @@ FORMULA="class Remi < Formula
   on_macos do
     depends_on arch: :arm64
     url \"https://registry.npmjs.org/@yooz-labs/remi-darwin-arm64/-/remi-darwin-arm64-${VERSION}.tgz\"
-    sha256 \"${SHAS[darwin-arm64]}\"
+    sha256 \"${DARWIN_ARM64_SHA}\"
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url \"https://registry.npmjs.org/@yooz-labs/remi-linux-arm64/-/remi-linux-arm64-${VERSION}.tgz\"
-      sha256 \"${SHAS[linux-arm64]}\"
+      sha256 \"${LINUX_ARM64_SHA}\"
     else
       url \"https://registry.npmjs.org/@yooz-labs/remi-linux-x64/-/remi-linux-x64-${VERSION}.tgz\"
-      sha256 \"${SHAS[linux-x64]}\"
+      sha256 \"${LINUX_X64_SHA}\"
     end
   end
 
