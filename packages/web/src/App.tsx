@@ -24,7 +24,11 @@ import {
   validateNativePushRegistration,
 } from '@/lib/native-push-registration';
 import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
-import { chatSubmissionLabel } from '@/lib/structured-chat';
+import {
+  chatSubmissionLabel,
+  projectCodexComposerReadiness,
+} from '@/lib/structured-chat';
+import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
 import {
   acpPendingFields,
   applyAcpResult,
@@ -302,6 +306,7 @@ function App() {
   const [recentDirectories, setRecentDirectories] = useState<readonly RecentDirectory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
+  const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [usageRevision, setUsageRevision] = useState(0);
   const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
@@ -2020,6 +2025,7 @@ function App() {
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
+    setSendRefusal(null);
   }, [activeSessionId]);
 
   useEffect(() => {
@@ -2996,17 +3002,26 @@ function App() {
   }, [activeSessionId, getActiveConnectionId, sendEscape, sessions]);
 
   // Send a regular user input message, optionally with a reply context.
-  // Always routes through sendInput regardless of pending question state
-  // (#401 bug fix). The QuestionCard owns the answer flow via handleAnswer.
+  // Codex sends validate formatted wire text and live readiness synchronously before
+  // claiming the draft/reply or adding an optimistic row; Claude/agy keep legacy paths (#401).
   const handleSend = useCallback(
-    (content: string) => {
-      if (!activeSessionId) return;
+    (content: string): boolean => {
+      if (!activeSessionId) return false;
       // Subagent views are read-only monitoring: their id is an agentId, not a
       // real daemon session, so input would route nowhere. Block the send
       // (the input is also hidden in ChatView) (#499 phase 3).
-      if (sessionsRef.current.find((s) => s.id === activeSessionId)?.isSubagent) return;
-      const connId = getActiveConnectionId();
+      const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
+      if (selected?.isSubagent) return false;
+      const connId = selected?.connectionId ?? getActiveConnectionId();
       if (!connId) {
+        if (selected?.harness === 'codex') {
+          setSendRefusal({
+            sessionId: activeSessionId,
+            message: 'Cannot send: not connected to daemon.',
+            kind: 'route',
+          });
+          return false;
+        }
         const systemMsg: UIMessage = {
           id: generateId(),
           sessionId: activeSessionId,
@@ -3017,37 +3032,45 @@ function App() {
           isEditing: false,
         };
         setMessages((prev) => [...prev, systemMsg]);
-        return;
+        return true;
       }
 
-      if (sessionsRef.current.find((s) => s.id === activeSessionId)?.harness === 'codex') {
-        const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
+      if (selected?.harness === 'codex') {
         const messageId = generateId();
-        const reply = replyContextsRef.current.get(activeSessionId);
-        const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
-        setMessages((prev) => [...prev, {
-          id: messageId, sessionId: activeSessionId, connectionId: connId, sender: 'user',
-          content: wireContent, timestamp: new Date().toISOString(), state: 'sending',
-          isEditing: false, source: 'optimistic',
-          chatSubmission: {outcome: 'pending', label: 'Sending to Codex…'},
-        }]);
-        void submitStructuredChat(connId, activeSessionId, selected?.harnessSessionId ?? '', wireContent, messageId)
-          .then((outcome) => {
-            setMessages((prev) => prev.map((message) => message.id === messageId ? {...message,
-              state: outcome.outcome === 'accepted' ? 'delivered' : 'failed',
-              chatSubmission: {outcome: outcome.outcome, label: chatSubmissionLabel(outcome)},
-            } : message));
-          });
-        if (reply) setReplyContexts((prev) => {
+        const send = beginCodexComposerSend(
+          {
+            sessionId: activeSessionId,
+            connectionId: connId,
+            id: messageId,
+            timestamp: new Date().toISOString(),
+          },
+          content,
+          replyContextsRef.current.get(activeSessionId),
+          (wireContent, id) => submitStructuredChat(connId, selected, wireContent, id),
+        );
+        if (!send.started) {
+          setSendRefusal(send.refusal);
+          return false;
+        }
+        setSendRefusal(null);
+        setMessages((prev) => [...prev, send.optimisticMessage]);
+        if (send.clearReply) setReplyContexts((prev) => {
           const next = new Map(prev); next.delete(activeSessionId); return next;
         });
-        return;
+        void send.result.then((outcome) => {
+          setMessages((prev) => prev.map((message) => message.id === messageId ? {
+            ...message,
+            state: outcome.outcome === 'accepted' ? 'delivered' : 'failed',
+            chatSubmission: { outcome: outcome.outcome, label: chatSubmissionLabel(outcome) },
+          } : message));
+        });
+        return true;
       }
 
       // Claim the confirmed image Send once before queuing ordinary input (including an empty image-only turn).
       const messageId = generateId();
       const hasImageDraft = takeImageDraftForSend(connId, activeSessionId, messageId);
-      if (!content && !hasImageDraft) return;
+      if (!content && !hasImageDraft) return false;
       const reply = replyContextsRef.current.get(activeSessionId);
       const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
       // Same id for the UI bubble AND the wire message (#663): the daemon's
@@ -3056,7 +3079,7 @@ function App() {
       // the daemon's MessageIdTracker dedups it.
 
       // A3b: an ACP send is pending until its own result, refusal or lost socket settles it.
-      const acp = sendsAsAcpChat(sessionsRef.current.find((s) => s.id === activeSessionId));
+      const acp = sendsAsAcpChat(selected);
       if (acp) {
         acpSentOnRef.current.set(
           messageId,
@@ -3127,6 +3150,7 @@ function App() {
         };
         setMessages((prev) => [...prev, errorMsg]);
       }
+      return true;
     },
     [activeSessionId, getActiveConnectionId, sendInput, submitStructuredChat, sessions, takeImageDraftForSend],
   );
@@ -3248,6 +3272,7 @@ function App() {
 
   const handleClearReply = useCallback(() => {
     if (!activeSessionId) return;
+    setSendRefusal((prev) => (prev?.sessionId === activeSessionId ? null : prev));
     setReplyContexts((prev) => {
       if (!prev.has(activeSessionId)) return prev;
       const next = new Map(prev);
@@ -3797,6 +3822,19 @@ function App() {
   );
 
   const sessionReplyContext = activeSessionId ? (replyContexts.get(activeSessionId) ?? null) : null;
+  const activeCodexReadiness = activeSession?.harness === 'codex'
+    ? projectCodexComposerReadiness(activeSession, activeConnection)
+    : null;
+  const activeCodexStatus = activeCodexReadiness?.status ?? null;
+  useEffect(() => {
+    if (activeCodexStatus === 'ready') {
+      setSendRefusal((prev) =>
+        prev?.sessionId === activeSessionId && prev.kind === 'route'
+          ? null
+          : prev,
+      );
+    }
+  }, [activeCodexStatus, activeSessionId]);
 
   // Main content
   const main = activeSession ? (
@@ -3806,6 +3844,18 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
+      codexReadiness={activeCodexReadiness}
+      sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      onDismissSendRefusal={() => setSendRefusal(null)}
+      onDraftChange={() =>
+        setSendRefusal((prev) => (prev?.sessionId === activeSession.id ? null : prev))
+      }
+      onRefreshSession={() => {
+        if (activeConnection?.mode === 'relay') {
+          requestSessionAttach(activeSession.connectionId, activeSession.id);
+        }
+        requestSessionList(activeSession.connectionId, true);
+      }}
       chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
       onReconnectChat={activeConnection && chatReconnectAvailable(activeSession, activeConnection)
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}

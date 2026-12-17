@@ -119,6 +119,12 @@ The host retains32 recent receipts per pair, at most64 pairs per connection and1
 It never evicts a pair's sequence watermark to make room.
 Context changes clear receipts without resetting that watermark or making old input executable.
 The caller sends once and receives accepted/refused/uncertain separately from transport delivery.
+The web composer projects one readiness state (`connecting`, `waiting_for_thread`, `submitting`, `ready`, `needs_reconnect`, or `unavailable`)
+from the selected connection, child/session and binding,
+revalidates formatted wire text and live route context synchronously before consuming a sequence or invoking transport,
+and preserves the draft and reply with a visible reason on pre-invocation refusal.
+It clears the draft and reply once the controller takes ownership.
+Only `needs_reconnect` offers Reconnect, and a stalled thread wait or relay attach offers Check session with host-terminal guidance.
 Unknown delivery is retained and requires checking the session and reconnecting before another explicit intent; no automatic resend or blind Retry is offered.
 Live transcript replacement preserves the submission status; matching text alone does not turn uncertainty into acceptance.
 

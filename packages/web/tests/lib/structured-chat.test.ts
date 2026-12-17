@@ -1,13 +1,21 @@
 /** Real production WebSocketServer/Connection refusal and silence paths; no Codex admission fixture. */
 import { expect, test } from 'bun:test';
-import { type ChatSubmitRequest, createHello, generateId } from '@remi/shared';
+import { type ChatSubmitRequest, createHello, decodeStructuredChatFrame, generateId, serialize } from '@remi/shared';
 import { WebSocketServer } from '../../../daemon/src/server/websocket-server';
 import { findTestPort, pollUntil } from '../../../daemon/tests/integration/hub-test-utils';
 import { deduplicateMessage, replaceTranscriptMessage } from '../../src/lib/message-dedup';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '../../src/lib/message-resync';
-import { StructuredChatController, chatSubmissionLabel } from '../../src/lib/structured-chat';
+import { formatReplyMessage } from '../../src/lib/reply-format';
+import {
+  type CodexComposerConnection,
+  type CodexComposerSession,
+  StructuredChatController,
+  chatSubmissionLabel,
+  localChatSubmitRefusalReason,
+  projectCodexComposerReadiness,
+} from '../../src/lib/structured-chat';
 import { WebSocketClient } from '../../src/lib/websocket-client';
-import type { UIMessage } from '../../src/types';
+import type { ConnectionId, UIMessage } from '../../src/types';
 
 async function fixture(silent = false, multiple = false) {
   const port = await findTestPort();
@@ -224,4 +232,314 @@ test('a similar transcript cannot silently erase uncertain structured input', ()
   expect(chatSubmissionLabel({ outcome: 'refused', code: 'prompt_up' })).toContain(
     'Answer the pending prompt',
   );
+});
+
+test('beginSubmit validates formatted wire text and revalidates before consuming sequence or sending', async () => {
+  const gen1 = {};
+  const gen2 = {};
+  let currentGen: object | null = gen1;
+  const sessionId = generateId();
+  let threadId = generateId();
+  const sent: ChatSubmitRequest[] = [];
+  let dropOnRevalidate = false;
+  let transportReturnsFalse = false;
+  let transportThrows = false;
+  let contextCalls = 0;
+
+  const controller = new StructuredChatController(
+    {
+      context: (sid, tid) => {
+        contextCalls++;
+        if (dropOnRevalidate && contextCalls % 2 === 0) return null;
+        return currentGen ? { generation: currentGen, sessionId: sid, threadId: tid } : null;
+      },
+      send: (request) => {
+        if (transportThrows) throw new Error('socket write failed');
+        if (transportReturnsFalse) return false;
+        sent.push(request);
+        return true;
+      },
+    },
+    50,
+  );
+
+  // Oversized text after reply formatting is refused synchronously with zero frames and no seq gap.
+  const quotedReply = { messageId: generateId(), content: 'q'.repeat(1800) };
+  const formattedOversized = formatReplyMessage(quotedReply, 'x'.repeat(15000));
+  const oversizedReason = localChatSubmitRefusalReason(formattedOversized, true);
+  expect(oversizedReason).toContain('16 KiB');
+  expect(oversizedReason).toContain('reply');
+  const malformedHandoff = controller.beginSubmit(sessionId, threadId, formattedOversized);
+  expect(malformedHandoff.started).toBe(false);
+  if (!malformedHandoff.started) {
+    expect(malformedHandoff.outcome).toEqual({ outcome: 'refused', code: 'malformed' });
+    expect(malformedHandoff.reason).toContain('16 KiB');
+  }
+  expect(sent).toHaveLength(0);
+
+  // A non-deterministic transport loses its context during pre-invocation revalidation.
+  // That refusal leaves seq 1 unconsumed.
+  dropOnRevalidate = true;
+  const droppedPreInvoke = controller.beginSubmit(sessionId, threadId, 'Should not consume seq 1');
+  expect(droppedPreInvoke.started).toBe(false);
+  expect(sent).toHaveLength(0);
+  dropOnRevalidate = false;
+  contextCalls = 0;
+
+  // Ready submit consumes seq 1 (still available!) and sends one valid structured frame.
+  const first = controller.beginSubmit(sessionId, threadId, 'First real Codex turn');
+  expect(first.started).toBe(true);
+  if (!first.started) throw new Error('expected started handoff');
+  expect(first.seq).toBe(1);
+  expect(sent).toHaveLength(1);
+  expect(decodeStructuredChatFrame(serialize(sent[0]!))).toEqual(sent[0]!);
+  expect(controller.pendingTarget).toEqual({ sessionId, threadId });
+
+  // While in-flight, a concurrent beginSubmit refuses pre-invocation with zero extra frames and no seq gap.
+  const whilePending = controller.beginSubmit(sessionId, threadId, 'Concurrent draft');
+  expect(whilePending.started).toBe(false);
+  if (!whilePending.started) {
+    expect(whilePending.outcome).toEqual({ outcome: 'refused', code: 'busy' });
+  }
+  expect(sent).toHaveLength(1);
+
+  controller.receive({
+    type: 'chat_submit_result',
+    id: generateId(),
+    timestamp: new Date().toISOString(),
+    sessionId,
+    requestId: first.requestId,
+    seq: 1,
+    outcome: 'accepted',
+    method: 'turn/start',
+    turnId: generateId(),
+  });
+  expect(await first.result).toMatchObject({ outcome: 'accepted', method: 'turn/start' });
+  expect(controller.pendingTarget).toBeNull();
+
+  // Post-invocation transport false return stays uncertain, blocks generation, and sends no frame.
+  transportReturnsFalse = true;
+  const lost = controller.beginSubmit(sessionId, threadId, 'Uncertain turn');
+  expect(lost.started).toBe(true);
+  if (!lost.started) throw new Error('expected started handoff');
+  expect(lost.seq).toBe(2);
+  expect(await lost.result).toEqual({ outcome: 'uncertain', code: 'delivery_unknown' });
+  expect(controller.needsReconnect).toBe(true);
+  expect(sent).toHaveLength(1);
+  transportReturnsFalse = false;
+
+  // Blocked generation refuses pre-invocation with zero frames.
+  const blocked = controller.beginSubmit(sessionId, threadId, 'Blocked draft');
+  expect(blocked.started).toBe(false);
+  expect(sent).toHaveLength(1);
+
+  // Reconnect to a fresh socket generation clears needsReconnect even before a new thread binds.
+  currentGen = null;
+  controller.syncGeneration(gen2);
+  currentGen = gen2;
+  controller.syncGeneration(gen2);
+  expect(controller.needsReconnect).toBe(false);
+  expect(sent).toHaveLength(1);
+
+  // Next explicit submit uses the fresh generation at seq 1 and sends one new frame.
+  threadId = generateId();
+  const afterReconnect = controller.beginSubmit(sessionId, threadId, 'Fresh generation turn');
+  expect(afterReconnect.started).toBe(true);
+  if (!afterReconnect.started) throw new Error('expected started handoff');
+  expect(afterReconnect.seq).toBe(1);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]?.id).not.toBe(sent[0]?.id);
+  expect(sent[1]?.binding.harnessSessionId).toBe(threadId);
+
+  // Post-invocation throw also marks uncertain.
+  transportThrows = true;
+  controller.receive({
+    type: 'chat_submit_result',
+    id: generateId(),
+    timestamp: new Date().toISOString(),
+    sessionId,
+    requestId: afterReconnect.requestId,
+    seq: 1,
+    outcome: 'accepted',
+    method: 'turn/start',
+    turnId: generateId(),
+  });
+  await afterReconnect.result;
+  const thrown = controller.beginSubmit(sessionId, threadId, 'Throws during send');
+  expect(thrown.started).toBe(true);
+  if (!thrown.started) throw new Error('expected started handoff');
+  expect(await thrown.result).toEqual({ outcome: 'uncertain', code: 'delivery_unknown' });
+  expect(controller.needsReconnect).toBe(true);
+  controller.dispose();
+});
+
+test('projectCodexComposerReadiness covers connecting, late binding, in-flight, unsupported, wrong child/thread and uncertain generation', () => {
+  const connId = 'host:18765' as ConnectionId;
+  const sid = generateId();
+  const otherSid = generateId();
+  const threadId = generateId();
+  const wrongThread = generateId();
+
+  const makeSession = (overrides: Partial<CodexComposerSession> = {}): CodexComposerSession => ({
+    id: sid,
+    connectionId: connId,
+    harness: 'codex',
+    harnessSessionId: threadId,
+    acceptsTypedChat: true,
+    attachState: 'attached',
+    connectionStatus: 'connected',
+    source: 'daemon',
+    ...overrides,
+  });
+
+  const makeDirectConn = (
+    overrides: Partial<CodexComposerConnection> = {},
+  ): CodexComposerConnection => ({
+    connectionId: connId,
+    status: 'connected',
+    mode: 'direct',
+    sessionId: sid,
+    attachState: 'attached',
+    capabilities: ['structured_chat'],
+    protocolVersion: 1,
+    signedDirect: true,
+    harness: 'codex',
+    harnessSessionId: threadId,
+    structuredChatNeedsReconnect: false,
+    structuredChatPending: null,
+    ...overrides,
+  });
+
+  // Undecided / connecting states.
+  expect(
+    projectCodexComposerReadiness(makeSession(), makeDirectConn({ status: 'connecting' })).status,
+  ).toBe('connecting');
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ harnessSessionId: null }),
+      makeDirectConn({ capabilities: undefined, sessionId: null, harnessSessionId: null }),
+    ).status,
+  ).toBe('connecting');
+
+  // Negotiated route waiting on first identity -> late binding arrives -> ready.
+  const waiting = projectCodexComposerReadiness(
+    makeSession({ harnessSessionId: null }),
+    makeDirectConn({ harnessSessionId: null }),
+  );
+  expect(waiting.status).toBe('waiting_for_thread');
+  if (waiting.status === 'waiting_for_thread') {
+    expect(waiting.stalledMessage).toContain('host terminal');
+    expect(waiting.stalledMessage).not.toContain('Open Terminal');
+  }
+  expect(projectCodexComposerReadiness(makeSession(), makeDirectConn())).toEqual({
+    status: 'ready',
+    threadId,
+  });
+
+  // In-flight submitting state.
+  expect(
+    projectCodexComposerReadiness(
+      makeSession(),
+      makeDirectConn({ structuredChatPending: { sessionId: sid, threadId } }),
+    ),
+  ).toMatchObject({ status: 'submitting', forCurrentSession: true });
+
+  // Unsupported / missing capability / explicit refusal.
+  expect(
+    projectCodexComposerReadiness(makeSession(), makeDirectConn({ capabilities: ['workspaces'] })),
+  ).toMatchObject({ status: 'unavailable', reason: 'unsupported' });
+  expect(
+    projectCodexComposerReadiness(makeSession(), makeDirectConn({ signedDirect: false })),
+  ).toMatchObject({ status: 'unavailable', reason: 'unsupported' });
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ acceptsTypedChat: false }),
+      makeDirectConn({ structuredChatNeedsReconnect: true }),
+    ),
+  ).toMatchObject({ status: 'unavailable', reason: 'read_only' });
+
+  // Wrong child or wrong thread/binding even when connection is pending or needs reconnect.
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ id: otherSid }),
+      makeDirectConn({
+        sessionId: sid,
+        structuredChatPending: { sessionId: sid, threadId },
+        structuredChatNeedsReconnect: true,
+      }),
+    ),
+  ).toMatchObject({ status: 'unavailable', reason: 'wrong_child' });
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ harnessSessionId: wrongThread }),
+      makeDirectConn({ structuredChatNeedsReconnect: true }),
+    ),
+  ).toMatchObject({ status: 'unavailable', reason: 'binding_mismatch' });
+
+  // Needs reconnect only on valid attached Codex route.
+  expect(
+    projectCodexComposerReadiness(
+      makeSession(),
+      makeDirectConn({ structuredChatNeedsReconnect: true }),
+    ),
+  ).toMatchObject({ status: 'needs_reconnect' });
+
+  // Relay route: resuming child = connecting, missing child = wrong_child, pending on sibling = submitting, late bind = ready.
+  const relayConn = (
+    overrides: Partial<CodexComposerConnection> = {},
+  ): CodexComposerConnection => ({
+    connectionId: connId,
+    status: 'connected',
+    mode: 'relay',
+    sessionId: null,
+    attachState: null,
+    capabilities: ['workspaces'],
+    protocolVersion: 1,
+    structuredChatNeedsReconnect: false,
+    structuredChatPending: null,
+    structuredChatRelayResumingSessionId: null,
+    structuredChatRelayChildren: [
+      {
+        sessionId: sid,
+        harness: 'codex',
+        threadId,
+        attachState: 'attached',
+        capabilitySupported: true,
+      },
+    ],
+    ...overrides,
+  });
+
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ id: otherSid, harnessSessionId: null }),
+      relayConn({ structuredChatRelayResumingSessionId: otherSid }),
+    ).status,
+  ).toBe('connecting');
+  expect(
+    projectCodexComposerReadiness(makeSession({ id: otherSid }), relayConn()),
+  ).toMatchObject({ status: 'unavailable', reason: 'wrong_child' });
+  expect(
+    projectCodexComposerReadiness(
+      makeSession({ harnessSessionId: null }),
+      relayConn({
+        structuredChatRelayChildren: [
+          {
+            sessionId: sid,
+            harness: 'codex',
+            threadId: null,
+            attachState: 'attached',
+            capabilitySupported: true,
+          },
+        ],
+      }),
+    ),
+  ).toMatchObject({
+    status: 'waiting_for_thread',
+    stalledMessage: expect.stringContaining('host machine'),
+  });
+  expect(projectCodexComposerReadiness(makeSession(), relayConn())).toEqual({
+    status: 'ready',
+    threadId,
+  });
 });

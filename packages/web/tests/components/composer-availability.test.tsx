@@ -7,7 +7,13 @@
 
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { HarnessId, HelloAckMessage, SessionListResponseMessage } from '@remi/shared';
+import {
+  type HarnessId,
+  type HelloAckMessage,
+  type SessionListResponseMessage,
+  createError,
+  generateId,
+} from '@remi/shared';
 import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
 import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
 import {
@@ -21,6 +27,16 @@ import {
   discoveredSessions,
   mergeSessionList,
 } from '../../src/lib/session-list-state';
+import { relayResumeAfterError } from '../../src/hooks/useConnectionManager';
+import {
+  beginCodexComposerSend,
+  composerDraftAfterSend,
+} from '../../src/lib/codex-composer-send';
+import {
+  StructuredChatController,
+  codexReadinessRefusal,
+  projectCodexComposerReadiness,
+} from '../../src/lib/structured-chat';
 import type { ConnectionId, ConnectionState, UISession } from '../../src/types';
 
 const ID = '11111111-1111-4111-8111-111111111111' as UISession['id'];
@@ -38,11 +54,32 @@ const session = (harness?: HarnessId, acceptsTypedChat?: boolean): UISession => 
   ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
 });
 
-const READY = { structuredChatEnabled: true, structuredChatSessions: [ID] } as const;
-const NOT_READY = { structuredChatEnabled: false, structuredChatSessions: [] } as const;
+const THREAD_ID = '22222222-2222-4222-8222-222222222222';
+
+const codexConnection = (overrides: Partial<ConnectionState> = {}): ConnectionState => ({
+  connectionId: 'host:18765' as ConnectionId,
+  url: 'ws://127.0.0.1:18765/ws',
+  status: 'connected',
+  mode: 'direct',
+  needsPassphrase: false,
+  serverFingerprint: null,
+  error: null,
+  sessionId: ID,
+  attachState: 'attached',
+  capabilities: ['structured_chat'],
+  protocolVersion: 1,
+  signedDirect: true,
+  harness: 'codex',
+  harnessSessionId: THREAD_ID,
+  imageUploadState: { phase: 'idle' },
+  imageUploadEnabled: false,
+  structuredChatNeedsReconnect: false,
+  structuredChatPending: null,
+  ...overrides,
+});
 
 /** The real ChatView, with the reason App.tsx computes for it. */
-function render(s: UISession, connection = READY): string {
+function render(s: UISession, connection = codexConnection()): string {
   return renderToStaticMarkup(
     <ChatView
       session={s}
@@ -58,19 +95,19 @@ const disabledTextarea = (html: string): boolean => /<textarea[^>]*\sdisabled=""
 
 describe('chatUnavailableReason', () => {
   test('acceptsTypedChat false is read-only, named by harness, whatever the harness', () => {
-    expect(chatUnavailableReason(session('agy', false), READY)).toBe(
+    expect(chatUnavailableReason(session('agy', false), codexConnection())).toBe(
       'This Antigravity session is read-only from Remi; reply in the terminal.',
     );
-    expect(chatUnavailableReason(session('claude', false), READY)).toBe(
+    expect(chatUnavailableReason(session('claude', false), codexConnection())).toBe(
       'This Claude session is read-only from Remi; reply in the terminal.',
     );
-    expect(chatUnavailableReason(session('codex', false), READY)).toContain('read-only');
+    expect(chatUnavailableReason(session('codex', false), codexConnection())).toContain('read-only');
   });
 
   test('over the relay an agy session (reported false) names the relay, not a terminal', () => {
-    const relay = { ...READY, mode: 'relay' } as const;
+    const relay = { ...codexConnection(), mode: 'relay' } as const;
     expect(chatUnavailableReason(session('agy', false), relay)).toBe(AGY_RELAY_CHAT_UNAVAILABLE);
-    expect(chatUnavailableReason(session('agy', false), { ...READY, mode: 'direct' })).toBe(
+    expect(chatUnavailableReason(session('agy', false), { ...codexConnection(), mode: 'direct' })).toBe(
       'This Antigravity session is read-only from Remi; reply in the terminal.',
     );
     expect(chatUnavailableReason(session('claude', false), relay)).toBe(
@@ -90,23 +127,35 @@ describe('chatUnavailableReason', () => {
   });
 
   test('acceptsTypedChat true keeps the composer on, for agy too (no harness special case)', () => {
-    expect(chatUnavailableReason(session('agy', true), READY)).toBeNull();
-    expect(chatUnavailableReason(session('claude', true), READY)).toBeNull();
+    expect(chatUnavailableReason(session('agy', true), codexConnection())).toBeNull();
+    expect(chatUnavailableReason(session('claude', true), codexConnection())).toBeNull();
   });
 
   test('an older daemon (field omitted) keeps Claude on and falls back to read-only for agy', () => {
-    expect(chatUnavailableReason(session(undefined), READY)).toBeNull();
-    expect(chatUnavailableReason(session('claude'), READY)).toBeNull();
-    expect(chatUnavailableReason(session('agy'), READY)).toContain('read-only');
+    expect(chatUnavailableReason(session(undefined), codexConnection())).toBeNull();
+    expect(chatUnavailableReason(session('claude'), codexConnection())).toBeNull();
+    expect(chatUnavailableReason(session('agy'), codexConnection())).toContain('read-only');
   });
 
-  test('a Codex session with a writer still waits for its structured-chat connection', () => {
-    expect(chatUnavailableReason(session('codex', true), READY)).toBeNull();
-    expect(chatUnavailableReason(session('codex', true), NOT_READY)).toContain(
-      'Codex chat is waiting',
-    );
-    expect(chatUnavailableReason(session('codex'), NOT_READY)).toContain('Codex chat is waiting');
-    expect(chatUnavailableReason(session('codex'), undefined)).toContain('Codex chat is waiting');
+  test('a Codex session with a writer reflects connecting, waiting, submitting, ready, unavailable and reconnect states', () => {
+    expect(chatUnavailableReason(session('codex', true), codexConnection())).toBeNull();
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ status: 'connecting' })),
+    ).toContain('Connecting to Codex');
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ harnessSessionId: null })),
+    ).toContain('Waiting for Codex thread');
+    expect(
+      chatUnavailableReason(
+        session('codex', true),
+        codexConnection({ structuredChatPending: { sessionId: ID, threadId: THREAD_ID } }),
+      ),
+    ).toContain('Sending to Codex');
+    expect(
+      chatUnavailableReason(session('codex', true), codexConnection({ capabilities: ['workspaces'] })),
+    ).toContain('not available');
+    expect(chatUnavailableReason(session('codex'), codexConnection({ capabilities: undefined }))).toContain('Connecting to Codex');
+    expect(chatUnavailableReason(session('codex'), undefined)).toContain('Codex connection is offline');
   });
 });
 
@@ -173,12 +222,8 @@ describe('acks and lists through the production session state', () => {
       helloAckSessionId: SID,
     });
 
-  type Conn = Pick<ConnectionState,
-    'structuredChatEnabled' | 'structuredChatSessions' | 'structuredChatNeedsReconnect'> &
-    Partial<Pick<ConnectionState, 'mode'>>;
-
   /** What App.tsx renders for the active session. */
-  const renderActive = (sessions: UISession[], connection: Conn): string => {
+  const renderActive = (sessions: UISession[], connection: ConnectionState): string => {
     const active = sessions.find((s) => s.id === SID);
     if (!active) throw new Error('acked session missing');
     return renderToStaticMarkup(
@@ -194,7 +239,7 @@ describe('acks and lists through the production session state', () => {
   };
 
   const reconnectButton = (html: string): boolean => />Reconnect<\/button>/.test(html);
-  const ready: Conn = { structuredChatEnabled: true, structuredChatSessions: [] };
+  const ready = codexConnection({ sessionId: SID });
 
   test('initial ack, a list that omits the field, and a reconnect ack keep agy read-only', () => {
     let sessions = onAck([], ack());
@@ -222,7 +267,7 @@ describe('acks and lists through the production session state', () => {
   test('an older relay hub that forwards agy `true` still gets the relay notice, composer off', () => {
     // PR #1927 review finding 3: a hub without the relay clamp forwards the child's own `true`
     // (in its ack and its list); the route decides before the flag.
-    const relay: Conn = { ...ready, mode: 'relay' };
+    const relay: ConnectionState = { ...ready, mode: 'relay' };
     let sessions = onAck([], ack({ acceptsTypedChat: true }));
     sessions = onList(sessions, list('agy', true));
     expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(true);
@@ -235,28 +280,218 @@ describe('acks and lists through the production session state', () => {
   });
 
   test('a Codex session that needs a fresh socket renders the Reconnect button', () => {
-    const codex = ack({ harness: 'codex', acceptsTypedChat: true });
+    const codex = ack({ harness: 'codex', harnessSessionId: THREAD_ID, acceptsTypedChat: true });
     let sessions = onAck([], codex);
     sessions = onList(sessions, list('codex', undefined));
     sessions = onAck(sessions, codex);
     expect(sessions.find((s) => s.id === SID)?.acceptsTypedChat).toBe(true);
-    const waiting: Conn = {
-      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
-    };
-    const html = renderActive(sessions, waiting);
-    expect(html).toContain('Codex chat is waiting');
+    const waiting = codexConnection({
+      sessionId: SID,
+      structuredChatNeedsReconnect: true,
+    });
+    const active = sessions.find((s) => s.id === SID)!;
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, waiting)}
+        chatUnavailable={chatUnavailableReason(active, waiting)}
+        onReconnectChat={chatReconnectAvailable(active, waiting) ? () => {} : undefined}
+      />,
+    );
+    expect(html).toContain('Delivery unknown');
     expect(reconnectButton(html)).toBe(true);
-    // Once the connection no longer needs a fresh socket, the button goes.
-    expect(reconnectButton(renderActive(sessions, { ...waiting, structuredChatNeedsReconnect: false })))
-      .toBe(false);
+    const cleared = codexConnection({ sessionId: SID, structuredChatNeedsReconnect: false });
+    const readyHtml = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, cleared)}
+        chatUnavailable={chatUnavailableReason(active, cleared)}
+        onReconnectChat={chatReconnectAvailable(active, cleared) ? () => {} : undefined}
+      />,
+    );
+    expect(reconnectButton(readyHtml)).toBe(false);
+    expect(disabledTextarea(readyHtml)).toBe(false);
+    expect(readyHtml).toContain('Message Codex…');
+  });
+
+  test('startup, waiting, submitting, unsupported, and wrong-child Codex states never offer Reconnect', () => {
+    const active = { ...session('codex', true), harnessSessionId: THREAD_ID };
+    for (const [label, s, conn] of [
+      ['connecting', { ...active, harnessSessionId: null }, codexConnection({ status: 'authenticating', harnessSessionId: null })],
+      ['waiting_for_thread', { ...active, harnessSessionId: null }, codexConnection({ harnessSessionId: null })],
+      ['submitting', active, codexConnection({ structuredChatPending: { sessionId: ID, threadId: THREAD_ID } })],
+      ['unsupported', active, codexConnection({ capabilities: ['workspaces'], structuredChatNeedsReconnect: true })],
+      ['wrong_child', active, codexConnection({ sessionId: 'other-session', structuredChatNeedsReconnect: true })],
+      ['wrong_binding', { ...active, harnessSessionId: 'other-thread' }, codexConnection({ structuredChatNeedsReconnect: true })],
+    ] as const) {
+      const readiness = projectCodexComposerReadiness(s, conn);
+      expect(chatReconnectAvailable(s, conn), label).toBe(false);
+      const html = renderToStaticMarkup(
+        <ChatView
+          session={s}
+          messages={[]}
+          onSend={() => {}}
+          onAnswer={() => {}}
+          codexReadiness={readiness}
+          chatUnavailable={chatUnavailableReason(s, conn)}
+          onReconnectChat={chatReconnectAvailable(s, conn) ? () => {} : undefined}
+        />,
+      );
+      expect(disabledTextarea(html), label).toBe(true);
+      expect(reconnectButton(html), label).toBe(false);
+    }
   });
 
   test('a read-only Codex session never offers Reconnect', () => {
     const sessions = onAck([], ack({ harness: 'codex', acceptsTypedChat: false }));
-    const html = renderActive(sessions, {
-      structuredChatEnabled: false, structuredChatSessions: [], structuredChatNeedsReconnect: true,
-    });
+    const active = sessions.find((s) => s.id === SID)!;
+    const conn = codexConnection({ sessionId: SID, structuredChatNeedsReconnect: true });
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, conn)}
+        chatUnavailable={chatUnavailableReason(active, conn)}
+        onReconnectChat={chatReconnectAvailable(active, conn) ? () => {} : undefined}
+      />,
+    );
     expect(html).toContain('read-only from Remi');
     expect(reconnectButton(html)).toBe(false);
   });
+});
+
+test('a matching relay resume refusal leaves connecting and offers Check session', () => {
+  const active = session('codex', true);
+  const connection = codexConnection({
+    mode: 'relay',
+    structuredChatRelayChildren: [],
+    structuredChatRelayResumingSessionId: ID,
+  });
+  expect(projectCodexComposerReadiness(active, connection)).toMatchObject({
+    status: 'connecting',
+    stalledMessage: expect.stringContaining('terminal on the host machine'),
+  });
+
+  const error = (code: string, sessionId?: string) =>
+    createError(code, 'Child unavailable', sessionId === undefined ? undefined : { sessionId });
+  expect(relayResumeAfterError(ID, error('SESSION_NOT_FOUND', 'other'))).toBe(ID);
+  expect(relayResumeAfterError(ID, error('SESSION_NOT_FOUND'))).toBe(ID);
+  expect(relayResumeAfterError(ID, error('SESSION_ENDED', ID))).toBe(ID);
+  const resume = relayResumeAfterError(ID, error('SESSION_NOT_FOUND', ID));
+  expect(resume).toBeUndefined();
+  const readiness = projectCodexComposerReadiness(active, {
+    ...connection,
+    structuredChatRelayResumingSessionId: resume ?? null,
+  });
+  expect(readiness).toMatchObject({ status: 'unavailable', reason: 'wrong_child' });
+  const html = renderToStaticMarkup(
+    <ChatView
+      session={active}
+      messages={[]}
+      onSend={() => {}}
+      onAnswer={() => {}}
+      codexReadiness={readiness}
+      onRefreshSession={() => {}}
+      onReconnectChat={() => {}}
+    />,
+  );
+  expect(html).toContain('Check session');
+  expect(html).not.toContain('>Reconnect</button>');
+});
+
+test('Codex refusal keeps the draft and reply, emits no frame or row, and leaves sequence one available', () => {
+  const active = { ...session('codex', true), harnessSessionId: THREAD_ID };
+  const conn = codexConnection();
+  const generation = {};
+  const frames: import('@remi/shared').ChatSubmitRequest[] = [];
+  const controller = new StructuredChatController({
+    context: (sessionId, threadId) => ({ sessionId, threadId, generation }),
+    send: (frame) => {
+      frames.push(frame);
+      return true;
+    },
+  });
+  const reply = { messageId: ID, content: 'Quoted parent message' };
+  const target = () => ({
+    sessionId: active.id,
+    connectionId: active.connectionId,
+    id: generateId(),
+    timestamp: '2026-12-14T00:00:00.000Z',
+  });
+  try {
+    const draft = 'x'.repeat(16_380);
+    const local = beginCodexComposerSend(target(), draft, reply, (wire, id) =>
+      controller.beginSubmit(active.id, THREAD_ID, wire, id),
+    );
+    expect(local).toMatchObject({ started: false, refusal: { kind: 'local' } });
+    if (local.started) throw new Error('Oversized formatted reply started');
+    expect(local).not.toHaveProperty('optimisticMessage');
+    expect(local).not.toHaveProperty('clearReply');
+    expect(composerDraftAfterSend(draft, local.started)).toEqual({ accepted: false, draft });
+    const html = renderToStaticMarkup(
+      <ChatView
+        session={active}
+        messages={[]}
+        onSend={() => local.started}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(active, conn)}
+        sendRefusal={local.refusal.message}
+        replyContext={reply}
+      />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('exceeds 16 KiB');
+    expect(html).toContain('Quoted parent message');
+
+    const wrongRoute = projectCodexComposerReadiness(active, codexConnection({
+      harnessSessionId: 'stale-thread',
+      structuredChatNeedsReconnect: true,
+    }));
+    if (wrongRoute.status === 'ready') throw new Error('Stale binding became ready');
+    const routeRefusal = codexReadinessRefusal(wrongRoute);
+    expect(routeRefusal.outcome).toEqual({ outcome: 'refused', code: 'binding_changed' });
+    const route = beginCodexComposerSend(target(), 'Keep this draft', reply, () => routeRefusal);
+    expect(route).toEqual({
+      started: false,
+      refusal: { kind: 'route', sessionId: ID, message: wrongRoute.message },
+    });
+    expect(composerDraftAfterSend('Keep this draft', route.started)).toEqual({
+      accepted: false,
+      draft: 'Keep this draft',
+    });
+    expect(reply).toEqual({ messageId: ID, content: 'Quoted parent message' });
+    expect(frames).toHaveLength(0);
+
+    const started = beginCodexComposerSend(target(), 'Send with reply', reply, (wire, id) =>
+      controller.beginSubmit(active.id, THREAD_ID, wire, id),
+    );
+    expect(started.started).toBe(true);
+    if (!started.started) throw new Error(started.refusal.message);
+    expect(started.clearReply).toBe(true);
+    expect(composerDraftAfterSend('Send with reply', started.started)).toEqual({
+      accepted: true,
+      draft: '',
+    });
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toMatchObject({
+      seq: 1,
+      id: started.optimisticMessage.id,
+      content: '> Quoted parent message\n\nSend with reply',
+    });
+    expect(started.optimisticMessage).toMatchObject({
+      source: 'optimistic',
+      chatSubmission: { outcome: 'pending' },
+      content: frames[0]?.content,
+    });
+  } finally {
+    controller.dispose();
+  }
 });
