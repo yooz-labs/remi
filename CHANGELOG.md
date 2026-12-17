@@ -4,6 +4,22 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+## [0.9.5]
+
+- **Native notifications and terminal view (`#1933`):** Shared iPhone and Mac notification actions correct the Claude `REMI_YNA` handling, and paired notification registration and diagnostics are consolidated.
+  The native Terminal view gains a menu item and supports agy PTY sessions.
+- **Local hub settings and Mac controls (`#1941`, `#1942`, `#1943`, for #1805):** The hub exposes scoped `[awake]` and `[display]` settings, an audit log, terminal-only settings grants and Level 1 hold status.
+  The Mac app discovers the local hub, shows its status and setup actions, and provides menu-bar and Dock status and a This Mac settings editor.
+  Visual and signed Mac app acceptance remain owner gates.
+- **Port selection (`#1935`, for #1854):** On Darwin, port probes check the IPv4 loopback and wildcard counterparts to prevent cross-home port shadowing.
+- **Daemon resume (`#1937`, for #1810):** `remi --daemon` refuses a top-level `--resume` with exit 2 and guidance for arguments after `--`.
+- **Interactive subagents (`#1938`, for #1801):** Board replay validation is opt-in, and the isolated live runner fails closed.
+  An isolated-account live run remains an owner gate.
+- **Test and CI reliability (`#1939`, `#1940`):** Native completion, pairing retirement and relay broker tests use deterministic coordination; CI Scope accepts current and historical input pin variants.
+- **Release evidence:** The frozen source passed 1,566 native tests with `PairingSourceTests` excluded and four unsigned local builds.
+  App metadata advances to build 33 (`0.2.0`); signing, notarization, distribution, deployment and physical-device acceptance remain separate owner gates.
+  The installed iPad check (#1820), live agy PTY receipt (#1881), physical CP1 soak (B3), MacBook keep-awake checks (L2), public docs handoff (P2D) and owner-provisioned ACP acceptance remain open.
+
 ## [0.9.4] - 2026-12-14
 
 - **Antigravity permission cards (`#1919`, for #1881):** A new `[agy] permission_cards` setting (`auto` by default, or `always` or `never`) decides which held `PreToolUse` cards an agy session installs.
@@ -18,8 +34,6 @@ All notable changes to Remi are documented here.
 - **Antigravity remote chat over ACP (`#1925`, opt-in):** With `[agy] acp_home` set, `[agy] hub_backend = "acp"` (sessions the hub starts) or `remi agy --backend acp --daemon` runs agy headless over ACP, and a signed direct connection can send it chat from Web, iPhone, iPad or a parent agent.
   A message reads delivered only after agy settles that prompt (`user_input_result`); a refused message says why, and a lost outcome (reported as `user_input_result` `uncertain`, or a lost connection) reads as unknown and is never resent. The relay reports these sessions as read-only, and Web keeps the composer off for them over the relay even when an older hub reports otherwise. PTY agy stays the default.
   ACP stays unavailable on a host until the owner-provisioned policy run writes its receipt; that live acceptance has not been run.
-
-
 - **iPhone and iPad image attachments (`#1912`, for #1313):** Native Chat supports image paste and attachment from Photos or Files on a qualified signed direct WSS Claude session with native images enabled.
   Images stage privately, with explicit Add to draft and a separate Send.
   Normalization removes detected location metadata, including EXIF GPS, converts HEIC to JPEG, and bounds the output to 10 MiB.
