@@ -73,6 +73,19 @@ struct SessionAddressingTests {
             sessionID: question.sessionId, sockets: [first.0, second.0])
     }
 
+    @Test func structuredBindingUpdateKeepsUncertainRowOnItsOriginalSession() async throws {
+        let fixture = try StructuredChatProjectionFixture()
+        let store = fixture.store
+        defer { store.stop() }
+        try fixture.admit(thread: fixture.threadID)
+        #expect(await store.sendChat(machineID: fixture.machineID, sessionId: fixture.sessionID, content: "owned intent"))
+        try fixture.admit(thread: UUID().uuidString.lowercased())
+        let row = try #require(store.outgoingMessages(machineID: fixture.machineID, sessionID: fixture.sessionID).first)
+        #expect(row.delivery == .structured(.uncertain(.deliveryUnknown)))
+        #expect(store.outgoingMessages(machineID: fixture.machineID, sessionID: UUID().uuidString).isEmpty)
+        #expect(await !store.sendChat(machineID: fixture.machineID, sessionId: fixture.sessionID, content: "owned preserved draft"))
+    }
+
     private func transcriptContent(
         sessionID: String, text: String, role: String? = nil, entryUuid: String? = nil, createdAt: Date? = nil
     ) throws -> TranscriptContentMessage {

@@ -268,7 +268,8 @@ struct MacLiveRootView: View {
                             initialDraft: liveDrafts.draft(for: session.key),
                             onDraftChange: { draftChanged($0, for: session.key) },
                             panes: sessionPanes(for: session),
-                            imageAttachment: sessionImageAttachment(for: session),
+                            imageAttachment: session.structuredChat == nil ? sessionImageAttachment(for: session) : nil,
+                            onStructuredChatReconnect: { store.reconnectStructuredChat(machineID: session.machineID, sessionID: session.id) },
                             onSubagentControl: { requestSubagentControl(session, $0) }
                         )
                         .task(id: session.key) {
@@ -278,6 +279,9 @@ struct MacLiveRootView: View {
                             machineID: session.machineID,
                             sessionID: session.id
                         ))
+                        .task(id: session.structuredChatTransportID) {
+                            store.prepareStructuredChat(machineID: session.machineID, sessionID: session.id)
+                        }
                         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: session.id)) {
                             store.ensureTranscript(machineID: session.machineID, sessionId: session.id)
                         }
@@ -756,6 +760,8 @@ struct MacLiveRootView: View {
             onCancel: { cancelFromInbox(machineID: $0, sessionID: $1, questionID: $2) },
             onOpen: openFromBoard,
             onSend: sendFromBoard,
+            onPrepareStructuredChat: { store.prepareStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
+            onReconnectStructuredChat: { store.reconnectStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
             onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")
@@ -1270,7 +1276,9 @@ struct MacLiveRootView: View {
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
-                    acceptsTypedChat: DiscoverableSession.supportsNativeChat(harness: harness, hasWriter: session.acceptsChat),
+                    acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
+                    structuredChat: store.structuredChatComposerState(machineID: machine.id, session: session),
+                    structuredChatTransportID: store.structuredChatTransportID(machineID: machine.id, sessionID: session.sessionId),
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )

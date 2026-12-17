@@ -1,24 +1,25 @@
 import Foundation
 
-/// Classifies inbound envelopes before the general JSON decoder (#1313).
-/// Oversized image frames (> 65,536 bytes), oversized pane frames (> 65,536 bytes), and large
-/// frames whose top-level type cannot be identified safely are refused before copying or
-/// structured decoding. Small image frames are also identified here so `RemiConnection` routes
-/// them directly to the strict image codec without passing them through `JSONDecoder`.
+/// Routes image and structured chat envelopes to their strict decoders before `JSONDecoder`.
+/// The scanner also refuses oversized image, pane, and structured chat frames at their own limits.
 enum ImageIngressPreflight {
     enum InboundClass: Equatable {
         case image(type: String)
+        case structuredChat
         case other
     }
 
     static let imageTypePrefixes = ["image_upload_", "image_insert_"]
     static let paneTypePrefixes = ["session_terminal_", "file_fetch_"]
     private static let imageTypePrefixLimit = imageTypePrefixes.map { $0.utf8.count }.max() ?? 0
+    private static let structuredChatPrefix = Array("chat_submit_".utf8)
     private static let maxTypeCaptureBytes = 64
 
     static func isImageType(_ type: String) -> Bool {
         imageTypePrefixes.contains { type.hasPrefix($0) }
     }
+
+    static func isStructuredChatType(_ type: String) -> Bool { type.hasPrefix("chat_submit_") }
 
     static func isPaneType(_ type: String) -> Bool {
         paneTypePrefixes.contains { type.hasPrefix($0) }
@@ -30,41 +31,37 @@ enum ImageIngressPreflight {
     /// - Frames <= 65,536 bytes: identifies `image_upload_*` / `image_insert_*` directly so they bypass
     ///   `JSONDecoder` and enter the strict image codec directly.
     static func classifyInbound(_ data: Data) throws -> InboundClass {
-        let oversized = data.count > ImageStagingLimits.frameBytes
+        let count = data.count
         return try data.withUnsafeBytes { bytes in
-            try classifyInboundBytes(bytes, oversized: oversized)
+            try classifyInboundBytes(bytes, count: count)
         }
     }
 
     /// Scans a WebSocket text frame directly over its UTF-8 view before any `Data` copy (#1313).
     static func classifyInbound(_ text: String) throws -> InboundClass {
         let utf8 = text.utf8
-        let oversized = utf8.count > ImageStagingLimits.frameBytes
+        let count = utf8.count
         if let classified = try utf8.withContiguousStorageIfAvailable({ buffer in
-            try classifyInboundBytes(UnsafeRawBufferPointer(buffer), oversized: oversized)
+            try classifyInboundBytes(UnsafeRawBufferPointer(buffer), count: count)
         }) {
             return classified
         }
-        return try classifyInboundBytes(utf8, oversized: oversized)
+        return try classifyInboundBytes(utf8, count: count)
     }
 
     private static func classifyInboundBytes<Bytes: Collection>(
         _ bytes: Bytes,
-        oversized: Bool
+        count: Int
     ) throws -> InboundClass where Bytes.Element == UInt8 {
-        if oversized {
-            var scanner = FrameTypeScanner(bytes: bytes)
-            try scanner.scanOversized()
-            return .other
-        }
+        let oversized = count > ImageStagingLimits.frameBytes
         var scanner = FrameTypeScanner(bytes: bytes)
         do {
-            return try scanner.scanSmallInbound()
-        } catch WireFrameError.malformedJSON where scanner.sawImageType {
-            throw WireFrameError.malformedJSON
+            return try oversized ? scanner.scanOversized(count: count) : scanner.scanSmallInbound()
+        } catch where scanner.sawStructuredChatType {
+            throw WireFrameError.invalid("structured_chat")
         } catch {
-            // Small malformed non-image frames proceed to the existing decoder so their
-            // established error mapping stays unchanged.
+            // Preserve the general decoder's error mapping for small ordinary frames.
+            if oversized || scanner.sawImageType { throw error }
             return .other
         }
     }
@@ -96,6 +93,7 @@ enum ImageIngressPreflight {
         let bytes: Bytes
         var index: Bytes.Index
         var sawImageType = false
+        var sawStructuredChatType = false
 
         init(bytes: Bytes) {
             self.bytes = bytes
@@ -142,16 +140,19 @@ enum ImageIngressPreflight {
             }
         }
 
-        mutating func scanOversized() throws {
+        mutating func scanOversized(count: Int) throws -> ImageIngressPreflight.InboundClass {
             let prefixLimit = max(
                 ImageIngressPreflight.imageTypePrefixLimit,
-                ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0
+                ImageIngressPreflight.paneTypePrefixes.map { $0.utf8.count }.max() ?? 0,
+                ImageIngressPreflight.structuredChatPrefix.count
             )
+            skipDocumentBOM()
             whitespace()
             try take(0x7b) // {
             whitespace()
             guard peek != 0x7d else { throw WireFrameError.malformedJSON }
             var foundType = false
+            var matched: ImageIngressPreflight.InboundClass = .other
             while true {
                 let key = try string(limit: Self.typeKey.count)
                 whitespace()
@@ -160,11 +161,17 @@ enum ImageIngressPreflight {
                 if key.prefixIsASCII, key.length == Self.typeKey.count, key.prefix == Self.typeKey {
                     guard !foundType else { throw WireFrameError.malformedJSON }
                     foundType = true
-                    let type = try string(limit: prefixLimit)
+                    let type = try string(limit: prefixLimit, readingInboundType: true)
                     if type.prefixIsASCII {
                         let text = String(decoding: type.prefix, as: UTF8.self)
                         if ImageIngressPreflight.isImageType(text) {
                             throw WireFrameError.oversize
+                        }
+                        if ImageIngressPreflight.isStructuredChatType(text) {
+                            guard count <= StructuredChatFrame.frameBytes else {
+                                throw WireFrameError.invalid("structured_chat")
+                            }
+                            matched = .structuredChat
                         }
                         if ImageIngressPreflight.isPaneType(text) {
                             throw WireFrameError.invalid("pane_oversize")
@@ -178,7 +185,7 @@ enum ImageIngressPreflight {
                     advance()
                     whitespace()
                     guard foundType, index == bytes.endIndex else { throw WireFrameError.malformedJSON }
-                    return
+                    return matched
                 }
                 try take(0x2c) // ,
                 whitespace()
@@ -186,46 +193,39 @@ enum ImageIngressPreflight {
         }
 
         mutating func scanSmallInbound() throws -> ImageIngressPreflight.InboundClass {
+            skipDocumentBOM()
             whitespace()
             guard peek == 0x7b else { return .other }
             advance()
             whitespace()
             if peek == 0x7d { return .other }
             var foundType = false
-            var matchedImageType: String?
+            var matched: ImageIngressPreflight.InboundClass = .other
+            var duplicateType = false
             while true {
                 let key = try string(limit: Self.typeKey.count)
                 whitespace()
                 try take(0x3a) // :
                 whitespace()
                 if key.prefixIsASCII, key.length == Self.typeKey.count, key.prefix == Self.typeKey {
-                    guard !foundType else {
-                        // Duplicate top-level type: if either was an image type, fail closed.
-                        if matchedImageType != nil {
-                            sawImageType = true
-                            throw WireFrameError.malformedJSON
-                        }
-                        let duplicate = try string(limit: ImageIngressPreflight.maxTypeCaptureBytes)
-                        if duplicate.prefixIsASCII,
-                           ImageIngressPreflight.isImageType(String(decoding: duplicate.prefix, as: UTF8.self)) {
-                            sawImageType = true
-                            throw WireFrameError.malformedJSON
-                        }
-                        return .other
-                    }
+                    duplicateType = foundType
                     foundType = true
                     if peek == 0x22 {
-                        let type = try string(limit: ImageIngressPreflight.maxTypeCaptureBytes)
+                        let type = try string(limit: ImageIngressPreflight.maxTypeCaptureBytes, readingInboundType: true)
                         if type.prefixIsASCII {
                             let text = String(decoding: type.prefix, as: UTF8.self)
                             if ImageIngressPreflight.isImageType(text) {
                                 sawImageType = true
-                                matchedImageType = text
+                                matched = .image(type: text)
+                            } else if ImageIngressPreflight.isStructuredChatType(text) {
+                                sawStructuredChatType = true
+                                matched = .structuredChat
                             }
                         }
                     } else {
                         try skipValue()
                     }
+                    if duplicateType, matched != .other { throw WireFrameError.malformedJSON }
                 } else {
                     try skipValue()
                 }
@@ -233,12 +233,8 @@ enum ImageIngressPreflight {
                 if peek == 0x7d {
                     advance()
                     whitespace()
-                    guard index == bytes.endIndex else {
-                        if matchedImageType != nil { throw WireFrameError.malformedJSON }
-                        return .other
-                    }
-                    if let matchedImageType { return .image(type: matchedImageType) }
-                    return .other
+                    guard index == bytes.endIndex else { throw WireFrameError.malformedJSON }
+                    return matched
                 }
                 try take(0x2c) // ,
                 whitespace()
@@ -323,11 +319,17 @@ enum ImageIngressPreflight {
             advance()
         }
 
+        /// Classify even when an envelope starts with a BOM. The strict JSON codec rejects
+        /// that envelope while preserving a BOM inside content.
+        private mutating func skipDocumentBOM() {
+            if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { index = bytes.index(index, offsetBy: 3) }
+        }
+
         private mutating func whitespace() {
             while let byte = peek, byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d { advance() }
         }
 
-        private mutating func string(limit: Int) throws -> ShortString {
+        private mutating func string(limit: Int, readingInboundType: Bool = false) throws -> ShortString {
             try take(0x22) // "
             var result = ShortString()
             result.prefix.reserveCapacity(limit)
@@ -361,6 +363,10 @@ enum ImageIngressPreflight {
                     else { result.prefixIsASCII = false }
                 }
                 result.length += 1
+                if readingInboundType, result.length == ImageIngressPreflight.structuredChatPrefix.count,
+                   result.prefix == ImageIngressPreflight.structuredChatPrefix {
+                    sawStructuredChatType = true
+                }
             }
             throw WireFrameError.malformedJSON
         }

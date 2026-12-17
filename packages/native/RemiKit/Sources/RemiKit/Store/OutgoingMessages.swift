@@ -50,6 +50,20 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
         case accepted
         case refused
         case uncertain
+        case structuredPending
+        case structured(StructuredChatOutcome)
+
+        var isAccepted: Bool {
+            if case .structured(.accepted) = self { return true }
+            return self == .accepted
+        }
+
+        var isStructured: Bool {
+            switch self {
+            case .structuredPending, .structured: true
+            default: false
+            }
+        }
     }
 
     public let id: String
@@ -86,9 +100,9 @@ public struct OutgoingMessages: Sendable, Equatable {
 
     @discardableResult
     public mutating func add(id: String, content: String, origin: OutgoingOrigin, groupID: OutgoingGroupID? = nil,
-                             awaitsAcceptance: Bool = false, arrivalAtSend: Int = 0, now: Date = Date()) -> Bool {
+                             awaitsAcceptance: Bool = false, structured: Bool = false, arrivalAtSend: Int = 0, now: Date = Date()) -> Bool {
         guard items.count < Self.limit, !items.contains(where: { $0.id == id }) else { return false }
-        items.append(OutgoingMessage(id: id, content: content, delivery: .sending, createdAt: now, origin: origin,
+        items.append(OutgoingMessage(id: id, content: content, delivery: structured ? .structuredPending : .sending, createdAt: now, origin: origin,
                                      groupID: groupID, awaitsAcceptance: awaitsAcceptance, arrivalAtSend: arrivalAtSend))
         return true
     }
@@ -104,7 +118,8 @@ public struct OutgoingMessages: Sendable, Equatable {
 
     public mutating func markUncertain(id: String, origin: OutgoingOrigin) {
         guard let index = index(id: id, origin: origin),
-              items[index].delivery != .refused, items[index].delivery != .accepted else { return }
+              !items[index].delivery.isStructured, items[index].delivery != .refused,
+              items[index].delivery != .accepted else { return }
         items[index].delivery = .uncertain
     }
 
@@ -117,7 +132,7 @@ public struct OutgoingMessages: Sendable, Equatable {
         // Session-only errors may belong to another concurrent operation. They cannot
         // change any message outcome; the app still surfaces the ordinary session error.
         guard case .string(let id)? = error.details?["messageId"] else { return }
-        guard let index = index(id: id, origin: origin) else { return }
+        guard let index = index(id: id, origin: origin), !items[index].delivery.isStructured else { return }
         let partial = error.details?["inputMayBePartial"]
         let noPartial = partial == nil || partial == .bool(false)
         let refusesBeforeInput = ["PROMPT_WAITING", "SESSION_NOT_FOUND", "STALE_BINDING"].contains(error.code)
@@ -139,9 +154,14 @@ public struct OutgoingMessages: Sendable, Equatable {
     public mutating func receive(_ result: UserInputResultMessage, sessionID: String, origin: OutgoingOrigin) -> Bool {
         guard result.sessionId == sessionID, result.outcome == UserInputResultMessage.accepted,
               let index = index(id: result.messageId, origin: origin),
-              items[index].delivery != .refused else { return false }
+              !items[index].delivery.isStructured, items[index].delivery != .refused else { return false }
         items[index].delivery = .accepted
         return true
+    }
+
+    mutating func settleStructured(id: String, origin: OutgoingOrigin, outcome: StructuredChatOutcome) {
+        guard let index = index(id: id, origin: origin), items[index].delivery == .structuredPending else { return }
+        items[index].delivery = .structured(outcome)
     }
 
     /// Drops accepted messages the caller decided the transcript shows. Display reconciliation only:
@@ -162,11 +182,11 @@ public struct OutgoingMessages: Sendable, Equatable {
     }
 
     /// The oldest accepted message's creation time, for eviction when a bound would refuse a send.
-    var oldestAcceptedAt: Date? { items.filter { $0.delivery == .accepted }.map(\.createdAt).min() }
+    var oldestAcceptedAt: Date? { items.filter { $0.delivery.isAccepted }.map(\.createdAt).min() }
 
     mutating func evictOldestAccepted() {
         guard let oldest = oldestAcceptedAt,
-              let index = items.firstIndex(where: { $0.delivery == .accepted && $0.createdAt == oldest }) else { return }
+              let index = items.firstIndex(where: { $0.delivery.isAccepted && $0.createdAt == oldest }) else { return }
         items.remove(at: index)
     }
 

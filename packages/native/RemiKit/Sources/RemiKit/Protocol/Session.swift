@@ -62,7 +62,7 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         acceptsTypedChat ?? Self.legacyHarnessHasChatWriter(harness)
     }
 
-    /// Native Send uses user_input. Codex requires structured chat even when a writer is advertised.
+    /// Compatibility check for legacy typed chat. Codex readiness requires a verified structured attachment.
     public static func supportsNativeChat(harness: String?, hasWriter: Bool = true) -> Bool {
         hasWriter && harness?.lowercased() != "codex"
     }

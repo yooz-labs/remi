@@ -192,9 +192,10 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let resumeError: String?
     /// The session's profile as its machine evidences it (#1788); nil hides all profile UI.
     public let profileBadge: RemiSessionProfileBadge?
-    /// Whether the session takes chat from the app (#1881 P2; `DiscoverableSession.acceptsChat`).
-    /// False keeps a live session read-only: no composer, and a notice to reply in the terminal.
+    /// Whether the native store can send chat for this session on its current route.
     public let acceptsTypedChat: Bool
+    public let structuredChat: StructuredChatComposerState?
+    public let structuredChatTransportID: UUID?
     /// The session as a delegated worker (M2): badge and Take over control; nil otherwise.
     public let subagent: RemiSubagentPresentation?
     /// A worker of this session needs a look (M2); nil when none does.
@@ -203,11 +204,13 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     /// A live session whose composer is on: the Board's composer keys and focus order.
     public var hasComposer: Bool { isLive && acceptsTypedChat }
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, structuredChat: StructuredChatComposerState? = nil, structuredChatTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
         self.subagent = subagent
         self.subagentAttention = subagentAttention
         self.acceptsTypedChat = acceptsTypedChat
+        self.structuredChat = structuredChat
+        self.structuredChatTransportID = structuredChatTransportID
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID
@@ -325,11 +328,32 @@ public struct RemiMachineSummary: Identifiable, Sendable, Equatable {
     }
 }
 
-/// A local delivery outcome. Only `accepted` proves harness acceptance (#1818), and it is never
-/// shown: an accepted message leaves the pending list because the transcript shows it. Every
-/// other state is the best the app knows, and none of them proves acceptance (#1710).
+/// A local delivery outcome backed by the harness-specific receipt when available.
 public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
     case sending, handedOff, awaitingAgent, accepted, refused, uncertain
+    case codexPending
+    case codexAccepted(StructuredChatMethod)
+    case codexRefused(StructuredChatRefusal)
+    case codexUncertain(StructuredChatUncertainty)
+
+    public static var allCases: [Self] {
+        [.sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain, .codexPending,
+         .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown)]
+    }
+
+    var confirmsAcceptance: Bool {
+        switch self {
+        case .accepted, .codexAccepted: true
+        default: false
+        }
+    }
+
+    var isStructured: Bool {
+        switch self {
+        case .codexPending, .codexAccepted, .codexRefused, .codexUncertain: true
+        default: false
+        }
+    }
     public static let retentionNotice = "Available while Remi is running; copy before closing."
 
     public init(delivery: OutgoingMessage.Delivery, awaitsAcceptance: Bool = false) {
@@ -342,6 +366,10 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .accepted: .accepted
         case .refused: .refused
         case .uncertain: .uncertain
+        case .structuredPending: .codexPending
+        case .structured(.accepted(let method, _)): .codexAccepted(method)
+        case .structured(.refused(let code)): .codexRefused(code)
+        case .structured(.uncertain(let code)): .codexUncertain(code)
         }
     }
 
@@ -357,6 +385,10 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .accepted: "Accepted by agent"
         case .refused: "Message refused"
         case .uncertain: "Delivery uncertain"
+        case .codexPending: "Submitting to Codex"
+        case .codexAccepted(let method): "Codex accepted (\(method.rawValue))"
+        case .codexRefused: "Codex message refused"
+        case .codexUncertain: "Codex delivery uncertain"
         }
     }
 
@@ -368,6 +400,16 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .accepted: "Claude confirmed it took this message."
         case .refused: "The daemon refused this input. Inspect the terminal or waiting prompt before sending again."
         case .uncertain: "Some or all input may have arrived. Inspect the terminal and conversation before sending again."
+        case .codexPending: "Waiting for a Codex submission result."
+        case .codexAccepted: "Codex acknowledged the submission. The turn may still be running."
+        case .codexRefused(let code):
+            switch code {
+            case .promptUp: "Answer the waiting prompt before sending a new message."
+            case .bindingChanged: "The Codex thread changed before submission."
+            case .busy: "Codex was busy with another submission."
+            default: "No turn was submitted (\(code.rawValue))."
+            }
+        case .codexUncertain: "This message may have reached Codex. Check the conversation before sending new input."
         }
     }
 }

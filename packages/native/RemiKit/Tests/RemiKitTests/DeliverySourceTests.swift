@@ -116,7 +116,7 @@ struct DeliverySourceTests {
         }
     }
 
-    @Test(arguments: ["refuse", "allow", "partial", "codex-capable", "codex-legacy", "codex-hello"])
+    @Test(arguments: ["refuse", "allow", "partial", "acp-allow", "codex-terminal", "codex-legacy", "codex-hello"])
     func actualSourceInputFollowsNativeChatPolicy(_ mode: String) async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/delivery-source-fixture.ts")
@@ -147,6 +147,9 @@ struct DeliverySourceTests {
             if mode.hasPrefix("codex-") {
                 try await checkCodexRefusal(mode: mode, port: port, session: session, identity: identity,
                     ready: ready, directory: own, peer: peer)
+            } else if mode == "acp-allow" {
+                let key = try #require(ready["publicKey"] as? String)
+                try await checkSignedACP(port: port, sessionID: session, identity: identity, key: key, peer: peer)
             } else {
                 try await exerciseStore(mode: mode, port: port, session: session, identity: identity, log: log, peer: peer)
             }
@@ -160,7 +163,7 @@ struct DeliverySourceTests {
     @MainActor
     private func checkCodexRefusal(mode: String, port: Int, session: String, identity: ClientIdentity,
                                    ready: [String: Any], directory: URL, peer: OwnedFixtureProcess) async throws {
-        let secure = mode == "codex-capable"
+        let secure = mode == "codex-terminal"
         let publicKey = try #require(ready["publicKey"] as? String)
         let store = MachineStore(endpoints: [], identity: identity, clientVersion: "owned-codex-delivery",
             clientId: UUID().uuidString)
@@ -207,6 +210,28 @@ struct DeliverySourceTests {
         #expect(stats["inputs"] as? Int == 0)
         #expect(stats["outputBytes"] as? Int == 0)
         print("C0-NATIVE direct \(mode): signed route, Terminal \(panes.terminal.isAvailable), \(stats["inputs"] ?? "?") legacy inputs")
+    }
+
+    @MainActor
+    private func checkSignedACP(port: Int, sessionID: String, identity: ClientIdentity, key: String,
+                                peer: OwnedFixtureProcess) async throws {
+        let route = MachineEndpoint(host: "127.0.0.1", port: port, expectedPublicKey: key)
+        let store = MachineStore(endpoints: [route], identity: identity, clientVersion: "owned-acp", clientId: UUID().uuidString)
+        store.start()
+        defer { store.stop() }
+        try await until("signed Direct agy ACP") {
+            guard let machine = store.machines.first, let row = machine.activeSessions.first else { return false }
+            return row.harness == "agy" && store.nativeChatAvailable(machineID: machine.id, session: row)
+        }
+        let machine = try #require(store.machines.first)
+        #expect(await store.sendChat(machineID: machine.id, sessionId: sessionID, content: "owned ACP input"))
+        try await until("ACP writer's acceptance") { store.outgoingMessages(machineID: machine.id, sessionID: sessionID).last?.delivery == .accepted }
+        try await peer.writeLine("stats")
+        let stats = try await peer.readJSONObject()
+        #expect(stats["inputs"] as? Int == 1)
+        #expect(stats["prompts"] as? Int == 1)
+        #expect(stats["outputBytes"] as? Int == 0)
+        print("Signed Direct agy ACP: one legacy input, one ACP prompt, zero PTY bytes")
     }
 
     @MainActor

@@ -706,9 +706,8 @@ public struct RemiPaneAvailability: Sendable, Equatable {
         return terminalMenuReason ?? reason
     }
 
-    /// A session with no terminal at its host: today an `agy` ACP launch, the only harness that
-    /// takes typed chat without a PTY (agy PTY reports `acceptsTypedChat` false). Accurate on a
-    /// direct route only: the relay rewrites `acceptsTypedChat` to false for agy ACP as well.
+    /// On Direct, the agy writer flag identifies an ACP launch with no terminal. Relay masks
+    /// that flag for all agy sessions. Codex structured chat is independent of its terminal.
     public static func isHeadlessSession(harness: String, acceptsTypedChat: Bool) -> Bool {
         harness == "agy" && acceptsTypedChat
     }

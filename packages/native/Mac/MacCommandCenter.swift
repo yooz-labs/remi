@@ -23,6 +23,8 @@ struct MacCommandCenter: View {
     let onOpen: (RemiSessionSummary) -> Void
     let onSend: (RemiSessionSummary, String) async -> Bool
     /// Take over or hand back a delegated worker's tile (M2); nil shows no control.
+    var onPrepareStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    var onReconnectStructuredChat: ((RemiSessionSummary) -> Void)? = nil
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
     @AppStorage("remi.mac.board") private var boardStorage = ""
@@ -410,7 +412,9 @@ struct MacCommandCenter: View {
             },
             extras: RemiBoardTileExtras(
                 placement: placement,
-                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } }
+                onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
+                onPrepareStructuredChat: onPrepareStructuredChat.map { prepare in { prepare(session) } },
+                onReconnectStructuredChat: onReconnectStructuredChat.map { reconnect in { reconnect(session) } }
             )
         )
     }

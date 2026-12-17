@@ -130,6 +130,7 @@ private struct TranscriptMessage: View {
     }
 
     private var showsFullText: Bool { isExpanded || forceExpanded || !collapse.isCollapsible }
+    private var showUnconfirmedSurface: Bool { pending.map { !$0.confirmsAcceptance } ?? false }
 
     var body: some View {
         VStack(alignment: role == .user ? .trailing : .leading, spacing: RemiTheme.Spacing.xs) {
@@ -154,14 +155,14 @@ private struct TranscriptMessage: View {
                     if role == .user {
                         RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
                             .stroke(
-                                RemiTheme.Color.attention.opacity(pending == nil ? 0.28 : 0.7),
-                                style: StrokeStyle(lineWidth: 1, dash: pending == nil ? [] : [4, 3])
+                                RemiTheme.Color.attention.opacity(showUnconfirmedSurface ? 0.7 : 0.28),
+                                style: StrokeStyle(lineWidth: 1, dash: showUnconfirmedSurface ? [4, 3] : [])
                             )
                             .allowsHitTesting(false)
                     }
                 }
                 .background {
-                    if pending != nil {
+                    if showUnconfirmedSurface {
                         HatchPattern()
                             .stroke(RemiTheme.Color.attention.opacity(0.18), lineWidth: 1)
                             .clipShape(.rect(cornerRadius: RemiTheme.Radius.control))
