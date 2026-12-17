@@ -253,7 +253,7 @@ public struct RemiBoardTile<Question: View>: View {
                 rowSummary
             }
             if size.showsComposer {
-                if session.isLive, !session.acceptsTypedChat { readOnlyNotice } else { quickComposer }
+                if session.isLive, !session.hasComposer { readOnlyNotice } else { quickComposer }
             }
         }
         .padding(RemiTheme.Spacing.s)
@@ -487,10 +487,10 @@ public struct RemiBoardTile<Question: View>: View {
         }
     }
 
-    /// In place of the composer for a live session without a chat writer (#1881 P2): no text
+    /// In place of the composer for a live session without native chat delivery: no text
     /// field, so focus never lands on a disabled one.
     private var readOnlyNotice: some View {
-        Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: "terminal")
+        Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
             .font(RemiTheme.Typography.metadata)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -385,6 +385,7 @@ struct MacSessionDetail: View {
         .remiSessionInteractionBar(
             draft: $draft,
             state: interactionState,
+            terminalAvailable: panes.availability.terminal.isAvailable,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
             imageAttachment: imageAttachmentActions,
@@ -577,7 +578,7 @@ struct MacSessionDetail: View {
             sessionIsLive: session.isLive,
             selectedViewID: selectedViewID,
             hasWaitingQuestions: !questions.isEmpty,
-            acceptsTypedChat: session.acceptsTypedChat,
+            acceptsTypedChat: session.hasComposer,
             harness: session.harness
         )
     }

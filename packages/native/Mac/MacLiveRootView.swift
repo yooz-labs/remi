@@ -1237,13 +1237,14 @@ struct MacLiveRootView: View {
     private func sessionSummaries(for machine: MachineState) -> [RemiSessionSummary] {
         machine.sessions.filter { $0.source == "daemon" || $0.canResume == true }.map { session in
             let questionCount = machine.questions.count { $0.sessionId == session.sessionId }
+            let harness = store.nativeChatHarness(machineID: machine.id, session: session)
             return RemiSessionSummary(
                 id: session.sessionId,
                 machineID: machine.id,
                 machineIdentityID: session.machineId ?? machine.machineDescriptor?.id,
                 machineName: machine.displayName,
                 name: session.name ?? URL(fileURLWithPath: session.projectPath).lastPathComponent,
-                harness: session.harness ?? "claude",
+                harness: harness ?? "claude",
                 project: URL(fileURLWithPath: session.projectPath).lastPathComponent,
                 projectPath: session.projectPath,
                 lastActivity: session.lastActivity,
@@ -1269,7 +1270,7 @@ struct MacLiveRootView: View {
                 )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
-                    acceptsTypedChat: session.acceptsChat,
+                    acceptsTypedChat: DiscoverableSession.supportsNativeChat(harness: harness, hasWriter: session.acceptsChat),
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )
