@@ -26,9 +26,9 @@ import {
 import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
 import {
   chatSubmissionLabel,
-  localChatSubmitRefusalReason,
   projectCodexComposerReadiness,
 } from '@/lib/structured-chat';
+import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
 import {
   acpPendingFields,
   applyAcpResult,
@@ -143,7 +143,6 @@ import {
   hubSupport,
   isHarnessId,
   isValidMessage,
-  validChatSubmitText,
 } from '@remi/shared';
 import type {
   ProtocolMessage,
@@ -307,10 +306,7 @@ function App() {
   const [recentDirectories, setRecentDirectories] = useState<readonly RecentDirectory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
-  const [sendRefusal, setSendRefusal] = useState<{
-    readonly sessionId: UUID;
-    readonly message: string;
-  } | null>(null);
+  const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [usageRevision, setUsageRevision] = useState(0);
   const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
@@ -3022,6 +3018,7 @@ function App() {
           setSendRefusal({
             sessionId: activeSessionId,
             message: 'Cannot send: not connected to daemon.',
+            kind: 'route',
           });
           return false;
         }
@@ -3039,32 +3036,28 @@ function App() {
       }
 
       if (selected?.harness === 'codex') {
-        const reply = replyContextsRef.current.get(activeSessionId);
-        const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
-        if (!validChatSubmitText(wireContent)) {
-          setSendRefusal({
-            sessionId: activeSessionId,
-            message: localChatSubmitRefusalReason(wireContent, Boolean(reply)),
-          });
-          return false;
-        }
         const messageId = generateId();
-        const handoff = submitStructuredChat(connId, selected, wireContent, messageId);
-        if (!handoff.started) {
-          setSendRefusal({ sessionId: activeSessionId, message: handoff.reason });
+        const send = beginCodexComposerSend(
+          {
+            sessionId: activeSessionId,
+            connectionId: connId,
+            id: messageId,
+            timestamp: new Date().toISOString(),
+          },
+          content,
+          replyContextsRef.current.get(activeSessionId),
+          (wireContent, id) => submitStructuredChat(connId, selected, wireContent, id),
+        );
+        if (!send.started) {
+          setSendRefusal(send.refusal);
           return false;
         }
         setSendRefusal(null);
-        setMessages((prev) => [...prev, {
-          id: messageId, sessionId: activeSessionId, connectionId: connId, sender: 'user',
-          content: wireContent, timestamp: new Date().toISOString(), state: 'sending',
-          isEditing: false, source: 'optimistic',
-          chatSubmission: { outcome: 'pending', label: 'Sending to Codex…' },
-        }]);
-        if (reply) setReplyContexts((prev) => {
+        setMessages((prev) => [...prev, send.optimisticMessage]);
+        if (send.clearReply) setReplyContexts((prev) => {
           const next = new Map(prev); next.delete(activeSessionId); return next;
         });
-        void handoff.result.then((outcome) => {
+        void send.result.then((outcome) => {
           setMessages((prev) => prev.map((message) => message.id === messageId ? {
             ...message,
             state: outcome.outcome === 'accepted' ? 'delivered' : 'failed',
@@ -3836,7 +3829,7 @@ function App() {
   useEffect(() => {
     if (activeCodexStatus === 'ready') {
       setSendRefusal((prev) =>
-        prev?.sessionId === activeSessionId && !prev.message.includes('16 KiB') && !prev.message.includes('NUL')
+        prev?.sessionId === activeSessionId && prev.kind === 'route'
           ? null
           : prev,
       );
@@ -3863,7 +3856,6 @@ function App() {
         }
         requestSessionList(activeSession.connectionId, true);
       }}
-      terminalAvailable={false}
       chatUnavailable={chatUnavailableReason(activeSession, activeConnection)}
       onReconnectChat={activeConnection && chatReconnectAvailable(activeSession, activeConnection)
         ? () => reconnectChatConnection(activeConnection.connectionId) : undefined}

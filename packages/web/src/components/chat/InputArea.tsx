@@ -4,6 +4,7 @@
  * Chat input with expanding textarea, send button, and quick actions.
  */
 
+import { composerDraftAfterSend } from '@/lib/codex-composer-send';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -184,24 +185,24 @@ export function InputArea({
 
       // Set flag to block onChange only while clearing an accepted handoff
       sendingRef.current = true;
-      const accepted = onSend(trimmed) !== false;
-      if (!accepted) {
+      const next = composerDraftAfterSend(value, onSend(trimmed));
+      if (!next.accepted) {
         sendingRef.current = false;
         return;
       }
 
       hapticImpact('light');
-      setValue('');
+      setValue(next.draft);
 
       // Reset textarea height
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
       }
 
-      // Reset flag after the current event tick so immediate follow-up typing is not dropped
+      // Let the keyboard's trailing Enter input event pass before accepting changes again.
       setTimeout(() => {
         sendingRef.current = false;
-      }, 0);
+      }, 50);
     }
   };
 
@@ -217,13 +218,13 @@ export function InputArea({
       return;
     }
 
-    const accepted = onSend(trimmed) !== false;
-    if (!accepted) {
+    const next = composerDraftAfterSend(value, onSend(trimmed));
+    if (!next.accepted) {
       return;
     }
 
     hapticImpact('light');
-    setValue('');
+    setValue(next.draft);
 
     // Reset height
     if (textareaRef.current) {

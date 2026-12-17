@@ -14,10 +14,9 @@ import {
   type CodexComposerConnection,
   type CodexComposerReadiness,
   type CodexComposerSession,
-  type CodexReadinessOptions,
   projectCodexComposerReadiness,
 } from '@/lib/structured-chat';
-import type { ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
+import type { UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -40,95 +39,38 @@ export const AGY_RELAY_CHAT_UNAVAILABLE =
 /** Default time before an unbound Codex thread wait surfaces host guidance. */
 export const DEFAULT_CODEX_THREAD_STALL_MS = 10_000;
 
-export type ComposerAvailabilityConnection = Partial<ConnectionState> &
-  Pick<ConnectionState, 'structuredChatEnabled' | 'structuredChatSessions'>;
-
-function hasFullCodexRouteState(
-  connection: ConnectionState | ComposerAvailabilityConnection,
-): connection is CodexComposerConnection {
-  return connection.status !== undefined && connection.mode !== undefined;
-}
-
 /**
  * Why the composer is off for a session, or null when it is ready (#1881 P2).
  *
- * The daemon's `acceptsTypedChat` decides first: `false` means the session has no chat writer,
+ * The daemon's `acceptsTypedChat` controls legacy chat: `false` means the session has no writer,
  * so the composer says to reply in the terminal. Over the relay, every `agy` session is off
  * whatever the flag says, and the notice says so rather than pointing at a terminal a headless ACP
  * session does not have. For Codex, readiness comes from the shared `projectCodexComposerReadiness`
  * projection (connecting, waiting for thread, submitting, ready, needs reconnect, or unavailable).
  */
 export function chatUnavailableReason(
-  session: Pick<
-    UISession,
-    | 'id'
-    | 'connectionId'
-    | 'harness'
-    | 'harnessSessionId'
-    | 'acceptsTypedChat'
-    | 'attachState'
-    | 'connectionStatus'
-    | 'source'
-  >,
-  connection: ConnectionState | ComposerAvailabilityConnection | null | undefined,
-  options?: CodexReadinessOptions,
+  session: CodexComposerSession,
+  connection: CodexComposerConnection | null | undefined,
 ): string | null {
+  if (session.harness === 'codex') {
+    const readiness = projectCodexComposerReadiness(session, connection);
+    return readiness.status === 'ready' ? null : readiness.message;
+  }
   if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
-  const legacyWriter =
-    session.harness === undefined || session.harness === 'claude' || session.harness === 'codex';
+  const legacyWriter = session.harness === undefined || session.harness === 'claude';
   if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
     return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
-  }
-  if (session.harness === 'codex') {
-    if (!connection) {
-      const readiness = projectCodexComposerReadiness(session as CodexComposerSession, null, options);
-      return readiness.status === 'ready' ? null : readiness.message;
-    }
-    if (hasFullCodexRouteState(connection)) {
-      const readiness = projectCodexComposerReadiness(
-        session as CodexComposerSession,
-        connection,
-        options,
-      );
-      return readiness.status === 'ready' ? null : readiness.message;
-    }
-    if (!connection.structuredChatEnabled && !connection.structuredChatSessions?.includes(session.id)) {
-      return connection.structuredChatNeedsReconnect === true
-        ? 'Delivery unknown. Check the session, then reconnect before sending again.'
-        : 'Codex chat is waiting for the connection or submission. After an unknown delivery, check the session and reconnect.';
-    }
-    return null;
   }
   return null;
 }
 
-/**
- * Whether the composer offers Reconnect (#1881 P2): only an active Codex session with a chat
- * writer whose current socket generation is blocked after an unknown delivery (`needs_reconnect`).
- * Read-only, startup, waiting, in-flight, and wrong-child/binding states never offer Reconnect.
- */
+/** Only an uncertain delivery on the currently attached Codex route offers Reconnect. */
 export function chatReconnectAvailable(
-  session: Pick<
-    UISession,
-    | 'id'
-    | 'connectionId'
-    | 'harness'
-    | 'harnessSessionId'
-    | 'acceptsTypedChat'
-    | 'attachState'
-    | 'connectionStatus'
-    | 'source'
-  >,
-  connection: ConnectionState | ComposerAvailabilityConnection | null | undefined,
+  session: CodexComposerSession,
+  connection: CodexComposerConnection | null | undefined,
 ): boolean {
-  if (session.harness !== 'codex' || session.acceptsTypedChat === false || !connection) return false;
-  if (hasFullCodexRouteState(connection)) {
-    return (
-      projectCodexComposerReadiness(session as CodexComposerSession, connection).status ===
-      'needs_reconnect'
-    );
-  }
-  return connection.structuredChatNeedsReconnect === true;
+  return session.harness === 'codex' &&
+    projectCodexComposerReadiness(session, connection).status === 'needs_reconnect';
 }
 
 interface ChatViewProps {
@@ -147,8 +89,6 @@ interface ChatViewProps {
   readonly onDismissSendRefusal?: (() => void) | undefined;
   readonly onDraftChange?: (() => void) | undefined;
   readonly onRefreshSession?: (() => void) | undefined;
-  readonly terminalAvailable?: boolean | undefined;
-  readonly onOpenTerminal?: (() => void) | undefined;
   readonly codexThreadStallMs?: number | undefined;
   readonly chatUnavailable?: string | null;
   readonly onReconnectChat?: (() => void) | undefined;
@@ -213,8 +153,6 @@ export function ChatView({
   onDismissSendRefusal,
   onDraftChange,
   onRefreshSession,
-  terminalAvailable = false,
-  onOpenTerminal,
   codexThreadStallMs = DEFAULT_CODEX_THREAD_STALL_MS,
   chatUnavailable,
   onReconnectChat,
@@ -285,37 +223,6 @@ export function ChatView({
   }, [onBack]);
   const swipeBackHandlers = useEdgeSwipeBack(handleEdgeSwipeBack);
 
-  const [threadWaitStalled, setThreadWaitStalled] = useState(false);
-  const waitingForThread = codexReadiness?.status === 'waiting_for_thread';
-  useEffect(() => {
-    setThreadWaitStalled(false);
-    if (!waitingForThread) return;
-    const timer = setTimeout(() => setThreadWaitStalled(true), codexThreadStallMs);
-    return () => clearTimeout(timer);
-  }, [waitingForThread, session.id, session.connectionId, codexThreadStallMs]);
-
-  const codexStatusMessage = codexReadiness
-    ? codexReadiness.status === 'ready'
-      ? null
-      : codexReadiness.status === 'waiting_for_thread'
-        ? threadWaitStalled
-          ? codexReadiness.stalledMessage
-          : codexReadiness.message
-        : codexReadiness.message
-    : (chatUnavailable ?? null);
-  const showReconnectButton = codexReadiness
-    ? codexReadiness.status === 'needs_reconnect' && Boolean(onReconnectChat)
-    : Boolean(chatUnavailable && onReconnectChat);
-  const showTerminalAction =
-    codexReadiness?.status === 'waiting_for_thread' &&
-    threadWaitStalled &&
-    terminalAvailable &&
-    Boolean(onOpenTerminal);
-  const showRefreshAction =
-    codexReadiness?.status === 'waiting_for_thread' &&
-    threadWaitStalled &&
-    !showTerminalAction &&
-    Boolean(onRefreshSession);
   const composerUnavailable = codexReadiness
     ? codexReadiness.status !== 'ready'
     : Boolean(chatUnavailable);
@@ -407,42 +314,14 @@ export function ChatView({
           real daemon session), so there is no input to route (#499 phase 3). */}
       {!session.isSubagent && (
         <>
-          {codexStatusMessage && (
-            <div
-              role="status"
-              data-codex-status={codexReadiness?.status ?? 'unavailable'}
-              className="flex items-center gap-3 px-4 py-2 text-xs text-[var(--color-text-muted)]"
-            >
-              <p className="flex-1">{codexStatusMessage}</p>
-              {showTerminalAction && onOpenTerminal && (
-                <button
-                  type="button"
-                  onClick={onOpenTerminal}
-                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
-                >
-                  Open Terminal
-                </button>
-              )}
-              {showRefreshAction && onRefreshSession && (
-                <button
-                  type="button"
-                  onClick={onRefreshSession}
-                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
-                >
-                  Check session
-                </button>
-              )}
-              {showReconnectButton && onReconnectChat && (
-                <button
-                  type="button"
-                  onClick={onReconnectChat}
-                  className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
-                >
-                  Reconnect
-                </button>
-              )}
-            </div>
-          )}
+          <ComposerStatus
+            key={JSON.stringify([session.connectionId, session.id, codexReadiness?.status])}
+            readiness={codexReadiness}
+            chatUnavailable={chatUnavailable}
+            stallMs={codexThreadStallMs}
+            onRefreshSession={onRefreshSession}
+            onReconnectChat={onReconnectChat}
+          />
           {sendRefusal && (
             <div
               role="alert"
@@ -491,6 +370,72 @@ export function ChatView({
             placeholder={composerPlaceholder}
           />
         </>
+      )}
+    </div>
+  );
+}
+
+/** The caller keys the notice by session and status so each wait starts a fresh timer. */
+function ComposerStatus({
+  readiness,
+  chatUnavailable,
+  stallMs,
+  onRefreshSession,
+  onReconnectChat,
+}: {
+  readonly readiness: ChatViewProps['codexReadiness'];
+  readonly chatUnavailable: ChatViewProps['chatUnavailable'];
+  readonly stallMs: number;
+  readonly onRefreshSession: ChatViewProps['onRefreshSession'];
+  readonly onReconnectChat: ChatViewProps['onReconnectChat'];
+}) {
+  const stalledMessage =
+    readiness?.status === 'waiting_for_thread' || readiness?.status === 'connecting'
+      ? readiness.stalledMessage
+      : undefined;
+  const [stalled, setStalled] = useState(false);
+  useEffect(() => {
+    if (!stalledMessage) return;
+    const timer = setTimeout(() => setStalled(true), stallMs);
+    return () => clearTimeout(timer);
+  }, [stalledMessage, stallMs]);
+
+  const waitStalled = stalled && stalledMessage !== undefined;
+  const message = readiness
+    ? readiness.status === 'ready'
+      ? null
+      : waitStalled ? stalledMessage : readiness.message
+    : chatUnavailable;
+  if (!message) return null;
+
+  const showRefreshAction = waitStalled ||
+    (readiness?.status === 'unavailable' && readiness.canCheckSession === true);
+  const showReconnectButton = readiness ? readiness.status === 'needs_reconnect' : true;
+
+  return (
+    <div
+      role="status"
+      data-codex-status={readiness?.status ?? 'unavailable'}
+      className="flex items-center gap-3 px-4 py-2 text-xs text-[var(--color-text-muted)]"
+    >
+      <p className="flex-1">{message}</p>
+      {showRefreshAction && onRefreshSession && (
+        <button
+          type="button"
+          onClick={onRefreshSession}
+          className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+        >
+          Check session
+        </button>
+      )}
+      {showReconnectButton && onReconnectChat && (
+        <button
+          type="button"
+          onClick={onReconnectChat}
+          className="rounded-lg border border-[var(--color-border)] px-3 py-2 font-medium text-[var(--color-text)]"
+        >
+          Reconnect
+        </button>
       )}
     </div>
   );

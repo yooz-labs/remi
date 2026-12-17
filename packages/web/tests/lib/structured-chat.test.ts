@@ -277,7 +277,8 @@ test('beginSubmit validates formatted wire text and revalidates before consuming
   }
   expect(sent).toHaveLength(0);
 
-  // Pre-invocation context drop on revalidation refuses without consuming seq 1.
+  // A non-deterministic transport loses its context during pre-invocation revalidation.
+  // That refusal leaves seq 1 unconsumed.
   dropOnRevalidate = true;
   const droppedPreInvoke = controller.beginSubmit(sessionId, threadId, 'Should not consume seq 1');
   expect(droppedPreInvoke.started).toBe(false);
@@ -429,15 +430,6 @@ test('projectCodexComposerReadiness covers connecting, late binding, in-flight, 
   if (waiting.status === 'waiting_for_thread') {
     expect(waiting.stalledMessage).toContain('host terminal');
     expect(waiting.stalledMessage).not.toContain('Open Terminal');
-  }
-  const waitingWithTerminal = projectCodexComposerReadiness(
-    makeSession({ harnessSessionId: null }),
-    makeDirectConn({ harnessSessionId: null }),
-    { terminalAvailable: true },
-  );
-  expect(waitingWithTerminal.status).toBe('waiting_for_thread');
-  if (waitingWithTerminal.status === 'waiting_for_thread') {
-    expect(waitingWithTerminal.stalledMessage).toContain('Open Terminal');
   }
   expect(projectCodexComposerReadiness(makeSession(), makeDirectConn())).toEqual({
     status: 'ready',

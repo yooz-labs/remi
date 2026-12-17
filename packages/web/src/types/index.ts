@@ -115,8 +115,6 @@ export interface ConnectionState {
   readonly imageUploadSessionId?: UUID | null;
   /** True only while its exact direct socket/session context can start an upload. */
   readonly imageUploadEnabled: boolean;
-  readonly structuredChatEnabled?: boolean;
-  readonly structuredChatSessions?: readonly string[];
   readonly structuredChatNeedsReconnect?: boolean;
   /** In-flight structured chat submission target on this connection's controller, if any. */
   readonly structuredChatPending?: StructuredChatPendingTarget | null;

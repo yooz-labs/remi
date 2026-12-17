@@ -37,9 +37,10 @@ import {
   type CodexComposerSession,
   StructuredChatController,
   chatSubmissionLabel,
+  codexReadinessRefusal,
   projectCodexComposerReadiness,
 } from '@/lib/structured-chat';
-import { type ChatSubmitOutcome, STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
+import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
 import { currentNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
@@ -63,7 +64,7 @@ import { sendNewSessionRequest, sendSessionProfilesRequest } from '@/lib/profile
 import { WEB_CLIENT_CAPABILITIES, nextBoardAttachment } from '@/lib/subagent-board';
 export { parseConnectionId } from '@/lib/connection-id';
 import { createAuthResponse, fingerprint, fromBase64, importPublicKey, isEncrypted, isSmallOrderPublicKey, toBase64, verify } from '@remi/shared';
-import type { AnswerSelection, HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
+import type { AnswerSelection, ErrorMessage, HelloAckMessage, ProtocolMessage } from '@remi/shared/protocol.ts';
 import {
   createAnswer,
   createAuqAnswer,
@@ -147,6 +148,15 @@ export function clearRelaySessionState(
   clearConnectionCapabilities(mc);
   mc.relayChatSessions?.clear();
   mc.sessionAttachments?.clear();
+}
+
+export function relayResumeAfterError(
+  sessionId: string | undefined,
+  error: ErrorMessage,
+): string | undefined {
+  return error.code === 'SESSION_NOT_FOUND' && error.details?.sessionId === sessionId
+    ? undefined
+    : sessionId;
 }
 
 export function applyRelayHelloAck(mc: RelayHelloAckTarget, message: HelloAckMessage): void {
@@ -485,10 +495,6 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     imageUploadState: mc.imageUploadState,
     imageUploadSessionId: mc.imageUploadSessionId,
     imageUploadEnabled: mc.imageUploadController?.canUpload ?? false,
-    structuredChatEnabled: !!(mc.sessionId && mc.harnessSessionId &&
-      mc.structuredChatController?.canSubmit(mc.sessionId, mc.harnessSessionId)),
-    structuredChatSessions: [...mc.relayChatSessions ?? []].filter(([id, value]) =>
-      !!value.threadId && mc.structuredChatController?.canSubmit(id, value.threadId)).map(([id]) => id),
     structuredChatNeedsReconnect: mc.structuredChatController?.needsReconnect ?? false,
     structuredChatPending: mc.structuredChatController?.pendingTarget ?? null,
     structuredChatRelayResumingSessionId:
@@ -954,6 +960,14 @@ export function useConnectionManager(
         }
 
         mc.imageUploadController?.receiveInputReceipt(message);
+
+        if (mc.mode === 'relay' && message.type === 'error' && mc.relayResumeSessionId) {
+          const nextResume = relayResumeAfterError(mc.relayResumeSessionId, message);
+          if (nextResume !== mc.relayResumeSessionId) {
+            mc.relayResumeSessionId = nextResume;
+            syncState();
+          }
+        }
 
         if (message.type === 'session_update' && message.session.endedAt !== undefined) {
           mc.imageUploadController?.endSession(message.session.id);
@@ -1768,20 +1782,7 @@ export function useConnectionManager(
     const readiness = projectCodexComposerReadiness(session, liveConnection);
     if (readiness.status !== 'ready') {
       syncState();
-      const code: Extract<ChatSubmitOutcome, { readonly outcome: 'refused' }>['code'] =
-        readiness.status === 'submitting' || readiness.status === 'needs_reconnect'
-          ? 'busy'
-          : readiness.status === 'unavailable' && readiness.reason === 'binding_mismatch'
-            ? 'binding_changed'
-            : readiness.status === 'unavailable' &&
-                (readiness.reason === 'unsupported' || readiness.reason === 'read_only')
-              ? 'unsupported'
-              : 'unavailable';
-      return {
-        started: false,
-        outcome: { outcome: 'refused', code },
-        reason: readiness.message,
-      };
+      return codexReadinessRefusal(readiness);
     }
     const handoff = mc.structuredChatController.beginSubmit(
       session.id,

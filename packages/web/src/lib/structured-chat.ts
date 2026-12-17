@@ -53,7 +53,7 @@ export type CodexComposerUnavailableReason =
 
 /** Projected composer readiness for a Codex session on a concrete connection. */
 export type CodexComposerReadiness =
-  | { readonly status: 'connecting'; readonly message: string }
+  | { readonly status: 'connecting'; readonly message: string; readonly stalledMessage?: string }
   | {
       readonly status: 'waiting_for_thread';
       readonly message: string;
@@ -70,6 +70,7 @@ export type CodexComposerReadiness =
       readonly status: 'unavailable';
       readonly reason: CodexComposerUnavailableReason;
       readonly message: string;
+      readonly canCheckSession?: boolean;
     };
 
 export type CodexComposerSession = Pick<
@@ -102,10 +103,6 @@ export type CodexComposerConnection = Pick<
   | 'structuredChatRelayChildren'
 >;
 
-export interface CodexReadinessOptions {
-  readonly terminalAvailable?: boolean;
-}
-
 const unknown = (): ChatSubmitOutcome => ({ outcome: 'uncertain', code: 'delivery_unknown' });
 const same = (a: StructuredChatContext, b: StructuredChatContext | null) =>
   !!b && a.generation === b.generation && a.sessionId === b.sessionId && a.threadId === b.threadId;
@@ -113,8 +110,21 @@ const same = (a: StructuredChatContext, b: StructuredChatContext | null) =>
 function refusedHandoff(
   code: Extract<ChatSubmitOutcome, { readonly outcome: 'refused' }>['code'],
   reason = chatSubmissionLabel({ outcome: 'refused', code }),
-): ChatSubmitHandoff {
+): Extract<ChatSubmitHandoff, { started: false }> {
   return { started: false, outcome: { outcome: 'refused', code }, reason };
+}
+
+/** Keep send-time refusals consistent with the selected composer's projected route. */
+export function codexReadinessRefusal(
+  readiness: Exclude<CodexComposerReadiness, { status: 'ready' }>,
+): Extract<ChatSubmitHandoff, { started: false }> {
+  let code: Extract<ChatSubmitOutcome, { outcome: 'refused' }>['code'] = 'unavailable';
+  if (readiness.status === 'submitting' || readiness.status === 'needs_reconnect') code = 'busy';
+  if (readiness.status === 'unavailable') {
+    if (readiness.reason === 'binding_mismatch') code = 'binding_changed';
+    if (readiness.reason === 'unsupported' || readiness.reason === 'read_only') code = 'unsupported';
+  }
+  return refusedHandoff(code, readiness.message);
 }
 
 /** Local validation refusal copy for malformed or oversized formatted chat text. */
@@ -228,10 +238,7 @@ export class StructuredChatController {
     this.pending = { request, context: { ...context }, resolve: resolveOutcome, timer };
     // Once send is invoked, a thrown/false transport result cannot establish non-delivery.
     try {
-      if (
-        !same(context, this.transport.context(sessionId, threadId)) ||
-        !this.transport.send(request)
-      ) {
+      if (!this.transport.send(request)) {
         this.finish(unknown());
       }
     } catch {
@@ -288,10 +295,7 @@ export class StructuredChatController {
   }
 }
 
-function stalledWaitGuidance(mode: 'direct' | 'relay', terminalAvailable: boolean): string {
-  if (terminalAvailable) {
-    return 'Still waiting for Codex thread. Open Terminal to check Codex or dismiss any startup prompt.';
-  }
+function stalledWaitGuidance(mode: 'direct' | 'relay'): string {
   if (mode === 'relay') {
     return 'Still waiting for Codex thread. Open the terminal on the host machine to check Codex or dismiss any startup prompt.';
   }
@@ -302,7 +306,6 @@ function projectThreadAndControllerState(
   session: CodexComposerSession,
   connection: CodexComposerConnection,
   routeThreadId: string | null,
-  options?: CodexReadinessOptions,
 ): CodexComposerReadiness {
   const sessionThreadId = session.harnessSessionId;
   const normalizedRouteThread = routeThreadId && routeThreadId.length > 0 ? routeThreadId : null;
@@ -317,7 +320,7 @@ function projectThreadAndControllerState(
     return {
       status: 'waiting_for_thread',
       message: 'Waiting for Codex thread…',
-      stalledMessage: stalledWaitGuidance(connection.mode, options?.terminalAvailable === true),
+      stalledMessage: stalledWaitGuidance(connection.mode),
     };
   }
   if (sessionThreadId !== undefined && sessionThreadId !== normalizedRouteThread) {
@@ -358,7 +361,6 @@ function projectThreadAndControllerState(
 export function projectCodexComposerReadiness(
   session: CodexComposerSession,
   connection: CodexComposerConnection | null | undefined,
-  options?: CodexReadinessOptions,
 ): CodexComposerReadiness {
   if (session.harness !== 'codex') {
     return {
@@ -415,12 +417,18 @@ export function projectCodexComposerReadiness(
     );
     if (!child) {
       if (connection.structuredChatRelayResumingSessionId === session.id) {
-        return { status: 'connecting', message: 'Connecting to Codex session…' };
+        return {
+          status: 'connecting',
+          message: 'Connecting to Codex session…',
+          stalledMessage:
+            'Still connecting to Codex. Open the terminal on the host machine to check whether the session is running.',
+        };
       }
       return {
         status: 'unavailable',
         reason: 'wrong_child',
         message: 'Not attached to this Codex session over the relay.',
+        canCheckSession: true,
       };
     }
     if (child.attachState === 'queued' || session.attachState === 'queued') {
@@ -451,7 +459,7 @@ export function projectCodexComposerReadiness(
         message: 'Codex structured chat is not available for this child; reply in the host terminal.',
       };
     }
-    return projectThreadAndControllerState(session, connection, child.threadId, options);
+    return projectThreadAndControllerState(session, connection, child.threadId);
   }
 
   if (connection.capabilities === undefined) {
@@ -508,7 +516,6 @@ export function projectCodexComposerReadiness(
     session,
     connection,
     connection.harnessSessionId ?? null,
-    options,
   );
 }
 
