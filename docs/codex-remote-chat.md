@@ -124,7 +124,8 @@ from the selected connection, child/session and binding,
 revalidates formatted wire text and live route context synchronously before consuming a sequence or invoking transport,
 and preserves the draft and reply with a visible reason on pre-invocation refusal.
 It clears the draft and reply once the controller takes ownership.
-When a Codex session daemon commits its first thread or rotates, it pushes a capability-scoped `hello_ack` to each attached connection (including Relay `ChildProxy` sockets) and broadcasts an unsolicited `session_list_response`, so connected Direct and Relay web clients transition from `waiting_for_thread` to `ready` without manual polling or re-selecting the session.
+When a Codex session daemon commits its first thread or rotates, it pushes a capability-scoped `hello_ack` to each attached connection (including Relay `ChildProxy` sockets) and broadcasts an unsolicited `session_list_response`, so connected Direct and Relay clients transition from `waiting_for_thread` to `ready` without manual polling or re-selecting the session.
+The native Mac and iPhone clients consume the same pushed `hello_ack` and `session_list_response` frames as web clients; the native source fixtures simulate this push rather than calling the daemon's, so no test yet crosses the daemon push into `RemiKit`.
 Only `needs_reconnect` offers Reconnect, and a stalled thread wait or relay attach offers Check session with host-terminal guidance.
 Web also captures verified per-session `create_session_response.notice` lines and Codex daemon `structured_agent_output` (`sender: 'system'`) notices in `ChatView` with a Dismiss control, framing host-attach commands as host-local over Relay and auto-clearing transient startup-wait copy once the first thread binds while preserving joined workspace warnings and post-bind daemon notices.
 Unknown delivery is retained and requires checking the session and reconnecting before another explicit intent; no automatic resend or blind Retry is offered.
@@ -206,12 +207,17 @@ Codex composers send text only.
 
 ### Native verification
 
-Owned Direct and Relay source fixtures and headless Mac and iPhone renders passed. Signed physical-device acceptance remains open ([ADR 0011](../.context/decisions/0011-verify-before-you-describe.md)).
+**Verified (source fixtures and headless renders).**
+Owned signed Direct and encrypted Relay source fixtures (the production Worker, HubRelay and ChildProxy with inert PTYs) passed the 17 positive and 213 negative shared vectors,
+start and steer, held-prompt and stale-binding refusal, per-child sequencing, authorization changes, retained uncertainty with no replay,
+metadata-only reconnect and wrong-direction rejection.
+The first bound turn ran only against the fixture app-server;
+an installed accountless Codex with an owned loopback provider was used only to reproduce `systemError` and confirm that the next explicit message starts at sequence 1.
+Headless Mac and iPhone renders of detail and Board passed inspection.
 
-Run the strict corpus, first bound turn, start/steer, held-prompt refusal, direct
-and relay routes, uncertainty/no replay/transcript retention, two rapid reconnect
-actions, child switching without counter mixing, revoke/regrant, detach/rebind and
-child-owner loss. Check rendered Mac/iPhone UI and lifecycle power separately.
+**Open (not run).**
+A real-Codex native first turn, lifecycle and power behavior,
+and acceptance on signed physical Mac and iPhone devices remain open ([ADR 0011](../.context/decisions/0011-verify-before-you-describe.md)).
 
 Installed accountless server admission and rendered web at 390/1024/1440-pixel widths are
 existing evidence, not native app/device acceptance. The bounded model check

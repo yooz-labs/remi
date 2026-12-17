@@ -4,6 +4,30 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-17
+
+- **Web Codex composer readiness and Send admission (`#1946`, for #1207):** The Web composer for a Codex session projects one readiness state (`connecting`, `waiting_for_thread`, `ready`, `submitting`, `unavailable` or `needs_reconnect`) that both the UI and Send use.
+  Send revalidates the formatted text and the live route synchronously before it consumes a sequence number; a refusal at that point keeps the draft and the reply, shows the reason, and sends no frame and adds no optimistic row.
+  Only `needs_reconnect` offers Reconnect; a stalled thread wait or a refused relay resume offers Check session with host-terminal guidance.
+  Verified with 262 Bun unit tests and 16 headless Chromium scenarios against owned signed Direct and encrypted Relay fixtures.
+- **Live Codex thread bindings and Web startup notices (`#1948`):** When a Codex session daemon commits its first thread or rotates, it pushes a capability-scoped `hello_ack` to each attached connection (one per commit, deduplicated against readiness refreshes) and broadcasts an unsolicited `session_list_response`.
+  Connected Direct and Relay clients then move from `waiting_for_thread` to `ready` without a manual refresh.
+  Web shows the exact per-session `create_session_response.notice`, keeping workspace warnings and the daemon's hedged Relay attach wording, and shows Codex daemon system notices; a dismissed notice does not return on replay.
+  An accountless `codex-cli 0.177.4` probe found no per-launch ownership token in `thread/started`, so the `ThreadTracker` fail-closed guards are unchanged.
+- **Native Codex chat on Mac and iPhone (`#1947`, `#1949`, for #1207):** `#1947` first made native Codex sessions read-only and refused legacy `UserInputMessage` sends for them.
+  `#1949` then enables text-only Codex chat in Mac and iPhone detail and Board over signed Direct and encrypted Relay, using the strict `chat_submit_request` and `chat_submit_result` codec (16 KiB of text, 128 KiB per frame; checked against the 17 positive and 213 negative shared vectors).
+  `StructuredChatController` keeps per-session sequences (at most 64 pairs) and one submission in flight, fences uncertain delivery until an explicit, serialized Reconnect that reattaches with metadata only, and never replays a message or falls back to legacy input or the PTY; an accepted row retires when the transcript shows the entry or the session ends.
+  `#1949` also adds a signed Direct `agy` ACP acceptance mode (`acp-allow`) to the native source fixtures.
+  Verification used source fixtures (the production Worker, HubRelay and ChildProxy with inert PTYs) and headless renders; those fixtures simulate the daemon's binding push from `#1948` rather than calling it.
+  A real-Codex native first turn and signed physical-device acceptance have not been run.
+- **Antigravity (`agy`) PTY chat (characterization only, no runtime change):** An isolated characterization of `agy 1.5.32` found no modal-safe way to submit into the live PTY composer and no per-submission ID on the `PreInvocation` hook.
+  `agy` PTY sessions stay `acceptsTypedChat: false`; the opt-in headless ACP path is unchanged.
+  A signed-in composer run was not possible without a provisioned account. Follow-ups: #1950, #1951.
+- **Release evidence and open acceptance:** On the integrated `develop` head (`5101ef25`), Biome, all four typechecks, the web build and `typos` passed, as did 87 focused and 1,586 serial (`--no-parallel`, `PairingSourceTests` excluded) native `RemiKit` tests and four unsigned local Xcode builds (`RemiMac` and `RemiPhone`, Debug and Release).
+  A local Bun coverage replay measured 89.92% line coverage (CI minimum 60%) but recorded 8 failures while it overlapped the native runs; the two files whose failures reproduced in isolation (peer `hello_ack` timeouts in `pane-policy` and `terminal-capture-cli`) passed when rerun alone, and PR CI for `#1946` and `#1948` passed.
+  `#1949`'s review inspected 28 headless Mac and iPhone renders.
+  App metadata advances to build 34 (`0.2.0`); native app source changes ship via separate signed app builds rather than this CLI release, and signed physical Mac and iPhone acceptance, a real-Codex native first turn, and lifecycle and power checks remain separate owner gates.
+
 ## [0.9.5] - 2026-12-16
 
 - **Native notifications and terminal view (`#1933`):** Awake iPhone and iPad WebSocket alerts gain working Yes/No actions; daemon `addRules` labels show `toolName(ruleContent)`, and truncated or oversized standing rules fail closed to review-only (`REMI_YNA`).
