@@ -504,10 +504,10 @@ public struct RemiBoardTile<Question: View>: View {
                 RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectStructuredChat)
             } else {
                 Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
+                    .foregroundStyle(.secondary)
             }
         }
             .font(RemiTheme.Typography.metadata)
-            .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, RemiTheme.Spacing.xs)
             .padding(.vertical, RemiTheme.Spacing.xs)

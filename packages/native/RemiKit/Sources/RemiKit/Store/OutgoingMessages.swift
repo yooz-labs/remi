@@ -169,16 +169,16 @@ public struct OutgoingMessages: Sendable, Equatable {
     @discardableResult
     public mutating func removeAccepted(where isShown: (OutgoingMessage) -> Bool) -> Bool {
         let before = items.count
-        items.removeAll { $0.delivery == .accepted && isShown($0) }
+        items.removeAll { $0.delivery.isAccepted && isShown($0) }
         return items.count != before
     }
 
     /// The accepted messages, oldest first.
-    var acceptedMessages: [OutgoingMessage] { items.filter { $0.delivery == .accepted } }
+    var acceptedMessages: [OutgoingMessage] { items.filter { $0.delivery.isAccepted } }
 
     /// The one message a user transcript entry shows: only an accepted message, only by id.
     mutating func removeAccepted(ids: Set<String>) {
-        items.removeAll { $0.delivery == .accepted && ids.contains($0.id) }
+        items.removeAll { $0.delivery.isAccepted && ids.contains($0.id) }
     }
 
     /// The oldest accepted message's creation time, for eviction when a bound would refuse a send.

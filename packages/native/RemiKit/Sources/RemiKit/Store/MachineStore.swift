@@ -547,7 +547,7 @@ public final class MachineStore {
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
     public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
-    /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
+    /// Tracks structured chat for one admitted route generation and its child attachments.
     private struct StructuredChatRouteState {
         let lifetime: UUID
         let connection: UUID
@@ -569,6 +569,7 @@ public final class MachineStore {
     private var structuredChatReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
     @ObservationIgnored var structuredChatTimeout: Duration = .seconds(15)
 
+    /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     private var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
     @ObservationIgnored private var outgoingLabels: [OutgoingGroupID: (key: MachineSessionKey, machine: String, session: String)] = [:]
     @ObservationIgnored private var outgoingProfileScopes: [UUID: OutgoingProfileScope] = [:]
@@ -3361,7 +3362,7 @@ public final class MachineStore {
 
     /// Removes this session's accepted messages that the transcript now shows: a user entry with the
     /// same text, stamped no earlier than the message was created (less clock skew). This is display
-    /// reconciliation only, not a delivery claim: acceptance already came from a Claude signal, and
+    /// reconciliation only, not a delivery claim: acceptance already came from a daemon result, and
     /// matching text proves nothing about delivery (#1710). Without a loaded transcript nothing
     /// matches and the message stays as an accepted bubble until dismissed or the session ends.
     private func reconcileAcceptedOutgoing(for key: MachineSessionKey) {
@@ -4397,7 +4398,10 @@ public final class MachineStore {
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             // An ended session is no longer this socket's attachment (M2).
-            if message.session.endedAt != nil { endBoardAttachment(message.session.id, on: endpoint) }
+            if message.session.endedAt != nil {
+                endBoardAttachment(message.session.id, on: endpoint)
+                dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
+            }
         case .detachSessionAck(let message):
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }

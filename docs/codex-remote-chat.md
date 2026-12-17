@@ -204,6 +204,8 @@ Codex composers send text only.
 
 ### Native verification
 
+Owned Direct and Relay source fixtures and headless Mac and iPhone renders passed. Signed physical-device acceptance remains open ([ADR 0011](../.context/decisions/0011-verify-before-you-describe.md)).
+
 Run the strict corpus, first bound turn, start/steer, held-prompt refusal, direct
 and relay routes, uncertainty/no replay/transcript retention, two rapid reconnect
 actions, child switching without counter mixing, revoke/regrant, detach/rebind and

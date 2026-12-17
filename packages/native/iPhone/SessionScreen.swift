@@ -28,8 +28,9 @@ struct SessionScreen: View {
     let panes: SessionPanes
     /// Direct Claude image attachment state and actions for this session (#1313).
     let imageAttachment: SessionImageAttachment?
-    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
+    /// Reconnects structured chat for this session.
     let onStructuredChatReconnect: (() -> Void)?
+    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
     @State private var pane: PhoneSessionPane

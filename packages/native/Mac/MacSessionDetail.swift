@@ -22,8 +22,9 @@ struct MacSessionDetail: View {
     let onDraftChange: (String) -> Void
     let panes: MacSessionPanes
     let imageAttachment: MacSessionImageAttachment?
-    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
+    /// Reconnects structured chat for this session.
     let onStructuredChatReconnect: (() -> Void)?
+    /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
     @State private var draft: String

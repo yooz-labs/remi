@@ -45,9 +45,11 @@ struct PhoneBoardScreen: View {
     let onDismissNotice: () -> Void
     /// Preview and test seed used only when no board state has been stored.
     var initialBoard: RemiBoardState? = nil
-    /// Take over or hand back a delegated worker's card (M2); nil shows no control.
+    /// Requests structured chat metadata for the card's session.
     var onPrepareStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    /// Reconnects structured chat for the card's session.
     var onReconnectStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    /// Take over or hand back a delegated worker's card (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
     @AppStorage("remi.phone.board") private var boardStorage = ""
