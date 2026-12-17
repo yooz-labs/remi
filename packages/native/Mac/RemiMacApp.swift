@@ -6,6 +6,7 @@ import SwiftUI
 struct RemiMacApp: App {
     @NSApplicationDelegateAdaptor(MacNotificationDelegate.self) private var notificationDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("remi.mac.show-menu-bar") private var showMenuBar = true
     @State private var localDiscovery: MacThisMacDiscovery
     @State private var notifications: NativeRelayNotifications
 
@@ -17,7 +18,8 @@ struct RemiMacApp: App {
         }
         #endif
         _notifications = State(initialValue: NativeRelayNotifications.shared)
-        let localDiscovery = MacThisMacDiscovery()
+        // The app delegate reads the same instance before any window mounts (Dock menu at launch).
+        let localDiscovery = MacThisMacDiscovery.app
         _localDiscovery = State(initialValue: localDiscovery)
         Task { await localDiscovery.scan() }
     }
@@ -31,6 +33,7 @@ struct RemiMacApp: App {
                     identityUnavailableView
                 }
             }
+            .background(MacDelegateWindowLink(delegate: notificationDelegate))
             // Three columns (210 + 380 + the conversation) need about 900 points; narrower left the
             // conversation roughly 170 points wide.
             .frame(minWidth: 900, minHeight: 560)
@@ -44,14 +47,15 @@ struct RemiMacApp: App {
         .keyboardShortcut(nil)
         .commands { MacCommands() }
 
-        MenuBarExtra {
+        MenuBarExtra(isInserted: $showMenuBar) {
             if let store = notifications.store {
                 MacLiveNeedsYouMenu(store: store, localDiscovery: localDiscovery)
             } else {
                 Text("Device identity unavailable")
             }
         } label: {
-            MacMenuBarLabel(store: notifications.store)
+            MacMenuBarLabel(store: notifications.store, discovery: localDiscovery)
+                .background(MacDelegateWindowLink(delegate: notificationDelegate))
         }
         .menuBarExtraStyle(.window)
 
@@ -60,10 +64,15 @@ struct RemiMacApp: App {
                 if let store = notifications.store {
                     MacPreferencesView(store: store, localDiscovery: localDiscovery)
                 } else {
-                    identityUnavailableView
+                    VStack(spacing: 16) {
+                        identityUnavailableView
+                        Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
+                    }
+                    .padding()
                     .frame(width: 520, height: 360)
                 }
             }
+            .background(MacDelegateWindowLink(delegate: notificationDelegate))
         }
     }
 
@@ -80,4 +89,24 @@ struct RemiMacApp: App {
         }
     }
 
+}
+
+extension MacThisMacDiscovery {
+    /// The one discovery the scenes and the app delegate share, so Dock status works before any window mounts.
+    static let app = MacThisMacDiscovery()
+}
+
+/// Give the app delegate a way to open the main window from whichever scene mounts first: the main window,
+/// the menu bar label or Settings. Notification navigation then works even when the app launched without
+/// a main window or with the menu item hidden.
+private struct MacDelegateWindowLink: View {
+    @Environment(\.openWindow) private var openWindow
+    let delegate: MacNotificationDelegate
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .onAppear {
+                delegate.openMainWindow = { [openWindow] in openWindow(id: "main") }
+            }
+    }
 }

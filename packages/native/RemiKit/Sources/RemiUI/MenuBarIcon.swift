@@ -2,11 +2,19 @@
 import AppKit
 
 /// The Mac menu bar icon: Remi's own "r" in a rounded square, one color (a template image, so
-/// macOS tints it for the light or dark menu bar and for the pressed state). Two states, each the
-/// inverse of the other, as in Transit's menu bar icon:
+/// macOS tints it for the light or dark menu bar and for the pressed state). One image for each
+/// `RemiMenuBarStatus.Base`:
 ///
-/// - Nothing waiting: a thin outlined square with a filled "r".
-/// - Something needs the person: a filled square with the "r" knocked out.
+/// - `.unavailable` (no device identity): the system `exclamationmark.triangle` symbol, not the "r".
+/// - `.offline` (no machine connected): a dashed outlined square with the "r" at 55% opacity;
+///   under Increase Contrast the "r" is drawn at full opacity and the dashes stay.
+/// - `.calm` (nothing waiting): a thin outlined square with a filled "r".
+/// - `.needsYou` (something needs the person): a filled square with the "r" knocked out, the
+///   inverse of `.calm` inside the same border.
+///
+/// On `.calm` and `.needsYou` only, an observed Level 1 hold on the matched local hub adds a
+/// filled dot in the bottom right corner, set apart by a 1 pt ring cleared out of whatever was
+/// drawn beneath it. `.offline` and `.unavailable` never show the dot.
 ///
 /// The "r" is the brand mark's own shape (`Mac/Assets.xcassets/MenuBarGlyph.imageset/r-mask.png`,
 /// an alpha mask cut from the tinted app icon by `scripts/generate-menubar-mask.py`), not a font,
@@ -29,6 +37,14 @@ public enum RemiMenuBarIcon {
     /// The icon for a state, drawn from `mask` (black with the "r" as its alpha), or `nil` when
     /// the mask has no bitmap.
     public static func image(needsYou: Bool, mask: NSImage) -> NSImage? {
+        image(base: needsYou ? .needsYou : .calm, mask: mask)
+    }
+
+    public static func image(base: RemiMenuBarStatus.Base, mask: NSImage, holding: Bool = false,
+                             increasedContrast: Bool = false) -> NSImage? {
+        guard base != .unavailable else {
+            return NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Unavailable")
+        }
         guard let maskBitmap = mask.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
@@ -36,7 +52,8 @@ public enum RemiMenuBarIcon {
         let image = NSImage(size: size, flipped: false) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.saveGState()
-            draw(needsYou: needsYou, mask: maskBitmap, aspect: aspect, in: rect, context: context)
+            draw(base: base, holding: holding && base != .offline, increasedContrast: increasedContrast,
+                mask: maskBitmap, aspect: aspect, in: rect, context: context)
             context.restoreGState()
             return true
         }
@@ -54,7 +71,9 @@ public enum RemiMenuBarIcon {
     /// there, so this assumes a transparent destination, which a drawing-handler image always
     /// gets.
     private static func draw(
-        needsYou: Bool,
+        base: RemiMenuBarStatus.Base,
+        holding: Bool,
+        increasedContrast: Bool,
         mask: CGImage,
         aspect: CGFloat,
         in rect: CGRect,
@@ -74,7 +93,7 @@ public enum RemiMenuBarIcon {
             height: glyphHeight
         )
 
-        if needsYou {
+        if base == .needsYou {
             // The fill's outer edge is the outline's outer edge, so both states occupy the same
             // footprint.
             context.addPath(CGPath(roundedRect: square, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil))
@@ -83,6 +102,7 @@ public enum RemiMenuBarIcon {
             context.draw(mask, in: glyph)
         } else {
             context.setLineWidth(borderWidth)
+            if base == .offline { context.setLineDash(phase: 1, lengths: [2, 2]) }
             let stroked = square.insetBy(dx: borderWidth / 2, dy: borderWidth / 2)
             context.addPath(CGPath(
                 roundedRect: stroked,
@@ -91,7 +111,16 @@ public enum RemiMenuBarIcon {
                 transform: nil
             ))
             context.strokePath()
+            if base == .offline && !increasedContrast { context.setAlpha(0.55) }
             context.draw(mask, in: glyph)
+        }
+
+        if holding {
+            let dot = CGRect(x: rect.maxX - 5, y: rect.minY + 0.5, width: 4.5, height: 4.5)
+            context.setBlendMode(.clear)
+            context.fillEllipse(in: dot.insetBy(dx: -1, dy: -1))
+            context.setBlendMode(.normal)
+            context.fillEllipse(in: dot)
         }
     }
 }
@@ -111,19 +140,17 @@ extension RemiMenuBarIcon {
     }
 }
 
-/// The icon in both states on a light and a dark menu bar, at its real size and magnified, so the
-/// shape can be reviewed without running the app. Template images take the bar's tint.
-private struct MenuBarIconGallery: View {
+/// Standard and increased contrast on light and dark backgrounds at menu-bar size.
+struct MenuBarIconGallery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(["Light", "Dark"], id: \.self) { appearance in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 24) {
-                        ForEach([false, true], id: \.self) { needsYou in
-                            HStack(spacing: 14) {
-                                icon(needsYou: needsYou, scale: 1)
-                                icon(needsYou: needsYou, scale: 6)
-                                Text(needsYou ? "needs you" : "idle").font(.caption)
+                        ForEach(RemiMenuBarStatus.Base.allCases, id: \.self) { base in
+                            VStack(spacing: 10) {
+                                icon(base: base, holding: false, contrast: false)
+                                icon(base: base, holding: true, contrast: true)
                             }
                         }
                     }
@@ -137,13 +164,14 @@ private struct MenuBarIconGallery: View {
     }
 
     @ViewBuilder
-    private func icon(needsYou: Bool, scale: CGFloat) -> some View {
-        if let mask = RemiMenuBarIcon.previewMask(), let image = RemiMenuBarIcon.image(needsYou: needsYou, mask: mask) {
+    private func icon(base: RemiMenuBarStatus.Base, holding: Bool, contrast: Bool) -> some View {
+        if let mask = RemiMenuBarIcon.previewMask(),
+           let image = RemiMenuBarIcon.image(base: base, mask: mask, holding: holding, increasedContrast: contrast) {
             Image(nsImage: image)
                 .renderingMode(.template)
                 .interpolation(.none)
                 .resizable()
-                .frame(width: RemiMenuBarIcon.size.width * scale, height: RemiMenuBarIcon.size.height * scale)
+                .frame(width: RemiMenuBarIcon.size.width, height: RemiMenuBarIcon.size.height)
                 .foregroundStyle(.primary)
         } else {
             Text("no mask")

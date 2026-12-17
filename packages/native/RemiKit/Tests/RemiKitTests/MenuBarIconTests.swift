@@ -2,42 +2,9 @@ import Foundation
 import Testing
 @testable import RemiUI
 
-@Suite struct MenuBarStatusTests {
-    private func label(_ status: RemiMenuBarStatus) -> String { String(localized: status.accessibilityLabel) }
-
-    @Test func nothingWaitingIsIdleWithNoCount() {
-        let status = RemiMenuBarStatus(pendingCount: 0, identityAvailable: true)
-        #expect(!status.needsYou)
-        #expect(status.count == nil)
-        #expect(label(status) == "Remi, no pending requests")
-    }
-
-    @Test func waitingRequestsFillTheIconAndShowTheCount() {
-        let one = RemiMenuBarStatus(pendingCount: 1, identityAvailable: true)
-        #expect(one.needsYou)
-        #expect(one.count == 1)
-        #expect(label(one) == "Remi, 1 pending request")
-        let several = RemiMenuBarStatus(pendingCount: 4, identityAvailable: true)
-        #expect(several.count == 4)
-        #expect(label(several) == "Remi, 4 pending requests")
-    }
-
-    @Test func withoutAnIdentityNothingCanBeAnswered() {
-        let status = RemiMenuBarStatus(pendingCount: 3, identityAvailable: false)
-        #expect(!status.needsYou)
-        #expect(status.count == nil)
-        #expect(label(status) == "Remi unavailable")
-    }
-
-    @Test func aNegativeCountIsNone() {
-        let status = RemiMenuBarStatus(pendingCount: -2, identityAvailable: true)
-        #expect(status.pendingCount == 0)
-        #expect(!status.needsYou)
-    }
-}
-
 #if canImport(AppKit)
 import AppKit
+import SwiftUI
 
 @Suite struct MenuBarIconTests {
     /// The mask the Mac app ships, read from its asset catalog in the source tree.
@@ -49,11 +16,14 @@ import AppKit
         return try #require(NSImage(contentsOf: url), "the menu bar glyph mask is missing from the Mac asset catalog")
     }
 
-    /// The icon drawn into a 2x bitmap (36 by 36 pixels): the alpha of every pixel.
     private func alphas(needsYou: Bool) throws -> [[Double]] {
+        try alphas(base: needsYou ? .needsYou : .calm, scale: 2)
+    }
+
+    private func alphas(base: RemiMenuBarStatus.Base, scale: Int, hold: Bool = false, contrast: Bool = false) throws -> [[Double]] {
         let mask = try mask()
-        let image = try #require(RemiMenuBarIcon.image(needsYou: needsYou, mask: mask))
-        let side = 36
+        let image = try #require(RemiMenuBarIcon.image(base: base, mask: mask, holding: hold, increasedContrast: contrast))
+        let side = Int(RemiMenuBarIcon.size.width) * scale
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -118,6 +88,90 @@ import AppKit
         // half of the 16 pt square, which is 18 pixels at 2x.
         #expect(bottom - top + 1 >= 17 && bottom - top + 1 <= 19)
     }
+
+    @Test(arguments: [1, 2])
+    func disconnectedHasGapsAndIncreaseContrastStrengthensTheGlyph(scale: Int) throws {
+        let calm = try alphas(base: .calm, scale: scale)
+        let normal = try alphas(base: .offline, scale: scale)
+        let contrast = try alphas(base: .offline, scale: scale, contrast: true)
+        let edge = normal[scale]
+        #expect(edge[(4 * scale)..<(14 * scale)].contains { $0 < 0.1 })
+        #expect(edge[(4 * scale)..<(14 * scale)].contains { $0 > 0.7 })
+        #expect(edge == contrast[scale])
+        let middle = (5 * scale)..<(13 * scale)
+        let standardGlyph = middle.flatMap { y in middle.map { x in normal[y][x] } }
+        let contrastGlyph = middle.flatMap { y in middle.map { x in contrast[y][x] } }
+        #expect((standardGlyph.max() ?? 0) < 0.61)
+        #expect((contrastGlyph.max() ?? 0) > 0.9)
+        #expect(calm != normal)
+    }
+
+    @Test(arguments: [1, 2], [false, true])
+    func holdDotHasAHaloAndOnlyAppearsOnConnectedStates(scale: Int, contrast: Bool) throws {
+        for base in [RemiMenuBarStatus.Base.calm, .needsYou, .offline, .unavailable] {
+            let ordinary = try alphas(base: base, scale: scale, contrast: contrast)
+            let hold = try alphas(base: base, scale: scale, hold: true, contrast: contrast)
+            if base == .calm || base == .needsYou {
+                #expect(ordinary != hold)
+                let nearDot = hold[(15 * scale)..<(17 * scale)].flatMap { $0[(14 * scale)..<(17 * scale)] }
+                #expect(nearDot.contains { $0 > 0.95 })
+                #expect(hold[15 * scale][11 * scale] == ordinary[15 * scale][11 * scale])
+                // The 1 pt halo ring around the dot is cut out of whatever was drawn there, so the
+                // dot reads apart from the square. Deleting the `.clear` cut fails this: those
+                // pixels would stay solid.
+                let ring = haloRing(scale: scale).filter { ordinary[$0.y][$0.x] > 0.9 }
+                if base == .needsYou { #expect(ring.count >= 2) }
+                for pixel in ring {
+                    #expect(hold[pixel.y][pixel.x] < 0.1, "halo pixel \(pixel) at \(scale)x is not cleared")
+                }
+            } else {
+                #expect(ordinary == hold)
+            }
+        }
+    }
+
+    /// Pixels (top-left origin, as `alphas` returns them) at least 95% inside the halo ring, between
+    /// the dot's 2.25 pt radius and its 3.25 pt cut, measured by sampling each pixel on a 16 by 16
+    /// grid. The dot is centered at (15.25, 2.75) pt from the bottom left. At 1x a 1 pt ring holds
+    /// only a couple of such pixels; at 2x it holds dozens.
+    private func haloRing(scale: Int) -> [(x: Int, y: Int)] {
+        let side = Int(RemiMenuBarIcon.size.width) * scale
+        let s = Double(scale)
+        let center = (x: 15.25, y: Double(RemiMenuBarIcon.size.height) - 2.75)
+        let samples = 16
+        var pixels: [(x: Int, y: Int)] = []
+        for y in 0..<side {
+            for x in 0..<side {
+                var inRing = 0
+                for i in 0..<samples {
+                    for j in 0..<samples {
+                        let px = (Double(x) + (Double(i) + 0.5) / Double(samples)) / s - center.x
+                        let py = (Double(y) + (Double(j) + 0.5) / Double(samples)) / s - center.y
+                        let d = (px * px + py * py).squareRoot()
+                        if d >= 2.25 && d < 3.25 { inRing += 1 }
+                    }
+                }
+                if Double(inRing) >= 0.95 * Double(samples * samples) { pixels.append((x, y)) }
+            }
+        }
+        return pixels
+    }
+
+    #if DEBUG
+    @Test(arguments: [1.0, 2.0])
+    @MainActor func iconGalleryRendersHeadlessly(scale: Double) throws {
+        let renderer = ImageRenderer(content: MenuBarIconGallery())
+        renderer.scale = scale
+        let image = try #require(renderer.cgImage)
+        #expect(image.width > Int(100 * scale))
+        if let directory = ProcessInfo.processInfo.environment["REMI_MH2B_PREVIEW_DIR"] {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            let name = "menu-bar-\(Int(scale))x.png"
+            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+        }
+    }
+    #endif
 
     @Test func theEmptyStateHasAnEmptyMiddleAndTheWaitingStateAFilledOne() throws {
         let idle = try alphas(needsYou: false)

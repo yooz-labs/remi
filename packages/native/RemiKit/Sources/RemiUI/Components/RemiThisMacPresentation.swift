@@ -90,3 +90,32 @@ public struct RemiThisMacPresentation: Equatable, Sendable {
         }
     }
 }
+
+extension RemiThisMacPresentation {
+    public static func hubState(_ responder: LocalHubResponder?, match: LocalHubMatch, scanned: Bool) -> String {
+        guard scanned else { return "Checking for Remi" }
+        guard let responder else { return "Remi not found" }
+        guard responder.canAdd else { return "Authentication unavailable" }
+        switch match {
+        case .saved(_, .connected, .hub(let support, _)):
+            return support.isSupported ? "Hub connected" : "Hub protocol mismatch"
+        case .saved(_, .connected, .standalone): return "Standalone session"
+        case .saved(_, .waitingForApproval, _): return "Waiting for approval"
+        case .saved(_, .connecting, _): return "Connecting"
+        case .saved: return "Hub disconnected"
+        case .changed: return "Hub identity changed"
+        case .moved: return "Hub moved to a new port"
+        case .unsaved: return "Hub needs pairing"
+        }
+    }
+
+    public static func keepAwakeState(_ state: LocalHubStatus.Level1) -> String {
+        switch state {
+        case .holding: "Keeping this Mac awake"
+        case .idle: "Idle"
+        case .off: "Off"
+        case .unsupported: "Unsupported"
+        case .unknown: "Unknown"
+        }
+    }
+}

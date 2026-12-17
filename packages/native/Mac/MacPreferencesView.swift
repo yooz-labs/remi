@@ -9,7 +9,7 @@ struct MacPreferencesView: View {
     let store: MachineStore
     let localDiscovery: MacThisMacDiscovery
     private let thisMacID = "this-mac"
-    private enum Tab { case general, machines, identity }
+    private enum Tab { case general, machines, thisMac, identity }
     @State private var tab: Tab = .general
     private let refreshNotificationPermission: Bool
 
@@ -21,6 +21,7 @@ struct MacPreferencesView: View {
     @State private var machineToRename: MachineState?
     @State private var proposedName = ""
     @State private var securePersistenceFailure: String?
+    @AppStorage("remi.mac.show-menu-bar") private var showMenuBar = true
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
@@ -48,6 +49,13 @@ struct MacPreferencesView: View {
             machineSettings
                 .tabItem { Label("Machines", systemImage: "desktopcomputer") }
                 .tag(Tab.machines)
+
+            ZStack {
+                if tab == .thisMac { MacThisMacSettingsView(store: store, discovery: localDiscovery) }
+                else { Color.clear }
+            }
+            .tabItem { Label("This Mac", systemImage: "laptopcomputer") }
+            .tag(Tab.thisMac)
 
             identitySettings
                 .tabItem { Label("Identity", systemImage: "key.horizontal") }
@@ -97,6 +105,9 @@ struct MacPreferencesView: View {
             title: "General",
             subtitle: "Control how Remi gets your attention."
         ) {
+            PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
+                Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
+            }
             PreferencesCard(title: "Notifications", systemImage: "bell.badge") {
                 if notificationPermission.access == .notDetermined {
                     MacNotificationAccessNotice(

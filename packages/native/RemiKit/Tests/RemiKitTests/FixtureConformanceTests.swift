@@ -47,6 +47,47 @@ struct FixtureConformanceTests {
         #expect(future.autostart == nil)
     }
 
+    @Test func hubSettingsAndKeepAwakeDecodeMH2AVariants() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        let ack = try decoder.decode(HelloAckMessage.self, from: Self.fixture("hello_ack_config"))
+        #expect(HubSupport.check(.init(ack), needs: [HubConfigCapability.settings, HubConfigCapability.keepAwake]).isSupported)
+        let legacy = try decoder.decode(LocalHubStatus.self, from: Self.fixture("hub_status"))
+        let observed = try decoder.decode(LocalHubStatus.self, from: Self.fixture("hub_status_keep_awake"))
+        #expect(legacy.keepAwake == nil)
+        #expect(observed.keepAwake?.level1 == .holding)
+        #expect(observed.keepAwake?.level1Sessions == 1)
+
+        let read = try decoder.decode(HubConfigReadRequest.self, from: Self.fixture("config_read_request"))
+        #expect(read.type == "config_read_request")
+        let response = try decoder.decode(HubConfigReadResponse.self, from: Self.fixture("config_read_response"))
+        #expect(response.requestId == "fixture-request-id")
+        #expect(response.snapshot?.canWrite == true)
+        #expect(response.snapshot?.unknownKeys == ["future_option"])
+        let invalid = try decoder.decode(HubConfigReadResponse.self, from: Self.fixture("config_read_response_invalid_file"))
+        #expect(invalid.snapshot?.file.error?.code == "CONFIG_SETTING_INVALID")
+        #expect(invalid.snapshot?.settings.first { $0.invalidInFile == true }?.key == "awake.ttl_minutes")
+
+        let write = try decoder.decode(HubConfigWriteRequest.self, from: Self.fixture("config_write_request"))
+        #expect(write.dryRun == nil)
+        #expect(write.revision == response.snapshot?.revision)
+        #expect(write.changes == [.set(key: "awake.question_hold_minutes", value: .integer(45)),
+                                  .set(key: "awake.level1", value: .boolean(false))])
+        let reset = try decoder.decode(HubConfigWriteRequest.self, from: Self.fixture("config_write_request_reset"))
+        #expect(reset.dryRun == true)
+        #expect(reset.changes == [.reset(key: "awake.question_hold_minutes")])
+        let resetObject = try #require(try JSONSerialization.jsonObject(with: encoder.encode(reset)) as? [String: Any])
+        let operations = try #require(resetObject["changes"] as? [[String: Any]])
+        #expect(operations.first?["reset"] as? Bool == true)
+        #expect(operations.first?["value"] == nil)
+
+        let saved = try decoder.decode(HubConfigWriteResponse.self, from: Self.fixture("config_write_response"))
+        #expect(saved.ok && saved.dryRun == false)
+        #expect(saved.changes?.last?.value == .boolean(false))
+        let conflict = try decoder.decode(HubConfigWriteResponse.self, from: Self.fixture("config_write_response_error"))
+        #expect(!conflict.ok && conflict.errors.first?.code == "CONFIG_CONFLICT")
+    }
+
     @Test func questionDecodes() throws {
         let message = try JSONDecoder().decode(QuestionMessage.self, from: Self.fixture("question"))
         #expect(message.type == "question")
