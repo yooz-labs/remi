@@ -20,6 +20,7 @@ import { sessionProfileRef } from '../../profiles/session-profile-ref.ts';
 import { profilesInUse } from '../../profiles/visibility.ts';
 import type { SessionBindingStore, SessionRegistry } from '../../session/index.ts';
 import type { StoredSession } from '../../session/session-store.ts';
+import type { CurrentOwnedSession } from '../current-session.ts';
 import { logError } from '../logger.ts';
 
 export interface SessionListDeps {
@@ -90,25 +91,17 @@ export interface SessionList {
   readonly external: DiscoverableSession[];
 }
 
-/** The same current list sent after an existing workspace read changes (#1285). */
-export function broadcastWorkspaceChange(
-  deps: Omit<SessionListDeps, 'sessionRegistry'> & {
-    readonly sessionRegistry: SessionListDeps['sessionRegistry'] &
-      Pick<SessionRegistry, 'getSession'>;
-    readonly currentPort: () => number;
-    readonly getLivePorts: () => readonly number[];
-    readonly machine?: () => MachineDescriptor | undefined;
-    readonly broadcast: (message: ProtocolMessage) => void;
-  },
-  directory: string,
-): void {
-  // A read may finish after its session closed. Do not push unrelated entries for that old read.
-  if (
-    !deps.sessionRegistry
-      .getActiveSessionIds()
-      .some((id) => deps.sessionRegistry.getSession(id)?.workingDirectory === directory)
-  )
-    return;
+export interface SessionListBroadcastDeps extends Omit<SessionListDeps, 'sessionRegistry'> {
+  readonly sessionRegistry: SessionListDeps['sessionRegistry'] &
+    Pick<SessionRegistry, 'getSession'>;
+  readonly currentPort: () => number;
+  readonly getLivePorts: () => readonly number[];
+  readonly machine?: () => MachineDescriptor | undefined;
+  readonly broadcast: (message: ProtocolMessage) => void;
+}
+
+/** Broadcast one unsolicited `session_list_response` built from the daemon's current sessions. */
+export function broadcastSessionList(deps: SessionListBroadcastDeps): void {
   const { own, external } = buildSessionList(deps, true);
   deps.broadcast(
     createSessionListResponse(
@@ -118,6 +111,96 @@ export function broadcastWorkspaceChange(
       deps.machine?.(),
     ),
   );
+}
+
+/** The same current list sent after an existing workspace read changes (#1285). */
+export function broadcastWorkspaceChange(deps: SessionListBroadcastDeps, directory: string): void {
+  // A read may finish after its session closed. Do not push unrelated entries for that old read.
+  if (
+    !deps.sessionRegistry
+      .getActiveSessionIds()
+      .some((id) => deps.sessionRegistry.getSession(id)?.workingDirectory === directory)
+  )
+    return;
+  broadcastSessionList(deps);
+}
+
+export interface CodexBindingPushDeps extends Omit<SessionListBroadcastDeps, 'sessionRegistry'> {
+  readonly sessionRegistry: SessionListBroadcastDeps['sessionRegistry'] &
+    Pick<SessionRegistry, 'getSessionForConnection'>;
+  readonly currentOwnedSession: () => CurrentOwnedSession | null;
+  readonly buildHelloAck: (
+    connectionId: UUID,
+    sessionId: UUID,
+    current: CurrentOwnedSession,
+  ) => ProtocolMessage;
+  readonly send: (connectionId: UUID, message: ProtocolMessage) => boolean;
+}
+
+/**
+ * Push a committed Codex thread binding to every connection currently attached to
+ * `sessionId` (each with its own capability-scoped `hello_ack`, skipping any connection
+ * already refreshed for this exact commit) plus one unsolicited `session_list_response`
+ * broadcast so unattached Direct clients and Relay `ChildProxy` peers refresh without
+ * manual polling. Failure-isolated: never throws back into the store or `ThreadTracker`.
+ */
+export function pushCodexBindingCommit(
+  deps: CodexBindingPushDeps,
+  sessionId: UUID,
+  expectedThreadId: string,
+  committed: StoredSession | null,
+  skipHelloFor?: ReadonlySet<UUID>,
+): void {
+  if (
+    expectedThreadId.length === 0 ||
+    committed === null ||
+    committed.remiSessionId !== sessionId ||
+    committed.harness !== 'codex' ||
+    committed.harnessSessionId !== expectedThreadId
+  ) {
+    return;
+  }
+  const session = deps.sessionRegistry.getSession(sessionId);
+  if (!session) return;
+
+  let current: CurrentOwnedSession | null;
+  try {
+    current = deps.currentOwnedSession();
+  } catch (err) {
+    logError(
+      `[CodexBinding] Failed to read current owned session for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+    );
+    return;
+  }
+  if (
+    !current ||
+    current.sessionId !== sessionId ||
+    current.identity.harness !== 'codex' ||
+    current.identity.harnessSessionId !== expectedThreadId
+  ) {
+    return;
+  }
+
+  for (const connId of [...session.attachedConnections]) {
+    if (skipHelloFor?.has(connId)) continue;
+    try {
+      if (deps.sessionRegistry.getSessionForConnection(connId) !== session) continue;
+      deps.send(connId, deps.buildHelloAck(connId, sessionId, current));
+    } catch (err) {
+      logError(
+        `[CodexBinding] Failed to push hello_ack to connection ${connId.slice(0, 8)} for session ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+      );
+    }
+  }
+
+  try {
+    if (deps.sessionRegistry.getSession(sessionId) !== session) return;
+    broadcastSessionList(deps);
+  } catch (err) {
+    logError(
+      `[CodexBinding] Failed to broadcast session list for ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
+    );
+  }
 }
 
 /** The daemon's list: its own sessions, and the external transcripts when `includeExternal`. */

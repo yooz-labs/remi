@@ -200,10 +200,14 @@ import {
   broadcastWorkspaceChange,
   buildSessionList,
   visibleLivePorts as filterVisibleLivePorts,
+  pushCodexBindingCommit,
   sessionHasChatWriter,
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
-import { StructuredChatService } from './cli/handlers/structured-chat-events.ts';
+import {
+  type AuthorizationEpochAcquirer,
+  StructuredChatService,
+} from './cli/handlers/structured-chat-events.ts';
 import { createSubagentBoard } from './cli/handlers/subagent-board-events.ts';
 import {
   type SubagentControlReply,
@@ -1682,7 +1686,7 @@ const canServeNativeImageIngress = (id: UUID): boolean => {
 };
 const capabilitiesForConnection = (
   id: UUID,
-  options?: { terminalView?: boolean },
+  options?: { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer },
 ): readonly string[] => [
   ...DAEMON_CAPABILITIES,
   ...(serveMode ? HUB_CAPABILITIES : []),
@@ -1701,7 +1705,12 @@ const capabilitiesForConnection = (
           ...(imageInsertionCoordinator ? [IMAGE_INSERTION_CAPABILITY] : []),
         ]
       : []),
-  ...(structuredChatService?.isAvailable(id) ? [STRUCTURED_CHAT_CAPABILITY] : []),
+  ...(structuredChatService?.isAvailable(
+    id,
+    options?.structuredChatAcquire ? { acquire: options.structuredChatAcquire } : undefined,
+  )
+    ? [STRUCTURED_CHAT_CAPABILITY]
+    : []),
   // #1818: a Claude session with a running hook server reports Claude's own acceptance of each
   // chat message typed into it (`user_input_result`); a hub, Codex and a failed hook server do not.
   ...(harnessId === 'claude' && hookServer !== null ? [CHAT_ACCEPTANCE_CAPABILITY] : []),
@@ -1810,12 +1819,41 @@ let delegatedClaudeWriter: ClaudeInboxWriter | null = null;
 /** A delegated Claude worker's screen read for its first turn, fed from launch on (M1). */
 let delegatedInputView: ClaudeInputView | null = null;
 const bindingObserversWanted = (daemonTls || relayWanted) && authEnabled && !serveMode;
+/**
+ * Connections already refreshed via `publishSessionReadiness` during the currently flushing
+ * Codex binding commit, so every attached peer receives at most one scoped `hello_ack` per
+ * commit whether or not TLS/Relay readiness hosts (`fileDownloadSessionHost`, `terminalView`)
+ * are enabled.
+ */
+const pendingCodexBindingPush = new Map<
+  UUID,
+  { readonly threadId: string; readonly sent: Set<UUID> }
+>();
+const sessionListBroadcastDeps = () => ({
+  sessionRegistry,
+  bindingStore,
+  transcriptDiscovery,
+  harness,
+  profiles: remotePolicy.profiles,
+  sidecar: remotePolicy.sidecar,
+  profileOfSession: (sid: UUID) => sessionStore.findByRemiSessionId(sid),
+  limitWait: currentProfileLimitWait,
+  acceptsTypedChat: sessionAcceptsChat,
+  subagentBoard: subagentBoardFor,
+  withholdTranscriptPaths: selectedProfile !== undefined,
+  currentPort: () => PORT,
+  getLivePorts: visibleLivePorts,
+  machine: machineDescriptor,
+  broadcast: (message: ProtocolMessage) => registry.broadcast(message),
+});
 const bindingStore = new SessionBindingStore(
   sessionStore,
   transcriptIndex,
-  // M1: a delegated daemon learns of a rotation at the commit itself, not on its next poll, so a
-  // parent's authority ends before anything can act on the new runtime.
-  bindingObserversWanted || parsedArgs.internalDelegation
+  // Attach observers on every non-hub session daemon so asynchronous Codex thread binding
+  // propagates live over existing `hello_ack` and `session_list_response` frames; keep
+  // TLS/relay/auth hosts behind `bindingObserversWanted`. M1: a delegated daemon also learns
+  // of a rotation at the commit itself, not on its next poll.
+  !serveMode || parsedArgs.internalDelegation
     ? {
         beforeWrite: (id) => {
           if (!bindingObserversWanted) return;
@@ -1830,11 +1868,79 @@ const bindingStore = new SessionBindingStore(
           fileDownloadSessionHost?.afterClaudeCommit(id, expected, mirrorVerified);
           if (terminalViewEnabled && expected && mirrorVerified) scheduleTerminalReadiness(id);
         },
-        afterHarnessIdentityCommit: (id, harness, expected, committed) => {
+        afterHarnessIdentityCommit: (id, committedHarness, expected, committed) => {
           delegatedSession?.noteIncarnation();
-          if (!bindingObserversWanted) return;
-          fileDownloadSessionHost?.afterHarnessIdentityCommit(id, harness, expected, committed);
-          if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
+          // Track per-commit readiness deliveries BEFORE queuing any readiness microtasks
+          // so `publishSessionReadiness` (file_download / terminal_view) runs first and
+          // records which attached connections it already refreshed with the new binding.
+          const codexPush =
+            !serveMode && committedHarness === 'codex' && expected !== null
+              ? { threadId: expected, sent: new Set<UUID>() }
+              : null;
+          if (codexPush) pendingCodexBindingPush.set(id, codexPush);
+          if (bindingObserversWanted) {
+            fileDownloadSessionHost?.afterHarnessIdentityCommit(
+              id,
+              committedHarness,
+              expected,
+              committed,
+            );
+            if (terminalViewEnabled && expected && committed) scheduleTerminalReadiness(id);
+          }
+          if (codexPush && expected !== null) {
+            // Defer one microtask (queued after any readiness microtasks above) so
+            // `codex-session.ts` / `ThreadTracker.commit` update `trackedId`/`chatEpoch`
+            // and any readiness refresh deduplicates into `codexPush.sent`.
+            queueMicrotask(() => {
+              try {
+                remotePolicy.run(() =>
+                  pushCodexBindingCommit(
+                    {
+                      ...sessionListBroadcastDeps(),
+                      currentOwnedSession,
+                      buildHelloAck: (connId, sid, current) =>
+                        createConnectionHello(
+                          {
+                            machine: machineDescriptor,
+                            capabilitiesForConnection: (connectionId) =>
+                              capabilitiesForConnection(connectionId, {
+                                structuredChatAcquire: withReadinessGrant,
+                              }),
+                            harnesses: () => harnessRegistry.available(),
+                            remiVersion: REMI_VERSION,
+                            acceptsTypedChat: sessionAcceptsChat,
+                            subagentBoard: subagentBoardFor,
+                          },
+                          connId,
+                          sid,
+                          {
+                            attachState: 'attached',
+                            binding: {
+                              identity: current.identity,
+                              transcriptPath: current.transcriptPath,
+                            },
+                            ...(current.profile && { profile: current.profile }),
+                          },
+                        ),
+                      send: sendToConnection,
+                    },
+                    id,
+                    expected,
+                    committed,
+                    codexPush.sent,
+                  ),
+                );
+              } catch (err) {
+                logError(
+                  `[CodexBinding] Binding push failed for ${id.slice(0, 8)}: ${errorToString(err)}`,
+                );
+              } finally {
+                if (pendingCodexBindingPush.get(id) === codexPush) {
+                  pendingCodexBindingPush.delete(id);
+                }
+              }
+            });
+          }
         },
       }
     : undefined,
@@ -1859,28 +1965,7 @@ const pendingQuestionCreatedAt = new PendingQuestionCreatedAtTracker();
 const workspaceCache = new WorkspaceCache({
   log: (line) => log(`[Workspace] ${line}`),
   onChange: (directory) =>
-    remotePolicy.run(() =>
-      broadcastWorkspaceChange(
-        {
-          sessionRegistry,
-          bindingStore,
-          transcriptDiscovery,
-          harness,
-          profiles: remotePolicy.profiles,
-          sidecar: remotePolicy.sidecar,
-          profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
-          limitWait: currentProfileLimitWait,
-          acceptsTypedChat: sessionAcceptsChat,
-          subagentBoard: subagentBoardFor,
-          withholdTranscriptPaths: selectedProfile !== undefined,
-          currentPort: () => PORT,
-          getLivePorts: visibleLivePorts,
-          machine: machineDescriptor,
-          broadcast: (message) => registry.broadcast(message),
-        },
-        directory,
-      ),
-    ),
+    remotePolicy.run(() => broadcastWorkspaceChange(sessionListBroadcastDeps(), directory)),
 });
 
 const sessionRegistry = new SessionRegistry(
@@ -4134,10 +4219,10 @@ function publishSessionReadiness(
       );
       const current = currentOwnedSession();
       if (!original || current?.sessionId !== sessionId) continue;
-      const capabilities = capabilitiesForConnection(
-        id,
-        feature === 'terminal_view' ? { terminalView: true } : undefined,
-      );
+      const capabilities = capabilitiesForConnection(id, {
+        ...(feature === 'terminal_view' && { terminalView: true }),
+        structuredChatAcquire: withReadinessGrant,
+      });
       if (!capabilities.includes(feature)) continue;
       const message = createConnectionHello(
         {
@@ -4153,6 +4238,7 @@ function publishSessionReadiness(
         {
           attachState: 'attached',
           binding: { identity: current.identity, transcriptPath: current.transcriptPath },
+          ...(current.profile && { profile: current.profile }),
         },
       );
       withReadinessGrant(key, (epoch) => {
@@ -4175,6 +4261,14 @@ function publishSessionReadiness(
         )
           return;
         sendToConnection(id, message);
+        const pendingPush = pendingCodexBindingPush.get(sessionId);
+        if (
+          pendingPush &&
+          current.identity.harness === 'codex' &&
+          current.identity.harnessSessionId === pendingPush.threadId
+        ) {
+          pendingPush.sent.add(id);
+        }
       });
     } catch {
       // Best-effort metadata only; failure grants no capability and sends no stale snapshot.

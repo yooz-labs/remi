@@ -88,6 +88,25 @@ import { applySessionRotation, bindingRotated } from '@/lib/session-binding';
 import { shouldEvictCachedSession } from '@/lib/session-eviction';
 import { autoSelectIfNone, evictIfActive, evictManyIfActive } from '@/lib/session-selection';
 import { failedTranscriptSessionId, formatDaemonErrorText } from '@/lib/transcript-error';
+import {
+  type CodexNoticeStore,
+  type PendingCreateRequestStore,
+  clearTransientCodexNoticesOnBind,
+  consumePendingCreateRequest,
+  createEmptyCodexNoticeStore,
+  createEmptyPendingCreateRequests,
+  dismissCodexSessionNotice,
+  dropPendingCreateRequestsForConnection,
+  evictCodexNoticesForConnection,
+  evictCodexNoticesForSessions,
+  isKnownCodexSession,
+  isKnownCodexSessionBound,
+  recordCodexCreateNotice,
+  recordCodexDaemonNotice,
+  resolveCreateNoticeConnectionId,
+  selectVisibleCodexNotice,
+  trackPendingCreateRequest,
+} from '@/lib/codex-startup-notice';
 import { applyHelloAckSession, discoveredSessions, mergeSessionList } from '@/lib/session-list-state';
 import {
   SUBAGENT_CONTROL_TIMEOUT_MS,
@@ -307,6 +326,13 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [resumingSession, setResumingSession] = useState<string | null>(null);
   const [sendRefusal, setSendRefusal] = useState<CodexSendRefusal | null>(null);
+  const [codexNotices, setCodexNotices] = useState<CodexNoticeStore>(createEmptyCodexNoticeStore);
+  const pendingCreateRequestsRef = useRef<PendingCreateRequestStore>(
+    createEmptyPendingCreateRequests(),
+  );
+  const previousConnectionStatusesRef = useRef<Map<ConnectionId, ConnectionState['status']>>(
+    new Map(),
+  );
   const [showSettings, setShowSettings] = useState(false);
   const [usageRevision, setUsageRevision] = useState(0);
   const usageSendRef = useRef<(id: string, message: ProtocolMessage) => boolean>(() => false);
@@ -722,6 +748,9 @@ function App() {
             message,
           }),
         );
+        if (typeof message.harnessSessionId === 'string' && message.harnessSessionId.length > 0) {
+          setCodexNotices((prev) => clearTransientCodexNoticesOnBind(prev, connectionId, sessionId));
+        }
         localStorage.setItem(LOCALSTORAGE_SESSION_KEY, sessionId);
 
         // Pin sessionId -> daemon URL so cold-start push answers route to the
@@ -758,6 +787,9 @@ function App() {
             setActiveSessionId(evictIfActive(activeSessionIdRef.current, oldActive));
             setMessages((prev) => prev.filter((m) => m.sessionId !== oldActive));
             setQuestions((prev) => clearSessionQuestions(prev, oldActive));
+            setCodexNotices((prev) =>
+              evictCodexNoticesForSessions(prev, new Set([oldActive]), connectionId),
+            );
           }
         }
         // The child daemon a resume through a hub started has said hello (#1129): open its
@@ -800,13 +832,42 @@ function App() {
 
       case 'structured_agent_output': {
         // PTY stream: use ONLY for status updates, NOT for message content.
-        // All chat messages come from transcript_content (clean JSONL data).
+        // All chat messages come from transcript_content (clean JSONL data),
+        // except Codex daemon system notices (`sender === 'system'`) which surface
+        // as session-scoped diagnostic notices in ChatView.
         const structuredMsg = message.message;
         setSessions((prev) =>
           prev.map((s) =>
             s.id === structuredMsg.sessionId ? { ...s, lastActiveAt: new Date().toISOString() } : s,
           ),
         );
+        if (
+          structuredMsg.sender === 'system' &&
+          typeof structuredMsg.content === 'string' &&
+          structuredMsg.content.trim().length > 0 &&
+          isKnownCodexSession(
+            sessionsRef.current,
+            connectionsRef.current,
+            connectionId,
+            structuredMsg.sessionId,
+          )
+        ) {
+          const isBound = isKnownCodexSessionBound(
+            sessionsRef.current,
+            connectionsRef.current,
+            connectionId,
+            structuredMsg.sessionId,
+          );
+          setCodexNotices((prev) =>
+            recordCodexDaemonNotice(
+              prev,
+              connectionId,
+              structuredMsg.sessionId,
+              structuredMsg.content,
+              { inReplay, isBound },
+            ),
+          );
+        }
         break;
       }
 
@@ -1096,7 +1157,26 @@ function App() {
           // path: a phantom sweep can only clear the active session, never
           // swap it for a different live one.
           setActiveSessionId(evictManyIfActive(activeSessionIdRef.current, evictedSet));
+          setCodexNotices((prev) => evictCodexNoticesForSessions(prev, evictedSet, connectionId));
           console.warn('[App] Evicted stale phantom sessions (#577):', evictedIds);
+        }
+
+        const boundSessionIds = message.sessions
+          .filter(
+            (ds: DiscoverableSession) =>
+              ds.source === 'daemon' &&
+              typeof ds.harnessSessionId === 'string' &&
+              ds.harnessSessionId.length > 0,
+          )
+          .map((ds: DiscoverableSession) => ds.sessionId);
+        if (boundSessionIds.length > 0) {
+          setCodexNotices((prev) => {
+            let next = prev;
+            for (const boundId of boundSessionIds) {
+              next = clearTransientCodexNoticesOnBind(next, connectionId, boundId);
+            }
+            return next;
+          });
         }
 
         // Multi-daemon merge (lib/session-list-state).
@@ -1146,6 +1226,7 @@ function App() {
           // slice later (#687 review finding 3).
           if (killedSessionId) {
             discardResyncStash(killedSessionId);
+            setCodexNotices((prev) => evictCodexNoticesForSessions(prev, new Set([killedSessionId])));
           }
           // Session torn down; refresh the list so the dead session drops off.
           const reqList = requestSessionListRef.current;
@@ -1206,6 +1287,12 @@ function App() {
       }
 
       case 'create_session_response': {
+        const pendingCreate = consumePendingCreateRequest(
+          pendingCreateRequestsRef.current,
+          message.requestId,
+          connectionId,
+        );
+        pendingCreateRequestsRef.current = pendingCreate.store;
         dispatchProfileSheet({
           type: 'create-response',
           requestId: message.requestId,
@@ -1213,6 +1300,22 @@ function App() {
           error: message.error,
         });
         if (message.success && message.sessionId) {
+          if (
+            pendingCreate.matched &&
+            typeof message.notice === 'string' &&
+            message.notice.trim().length > 0
+          ) {
+            const targetConnectionId = resolveCreateNoticeConnectionId(
+              connectionId,
+              directConnectionUrlRef.current?.(connectionId),
+              message.port,
+            );
+            const createdSessionId = message.sessionId;
+            const createNotice = message.notice;
+            setCodexNotices((prev) =>
+              recordCodexCreateNotice(prev, targetConnectionId, createdSessionId, createNotice),
+            );
+          }
           // New session created; it will appear via hello_ack. Refresh session list.
           const reqList = requestSessionListRef.current;
           if (reqList) {
@@ -3365,6 +3468,11 @@ function App() {
   const handleDisconnect = useCallback(
     (connectionId: ConnectionId) => {
       const finish = (): void => {
+        pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
+          pendingCreateRequestsRef.current,
+          connectionId,
+        );
+        setCodexNotices((prev) => evictCodexNoticesForConnection(prev, connectionId));
         disconnectConnection(connectionId);
         try {
           const stored = localStorage.getItem(LOCALSTORAGE_CONNECTIONS_KEY);
@@ -3451,6 +3559,8 @@ function App() {
       }
     }
     disconnectAll();
+    pendingCreateRequestsRef.current = createEmptyPendingCreateRequests();
+    setCodexNotices(createEmptyCodexNoticeStore());
     setSessions([]);
     setMessages([]);
     setActiveSessionId(null);
@@ -3652,6 +3762,11 @@ function App() {
       }
       if (!conn) return;
       if (!requestId) return;
+      pendingCreateRequestsRef.current = trackPendingCreateRequest(
+        pendingCreateRequestsRef.current,
+        requestId,
+        conn.connectionId,
+      );
       if (profileId !== undefined) {
         dispatchProfileSheet({
           type: 'create-started',
@@ -3836,6 +3951,48 @@ function App() {
     }
   }, [activeCodexStatus, activeSessionId]);
 
+  useEffect(() => {
+    const prevStatuses = previousConnectionStatusesRef.current;
+    const currentById = new Map<ConnectionId, ConnectionState['status']>();
+    for (const conn of connections) {
+      currentById.set(conn.connectionId, conn.status);
+    }
+    const dropped: ConnectionId[] = [];
+    for (const [connId, prevStatus] of prevStatuses) {
+      const nextStatus = currentById.get(connId);
+      const wentTerminal =
+        nextStatus === undefined ||
+        nextStatus === 'disconnected' ||
+        nextStatus === 'unreachable' ||
+        nextStatus === 'error';
+      if (prevStatus === 'connected' && wentTerminal) {
+        dropped.push(connId);
+      }
+    }
+    previousConnectionStatusesRef.current = currentById;
+    if (dropped.length > 0) {
+      for (const connId of dropped) {
+        pendingCreateRequestsRef.current = dropPendingCreateRequestsForConnection(
+          pendingCreateRequestsRef.current,
+          connId,
+        );
+      }
+      setCodexNotices((prev) => {
+        let next = prev;
+        for (const connId of dropped) {
+          next = evictCodexNoticesForConnection(next, connId);
+        }
+        return next;
+      });
+    }
+  }, [connections]);
+
+  const activeCodexNotice = selectVisibleCodexNotice(
+    codexNotices,
+    activeSession,
+    activeConnection?.mode === 'relay' ? 'relay' : 'direct',
+  );
+
   // Main content
   const main = activeSession ? (
     <ChatView
@@ -3845,6 +4002,12 @@ function App() {
       error={chatError}
       onSend={handleSend}
       codexReadiness={activeCodexReadiness}
+      codexNotice={activeCodexNotice}
+      onDismissCodexNotice={() =>
+        setCodexNotices((prev) =>
+          dismissCodexSessionNotice(prev, activeSession.connectionId, activeSession.id),
+        )
+      }
       sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
       onDismissSendRefusal={() => setSendRefusal(null)}
       onDraftChange={() =>

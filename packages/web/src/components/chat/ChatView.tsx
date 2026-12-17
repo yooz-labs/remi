@@ -7,6 +7,7 @@
 
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
+import type { CodexVisibleNotice } from '@/lib/codex-startup-notice';
 import { hapticImpact } from '@/lib/haptics';
 import type { ReplyContext } from '@/lib/reply-format';
 import { harnessLabel } from '@/lib/session-display';
@@ -85,6 +86,8 @@ interface ChatViewProps {
    *  `false` indicates a pre-invocation refusal and keeps the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly codexReadiness?: CodexComposerReadiness | null | undefined;
+  readonly codexNotice?: CodexVisibleNotice | null | undefined;
+  readonly onDismissCodexNotice?: (() => void) | undefined;
   readonly sendRefusal?: string | null | undefined;
   readonly onDismissSendRefusal?: (() => void) | undefined;
   readonly onDraftChange?: (() => void) | undefined;
@@ -149,6 +152,8 @@ export function ChatView({
   error,
   onSend,
   codexReadiness,
+  codexNotice,
+  onDismissCodexNotice,
   sendRefusal,
   onDismissSendRefusal,
   onDraftChange,
@@ -314,11 +319,35 @@ export function ChatView({
           real daemon session), so there is no input to route (#499 phase 3). */}
       {!session.isSubagent && (
         <>
+          {codexNotice && codexNotice.lines.length > 0 && (
+            <div
+              role="status"
+              data-codex-notice="true"
+              className="flex items-start gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface-elevated,var(--color-surface))] px-4 py-2 text-xs text-[var(--color-text-muted)]"
+            >
+              <div className="flex-1 space-y-1">
+                {codexNotice.lines.map((line) => (
+                  <p key={line}>{line}</p>
+                ))}
+              </div>
+              {onDismissCodexNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissCodexNotice}
+                  className="shrink-0 rounded px-2 py-1 font-medium text-[var(--color-text)] hover:bg-[var(--color-border)]/40"
+                  aria-label="Dismiss notice"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
           <ComposerStatus
             key={JSON.stringify([session.connectionId, session.id, codexReadiness?.status])}
             readiness={codexReadiness}
             chatUnavailable={chatUnavailable}
             stallMs={codexThreadStallMs}
+            suppressGenericStalledCopy={codexNotice?.coversStalledWait === true}
             onRefreshSession={onRefreshSession}
             onReconnectChat={onReconnectChat}
           />
@@ -380,12 +409,14 @@ function ComposerStatus({
   readiness,
   chatUnavailable,
   stallMs,
+  suppressGenericStalledCopy = false,
   onRefreshSession,
   onReconnectChat,
 }: {
   readonly readiness: ChatViewProps['codexReadiness'];
   readonly chatUnavailable: ChatViewProps['chatUnavailable'];
   readonly stallMs: number;
+  readonly suppressGenericStalledCopy?: boolean;
   readonly onRefreshSession: ChatViewProps['onRefreshSession'];
   readonly onReconnectChat: ChatViewProps['onReconnectChat'];
 }) {
@@ -404,7 +435,9 @@ function ComposerStatus({
   const message = readiness
     ? readiness.status === 'ready'
       ? null
-      : waitStalled ? stalledMessage : readiness.message
+      : waitStalled && !suppressGenericStalledCopy
+        ? stalledMessage
+        : readiness.message
     : chatUnavailable;
   if (!message) return null;
 

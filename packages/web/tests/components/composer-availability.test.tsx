@@ -27,7 +27,18 @@ import {
   discoveredSessions,
   mergeSessionList,
 } from '../../src/lib/session-list-state';
-import { relayResumeAfterError } from '../../src/hooks/useConnectionManager';
+import {
+  applyRelayHelloAck,
+  type RelayChatContext,
+  relayResumeAfterError,
+} from '../../src/hooks/useConnectionManager';
+import {
+  clearTransientCodexNoticesOnBind,
+  createEmptyCodexNoticeStore,
+  recordCodexCreateNotice,
+  recordCodexDaemonNotice,
+  selectVisibleCodexNotice,
+} from '../../src/lib/codex-startup-notice';
 import {
   beginCodexComposerSend,
   composerDraftAfterSend,
@@ -494,4 +505,378 @@ test('Codex refusal keeps the draft and reply, emits no frame or row, and leaves
   } finally {
     controller.dispose();
   }
+});
+
+describe('Codex automatic late-bind, rotation, and startup notice rendering', () => {
+  const THREAD_A = '01950000-0000-7000-8000-0000000000aa';
+  const THREAD_B = '01950000-0000-7000-8000-0000000000bb';
+  const RELAY_CONN = 'relay:room-codex' as ConnectionId;
+
+  test('Direct and Relay pushed hello_ack and session_list_response transition waiting_for_thread -> ready without reconnect or sequence loss', async () => {
+    const generation = {};
+    const sent: import('@remi/shared').ChatSubmitRequest[] = [];
+    let liveThread: string | null = null;
+    const controller = new StructuredChatController({
+      context: (sid, tid) =>
+        sid === ID && liveThread && tid === liveThread
+          ? { generation, sessionId: sid, threadId: tid }
+          : null,
+      send: (frame) => {
+        sent.push(frame);
+        return true;
+      },
+    });
+    try {
+      // Direct: initial hello_ack with harnessSessionId: null -> waiting_for_thread.
+      let directSessions = applyHelloAckSession([], {
+        connectionId: 'host:18765' as ConnectionId,
+        sessionId: ID,
+        relayConnection: false,
+        claudeSessionId: undefined,
+        transcriptPath: undefined,
+        profileDisplay: undefined,
+        message: {
+          harness: 'codex',
+          harnessSessionId: null,
+          acceptsTypedChat: true,
+          attachState: 'attached',
+        },
+      });
+      const unboundDirectConn = codexConnection({
+        harnessSessionId: null,
+        structuredChatNeedsReconnect: controller.needsReconnect,
+      });
+      expect(projectCodexComposerReadiness(directSessions[0]!, unboundDirectConn).status).toBe(
+        'waiting_for_thread',
+      );
+
+      // Pushed Direct hello_ack arrives with THREAD_A: disconnect() is a safe no-op when idle.
+      controller.disconnect();
+      liveThread = THREAD_A;
+      directSessions = applyHelloAckSession(directSessions, {
+        connectionId: 'host:18765' as ConnectionId,
+        sessionId: ID,
+        relayConnection: false,
+        claudeSessionId: undefined,
+        transcriptPath: undefined,
+        profileDisplay: undefined,
+        message: {
+          harness: 'codex',
+          harnessSessionId: THREAD_A,
+          acceptsTypedChat: true,
+          attachState: 'attached',
+        },
+      });
+      const boundDirectConn = codexConnection({
+        harnessSessionId: THREAD_A,
+        structuredChatNeedsReconnect: controller.needsReconnect,
+      });
+      expect(controller.needsReconnect).toBe(false);
+      expect(projectCodexComposerReadiness(directSessions[0]!, boundDirectConn)).toEqual({
+        status: 'ready',
+        threadId: THREAD_A,
+      });
+
+      // Submit seq 1 on THREAD_A and accept.
+      const sub1 = controller.beginSubmit(ID, THREAD_A, 'First message');
+      expect(sub1.started).toBe(true);
+      if (!sub1.started) throw new Error('Expected submit 1 to start');
+      controller.receive({
+        type: 'chat_submit_result',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId: ID,
+        requestId: sub1.requestId,
+        seq: sub1.seq,
+        outcome: 'accepted',
+        method: 'turn/start',
+        turnId: generateId(),
+      });
+      expect(await sub1.result).toMatchObject({ outcome: 'accepted' });
+
+      // Idle rotation THREAD_A -> THREAD_B via pushed hello_ack preserves sequence watermark.
+      controller.disconnect();
+      liveThread = THREAD_B;
+      directSessions = applyHelloAckSession(directSessions, {
+        connectionId: 'host:18765' as ConnectionId,
+        sessionId: ID,
+        relayConnection: false,
+        claudeSessionId: undefined,
+        transcriptPath: undefined,
+        profileDisplay: undefined,
+        message: {
+          harness: 'codex',
+          harnessSessionId: THREAD_B,
+          acceptsTypedChat: true,
+          attachState: 'attached',
+        },
+      });
+      expect(controller.needsReconnect).toBe(false);
+      expect(
+        projectCodexComposerReadiness(
+          directSessions[0]!,
+          codexConnection({
+            harnessSessionId: THREAD_B,
+            structuredChatNeedsReconnect: controller.needsReconnect,
+          }),
+        ),
+      ).toEqual({ status: 'ready', threadId: THREAD_B });
+      const sub2 = controller.beginSubmit(ID, THREAD_B, 'After idle rotation');
+      expect(sub2.started).toBe(true);
+      if (!sub2.started) throw new Error('Expected submit 2 to start');
+      expect(sub2.seq).toBe(2);
+
+      // Rotation WHILE submitting settles uncertain and blocks the generation.
+      controller.disconnect();
+      expect(await sub2.result).toEqual({ outcome: 'uncertain', code: 'delivery_unknown' });
+      expect(controller.needsReconnect).toBe(true);
+      expect(
+        projectCodexComposerReadiness(
+          directSessions[0]!,
+          codexConnection({
+            harnessSessionId: THREAD_B,
+            structuredChatNeedsReconnect: controller.needsReconnect,
+          }),
+        ).status,
+      ).toBe('needs_reconnect');
+      expect(sent).toHaveLength(2);
+    } finally {
+      controller.dispose();
+    }
+
+    // Relay path: applyRelayHelloAck transitions waiting_for_thread -> ready and handles rotation.
+    const relayGen = {};
+    const relaySent: import('@remi/shared').ChatSubmitRequest[] = [];
+    const relayTarget = {
+      sessionAttachments: new Map<string, 'attached' | 'queued'>(),
+      relayChatSessions: new Map<string, RelayChatContext>(),
+      structuredChatController: undefined as StructuredChatController | undefined,
+    };
+    const relayController = new StructuredChatController({
+      context: (sid, tid) => {
+        const ctx = relayTarget.relayChatSessions.get(sid);
+        return ctx && ctx.threadId === tid
+          ? { generation: relayGen, sessionId: sid, threadId: tid }
+          : null;
+      },
+      send: (frame) => {
+        relaySent.push(frame);
+        return true;
+      },
+    });
+    relayTarget.structuredChatController = relayController;
+
+    const toRelayConn = (): ConnectionState =>
+      codexConnection({
+        connectionId: RELAY_CONN,
+        mode: 'relay',
+        sessionId: null,
+        structuredChatNeedsReconnect: relayController.needsReconnect,
+        structuredChatRelayChildren: [...relayTarget.relayChatSessions].map(([sid, ctx]) => ({
+          sessionId: sid,
+          harness: ctx.harness,
+          threadId: ctx.threadId,
+          attachState: ctx.attachState,
+          capabilitySupported: ctx.capabilities.includes('structured_chat'),
+        })),
+      });
+
+    try {
+      const makeChildAck = (threadId: string | null): HelloAckMessage => ({
+        type: 'hello_ack',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        serverVersion: '1.0.0',
+        protocolVersion: 1,
+        sessionId: ID,
+        harness: 'codex',
+        harnessSessionId: threadId,
+        attachState: 'attached',
+        acceptsTypedChat: true,
+        capabilities: ['structured_chat', 'workspaces'],
+      });
+      // Initial unbound child hello_ack.
+      const initialAck = makeChildAck(null);
+      applyRelayHelloAck(relayTarget, initialAck);
+      let relaySessions = applyHelloAckSession([], {
+        connectionId: RELAY_CONN,
+        sessionId: ID,
+        relayConnection: true,
+        claudeSessionId: undefined,
+        transcriptPath: undefined,
+        profileDisplay: undefined,
+        message: initialAck,
+      });
+      expect(projectCodexComposerReadiness(relaySessions[0]!, toRelayConn()).status).toBe(
+        'waiting_for_thread',
+      );
+
+      // Pushed child hello_ack with THREAD_A: transitions directly to ready.
+      const boundAck = makeChildAck(THREAD_A);
+      applyRelayHelloAck(relayTarget, boundAck);
+      relaySessions = applyHelloAckSession(relaySessions, {
+        connectionId: RELAY_CONN,
+        sessionId: ID,
+        relayConnection: true,
+        claudeSessionId: undefined,
+        transcriptPath: undefined,
+        profileDisplay: undefined,
+        message: boundAck,
+      });
+      expect(relayController.needsReconnect).toBe(false);
+      expect(projectCodexComposerReadiness(relaySessions[0]!, toRelayConn())).toEqual({
+        status: 'ready',
+        threadId: THREAD_A,
+      });
+
+      // Unsolicited session_list_response also keeps UISession synced with THREAD_A.
+      const baseList = (goldenList as unknown as SessionListResponseMessage).sessions[0]!;
+      relaySessions = mergeSessionList(relaySessions, {
+        connectionId: RELAY_CONN,
+        discovered: discoveredSessions(
+          [
+            {
+              ...baseList,
+              sessionId: ID,
+              source: 'daemon',
+              harness: 'codex',
+              harnessSessionId: THREAD_A,
+              acceptsTypedChat: true,
+            },
+          ],
+          {
+            connectionId: RELAY_CONN,
+            activeSessionId: ID,
+            helloAckSessionId: null,
+            profileDisplay: undefined,
+          },
+        ),
+        evicted: new Set(),
+        helloAckSessionId: null,
+      });
+      expect(projectCodexComposerReadiness(relaySessions[0]!, toRelayConn())).toEqual({
+        status: 'ready',
+        threadId: THREAD_A,
+      });
+
+      // Start submit on THREAD_A then rotate to THREAD_B while in flight -> settles uncertain.
+      const pending = relayController.beginSubmit(ID, THREAD_A, 'Relay submit before rotation');
+      expect(pending.started).toBe(true);
+      if (!pending.started) throw new Error('Expected relay submit to start');
+      const rotatedAck = makeChildAck(THREAD_B);
+      applyRelayHelloAck(relayTarget, rotatedAck);
+      expect(await pending.result).toEqual({ outcome: 'uncertain', code: 'delivery_unknown' });
+      expect(relayController.needsReconnect).toBe(true);
+      expect(relaySent).toHaveLength(1);
+    } finally {
+      relayController.dispose();
+    }
+  });
+
+  test('ChatView renders exact Direct and Relay Codex create/daemon notices with Dismiss and clears transient startup copy on bind', () => {
+    const headlessNotice = [
+      'Codex was started on the host without a terminal, so remi cannot tell whether it reached its prompt: it may be waiting at an Update or Trust prompt, or may already have exited.',
+      'If it does not respond, `remi attach <host>:18766/11111111` shows it, from a machine that can reach that port (<host> is the address you reached this daemon at); that this lets you answer such a prompt has not been checked against a real Codex.',
+      "The worktree was made, but git reported an error after making it, most likely from a hook or filter in the repository; the host's remi log has it.",
+    ].join('\n');
+
+    let store = createEmptyCodexNoticeStore();
+    store = recordCodexCreateNotice(store, 'host:18765' as ConnectionId, ID, headlessNotice);
+    const unbound = { ...session('codex', true), harnessSessionId: null };
+    const waitingConn = codexConnection({ harnessSessionId: null });
+    const directNotice = selectVisibleCodexNotice(store, unbound, 'direct');
+    expect(directNotice?.coversStalledWait).toBe(true);
+
+    const directHtml = renderToStaticMarkup(
+      <ChatView
+        session={unbound}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(unbound, waitingConn)}
+        codexNotice={directNotice}
+        onDismissCodexNotice={() => {}}
+        onRefreshSession={() => {}}
+      />,
+    );
+    expect(directHtml).toContain('data-codex-notice="true"');
+    expect(directHtml).toContain('Update or Trust prompt');
+    expect(directHtml).toContain('remi attach &lt;host&gt;:18766/11111111');
+    expect(directHtml).toContain('The worktree was made, but git reported an error');
+    expect(directHtml).toContain('aria-label="Dismiss notice"');
+
+    // Relay frames the host attach instruction on the host machine and preserves the workspace warning.
+    let relayStore = createEmptyCodexNoticeStore();
+    relayStore = recordCodexCreateNotice(relayStore, RELAY_CONN, ID, headlessNotice);
+    const relayUnbound = {
+      ...session('codex', true),
+      connectionId: RELAY_CONN,
+      harnessSessionId: null,
+    };
+    const relayNotice = selectVisibleCodexNotice(relayStore, relayUnbound, 'relay');
+    const relayHtml = renderToStaticMarkup(
+      <ChatView
+        session={relayUnbound}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(
+          relayUnbound,
+          codexConnection({
+            connectionId: RELAY_CONN,
+            mode: 'relay',
+            sessionId: null,
+            structuredChatRelayChildren: [
+              {
+                sessionId: ID,
+                harness: 'codex',
+                threadId: null,
+                attachState: 'attached',
+                capabilitySupported: true,
+              },
+            ],
+          }),
+        )}
+        codexNotice={relayNotice}
+        onDismissCodexNotice={() => {}}
+      />,
+    );
+    expect(relayHtml).toContain('remi attach localhost:18766/11111111');
+    expect(relayHtml).toContain('on the host machine to see it');
+    expect(relayHtml).toContain('this browser cannot reach that host port directly');
+    expect(relayHtml).toContain(
+      'that this lets you answer such a prompt has not been checked against a real Codex',
+    );
+    expect(relayHtml).not.toContain('clear an Update or Trust prompt');
+    expect(relayHtml).not.toContain('or a machine that can reach');
+    expect(relayHtml).toContain('The worktree was made, but git reported an error');
+
+    // After binding, transient startup-wait lines clear while workspace warning and rotation notice stay.
+    store = clearTransientCodexNoticesOnBind(store, 'host:18765' as ConnectionId, ID);
+    store = recordCodexDaemonNotice(
+      store,
+      'host:18765' as ConnectionId,
+      ID,
+      'remi now follows a new Codex thread; approvals come from it',
+    );
+    const bound = { ...session('codex', true), harnessSessionId: THREAD_A };
+    const boundNotice = selectVisibleCodexNotice(store, bound, 'direct');
+    const boundHtml = renderToStaticMarkup(
+      <ChatView
+        session={bound}
+        messages={[]}
+        onSend={() => {}}
+        onAnswer={() => {}}
+        codexReadiness={projectCodexComposerReadiness(
+          bound,
+          codexConnection({ harnessSessionId: THREAD_A }),
+        )}
+        codexNotice={boundNotice}
+        onDismissCodexNotice={() => {}}
+      />,
+    );
+    expect(boundHtml).not.toContain('Update or Trust prompt');
+    expect(boundHtml).toContain('The worktree was made, but git reported an error');
+    expect(boundHtml).toContain('remi now follows a new Codex thread; approvals come from it');
+  });
 });
