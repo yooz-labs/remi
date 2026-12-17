@@ -180,14 +180,16 @@ The rendered App check additionally pauses its owned hub courier: delivery becom
 These are admission/UI controls, not model completion, deployment acceptance or native app conformance.
 
 
-## Native integration handoff
+## Native client contract
 
 Consume the existing [strict codec](../packages/shared/src/structured-chat.ts),
 [17 positive/213 negative vectors](../packages/shared/tests/fixtures/structured-chat/vectors.json)
 and [ADR 0043](../.context/decisions/0043-structured-chat-submission.md).
 Web reference callers are `packages/web/src/lib/structured-chat.ts`,
 `relay-transport.ts` and `hooks/useConnectionManager.ts`.
-The native developer owns RemiKit/SwiftUI integration; this handoff changes no native files.
+RemiKit supplies the strict codec and one submission controller per verified transport.
+Mac and iPhone detail and Board use the same `MachineStore` readiness projection.
+Codex composers send text only.
 
 ### Client behavior
 
@@ -202,7 +204,9 @@ The native developer owns RemiKit/SwiftUI integration; this handoff changes no n
 9. Preserve the owner-selected existing full-access default and explicit narrower thread settings. The host writer sends no per-turn policy overrides. A new explicit message can start after native systemError; never automatically replay the failed turn.
 10. Reuse existing app foreground/background lifecycle. This contract needs no extra background polling, permanent socket wake-up or push transmission of chat text. Codex image input is outside this text-only contract; keep its image insertion UI unavailable.
 
-### Native acceptance still required
+### Native verification
+
+Owned Direct and Relay source fixtures and headless Mac and iPhone renders passed. Signed physical-device acceptance remains open ([ADR 0011](../.context/decisions/0011-verify-before-you-describe.md)).
 
 Run the strict corpus, first bound turn, start/steer, held-prompt refusal, direct
 and relay routes, uncertainty/no replay/transcript retention, two rapid reconnect

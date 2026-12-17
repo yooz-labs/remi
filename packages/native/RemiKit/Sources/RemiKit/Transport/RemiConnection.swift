@@ -191,6 +191,9 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case answerResult(AnswerResultMessage)
     /// `chatOrigin` is the authenticated socket that received it, the same rule as `error` (#1818).
     case userInputResult(UserInputResultMessage, chatOrigin: UUID? = nil)
+    case structuredChatAdmission(UUID, reconnect: UUID? = nil)
+    case structuredChatAttachment(sessionID: String, StructuredChatAttachment?, generation: UUID)
+    case structuredChatResult(StructuredChatResult, generation: UUID)
     case pushRegistration(RelayPushResponse)
     case relayStreamEnded(clean: Bool)
     /// A strictly decoded `session_terminal_*` answer (ADR 0047).
@@ -213,6 +216,7 @@ public enum RemiConnectionError: Error, Sendable, Equatable {
     case nonTextFrame
     case malformedMessage
     case imageIngressViolation
+    case structuredChatViolation
     case authentication(String)
     /// A secure profile's socket was asked to dial something other than `wss://` (#1641).
     case insecureTransport
@@ -320,6 +324,11 @@ public actor RemiConnection {
     static let directMaximumMessageSize = 1_048_576
 
     private var admittedHello: HelloAckMessage?
+    private var structuredChatGeneration: UUID?
+    private var structuredChatReconnectID: UUID?
+    private var knownCodexSessions: Set<String> = []
+    private var structuredChatAttachments: [String: StructuredChatAttachment] = [:]
+    private var relayStructuredChatChildren: Set<String> = []
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
@@ -489,11 +498,12 @@ public actor RemiConnection {
         runTask = Task { await run() }
     }
 
-    func startIf(_ shouldStart: @Sendable () async -> Bool) async {
+    func startIf(structuredChatReconnect: UUID? = nil, _ shouldStart: @Sendable () async -> Bool) async {
         let capturedStopEpoch = stopEpoch
         guard !shouldRun, !hasStopped else { return }
         guard await shouldStart() else { return }
         guard !shouldRun, !hasStopped, stopEpoch == capturedStopEpoch else { return }
+        structuredChatReconnectID = structuredChatReconnect
         start()
     }
 
@@ -610,10 +620,16 @@ public actor RemiConnection {
     /// Refuses image-family frames always, file-fetch frames in this version, and terminal-view
     /// frames outside an admitted, signed direct `wss://` route allowed by `panePolicy`.
     /// Runs before touching the socket or relay channel so blocked probes write zero wire bytes.
-    private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool) throws {
+    private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool,
+                                       structuredChat: Bool) throws {
         let frameType: String?
         do { frameType = try OutgoingFrameTypeClassifier.topLevelType(in: data) }
         catch { throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing message type.") }
+
+        if let frameType, ImageIngressPreflight.isStructuredChatType(frameType),
+           !structuredChat || frameType != StructuredChatFrame.requestType {
+            throw RemiConnectionError.structuredChatViolation
+        }
 
         if let frameType, ImageIngressPreflight.isImageType(frameType) {
             throw PaneTransportBlocked(reason: "Image frames cannot be sent through this connection.")
@@ -728,10 +744,20 @@ public actor RemiConnection {
     private final class ChatAttempt {
         let origin: UUID
         let imageSendPermit: ImageSendPermit?
+        let legacySession: String?
+        let structuredSession: String?
+        let structuredThread: String?
+        let structuredPermit: StructuredChatSendPermit?
         var invoked = false
-        init(origin: UUID, imageSendPermit: ImageSendPermit? = nil) {
+        init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
+             legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
+             structuredPermit: StructuredChatSendPermit? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
+            self.legacySession = legacySession
+            self.structuredSession = structuredSession
+            self.structuredThread = structuredThread
+            self.structuredPermit = structuredPermit
         }
     }
 
@@ -778,7 +804,7 @@ public actor RemiConnection {
     /// synchronous socket-write boundary also enforces direct WSS Claude child identity, expiry,
     /// and permit ticket entry so a retired/expired image Send can never enter the socket.
     func sendChat(_ message: UserInputMessage, origin: UUID, imageSendPermit: ImageSendPermit? = nil) async -> ChatSendResult {
-        let attempt = ChatAttempt(origin: origin, imageSendPermit: imageSendPermit)
+        let attempt = ChatAttempt(origin: origin, imageSendPermit: imageSendPermit, legacySession: message.sessionId)
         defer { _ = imageSendPermit?.ticket.retire() }
         do {
             #if DEBUG
@@ -797,9 +823,51 @@ public actor RemiConnection {
         }
     }
 
+    func attachRelayStructuredChat(sessionID: String, generation: UUID) async -> Bool {
+        guard configuration.relayPin != nil, applicationAdmitted, structuredChatGeneration == generation,
+              WireGuards.isUUID(sessionID) else { return false }
+        relayStructuredChatChildren.insert(sessionID)
+        let attempt = ChatAttempt(origin: generation, structuredSession: sessionID)
+        let message = HelloMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
+                                   clientVersion: configuration.clientVersion, clientId: configuration.clientId,
+                                   resumeSessionId: sessionID, deviceId: configuration.deviceId,
+                                   clientCapabilities: Self.helloCapabilities(advertiseNativeImages: false))
+        do {
+            try await deliver(encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
+            return true
+        } catch { return false }
+    }
+
+    func sendStructuredChat(_ submission: StructuredChatController.Submission, generation: UUID) async -> Bool {
+        let request = submission.request
+        let attempt = ChatAttempt(origin: generation, structuredSession: request.header.sessionId,
+                                  structuredThread: request.threadID, structuredPermit: submission.permit)
+        do {
+            try await deliver(Data(submission.frame.utf8), validateBeforeSend: nil, chatAttempt: attempt)
+            return true
+        } catch { return false }
+    }
+
+    private func publishStructuredAttachment(_ sessionID: String, _ attachment: StructuredChatAttachment?) {
+        guard let generation = structuredChatGeneration else { return }
+        if attachment?.harness == "codex" { knownCodexSessions.insert(sessionID) }
+        structuredChatAttachments[sessionID] = attachment
+        eventHandler(.structuredChatAttachment(sessionID: sessionID, attachment, generation: generation))
+    }
+
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
         guard let attempt else { return }
-        guard applicationAdmitted, chatSocketID == attempt.origin else { throw RelayFailure.closed }
+        guard applicationAdmitted else { throw RelayFailure.closed }
+        if let session = attempt.structuredSession {
+            guard structuredChatGeneration == attempt.origin else { throw RelayFailure.closed }
+            if let thread = attempt.structuredThread {
+                guard structuredChatAttachments[session]?.boundThread == thread,
+                      attempt.structuredPermit?.claim() == true else { throw RelayFailure.closed }
+            }
+        } else if chatSocketID != attempt.origin {
+            throw RelayFailure.closed
+        }
+        if let session = attempt.legacySession, knownCodexSessions.contains(session) { throw RelayFailure.closed }
         if let permit = attempt.imageSendPermit {
             guard configuration.relayPin == nil,
                   configuration.secureTransport,
@@ -1174,7 +1242,8 @@ public actor RemiConnection {
                          panePolicy: PaneTransportPolicy = .current,
                          requirePaneFamily: Bool = false) async throws {
         if imageAttempt == nil {
-            try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
+            try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily,
+                                      structuredChat: chatAttempt?.structuredThread != nil)
         }
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
@@ -1188,7 +1257,8 @@ public actor RemiConnection {
                 guard self.socket === socket, let channel = self.relayChannel else { throw RelayFailure.closed }
                 try validateBeforeSend?()
                 // Re-check outgoing frame policy right before sealing in case transport state changed while waiting.
-                try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily)
+                try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily,
+                                      structuredChat: chatAttempt?.structuredThread != nil)
                 // A stale local intent is not a failure of this replacement channel. Reject
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
@@ -1263,6 +1333,11 @@ public actor RemiConnection {
                     socket?.cancel(with: .init(rawValue: 4400) ?? .policyViolation, reason: Data("closed".utf8))
                 }
                 closeSocket()
+                if (error as? RemiConnectionError) == .structuredChatViolation {
+                    shouldRun = false
+                    transition(to: .rejected(reason: "The host sent an invalid structured chat frame."))
+                    return
+                }
                 if let connectionError = error as? RemiConnectionError,
                    connectionError == .imageIngressViolation || connectionError == .paneFrameOversize {
                     shouldRun = false
@@ -1416,6 +1491,8 @@ public actor RemiConnection {
             switch error {
             case .oversize, .malformedJSON:
                 throw RemiConnectionError.imageIngressViolation
+            case .invalid(let reason) where reason == "structured_chat":
+                throw RemiConnectionError.structuredChatViolation
             case .invalid(let reason) where reason == "pane_oversize":
                 throw RemiConnectionError.paneFrameOversize
             case .invalid:
@@ -1443,6 +1520,14 @@ public actor RemiConnection {
                 try ImageIngressPreflight.classifyInbound(data)
             }
         }
+        if inboundClass == .structuredChat {
+            guard applicationAdmitted, let generation = structuredChatGeneration,
+                  let frame = try? StructuredChatFrame.decode(data), case .result(let result) = frame else {
+                throw RemiConnectionError.structuredChatViolation
+            }
+            eventHandler(.structuredChatResult(result, generation: generation))
+            return
+        }
         if case .image(let imageType) = inboundClass {
             guard applicationAdmitted else {
                 if configuration.relayPin != nil, relayChannel != nil {
@@ -1455,6 +1540,7 @@ public actor RemiConnection {
             return
         }
         let envelope = try decoder.decode(Envelope.self, from: data)
+        if ImageIngressPreflight.isStructuredChatType(envelope.type) { throw RemiConnectionError.structuredChatViolation }
         if configuration.relayPin != nil && ["auth_challenge", "auth_result", "raw_pty_output", "terminal_resize"].contains(envelope.type) {
             throw RelayFailure.type
         }
@@ -1565,13 +1651,22 @@ public actor RemiConnection {
             }
             initialDirectHelloPending = false
             let message = try decoder.decode(HelloAckMessage.self, from: data)
+            // Legacy machine Hellos can name the machine's own session. Only a different,
+            // explicitly requested session on an admitted channel is a structured child.
+            if configuration.relayPin != nil, applicationAdmitted,
+               let sessionID = message.sessionId, sessionID != admittedHello?.sessionId {
+                guard relayStructuredChatChildren.contains(sessionID),
+                      acceptMachineIdentity(descriptor: message.machine) else { throw RelayFailure.malformed }
+                publishStructuredAttachment(sessionID, StructuredChatAttachment(message))
+                return
+            }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
             if configuration.relayPin == nil, let authenticatedServerPublicKey {
                 learnedDirectServerPublicKey = authenticatedServerPublicKey.base64EncodedString()
             }
             applicationAdmitted = true
             secureNegotiation.set(false)
-            if configuration.relayPin != nil { relayAdmittedAt = .now }
+            if configuration.relayPin != nil, relayAdmittedAt == nil { relayAdmittedAt = .now }
             directDeadline?.cancel()
             directDeadline = nil
             relayDeadline?.cancel()
@@ -1586,7 +1681,22 @@ public actor RemiConnection {
             if boardSocketID == nil { boardSocketID = UUID() }
             admittedHello = message
             transition(to: .connected(sessionId: message.sessionId))
+            if message.harness == "codex", let session = message.sessionId { knownCodexSessions.insert(session) }
             eventHandler(.hello(message, authorityPublicKey: authority))
+            if authority != nil {
+                if structuredChatGeneration == nil {
+                    let generation = UUID()
+                    structuredChatGeneration = generation
+                    eventHandler(.structuredChatAdmission(generation, reconnect: structuredChatReconnectID))
+                    structuredChatReconnectID = nil
+                }
+                if configuration.relayPin == nil, let session = message.sessionId {
+                    for previous in Array(structuredChatAttachments.keys) where previous != session {
+                        publishStructuredAttachment(previous, nil)
+                    }
+                    publishStructuredAttachment(session, StructuredChatAttachment(message))
+                }
+            }
             for buffered in relayHelloBuffer.drain() {
                 guard applicationAdmitted, socket === task else { throw RelayFailure.closed }
                 try await handle(buffered, on: task)
@@ -1624,6 +1734,12 @@ public actor RemiConnection {
                           session.canAttach == true else { return nil }
                     return Data(session.sessionId.utf8)
                 })
+            }
+            knownCodexSessions.formUnion(message.sessions.filter { $0.source == "daemon" && $0.harness == "codex" }.map(\.sessionId))
+            for (sessionID, current) in structuredChatAttachments {
+                var refreshed = current
+                refreshed.update(from: message.sessions.first { $0.sessionId == sessionID })
+                if refreshed != current { publishStructuredAttachment(sessionID, refreshed) }
             }
             eventHandler(.sessions(message))
         case "image_upload_accepted", "image_upload_chunk_ack", "image_upload_result",
@@ -1663,12 +1779,17 @@ public actor RemiConnection {
             let response = try decoder.decode(KillSessionResponseMessage.self, from: data)
             if let sessionID = relayKillRequests.removeValue(forKey: response.requestId), response.success {
                 relayChatAcceptanceSessions.remove(sessionID)
+                publishStructuredAttachment(String(decoding: sessionID, as: UTF8.self), nil)
             }
             eventHandler(.killSessionResponse(response))
         case "session_update":
-            eventHandler(.sessionUpdate(try decoder.decode(SessionUpdateMessage.self, from: data)))
+            let message = try decoder.decode(SessionUpdateMessage.self, from: data)
+            if message.session.endedAt != nil { publishStructuredAttachment(message.session.id, nil) }
+            eventHandler(.sessionUpdate(message))
         case "detach_session_ack":
-            eventHandler(.detachSessionAck(try decoder.decode(DetachSessionAckMessage.self, from: data)))
+            let message = try decoder.decode(DetachSessionAckMessage.self, from: data)
+            if message.success { publishStructuredAttachment(message.sessionId, nil) }
+            eventHandler(.detachSessionAck(message))
         case "remi_status":
             eventHandler(.remiStatus(try decoder.decode(RemiStatusMessage.self, from: data)))
         case "error":
@@ -1684,9 +1805,13 @@ public actor RemiConnection {
             if configuration.relayPin != nil, chatSocketAuthenticated, message.code == "SESSION_NOT_FOUND",
                case .string(let sessionID)? = message.details?["sessionId"] {
                 relayChatAcceptanceSessions.remove(Data(sessionID.utf8))
+                publishStructuredAttachment(sessionID, nil)
             }
             if case .string(let requestID)? = message.details?["requestId"] {
                 relayKillRequests[requestID] = nil
+            }
+            if message.code == "SESSION_ENDED", let sessionID = admittedHello?.sessionId {
+                publishStructuredAttachment(sessionID, nil)
             }
             eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
         case "user_input_result":
@@ -1831,6 +1956,10 @@ public actor RemiConnection {
         relayChatAcceptanceSessions.removeAll()
         relayKillRequests.removeAll()
         admittedHello = nil
+        structuredChatGeneration = nil
+        structuredChatAttachments.removeAll()
+        knownCodexSessions.removeAll()
+        relayStructuredChatChildren.removeAll()
         imageBeginOperation = nil
         wakeImageProgressWaiters()
     }
@@ -1929,6 +2058,7 @@ public actor RemiConnection {
                 }
                 guard String(data: plaintext, encoding: .utf8) != nil else { throw RelayFailure.malformed }
                 do { try await handle(plaintext, on: task) }
+                catch RemiConnectionError.structuredChatViolation { throw RemiConnectionError.structuredChatViolation }
                 catch { throw RelayFailure.malformed }
                 continue
             }

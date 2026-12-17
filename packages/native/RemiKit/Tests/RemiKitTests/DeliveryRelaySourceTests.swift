@@ -74,8 +74,7 @@ struct DeliveryRelaySourceTests {
         let codex = machine.activeSessions.filter { $0.harness == "codex" }
         #expect(Set(codex.map(\.acceptsTypedChat)) == [nil, true, false])
         for row in codex {
-            let harness = store.nativeChatHarness(machineID: machine.id, session: row)
-            #expect(!DiscoverableSession.supportsNativeChat(harness: harness, hasWriter: row.acceptsChat))
+            #expect(!store.nativeChatAvailable(machineID: machine.id, session: row))
             let inputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: row.sessionId)
             let panes = RemiPaneAvailability(ack: inputs.ack, isConnected: inputs.isConnected,
                 terminalBlock: inputs.terminalBlock, filesBlock: inputs.filesBlock)
@@ -84,7 +83,8 @@ struct DeliveryRelaySourceTests {
         }
         let agy = try #require(machine.activeSessions.first { $0.harness == "agy" })
         #expect(agy.acceptsTypedChat == false)
-        #expect(!DiscoverableSession.supportsNativeChat(harness: agy.harness, hasWriter: agy.acceptsChat))
+        #expect(!store.nativeChatAvailable(machineID: machine.id, session: agy))
+        #expect(await !store.sendChat(machineID: machine.id, sessionId: agy.sessionId, content: "owned relay ACP draft"))
         #expect(store.outgoingHistory.isEmpty)
         try await process.writeLine("stats")
         let stats = try await process.readJSONObject()

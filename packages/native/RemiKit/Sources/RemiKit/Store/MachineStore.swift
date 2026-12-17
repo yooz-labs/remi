@@ -547,6 +547,28 @@ public final class MachineStore {
     func ownedStartApprovalPolling(_ endpoint: MachineEndpoint) { startApprovalPolling(for: endpoint) }
     #endif
     public private(set) var transcriptsBySession: [MachineSessionKey: RemiOrderedTranscript] = [:]
+    /// Tracks structured chat for one admitted route generation and its child attachments.
+    private struct StructuredChatRouteState {
+        let lifetime: UUID
+        let connection: UUID
+        let controller: StructuredChatController
+        var attachments: [String: StructuredChatAttachment] = [:]
+        var requestedChildren: Set<String> = []
+        var unavailableChildren: Set<String> = []
+    }
+
+    private struct StructuredChatReconnect {
+        let id = UUID()
+        let lifetime: UUID
+        let connection: UUID
+        let sessionID: String
+    }
+
+    private var structuredChatRoutes: [MachineEndpoint: StructuredChatRouteState] = [:]
+    private var blockedStructuredChat: [MachineEndpoint: UUID] = [:]
+    private var structuredChatReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
+    @ObservationIgnored var structuredChatTimeout: Duration = .seconds(15)
+
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     private var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
     @ObservationIgnored private var outgoingLabels: [OutgoingGroupID: (key: MachineSessionKey, machine: String, session: String)] = [:]
@@ -784,6 +806,8 @@ public final class MachineStore {
         didSet {
             // Retire signers synchronously, before the asynchronous socket stop.
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
+                loseStructuredChatTransport(route)
+                if structuredChatReconnects[route]?.connection == oldGeneration { structuredChatReconnects[route] = nil }
                 // A take-over request on the replaced connection lost its route (M2).
                 for (requestID, pending) in pendingSubagentControls
                 where pending.endpoint == route && pending.generation == oldGeneration {
@@ -2057,6 +2081,7 @@ public final class MachineStore {
         answerTimeoutTasks.removeAll()
         pendingAnswers.removeAll()
         for (endpoint, generation) in connectionGenerations {
+            loseStructuredChatTransport(endpoint)
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
             imageAttachmentsConnectionLost(endpoint)
@@ -2494,6 +2519,11 @@ public final class MachineStore {
         }
         for route in endpoints {
             helloAcksByEndpoint[route] = nil
+        }
+        for route in endpoints {
+            loseStructuredChatTransport(route)
+            blockedStructuredChat[route] = nil
+            structuredChatReconnects[route] = nil
         }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
@@ -2949,33 +2979,207 @@ public final class MachineStore {
     }
 
     private func nativeChatHarness(for key: MachineSessionKey, listedHarness: String?) -> String? {
-        if let endpoint = routeBySession[key],
-           let hello = helloAcksByEndpoint[endpoint], hello.generation == connectionGenerations[endpoint],
-           let sessionID = hello.sessionId, WireGuards.same(sessionID, key.sessionID),
-           !DiscoverableSession.supportsNativeChat(harness: hello.harness) {
-            return hello.harness
+        if let endpoint = routeBySession[key] {
+            if structuredChatRoutes[endpoint]?.attachments[key.sessionID]?.harness == "codex" { return "codex" }
+            if let hello = helloAcksByEndpoint[endpoint], hello.generation == connectionGenerations[endpoint],
+               let sessionID = hello.sessionId, WireGuards.same(sessionID, key.sessionID),
+               hello.harness?.lowercased() == "codex" {
+                return hello.harness
+            }
         }
         return listedHarness
+    }
+
+    public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
+        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
+        let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
+        switch harness {
+        case "codex": return structuredChatComposerState(machineID: machineID, session: session) == .ready
+        case "agy":
+            guard session.acceptsChat, let route = routeBySession[key], route.relayPin == nil,
+                  let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
+                  hello.authorityKey != nil, hello.attachedSessionID == key.sessionID else { return false }
+            return true
+        default: return session.acceptsChat
+        }
+    }
+
+    public func structuredChatComposerState(machineID: String, session: DiscoverableSession) -> StructuredChatComposerState? {
+        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
+        guard nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased() == "codex" else { return nil }
+        guard session.source == "daemon", session.canAttach != false,
+              let machine = machine(withIdentifier: machineID) else { return .unavailable }
+        guard let route = structuredChatEndpoint(for: key, machine: machine) else {
+            return machine.status == .connecting ? .connecting : .unavailable
+        }
+        if structuredChatReconnects[route]?.lifetime == machine.pairingLifetime { return .connecting }
+        if blockedStructuredChat[route] == machine.pairingLifetime { return .needsReconnect }
+        guard let state = structuredChatRoutes[route], state.lifetime == machine.pairingLifetime,
+              state.connection == connectionGenerations[route] else {
+            if machine.status == .connecting || (connections[route] != nil && helloAcksByEndpoint[route] == nil
+                && !failedChildConnections.contains(route) && machine.status == .connected) { return .connecting }
+            return .unavailable
+        }
+        if state.controller.blocked { return .needsReconnect }
+        if state.controller.isSubmitting { return .submitting }
+        guard let attachment = state.attachments[key.sessionID] else {
+            if route.relayPin != nil, !state.unavailableChildren.contains(key.sessionID) { return .connecting }
+            return .unavailable
+        }
+        guard attachment.supportsChat, state.controller.sequenceRefusal(for: key.sessionID) == nil else { return .unavailable }
+        if attachment.threadID == nil { return .waitingForThread }
+        return structuredChatContext(for: key, on: route) == nil ? .unavailable : .ready
+    }
+
+    private func structuredChatEndpoint(for key: MachineSessionKey, machine: MachineState) -> MachineEndpoint? {
+        if let route = routeBySession[key] { return route }
+        if machine.endpoint.relayPin != nil { return machine.endpoint }
+        guard let port = machine.sessions.first(where: { $0.sessionId == key.sessionID })?.wsPort else { return nil }
+        return port == machine.endpoint.port ? machine.endpoint : machine.endpoint.sessionChild(port: port)
+    }
+
+    private func structuredChatContext(for key: MachineSessionKey, on endpoint: MachineEndpoint) -> StructuredChatController.Context? {
+        guard routeBySession[key] == endpoint, let machine = machine(withIdentifier: key.machineID),
+              machine.status == .connected, let state = structuredChatRoutes[endpoint],
+              state.connection == connectionGenerations[endpoint], state.lifetime == machine.pairingLifetime,
+              let session = machine.sessions.first(where: { $0.sessionId == key.sessionID }),
+              session.source == "daemon", session.canAttach != false,
+              let threadID = state.attachments[key.sessionID]?.boundThread else { return nil }
+        return .init(generation: state.controller.generation, sessionID: key.sessionID, threadID: threadID)
+    }
+
+    public func structuredChatTransportID(machineID: String, sessionID: String) -> UUID? {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID), machine.endpoint.relayPin != nil,
+              let endpoint = structuredChatEndpoint(for: key, machine: machine),
+              let state = structuredChatRoutes[endpoint], state.lifetime == machine.pairingLifetime,
+              state.connection == connectionGenerations[endpoint] else { return nil }
+        return state.controller.generation
+    }
+
+    /// Relay attachment is a metadata-only Hello on the already admitted machine channel.
+    public func prepareStructuredChat(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID),
+              let session = machine.sessions.first(where: { $0.sessionId == sessionID }),
+              session.source == "daemon", session.canAttach != false,
+              nativeChatHarness(machineID: machineID, session: session) == "codex",
+              let route = structuredChatEndpoint(for: key, machine: machine), route.relayPin != nil,
+              let connection = connections[route], let state = structuredChatRoutes[route],
+              state.connection == connectionGenerations[route], state.lifetime == machine.pairingLifetime,
+              blockedStructuredChat[route] != machine.pairingLifetime, !state.controller.blocked,
+              state.attachments[sessionID]?.attached != true, !state.requestedChildren.contains(sessionID) else { return }
+        structuredChatRoutes[route]?.requestedChildren.insert(sessionID)
+        structuredChatRoutes[route]?.unavailableChildren.remove(sessionID)
+        let socket = state.controller.generation
+        Task { [weak self] in
+            guard await !connection.attachRelayStructuredChat(sessionID: sessionID, generation: socket),
+                  let self, self.structuredChatRoutes[route]?.controller.generation == socket else { return }
+            self.structuredChatRoutes[route]?.unavailableChildren.insert(sessionID)
+        }
+    }
+
+    public func reconnectStructuredChat(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID),
+              let session = machine.sessions.first(where: { $0.sessionId == sessionID }),
+              structuredChatComposerState(machineID: machineID, session: session) == .needsReconnect,
+              let route = structuredChatEndpoint(for: key, machine: machine),
+              let connection = connections[route], let generation = connectionGenerations[route],
+              structuredChatReconnects[route] == nil else { return }
+        let attempt = StructuredChatReconnect(lifetime: machine.pairingLifetime, connection: generation,
+                                             sessionID: sessionID)
+        structuredChatReconnects[route] = attempt
+        blockedStructuredChat[route] = attempt.lifetime
+        Task { [weak self] in
+            await connection.stop()
+            guard let self, self.connectionIsCurrent(route, generation: generation),
+                  self.connections[route] === connection, self.structuredChatReconnects[route]?.id == attempt.id else { return }
+            await connection.startIf(structuredChatReconnect: attempt.id) { [weak self] in
+                await self?.connectionIsCurrent(route, generation: generation) == true
+            }
+            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            if self.structuredChatReconnects[route]?.id == attempt.id {
+                self.structuredChatReconnects[route] = nil
+            }
+        }
+    }
+
+    private func loseStructuredChatTransport(_ endpoint: MachineEndpoint, blockIfUsed: Bool = false) {
+        guard let state = structuredChatRoutes.removeValue(forKey: endpoint) else { return }
+        state.controller.transportLost(blockIfUsed: blockIfUsed)
+        if state.controller.blocked { blockedStructuredChat[endpoint] = state.lifetime }
+    }
+
+    private func revalidateStructuredChat(on endpoint: MachineEndpoint, machineID: String) {
+        guard let state = structuredChatRoutes[endpoint], let sessionID = state.controller.pendingSessionID else { return }
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        state.controller.updateContext(structuredChatContext(for: key, on: endpoint), sessionID: sessionID)
+    }
+
+    private func sendStructuredChat(_ content: String, key: MachineSessionKey, machine: MachineState) -> Bool {
+        guard let endpoint = routeBySession[key], let connection = connections[endpoint],
+              let state = structuredChatRoutes[endpoint], blockedStructuredChat[endpoint] != machine.pairingLifetime,
+              structuredChatReconnects[endpoint] == nil else {
+            setTransientOperationError("Codex chat is unavailable on this connection. Your draft is still here.")
+            return false
+        }
+        let scope = ensureOutgoingScope(for: machine)
+        let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
+        let socket = state.controller.generation
+        let origin = OutgoingOrigin(endpoint: endpoint, connection: state.connection, socket: socket)
+        var requestID: String?
+        let refusal = state.controller.submit(content, in: structuredChatContext(for: key, on: endpoint),
+                                               timeout: structuredChatTimeout) { request in
+            requestID = request.header.id
+            return trackOutgoing(key: key, id: request.header.id, content: request.content, origin: origin,
+                                 scope: scope, relayAwaitsAcceptance: false, structured: true)
+        } send: { submission in
+            await connection.sendStructuredChat(submission, generation: socket)
+        } settled: { [weak self] outcome in
+            guard let requestID else { return }
+            self?.outgoingByGroup[groupID]?.settleStructured(id: requestID, origin: origin, outcome: outcome)
+            if case .accepted = outcome { self?.reconcileAcceptedOutgoing(for: key) }
+        }
+        if let refusal {
+            let reason = switch refusal {
+            case .malformed: "Enter nonblank Codex chat text of at most 16 KiB without null characters."
+            case .busy: "A Codex message is still awaiting a result."
+            case .sequence: "The Codex chat sequence is exhausted."
+            default: "Codex chat cannot send on this attachment."
+            }
+            setTransientOperationError("\(reason) Your draft is still here.")
+            return false
+        }
+        return true
     }
 
     @discardableResult
     public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
-        guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
-              let connection = connections[endpoint], let chat = await connection.chatOrigin(for: sessionId),
-              connectionGenerations[endpoint] == generation, connections[endpoint] === connection,
-              routeBySession[key] == endpoint else {
+        guard let machine = machine(withIdentifier: key.machineID) else {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
-        guard let machine = machine(withIdentifier: key.machineID) else { return false }
-        let listedHarness = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }?.harness
-        guard DiscoverableSession.supportsNativeChat(harness: nativeChatHarness(for: key, listedHarness: listedHarness))
-        else {
-            latestOperationError = "Use Remi Web on a compatible connection to send Codex chat."
+        let listed = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }
+        if nativeChatHarness(for: key, listedHarness: listed?.harness)?.lowercased() == "codex" {
+            return sendStructuredChat(content, key: key, machine: machine)
+        }
+        guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
+              let connection = connections[endpoint], let chat = await connection.chatOrigin(for: sessionId),
+              connectionGenerations[endpoint] == generation, connections[endpoint] === connection,
+              routeBySession[key] == endpoint, let current = self.machine(withIdentifier: key.machineID) else {
+            latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
-        let scope = ensureOutgoingScope(for: machine)
+        let currentSession = current.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }
+        let currentHarness = nativeChatHarness(for: key, listedHarness: currentSession?.harness)?.lowercased()
+        guard currentHarness != "codex",
+              currentSession.map({ nativeChatAvailable(machineID: current.id, session: $0) }) ?? (currentHarness == nil) else {
+            setTransientOperationError("This session cannot accept chat on its current connection. Your draft is still here.")
+            return false
+        }
+        let scope = ensureOutgoingScope(for: current)
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
         let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: chat.socket)
         let messageID = UUID().uuidString.lowercased()
@@ -3104,7 +3308,7 @@ public final class MachineStore {
     @discardableResult
     func trackOutgoing(key: MachineSessionKey, id: String, content: String, origin: OutgoingOrigin,
                        scope suppliedScope: OutgoingProfileScope? = nil,
-                       relayAwaitsAcceptance: Bool? = nil) -> Bool {
+                       relayAwaitsAcceptance: Bool? = nil, structured: Bool = false) -> Bool {
         let machine = machine(withIdentifier: key.machineID)
         guard let scope = suppliedScope ?? machine.map({ ensureOutgoingScope(for: $0) }) else { return false }
         let groupID = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
@@ -3117,11 +3321,12 @@ public final class MachineStore {
             (chatAcceptanceGenerations[origin.endpoint] == origin.connection)
         guard outgoingByGroup[groupID, default: OutgoingMessages()].add(
             id: id, content: content, origin: origin, groupID: groupID, awaitsAcceptance: awaitsAcceptance,
-            arrivalAtSend: userArrivals[key]?.count ?? 0) else { return false }
+            structured: structured, arrivalAtSend: userArrivals[key]?.count ?? 0) else { return false }
         if outgoingLabels[groupID] == nil {
             outgoingLabels[groupID] = (key, machine?.displayName ?? key.machineID,
                 machine?.sessions.first { $0.sessionId == key.sessionID }?.name ?? key.sessionID)
         }
+        if structured { return true }
         // The receipt deadline covers the wait for the transport handoff. A message that was handed
         // to a daemon that reports acceptance is then governed by the longer acceptance wait,
         // armed at the handoff (`recordOutgoingSendResult`), so the 15 seconds never cuts it short.
@@ -3158,7 +3363,7 @@ public final class MachineStore {
 
     /// Removes this session's accepted messages that the transcript now shows: a user entry with the
     /// same text, stamped no earlier than the message was created (less clock skew). This is display
-    /// reconciliation only, not a delivery claim: acceptance already came from a Claude signal, and
+    /// reconciliation only, not a delivery claim: acceptance already came from a daemon result, and
     /// matching text proves nothing about delivery (#1710). Without a loaded transcript nothing
     /// matches and the message stays as an accepted bubble until dismissed or the session ends.
     private func reconcileAcceptedOutgoing(for key: MachineSessionKey) {
@@ -3547,28 +3752,37 @@ public final class MachineStore {
             },
             stateHandler: { [weak self] state in
                 let epoch = parentHelloReference?.snapshot()?.0
-                Task { @MainActor [weak self] in
-                    #if DEBUG
-                    if endpoint == parent {
-                        switch state {
-                        case .reachabilityFailed, .retrying: await beforeParentReconnectState?()
-                        default: break
-                        }
-                    }
-                    #endif
+                let publish = { @MainActor [weak self] in
                     if let epoch, parentHelloReference?.isCurrent(epoch) != true { return }
                     self?.receive(state, from: endpoint, generation: generation)
                 }
+                #if DEBUG
+                if endpoint == parent, let beforeParentReconnectState {
+                    switch state {
+                    case .reachabilityFailed, .retrying:
+                        Task { @MainActor in await beforeParentReconnectState(); publish() }
+                        return
+                    default: break
+                    }
+                }
+                #endif
+                // The actor emits state and wire events in order. Deliver both through the
+                // same serial queue so an old close cannot retire a newer admission.
+                DispatchQueue.main.async { publish() }
             },
             eventHandler: { [weak self] event in
                 let epoch = parentHelloReference?.snapshot()?.0
-                Task { @MainActor [weak self] in
-                    #if DEBUG
-                    if endpoint == parent, case .hello = event { await beforeParentHello?() }
-                    #endif
+                let publish = { @MainActor [weak self] in
                     if case .hello = event, let epoch, parentHelloReference?.isCurrent(epoch) != true { return }
                     self?.receive(event, from: endpoint, generation: generation, callbackEpoch: epoch)
                 }
+                #if DEBUG
+                if endpoint == parent, case .hello = event, let beforeParentHello {
+                    Task { @MainActor in await beforeParentHello(); publish() }
+                    return
+                }
+                #endif
+                DispatchQueue.main.async { publish() }
             }
         )
         if let parentHelloReference {
@@ -3951,6 +4165,7 @@ public final class MachineStore {
             admittedSockets[endpoint] = nil
         }
         if case .connected = state {} else {
+            loseStructuredChatTransport(endpoint)
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
@@ -4091,6 +4306,15 @@ public final class MachineStore {
         }
 
         defer {
+            switch event {
+            case .sessions, .sessionUpdate, .detachSessionAck, .killSessionResponse, .hello:
+                if machines.indices.contains(index) {
+                    for route in Array(structuredChatRoutes.keys) where parentByConnection[route] == parent {
+                        revalidateStructuredChat(on: route, machineID: machines[index].id)
+                    }
+                }
+            default: break
+            }
             if endpoint == parent {
                 switch event {
                 case .hello, .sessions: invalidateLocalConfigIfStale()
@@ -4099,6 +4323,31 @@ public final class MachineStore {
             }
         }
         switch event {
+        case .structuredChatAdmission(let socket, let reconnectID):
+            guard currentParentSocket || endpoint != parent, let connection = connectionGenerations[endpoint] else { return }
+            if structuredChatRoutes[endpoint]?.controller.generation != socket {
+                loseStructuredChatTransport(endpoint)
+                structuredChatRoutes[endpoint] = .init(lifetime: machines[index].pairingLifetime, connection: connection,
+                                                      controller: .init(generation: socket))
+            }
+            if let reconnect = structuredChatReconnects[endpoint], reconnect.id == reconnectID,
+               reconnect.connection == generation, reconnect.lifetime == machines[index].pairingLifetime {
+                structuredChatReconnects[endpoint] = nil
+                blockedStructuredChat[endpoint] = nil
+                prepareStructuredChat(machineID: machines[index].id, sessionID: reconnect.sessionID)
+            }
+        case .structuredChatAttachment(let sessionID, let attachment, let socket):
+            guard let state = structuredChatRoutes[endpoint], state.controller.generation == socket else { return }
+            structuredChatRoutes[endpoint]?.attachments[sessionID] = attachment
+            if attachment == nil || attachment?.attached == false {
+                structuredChatRoutes[endpoint]?.unavailableChildren.insert(sessionID)
+                structuredChatRoutes[endpoint]?.requestedChildren.remove(sessionID)
+            }
+            revalidateStructuredChat(on: endpoint, machineID: machines[index].id)
+        case .structuredChatResult(let result, let socket):
+            let key = MachineSessionKey(machineID: machines[index].id, sessionID: result.header.sessionId)
+            structuredChatRoutes[endpoint]?.controller.receive(result, generation: socket,
+                current: structuredChatContext(for: key, on: endpoint))
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -4150,7 +4399,10 @@ public final class MachineStore {
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
             // An ended session is no longer this socket's attachment (M2).
-            if message.session.endedAt != nil { endBoardAttachment(message.session.id, on: endpoint) }
+            if message.session.endedAt != nil {
+                endBoardAttachment(message.session.id, on: endpoint)
+                dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
+            }
         case .detachSessionAck(let message):
             // A detach, possibly by another client, leaves this socket open but unattached (M2).
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
@@ -4161,6 +4413,8 @@ public final class MachineStore {
         case .fileFetch(let message):
             receiveFileFetch(message, from: endpoint, machineIndex: index)
         case .relayStreamEnded(let clean):
+            // Child-owner loss closes the machine channel with an authenticated BYE.
+            loseStructuredChatTransport(endpoint, blockIfUsed: true)
             if !clean { latestOperationError = "The relay closed without an authenticated ending. Check the session for uncertain delivery." }
         case .relayReady:
             pendingRelayIDs.remove(parent.id)

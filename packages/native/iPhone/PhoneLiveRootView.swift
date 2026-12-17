@@ -476,6 +476,8 @@ struct PhoneLiveRootView: View {
             onManageMachines: { activeSheet = .machines },
             onDismissError: store.clearLatestError,
             onDismissNotice: dismissNotice,
+            onPrepareStructuredChat: { store.prepareStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
+            onReconnectStructuredChat: { store.reconnectStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
             onSubagentControl: requestSubagentControl
         )
     }
@@ -751,7 +753,9 @@ struct PhoneLiveRootView: View {
                     )],
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
-                    acceptsTypedChat: DiscoverableSession.supportsNativeChat(harness: harness, hasWriter: session.acceptsChat),
+                    acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
+                    structuredChat: store.structuredChatComposerState(machineID: machine.id, session: session),
+                    structuredChatTransportID: store.structuredChatTransportID(machineID: machine.id, sessionID: session.sessionId),
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
                 )
@@ -1125,11 +1129,15 @@ struct PhoneLiveRootView: View {
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),
             initialPane: route.pane,
-            imageAttachment: imageAttachment(for: session),
+            imageAttachment: session.structuredChat == nil ? imageAttachment(for: session) : nil,
+            onStructuredChatReconnect: { store.reconnectStructuredChat(machineID: session.machineID, sessionID: session.id) },
             onSubagentControl: { requestSubagentControl(session, $0) }
         )
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
+        .task(id: session.structuredChatTransportID) {
+            store.prepareStructuredChat(machineID: session.machineID, sessionID: session.id)
+        }
         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: route.conversationID ?? session.id)) {
             store.ensureTranscript(machineID: session.machineID, sessionId: route.conversationID ?? session.id)
         }

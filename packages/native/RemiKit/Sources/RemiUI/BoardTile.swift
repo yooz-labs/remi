@@ -82,6 +82,8 @@ public struct RemiBoardTileExtras {
     public var imageAvailability: RemiBoardTileImageAvailability?
     /// Sends a delegated worker's Take over or Hand back (M2); nil shows no control.
     public var onSubagentControl: ((SubagentControlAction) -> Void)?
+    public var onPrepareStructuredChat: (() -> Void)?
+    public var onReconnectStructuredChat: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -91,9 +93,13 @@ public struct RemiBoardTileExtras {
         growsToContent: Bool = false,
         cornerResize: RemiBoardCornerResize? = nil,
         imageAvailability: RemiBoardTileImageAvailability? = nil,
-        onSubagentControl: ((SubagentControlAction) -> Void)? = nil
+        onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
+        onPrepareStructuredChat: (() -> Void)? = nil,
+        onReconnectStructuredChat: (() -> Void)? = nil
     ) {
         self.onSubagentControl = onSubagentControl
+        self.onPrepareStructuredChat = onPrepareStructuredChat
+        self.onReconnectStructuredChat = onReconnectStructuredChat
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -215,7 +221,7 @@ public struct RemiBoardTile<Question: View>: View {
     private var canSend: Bool {
         RemiBoardTileStateRules.canSend(
             draft: draft, isLive: session.isLive, state: sendState,
-            acceptsTypedChat: session.acceptsTypedChat
+            acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil
         )
     }
 
@@ -273,6 +279,9 @@ public struct RemiBoardTile<Question: View>: View {
         .accessibilityLabel(accessibilityLabel)
         .onChange(of: placementDragging) { _, active in
             if !active { extras.placement?.onCancelDrag() }
+        }
+        .task(id: session.structuredChatTransportID) {
+            if session.structuredChat != nil { extras.onPrepareStructuredChat?() }
         }
         .onDisappear { extras.placement?.onCancelDrag() }
     }
@@ -490,9 +499,15 @@ public struct RemiBoardTile<Question: View>: View {
     /// In place of the composer for a live session without native chat delivery: no text
     /// field, so focus never lands on a disabled one.
     private var readOnlyNotice: some View {
-        Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
+        Group {
+            if let structuredChat = session.structuredChat {
+                RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectStructuredChat)
+            } else {
+                Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
+                    .foregroundStyle(.secondary)
+            }
+        }
             .font(RemiTheme.Typography.metadata)
-            .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, RemiTheme.Spacing.xs)
             .padding(.vertical, RemiTheme.Spacing.xs)
@@ -502,7 +517,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     private var quickComposer: some View {
         HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
-            if RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
+            if session.structuredChat == nil, RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
                 RemiImageAttachmentButton(
                     compact: true,
                     availability: extras.imageAvailability,
@@ -724,7 +739,7 @@ public struct RemiBoardTile<Question: View>: View {
             let sent = await onSend(text)
             sendState = sent ? RemiBoardTileSendState() : RemiBoardTileSendState(sendFailed: true)
             // Text typed while the send was in flight is not the sent text; keep it.
-            if sent, draft == text { draft = "" }
+            if sent, draft.utf8.elementsEqual(text.utf8) { draft = "" }
         }
     }
 }
@@ -804,18 +819,22 @@ private struct FeedLine: View {
                 .padding(.vertical, RemiTheme.Spacing.xxs)
                 .background(RemiTheme.Color.attentionWash, in: .rect(cornerRadius: RemiTheme.Radius.compact))
                 .frame(maxWidth: .infinity, alignment: .trailing)
-        case .pending(_, let text, _):
-            Text(text)
-                .font(.callout)
-                .lineLimit(3)
-                .padding(.horizontal, RemiTheme.Spacing.xs)
-                .padding(.vertical, RemiTheme.Spacing.xxs)
-                .overlay {
-                    RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
-                        .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        case .pending(_, let text, let state):
+            VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
+                Text(text).font(.callout).lineLimit(3)
+                if state.isStructured {
+                    Text(state.title).font(.caption).foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .accessibilityLabel("Your message, not confirmed yet")
+            }
+            .padding(.horizontal, RemiTheme.Spacing.xs)
+            .padding(.vertical, RemiTheme.Spacing.xxs)
+            .overlay {
+                RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
+                    .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: state.confirmsAcceptance ? [] : [4, 3]))
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(state.isStructured ? state.guidance : "")
         case .agent(_, let text):
             Text(text)
                 .font(.callout)

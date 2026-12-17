@@ -26,8 +26,7 @@ public indirect enum WireJSON: Sendable, Equatable {
         try parse(data, maxBytes: maxFrameBytes, maxNodes: maxNodes)
     }
 
-    /// The same grammar with larger limits, for reading large trusted files (the shared vector
-    /// corpora). Internal, so the public entry points are always strict.
+    /// The same grammar with explicit bounds for structured chat and shared vector corpora.
     static func parse(_ data: Data, maxBytes: Int, maxNodes: Int) throws -> WireJSON {
         guard data.count <= maxBytes else { throw WireFrameError.oversize }
         let bytes = [UInt8](data)

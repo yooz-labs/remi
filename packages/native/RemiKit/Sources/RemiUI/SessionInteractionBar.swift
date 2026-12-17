@@ -32,11 +32,46 @@ public enum RemiReadOnlyChat {
             let web = "Codex chat is available in Remi Web on a compatible connection."
             return terminalAvailable ? web + " Terminal view is also available." : web
         }
-        return "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi; reply in the terminal."
+        let message = "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
+        return terminalAvailable ? message + " Terminal view is available." : message
     }
 
     static func symbol(harness: String) -> String {
-        DiscoverableSession.supportsNativeChat(harness: harness) ? "terminal" : "eye"
+        "eye"
+    }
+}
+
+struct RemiStructuredChatNotice: View {
+    let state: StructuredChatComposerState
+    var terminalAvailable = false
+    var onReconnect: (() -> Void)?
+
+    static func message(for state: StructuredChatComposerState, terminalAvailable: Bool) -> String {
+        let message = switch state {
+        case .connecting: "Connecting to Codex chat…"
+        case .waitingForThread: "Waiting for Codex to bind a thread."
+        case .ready: "Codex chat is ready."
+        case .submitting: "Waiting for the Codex submission result…"
+        case .unavailable: "Codex chat is unavailable on this connection."
+        case .needsReconnect: "Check the conversation and reconnect to send a new message."
+        }
+        if terminalAvailable, state == .waitingForThread || state == .unavailable {
+            return message + " Terminal view is available."
+        }
+        return message
+    }
+
+    var body: some View {
+        HStack(spacing: RemiTheme.Spacing.s) {
+            Text(Self.message(for: state, terminalAvailable: terminalAvailable))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if state == .needsReconnect, let onReconnect {
+                Button("Reconnect", action: onReconnect)
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+            }
+        }
     }
 }
 
@@ -58,6 +93,10 @@ enum RemiComposerSubmission {
 /// authority. A future transfer owner must replace it only after the secure route is qualified.
 struct RemiImageAttachmentNotice {
     static let message = "Image attachments are not available in this version of the app."
+
+    static func isOffered(for state: RemiSessionInteractionState, structuredChat: StructuredChatComposerState?) -> Bool {
+        structuredChat == nil && RemiImageAttachmentNotice.isOffered(for: state)
+    }
 
     static func isOffered(for state: RemiSessionInteractionState) -> Bool {
         if case .liveMain = state { return isOffered(isLiveMain: true) }
@@ -173,7 +212,7 @@ public final class RemiSessionSendController {
     public init() {}
 
     public func observeDraft(_ draft: String) {
-        if lastObservedDraft != draft {
+        if lastObservedDraft?.utf8.elementsEqual(draft.utf8) != true {
             lastObservedDraft = draft
             draftRevision &+= 1
         }
@@ -189,16 +228,23 @@ public final class RemiSessionSendController {
         currentDraft: @escaping @MainActor () -> String,
         clearDraft: @escaping @MainActor () -> Void,
         hasConfirmedImageDraft: Bool,
+        preserveText: Bool = false,
         onSend: @escaping (String) async -> Bool
     ) -> Bool {
         let promptWaiting: Bool
         if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return false }
         guard !promptWaiting else { return false }
         let draftText = currentDraft()
-        guard let content = RemiComposerSubmission.submissionContent(
-            from: draftText,
-            hasConfirmedImageDraft: hasConfirmedImageDraft
-        ) else { return false }
+        let content: String
+        if preserveText {
+            guard !draftText.isEmpty else { return false }
+            content = draftText
+        } else {
+            guard let prepared = RemiComposerSubmission.submissionContent(
+                from: draftText, hasConfirmedImageDraft: hasConfirmedImageDraft
+            ) else { return false }
+            content = prepared
+        }
         guard !isSending else { return false }
 
         observeDraft(draftText)
@@ -214,7 +260,7 @@ public final class RemiSessionSendController {
                 // Clear ONLY when the draft still matches the exact revision that was submitted.
                 if !content.isEmpty,
                    self.draftRevision == submittedRevision,
-                   currentDraft() == submittedDraft {
+                   currentDraft().utf8.elementsEqual(submittedDraft.utf8) {
                     clearDraft()
                 }
             } else {
@@ -248,6 +294,8 @@ public struct RemiSessionInteractionBar: View {
     @Binding private var draft: String
     private let state: RemiSessionInteractionState
     private let terminalAvailable: Bool
+    private let structuredChat: StructuredChatComposerState?
+    private let onReconnect: (() -> Void)?
     private let onSend: (String) async -> Bool
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
@@ -264,6 +312,8 @@ public struct RemiSessionInteractionBar: View {
         draft: Binding<String>,
         state: RemiSessionInteractionState,
         terminalAvailable: Bool = false,
+        structuredChat: StructuredChatComposerState? = nil,
+        onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
@@ -274,6 +324,8 @@ public struct RemiSessionInteractionBar: View {
         _draft = draft
         self.state = state
         self.terminalAvailable = terminalAvailable
+        self.structuredChat = structuredChat
+        self.onReconnect = onReconnect
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.imageAttachment = imageAttachment
@@ -293,7 +345,7 @@ public struct RemiSessionInteractionBar: View {
                 // One stack, so the banner sits under the composer and the bar's padding, column and
                 // material apply to the pair once.
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-                    if let imageAttachment, imageAttachment.state.phase != .idle {
+                    if structuredChat == nil, let imageAttachment, imageAttachment.state.phase != .idle {
                         RemiImageAttachmentStatusStrip(actions: imageAttachment, promptWaiting: promptWaiting)
                     }
                     RemiComposer(
@@ -307,13 +359,18 @@ public struct RemiSessionInteractionBar: View {
                         onSend: sendDraft,
                         onInterrupt: onInterrupt
                     ) {
-                        if RemiImageAttachmentNotice.isOffered(for: state) {
+                        if RemiImageAttachmentNotice.isOffered(for: state, structuredChat: structuredChat) {
                             if let imageAttachment {
                                 RemiImageAttachmentControl(actions: imageAttachment)
                             } else {
                                 RemiImageAttachmentButton()
                             }
                         }
+                    }
+                    if structuredChat == .ready, !promptWaiting, !activeSendController.isSending,
+                       RemiComposerSubmission.content(from: draft) == nil, StructuredChatFrame.validText(draft) {
+                        Button("Send message", action: sendDraft)
+                            .buttonStyle(.bordered)
                     }
                     if activeSendController.sendFailed {
                         RemiFeedbackBanner(
@@ -330,14 +387,18 @@ public struct RemiSessionInteractionBar: View {
                     systemImage: "eye"
                 )
             case .liveReadOnly(let harness):
-                // Verbatim: the harness name comes from the machine, never a localization key.
-                Label(
-                    RemiReadOnlyChat.notice(harness: harness, terminalAvailable: terminalAvailable),
-                    systemImage: RemiReadOnlyChat.symbol(harness: harness)
-                )
+                if let structuredChat {
+                    RemiStructuredChatNotice(state: structuredChat, terminalAvailable: terminalAvailable, onReconnect: onReconnect)
+                        .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                } else {
+                    Label(
+                        RemiReadOnlyChat.notice(harness: harness, terminalAvailable: terminalAvailable),
+                        systemImage: RemiReadOnlyChat.symbol(harness: harness)
+                    )
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                }
             case .finished:
                 readOnlyLabel(
                     "Finished conversation · Read only",
@@ -401,12 +462,12 @@ public struct RemiSessionInteractionBar: View {
     }
 
     private func hasConfirmedImageDraft(promptWaiting: Bool) -> Bool {
-        guard !promptWaiting, let imageAttachment else { return false }
+        guard structuredChat == nil, !promptWaiting, let imageAttachment else { return false }
         return imageAttachment.canSendImageOnly && imageAttachment.state.canSendImageOnly
     }
 
     private func composerPasteImageAction(promptWaiting: Bool) -> (() -> Void)? {
-        guard !promptWaiting,
+        guard structuredChat == nil, !promptWaiting,
               !activeSendController.isSending,
               let imageAttachment,
               imageAttachment.unavailableReason == nil,
@@ -425,6 +486,7 @@ public struct RemiSessionInteractionBar: View {
             currentDraft: { draft },
             clearDraft: { draft = "" },
             hasConfirmedImageDraft: allowEmpty,
+            preserveText: structuredChat != nil,
             onSend: onSend
         )
     }
@@ -435,6 +497,8 @@ public extension View {
         draft: Binding<String>,
         state: RemiSessionInteractionState,
         terminalAvailable: Bool = false,
+        structuredChat: StructuredChatComposerState? = nil,
+        onReconnect: (() -> Void)? = nil,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         imageAttachment: RemiImageAttachmentActions? = nil,
@@ -448,6 +512,8 @@ public extension View {
                     draft: draft,
                     state: state,
                     terminalAvailable: terminalAvailable,
+                    structuredChat: structuredChat,
+                    onReconnect: onReconnect,
                     atLatest: atLatest,
                     onJumpToLatest: onJumpToLatest,
                     imageAttachment: imageAttachment,

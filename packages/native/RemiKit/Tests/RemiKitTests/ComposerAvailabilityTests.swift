@@ -78,6 +78,45 @@ struct ComposerAvailabilityTests {
         #expect(!DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: false))
     }
 
+    @MainActor @Test func oneStoreProjectionDrivesDetailAndBoardAcrossCodexStates() async throws {
+        let fixture = try StructuredChatProjectionFixture()
+        let store = fixture.store
+        defer { store.stop() }
+        let session = fixture.sessionID
+        let machine = fixture.machineID
+        func check(_ expected: StructuredChatComposerState) throws {
+            let row = try #require(store.machine(withIdentifier: machine)?.sessions.first)
+            let state = store.structuredChatComposerState(machineID: machine, session: row)
+            let available = store.nativeChatAvailable(machineID: machine, session: row)
+            #expect(state == expected)
+            #expect(available == (expected == .ready))
+            let summary = RemiSessionSummary(id: row.sessionId, machineID: machine, machineName: "Owned",
+                name: "Owned Codex", harness: "codex", project: "Fixture", status: .idle, isLive: true,
+                acceptsTypedChat: available, structuredChat: state)
+            let detail = RemiSessionInteractionState.resolve(sessionIsLive: summary.isLive, selectedViewID: "",
+                hasWaitingQuestions: false, acceptsTypedChat: summary.hasComposer, harness: summary.harness)
+            let board = RemiBoardTileStateRules.canSend(draft: "owned", isLive: summary.isLive,
+                state: RemiBoardTileSendState(), acceptsTypedChat: summary.acceptsTypedChat, structuredChat: true)
+            #expect(board == (expected == .ready))
+            #expect(detail == (expected == .ready ? .liveMain(promptWaiting: false) : .liveReadOnly(harness: "codex")))
+            #expect(!RemiImageAttachmentNotice.isOffered(for: detail, structuredChat: state))
+            #expect(!RemiStructuredChatNotice.message(for: expected, terminalAvailable: false).contains("Terminal"))
+        }
+        try check(.connecting)
+        try fixture.admit(supportsChat: false)
+        try check(.unavailable)
+        try fixture.admit()
+        try check(.waitingForThread)
+        #expect(RemiStructuredChatNotice.message(for: .waitingForThread, terminalAvailable: true).contains("Terminal"))
+        try fixture.admit(thread: fixture.threadID)
+        try check(.ready)
+        #expect(await store.sendChat(machineID: machine, sessionId: session, content: "owned pending row"))
+        try check(.submitting)
+        store.receive(.stopped, from: fixture.endpoint, generation: fixture.connection)
+        try check(.needsReconnect)
+        #expect(store.outgoingMessages(machineID: machine, sessionID: session).last?.delivery == .structured(.uncertain(.deliveryUnknown)))
+    }
+
     @Test func aLiveSessionWithoutAWriterIsReadOnly() {
         #expect(RemiSessionInteractionState.resolve(
             sessionIsLive: true, selectedViewID: "", hasWaitingQuestions: false,
@@ -118,7 +157,7 @@ struct ComposerAvailabilityTests {
 
     @Test func theNoticeNamesTheHarness() {
         #expect(RemiReadOnlyChat.notice(harness: "agy")
-            == "This Antigravity session is read-only from Remi; reply in the terminal.")
+            == "This Antigravity session is read-only from Remi.")
     }
 
     // MARK: Board
@@ -221,5 +260,52 @@ struct ComposerAvailabilityTests {
         #expect(try #require(row(store)).acceptsTypedChat == false)
         store.receive(.sessions(try agyList(acceptsTypedChat: true)), from: endpoint, generation: second)
         #expect(try #require(row(store)).acceptsTypedChat == true)
+    }
+}
+
+/// Injects actual decoded protocol values through the store callback, before any socket is opened.
+@MainActor
+struct StructuredChatProjectionFixture {
+    let endpoint = MachineEndpoint(host: "192.0.2.16", port: 29416)
+    let sessionID = UUID().uuidString.lowercased()
+    let threadID = UUID().uuidString.lowercased()
+    let socket = UUID()
+    let store: MachineStore
+    let machineID: String
+    let connection: UUID
+
+    init() throws {
+        store = MachineStore(endpoints: [endpoint], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        machineID = try #require(store.machines.first?.id)
+        connection = try #require(store.connectionGenerations[endpoint])
+        var census = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("session_list_response_accepts_typed_chat")) as? [String: Any])
+        var row = try #require((census["sessions"] as? [[String: Any]])?.first)
+        row["sessionId"] = sessionID
+        row["harness"] = "codex"
+        row["canAttach"] = true
+        row["wsPort"] = endpoint.port
+        census["sessions"] = [row]
+        census["daemonPorts"] = [endpoint.port]
+        let response = try JSONDecoder().decode(SessionListResponse.self, from: JSONSerialization.data(withJSONObject: census))
+        store.receive(.sessions(response), from: endpoint, generation: connection)
+        store.receive(.connecting(attempt: 1), from: endpoint, generation: connection)
+    }
+
+    func admit(thread: String? = nil, supportsChat: Bool = true, attached: Bool = true) throws {
+        var data = try #require(JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("hello_ack")) as? [String: Any])
+        data["sessionId"] = sessionID
+        data["harness"] = "codex"
+        data["harnessSessionId"] = thread
+        data["attachState"] = attached ? "attached" : "queued"
+        data["capabilities"] = supportsChat ? ["structured_chat"] : []
+        let hello = try JSONDecoder().decode(HelloAckMessage.self, from: JSONSerialization.data(withJSONObject: data))
+        store.receive(.hello(hello, authorityPublicKey: Data(repeating: 1, count: 32)), from: endpoint, generation: connection)
+        store.receive(.structuredChatAdmission(socket), from: endpoint, generation: connection)
+        store.receive(.structuredChatAttachment(sessionID: sessionID, StructuredChatAttachment(hello), generation: socket),
+                      from: endpoint, generation: connection)
     }
 }
