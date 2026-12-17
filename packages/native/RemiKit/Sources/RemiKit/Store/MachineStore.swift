@@ -3139,6 +3139,7 @@ public final class MachineStore {
         } settled: { [weak self] outcome in
             guard let requestID else { return }
             self?.outgoingByGroup[groupID]?.settleStructured(id: requestID, origin: origin, outcome: outcome)
+            if case .accepted = outcome { self?.reconcileAcceptedOutgoing(for: key) }
         }
         if let refusal {
             let reason = switch refusal {

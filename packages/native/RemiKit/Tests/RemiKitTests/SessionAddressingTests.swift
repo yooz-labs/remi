@@ -134,6 +134,39 @@ struct SessionAddressingTests {
         #expect(rows().last?.delivery == .structured(.uncertain(.deliveryUnknown)))
     }
 
+    @Test func structuredAcceptanceRetiresWhenTranscriptArrivesFirstAndKeepsUncertainty() async throws {
+        let fixture = try StructuredChatProjectionFixture()
+        let store = fixture.store
+        defer { store.stop() }
+        try fixture.admit(thread: fixture.threadID)
+
+        let key = store.sessionKey(machineID: fixture.machineID, sessionID: fixture.sessionID)
+        let origin = OutgoingOrigin(endpoint: fixture.endpoint, connection: fixture.connection, socket: fixture.socket)
+        let text = "matching Codex message"
+        let uncertainID = UUID().uuidString.lowercased()
+        try #require(store.trackOutgoing(key: key, id: uncertainID, content: text, origin: origin))
+        let groupID = try #require(store.outgoingBySession[key]?.items.first?.groupID)
+        try #require(store.recordOutgoingSendResult(.uncertain, groupID: groupID, messageID: uncertainID, origin: origin))
+
+        try #require(await store.sendChat(machineID: fixture.machineID, sessionId: fixture.sessionID, content: text))
+        let pending = try #require(store.outgoingBySession[key]?.items.last)
+        try #require(pending.delivery == .structuredPending)
+        let entry = try transcriptContent(sessionID: fixture.sessionID, text: text, role: "user",
+                                          entryUuid: UUID().uuidString, createdAt: Date())
+        store.receive(.transcript(entry), from: fixture.endpoint, generation: fixture.connection)
+        #expect(store.outgoingBySession[key]?.items.map(\.delivery) == [.uncertain, .structuredPending])
+
+        let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
+                                sessionId: fixture.sessionID)
+        let accepted = StructuredChatOutcome.accepted(method: .start, turnID: fixture.threadID)
+        let result = StructuredChatResult(header: header, sequence: 1, requestID: pending.id, outcome: accepted)
+        store.receive(.structuredChatResult(result, generation: fixture.socket),
+                      from: fixture.endpoint, generation: fixture.connection)
+        let rows = store.outgoingMessages(machineID: fixture.machineID, sessionID: fixture.sessionID)
+        #expect(rows.map(\.id) == [uncertainID])
+        #expect(rows.first?.delivery == .uncertain)
+    }
+
     private func transcriptContent(
         sessionID: String, text: String, role: String? = nil, entryUuid: String? = nil, createdAt: Date? = nil
     ) throws -> TranscriptContentMessage {

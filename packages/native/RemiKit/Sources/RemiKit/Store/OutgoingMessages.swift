@@ -43,10 +43,9 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public enum Delivery: Sendable, Equatable {
         case sending
         case handedOff
-        /// Claude Code reported that it submitted exactly this text (#1818): the only positive
-        /// proof of agent acceptance. The row stays, drawn as an ordinary sent message, until the
-        /// transcript shows that message (`removeAccepted`), so it never vanishes before it can be
-        /// seen elsewhere.
+        /// Claude Code reported that it submitted exactly this text (#1818), so the row is drawn
+        /// as an ordinary sent message. This case and a Codex `accepted` result (#1207) are the
+        /// accepted intents that retire on a transcript match (`removeAccepted`) and are evicted first.
         case accepted
         case refused
         case uncertain
@@ -89,9 +88,9 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
 
 /// Bounded, memory-only intent history for one machine/session. Text matches, ACKs, age and
 /// reconnects prove no per-message outcome, so an unsettled or refused intent leaves only by
-/// explicit dismissal. An intent Claude reported accepting (#1818) is the exception: delivery is
-/// already proven, so it also leaves once the transcript shows the message (`removeAccepted`), and
-/// it is the first thing evicted when the bounds below would otherwise refuse a new send.
+/// explicit dismissal. An intent with a daemon-confirmed acceptance (Claude #1818 or a Codex
+/// `accepted` result, #1207) is the exception. It also leaves once the transcript shows the message
+/// (`removeAccepted`) and is evicted first when the bounds below would otherwise refuse a new send.
 public struct OutgoingMessages: Sendable, Equatable {
     public static let limit = 50
     public private(set) var items: [OutgoingMessage] = []
