@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createIdentity } from '@remi/shared';
-import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { IdentityStore, UnknownAuthorizedKeyError } from '../../src/auth/identity-store.ts';
 
 let directory: string;
 let store: IdentityStore;
@@ -217,3 +217,65 @@ test('secure grant epoch: a real second process cannot revoke inside the synchro
   expect(fs.existsSync(finished)).toBe(true);
   expect(store.captureAuthorizationEpoch(identity.publicKey)).toBeNull();
 }, 10000);
+
+test('settings scope (#1805): existing records hold none; grant, regrant and revoke are separate generations under the key lock', async () => {
+  const identity = await createIdentity();
+  await store.addAuthorizedKey(identity.publicKey, 'synthetic settings');
+  const authorizationEpoch = records().keys[0]?.['authorizationEpoch'];
+  expect(records().keys[0]).not.toHaveProperty('settingsGrant');
+  expect(store.hasSettingsGrant(identity.fingerprint)).toBe(false);
+  const before = store.withSettingsAuthority(identity.publicKey, (authority) => authority);
+  expect(before).toEqual({
+    fingerprint: identity.fingerprint,
+    label: 'synthetic settings',
+    authorizationEpoch: authorizationEpoch as string,
+    settingsGrant: null,
+  });
+
+  expect(store.grantSettings(identity.fingerprint)).toBe(true);
+  const first = records().keys[0]?.['settingsGrant'];
+  expect(typeof first).toBe('string');
+  expect(Buffer.from(first as string, 'base64url').length).toBe(32);
+  expect(first).not.toBe(authorizationEpoch);
+  expect(records().keys[0]?.['authorizationEpoch']).toBe(authorizationEpoch);
+  // A repeated grant keeps the generation a pending write captured.
+  expect(store.grantSettings(identity.fingerprint)).toBe(false);
+  expect(records().keys[0]?.['settingsGrant']).toBe(first);
+  // Touching the key keeps the scope.
+  store.touchAuthorizedKey(identity.fingerprint);
+  expect(new IdentityStore(directory).hasSettingsGrant(identity.fingerprint)).toBe(true);
+
+  expect(store.revokeSettings(identity.fingerprint)).toBe(true);
+  expect(records().keys[0]).not.toHaveProperty('settingsGrant');
+  expect(store.revokeSettings(identity.fingerprint)).toBe(false);
+  // Re-granting replaces the generation: a write captured under the first grant cannot commit.
+  expect(store.grantSettings(identity.fingerprint)).toBe(true);
+  expect(records().keys[0]?.['settingsGrant']).not.toBe(first);
+
+  // Removing and re-approving the key starts again with no scope.
+  expect(store.removeAuthorizedKey(identity.fingerprint)).toBe(true);
+  expect(store.withSettingsAuthority(identity.publicKey, (authority) => authority)).toBeNull();
+  await store.addAuthorizedKey(identity.publicKey, 'synthetic settings');
+  expect(store.hasSettingsGrant(identity.fingerprint)).toBe(false);
+
+  expect(() => store.grantSettings('0123456789abcdef')).toThrow(UnknownAuthorizedKeyError);
+  expect(() => store.revokeSettings('0123456789abcdef')).toThrow(UnknownAuthorizedKeyError);
+});
+
+test('settings scope (#1805): a malformed settings generation makes the key file invalid, like a malformed grant', async () => {
+  const identity = await createIdentity();
+  await store.addAuthorizedKey(identity.publicKey, 'synthetic settings');
+  const file = records();
+  (file.keys[0] as Record<string, unknown>)['settingsGrant'] = 'not-a-generation';
+  fs.writeFileSync(path.join(directory, 'authorized_keys.json'), JSON.stringify(file));
+  expect(() => store.listAuthorizedKeys()).toThrow('Authorized keys file has invalid records');
+});
+
+test('settings scope (#1805): a legacy record gets its grant generation when its settings authority is read', async () => {
+  const identity = await createIdentity();
+  await store.addAuthorizedKey(identity.publicKey, 'synthetic legacy');
+  legacyFile();
+  const authority = store.withSettingsAuthority(identity.publicKey, (current) => current);
+  expect(authority?.authorizationEpoch).toBe(records().keys[0]?.['authorizationEpoch'] as string);
+  expect(authority?.settingsGrant).toBeNull();
+});

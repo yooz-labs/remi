@@ -115,6 +115,11 @@ const GOLDEN_TYPES = [
   'unregister_device_token',
   'daemon_update_available',
   'hub_status',
+  // #1805 hub settings
+  'config_read_request',
+  'config_read_response',
+  'config_write_request',
+  'config_write_response',
   'session_rotated',
   'session_views',
   'question_resolved',
@@ -137,12 +142,12 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 113 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(113);
-    expect(new Set(GOLDEN_TYPES).size).toBe(113);
+  test('GOLDEN_TYPES has exactly 117 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(117);
+    expect(new Set(GOLDEN_TYPES).size).toBe(117);
   });
 
-  test('MESSAGE_DIRECTION keys are exactly the golden 113 types, no more, no fewer', () => {
+  test('MESSAGE_DIRECTION keys are exactly the golden 117 types, no more, no fewer', () => {
     const registryTypes = Object.keys(MESSAGE_DIRECTION).sort();
     const golden = [...GOLDEN_TYPES].sort();
     expect(registryTypes).toEqual(golden);
@@ -211,6 +216,8 @@ describe('protocol registry golden equality (#895)', () => {
     'unregister_device_token',
     'session_history_request',
     'recent_repositories_request', // #1236 phase C
+    'config_read_request', // #1805
+    'config_write_request', // #1805
     'ping',
     'pong',
     'ack',

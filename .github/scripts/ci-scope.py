@@ -51,37 +51,48 @@ HOOK_TEST_COMMENTS = {
     ),
 }
 # Exact unit-test producers outside the reviewed R7 runner, never a test-directory exemption (#1516).
+# Each reviewed reference path maps to finite (blob, ((line, exact_line), ...)) variants (#1831).
 ISOLATED_TEST_INPUTS = {
     "packages/daemon/tests/cli/attach-client.test.ts": {},
     "packages/daemon/tests/cli/harness-wiring.test.ts": {
         "packages/web/tests/lib/resume-follow.test.ts": (
-            "3d2b1a55f7d1b6473110bb1ef6482e7d0c1ff129", 10,
-            " * the repo's idiom (see `harness-wiring.test.ts`).",
+            ("3d2b1a55f7d1b6473110bb1ef6482e7d0c1ff129", (
+                (10, " * the repo's idiom (see `harness-wiring.test.ts`)."),
+            )),
         ),
     },
     "packages/daemon/tests/cli-secure-push-teardown.test.ts": {},
     "packages/daemon/tests/harness/claude-session.test.ts": {
         "packages/daemon/tests/cli/log-guard-wiring.test.ts": (
-            "86546f0dfd548ee9bfcf7a4953f34eec46f5b4cb", 4,
-            " * `claude-session.test.ts` does); the debug sinks are tested by behavior in",
+            ("86546f0dfd548ee9bfcf7a4953f34eec46f5b4cb", (
+                (4, " * `claude-session.test.ts` does); the debug sinks are tested by behavior in"),
+            )),
         ),
         "packages/daemon/tests/cli/push-token-refresh-wiring.test.ts": (
-            "8eaef6d033da636805e2d95b4b2e5669284b5801", 6,
-            " * `cli.ts` wiring by its source (as `claude-session.test.ts` does).",
+            ("8eaef6d033da636805e2d95b4b2e5669284b5801", (
+                (6, " * `cli.ts` wiring by its source (as `claude-session.test.ts` does)."),
+            )),
         ),
         "packages/daemon/tests/notifications/claude-turn-stop.test.ts": (
-            "47fb9decbddd0a3556acbf326294228d08f85d35", 10,
-            " * filter's answer (what the harness says; its own tests are `harness/claude-session.test.ts`) and",
+            ("47fb9decbddd0a3556acbf326294228d08f85d35", (
+                (10, " * filter's answer (what the harness says; its own tests are `harness/claude-session.test.ts`) and"),
+            )),
         ),
         "packages/daemon/tests/notifications/turn-failed.test.ts": (
-            "b9e41ede3f4c83341f69c84686586f4eb5951c8e", 581,
-            "       *  is covered through the real Worker in claude-session.test.ts; this pins only which",
+            ("b9e41ede3f4c83341f69c84686586f4eb5951c8e", (
+                (581, "       *  is covered through the real Worker in claude-session.test.ts; this pins only which"),
+            )),
         ),
     },
     "packages/daemon/tests/server/origin-policy.test.ts": {
         "packages/daemon/tests/websocket-server.test.ts": (
-            "bb6a7aa9f014839b6e7d87aa5385ef3970522041", 124,
-            "    // tests/server/origin-policy.test.ts.",
+            ("bb6a7aa9f014839b6e7d87aa5385ef3970522041", (
+                (124, "    // tests/server/origin-policy.test.ts."),
+            )),
+            # #1818 keeps the origin-policy comment at line 124; the historical pin stays (#1831).
+            ("4531a89d30433b55efdf8b86c4e27d72daa3f6d6", (
+                (124, "    // tests/server/origin-policy.test.ts."),
+            )),
         ),
     },
     "packages/web/tests/lib/push-answer-relay.test.ts": {},
@@ -96,34 +107,44 @@ ISOLATED_TEST_HELPER_PINS = {
     },
 }
 # Finite helper families: consumers are immutable, not additional editable producers (#1206).
+# Each consumer path maps to finite (blob, ((line, exact_line), ...)) variants (#1831).
 ISOLATED_TEST_FAMILIES = {
     "packages/daemon/tests/cli/cleanup-budget.test.ts": {},
     "packages/daemon/tests/helpers/browser-link-service-fixture.ts": {
         "packages/daemon/tests/integration/browser-link-composition.test.ts": (
-            "e47f7a627f86e0e818330e2a642c4cd3c0edbab3", (
+            ("e47f7a627f86e0e818330e2a642c4cd3c0edbab3", (
                 (32, "import { until } from '../helpers/browser-link-service-fixture.ts';"),
-            ),
+            )),
+            ("ec07c1b6f8f64b654de7eee74be47082bee66e3a", (
+                (39, "import { until } from '../helpers/browser-link-service-fixture.ts';"),
+            )),
         ),
         "packages/daemon/tests/server/browser-link-ingress.test.ts": (
-            "9ff47915942ad097a7a9d60e0e09e5f4a0b129bf", (
+            ("9ff47915942ad097a7a9d60e0e09e5f4a0b129bf", (
                 (12, "} from '../helpers/browser-link-service-fixture.ts';"),
-            ),
+            )),
+            ("486ea8a484ef35fa2cd2ea5f8e1694f2485c516f", (
+                (13, "} from '../helpers/browser-link-service-fixture.ts';"),
+            )),
         ),
         "packages/daemon/tests/tunnel/browser-link-service.test.ts": (
-            "294cb7aba342d3f0dd35251726bfdad6dd430c2e", (
+            ("294cb7aba342d3f0dd35251726bfdad6dd430c2e", (
                 (7, "} from '../helpers/browser-link-service-fixture.ts';"),
-            ),
+            )),
+            ("be59e4e8d7914654f901a09d8df522c5f34d8b13", (
+                (12, "} from '../helpers/browser-link-service-fixture.ts';"),
+            )),
         ),
         "packages/web/tests/browser/browser-links-browser.test.ts": (
-            "fba4712bc208fb83642476c87922925418524be9", (
+            ("fba4712bc208fb83642476c87922925418524be9", (
                 (25, "import { browserFixture } from '../../../daemon/tests/helpers/browser-link-service-fixture.ts';"),
                 (26, "import { until } from '../../../daemon/tests/helpers/browser-link-service-fixture.ts';"),
-            ),
+            )),
         ),
         "packages/web/tests/lib/browser-links.test.ts": (
-            "a6b890424f879c869f9d9f332bc76869101e4ba2", (
+            ("a6b890424f879c869f9d9f332bc76869101e4ba2", (
                 (6, "import { browserFixture } from '../../../daemon/tests/helpers/browser-link-service-fixture.ts';"),
-            ),
+            )),
         ),
     },
 }
@@ -150,8 +171,6 @@ BUN_142_RELAY = "915d257ee25f0b7d41f9d68a5eca114166386e0f"
 RELAY_SOAK_CADENCE = "12549b6d8833ad846f04179cc867a01683552702"
 # The reviewed #1823 preload also sets REMI_HUB_AUTOSTART=0; the historical pin stays for old trees.
 HUB_AUTOSTART_PRELOAD = "2edf45a04ad1ca51c17fe7d9d40bdf838921dc2b"
-# The reviewed #1818 test keeps the origin-policy comment at line 124; the historical pin stays.
-CHAT_ACCEPTANCE_WEBSOCKET_TEST = "4531a89d30433b55efdf8b86c4e27d72daa3f6d6"
 # Dormant codec ownership is exact; registering/exporting it restores R7 (#1170).
 STAGING_SOURCE = "packages/shared/src/image-staging.ts"
 STAGING_INPUTS = {
@@ -1206,7 +1225,7 @@ def hook_test_references_reviewed(base, head):
 
 
 def isolated_test_runner_matches(path, expected_blob, entry):
-    """Accept exact reviewed harness/listener, Node-setup, preload and test updates; retain historical pins."""
+    """Accept exact reviewed harness/listener, Node-setup and preload updates; retain historical pins."""
     return entry == ("100644", expected_blob) or (
         path == "scripts/ci/run-bun-test-batches.ts" and
         expected_blob == "afe69bbad121c75df738ca7d2bbfb80b7f6ea317" and
@@ -1227,11 +1246,17 @@ def isolated_test_runner_matches(path, expected_blob, entry):
         path == "packages/daemon/tests/unset-remi-home.ts" and
         expected_blob == "5183f291018ec6e71d63708c35edcaddc926eb09" and
         entry == ("100644", HUB_AUTOSTART_PRELOAD)
-    ) or (
-        path == "packages/daemon/tests/websocket-server.test.ts" and
-        expected_blob == "bb6a7aa9f014839b6e7d87aa5385ef3970522041" and
-        entry == ("100644", CHAT_ACCEPTANCE_WEBSOCKET_TEST)
     )
+
+
+def isolated_test_variant(variants, entry):
+    """Select one reviewed 100644 (blob, anchors) variant for a single tree."""
+    if not entry or entry[0] != "100644":
+        return None
+    matched = [anchors for expected_blob, anchors in variants if expected_blob == entry[1]]
+    if len(matched) != 1 or not isinstance(matched[0], tuple) or not matched[0]:
+        return None
+    return matched[0]
 
 
 def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=None):
@@ -1247,6 +1272,7 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 return False
         surfaces = ("packages", "tests", "scripts", ".github/workflows", ".github/actions", ".github/scripts")
         inventories = {}
+        selected_variants = {}
         for ref in dict.fromkeys((base, head, merge_base)):
             raw = git("ls-tree", "-r", "-z", ref, "--", *surfaces)
             root = git("ls-tree", "-z", ref)
@@ -1277,8 +1303,6 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 pins.update(WORKER_LISTENER_RUNNERS)
             for producer in producers:
                 pins.update(ISOLATED_TEST_HELPER_PINS.get(producer, {}))
-                pins.update({path: value[0] for path, value in ISOLATED_TEST_INPUTS.get(producer, {}).items()})
-                pins.update({path: value[0] for path, value in ISOLATED_TEST_FAMILIES.get(producer, {}).items()})
             # This reviewed historical CI workflow predates the batch runner.
             # Its absence is valid only alongside that exact workflow, not after deletion
             # from a newer workflow that invokes it.
@@ -1288,25 +1312,39 @@ def isolated_test_inputs_reviewed(base, head, merge_base, paths, status_lookup=N
                 del pins[runner]
             if any(not isolated_test_runner_matches(path, blob, tree.get(path)) for path, blob in pins.items()):
                 return False
+            ref_variants = {}
+            for producer in producers:
+                occurrences = []
+                for table in (ISOLATED_TEST_INPUTS, ISOLATED_TEST_FAMILIES):
+                    for path, variants in table.get(producer, {}).items():
+                        anchors = isolated_test_variant(variants, tree.get(path))
+                        if anchors is None:
+                            return False
+                        occurrences.extend((path, line, text) for line, text in anchors)
+                ref_variants[producer] = occurrences
+            selected_variants[ref] = ref_variants
             inventories[ref] = tree
         # Git grep alone need not detect a corrupt unreferenced object. Read and hash the
         # complete scanned blob population, with the existing bounded batch reader, each call.
-        validation_objects({blob: "blob" for tree in inventories.values() for _, blob in tree.values()})
+        contents = validation_objects({blob: "blob" for tree in inventories.values() for _, blob in tree.values()})
         for ref, tree in inventories.items():
             roots = [f":(literal){path}" for path in tree if "/" not in path]
             for producer in producers:
                 family = ISOLATED_TEST_FAMILIES.get(producer, {})
                 nodes = {producer, *family}
-                occurrences = [(path, line, text) for path, (_, line, text) in
-                               ISOLATED_TEST_INPUTS.get(producer, {}).items()]
-                occurrences.extend((path, line, text) for path, (_, matches) in family.items()
-                                   for line, text in matches)
+                occurrences = selected_variants[ref][producer]
+                for path, line, text in occurrences:
+                    lines = contents[tree[path][1]].decode("utf-8", "strict").splitlines()
+                    if (isinstance(line, bool) or not isinstance(line, int) or line < 1 or line > len(lines) or
+                            lines[line - 1] != text or
+                            not any(Path(node).stem in text and path != node for node in nodes)):
+                        return False
                 for node in nodes:
                     expected = [f"{ref}:{path}:{line}:{text}" for path, line, text in occurrences
                                 if Path(node).stem in text and path != node]
                     runner = "scripts/ci/run-bun-test-batches.ts"
                     if isolated_test_runner_matches(runner, ISOLATED_TEST_RUNNERS[runner], tree.get(runner)):
-                        runner_text = git("show", f"{ref}:{runner}").decode("utf-8", "strict")
+                        runner_text = contents[tree[runner][1]].decode("utf-8", "strict")
                         expected.extend(f"{ref}:{runner}:{line}:{text}"
                                         for line, text in enumerate(runner_text.splitlines(), 1)
                                         if Path(node).stem in text)

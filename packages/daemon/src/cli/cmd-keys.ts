@@ -5,6 +5,7 @@
  *   `remi import-key <file>`
  *   `remi authorize <key-or-fingerprint>`
  *   `remi keys`
+ *   `remi keys grant|revoke <fingerprint> settings`
  *
  * Each target has its own standalone module (`./keygen.ts`, `./key-export.ts`,
  * `./key-import.ts`, `./authorize.ts`); this dispatcher decides which to load
@@ -33,7 +34,18 @@ export interface KeysCommandFlags {
   readonly publicOnly?: boolean;
   readonly label?: string;
   readonly removeFingerprint?: string;
+  /** The words after `remi keys` (`grant <fingerprint> settings`); empty lists the keys. */
+  readonly subcommandArgs?: readonly string[];
 }
+
+/** The only scope a key can be granted (#1805, ADR 0052). */
+const KEY_SCOPES: ReadonlySet<string> = new Set(['settings']);
+
+const KEYS_SCOPE_USAGE = [
+  'Usage: remi keys                                     List authorized and pending keys',
+  '       remi keys grant <exact-fingerprint> settings  Let that device change settings',
+  '       remi keys revoke <exact-fingerprint> settings Take the settings scope back',
+];
 
 export async function runKeysCommand(
   sub: KeysSubcommand,
@@ -74,7 +86,24 @@ export async function runKeysCommand(
     return 0;
   }
   // 'keys'
-  const { runListKeys } = await import('./authorize.ts');
-  runListKeys();
-  return 0;
+  const args = flags.subcommandArgs ?? [];
+  if (args.length === 0) {
+    const { runListKeys } = await import('./authorize.ts');
+    runListKeys();
+    return 0;
+  }
+  const [verb, fingerprint, scope] = args;
+  if (
+    args.length !== 3 ||
+    (verb !== 'grant' && verb !== 'revoke') ||
+    fingerprint === undefined ||
+    !/^[0-9a-f]{16}$/.test(fingerprint) ||
+    scope === undefined ||
+    !KEY_SCOPES.has(scope)
+  ) {
+    for (const line of KEYS_SCOPE_USAGE) console.error(line);
+    return 2;
+  }
+  const { runKeyScope } = await import('./authorize.ts');
+  return runKeyScope(verb, fingerprint);
 }

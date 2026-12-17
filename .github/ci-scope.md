@@ -875,3 +875,37 @@ Additions, deletions, rename directions and mode changes cannot use this rule.
 Main pushes and manual runs stay full. This only scopes future reviewed
 test-only changes; it does not retroactively qualify an earlier run or repair
 the separately held two-process test-runner experiment.
+
+## Maintaining reviewed input and family consumer variants (#1831)
+
+`ISOLATED_TEST_INPUTS` and `ISOLATED_TEST_FAMILIES` in
+`.github/scripts/ci-scope.py` map each reviewed reference or consumer path to a
+finite tuple of `(blob_sha, ((line_number, exact_line), ...))` variants. For
+each tree (`base`, `head`, and `merge-base`) independently, `isolated_test_variant`
+requires a regular `100644` entry matching one listed full blob SHA, verifies
+each declared anchor line against the read blob body, and runs the full
+reference scan for every node in the producer or family graph. The existing
+`websocket-server.test.ts` `#1818` compatibility blob (`4531a89d`, line 124) and
+the current browser-link family consumer blobs (`ec07c1b6` at line 39,
+`486ea8a4` at line 13, `be59e4e8` at line 12) use this same lookup.
+
+When a future PR legitimately modifies a file already pinned in
+`ISOLATED_TEST_INPUTS` or `ISOLATED_TEST_FAMILIES`:
+
+1. Keep every reviewed historical variant still exercised by historical replay
+   controls; append a new `(full_blob_sha, ((line_number, exact_line), ...))`
+   variant rather than replacing the historical pin.
+2. Read the exact committed blob SHA and anchor lines from the reconciled target
+   commit (`git ls-tree -r <ref> -- <path>` and
+   `git grep -n -F -e <stem> <ref> -- <path>`). Confirm the file stays mode
+   `100644` and introduces no unreviewed reference.
+3. Do not add new consumer paths or exempt extra callers in the live graph
+   without a separate graph review; unreviewed callers (such as the
+   `file-download-*-fixture.ts`, `terminal-service-fixture.ts`, and
+   `hub-relay-chat-acceptance.test.ts` callers of
+   `browser-link-service-fixture.ts`) keep full gates.
+4. Update `.github/scripts/check-ci-scope.py` to cover the new variant on a
+   finite reviewed graph, independent per-tree selection, unknown-blob and
+   wrong-anchor refusals, and extra-caller refusal, then run
+   `uv run --with pyyaml==6.0.3 python .github/scripts/check-ci-scope.py` and
+   `typos`.

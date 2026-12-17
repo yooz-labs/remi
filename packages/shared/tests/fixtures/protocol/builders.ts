@@ -37,6 +37,10 @@ import {
   createBulletExpandResponse,
   createCompactRequest,
   createCompactResult,
+  createConfigReadRequest,
+  createConfigReadResponse,
+  createConfigWriteRequest,
+  createConfigWriteResponse,
   createCreateSessionRequest,
   createCreateSessionResponse,
   createDaemonUpdateAvailable,
@@ -94,6 +98,7 @@ import {
   now,
 } from '../../../src/protocol.ts';
 import type {
+  ConfigSetting,
   HubPendingQuestion,
   ProtocolMessageMap,
   RecentDirectory,
@@ -407,6 +412,78 @@ function terminalVector<K extends Extract<keyof ProtocolMessageMap, `session_ter
   if (!message || message.type !== type) throw new Error('Missing strict terminal fixture');
   return message as ProtocolMessageMap[K];
 }
+
+/** A fixed revision (43 base64url characters); real ones are keyed digests (#1805). */
+const CONFIG_REVISION = 'fixture-revision-0123456789abcdefghijklmnop';
+const CONFIG_NEXT_REVISION = 'fixture-revision-after-write-0123456789abcd';
+
+/** One setting of each served type, as the hub's registry describes them (#1805, ADR 0052). */
+const FIXED_CONFIG_SETTINGS: ConfigSetting[] = [
+  {
+    key: 'awake.level1',
+    title: 'Keep this Mac awake while agents work',
+    description:
+      'Holds off idle system sleep while a session has real work or a pending question. It does not keep the display on or override lid-close or low-battery sleep.',
+    group: 'Keep awake',
+    order: 1,
+    type: 'boolean',
+    default: true,
+    appliesAt: 'new-session',
+    access: 'app',
+    platform: 'macos',
+    value: true,
+    setInFile: false,
+    modified: false,
+    writable: true,
+  },
+  {
+    key: 'awake.question_hold_minutes',
+    title: 'Question hold',
+    description: 'The longest a pending question keeps this Mac awake.',
+    group: 'Keep awake',
+    order: 2,
+    type: 'integer',
+    default: 30,
+    min: 1,
+    max: 1440,
+    unit: 'minutes',
+    appliesAt: 'new-session',
+    access: 'app',
+    platform: 'macos',
+    value: 45,
+    setInFile: true,
+    modified: true,
+    writable: true,
+  },
+  {
+    key: 'display.max_bullet_length',
+    title: 'Bullet length',
+    description:
+      'The most characters of an agent message shown before it is shortened. 0 shows every message in full.',
+    group: 'Display',
+    order: 1,
+    type: 'integer',
+    default: 500,
+    min: 0,
+    max: 9007199254740991,
+    unit: 'characters',
+    appliesAt: 'new-session',
+    access: 'app',
+    platform: 'all',
+    value: 500,
+    setInFile: false,
+    modified: false,
+    writable: true,
+    overriddenBy: 'environment',
+  },
+];
+
+const invalidFileSetting = (setting: ConfigSetting): ConfigSetting => ({
+  ...setting,
+  value: setting.default,
+  modified: false,
+  writable: false,
+});
 
 const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] } = {
   notification_host_request: () => createNotificationHostRequest('enable'),
@@ -782,6 +859,31 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   question_resolved: () => createQuestionResolved(SESSION_ID, QUESTION_ID, 'answered'),
   remi_status: () => createRemiStatus(SESSION_ID, FIXED_REMI_STATUS),
   question_snapshot: () => createQuestionSnapshot(SESSION_ID, [QUESTION_ID]),
+  config_read_request: () => createConfigReadRequest(),
+  config_read_response: () =>
+    createConfigReadResponse(REQUEST_ID, {
+      ok: true,
+      file: { exists: true, valid: true },
+      revision: CONFIG_REVISION,
+      settings: FIXED_CONFIG_SETTINGS,
+      unknownKeys: ['future_option'],
+      canWrite: true,
+    }),
+  config_write_request: () =>
+    createConfigWriteRequest(CONFIG_REVISION, [
+      { key: 'awake.question_hold_minutes', value: 45 },
+      { key: 'awake.level1', value: false },
+    ]),
+  config_write_response: () =>
+    createConfigWriteResponse(REQUEST_ID, {
+      ok: true,
+      dryRun: false,
+      revision: CONFIG_NEXT_REVISION,
+      changes: [
+        { key: 'awake.question_hold_minutes', value: 45, appliesAt: 'new-session' },
+        { key: 'awake.level1', value: false, appliesAt: 'new-session' },
+      ],
+    }),
 };
 
 function chatVector<K extends 'chat_submit_request' | 'chat_submit_result'>(
@@ -822,6 +924,102 @@ const variants: Record<
         undefined,
         { id: 'work', label: 'Work', state: 'current' },
       ),
+  },
+  config_read_response_invalid_file: {
+    type: 'config_read_response',
+    build: () =>
+      createConfigReadResponse(REQUEST_ID, {
+        ok: true,
+        file: {
+          exists: true,
+          valid: false,
+          error: {
+            code: 'CONFIG_SETTING_INVALID',
+            message: 'A listed setting in config.toml has a value it does not accept.',
+            key: 'awake.ttl_minutes',
+          },
+        },
+        revision: CONFIG_REVISION,
+        settings: [
+          ...FIXED_CONFIG_SETTINGS.slice(0, 2).map(invalidFileSetting),
+          {
+            key: 'awake.ttl_minutes',
+            title: 'Holder lifetime',
+            description: 'The longest each caffeinate holder runs before it is renewed.',
+            group: 'Keep awake',
+            order: 5,
+            type: 'integer',
+            default: 20,
+            min: 1,
+            max: 120,
+            unit: 'minutes',
+            appliesAt: 'new-session',
+            access: 'app',
+            platform: 'macos',
+            value: 20,
+            setInFile: true,
+            invalidInFile: true,
+            modified: false,
+            writable: false,
+          },
+          ...FIXED_CONFIG_SETTINGS.slice(2).map(invalidFileSetting),
+        ],
+        unknownKeys: [],
+        canWrite: false,
+      }),
+  },
+  config_write_request_reset: {
+    type: 'config_write_request',
+    build: () =>
+      createConfigWriteRequest(
+        CONFIG_REVISION,
+        [{ key: 'awake.question_hold_minutes', reset: true }],
+        { dryRun: true },
+      ),
+  },
+  config_write_response_error: {
+    type: 'config_write_response',
+    build: () =>
+      createConfigWriteResponse(REQUEST_ID, {
+        ok: false,
+        errors: [
+          {
+            code: 'CONFIG_CONFLICT',
+            message: 'config.toml changed since it was read. Read the settings again.',
+          },
+        ],
+      }),
+  },
+  hello_ack_config: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', null, {
+        daemonVersion: '0.9.5-dev.1',
+        harnesses: ['claude', 'codex'],
+        capabilities: [
+          'workspaces',
+          'session_profiles',
+          'profile_usage',
+          'subagent_board',
+          'profile_status',
+          'config',
+          'keep_awake_status',
+        ],
+      }),
+  },
+  hub_status_keep_awake: {
+    type: 'hub_status',
+    build: () =>
+      createHubStatus({
+        localClients: 1,
+        remoteClients: 0,
+        sessions: 2,
+        hubVersion: '0.9.5-dev.1',
+        pendingQuestions: 0,
+        questions: [],
+        autostart: 'installed',
+        keepAwake: { level1: 'holding', level1Sessions: 1 },
+      }),
   },
   hello_ack_profile: {
     type: 'hello_ack',

@@ -7,6 +7,7 @@ struct MacLiveNeedsYouMenu: View {
     @Environment(\.openWindow) private var openWindow
     @State private var notificationRouter = MacNotificationRouter.shared
     let store: MachineStore
+    var localDiscovery = MacThisMacDiscovery()
 
     var body: some View {
         let groups = pendingGroups
@@ -22,11 +23,11 @@ struct MacLiveNeedsYouMenu: View {
 
             Divider()
 
-            if groups.isEmpty {
-                MacNeedsYouEmptyState(availability: availability)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                    if groups.isEmpty {
+                        MacNeedsYouEmptyState(availability: availability)
+                    } else {
                         ForEach(groups) { group in
                             MacNeedsYouMachineGroup(
                                 group: group,
@@ -37,10 +38,13 @@ struct MacLiveNeedsYouMenu: View {
                             )
                         }
                     }
-                    .padding(RemiTheme.Spacing.m)
+                    Divider()
+                    MacThisMacCard(store: store, discovery: localDiscovery)
+                    MacThisMacStatus(store: store, discovery: localDiscovery)
                 }
-                .scrollIndicators(.visible)
+                .padding(RemiTheme.Spacing.m)
             }
+            .scrollIndicators(.visible)
 
             Divider()
             MacNeedsYouFooter(onOpen: { open(nil) })
@@ -48,7 +52,7 @@ struct MacLiveNeedsYouMenu: View {
         .frame(minWidth: 380, idealWidth: 420, maxWidth: 460)
         .frame(
             minHeight: 190,
-            idealHeight: groups.isEmpty ? 220 : min(620, 270 + CGFloat(min(questionCount, 2)) * 150),
+            idealHeight: groups.isEmpty ? 440 : min(620, 390 + CGFloat(min(questionCount, 2)) * 150),
             maxHeight: 660
         )
         .background(.background)

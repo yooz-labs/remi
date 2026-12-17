@@ -14,36 +14,6 @@ final class MacNotificationRouter {
     var notice: String?
 }
 
-@MainActor
-private final class MacLocalQuestionActions {
-    static let shared = MacLocalQuestionActions()
-    private struct Binding {
-        let plan: LocalQuestionNotificationPlan
-        let store: MachineStore
-        let title: String
-    }
-    private var bindings: [String: Binding] = [:]
-
-    func bind(id: String, plan: LocalQuestionNotificationPlan, store: MachineStore, title: String) -> Bool {
-        guard bindings.count < 128 else { return false }
-        bindings[id] = Binding(plan: plan, store: store, title: title)
-        return true
-    }
-
-    func remove(ids: [String]) {
-        for id in ids { bindings.removeValue(forKey: id) }
-    }
-
-    func answer(id: String, category: String, identifier: String, title: String, body: String,
-                destination: RemiNavigationDestination) async -> LocalNotificationAnswerOutcome {
-        guard category == LocalQuestionNotificationPlan.categoryIdentifier,
-              let binding = bindings.removeValue(forKey: id), binding.plan.destination == destination,
-              binding.title == title, binding.plan.body == body,
-              binding.store === NativeRelayNotifications.shared.store else { return .refused }
-        return await binding.store.answerLocalNotification(binding.plan, identifier: identifier)
-    }
-}
-
 enum MacNotificationAccess: Sendable, Equatable {
     case unknown
     case notDetermined
@@ -93,8 +63,47 @@ final class MacNotificationPermission {
 }
 
 final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// The app's shared discovery, available from launch rather than from a window, so the Dock menu
+    /// reports This Mac with no window open.
+    @MainActor var localDiscovery: MacThisMacDiscovery { .app }
+    var openMainWindow: (() -> Void)?
+    private var monitor: Task<Void, Never>?
+    private var navigation: Task<Void, Never>?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
+        monitor = Task {
+            let monitor = MacQuestionNotificationMonitor()
+            for await store in Observations({
+                let store = NativeRelayNotifications.shared.store
+                _ = store?.machines
+                return store
+            }) {
+                monitor.update(store: store)
+            }
+        }
+        navigation = Task { [weak self] in
+            for await shouldOpen in Observations({
+                MacNotificationRouter.shared.destination != nil ||
+                    NativeRelayNotifications.shared.notificationPresentationID != nil
+            }) where shouldOpen {
+                self?.openMainWindow?()
+                NSApp.activate()
+            }
+        }
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let status = MacThisMacStatusText(store: NativeRelayNotifications.shared.store, discovery: localDiscovery)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for title in [status.hub, status.keepAwake] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        Task { await localDiscovery.scan() }
+        return menu
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -148,17 +157,14 @@ final class MacNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNoti
         guard let destination = MacNotificationCoordinator.destination(
             from: response.notification.request.content.userInfo
         ) else { return }
-        if response.actionIdentifier == LocalQuestionNotificationPlan.yesIdentifier ||
-            response.actionIdentifier == LocalQuestionNotificationPlan.noIdentifier {
+        if LocalQuestionNotificationActions.isAnswerAction(response.actionIdentifier) {
             let content = response.notification.request.content
-            let outcome = await MacLocalQuestionActions.shared.answer(id: response.notification.request.identifier,
+            let outcome = await LocalQuestionNotificationActions.shared.answer(id: response.notification.request.identifier,
                 category: content.categoryIdentifier, identifier: response.actionIdentifier,
                 title: content.title, body: content.body, destination: destination)
-            guard outcome != .delivered else { return }
+            guard let notice = LocalQuestionNotificationActions.notice(for: outcome) else { return }
             await MainActor.run {
-                MacNotificationRouter.shared.notice = outcome == .uncertain
-                    ? "Delivery couldn't be confirmed. Check the current request before answering again."
-                    : "This notification can no longer answer the request. Review it in Remi."
+                MacNotificationRouter.shared.notice = notice
                 MacNotificationRouter.shared.destination = destination
             }
             return
@@ -180,39 +186,29 @@ enum MacNotificationCoordinator {
         store: MachineStore
     ) async {
         guard NativeNotificationPreferences.read(from: .standard).questions else { return }
-        let plan = store.localQuestionNotification(for: destination)
-        let actionsPublished: Bool
-        if plan != nil {
-            actionsPublished = await NativeRelayNotifications.shared.mergeLocalNotificationCategories(
-                [LocalQuestionNotificationPlan.category])
-        } else { actionsPublished = false }
+        let actions = LocalQuestionNotificationActions.shared
+        let plan = await actions.actionablePlan(for: destination, store: store)
         let summariesEnabled = UserDefaults.standard.object(
             forKey: QuestionNotificationSummarizer.preferenceKey
         ) as? Bool ?? true
-        let summarizedBody: String
-        if let plan, actionsPublished { summarizedBody = plan.body }
+        // A body behind Yes/No buttons is the exact question, never a summary.
+        let shownBody: String
+        if let plan { shownBody = plan.body }
         else {
-            summarizedBody = summariesEnabled
+            shownBody = summariesEnabled
                 ? await QuestionNotificationSummarizer.shared.summary(questionID: id, text: body)
                 : QuestionNotificationSummarizer.fallback(for: body)
         }
         guard NativeNotificationPreferences.read(from: .standard).questions,
               store.machine(withIdentifier: destination.machineID)?.questions.contains(message) == true else { return }
         let content = UNMutableNotificationContent()
-        content.title = PushDisplayText.escape(title)
-        content.body = PushDisplayText.escape(summarizedBody)
-        if let plan, actionsPublished, store.localQuestionNotification(for: destination) == plan,
-           MacLocalQuestionActions.shared.bind(id: id, plan: plan, store: store, title: content.title) {
-            content.categoryIdentifier = LocalQuestionNotificationPlan.categoryIdentifier
-            content.body = plan.body
-        }
+        actions.apply(id: id, title: title, body: shownBody, plan: plan, destination: destination,
+            store: store, to: content)
         RemiPushPresentation.apply(.question, sessionID: destination.sessionID, to: content)
         content.userInfo = destinationUserInfo(destination)
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        do { try await UNUserNotificationCenter.current().add(request) }
-        catch {
-            MacLocalQuestionActions.shared.remove(ids: [id])
-            MacNotificationRouter.shared.notice = "The notification couldn't be shown. The request is still available in Remi."
+        if await !actions.deliver(request) {
+            MacNotificationRouter.shared.notice = LocalQuestionNotificationActions.unshownNotice
         }
     }
 
@@ -235,134 +231,88 @@ enum MacNotificationCoordinator {
     }
 
     @MainActor static func remove(ids: [String]) {
-        MacLocalQuestionActions.shared.remove(ids: ids)
+        LocalQuestionNotificationActions.shared.remove(ids: ids)
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 }
 
-/// Lives in the menu-bar label, whose lifetime is independent of the optional main window.
 struct MacMenuBarLabel: View {
     let store: MachineStore?
-    @Environment(\.openWindow) private var openWindow
-    @State private var notificationRouter = MacNotificationRouter.shared
-    @State private var relayNotifications = NativeRelayNotifications.shared
+    let discovery: MacThisMacDiscovery
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private static let mask = NSImage(named: "MenuBarGlyph")
 
     var body: some View {
-        MacMenuBarStatusLabel(
-            pendingCount: pendingCount,
-            identityAvailable: store != nil
+        let status = RemiMenuBarStatus(
+            pendingCount: store?.machines.reduce(0) { $0 + $1.questions.count } ?? 0,
+            identityAvailable: store != nil,
+            anyConnected: store?.machines.contains { $0.status == .connected } ?? false,
+            level1: store?.localHubLevel1(discovery.responder) ?? .unknown
         )
-            .background {
-                if let store {
-                    MacQuestionNotificationMonitor(store: store)
-                }
-            }
-            .onChange(of: notificationRouter.destination, initial: true) { _, destination in
-                guard destination != nil else { return }
-                openWindow(id: "main")
-                NSApp.activate()
-            }
-            .onChange(of: relayNotifications.notificationPresentationID, initial: true) { _, presentation in
-                guard presentation != nil else { return }
-                openWindow(id: "main")
-                NSApp.activate()
-            }
-    }
-
-    private var pendingCount: Int {
-        store?.machines.reduce(0) { $0 + $1.questions.count } ?? 0
-    }
-}
-
-private struct MacMenuBarStatusLabel: View {
-    let pendingCount: Int
-    let identityAvailable: Bool
-
-    /// The letter's shape, read once from the asset catalog (`nil`, not a crash, if it is missing).
-    private static let glyphMask: NSImage? = NSImage(named: "MenuBarGlyph")
-
-    private var status: RemiMenuBarStatus {
-        RemiMenuBarStatus(pendingCount: pendingCount, identityAvailable: identityAvailable)
-    }
-
-    var body: some View {
         HStack(spacing: RemiTheme.Spacing.xxs) {
-            icon
+            icon(status)
             if let count = status.count {
-                Text(count, format: .number)
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
+                Text(count, format: .number).font(.caption.weight(.semibold)).monospacedDigit()
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(status.accessibilityLabel))
+        .accessibilityLabel(Text(verbatim: status.accessibilityLabel))
+        .help(status.accessibilityLabel)
     }
 
-    /// Remi's "r" in a square, outlined while nothing waits and filled while something does (a
-    /// template image, so the menu bar tints it). Without an identity, or if the mask cannot be
-    /// read, the symbols the item used before.
     @ViewBuilder
-    private var icon: some View {
-        if !identityAvailable {
+    private func icon(_ status: RemiMenuBarStatus) -> some View {
+        if status.base == .unavailable {
             Image(systemName: "exclamationmark.triangle")
-        } else if let mask = Self.glyphMask,
-                  let image = RemiMenuBarIcon.image(needsYou: status.needsYou, mask: mask) {
-            // Explicitly a template, so the bar's tint applies even beside the count.
+        } else if let mask = Self.mask,
+                  let image = RemiMenuBarIcon.image(base: status.base, mask: mask, holding: status.showsHold,
+                                                   increasedContrast: contrast == .increased) {
             Image(nsImage: image).renderingMode(.template)
         } else {
-            Image(systemName: status.needsYou ? "questionmark.bubble.fill" : "questionmark.bubble")
+            Image(systemName: status.needsYou ? "questionmark.bubble.fill" :
+                (status.base == .offline ? "network.slash" : "questionmark.bubble"))
         }
     }
 }
 
-private struct MacQuestionNotificationMonitor: View {
-    let store: MachineStore
-    @State private var knownQuestions: Set<RemiNavigationDestination> = []
-    @State private var notificationIDs: [RemiNavigationDestination: String] = [:]
-    @State private var baselineEstablished = false
+@MainActor
+private final class MacQuestionNotificationMonitor {
+    private weak var observedStore: MachineStore?
+    private var knownQuestions: Set<RemiNavigationDestination> = []
+    private var notificationIDs: [RemiNavigationDestination: String] = [:]
 
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onChange(of: Set(pending.map(\.destination)), initial: true) { _, newValue in
-                guard baselineEstablished else {
-                    knownQuestions = newValue
-                    baselineEstablished = true
-                    return
-                }
-
-                let removed = knownQuestions.subtracting(newValue).compactMap { notificationIDs.removeValue(forKey: $0) }
-                MacNotificationCoordinator.remove(ids: removed)
-                for destination in newValue.subtracting(knownQuestions) {
-                    guard let item = pending.first(where: {
-                        $0.destination == destination
-                    }) else { continue }
-                    let id = "remi.mac.question.\(UUID().uuidString.lowercased())"
-                    notificationIDs[destination] = id
-                    let sessionName = item.machine.sessions.first(where: {
-                        $0.sessionId == item.message.sessionId
-                    })?.name ?? "A session"
-                    Task {
-                        await MacNotificationCoordinator.notify(
-                            id: id,
-                            // The full session name: a notification shows no machine beside it,
-                            // so the machine prefix is what says where the session runs (#1647).
-                            title: "\(sessionName) needs you",
-                            body: item.message.question.text,
-                            destination: destination,
-                            message: item.message,
-                            store: store
-                        )
-                    }
-                }
-                knownQuestions = newValue
+    func update(store: MachineStore?) {
+        let pending = pending(in: store)
+        let newValue = Set(pending.map(\.destination))
+        if observedStore !== store {
+            MacNotificationCoordinator.remove(ids: Array(notificationIDs.values))
+            notificationIDs.removeAll()
+            observedStore = store
+            knownQuestions = newValue
+            return
+        }
+        guard let store, newValue != knownQuestions else { return }
+        let removed = knownQuestions.subtracting(newValue).compactMap { notificationIDs.removeValue(forKey: $0) }
+        MacNotificationCoordinator.remove(ids: removed)
+        let added = newValue.subtracting(knownQuestions)
+        for item in pending where added.contains(item.destination) && notificationIDs[item.destination] == nil {
+            let id = "remi.mac.question.\(UUID().uuidString.lowercased())"
+            notificationIDs[item.destination] = id
+            let sessionName = item.machine.sessions.first { $0.sessionId == item.message.sessionId }?.name ?? "A session"
+            Task {
+                await MacNotificationCoordinator.notify(id: id, title: "\(sessionName) needs you",
+                    body: item.message.question.text, destination: item.destination, message: item.message, store: store)
             }
+        }
+        knownQuestions = newValue
     }
 
-    private var pending: [(machine: MachineState, message: QuestionMessage, destination: RemiNavigationDestination)] {
-        store.machines.flatMap { machine in
+    private func pending(in store: MachineStore?)
+        -> [(machine: MachineState, message: QuestionMessage, destination: RemiNavigationDestination)] {
+        (store?.machines ?? []).flatMap { machine in
             machine.questions.map { message in
                 (machine, message, RemiNavigationDestination(machineID: machine.id, sessionID: message.sessionId,
                     questionID: message.question.id, agentID: message.question.agentId))

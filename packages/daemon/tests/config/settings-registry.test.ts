@@ -1,0 +1,196 @@
+/**
+ * The settings registry (#1805, ADR 0052) against the real loader: every entry's default, bounds
+ * and table must agree with `DEFAULT_CONFIG` and `parseConfigText`, and the generated template's
+ * registry tables pin no value. No stand-in for the loader.
+ */
+
+import { describe, expect, test } from 'bun:test';
+import {
+  AWAKE_MAX_IDLE_GRACE_SECONDS,
+  AWAKE_MAX_QUESTION_HOLD_MINUTES,
+  AWAKE_MAX_STUCK_BUSY_MINUTES,
+  AWAKE_MAX_TTL_MINUTES,
+  DEFAULT_CONFIG,
+  generateDefaultConfig,
+  parseConfigText,
+} from '../../src/config/config.ts';
+import {
+  SETTING_KEYS,
+  type SettingDefinition,
+  isValidSettingValue,
+  settingDefinition,
+  settingNamesInTable,
+  settingsRegistry,
+} from '../../src/config/settings-registry.ts';
+
+const load = (text: string) => parseConfigText(text, 'config.toml').config;
+const loads = (text: string) => () => load(text);
+
+function entry(key: string): SettingDefinition {
+  const definition = settingDefinition(key);
+  if (!definition) throw new Error(`missing ${key}`);
+  return definition;
+}
+
+describe('registry shape', () => {
+  test('the keys are exactly the six of SETTING_KEYS, in page order', () => {
+    expect(settingsRegistry().map((d) => d.key)).toEqual([...SETTING_KEYS]);
+    expect(SETTING_KEYS).toEqual([
+      'awake.level1',
+      'awake.question_hold_minutes',
+      'awake.idle_grace_seconds',
+      'awake.stuck_busy_minutes',
+      'awake.ttl_minutes',
+      'display.max_bullet_length',
+    ]);
+  });
+
+  test('every entry is device-writable, applies to new sessions and names its table', () => {
+    for (const d of settingsRegistry()) {
+      expect(d.access).toBe('app');
+      expect(d.appliesAt).toBe('new-session');
+      expect(d.key).toBe(`${d.table}.${d.name}`);
+      expect(d.title.length).toBeGreaterThan(0);
+      expect(d.description.length).toBeGreaterThan(0);
+      expect(d.group.length).toBeGreaterThan(0);
+      if (d.type === 'integer') expect(d.unit).toBeDefined();
+      else expect(d.unit).toBeUndefined();
+    }
+  });
+
+  test('awake entries are macOS-only in "Keep awake"; display is on every platform with its override', () => {
+    for (const d of settingsRegistry().filter((d) => d.table === 'awake')) {
+      expect(d.platform).toBe('macos');
+      expect(d.group).toBe('Keep awake');
+      expect(d.environmentOverride).toBeUndefined();
+    }
+    expect(entry('display.max_bullet_length')).toMatchObject({
+      platform: 'all',
+      group: 'Display',
+      type: 'integer',
+      unit: 'characters',
+      environmentOverride: 'REMI_MAX_BULLET_LENGTH',
+    });
+    expect(entry('awake.level1').type).toBe('boolean');
+    expect(entry('awake.idle_grace_seconds').unit).toBe('seconds');
+    expect(entry('awake.question_hold_minutes').unit).toBe('minutes');
+  });
+});
+
+describe('drift against DEFAULT_CONFIG and the loader', () => {
+  test('every default is read from DEFAULT_CONFIG', () => {
+    // Changing a default in DEFAULT_CONFIG alone would change these reads and fail nothing, but a
+    // second literal in the registry would differ from DEFAULT_CONFIG and fail here.
+    for (const d of settingsRegistry()) {
+      const table = DEFAULT_CONFIG[d.table] as unknown as Record<string, unknown>;
+      expect({ key: d.key, value: d.default as unknown }).toEqual({
+        key: d.key,
+        value: table[d.name],
+      });
+    }
+  });
+
+  test('awake bounds are the loader constants; display is any nonnegative safe integer', () => {
+    expect(entry('awake.question_hold_minutes')).toMatchObject({
+      min: 1,
+      max: AWAKE_MAX_QUESTION_HOLD_MINUTES,
+    });
+    expect(entry('awake.idle_grace_seconds')).toMatchObject({
+      min: 1,
+      max: AWAKE_MAX_IDLE_GRACE_SECONDS,
+    });
+    expect(entry('awake.stuck_busy_minutes')).toMatchObject({
+      min: 1,
+      max: AWAKE_MAX_STUCK_BUSY_MINUTES,
+    });
+    expect(entry('awake.ttl_minutes')).toMatchObject({ min: 1, max: AWAKE_MAX_TTL_MINUTES });
+    expect(entry('display.max_bullet_length')).toMatchObject({
+      min: 0,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+  });
+
+  test('each awake integer loads at its bounds and is refused just outside them', () => {
+    for (const d of settingsRegistry().filter((d) => d.table === 'awake' && d.type === 'integer')) {
+      const min = d.min as number;
+      const max = d.max as number;
+      const at = (v: string) => `[awake]\n${d.name} = ${v}\n`;
+      expect((load(at(String(min))).awake as unknown as Record<string, unknown>)[d.name]).toBe(min);
+      expect((load(at(String(max))).awake as unknown as Record<string, unknown>)[d.name]).toBe(max);
+      expect(loads(at(String(min - 1)))).toThrow();
+      expect(loads(at(String(max + 1)))).toThrow();
+      expect(loads(at('"10"'))).toThrow();
+      expect(loads(at('1.5'))).toThrow();
+      expect(isValidSettingValue(d, min)).toBe(true);
+      expect(isValidSettingValue(d, max)).toBe(true);
+      expect(isValidSettingValue(d, min - 1)).toBe(false);
+      expect(isValidSettingValue(d, max + 1)).toBe(false);
+    }
+  });
+
+  test('level1 is boolean only, in the loader and the registry', () => {
+    expect(load('[awake]\nlevel1 = false\n').awake.level1).toBe(false);
+    expect(loads('[awake]\nlevel1 = 1\n')).toThrow();
+    expect(loads('[awake]\nlevel1 = "true"\n')).toThrow();
+    const d = entry('awake.level1');
+    expect(isValidSettingValue(d, false)).toBe(true);
+    expect(isValidSettingValue(d, 1)).toBe(false);
+    expect(isValidSettingValue(d, 'true')).toBe(false);
+  });
+
+  test("the loader's supported [awake] keys are the registry's", () => {
+    expect(settingNamesInTable('awake')).toEqual([
+      'level1',
+      'question_hold_minutes',
+      'idle_grace_seconds',
+      'stuck_busy_minutes',
+      'ttl_minutes',
+    ]);
+    for (const name of settingNamesInTable('awake')) {
+      const value = name === 'level1' ? 'true' : '5';
+      expect(loads(`[awake]\n${name} = ${value}\n`)).not.toThrow();
+    }
+    expect(loads('[awake]\nlevel1_battery_floor_percent = 20\n')).toThrow();
+  });
+
+  test('[display] keeps loading old files and tolerates unknown keys', () => {
+    expect(settingNamesInTable('display')).toEqual(['max_bullet_length']);
+    expect(load('[display]\nmax_bullet_length = 200\n').display.max_bullet_length).toBe(200);
+    expect(load('[display]\nmax_bullet_length = 0\n').display.max_bullet_length).toBe(0);
+    expect(loads('[display]\nmax_bullet_length = 200\nfuture_option = "x"\n')).not.toThrow();
+  });
+
+  test('display values: 0 and MAX_SAFE_INTEGER accepted; negatives, fractions, unsafe and text refused', () => {
+    const d = entry('display.max_bullet_length');
+    expect(isValidSettingValue(d, 0)).toBe(true);
+    expect(isValidSettingValue(d, Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(isValidSettingValue(d, -1)).toBe(false);
+    expect(isValidSettingValue(d, 1.5)).toBe(false);
+    expect(isValidSettingValue(d, Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isValidSettingValue(d, '500')).toBe(false);
+    expect(isValidSettingValue(d, true)).toBe(false);
+  });
+});
+
+describe('generated template', () => {
+  const template = generateDefaultConfig();
+  const tableText = (name: string): string => {
+    const start = template.indexOf(`[${name}]\n`);
+    const rest = template.slice(start + name.length + 3);
+    const next = rest.search(/^\[/m);
+    return next < 0 ? rest : rest.slice(0, next);
+  };
+
+  test('loads to exactly DEFAULT_CONFIG', () => {
+    expect(load(template)).toEqual(DEFAULT_CONFIG);
+  });
+
+  test('[awake] and [display] show every registry key commented out at its default', () => {
+    for (const d of settingsRegistry()) {
+      const text = tableText(d.table);
+      expect(text).toContain(`# ${d.name} = ${String(d.default)}\n`);
+      // No uncommented assignment of any registry key in its table.
+      expect(text).not.toMatch(new RegExp(`^[ \\t]*${d.name}[ \\t]*=`, 'm'));
+    }
+  });
+});

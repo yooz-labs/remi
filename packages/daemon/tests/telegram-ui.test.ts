@@ -487,15 +487,15 @@ describe('formatQuestionCard keeps every option label whole (#1155)', () => {
   test('a standing option whose button is cut is listed whole, and the buttons are numbered', () => {
     const scoped = standing.options[1];
     expect(scoped?.standingGrant).toBe('addRules');
-    expect(scoped?.label).toBe('Yes, allow touch e5-marker.txt for this session');
+    expect(scoped?.label).toBe('Yes, allow Bash(touch e5-marker.txt) for this session');
     const card = formatQuestionCard(standing);
     expect(card.text).toBe(
-      'Allow Bash: touch e5-marker.txt\n\nOptions:\n1. Yes\n2. Yes, allow touch e5-marker.txt for this session\n3. No',
+      'Allow Bash: touch e5-marker.txt\n\nOptions:\n1. Yes\n2. Yes, allow Bash(touch e5-marker.txt) for this session\n3. No',
     );
     const buttons = buttonTexts(card);
     expect(buttons).toHaveLength(3);
     expect(buttons.map((b) => b.length <= 32)).toEqual([true, true, true]);
-    expect(buttons[1]).toStartWith('✅ 2. Yes, allow touch');
+    expect(buttons[1]).toStartWith('✅ 2. Yes, allow Bash(touch');
     expect(buttons[2]).toBe('❌ 3. No');
   });
 
@@ -508,7 +508,7 @@ describe('formatQuestionCard keeps every option label whole (#1155)', () => {
   test('a question text at the limit is cut so the list survives whole', () => {
     const card = formatQuestionCard({ ...standing, text: `Allow Bash: ${'x'.repeat(5000)}` });
     expect(card.text.length).toBeLessThanOrEqual(4000);
-    expect(card.text).toEndWith('2. Yes, allow touch e5-marker.txt for this session\n3. No');
+    expect(card.text).toEndWith('2. Yes, allow Bash(touch e5-marker.txt) for this session\n3. No');
     expect(card.text).toContain('...\n\nOptions:\n');
     expect(buttonTexts(card)).toHaveLength(3);
   });

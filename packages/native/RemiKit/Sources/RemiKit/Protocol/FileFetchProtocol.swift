@@ -211,7 +211,8 @@ public enum FileFetchMessage: Sendable, Equatable {
             let f = try fields(false, ["binding", "relativePath"])
             let path = try f.string("relativePath")
             guard isRelativePath(path) else { throw WireFrameError.invalid("relativePath") }
-            return .begin(FileFetchBegin(header: try f.header(), binding: try f.binding("binding"), relativePath: path))
+            return .begin(FileFetchBegin(header: try f.header(), binding: try f.binding("binding", allowed: AttachedHarness.fileFetch),
+                relativePath: path))
         case "file_fetch_accepted":
             let f = try fields(
                 true, ["transferId", "fileName", "byteLength", "mediaType", "digest", "expiresAt"])
@@ -362,4 +363,9 @@ public enum FileFetchMessage: Sendable, Equatable {
         guard let decoded = try? Self.decode(text), decoded == self else { throw WireFrameError.invalid("frame") }
         return text
     }
+}
+
+extension AttachedHarness {
+    /// The harnesses a `file_fetch_*` binding may name. `agy` is a terminal-view binding only.
+    public static let fileFetch: Set<AttachedHarness> = [.claude, .codex]
 }

@@ -27,7 +27,12 @@ import { type AwakeClock, AwakeSession } from '../../src/power/awake-session.ts'
 import { AwakeWiring, awakeApplies } from '../../src/power/awake-wiring.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
-import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
+import {
+  AWAKE_HOLD_EXPIRY_MS,
+  AWAKE_HOLD_REFRESH_MS,
+  SessionRegistryFile,
+  readAwakeHold,
+} from '../../src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery } from '../../src/transcript/index.ts';
@@ -687,4 +692,153 @@ test('disposeAll (daemon cleanup and exit) releases every attached session', asy
   wiring.disposeAll();
   expect(holders.map((holder) => holder.stops)).toEqual([1, 1]);
   expect(ids.map((id) => wiring.session(id))).toEqual([undefined, undefined]);
+});
+
+/** A holder whose caffeinate can be made to exit, as the real one reports it. */
+class LosableHolder extends RecordingHolder {
+  onLost: ((detail: string) => void) | undefined;
+  lose(): void {
+    this.activePid = null;
+    this.onLost?.('exited with code 1');
+  }
+}
+
+test('level 1 observation (#1805 MH4): holder start, loss, retry, release and close reach the live-sessions entry', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'remi-awake-observation-'));
+  const live = new SessionRegistryFile(join(directory, 'live-sessions'));
+  const clock = new ManualClock();
+  const holder = new LosableHolder();
+  let refresh: (() => void) | undefined;
+  let refreshInterval = 0;
+  const wiring = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: DEFAULTS,
+    log: () => {},
+    session: {
+      createHolder: (onUnexpectedExit) => {
+        holder.onLost = onUnexpectedExit;
+        return holder;
+      },
+      clock,
+    },
+    publish: (sessionId, state) => live.setAwakeHold(sessionId, state),
+    refreshTimer: {
+      set: (callback, intervalMs) => {
+        refresh = callback;
+        refreshInterval = intervalMs;
+        return 1;
+      },
+      clear: () => {
+        refresh = undefined;
+      },
+    },
+  });
+  const sessionId = generateId();
+  const entry = () => live.findBySessionId(sessionId);
+  const state = (at = Date.now()) => {
+    const found = entry();
+    if (!found) throw new Error('entry gone');
+    return readAwakeHold(found, at);
+  };
+  try {
+    // Registration carries the seed the daemon passes (cli.ts awakeHoldEntry).
+    const seed = wiring.observation(sessionId);
+    expect(seed).toBe('idle');
+    live.register({
+      sessionId,
+      pid: process.pid,
+      wsPort: 40001,
+      hookPort: 40002,
+      projectPath: directory,
+      name: 'observation',
+      startedAt: new Date().toISOString(),
+      ...(seed && { awakeHold: { state: seed, observedAt: new Date().toISOString() } }),
+    });
+    expect(state()).toBe('idle');
+
+    const api = new MessageAPI({ sessionId });
+    const awake = wiring.attach(sessionId, api);
+    if (!awake) throw new Error('keep-awake did not attach');
+    expect(state()).toBe('idle');
+    expect(refresh).toBeUndefined();
+
+    api.handleStatusChange('executing');
+    await waitUntil(() => awake.isHolding);
+    expect(state()).toBe('holding');
+    expect(refreshInterval).toBe(AWAKE_HOLD_REFRESH_MS);
+    const observedAt = Date.parse(entry()?.awakeHold?.observedAt ?? '');
+    // A hold claim older than the expiry is not believed.
+    expect(state(observedAt + AWAKE_HOLD_EXPIRY_MS - 1)).toBe('holding');
+    expect(state(observedAt + AWAKE_HOLD_EXPIRY_MS + 1)).toBe('unknown');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    refresh?.();
+    expect(Date.parse(entry()?.awakeHold?.observedAt ?? '')).toBeGreaterThan(observedAt);
+
+    // caffeinate exits: the hold is gone at once, and the retry brings it back.
+    holder.lose();
+    expect(awake.isHolding).toBe(false);
+    expect(state()).toBe('idle');
+    clock.advance(500);
+    await waitUntil(() => awake.isHolding);
+    expect(state()).toBe('holding');
+    expect(holder.starts).toBe(2);
+
+    // Work ends: the hold releases after the grace and the refresh stops.
+    api.handleStatusChange('idle');
+    clock.advance(DEFAULTS.idle_grace_seconds * 1000);
+    expect(awake.isHolding).toBe(false);
+    expect(state()).toBe('idle');
+    expect(refresh).toBeUndefined();
+
+    // Session end clears the observation; an entry without one reads unknown.
+    api.handleStatusChange('executing');
+    await waitUntil(() => awake.isHolding);
+    wiring.close(sessionId);
+    expect(entry()?.awakeHold).toBeUndefined();
+    expect(state()).toBe('unknown');
+    expect(refresh).toBeUndefined();
+  } finally {
+    wiring.disposeAll();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('level 1 observation (#1805 MH4): level1 off and other platforms publish their own state; the hub publishes none', () => {
+  const seen: Array<[UUID, string | null]> = [];
+  const publish = (id: UUID, state: string | null) => seen.push([id, state]);
+  const off = new AwakeWiring({
+    serveMode: false,
+    platform: 'darwin',
+    config: { ...DEFAULTS, level1: false },
+    log: () => {},
+    publish,
+  });
+  const linux = new AwakeWiring({
+    serveMode: false,
+    platform: 'linux',
+    config: DEFAULTS,
+    log: () => {},
+    publish,
+  });
+  const hub = new AwakeWiring({
+    serveMode: true,
+    platform: 'darwin',
+    config: DEFAULTS,
+    log: () => {},
+    publish,
+  });
+  const [a, b, c] = [generateId(), generateId(), generateId()];
+  expect(off.attach(a, new MessageAPI({ sessionId: a }))).toBeNull();
+  expect(linux.attach(b, new MessageAPI({ sessionId: b }))).toBeNull();
+  expect(hub.attach(c, new MessageAPI({ sessionId: c }))).toBeNull();
+  expect(seen).toEqual([
+    [a, 'off'],
+    [b, 'unsupported'],
+  ]);
+  expect([off.observation(a), linux.observation(b), hub.observation(c)]).toEqual([
+    'off',
+    'unsupported',
+    undefined,
+  ]);
 });

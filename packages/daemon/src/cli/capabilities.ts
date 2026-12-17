@@ -27,3 +27,12 @@ export const DAEMON_CAPABILITIES: readonly string[] = [
 
 /** Capabilities advertised only by the session-less hub (`serveMode`), never session daemons. */
 export const HUB_CAPABILITIES: readonly string[] = ['profile_status'];
+
+/**
+ * Hub capabilities listed per connection, never on every hello (#1805, ADR 0052): `config` (the
+ * keep-awake and display settings) and `keep_awake_status` (`hub_status.keepAwake`). The hub lists
+ * both, and only, on the hello of a signed, currently authorized device on its actual loopback,
+ * direct, public listener (`cli/handlers/config-events.ts`); machine-wide descriptors keep the
+ * lists above.
+ */
+export const HUB_ROUTE_CAPABILITIES: readonly string[] = ['config', 'keep_awake_status'];

@@ -10,6 +10,7 @@ import {
   buildPushText,
   isRetriablePushError,
   isTokenInvalidError,
+  legacyPushCategoryFor,
   pushCategoryFor,
   selectDynOptions,
   selectPushCategory,
@@ -717,6 +718,33 @@ describe('NotificationDispatcher.maybePush', () => {
 
     expect(pushed[0]?.opts['category']).toBe('REMI_YNA');
     expect(pushed[0]?.opts['dynOptions']).toBeUndefined();
+  });
+
+  test('a REMI_YNA card whose rule was truncated gets no legacy category', () => {
+    register(false);
+    deviceTokens.set('a', { token: 'a', platform: 'ios', registeredAt: 1, connectionId: SID });
+    const cut: QuestionOption = {
+      ...yesAlwaysOpt,
+      label: 'Yes, allow npm run build && curl -s https://example.com/... for this session',
+    };
+    const q = question('q1', [defaultThreeSet[0] as QuestionOption, cut, noOpt], 'Allow Bash?');
+    expect(pushCategoryFor(q)).toBe('REMI_YNA');
+    expect(legacyPushCategoryFor(q)).toBeUndefined();
+
+    make().maybePush(SID, q);
+
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]?.opts['category']).toBeUndefined();
+    expect(pushed[0]?.opts['dynOptions']).toBeUndefined();
+  });
+
+  test('a REMI_YNA card with a complete rule containing "..." keeps its legacy category', () => {
+    const whole: QuestionOption = {
+      ...yesAlwaysOpt,
+      label: 'Yes, allow Bash(git diff main...HEAD) for this session',
+    };
+    const q = question('q1', [defaultThreeSet[0] as QuestionOption, whole, noOpt]);
+    expect(legacyPushCategoryFor(q)).toBe('REMI_YNA');
   });
 
   test('omits dynOptions for a multi-sub-question AskUserQuestion form', () => {

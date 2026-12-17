@@ -4,6 +4,24 @@ import Testing
 @testable import RemiKit
 
 struct MachineStoreTests {
+    @MainActor @Test func notificationEligibilityIncludesSecureDirectWithoutChangingTheSaveList() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remi-n2-eligible-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let secureStore = SecureDirectProfileStore(directory: directory)
+        let machineKey = ClientIdentity().publicKeyRaw
+        try secureStore.save([SecureDirectProfileRecord(identity: .init(id: UUID(), incarnation: 1), host: "192.0.2.7",
+            port: 18799, displayName: "Owned", connectionPreference: .localOnly,
+            machinePublicKey: machineKey.base64EncodedString())], incarnationFloor: 1, expectedRevision: 0)
+        let plain = MachineEndpoint(host: "192.0.2.8", port: 18765)
+        let store = MachineStore(endpoints: [plain], identity: ClientIdentity(), clientVersion: "test", clientId: "owned")
+        store.reconcileSecureProfiles(from: secureStore)
+        let secure = try #require(store.machines.first { $0.isSecureProfile }?.endpoint)
+        #expect(secure.secure)
+        #expect(store.persistableEndpoints == [plain], "The legacy save list still excludes Secure Direct (#1641)")
+        #expect(Set(store.notificationEligibleEndpoints.map(\.id)) == Set([plain.id, secure.id]))
+    }
+
     @Test func modelLaunchArgumentUsesTheCrossHarnessLongForm() {
         #expect(HarnessLaunchArguments.model("sonnet") == ["--model", "sonnet"])
         #expect(HarnessLaunchArguments.model("  gpt-5  ") == ["--model", "gpt-5"])

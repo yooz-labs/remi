@@ -230,13 +230,20 @@ export function standingGrantFor(entry: unknown): {
   if (e['type'] === 'addRules') {
     if (e['behavior'] !== 'allow') return null;
     const rules = Array.isArray(e['rules']) ? e['rules'] : [];
+    // Each rule is shown whole, in Claude Code's own rule syntax: `Edit(notes.txt)`, not
+    // `notes.txt`. The held hook echoes the rule with its `toolName`, so a label that dropped
+    // the tool would let `Read(notes.txt)` and `Edit(notes.txt)` read the same on a card and in
+    // a signed `REMI_YNA` body while granting different things (ADR 0031).
     const parts = rules
       .map((rule): string | undefined => {
         if (typeof rule !== 'object' || rule === null) return undefined;
         const ruleContent = (rule as Record<string, unknown>)['ruleContent'];
         const toolName = (rule as Record<string, unknown>)['toolName'];
-        if (typeof ruleContent === 'string' && ruleContent.length > 0) return ruleContent;
-        return typeof toolName === 'string' && toolName.length > 0 ? toolName : undefined;
+        const hasTool = typeof toolName === 'string' && toolName.length > 0;
+        if (typeof ruleContent === 'string' && ruleContent.length > 0) {
+          return hasTool ? `${toolName}(${ruleContent})` : ruleContent;
+        }
+        return hasTool ? toolName : undefined;
       })
       .filter((p): p is string => p !== undefined);
     if (parts.length === 0) return null;

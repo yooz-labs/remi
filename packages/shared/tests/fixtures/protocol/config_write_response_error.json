@@ -1,0 +1,13 @@
+{
+  "type": "config_write_response",
+  "id": "74204b85-e4d3-4620-8c82-d0e6c1ef63a9",
+  "timestamp": "2026-12-16T19:47:58.725Z",
+  "requestId": "fixture-request-id",
+  "ok": false,
+  "errors": [
+    {
+      "code": "CONFIG_CONFLICT",
+      "message": "config.toml changed since it was read. Read the settings again."
+    }
+  ]
+}

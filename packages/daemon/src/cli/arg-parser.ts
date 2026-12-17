@@ -71,6 +71,8 @@ const SUBCOMMANDS_WITH_ARG_LIST: ReadonlySet<Subcommand> = new Set<Subcommand>([
   'model',
   'devices',
   'profile',
+  // `remi keys grant|revoke <fingerprint> settings` (#1805); bare `remi keys` still lists.
+  'keys',
 ]);
 
 /** Auto-approve switches removed in #1125 (ADR 0030). Accepted and ignored. */

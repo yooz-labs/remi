@@ -168,6 +168,9 @@ public enum RemiConnectionState: Sendable, Equatable {
 
 public enum RemiInboundEvent: Sendable, Equatable {
     case hello(HelloAckMessage, authorityPublicKey: Data? = nil)
+    case hubStatus(LocalHubStatus)
+    case hubConfigRead(HubConfigReadResponse)
+    case hubConfigWrite(HubConfigWriteResponse)
     case sessions(SessionListResponse)
     case question(QuestionMessage)
     case questionResolved(QuestionResolvedMessage)
@@ -316,7 +319,7 @@ public actor RemiConnection {
     /// Image and pane frames remain separately capped at `ImageStagingLimits.frameBytes` (65,536 B).
     static let directMaximumMessageSize = 1_048_576
 
-    private var imageChildHello: HelloAckMessage?
+    private var admittedHello: HelloAckMessage?
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
@@ -732,6 +735,30 @@ public actor RemiConnection {
         }
     }
 
+    /// Sends once, directly to the same signed local hub that admitted the editor.
+    func sendHubConfig<T: Encodable & Sendable>(_ message: T, on route: LocalHubConfigRoute) async -> ChatSendResult {
+        guard !Task.isCancelled, let origin = chatOrigin(),
+              let socket, isHubConfigSocket, authenticatedServerPublicKey == route.key,
+              directParentHelloFence.isCurrent(route.epoch) else { return .notInvoked }
+        let attempt = ChatAttempt(origin: origin)
+        do {
+            let data = try encoder.encode(message)
+            guard !Task.isCancelled, data.count <= 16 * 1024 else { return .notInvoked }
+            // The actor owns the socket and no suspension separates these checks from send.
+            try validateChatOrigin(attempt)
+            attempt.invoked = true
+            try await socket.send(.data(data))
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
+    }
+
+    private var isHubConfigSocket: Bool {
+        guard applicationAdmitted, configuration.relayPin == nil, configuration.url.scheme == "ws",
+              configuration.url.host == "127.0.0.1" || configuration.url.host?.lowercased() == "localhost",
+              authenticatedServerPublicKey != nil, let hello = admittedHello, hello.isSessionlessHub else { return false }
+        return HubSupport.check(.init(hello), needs: [HubConfigCapability.settings]).isSupported
+    }
+
     /// Sends a request that must never be replayed (a profile lookup or create, #1788) once, on
     /// the admitted socket `origin` names (`chatOrigin()`, captured when the caller checked the
     /// route), fenced exactly as chat is: a replaced or unadmitted socket sends nothing and gives
@@ -777,7 +804,7 @@ public actor RemiConnection {
             guard configuration.relayPin == nil,
                   configuration.secureTransport,
                   configuration.url.scheme?.lowercased() == "wss",
-                  let hello = imageChildHello,
+                  let hello = admittedHello,
                   hello.sessionId.map({ WireGuards.same($0, permit.sessionID) }) == true,
                   hello.harness.map({ WireGuards.same($0, "claude") }) == true,
                   hello.harnessSessionId.map({ WireGuards.same($0, permit.bindingID) }) == true,
@@ -807,7 +834,7 @@ public actor RemiConnection {
         #endif
         guard qualified,
               configuration.relayPin == nil, configuration.url.scheme?.lowercased() == "wss", applicationAdmitted,
-              socket != nil, let socketID = chatSocketID, let hello = imageChildHello,
+              socket != nil, let socketID = chatSocketID, let hello = admittedHello,
               let pinned = configuration.expectedServerPublicKey, let decoded = Data(base64Encoded: pinned),
               decoded.base64EncodedString() == pinned, machineKey.count == 32, decoded == machineKey,
               authenticatedServerPublicKey == machineKey, let sessionID = hello.sessionId,
@@ -1557,7 +1584,7 @@ public actor RemiConnection {
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
             if boardSocketID == nil { boardSocketID = UUID() }
-            imageChildHello = message
+            admittedHello = message
             transition(to: .connected(sessionId: message.sessionId))
             eventHandler(.hello(message, authorityPublicKey: authority))
             for buffered in relayHelloBuffer.drain() {
@@ -1573,6 +1600,21 @@ public actor RemiConnection {
             )
             if configuration.relayPin != nil { try await send(pong) }
             else { try await task.send(.data(encoder.encode(pong))) }
+        case "hub_status":
+            // A census is meaningful only after a signed sessionless Hello. The store
+            // separately scopes This Mac facts to the current direct root and probe pin.
+            if chatSocketAuthenticated, admittedHello?.isSessionlessHub == true,
+               let status = try? decoder.decode(LocalHubStatus.self, from: data) {
+                eventHandler(.hubStatus(status))
+            }
+        case "config_read_response":
+            if isHubConfigSocket, let response = try? decoder.decode(HubConfigReadResponse.self, from: data) {
+                eventHandler(.hubConfigRead(response))
+            }
+        case "config_write_response":
+            if isHubConfigSocket, let response = try? decoder.decode(HubConfigWriteResponse.self, from: data) {
+                eventHandler(.hubConfigWrite(response))
+            }
         case "session_list_response":
             let message = try decoder.decode(SessionListResponse.self, from: data)
             guard acceptMachineIdentity(descriptor: message.machine, sessions: message.sessions) else { return }
@@ -1788,7 +1830,7 @@ public actor RemiConnection {
         chatSocketAuthenticated = false
         relayChatAcceptanceSessions.removeAll()
         relayKillRequests.removeAll()
-        imageChildHello = nil
+        admittedHello = nil
         imageBeginOperation = nil
         wakeImageProgressWaiters()
     }

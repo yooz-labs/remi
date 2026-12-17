@@ -131,6 +131,110 @@ struct RealHubIntegrationTests {
         #expect(restored.persistableProfiles.first?.machinePublicKey == RelayCrypto.b64(key))
     }
 
+    @Test @MainActor func thisMacSettingsUseSignedHubAndPreserveUnrelatedBytes() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-swift-local-hub-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Integration/local-hub-probe-fixture.ts")
+        let process = try await OwnedFixtureProcess(executablePath: "/usr/bin/env",
+            arguments: ["bun", fixture.path, "--settings"], currentDirectoryURL: directory,
+            environment: [
+                "HOME": directory.path,
+                "TMPDIR": directory.path,
+                "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+            ], ownedDirectory: directory)
+        let identity = ClientIdentity()
+        let store = MachineStore(endpoints: [], identity: identity, clientVersion: "MH2B", clientId: "owned-mh2b")
+        func command(_ line: String, confirms field: String) async throws {
+            try await process.writeLine(line)
+            let receipt = try await process.readJSONObject(timeout: .seconds(8), maxBytes: 1024)
+            try #require(receipt[field] as? Bool == true, Comment(rawValue: field))
+        }
+
+        do {
+            let hello = try await process.readJSONObject(timeout: .seconds(15), maxBytes: 1024)
+            let port = try #require(hello["port"] as? Int)
+            try #require(LocalHubProbe.developmentPorts.contains(port))
+            let responder = try #require(await LocalHubProbe.scan(ports: [port]))
+            try #require(responder.fingerprint == hello["fingerprint"] as? String)
+            try #require(store.addThisMac(responder))
+            try await waitForSettings {
+                store.machines.first?.status == .waitingForApproval(fingerprint: identity.fingerprint)
+            }
+            try await command("approve \(identity.fingerprint)", confirms: "approved")
+            store.retryApproval(for: try #require(store.machines.first).endpoint)
+            try await waitForSettings { store.localHubConfigRoute(responder) != nil }
+
+            let key = "awake.question_hold_minutes"
+            func state() -> LocalHubConfigState { store.localHubConfig(responder) }
+            func row() -> HubConfigSetting? { state().snapshot?.settings.first { $0.key == key } }
+
+            store.selectLocalHubConfig(responder)
+            try await waitForSettings { state().snapshot != nil }
+            #expect(state().snapshot?.canWrite == false)
+            #expect(row()?.writable == false)
+            #expect(row()?.value == .integer(45))
+            print("MH2B signed scratch hub: read; scope absent; configured row loaded")
+
+            try await command("grant-settings \(identity.fingerprint)", confirms: "granted")
+            store.refreshLocalHubConfig(responder)
+            try await waitForSettings { state().snapshot?.canWrite == true }
+            store.editLocalHubConfig(.set(key: key, value: .integer(63)),
+                revision: try #require(state().snapshot).revision, responder: responder)
+            try await waitForSettings { row()?.value == .integer(63) && !state().isBusy }
+
+            try await command("hand-edit", confirms: "edited")
+            let stale = try #require(state().snapshot).revision
+            store.editLocalHubConfig(.reset(key: key), revision: stale, responder: responder)
+            try await waitForSettings { state().snapshot != nil && state().snapshot?.revision != stale && !state().isBusy }
+            #expect(state().notice?.key == key)
+            #expect(state().notice?.message.contains("changed since it was read") == true)
+            #expect(row()?.value == .integer(63))
+
+            try await command("pause-hub", confirms: "paused")
+            store.editLocalHubConfig(.reset(key: key), revision: try #require(state().snapshot).revision, responder: responder)
+            try await waitForSettings { state().notice?.message.contains("before trying again") == true }
+            try await command("resume-hub", confirms: "resumed")
+            try await waitForSettings { state().snapshot != nil && !state().isBusy }
+            #expect(row()?.value == .integer(63))
+            #expect(state().notice != nil)
+
+            store.editLocalHubConfig(.reset(key: key), revision: try #require(state().snapshot).revision, responder: responder)
+            try await waitForSettings { row()?.value == .integer(30) && !state().isBusy }
+            #expect(row()?.setInFile == false)
+            try await command("check-reset", confirms: "bytesPreserved")
+            print("MH2B signed scratch hub: granted write; hand-edit conflict and reread; dry-run timeout without write; reset; unrelated bytes preserved")
+
+            // The scratch hub runs no session, so its signed status reports Level 1 idle. Pin that
+            // known state first, so the check after the loss proves a change and not a constant.
+            try await waitForSettings { store.localHubLevel1(responder) == .idle }
+            try await command("stop-hub", confirms: "stopped")
+            try await waitForSettings { store.localHubConfigRoute(responder) == nil }
+            #expect(state().snapshot == nil)
+            #expect(!state().isBusy)
+            #expect(store.localHubLevel1(responder) == .unknown)
+            print("MH2B signed scratch hub: Level 1 idle while connected; settings and Level 1 cleared to unknown on disconnect")
+        } catch {
+            store.stop()
+            _ = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(8), termTimeout: .seconds(3))
+            throw error
+        }
+        store.stop()
+        let code = await process.stop(gracefulData: Data("stop\n".utf8), graceTimeout: .seconds(8), termTimeout: .seconds(3))
+        #expect(code == 0)
+    }
+
+    @MainActor
+    private func waitForSettings(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(condition(), "Owned settings hub condition timed out")
+    }
+
     private struct UnknownClientMessage: Encodable, Sendable {
         let id: String
         let type: String

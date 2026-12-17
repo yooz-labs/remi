@@ -3,7 +3,20 @@ import Foundation
 import Testing
 @testable import RemiKit
 
-@MainActor private final class OwnedRetirementGate { var released = false }
+@MainActor private final class OwnedRetirementGate {
+    let entered = DispatchSemaphore(value: 0)
+    let connecting = DispatchSemaphore(value: 0)
+    let predecessorWait = DispatchSemaphore(value: 0)
+    var order: [String] = []
+    private var pending: CheckedContinuation<Void, Never>?
+    private var released = false
+    func wait() async {
+        entered.signal()
+        guard !released else { return }
+        await withCheckedContinuation { pending = $0 }
+    }
+    func release() { released = true; pending?.resume(); pending = nil }
+}
 
 @MainActor
 @Suite struct PairingAttemptTests {
@@ -177,26 +190,28 @@ import Testing
         let machineID = try MachineIdentityVerifier.machineID(forPublicKey: key)
         let endpoint = MachineEndpoint(host: "127.0.0.1", port: listener.1, expectedPublicKey: key.base64EncodedString())
         let gate = OwnedRetirementGate()
-        let prior = Task<Void, Never> {
-            while !gate.released { try? await Task.sleep(for: .milliseconds(10)) }
-        }
+        let prior = Task<Void, Never> { await gate.wait() }
+        let entered = await OwnedBlockingWork.runIONoThrow { gate.entered.wait(timeout: .now() + 30) == .success }
+        #expect(entered)
         func coordinator() -> PairingAttemptCoordinator {
             PairingAttemptCoordinator(id: UUID(), candidates: [endpoint], authority: key, machineID: machineID,
-                deadline: Date().addingTimeInterval(10), identity: ClientIdentity(), clientVersion: "test", clientID: "test",
-                validate: {}, publish: { _ in }, admit: { _, _, _, _ in throw RelayFailure.closed }, forward: { _, _ in })
+                deadline: Date().addingTimeInterval(120), identity: ClientIdentity(), clientVersion: "test", clientID: "test",
+                validate: {}, publish: { state in if case .connecting = state.phase { gate.order.append("connecting"); gate.connecting.signal() } }, admit: { _, _, _, _ in throw RelayFailure.closed }, forward: { _, _ in })
         }
         let second = coordinator()
         second.start(after: prior)
         let retiredSecond = second.cancel()
         let third = coordinator()
+        third.ownedBeforePredecessorWait = { gate.predecessorWait.signal() }
         third.start(after: retiredSecond)
-        try await Task.sleep(for: .milliseconds(50))
+        let waiting = await OwnedBlockingWork.runIONoThrow { gate.predecessorWait.wait(timeout: .now() + 30) == .success }
+        #expect(waiting)
         #expect(third.ownedAttemptedAddresses.isEmpty)
-        gate.released = true
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while third.ownedAttemptedAddresses.isEmpty, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        gate.order.append("release")
+        gate.release()
+        let connected = await OwnedBlockingWork.runIONoThrow { gate.connecting.wait(timeout: .now() + 30) == .success }
+        #expect(connected)
+        #expect(gate.order == ["release", "connecting"])
         #expect(third.ownedAttemptedAddresses == [endpoint.displayAddress])
         await third.cancel().value
         await retiredSecond.value

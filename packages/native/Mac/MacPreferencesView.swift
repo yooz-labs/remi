@@ -7,6 +7,10 @@ struct MacPreferencesView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let store: MachineStore
+    let localDiscovery: MacThisMacDiscovery
+    private let thisMacID = "this-mac"
+    private enum Tab { case general, machines, thisMac, identity }
+    @State private var tab: Tab = .general
     private let refreshNotificationPermission: Bool
 
     @State private var copiedValue: CopiedValue?
@@ -17,32 +21,45 @@ struct MacPreferencesView: View {
     @State private var machineToRename: MachineState?
     @State private var proposedName = ""
     @State private var securePersistenceFailure: String?
+    @AppStorage("remi.mac.show-menu-bar") private var showMenuBar = true
     @AppStorage(QuestionNotificationSummarizer.preferenceKey) private var summariesEnabled = true
     @AppStorage(NativeNotificationPreferences.questionsKey) private var questionNotifications = true
     @AppStorage(NativeNotificationPreferences.turnCompleteKey) private var turnCompleteNotifications = false
 
     init(
         store: MachineStore,
+        localDiscovery: MacThisMacDiscovery = MacThisMacDiscovery(),
         notificationPermission: MacNotificationPermission = .shared,
         relayNotifications: NativeRelayNotifications = .shared,
         refreshNotificationPermission: Bool = true
     ) {
         self.store = store
+        self.localDiscovery = localDiscovery
         self.refreshNotificationPermission = refreshNotificationPermission
         _notificationPermission = State(initialValue: notificationPermission)
         _relayNotifications = State(initialValue: relayNotifications)
     }
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             generalSettings
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(Tab.general)
 
             machineSettings
                 .tabItem { Label("Machines", systemImage: "desktopcomputer") }
+                .tag(Tab.machines)
+
+            ZStack {
+                if tab == .thisMac { MacThisMacSettingsView(store: store, discovery: localDiscovery) }
+                else { Color.clear }
+            }
+            .tabItem { Label("This Mac", systemImage: "laptopcomputer") }
+            .tag(Tab.thisMac)
 
             identitySettings
                 .tabItem { Label("Identity", systemImage: "key.horizontal") }
+                .tag(Tab.identity)
         }
         .frame(width: 760, height: 560)
         .task {
@@ -54,6 +71,14 @@ struct MacPreferencesView: View {
         .onChange(of: scenePhase) { _, phase in
             guard refreshNotificationPermission, phase == .active else { return }
             Task { await notificationPermission.refresh() }
+        }
+        .onChange(of: localDiscovery.reviewMachineID, initial: true) { _, id in
+            guard let id else { return }
+            localDiscovery.reviewMachineID = nil
+            guard let machine = store.machine(withIdentifier: id) else { return }
+            tab = .machines
+            selectedMachineID = thisMacID
+            machineToForget = machine
         }
         .alert("Rename machine", isPresented: renamePresentation) {
             TextField("Machine name", text: $proposedName)
@@ -80,6 +105,9 @@ struct MacPreferencesView: View {
             title: "General",
             subtitle: "Control how Remi gets your attention."
         ) {
+            PreferencesCard(title: "Menu bar", systemImage: "menubar.rectangle") {
+                Toggle("Show Remi in the menu bar", isOn: $showMenuBar)
+            }
             PreferencesCard(title: "Notifications", systemImage: "bell.badge") {
                 if notificationPermission.access == .notDetermined {
                     MacNotificationAccessNotice(
@@ -135,26 +163,27 @@ struct MacPreferencesView: View {
                 Divider()
             }
             HSplitView {
-                VStack(spacing: 0) {
-                    if store.machines.isEmpty {
-                        ContentUnavailableView(
-                            "No saved machines",
-                            systemImage: "desktopcomputer",
-                            description: Text("Add a machine from the main Remi window.")
-                        )
-                    } else {
-                        List(store.machines, selection: $selectedMachineID) { machine in
-                            MachinePreferencesRow(machine: machine)
-                                .tag(machine.id)
-                                .contextMenu { machineMenu(machine) }
-                        }
-                        .listStyle(.sidebar)
+                List(selection: $selectedMachineID) {
+                    Label("This Mac", systemImage: "desktopcomputer")
+                        .tag(thisMacID)
+                    ForEach(store.machines) { machine in
+                        MachinePreferencesRow(machine: machine)
+                            .tag(machine.id)
+                            .contextMenu { machineMenu(machine) }
                     }
                 }
+                .listStyle(.sidebar)
                 .frame(minWidth: 210, idealWidth: 230, maxWidth: 280)
 
                 Group {
-                    if let machine = selectedMachine {
+                    if selectedMachineID == thisMacID && tab == .machines {
+                        ScrollView {
+                            MacThisMacCard(store: store, discovery: localDiscovery, onForget: {
+                                machineToForget = store.machine(withIdentifier: $0)
+                            })
+                            .padding(20)
+                        }
+                    } else if let machine = selectedMachine {
                         machineDetail(machine)
                     } else {
                         ContentUnavailableView("Select a machine", systemImage: "desktopcomputer")
@@ -440,8 +469,8 @@ struct MacPreferencesView: View {
     }
 
     private func selectAvailableMachine() {
-        if selectedMachineID.flatMap({ store.machine(withIdentifier: $0) }) == nil {
-            selectedMachineID = store.machines.first?.id
+        if selectedMachineID != thisMacID && selectedMachine == nil {
+            selectedMachineID = thisMacID
         }
     }
 

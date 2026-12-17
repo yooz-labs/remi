@@ -103,6 +103,8 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     public let protocolVersion: Int?
     public let capabilities: [String]?
     public let sessionId: String?
+    /// A standalone daemon can acknowledge without a session during startup, but names its harness.
+    var isSessionlessHub: Bool { sessionId == nil && harness == nil }
     public let claudeSessionId: String?
     public let harness: String?
     public let harnessSessionId: String?
