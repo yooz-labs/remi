@@ -86,6 +86,54 @@ struct SessionAddressingTests {
         #expect(await !store.sendChat(machineID: fixture.machineID, sessionId: fixture.sessionID, content: "owned preserved draft"))
     }
 
+    @Test func structuredAcceptanceRetiresOnTranscriptOrSessionEndAndKeepsUncertainty() async throws {
+        let fixture = try StructuredChatProjectionFixture()
+        let store = fixture.store
+        defer { store.stop() }
+        try fixture.admit(thread: fixture.threadID)
+
+        func rows() -> [OutgoingMessage] {
+            store.outgoingMessages(machineID: fixture.machineID, sessionID: fixture.sessionID)
+        }
+
+        func send(_ text: String, sequence: UInt32, outcome: StructuredChatOutcome) async throws -> OutgoingMessage {
+            try #require(await store.sendChat(machineID: fixture.machineID, sessionId: fixture.sessionID, content: text))
+            let row = try #require(rows().last)
+            try #require(row.delivery == .structuredPending)
+            let header = WireHeader(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
+                                    sessionId: fixture.sessionID)
+            let result = StructuredChatResult(header: header, sequence: sequence, requestID: row.id, outcome: outcome)
+            store.receive(.structuredChatResult(result, generation: fixture.socket),
+                          from: fixture.endpoint, generation: fixture.connection)
+            try #require(rows().last?.delivery == .structured(outcome))
+            return row
+        }
+
+        let text = "matching Codex message"
+        let accepted = StructuredChatOutcome.accepted(method: .start, turnID: fixture.threadID)
+        _ = try await send(text, sequence: 1, outcome: accepted)
+        let otherAccepted = try await send("accepted without a transcript entry", sequence: 2, outcome: accepted)
+        let uncertain = try await send(text, sequence: 3, outcome: .uncertain(.deliveryUnknown))
+
+        let entry = try transcriptContent(sessionID: fixture.sessionID, text: text, role: "user",
+                                          entryUuid: UUID().uuidString, createdAt: Date())
+        store.receive(.transcript(entry), from: fixture.endpoint, generation: fixture.connection)
+        #expect(rows().map(\.id) == [otherAccepted.id, uncertain.id])
+        #expect(rows().last?.delivery == .structured(.uncertain(.deliveryUnknown)))
+
+        var update = try #require(try JSONSerialization.jsonObject(
+            with: FixtureConformanceTests.fixture("session_update")) as? [String: Any])
+        var session = try #require(update["session"] as? [String: Any])
+        session["id"] = fixture.sessionID
+        session["endedAt"] = Date().ISO8601Format()
+        session["isActive"] = false
+        update["session"] = session
+        let ended = try JSONDecoder().decode(SessionUpdateMessage.self, from: JSONSerialization.data(withJSONObject: update))
+        store.receive(.sessionUpdate(ended), from: fixture.endpoint, generation: fixture.connection)
+        #expect(rows().map(\.id) == [uncertain.id])
+        #expect(rows().last?.delivery == .structured(.uncertain(.deliveryUnknown)))
+    }
+
     private func transcriptContent(
         sessionID: String, text: String, role: String? = nil, entryUuid: String? = nil, createdAt: Date? = nil
     ) throws -> TranscriptContentMessage {
