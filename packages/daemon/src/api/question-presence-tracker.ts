@@ -40,7 +40,7 @@
  * Stale-as-written correction (#886): this comment used to claim subagent /
  * Agent-Teams permission requests never fire PermissionRequest hooks at all,
  * citing upstream anthropics/claude-code #23983. That is contradicted by
- * AutoApproveGate.resolvePermission's own logging: a live 0.6.22 session
+ * PermissionRelayGate.resolvePermission's own logging: a live 0.6.22 session
  * recorded 16 subagent-tagged (`agent_id` present) PermissionRequest hooks
  * against only 2 PTY renders. Task-tool /
  * background-subagent escalations DO fire the hook -- with a local
@@ -55,7 +55,7 @@
  * subagent prompts the way this comment previously implied.
  *
  * Render-resolution (#888/#920): a PTY-only pushed question has no hook and
- * so no tool signature for `AutoApproveGate` to resolve it by -- its only
+ * so no tool signature for `PermissionRelayGate` to resolve it by -- its only
  * exits used to be the user answering it or the `MAX_PENDING_QUESTIONS` LRU
  * cap, which measured as a real leak (12 of 29 source-less questions never
  * removed in one working day's capture, one still pending 2h51m later).
@@ -199,7 +199,7 @@ export interface QuestionPresenceTrackerDeps {
    * a genuinely HOOK-LESS pending question's only evidence -- the PTY render
    * -- is gone. A hook-less question (no PermissionRequest/Notification ever
    * fired for it: an agent-team native prompt, a bare subprocess `(y/n)`) has
-   * no tool signature for `AutoApproveGate.cancelExternallyResolved` or the
+   * no tool signature for `PermissionRelayGate.cancelExternallyResolved` or the
    * Stop/SubagentStop sweeps to match, so absent this callback it can leave
    * `SessionRegistry.currentQuestions` only via the user answering it or the
    * `MAX_PENDING_QUESTIONS` LRU cap -- the #920 measured leak (12 of 29
@@ -304,7 +304,7 @@ export class QuestionPresenceTracker {
    * prompt-identity fields it must not affect.
    *
    * A hook-PAIRED question is never tracked here: it already has a
-   * signature-matched removal path (`AutoApproveGate.cancelExternallyResolved`
+   * signature-matched removal path (`PermissionRelayGate.cancelExternallyResolved`
    * / the Stop sweeps), so this mechanism -- scoped tightly to the one cohort
    * that has no other exit -- leaves it alone.
    */
@@ -455,9 +455,9 @@ export class QuestionPresenceTracker {
   /**
    * Push an escalation's question IMMEDIATELY, without waiting for a PTY
    * render. Callers: a prompt whose PermissionRequest hook is held for the
-   * phone's answer (Model B, #573; `AutoApproveGate.holdForAnswer`, #1126; an
+   * phone's answer (Model B, #573; `PermissionRelayGate.holdForAnswer`, #1126; an
    * AskUserQuestion or ExitPlanMode since #1127), and a multi-choice
-   * escalation (`AutoApproveGate.escalatePassthrough`, #625). Neither waits
+   * escalation (`PermissionRelayGate.escalatePassthrough`, #625). Neither waits
    * for a render. Pushes under the stashed question's own id.
    *
    * Locates the stashed hook record by id (the `pending` map is agent-keyed, so

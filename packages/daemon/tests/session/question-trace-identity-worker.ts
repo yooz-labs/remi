@@ -27,7 +27,7 @@ traceQuestionEvent({
   isSubagent: true,
   toolName: 'Bash',
   signal: 'PostToolUse-subagent',
-  callSite: 'AutoApproveGate.resolveSupersededQuestion',
+  callSite: 'PermissionRelayGate.resolveSupersededQuestion',
   throughFunnel: true,
 });
 // A genuinely hook-less (PTY-only) question carries no promptId at all --

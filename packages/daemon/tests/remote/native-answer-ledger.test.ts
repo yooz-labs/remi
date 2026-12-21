@@ -18,7 +18,6 @@ import {
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import {
   createInputHandlers,
   gateAnswerDeps,
@@ -30,6 +29,7 @@ import { HookServer } from '../../src/hooks/hook-server.ts';
 import { SecurePushContexts } from '../../src/notifications/secure-push-contexts.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { NativeAnswerLedger } from '../../src/remote/native-answer-ledger.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
@@ -116,7 +116,7 @@ async function fixture(
     },
     onStatusChange: (status) => api.handleStatusChange(status),
   });
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: registry,
       isInSubagentContext: () => bridge.isInSubagentContext(),

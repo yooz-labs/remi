@@ -1,10 +1,9 @@
 /**
- * AutoApproveGate — owns the PermissionRequest control plane for a session.
+ * PermissionRelayGate — owns the PermissionRequest control plane for a session.
  *
  * Since #1125 (ADR 0030) remi no longer judges permissions: there is no LLM
  * evaluator and no rule layer behind this gate, and nothing is answered
- * without a human choice. The class keeps its historical name; it is the
- * permission relay.
+ * without a human choice; it is the permission relay.
  *
  * Since #1126 (ADR 0031) a BINARY main-context prompt is answered through
  * its held hook (ADR 0002): `resolvePermission` stashes the question,
@@ -225,7 +224,7 @@ export interface ObservedToolCall {
   readonly agentId?: string | undefined;
 }
 
-export interface AutoApproveGateDeps {
+export interface PermissionRelayGateDeps {
   sessionRegistry: SessionRegistry;
   /** Wraps `HookEventBridge.isInSubagentContext()`. Read live per call. */
   isInSubagentContext: () => boolean;
@@ -343,7 +342,7 @@ export interface AutoApproveGateDeps {
   alwaysEscalateTools?: ReadonlySet<string>;
 }
 
-export class AutoApproveGate {
+export class PermissionRelayGate {
   private readonly sessionTag: string;
 
   /**
@@ -393,7 +392,7 @@ export class AutoApproveGate {
   private readonly inFlightToolUses = new Map<string, InFlightToolUse>();
 
   constructor(
-    private readonly deps: AutoApproveGateDeps,
+    private readonly deps: PermissionRelayGateDeps,
     private readonly sessionId: UUID,
   ) {
     this.sessionTag = sessionId.slice(0, 8);
@@ -967,7 +966,7 @@ export class AutoApproveGate {
         questionId,
         reason,
         toolName,
-        'AutoApproveGate.removeAndDismiss',
+        'PermissionRelayGate.removeAndDismiss',
       );
     } catch (err) {
       logError(`[AutoApprove ${this.sessionTag}] removeQuestion during card cleanup threw:`, err);

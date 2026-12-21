@@ -1,6 +1,6 @@
 /**
  * A held PermissionRequest over the real transport (#1126): the real
- * `HookServer` on port 0 with the real `AutoApproveGate` behind it, driven by
+ * `HookServer` on port 0 with the real `PermissionRelayGate` behind it, driven by
  * a real `fetch` the way Claude Code's http hook posts. The gate's outward
  * deps are recording sinks; the registry is real.
  *
@@ -12,9 +12,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { generateId } from '@remi/shared';
 import type { QuestionOption, UUID } from '@remi/shared';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import type { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../src/session/session-registry.ts';
 
@@ -37,7 +37,7 @@ describe('held PermissionRequest over the real HookServer (#1126)', () => {
   const SID = generateId() as UUID;
   let server: HookServer;
   let registry: SessionRegistry;
-  let gate: AutoApproveGate;
+  let gate: PermissionRelayGate;
   let ids: UUID[];
   let dismissed: UUID[];
   let writes: string[];
@@ -64,7 +64,7 @@ describe('held PermissionRequest over the real HookServer (#1126)', () => {
       } as unknown as PTYSession,
       { handleMessage: () => {}, handleQuestion: () => {}, handleStatusChange: () => {} } as never,
     );
-    gate = new AutoApproveGate(
+    gate = new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -142,7 +142,7 @@ describe('held PermissionRequest over the real HookServer (#1126)', () => {
   });
 
   test('the deadline answers with the empty response, which decides nothing', async () => {
-    gate = new AutoApproveGate(
+    gate = new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,

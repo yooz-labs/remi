@@ -586,7 +586,7 @@ export class SessionRegistry {
      * Which upstream path asked for the removal (#887).
      *
      * Threaded from the caller, NOT hardcoded here. Every resolution route in
-     * `AutoApproveGate` funnels through this one method, so a literal
+     * `PermissionRelayGate` funnels through this one method, so a literal
      * `'SessionRegistry.removeQuestion'` cannot distinguish "one path fired
      * twice" from "two paths raced" -- which is exactly the question the
      * double-removal investigation in #888 needs answered. Callers that know

@@ -19,7 +19,7 @@
  * Scope note (#888 PR body): this consolidates ONLY the pendingness map
  * itself -- "is this question still awaiting an answer, and what is it."
  * The gate's own bookkeeping about a pending question it already knows about
- * (`AutoApproveGate`'s `openQuestionSignatures`, `QuestionPresenceTracker`'s
+ * (`PermissionRelayGate`'s `openQuestionSignatures`, `QuestionPresenceTracker`'s
  * `pending` / `awaitingPTY` / `armedOrphanQuestion`) is left as-is: each is
  * metadata about HOW to resolve a question this store already owns (a tool
  * signature to match, a parked record awaiting its render), not a second,

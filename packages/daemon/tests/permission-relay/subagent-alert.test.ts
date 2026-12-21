@@ -14,7 +14,7 @@ import {
   alertBody,
   alertTitle,
   matchAlertPattern,
-} from '../../src/auto-approve/subagent-alert.ts';
+} from '../../src/permission-relay/subagent-alert.ts';
 
 /** Patterns matching the shipped default plus two broad opt-ins. */
 const PATTERNS = ['rm -rf', 'push --force', 'sudo ', 'curl'];

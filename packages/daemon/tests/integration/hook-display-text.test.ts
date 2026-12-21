@@ -24,7 +24,6 @@ import {
 import { formatQuestionCard } from '../../src/adapters/telegram-ui.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import { createInputHandlers } from '../../src/cli/handlers/input-events.ts';
 import type { DeviceTokenEntry } from '../../src/cli/handlers/trivial-events.ts';
 import { HookEventBridge } from '../../src/hooks/hook-event-bridge.ts';
@@ -36,6 +35,7 @@ import {
   buildSecurePushText,
 } from '../../src/notifications/notification-dispatcher.ts';
 import type { PushTriggerOptions } from '../../src/notifications/push-client.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { WebSocketServer } from '../../src/server/websocket-server.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -141,7 +141,7 @@ describe('Claude hook display escaping (#1189, #1211)', () => {
   let ptyObservedMarker: string;
   let ptyOutputAtLastBarrier: string | undefined;
   let markerCopiesBeforeClose: number;
-  let gate: AutoApproveGate;
+  let gate: PermissionRelayGate;
   let inputHandlers: ReturnType<typeof createInputHandlers>;
   let answerMessages: ProtocolMessage[];
   let bridge: HookEventBridge;
@@ -291,7 +291,7 @@ describe('Claude hook display escaping (#1189, #1211)', () => {
       },
       onStatusChange: () => {},
     });
-    gate = new AutoApproveGate(
+    gate = new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => bridge.isInSubagentContext(),

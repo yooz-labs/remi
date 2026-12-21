@@ -1,5 +1,5 @@
 /**
- * AutoApproveGate after #1125 (ADR 0030) and #1126 (ADR 0031): the gate
+ * PermissionRelayGate after #1125 (ADR 0030) and #1126 (ADR 0031): the gate
  * decides nothing on its own. A binary main-agent prompt holds its hook and
  * pushes its card at once; only a human answer (the phone's, through
  * `answerHeld`, or the terminal's) settles it, and every non-answer path
@@ -19,11 +19,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { generateId } from '@remi/shared';
 import type { QuestionOption, UUID } from '@remi/shared';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
-import type { AutoApproveGateDeps } from '../../src/auto-approve/auto-approve-gate.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import type { PermissionRequestHookInput } from '../../src/hooks/index.ts';
 import { exitPlanModeOptions } from '../../src/hooks/structured-answers.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
+import type { PermissionRelayGateDeps } from '../../src/permission-relay/permission-relay-gate.ts';
 import type { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../src/session/session-registry.ts';
 
@@ -54,7 +54,7 @@ function pr(over: Partial<PermissionRequestHookInput> = {}): PermissionRequestHo
   };
 }
 
-describe('AutoApproveGate routing (#1125: nothing is decided, everything is relayed)', () => {
+describe('PermissionRelayGate routing (#1125: nothing is decided, everything is relayed)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let submits: string[];
@@ -67,13 +67,13 @@ describe('AutoApproveGate routing (#1125: nothing is decided, everything is rela
   let resets: number;
   let subagentContext: boolean;
 
-  function gate(over: Partial<AutoApproveGateDeps> = {}): AutoApproveGate {
+  function gate(over: Partial<PermissionRelayGateDeps> = {}): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY(submits), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => subagentContext,
@@ -293,19 +293,19 @@ describe('AutoApproveGate routing (#1125: nothing is decided, everything is rela
   });
 });
 
-describe('AutoApproveGate external resolution (#673)', () => {
+describe('PermissionRelayGate external resolution (#673)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let escalatedIds: UUID[];
   let resolved: Array<{ qid: UUID; reason: string }>;
 
-  function gate(over: Partial<AutoApproveGateDeps> = {}): AutoApproveGate {
+  function gate(over: Partial<PermissionRelayGateDeps> = {}): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -515,7 +515,7 @@ describe('AutoApproveGate external resolution (#673)', () => {
 
   describe('what resolved a card (#1235)', () => {
     /** Each resolution's cause, as the gate reports it. */
-    function causeGate(over: Partial<AutoApproveGateDeps> = {}) {
+    function causeGate(over: Partial<PermissionRelayGateDeps> = {}) {
       const causes: Array<{ qid: UUID; by: string | undefined }> = [];
       const g = gate({
         onResolved: (qid, _reason, by) => {
@@ -649,7 +649,7 @@ describe('AutoApproveGate external resolution (#673)', () => {
 // signal), or released empty at its deadline. The phone's answer maps by the
 // card option's MEANING; nothing a card does not offer can be expressed.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate held prompts (#1126)', () => {
+describe('PermissionRelayGate held prompts (#1126)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let ids: UUID[];
@@ -657,13 +657,13 @@ describe('AutoApproveGate held prompts (#1126)', () => {
   let deadlines: Array<{ qid: UUID; registered: boolean; cause: string }>;
   let noticesCleared: UUID[];
 
-  function gate(over: Partial<AutoApproveGateDeps> = {}): AutoApproveGate {
+  function gate(over: Partial<PermissionRelayGateDeps> = {}): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -1601,7 +1601,7 @@ describe('AutoApproveGate held prompts (#1126)', () => {
 // #1126: a background subagent's dialog does not render while its hook is
 // held, so the route depends on whether the session has a local terminal.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate subagent routing by local terminal (#1126)', () => {
+describe('PermissionRelayGate subagent routing by local terminal (#1126)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let ids: UUID[];
@@ -1610,13 +1610,13 @@ describe('AutoApproveGate subagent routing by local terminal (#1126)', () => {
   let pushedNow: UUID[];
   let noticesCleared: UUID[];
 
-  function gate(hasLocalTerminal: boolean, over: Partial<AutoApproveGateDeps> = {}) {
+  function gate(hasLocalTerminal: boolean, over: Partial<PermissionRelayGateDeps> = {}) {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -1809,7 +1809,7 @@ describe('AutoApproveGate subagent routing by local terminal (#1126)', () => {
 // never find it to clean up. These tests exercise the fix: parkSubagentForPTY
 // now registers an agent-scoped signature too.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate subagent external-resolution (#799)', () => {
+describe('PermissionRelayGate subagent external-resolution (#799)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let parkedIds: UUID[];
@@ -1818,13 +1818,13 @@ describe('AutoApproveGate subagent external-resolution (#799)', () => {
     opts: {
       onResolved?: (questionId: UUID, reason: 'cancelled') => void;
     } = {},
-  ): AutoApproveGate {
+  ): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -1832,7 +1832,7 @@ describe('AutoApproveGate subagent external-resolution (#799)', () => {
         terminalPromptMs: 60_000,
         hasLocalTerminal: true,
         // Unused by these subagent-only tests (no main escalation is ever
-        // driven), but AutoApproveGateDeps requires it.
+        // driven), but PermissionRelayGateDeps requires it.
         escalate: () => generateId(),
         parkForPTY: () => {
           const id = generateId() as UUID;
@@ -2004,7 +2004,7 @@ describe('AutoApproveGate subagent external-resolution (#799)', () => {
 // still open when Stop(mainOnly) fires is resolved through the same funnel
 // instead of a silent bookkeeping-only delete.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate Stop resolves a still-open MAIN passthrough question (#799 part 2)', () => {
+describe('PermissionRelayGate Stop resolves a still-open MAIN passthrough question (#799 part 2)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let lastQuestionId: UUID | undefined;
@@ -2014,13 +2014,13 @@ describe('AutoApproveGate Stop resolves a still-open MAIN passthrough question (
     opts: {
       onResolved?: (questionId: UUID, reason: 'cancelled') => void;
     } = {},
-  ): AutoApproveGate {
+  ): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -2151,7 +2151,7 @@ describe('AutoApproveGate Stop resolves a still-open MAIN passthrough question (
 // subagent, unlike the mainOnly sweep -- is now routed through
 // `resolveSupersededQuestion`, and prove the mainOnly Stop path is unchanged.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate full teardown resolves ALL survivors (#948)', () => {
+describe('PermissionRelayGate full teardown resolves ALL survivors (#948)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let lastQuestionId: UUID | undefined;
@@ -2161,13 +2161,13 @@ describe('AutoApproveGate full teardown resolves ALL survivors (#948)', () => {
     opts: {
       onResolved?: (questionId: UUID, reason: 'cancelled') => void;
     } = {},
-  ): AutoApproveGate {
+  ): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -2386,7 +2386,7 @@ describe('AutoApproveGate full teardown resolves ALL survivors (#948)', () => {
 // ---------------------------------------------------------------------------
 // #799 part 2, subagent mirror: cancelStaleForAgent, wired from SubagentStop.
 // ---------------------------------------------------------------------------
-describe('AutoApproveGate cancelStaleForAgent (#799 part 2, subagent)', () => {
+describe('PermissionRelayGate cancelStaleForAgent (#799 part 2, subagent)', () => {
   const SID = generateId() as UUID;
   let registry: SessionRegistry;
   let parkedIds: UUID[];
@@ -2395,13 +2395,13 @@ describe('AutoApproveGate cancelStaleForAgent (#799 part 2, subagent)', () => {
     opts: {
       onResolved?: (questionId: UUID, reason: 'cancelled') => void;
     } = {},
-  ): AutoApproveGate {
+  ): PermissionRelayGate {
     registry.registerSession(SID, '/d', fakePTY([]), {
       handleMessage: () => {},
       handleQuestion: () => {},
       handleStatusChange: () => {},
     } as never);
-    return new AutoApproveGate(
+    return new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => false,
@@ -2409,7 +2409,7 @@ describe('AutoApproveGate cancelStaleForAgent (#799 part 2, subagent)', () => {
         terminalPromptMs: 60_000,
         hasLocalTerminal: true,
         // Unused by these subagent-only tests (no main escalation is ever
-        // driven), but AutoApproveGateDeps requires it.
+        // driven), but PermissionRelayGateDeps requires it.
         escalate: () => generateId(),
         parkForPTY: () => {
           const id = generateId() as UUID;

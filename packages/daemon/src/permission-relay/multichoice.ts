@@ -4,7 +4,7 @@
  * Since #1125 (ADR 0030) these only classify how an escalation is relayed:
  * a binary prompt's hook is held for the phone's answer (#1126), anything
  * these detectors flag is answered 'passthrough' and pushed immediately
- * (`AutoApproveGate.holdKindFor`). AskUserQuestion and ExitPlanMode never
+ * (`PermissionRelayGate.holdKindFor`). AskUserQuestion and ExitPlanMode never
  * reach them: the gate holds both by name first and answers them with a
  * structured `updatedInput` (#1127). The LLM
  * multi-choice prompt builder that used to live here was deleted with the

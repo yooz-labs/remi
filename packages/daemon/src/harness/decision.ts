@@ -4,7 +4,7 @@
  * harness (`HeldAnswer`), and what the harness did with it
  * (`HeldAnswerOutcome`, including a final `authority-refused`). Both are
  * shaped by the card's own options and the answer path, not by a Claude type,
- * so the chat handlers can import them without importing `auto-approve/`; the
+ * so the chat handlers can import them without importing `permission-relay/`; the
  * Claude's permission gate and Codex's decision channel both consume this
  * vocabulary. The optional synchronous commit callback guards their exact
  * effects without holding an authorization lock during notifications (#1201).

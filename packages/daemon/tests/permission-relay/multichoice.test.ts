@@ -10,7 +10,7 @@ import {
   ALWAYS_ESCALATE_TOOLS,
   isDesignQuestion,
   isMultiChoicePermission,
-} from '../../src/auto-approve/multichoice.ts';
+} from '../../src/permission-relay/multichoice.ts';
 
 describe('isMultiChoicePermission', () => {
   test('returns false for null/undefined/empty (default 3-set substitutes)', () => {
