@@ -49,7 +49,8 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
   advertisement is gated behind startup `[daemon.panes].terminal_view`
   (default `false`). Relay terminal, PTY input, and remote resize stay off.
 - **Profiles, awake & hub settings ([ADR 0049](decisions/0049-account-switching.md)–[ADR 0052](decisions/0052-mac-hub-settings.md)):**
-  Account profile isolation, `caffeinate`/lid-closed awake controls, and scoped
+  Account profile isolation, Level 1 idle-sleep prevention (`caffeinate -i`;
+  Level 2 lid-closed mode has no runtime caller yet, pending), and scoped
   Mac hub settings (`settings` scope via `remi keys grant`) follow their
   accepted ADRs.
 - **Clients:**
