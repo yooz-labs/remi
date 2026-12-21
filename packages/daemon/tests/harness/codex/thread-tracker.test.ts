@@ -353,7 +353,7 @@ describe('identity discovery', () => {
   });
 
   test("an ambiguity ends the first candidate's window: a later candidate keeps a whole window of its own (W4)", async () => {
-    const ctx = await setup({ ambiguityMs: 600 });
+    const ctx = await setup({ ambiguityMs: 900 });
     const tracked = crypto.randomUUID();
     ctx.started('tui', tracked);
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the first identity');
@@ -363,13 +363,13 @@ describe('identity discovery', () => {
     // A and B arrive together: ambiguous, neither binds. A's own timer must not outlive that.
     ctx.started('tui', crypto.randomUUID());
     ctx.started('tui', crypto.randomUUID());
-    await settle(150);
-    // C opens a window (to +750 ms). D arrives at +675 ms: after A's timer would have fired,
-    // inside C's window, so C and D are ambiguous as well.
+    await settle(600);
+    // C opens a window (to +1500 ms). D arrives at +1200 ms: 300 ms after A's timer would have
+    // fired and 300 ms before C's window closes, so C and D are ambiguous as well.
     ctx.started('tui', crypto.randomUUID());
-    await settle(525);
+    await settle(600);
     ctx.started('tui', crypto.randomUUID());
-    await settle(1000);
+    await settle(1200);
     expect(ctx.identities).toEqual([tracked]);
     expect(ctx.logs.filter((l) => l.includes('binding neither'))).toHaveLength(2);
   }, 15000);

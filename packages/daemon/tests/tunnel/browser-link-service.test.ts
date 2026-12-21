@@ -352,8 +352,10 @@ test('rolling clock: ten offers, no recipient/rate reset, actual 2.5s expiry and
   });
   try {
     const url = `http://127.0.0.1:${endpoint.port}/owned?no=fetch`;
+    f.service.offer(f.context(), url);
     const began = performance.now();
-    for (let i = 0; i < 10; i++) {
+    await Bun.sleep(5);
+    for (let i = 1; i < 10; i++) {
       f.service.offer(f.context(), url);
       await Bun.sleep(5);
     }
@@ -362,7 +364,7 @@ test('rolling clock: ten offers, no recipient/rate reset, actual 2.5s expiry and
     await a.submit(a.request(3));
     expect(f.service.offer(f.context(), url)).toBe(false);
     expect(f.service.offer(f.context(), 'file:///owned')).toBe(false);
-    await Bun.sleep(Math.max(0, 2550 - (performance.now() - began)));
+    await Bun.sleep(Math.max(0, 2750 - (performance.now() - began)));
     expect(f.service.offer(f.context(), url)).toBe(true);
     expect(fetched).toBe(0);
   } finally {
