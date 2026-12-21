@@ -8,9 +8,9 @@ This continuation preserves that approval.
 The owner selected a **read-only view of the existing agent terminal** in this session.
 The owner approved the proposed terminal architecture/limits and chose terminal first, then the existing media/profile uses.
 Exact runtime fields remain subject to screen qualification and the accepted ADR; this document registers no wire types or capabilities.
-The [initial B1 report](../docs/terminal-screen-characterization.md) preserves the failed original resource gate.
-The [bounded-model continuation](../docs/terminal-screen-bounded-model.md) qualifies the approved 1 MiB primitive on all six supported compiled executions under [ADR0046](decisions/0046-bounded-read-only-terminal-screen.md) (#1608).
-Strict wire and shared quotas landed in #1616/#1618; [launch capture](../docs/terminal-capture.md) is B3b (#1620), followed by the secure service and real caller.
+The [initial B1 report](../../../docs/terminal-screen-characterization.md) preserves the failed original resource gate.
+The [bounded-model continuation](../../../docs/terminal-screen-bounded-model.md) qualifies the approved 1 MiB primitive on all six supported compiled executions under [ADR0046](../../decisions/0046-bounded-read-only-terminal-screen.md) (#1608).
+Strict wire and shared quotas landed in #1616/#1618; [launch capture](../../../docs/terminal-capture.md) is B3b (#1620), followed by the secure service and real caller.
 
 ## Current complete-stack budget decision
 
@@ -20,7 +20,8 @@ eight captured models, with 1/2/4/8 view quotas and all other frame, text,
 geometry, parser, lease, rate and native allowances unchanged. ADR0048 records
 version 2 policy and conservative old/new writer compatibility. Primitive 1 MiB
 evidence is unchanged; no failed service profile is retroactively qualified.
-The [expanded receipt](../docs/terminal-view-service-expanded-qualification.json)
+The expanded receipt (`terminal-view-service-expanded-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 records 320 passing source cases per pin, actual leases, all six resource/quota
 and held-No cells, combined two-owner/eight-view accounting and causal controls.
 The fixed-delta review is complete. C2 PR #1655 requires final-head hosted checks
@@ -49,15 +50,15 @@ Read-only installed CLI help reported Claude Code 2.1.308 and Codex 0.163.0; old
 
 ## What already exists to reuse (do not rebuild)
 
-- [ADR0035](decisions/0035-protocol-version-and-capabilities.md), [`protocol-version.ts`](../packages/shared/src/protocol-version.ts), and the registry/direction tables in [`protocol.ts`](../packages/shared/src/protocol.ts): additive version-1 features, connection-specific capability checks and golden fixtures.
-- [ADR0041](decisions/0041-direct-image-staging.md), [ADR0042](decisions/0042-claude-image-insertion.md), [`image-staging.ts`](../packages/shared/src/image-staging.ts), and [`image-insertion.ts`](../packages/shared/src/image-insertion.ts): existing image fields, strict parsing, staging and insertion semantics.
-- [ADR0045](decisions/0045-direct-file-download.md), [`file-download.ts`](../packages/shared/src/file-download.ts), and [`file-download-session-host.ts`](../packages/daemon/src/tunnel/file-download-session-host.ts): explicit-path file reads and protection roots.
-- [`cli.ts`](../packages/daemon/src/cli.ts): actual construction, session lifetime, strict dispatch and per-connection capability selection for the image/download services.
-- [`hub-relay.ts`](../packages/daemon/src/remote/hub-relay.ts) and [`child-proxy.ts`](../packages/daemon/src/remote/child-proxy.ts): encrypted downloads and original device/grant/enrollment/child authority. Their raw-PTY refusals remain intact.
-- [`App.tsx`](../packages/web/src/App.tsx): production upload, Add to draft, separate Send, download and explicit Save callers.
-- [`pty-session-setup.ts`](../packages/daemon/src/cli/session-phases/pty-session-setup.ts) and [`pty-message-fanout.ts`](../packages/daemon/src/cli/handlers/pty-message-fanout.ts): real PTY output source, shared by wrapper and daemon sessions.
-- [`child-env.ts`](../packages/daemon/src/pty/child-env.ts), [`arg-parser.ts`](../packages/daemon/src/cli/arg-parser.ts), [`session-store.ts`](../packages/daemon/src/session/session-store.ts), and [`codex-socket.ts`](../packages/daemon/src/harness/codex/codex-socket.ts): profile integration seams.
-- Native terminal/file pane source subsequently landed independently in #1640. [`MachinePanes`](../packages/native/RemiKit/Sources/RemiKit/Store/MachinePanes.swift) constructs a terminal controller only after `paneRoute` checks the selected machine/session and `.terminalView` eligibility, then encodes its actual open/read/close actions. Card T1 (#1641) enables direct signed public WSS terminal view (`terminal_view` in `PROTOCOL_CAPABILITIES`) per attached Claude/Codex child behind startup `[daemon.panes].terminal_view` (default `false`) using N1 `SecureDirectAdmission`, per-route `hello_ack`, `RemiConnection` send classification, and UIKit background concealment; relay terminal routing, file downloads, image sends, PTY input and remote resize stay off, and `OG-VIS`/`OG-TRUST` owner gates remain separate.
+- [ADR0035](../../decisions/0035-protocol-version-and-capabilities.md), [`protocol-version.ts`](../../../packages/shared/src/protocol-version.ts), and the registry/direction tables in [`protocol.ts`](../../../packages/shared/src/protocol.ts): additive version-1 features, connection-specific capability checks and golden fixtures.
+- [ADR0041](../../decisions/0041-direct-image-staging.md), [ADR0042](../../decisions/0042-claude-image-insertion.md), [`image-staging.ts`](../../../packages/shared/src/image-staging.ts), and [`image-insertion.ts`](../../../packages/shared/src/image-insertion.ts): existing image fields, strict parsing, staging and insertion semantics.
+- [ADR0045](../../decisions/0045-direct-file-download.md), [`file-download.ts`](../../../packages/shared/src/file-download.ts), and [`file-download-session-host.ts`](../../../packages/daemon/src/tunnel/file-download-session-host.ts): explicit-path file reads and protection roots.
+- [`cli.ts`](../../../packages/daemon/src/cli.ts): actual construction, session lifetime, strict dispatch and per-connection capability selection for the image/download services.
+- [`hub-relay.ts`](../../../packages/daemon/src/remote/hub-relay.ts) and [`child-proxy.ts`](../../../packages/daemon/src/remote/child-proxy.ts): encrypted downloads and original device/grant/enrollment/child authority. Their raw-PTY refusals remain intact.
+- [`App.tsx`](../../../packages/web/src/App.tsx): production upload, Add to draft, separate Send, download and explicit Save callers.
+- [`pty-session-setup.ts`](../../../packages/daemon/src/cli/session-phases/pty-session-setup.ts) and [`pty-message-fanout.ts`](../../../packages/daemon/src/cli/handlers/pty-message-fanout.ts): real PTY output source, shared by wrapper and daemon sessions.
+- [`child-env.ts`](../../../packages/daemon/src/pty/child-env.ts), [`arg-parser.ts`](../../../packages/daemon/src/cli/arg-parser.ts), [`session-store.ts`](../../../packages/daemon/src/session/session-store.ts), and [`codex-socket.ts`](../../../packages/daemon/src/harness/codex/codex-socket.ts): profile integration seams.
+- Native terminal/file pane source subsequently landed independently in #1640. [`MachinePanes`](../../../packages/native/RemiKit/Sources/RemiKit/Store/MachinePanes.swift) constructs a terminal controller only after `paneRoute` checks the selected machine/session and `.terminalView` eligibility, then encodes its actual open/read/close actions. Card T1 (#1641) enables direct signed public WSS terminal view (`terminal_view` in `PROTOCOL_CAPABILITIES`) per attached Claude/Codex child behind startup `[daemon.panes].terminal_view` (default `false`) using N1 `SecureDirectAdmission`, per-route `hello_ack`, `RemiConnection` send classification, and UIKit background concealment; relay terminal routing, file downloads, image sends, PTY input and remote resize stay off, and `OG-VIS`/`OG-TRUST` owner gates remain separate.
 
 Five load-bearing facts were rechecked directly: the CLI constructs the image services; the CLI constructs and dispatches the download host; the web App calls them; both relay boundaries refuse raw PTY; profile resolution/storage fields are absent despite the Codex-home seam.
 The existing ANSI parser explicitly says it is not a terminal screen emulator (`parser/ansi.ts`); accumulated transcript text cannot substitute for an accurate terminal viewport.

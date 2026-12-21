@@ -85,7 +85,8 @@ complete result is `qualification-lazy-attributes-pathfix-result.json`.
 `ownership-final-validation-result.json` links source and compiled receipts.
 These and the original diagnostic graphs are retained under
 `/Volumes/S1/yooz/remi/artifacts/terminal-send-20261023/`.
-A compact [qualification receipt](terminal-view-ownership-qualification.json)
+A compact qualification receipt (`terminal-view-ownership-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 records the exact input/binary hashes and per-cell values.
 Fresh hosted gates and the required review remain merge requirements.
 
@@ -118,7 +119,8 @@ original allowances and the pre-registered TLS working allowance. Normal No is
 observes 1247.040–1254.016 ms, all above the original 1,000 ms
 failure threshold. Every actual child input count is zero.
 
-The [integrated qualification receipt](terminal-view-integration-qualification.json)
+The integrated qualification receipt (`terminal-view-integration-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 contains exact source/binary hashes and per-cell controls. Original failed gates
 and older accepted receipts stay preserved. Capture #1622 and readiness #1650
 must land before this dependent phase merges, and all required final-head hosted

@@ -2,7 +2,8 @@
 
 This test-only phase of #1595 establishes a necessary ownership control before
 production relay integration. It does not enable terminal relay support.
-The [receipt](terminal-relay-prefix-qualification.json) records the exact probe
+The receipt (`terminal-relay-prefix-qualification.json`, preserved in git history
+at commit `c57aa1cd`) records the exact probe
 hash and six source runs on Mac Bun 1.3.11 and 1.4.2.
 
 The probe constructs the real signed direct terminal service, actual output PTY,
