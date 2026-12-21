@@ -121,7 +121,6 @@ remi/
 │   ├── daemon/          # Bun + TypeScript backend, CLI, PTY, sessions
 │   ├── shared/          # Protocol, crypto, identity, types
 │   ├── signaling/       # Cloudflare relay Worker (machine rooms, admission, global limiter, legacy /push)
-│   ├── macos/           # WebView Mac app (a Swift shell around the web client)
 │   ├── native/          # Native SwiftUI Mac and iPhone apps (Xcode; see packages/native/AGENTS.md)
 │   └── web/             # React + Vite + Capacitor client
 ├── tests/
@@ -132,7 +131,7 @@ remi/
 └── .rules/              # Repo-specific standards
 ```
 
-`packages/daemon` and `packages/shared` are the Apache-2.0 packages (see `LICENSE.md`); they must never import code from the PolyForm Shield packages (`packages/web`, `packages/signaling`, `packages/macos`, `packages/native`).
+`packages/daemon` and `packages/shared` are the Apache-2.0 packages (see `LICENSE.md`); they must never import code from the PolyForm Shield packages (`packages/web`, `packages/signaling`, `packages/native`).
 `packages/daemon/tests/license-boundary.test.ts` enforces it.
 
 Key directories to know:

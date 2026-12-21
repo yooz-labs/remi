@@ -2,16 +2,10 @@
 /**
  * Sync the app suite's version into the Xcode projects from the app's OWN
  * version line (config/app-release.json), decoupled from the daemon/npm
- * version (#658). ONE shared marketingVersion/buildNumber for iOS + macOS:
- * App Store Connect build trains are per-platform, so burning a number on
- * the other platform's train is harmless, and one line is simpler.
+ * version (#658).
  *
- * Both Info.plists read $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION), so
+ * The Info.plist reads $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION), so
  * only pbxproj build settings need writing (both Debug + Release configs).
- *
- * NOTE (macOS): `scripts/generate-macos-project.sh` regenerates the macOS
- * pbxproj from project.yml, which resets these settings to the yml literals —
- * that script re-runs this one afterwards, so always regenerate through it.
  *
  * Usage:
  *   bun scripts/sync-app-version.mjs                  # stamp pbxprojs from config
@@ -29,10 +23,6 @@ const PBXPROJS = [
   {
     label: 'iOS app',
     path: join(ROOT, 'packages', 'web', 'ios', 'App', 'App.xcodeproj', 'project.pbxproj'),
-  },
-  {
-    label: 'macOS app',
-    path: join(ROOT, 'packages', 'macos', 'Remi.xcodeproj', 'project.pbxproj'),
   },
 ];
 
@@ -83,10 +73,8 @@ if (!/^\d+$/.test(build)) {
 }
 
 // Two-phase stamp (#750 review): validate EVERY project before writing ANY.
-// A single-pass loop could stamp the iOS pbxproj and then die on a macOS
-// format drift, leaving the two projects silently out of sync on disk —
-// and every caller touches both files (the platform scripts share one
-// version line), so a macOS-only run must never half-mutate iOS.
+// Keeps multiple pbxproj targets from drifting out of sync if a later file
+// fails validation.
 const staged = [];
 for (const { label, path } of PBXPROJS) {
   const before = readFileSync(path, 'utf8');

@@ -125,8 +125,8 @@ The live backend/relay, owner and physical-device checklist is
 ## macOS
 
 `bun run testflight:macos` selects the native SwiftUI `RemiMac` app and its
-`MacPushService` extension. It replaces the older WebView app in the Mac
-TestFlight train. Do not use `scripts/testflight-macos.sh` for native releases.
+`MacPushService` extension. It replaces the retired WebView app in the Mac
+TestFlight train.
 
 ```bash
 # Settings and source checks, no signing or upload

@@ -2,8 +2,8 @@
  * License boundary guard (#1128, epic #1123, owner decision D8).
  *
  * `packages/daemon` and `packages/shared` are Apache-2.0 and ship in the
- * published `remi` binary. `packages/web`, `packages/signaling`,
- * `packages/macos` and `packages/native` are PolyForm Shield 1.0.0. Code from
+ * published `remi` binary. `packages/web`, `packages/signaling` and
+ * `packages/native` are PolyForm Shield 1.0.0. Code from
  * the PolyForm packages must therefore never be pulled into the Apache
  * packages, or the compiled binary would carry PolyForm code under an
  * Apache-2.0 label.
@@ -39,7 +39,7 @@ const SCANNED_DIRS = [
 ] as const;
 
 /** PolyForm Shield packages that the scanned sources must not reach. */
-const PROTECTED_NAMES = ['web', 'signaling', 'macos', 'native'] as const;
+const PROTECTED_NAMES = ['web', 'signaling', 'native'] as const;
 const PROTECTED_DIRS = PROTECTED_NAMES.map((name) => join(PACKAGES_DIR, name));
 
 const PROTECTED_ALT = PROTECTED_NAMES.join('|');
@@ -86,7 +86,6 @@ describe('license boundary detector (parses real import syntax only)', () => {
     const cases: Record<string, string> = {
       'static import by workspace name': `import { x } from '@remi/web';`,
       'workspace subpath': `import { x } from '@remi/signaling/src/index';`,
-      'macos by name': `import x from '@remi/macos';`,
       'native by name': `import x from '@remi/native';`,
       'relative path into native': `import z from '../../../native/src/z';`,
       'repo-relative path into native': `import z from 'packages/native/src/z';`,
@@ -101,7 +100,7 @@ describe('license boundary detector (parses real import syntax only)', () => {
       'dynamic import, template without substitution': 'const m = await import(`@remi/web`);',
       'type-position import': `type T = import('@remi/web').Foo;`,
       'relative path into web': `import { z } from '../../../web/src/z';`,
-      'relative path to the package directory itself': `import z from '../../../macos';`,
+      'relative path to the package directory itself': `import z from '../../../native';`,
       'repo-relative path': `import z from 'packages/web/src/z';`,
       'absolute path': `import z from '${join(PACKAGES_DIR, 'signaling', 'src', 'index')}';`,
     };
@@ -116,7 +115,7 @@ describe('license boundary detector (parses real import syntax only)', () => {
       `/* const w = require('@remi/signaling'); */`,
       '/** Mirrors packages/web/src/lib/question-merge.ts (see ../../../web/src/lib). */',
       `const note = "import x from '@remi/web'";`,
-      'const tpl = `await import("@remi/macos")`;',
+      'const tpl = `await import("@remi/native")`;',
       `const path = '../../../web/src/lib/question-merge.ts';`,
       `const label = '@remi/web';`,
       `import { a } from '@remi/shared';`,
