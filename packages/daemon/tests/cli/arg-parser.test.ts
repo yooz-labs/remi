@@ -85,6 +85,40 @@ describe('parseArgs', () => {
       expect(r.claudeArgs).toEqual([]);
     });
 
+    test('remi new recent acts as alias for --recent', () => {
+      const r = parseArgs(['new', 'recent']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new recent --host X --remi-profile P parses all flags', () => {
+      const r = parseArgs(['new', 'recent', '--host', 'hallucinating', '--remi-profile', 'sccn']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.host).toBe('hallucinating');
+      expect(r.remiProfile).toBe('sccn');
+      expect(r.error).toBeUndefined();
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new --host X --remi-profile P recent keeps subcommand new', () => {
+      const r = parseArgs(['new', '--host', 'hallucinating', '--remi-profile', 'sccn', 'recent']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.host).toBe('hallucinating');
+      expect(r.remiProfile).toBe('sccn');
+      expect(r.error).toBeUndefined();
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new recent conflicts with --dir', () => {
+      const a = parseArgs(['new', 'recent', '--dir', '/tmp']);
+      expect(a.error).toBe('Error: --dir and --recent are mutually exclusive.');
+      const b = parseArgs(['new', '--dir', '/tmp', 'recent']);
+      expect(b.error).toBe('Error: --dir and --recent are mutually exclusive.');
+    });
+
     test('remi new --host X --recent parses both', () => {
       const r = parseArgs(['new', '--host', '10.0.0.1', '--recent']);
       expect(r.subcommand).toBe('new');

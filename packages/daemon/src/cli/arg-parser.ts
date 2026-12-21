@@ -491,6 +491,12 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
       showVersion = true;
     } else if (arg === '--help' || arg === '-h') {
       showHelp = true;
+    } else if (subcommand === 'new' && arg === 'recent') {
+      // `remi new --host <h> recent` -> treat `recent` as `--recent` rather than switching to `remi recent`
+      if (dir) {
+        error = 'Error: --dir and --recent are mutually exclusive.';
+      }
+      recent = true;
     } else if (
       isSubcommand(arg as string) &&
       !isHarnessSubcommand(subcommand) &&
@@ -523,6 +529,13 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         !nextArg.startsWith('-')
       ) {
         subcommandArg = nextArg;
+        i++;
+      } else if (subcommand === 'new' && nextArg === 'recent') {
+        // remi new recent → treat as --recent
+        if (dir) {
+          error = 'Error: --dir and --recent are mutually exclusive.';
+        }
+        recent = true;
         i++;
       } else if (
         subcommand === 'new' &&
