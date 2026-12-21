@@ -64,6 +64,7 @@ export async function browserFixture(
     installed?: boolean;
     port?: number;
     relay?: boolean;
+    offerWindowMs?: number;
     observe?: (owned: BrowserFixtureResources) => void;
   } = {},
 ) {
@@ -241,6 +242,7 @@ export async function browserFixture(
       directAdapter: () => adapter,
       producerContextFor: (id) => (id === sessionId ? context : null),
       ...(options.relay && { relayAuthority }),
+      ...(options.offerWindowMs !== undefined && { offerWindowMs: options.offerWindowMs }),
     });
     owned.service = service;
     const producer = new BrowserLinkProducerRuntime({

@@ -93,7 +93,7 @@ test('the checkout partitions completely and deterministically into six nonempty
 });
 
 test('the largest timing weights place daemon files before new files with the default weight', () => {
-  const slow = 'packages/daemon/tests/tunnel/browser-link-service.test.ts';
+  const slow = 'packages/daemon/tests/harness/codex/thread-tracker.test.ts';
   const medium = 'packages/daemon/tests/integration/file-download-cli.test.ts';
   const fast = 'packages/daemon/tests/authority-nonblocking.test.ts';
   const added = 'packages/daemon/tests/new.test.ts';

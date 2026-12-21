@@ -31,6 +31,7 @@ export interface BrowserLinkServiceHost {
   readonly directAdapter: () => WebSocketAdapter | undefined;
   readonly relayAuthority?: SecurePushStore;
   readonly producerContextFor: (sessionId: UUID) => BrowserLinkProducerContext | null;
+  readonly offerWindowMs?: number;
 }
 interface Actor extends ConnectionDeviceIdentity {
   readonly connection: Connection;
@@ -124,6 +125,8 @@ function response(
   });
 }
 
+const OFFER_WINDOW_MS = 60_000;
+
 export class BrowserLinkService {
   private readonly connections = new Map<
     UUID,
@@ -131,12 +134,15 @@ export class BrowserLinkService {
   >();
   private readonly frozen = new WeakSet<Connection>();
   private readonly sessions = new Map<UUID, SessionState>();
+  private readonly offerWindowMs: number;
   private pairCount = 0;
   private closed = false;
   private grantHeld = false;
   private flushing = false;
   private readonly ended: { lease: Lease; reason: BrowserLinkEndedReason }[] = [];
-  constructor(private readonly host: BrowserLinkServiceHost) {}
+  constructor(private readonly host: BrowserLinkServiceHost) {
+    this.offerWindowMs = host.offerWindowMs ?? OFFER_WINDOW_MS;
+  }
 
   private connection(id: UUID): Connection | null {
     const adapter = this.host.directAdapter();
@@ -438,7 +444,7 @@ export class BrowserLinkService {
         return false;
       const state = this.state(session);
       const now = performance.now();
-      while (state.attempts.length && now - (state.attempts[0] as number) >= 60000)
+      while (state.attempts.length && now - (state.attempts[0] as number) >= this.offerWindowMs)
         state.attempts.shift();
       if (state.attempts.length >= 10) return false;
       state.attempts.push(now);

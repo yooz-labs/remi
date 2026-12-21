@@ -56,6 +56,8 @@ export interface NativeAnswerLedgerOptions {
     answer: string,
     commit: AnswerCommit,
   ) => Promise<AnswerOutcome>;
+  readonly maxEntries?: number;
+  readonly retainSeconds?: number;
 }
 function sameSnapshot(a: SecurePushSnapshot, b: SecurePushSnapshot): boolean {
   return (
@@ -141,11 +143,15 @@ function backgroundChoice(payload: relayV2.SecurePushPayload, answer: string): b
 
 export class NativeAnswerLedger {
   private readonly options: Readonly<NativeAnswerLedgerOptions>;
+  private readonly maxEntries: number;
+  private readonly retainSeconds: number;
   private readonly records = new Set<RecordEntry>();
   private readonly byId = new Map<string, RecordEntry>();
   private readonly byNonce = new Map<string, RecordEntry>();
   constructor(options: NativeAnswerLedgerOptions) {
     this.options = Object.freeze({ ...options });
+    this.maxEntries = options.maxEntries ?? MAX_RETAINED;
+    this.retainSeconds = options.retainSeconds ?? RETAIN_SECONDS;
   }
 
   async answer(input: NativeAnswerMessage): Promise<AnswerResultOutcome> {
@@ -222,7 +228,7 @@ export class NativeAnswerLedger {
           )
             return refused('action-not-current');
           if (
-            this.records.size >= MAX_RETAINED ||
+            this.records.size >= this.maxEntries ||
             [...this.records].filter(
               (entry) =>
                 entry.runtime.sessionId === message.sessionId && entry.outcome === undefined,
@@ -235,7 +241,7 @@ export class NativeAnswerLedger {
             digest,
             snapshot,
             runtime,
-            retainUntil: message.expiresAt + RETAIN_SECONDS,
+            retainUntil: message.expiresAt + this.retainSeconds,
           };
           // Claim both identities synchronously, before invoking the real core.
           this.records.add(record);

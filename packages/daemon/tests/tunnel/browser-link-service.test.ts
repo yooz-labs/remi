@@ -22,6 +22,7 @@ afterEach(async () => {
 
 test('actual C1 executable offers to the selected signed TLS receiver, with replacement and release', async () => {
   const f = await fixture();
+  expect(Reflect.get(f.service, 'offerWindowMs')).toBe(60_000);
   const a = await f.client();
   const b = await f.client({ freshKey: true });
   expect(f.service.isAvailable(a.id)).toBe(true);
@@ -324,8 +325,9 @@ test('controlled scalar boundary: actual admitted pair reaches max without wrapp
   expect(f.service.offer(f.context(), 'https://example.invalid/no-wrap')).toBe(false);
 }, 15000);
 
-test('rolling clock: ten offers, no recipient/rate reset, actual60s expiry and zero host fetch', async () => {
-  const f = await fixture();
+test('rolling clock: ten offers, no recipient/rate reset, actual 1.2s expiry and zero host fetch', async () => {
+  const f = await browserFixture({ offerWindowMs: 1200 });
+  fixtures.push(f);
   const a = await f.client();
   await a.submit(a.request(1));
   let fetched = 0;
@@ -349,13 +351,13 @@ test('rolling clock: ten offers, no recipient/rate reset, actual60s expiry and z
     await a.submit(a.request(3));
     expect(f.service.offer(f.context(), url)).toBe(false);
     expect(f.service.offer(f.context(), 'file:///owned')).toBe(false);
-    await Bun.sleep(Math.max(0, 60030 - (performance.now() - began)));
+    await Bun.sleep(Math.max(0, 1250 - (performance.now() - began)));
     expect(f.service.offer(f.context(), url)).toBe(true);
     expect(fetched).toBe(0);
   } finally {
     endpoint.stop(true);
   }
-}, 65000);
+}, 15000);
 
 for (const retirement of ['enrollment', 'grant'] as const)
   test(`relay receiver retains original ${retirement}, never revives after remove/regrant`, async () => {

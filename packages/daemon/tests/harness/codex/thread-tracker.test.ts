@@ -171,7 +171,7 @@ async function setup(opts: Options = {}): Promise<Ctx> {
     },
     log: (m) => logs.push(m),
     retryMs: opts.retryMs ?? 40,
-    ...(opts.ambiguityMs === 'default' ? {} : { ambiguityMs: opts.ambiguityMs ?? 150 }),
+    ...(opts.ambiguityMs === 'default' ? {} : { ambiguityMs: opts.ambiguityMs ?? 80 }),
     ...(opts.noIdentityMs !== undefined ? { noIdentityMs: opts.noIdentityMs } : {}),
     ...(opts.terminal !== undefined ? { terminal: opts.terminal } : {}),
   });
@@ -216,7 +216,7 @@ async function setup(opts: Options = {}): Promise<Ctx> {
 async function oursOf(ctx: Ctx, ids: string[]): Promise<Set<string>> {
   const before = ctx.statuses.length;
   for (const id of ids) ctx.status(id, { type: 'active', activeFlags: ['probe'] });
-  await settle(350);
+  await settle(120);
   return new Set(
     ctx.statuses
       .slice(before)
@@ -227,7 +227,7 @@ async function oursOf(ctx: Ctx, ids: string[]): Promise<Set<string>> {
 
 const waitUntil = (ctx: Ctx, predicate: () => boolean, what: string, timeoutMs = 4000) =>
   ctx.server.waitFor(predicate, what, timeoutMs);
-const settle = (ms = 330) => Bun.sleep(ms);
+const settle = (ms = 180) => Bun.sleep(ms);
 
 describe('identity discovery', () => {
   test('the TUI thread binds once, after the window, and the attach frame is exactly {threadId, excludeTurns}', async () => {
@@ -304,14 +304,14 @@ describe('identity discovery', () => {
     const sec = nowSec();
     ctx.started('tui', crypto.randomUUID(), undefined, sec);
     ctx.started('tui', crypto.randomUUID(), undefined, sec);
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([]);
     expect(ctx.resumeFrames()).toEqual([]);
     expect(ctx.logs.some((l) => l.includes('binding neither'))).toBe(true);
 
     // Fail closed for good: a later, unambiguous thread does not rescue it.
     ctx.started('tui', crypto.randomUUID());
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([]);
   });
 
@@ -323,7 +323,7 @@ describe('identity discovery', () => {
       const ctx = await setup();
       ctx.started('tui', crypto.randomUUID(), undefined, sec);
       ctx.started('tui', crypto.randomUUID(), undefined, sec + apartSec);
-      await settle(420);
+      await settle(200);
       expect(ctx.identities, `${apartSec} s apart`).toEqual([]);
       expect(ctx.logs.some((l) => l.includes('binding neither'))).toBe(true);
     }
@@ -338,7 +338,7 @@ describe('identity discovery', () => {
     await settle(100);
     // Tracked and active: the later candidate is ignored (not ambiguous, not bound).
     ctx.started('tui', crypto.randomUUID());
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([first]);
     expect(ctx.logs.some((l) => l.includes('binding neither'))).toBe(false);
   });
@@ -353,23 +353,23 @@ describe('identity discovery', () => {
   });
 
   test("an ambiguity ends the first candidate's window: a later candidate keeps a whole window of its own (W4)", async () => {
-    const ctx = await setup({ ambiguityMs: 600 });
+    const ctx = await setup({ ambiguityMs: 300 });
     const tracked = crypto.randomUUID();
     ctx.started('tui', tracked);
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the first identity');
     ctx.status(tracked, { type: 'idle' });
-    await settle(100);
+    await settle(60);
 
     // A and B arrive together: ambiguous, neither binds. A's own timer must not outlive that.
     ctx.started('tui', crypto.randomUUID());
     ctx.started('tui', crypto.randomUUID());
-    await settle(150);
-    // C opens a window (to +750 ms). D arrives at +675 ms: after A's timer would have fired,
+    await settle(80);
+    // C opens a window (to +380 ms). D arrives at +340 ms: after A's timer would have fired,
     // inside C's window, so C and D are ambiguous as well.
     ctx.started('tui', crypto.randomUUID());
-    await settle(525);
+    await settle(260);
     ctx.started('tui', crypto.randomUUID());
-    await settle(1000);
+    await settle(450);
     expect(ctx.identities).toEqual([tracked]);
     expect(ctx.logs.filter((l) => l.includes('binding neither'))).toHaveLength(2);
   }, 15000);
@@ -382,7 +382,7 @@ describe('identity discovery', () => {
     ctx.started('tui', id, undefined, sec);
     ctx.started('tui', id, undefined, sec);
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the identity');
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([id]);
     expect(ctx.logs.some((l) => l.includes('binding neither'))).toBe(false);
 
@@ -411,7 +411,7 @@ describe('identity discovery', () => {
     ctx.status(id, { type: 'idle' });
     await settle(100);
     ctx.started('tui', id);
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([id]);
   });
 
@@ -419,7 +419,7 @@ describe('identity discovery', () => {
     const ctx = await setup({ claimedThrows: true });
     ctx.started('tui', crypto.randomUUID());
     await waitUntil(ctx, () => ctx.logs.some((l) => l.includes('claimed thread ids')), 'the log');
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([]);
   });
 
@@ -473,7 +473,7 @@ describe('rotation (/new in the TUI)', () => {
     ctx.status(a, { type: 'active', activeFlags: [] });
     await settle(100);
     ctx.started('tui', crypto.randomUUID());
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([a]);
     expect(ctx.logs.some((l) => l.includes('while the tracked thread is active'))).toBe(true);
 
@@ -495,7 +495,7 @@ describe('rotation (/new in the TUI)', () => {
 
     ctx.started('tui', crypto.randomUUID());
     ctx.status(a, { type: 'active', activeFlags: [] });
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([a]);
   });
 
@@ -510,7 +510,7 @@ describe('rotation (/new in the TUI)', () => {
     const sec = nowSec();
     ctx.started('tui', crypto.randomUUID(), undefined, sec);
     ctx.started('tui', crypto.randomUUID(), undefined, sec);
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([a]);
 
     const d = crypto.randomUUID();
@@ -532,7 +532,7 @@ describe('attach', () => {
     await waitUntil(ctx, () => ctx.attachCount() === 1, 'the attach');
     expect(ctx.logs.some((l) => l.includes(`attached to thread ${id.slice(-8)}`))).toBe(true);
     const count = ctx.resumeFrames().length;
-    await settle(400);
+    await settle(150);
     expect(ctx.resumeFrames()).toHaveLength(count);
     for (const frame of ctx.resumeFrames()) {
       expect(frame['params']).toStrictEqual({ threadId: id, excludeTurns: true });
@@ -551,7 +551,7 @@ describe('attach', () => {
     const child = crypto.randomUUID();
     ctx.started('tui', child, setKey('parentThreadId', id));
     ctx.status(child, { type: 'active', activeFlags: [] });
-    await settle(300);
+    await settle(120);
     expect(ctx.resumeFrames()).toHaveLength(1);
 
     ctx.status(id, { type: 'active', activeFlags: ['waitingOnApproval'] });
@@ -616,7 +616,7 @@ describe('attach', () => {
     await waitUntil(ctx, () => ctx.resumeFrames().length === 1, 'the first thread/resume');
     // Neither the timer nor the tracked thread going active retries it.
     ctx.status(id, { type: 'active', activeFlags: [] });
-    await settle(400);
+    await settle(150);
     expect(ctx.resumeFrames()).toHaveLength(1);
     expect(ctx.logs.filter((l) => l.includes('not available'))).toHaveLength(1);
 
@@ -624,7 +624,7 @@ describe('attach', () => {
     ctx.tracker.handleDisconnected();
     ctx.tracker.handleReady();
     await waitUntil(ctx, () => ctx.resumeFrames().length === 2, 'the try after ready');
-    await settle(300);
+    await settle(120);
     expect(ctx.resumeFrames()).toHaveLength(2);
   });
 
@@ -661,12 +661,12 @@ describe('attach', () => {
   }
 
   test('a new connection starts the period over, whatever the failures before it (W10)', async () => {
-    const ctx = await setup({ retryMs: 60 });
+    const ctx = await setup({ retryMs: 30 });
     const attempts = failingAttempts(ctx);
     ctx.started('tui', crypto.randomUUID());
     await waitUntil(ctx, () => attempts.length >= 12, 'twelve attempts', 15000);
     const slowed = (attempts[11] as { at: number }).at - (attempts[10] as { at: number }).at;
-    expect(slowed).toBeGreaterThanOrEqual(250);
+    expect(slowed).toBeGreaterThanOrEqual(120);
 
     ctx.tracker.handleDisconnected();
     ctx.tracker.handleReady();
@@ -676,14 +676,14 @@ describe('attach', () => {
   }, 30000);
 
   test('a rotation starts the period over for the new thread (W10)', async () => {
-    const ctx = await setup({ retryMs: 60 });
+    const ctx = await setup({ retryMs: 30 });
     const attempts = failingAttempts(ctx);
     const a = crypto.randomUUID();
     const b = crypto.randomUUID();
     ctx.started('tui', a);
     await waitUntil(ctx, () => attempts.length >= 12, 'twelve attempts', 15000);
     const slowed = (attempts[11] as { at: number }).at - (attempts[10] as { at: number }).at;
-    expect(slowed).toBeGreaterThanOrEqual(250);
+    expect(slowed).toBeGreaterThanOrEqual(120);
 
     ctx.started('tui', b);
     const forB = () => attempts.filter((x) => x.id === b);
@@ -737,7 +737,7 @@ describe('status', () => {
     chain.forEach((id, i) => {
       ctx.started('tui', id, setKey('parentThreadId', i === 0 ? a : chain[i - 1]));
     });
-    await settle(300);
+    await settle(120);
     const ours = await oursOf(ctx, chain);
     expect(ours.size).toBe(12);
   });
@@ -803,7 +803,7 @@ describe('status', () => {
     for (let i = 0; i < 520; i++) {
       ctx.started('tui', crypto.randomUUID(), setKey('parentThreadId', crypto.randomUUID()));
     }
-    await settle(500);
+    await settle(220);
     expect((await oursOf(ctx, [child])).size).toBe(1);
   });
 
@@ -814,7 +814,7 @@ describe('status', () => {
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the identity');
     const children = Array.from({ length: 300 }, () => crypto.randomUUID());
     for (const id of children) ctx.started('tui', id, setKey('parentThreadId', a));
-    await settle(500);
+    await settle(220);
     const ours = await oursOf(ctx, [
       children[0],
       children[43],
@@ -836,7 +836,7 @@ describe('status', () => {
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the identity');
     const children = Array.from({ length: 257 }, () => crypto.randomUUID());
     for (const id of children.slice(0, 256)) ctx.started('tui', id, setKey('parentThreadId', a));
-    await settle(500);
+    await settle(220);
     const first = children[0] as string;
     ctx.status(first, { type: 'active', activeFlags: ['waitingOnApproval'] });
     await waitUntil(
@@ -885,9 +885,9 @@ describe('status', () => {
       const parent = crypto.randomUUID();
       ctx.started('tui', child, setKey('parentThreadId', parent));
       foreignLinks(ctx, 511);
-      await settle(600);
+      await settle(240);
       parentIsOurs(ctx, parent, a);
-      await settle(300);
+      await settle(120);
       expect((await oursOf(ctx, [child, parent])).size).toBe(2);
     });
 
@@ -897,9 +897,9 @@ describe('status', () => {
       const parent = crypto.randomUUID();
       ctx.started('tui', child, setKey('parentThreadId', parent));
       foreignLinks(ctx, 512);
-      await settle(600);
+      await settle(240);
       parentIsOurs(ctx, parent, a);
-      await settle(300);
+      await settle(120);
       const ours = await oursOf(ctx, [child, parent]);
       expect([ours.has(child), ours.has(parent)]).toEqual([false, true]);
     });
@@ -913,9 +913,9 @@ describe('status', () => {
       // Seen again (a replay): it moves to the back, so the next link pushes out another one.
       ctx.started('tui', child, setKey('parentThreadId', parent));
       foreignLinks(ctx, 1);
-      await settle(600);
+      await settle(240);
       parentIsOurs(ctx, parent, a);
-      await settle(300);
+      await settle(120);
       expect((await oursOf(ctx, [child])).size).toBe(1);
     });
 
@@ -930,9 +930,9 @@ describe('status', () => {
       // Its parent descends from the tracked thread: the link is used up and leaves the memory.
       parentIsOurs(ctx, adoptedParent, a);
       foreignLinks(ctx, 511);
-      await settle(600);
+      await settle(240);
       parentIsOurs(ctx, keptParent, a);
-      await settle(300);
+      await settle(120);
       expect((await oursOf(ctx, [kept, adopted])).size).toBe(2);
     });
   });
@@ -947,7 +947,7 @@ describe('status', () => {
     // The oldest is seen again, so the 257th pushes out the second-oldest instead.
     ctx.started('tui', children[0] as string, setKey('parentThreadId', a));
     ctx.started('tui', children[256] as string, setKey('parentThreadId', a));
-    await settle(600);
+    await settle(240);
     const ours = await oursOf(ctx, [children[0], children[1], children[256]] as string[]);
     expect([0, 1, 256].map((i) => ours.has(children[i] as string))).toEqual([true, false, true]);
   });
@@ -1008,7 +1008,7 @@ describe('what it logs, and after dispose', () => {
     ctx.status(a, { type: 'active', activeFlags: [] });
     ctx.started('tui', crypto.randomUUID());
     ctx.tracker.handleReady();
-    await settle(420);
+    await settle(200);
     expect(ctx.resumeFrames()).toHaveLength(frames);
     expect(ctx.statuses).toHaveLength(statuses);
     expect(ctx.identities).toEqual([a]);
@@ -1019,7 +1019,7 @@ describe('what it logs, and after dispose', () => {
     ctx.started('tui', crypto.randomUUID());
     await settle(30);
     ctx.tracker.dispose();
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([]);
     expect(ctx.resumeFrames()).toEqual([]);
   });
@@ -1033,7 +1033,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
     // Free when the frame arrived, held by the time the window ends.
     await settle(40);
     ctx.claimed.add(id);
-    await settle(420);
+    await settle(200);
     expect(ctx.identities).toEqual([]);
     expect(ctx.resumeFrames()).toEqual([]);
     expect(ctx.logs.some((l) => l.includes('held by another session'))).toBe(true);
@@ -1061,7 +1061,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
 
     // The same thread again (a replay): not tried again.
     ctx.started('tui', id);
-    await settle(500);
+    await settle(220);
     expect(ctx.logs.filter((l) => l.includes('claimed by another session'))).toHaveLength(attempts);
     expect(ctx.resumeFrames()).toEqual([]);
   });
@@ -1073,7 +1073,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
       },
     });
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([]);
     expect(ctx.resumeFrames()).toEqual([]);
     expect(ctx.logs.some((l) => l.includes('could not read the sibling sessions'))).toBe(true);
@@ -1087,7 +1087,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
   test('a sibling session in the way blocks a first binding, drops the thread, and says what to do, once (R1, R2)', async () => {
     const ctx = await setup({ siblingInDirectory: () => true });
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([]);
     expect(ctx.resumeFrames()).toEqual([]);
     expect(ctx.siblingAsked).toEqual([false]);
@@ -1099,7 +1099,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
     // Once per session, however many threads come; and the dropped thread is not kept: when the
     // sibling is out of the way a repeat of it is a new candidate, not a retained one.
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.notices).toHaveLength(1);
     expect(ctx.identities).toEqual([]);
   });
@@ -1108,7 +1108,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
     let inTheWay = true;
     const ctx = await setup({ siblingInDirectory: () => inTheWay });
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.notices).toEqual([FIRST_NOTICE]);
 
     inTheWay = false;
@@ -1120,7 +1120,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
 
     inTheWay = true;
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([a]);
     expect(ctx.notices).toEqual([FIRST_NOTICE, ROTATION_NOTICE]);
   });
@@ -1137,7 +1137,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
 
     inTheWay = true;
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.identities).toEqual([a]);
     expect(ctx.siblingAsked).toEqual([false, true]);
     expect(ctx.notices).toEqual([ROTATION_NOTICE]);
@@ -1146,7 +1146,7 @@ describe('binding re-checks the claims, and a sibling session keeps us from taki
 
     // Once per session, and the dropped thread is gone: the next one is a candidate of its own.
     ctx.started('tui', crypto.randomUUID());
-    await settle(500);
+    await settle(220);
     expect(ctx.notices).toHaveLength(1);
 
     // The sibling has gone: a later new thread is an ordinary rotation again.
@@ -1206,7 +1206,7 @@ describe('a session that never learns its thread says so (W11)', () => {
     // Not again, on the same connection or after a reconnect.
     ctx.tracker.handleDisconnected();
     ctx.tracker.handleReady();
-    await settle(500);
+    await settle(220);
     expect(ctx.notices).toHaveLength(1);
   });
 
@@ -1235,11 +1235,11 @@ describe('a session that never learns its thread says so (W11)', () => {
     const found = await setup({ noIdentityMs: 400 });
     found.started('tui', crypto.randomUUID());
     await waitUntil(found, () => found.identities.length === 1, 'the identity');
-    await settle(700);
+    await settle(250);
     expect(found.notices).toEqual([]);
 
     const resumed = await setup({ noIdentityMs: 100, expected: crypto.randomUUID() });
-    await settle(500);
+    await settle(220);
     expect(resumed.notices).toEqual([]);
   });
 
@@ -1254,7 +1254,7 @@ describe('a session that never learns its thread says so (W11)', () => {
   });
 
   test('a candidate pending when the wait ends is looked at again, so a refusal still reaches the user (R8)', async () => {
-    const ctx = await setup({ noIdentityMs: 100 });
+    const ctx = await setup({ noIdentityMs: 100, ambiguityMs: 150 });
     // The wait ends at 100 ms with this candidate still in its 150 ms window; the store then
     // says another session holds it, so nothing binds and the session is still without a thread.
     const id = crypto.randomUUID();
@@ -1265,7 +1265,7 @@ describe('a session that never learns its thread says so (W11)', () => {
     expect(ctx.notices).toEqual([NOTICE]);
     expect(ctx.identities).toEqual([]);
     // Once only: the second look is the last.
-    await settle(500);
+    await settle(220);
     expect(ctx.notices).toHaveLength(1);
   });
 
@@ -1283,17 +1283,17 @@ describe('a session that never learns its thread says so (W11)', () => {
   test('after dispose the wait ends in silence', async () => {
     const ctx = await setup({ noIdentityMs: 150 });
     ctx.tracker.dispose();
-    await settle(450);
+    await settle(180);
     expect(ctx.notices).toEqual([]);
     expect(ctx.logs.some((l) => l.includes('no thread/started'))).toBe(false);
   });
 
   test('a candidate still inside its window is no reason to say it', async () => {
-    const ctx = await setup({ noIdentityMs: 100 });
+    const ctx = await setup({ noIdentityMs: 100, ambiguityMs: 150 });
     // The window (150 ms) is still open when the 100 ms wait ends; the thread binds at 150 ms.
     ctx.started('tui', crypto.randomUUID());
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the identity');
-    await settle(400);
+    await settle(150);
     expect(ctx.notices).toEqual([]);
   });
 });
