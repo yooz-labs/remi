@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'epic/*']
 
 # Cancel only superseded heads of this PR; main's release train stays independent.
 concurrency:

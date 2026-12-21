@@ -3,7 +3,7 @@
 import json
 import os
 
-OUTPUTS = ("lint", "typecheck", "root", "web", "signaling", "integration", "notices", "test", "relay", "relay_soak", "macos")
+OUTPUTS = ("lint", "typecheck", "root", "web", "signaling", "integration", "notices", "test", "relay", "relay_soak")
 
 
 def validate(values):
