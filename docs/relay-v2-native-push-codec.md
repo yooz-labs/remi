@@ -87,8 +87,9 @@ Scoped validation at the source checkpoint `aa7ff637` and test checkpoint
   the separately owned consumer fixes and merged-head gates remain required.
 
 Reproduce the shared vector checks from a frozen checkout (the historical
-`packages/macos/Remi.xcodeproj` `NativePushCodecTests` target was retired with
-`packages/macos` in favor of `packages/native`):
+`NativePushCodecTests` suite in the retired `RemiTests` target of
+`packages/macos/Remi.xcodeproj` was retired with `packages/macos` in favor of
+`packages/native`):
 
 ```sh
 bun test packages/shared/tests/relay/push.test.ts \
