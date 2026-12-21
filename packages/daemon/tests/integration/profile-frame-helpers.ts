@@ -1,8 +1,7 @@
 /**
  * Raw-frame collection for the profile-launch privacy test (#1748).
  *
- * `hub-test-utils.ts` is pinned by `scripts/ci/remote-new-client-contract.json`,
- * so the raw frame log lives here instead of in `connectAndHello`.
+ * Collects raw frames for assertions on text that parsing drops.
  * Same handshake as `connectAndHello`, with every frame's text kept as received.
  */
 
