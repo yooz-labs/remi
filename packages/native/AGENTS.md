@@ -39,7 +39,7 @@ The items marked #1233 are the owner's decisions; the rest were set with the sca
 - **The Mac app targets the App Store (#1233)** if the sandbox allows it. It is sandboxed with `network.client` only (`Mac/Remi.entitlements`). It is a client of hubs, local and remote, and never spawns agents, never reads `~/.remi`, never signals a process. Anything that needs the machine (creating a worktree, starting a session) is a request to the hub.
 - **Bundle ids:** Debug builds are `live.yooz.remi.dev`, so they install beside the apps in use today; Release is `live.yooz.remi`. Team `9DQ459HAZB`, automatic signing.
 - **Signing, TestFlight and App Store uploads are the owner's (#1233).** No agent holds Apple credentials. TestFlight builds go up by pushing the archive directly, as in transit and whisper.
-- **The Capacitor iPhone app** (`packages/web/ios/App`) retires (#1233) once the native app has the same mechanics. Read it to learn what it does; do not change it.
+- **The Capacitor iPhone app** (`packages/web/ios/`) has been retired in favor of `packages/native` (#1233).
 - **App Transport Security (#1583):** Both `Mac/Info.plist` and `iPhone/Info.plist` declare `NSAppTransportSecurity.NSExceptionDomains` for private-network WS transport (`10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `::1`, `fc00::/7`) with no public-address ATS bypass; `NativeBundleMetadataTests.privateAddressPolicyDoesNotDisablePublicTransportSecurity` verifies both plists. Live signed-device verification remains separate.
 - **Not set yet, decided when first needed:**
   - Export compliance (`ITSAppUsesNonExemptEncryption`): the owner's answer, at the first TestFlight upload.
