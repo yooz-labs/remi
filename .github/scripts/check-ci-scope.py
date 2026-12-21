@@ -52,15 +52,6 @@ def workflow(source):
     return value
 
 
-def e2e_condition():
-    node = yaml.compose((WORKFLOWS / "ci.yml").read_text(), Loader=UniqueLoader)
-    for key in ("jobs", "e2e", "if"):
-        node = next((value for name, value in node.value if name.value == key), None)
-        if node is None:
-            return None
-    return node.start_mark if node.value == "false" else None
-
-
 class Checks(unittest.TestCase):
     def test_workflows(self):
         workflows = {path.name: workflow(path.read_text()) for path in sorted((*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")))}
@@ -85,18 +76,8 @@ class Checks(unittest.TestCase):
         )
         findings = json.loads(result.stdout or "[]") or []
         self.assertFalse(result.stderr, result.stderr)
-        if not findings:
-            self.assertEqual(result.returncode, 0)
-            return
-        self.assertEqual(len(findings), 1, findings)
-        self.assertEqual(result.returncode, 1)
-        finding = findings[0]
-        mark = e2e_condition()
-        self.assertIsNotNone(mark, findings)
-        self.assertEqual((ROOT / finding["filepath"]).resolve(), WORKFLOWS / "ci.yml")
-        self.assertEqual(finding["kind"], "if-cond")
-        self.assertEqual(finding["message"], 'constant expression "false" in condition. remove the if: section')
-        self.assertEqual((finding["line"], finding["column"]), (mark.line + 1, mark.column + 1))
+        self.assertEqual(findings, [])
+        self.assertEqual(result.returncode, 0)
 
     def test_action(self):
         path = ROOT / ".github/actions/ci-scope/action.yml"
