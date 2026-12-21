@@ -44,9 +44,6 @@
     "typescript": "^5.7.0",
     "esbuild": "0.27.0"
   },
-  "dependencies": {
-    "@capacitor/push-notifications": "^8.0.3"
-  },
   "patchedDependencies": {
     "@xterm/headless@6.0.0": "patches/@xterm%2Fheadless@6.0.0.patch"
   }
