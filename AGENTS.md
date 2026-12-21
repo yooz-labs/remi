@@ -203,10 +203,10 @@ Read [docs/agent-reference/questions-and-notifications.md](docs/agent-reference/
 ### No local model
 
 remi runs no local model any more (#1125): no Yooz engine or `llama-server`,
-no first-run model download, and no reserved model port. The old model
-command prints a one-line removal notice and exits 2. The old engine install under
-`~/.remi/engine` is left on disk; the boot notice says it can be deleted by
-hand.
+no first-run model download, and no reserved model port. The v0.7.16 removal
+notices (`remi model`, `remi migrate-permissions`, and the `~/.remi/engine`
+boot notice) have been retired. Any old engine install under `~/.remi/engine`
+is left on disk and can be deleted by hand.
 
 ### PTY-fallback question patterns
 

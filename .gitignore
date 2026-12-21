@@ -96,6 +96,9 @@ playwright-report/
 # The builder, the replay test and their fixtures directory were removed in
 # #1125, but checkouts made before that still hold the file (one did when
 # #1155 was checked), and removing this entry would make it committable.
+# Keep both the old `auto-approve` path (for pre-rename checkouts) and the
+# renamed `permission-relay` path ignored so local corpora cannot be staged.
+packages/daemon/tests/auto-approve/fixtures/.local-command-corpus.jsonl
 packages/daemon/tests/permission-relay/fixtures/.local-command-corpus.jsonl
 
 # Agent worktrees: full checkouts of in-progress branches. Never committed. The
