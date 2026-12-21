@@ -75,8 +75,8 @@ test('discovery matches actual Bun headers across supported suffixes and extensi
   write(directory, 'ordinary.ts', "throw new Error('Non-test ran');");
   const result = await run(directory, 'test');
   expect(result.code).toBe(0);
-  const headers = [...result.output.matchAll(/^([^\r\n]+):$/gm)].map((row) => row[1]);
-  expect(headers.sort()).toEqual(discoverTests(directory).sort());
+  const headers = result.output.matchAll(/^(?:::group::)?([^:\r\n][^\r\n]*):$/gm);
+  expect(Array.from(headers, (row) => row[1]).sort()).toEqual(discoverTests(directory).sort());
   write(directory, 'bunfig.toml', '[test]\nroot = "nested"\n');
   expect(() => discoverTests(directory)).toThrow('Unsupported Bun discovery/coverage settings');
 });
