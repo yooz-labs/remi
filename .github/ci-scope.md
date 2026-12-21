@@ -18,8 +18,8 @@ The rules currently select both relay outputs together.
 
 | Changed path | Gates selected |
 | --- | --- |
-| A Bun test name anywhere, matching `[._](test\|spec)\.[cm]?[jt]sx?$` | All |
-| Daemon, shared, signaling, root tests, patches, scripts, npm, `.github/`, `.rules/`, or root Bun, TS, or Biome configuration | All |
+| A Bun test name anywhere, matching `[._](test\|spec)\.[cm]?[jt]sx?$` case-insensitively | All |
+| Daemon, shared, signaling, root tests, patches, scripts, npm, `.github/`, `.rules/`, root `package.json` or `bun.lock`, or root Bun, TS, or Biome configuration | All |
 | `docs/PROVISIONING.md` | Test |
 | `docs/agent-reference/profiles.md` or `.context/decisions/0019-push-kind-mutability-asymmetry.md` | Test, web, typecheck |
 | `docs/relay-r7-gates.md` | Short relay controls and soak |
@@ -28,11 +28,11 @@ The rules currently select both relay outputs together.
 | Web package manifests and TS or Bun configuration | All |
 | CSS under `packages/web/src/` or recognized image and font assets under `packages/web/src/assets/` | None |
 | Other web paths | Web, integration, typecheck, test, short relay controls and soak |
-| Other docs, `.context/`, `.serena/`, Markdown, changelogs, `_typos.toml`, and root Git or Docker metadata | Lint for Biome extensions only |
+| Other docs, `.context/`, `.serena/`, Markdown, root `CHANGELOG` or `CHANGELOG.md`, `_typos.toml`, and root Git or Docker metadata | Lint for Biome extensions only |
 
 The lint extensions are `.json`, `.jsonc`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
 Native Swift and Xcode acceptance runs through the local gates in [the native instructions](../packages/native/AGENTS.md).
-The standalone macOS shell has its own workflow.
+The standalone macOS shell uses `macos-app.yml`, which runs only on `workflow_dispatch`.
 
 ## Workflow validation and release behavior
 
@@ -56,5 +56,5 @@ uv run --with pyyaml==6.0.3 python .github/scripts/check-ci-scope.py
 python3 .github/scripts/ci-scope.py --base "$(git rev-parse origin/develop)" --head "$(git rev-parse HEAD)"
 ```
 
-The self-tests run actionlint when it is on PATH or supplied with `ACTIONLINT`.
-The hosted validation job supplies a pinned binary.
+The self-tests look for actionlint on PATH or at `ACTIONLINT`.
+CI requires actionlint and the hosted validation job supplies a pinned binary.

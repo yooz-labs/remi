@@ -77,6 +77,8 @@ class Checks(unittest.TestCase):
     def test_actionlint(self):
         tool = os.environ.get("ACTIONLINT") or shutil.which("actionlint")
         if not tool:
+            if os.environ.get("CI") == "true":
+                self.fail("actionlint is required in CI")
             self.skipTest("actionlint not installed")
         result = subprocess.run(
             [tool, "-shellcheck=", "-format", "{{json .}}"], cwd=ROOT, capture_output=True, text=True, timeout=30,
@@ -103,25 +105,37 @@ class Checks(unittest.TestCase):
         for key, definition in action["outputs"].items():
             self.assertEqual(definition["value"], f"${{{{ steps.scope.outputs.{key} }}}}")
         steps = action["runs"]["steps"]
+        named = {step["name"]: step for step in steps if "name" in step}
         for name in ("Install pinned PyYAML", "Install pinned actionlint", "Verify classifier controls"):
-            self.assertEqual(next(step for step in steps if step.get("name") == name)["if"], VALIDATOR_IF)
+            self.assertEqual(named[name]["if"], VALIDATOR_IF)
         self.assertEqual(next(step for step in steps if "setup-uv@" in step.get("uses", ""))["if"], VALIDATOR_IF)
-        classify = next(step for step in steps if step.get("id") == "scope")
+        verify = named["Verify classifier controls"]
+        self.assertEqual(verify["env"], {
+            "ACTIONLINT": "${{ runner.temp }}/remi-ci-tools/actionlint", "PYTHONPATH": "${{ runner.temp }}/remi-ci-python",
+        })
+        self.assertEqual(named["Determine validator scope"]["if"], "inputs.mode != 'classify'")
+        for name in ("Classify complete diff", "Validate mandatory scope outputs"):
+            self.assertEqual(named[name]["if"], "inputs.mode != 'validate'")
+        classify = named["Classify complete diff"]
+        self.assertEqual(classify["id"], "scope")
         self.assertEqual(classify["run"], "python3 .github/scripts/ci-scope.py")
         self.assertNotIn("env", classify)
-        checker = next(step for step in steps if step.get("run", "").endswith("/check-scope-output.py"))
+        checker = named["Validate mandatory scope outputs"]
+        self.assertEqual(checker["run"], "python3 .github/scripts/check-scope-output.py")
         self.assertEqual(checker["env"], {
             f"CI_SCOPE_{key.upper()}": f"${{{{ steps.scope.outputs.{key} }}}}" for key in OUTPUTS
         })
 
     def test_relay_reuse_exports(self):
         self.assertEqual(POLICY["GATES"], ("lint", "root", "web", "signaling", "integration", "notices", "test", "relay"))
-        for name in ("classify", "validation_inventory", "validation_objects", "validation_needed"):
-            self.assertTrue(callable(POLICY[name]), name)
-        inventory = POLICY["validation_inventory"]("HEAD")
-        entries = {oid: "blob" for _, oid in inventory.values()}
+        head = POLICY["git"]("rev-parse", "HEAD").decode().strip()
+        self.assertEqual({key for key, value in POLICY["classify"](head, head).items() if value is True}, OUTPUTS)
+        self.assertIs(type(POLICY["validation_needed"]()["validation_required"]), bool)
+        inventory = POLICY["validation_inventory"](head)
+        entries = dict.fromkeys((oid for _, oid in inventory.values()), "blob")
         objects = POLICY["validation_objects"](entries)
         self.assertEqual(objects.keys(), entries.keys())
+        self.assertTrue(all(isinstance(value, bytes) for value in objects.values()))
         self.assertIn(".github/scripts/relay-soak-reuse.py", inventory)
         reader = SCRIPT.with_name("relay-soak-reuse.py")
         with tempfile.TemporaryDirectory() as scratch:
@@ -154,23 +168,23 @@ class GitChecks(unittest.TestCase):
         self.git("config", "user.name", "CI fixture")
         self.git("config", "user.email", "ci-fixture@example.com")
 
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=10).strip()
+    def git(self, *args, **env):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env={**self.env, **env}, text=True, timeout=10).strip()
 
     def write(self, path, content):
         file = self.repo / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(content)
 
-    def commit(self, message="fixture"):
+    def commit(self, message="fixture", **identity):
         self.git("add", "-A")
-        self.git("commit", "-qm", message)
+        self.git("commit", "-qm", message, **identity)
         return self.git("rev-parse", "HEAD")
 
     def cli(self, *args, **event_env):
         env = {key: value for key, value in self.env.items() if not key.startswith("GIT_")}
         return json.loads(subprocess.check_output(
-            [sys.executable, str(SCRIPT), *args], cwd=self.repo, env={**env, **event_env}, text=True, timeout=10,
+            [sys.executable, str(SCRIPT), *args], cwd=self.repo, env={**env, **event_env}, text=True, timeout=60,
         ))
 
     def pr(self, base, head):
@@ -180,17 +194,18 @@ class GitChecks(unittest.TestCase):
 
     def test_path_matrix(self):
         full = OUTPUTS
-        base = self.commit_empty()
+        self.write(".gitignore", "")
+        head = self.commit("path matrix baseline")
         cases = {
-            "README.md": set(), "docs/guide.md": set(), "docs/source.json": {"lint"}, "docs/script.ts": {"lint"},
-            ".context/input.json": {"lint"}, ".context/rules.jsonc": {"lint"}, ".serena/note.md": set(),
+            "README.md": set(), "docs/guide.md": set(), ".serena/note.md": set(),
+            "CHANGELOG": set(), "CHANGELOG.md": set(), "CHANGELOG.py": full,
             "docs/PROVISIONING.md": {"test"},
             "docs/agent-reference/profiles.md": {"test", "web", "typecheck"},
             ".context/decisions/0019-push-kind-mutability-asymmetry.md": {"test", "web", "typecheck"},
             "docs/relay-r7-gates.md": {"relay", "relay_soak"}, "docs/foo.test.ts": full,
             ".context/foo_spec.mts": full, "packages/native/foo.spec.jsx": full, "npm/example.test.js": full,
-            "packages/native/View.swift": set(), "packages/native/fix.sh": set(), "packages/native/data.json": {"lint"},
-            "packages/native/src.ts": {"lint"}, "packages/native/unknown.blob": full,
+            "docs/Case.TEST.ts": full, "packages/native/Check.SPEC.ts": full,
+            "packages/native/View.swift": set(), "packages/native/fix.sh": set(), "packages/native/unknown.blob": full,
             "packages/web/src/App.tsx": {"typecheck", "web", "integration", "test", "relay", "relay_soak"},
             "packages/web/src/main.css": set(), "packages/web/src/assets/logo.svg": set(),
             "packages/web/src/assets/input.ts": {"typecheck", "web", "integration", "test", "relay", "relay_soak"},
@@ -198,7 +213,9 @@ class GitChecks(unittest.TestCase):
             "packages/daemon/README.md": full, "packages/shared/src/index.ts": full, "packages/signaling/src/index.ts": full,
             ".github/workflows/future.yml": full, ".rules/testing.md": full, "unknown.bin": full,
         }
-        head = base
+        extensions = (".json", ".jsonc", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+        cases.update({f"{folder}/input{ext}": {"lint"} for folder in ("docs", ".context", "packages/native")
+                      for ext in extensions})
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.write(path, path)
@@ -208,10 +225,6 @@ class GitChecks(unittest.TestCase):
         # A rename into a skip prefix must still classify the removed source path.
         (self.repo / "unknown.bin").rename(self.repo / "docs/moved.md")
         self.assert_gates(self.cli("--base", head, "--head", self.commit()), full)
-
-    def commit_empty(self):
-        self.git("commit", "--allow-empty", "-qm", "empty root")
-        return self.git("rev-parse", "HEAD")
 
     def assert_gates(self, result, expected):
         self.assertEqual({key: type(value) for key, value in result.items() if key != "reason"}, dict.fromkeys(OUTPUTS, bool))
@@ -245,28 +258,42 @@ class GitChecks(unittest.TestCase):
 
     def test_stable_bump(self):
         cli = "packages/daemon/src/cli.ts"
-        self.write("package.json", '{"version":"1.2.3-dev.1","name":"fixture"}')
-        self.write(cli, "return '1.2.3-dev.1'; // REMI_COMPILED_VERSION\n" * 2)
+        package = "package.json"
+        old_marker = "return '1.2.3-dev.1'; // REMI_COMPILED_VERSION\n"
+        new_marker = old_marker.replace("-dev.1", "")
+        self.write(package, '{"version":"1.2.3-dev.1","name":"fixture"}')
+        self.write(cli, old_marker * 2)
+        self.write("README.md", "# Original")
         before = self.commit()
-        self.write("package.json", '{"version":"1.2.3","name":"fixture"}')
-        self.write(cli, "return '1.2.3'; // REMI_COMPILED_VERSION\n" * 2)
+        self.write(package, '{"version":"1.2.3","name":"fixture"}')
+        self.write(cli, new_marker * 2)
         self.git("config", "user.name", "github-actions[bot]")
         self.git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
         message = "chore: bump version to 1.2.3"
+        def stable_bump(after, ref="refs/heads/main", forced=False):
+            self.event.write_text(json.dumps(dict(ref=ref, before=before, after=after, forced=forced,
+                                                  head_commit=dict(id=after, message=message))))
+            return self.cli("--stable-bump", GITHUB_EVENT_NAME="push", GITHUB_REF=ref,
+                            GITHUB_EVENT_PATH=str(self.event), GITHUB_SHA=after)["stable_bump"]
+
         after = self.commit(message)
-        payload = {"ref": "refs/heads/main", "before": before, "after": after,
-                   "forced": False, "head_commit": {"id": after, "message": message}}
-        env = dict(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
-                   GITHUB_EVENT_PATH=str(self.event), GITHUB_SHA=after)
-        self.event.write_text(json.dumps(payload))
-        self.assertTrue(self.cli("--stable-bump", **env)["stable_bump"])
-        self.event.write_text(json.dumps({**payload, "forced": True}))
-        self.assertFalse(self.cli("--stable-bump", **env)["stable_bump"])
-        self.git("reset", "--soft", before)
-        self.write("package.json", '{"version":"1.2.3","name":"other"}')
-        after = self.commit(message)
-        self.event.write_text(json.dumps({**payload, "after": after, "head_commit": {"id": after, "message": message}}))
-        self.assertFalse(self.cli("--stable-bump", **{**env, "GITHUB_SHA": after})["stable_bump"])
+        self.assertTrue(stable_bump(after))
+        for event in ({"forced": True}, {"ref": "refs/heads/develop"}):
+            with self.subTest(event=event):
+                self.assertFalse(stable_bump(after, **event))
+        for path, content in ((package, '{"version":"1.2.3","name":"other"}'),
+                              ("README.md", "# Extra edit"), (cli, new_marker + old_marker)):
+            with self.subTest(path=path):
+                self.git("reset", "--hard", after)
+                self.git("reset", "--soft", before)
+                self.write(path, content)
+                self.assertFalse(stable_bump(self.commit(message)))
+        for role in ("AUTHOR", "COMMITTER"):
+            with self.subTest(identity=role):
+                self.git("reset", "--hard", after)
+                self.git("reset", "--soft", before)
+                identity = {f"GIT_{role}_NAME": "CI fixture", f"GIT_{role}_EMAIL": "ci-fixture@example.com"}
+                self.assertFalse(stable_bump(self.commit(message, **identity)))
 
 
 if __name__ == "__main__":

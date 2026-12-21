@@ -18,7 +18,7 @@ NATIVE_EXTENSIONS = LINT_EXTENSIONS + (
     ".png", ".svg", ".jpg", ".jpeg", ".webp", ".pdf",
 )
 WEB_ASSETS = (".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".avif", ".woff2")
-BUN_TEST = re.compile(r"[._](test|spec)\.[cm]?[jt]sx?\Z")
+BUN_TEST = re.compile(r"[._](test|spec)\.[cm]?[jt]sx?\Z", re.IGNORECASE)
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 FULL_PREFIXES = (
     "packages/daemon/", "packages/shared/", "packages/signaling/", "tests/",
@@ -31,7 +31,7 @@ DOC_GATES = {
     ".context/decisions/0019-push-kind-mutability-asymmetry.md": ("test", "web"),
     "docs/relay-r7-gates.md": ("relay",),
 }
-METADATA = {"_typos.toml", ".dockerignore", ".gitignore", ".gitattributes"}
+METADATA = {"CHANGELOG", "CHANGELOG.md", "_typos.toml", ".dockerignore", ".gitignore", ".gitattributes"}
 VALIDATOR_PATHS = (".github/workflows/", ".github/actions/ci-scope/", ".github/scripts/")
 ACTIONLINT_CONFIG = ".github/actionlint.yaml"
 REQUIRED_INPUTS = {
@@ -45,7 +45,7 @@ INPUT_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeE
 
 def git(*args, **kwargs):
     return subprocess.check_output(
-        ["git", *args], stderr=subprocess.PIPE, timeout=2,
+        ["git", *args], stderr=subprocess.PIPE, timeout=15,
         env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}, **kwargs,
     )
 
@@ -123,7 +123,7 @@ def gates_for(path):
         ):
             return ()
         return ("web", "integration", "test", "relay")
-    if (path.startswith(("docs/", ".context/", ".serena/", "CHANGELOG")) or
+    if (path.startswith(("docs/", ".context/", ".serena/")) or
             path.endswith(".md") or path in METADATA):
         return lint
     return GATES
