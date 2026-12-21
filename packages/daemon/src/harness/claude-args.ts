@@ -1,5 +1,6 @@
 /**
- * The remote argument allowlist for Claude (#1179, #1165 B): what a
+ * Local interactive launch validation and the remote argument allowlist for
+ * Claude (#1179, #1165 B). The remote allowlist limits what a
  * `create_session_request` may add to the `claude` command line. Loopback
  * clients and capability-token holders skip authentication, so unvalidated
  * arguments would be a remote privilege boundary (`--dangerously-skip-permissions`,
@@ -29,11 +30,66 @@
  * child with these arguments (#1129). That a real Claude's binding and hooks behave in a resumed
  * child has not been seen live.
  *
- * Lives beside Claude's side of the seam, not in `harness/codex/`, whose
- * boundary keeps Claude out; `cli.ts` is the one importer (`HarnessRegistry`).
+ * The local check also runs at session construction. The remote allowlist is
+ * registered by `cli.ts` in `HarnessRegistry`.
  */
 
 import type { RemoteArgsResult } from './registry.ts';
+
+const NON_INTERACTIVE_FLAGS = new Set([
+  '-p',
+  '--print',
+  '--input-format',
+  '--output-format',
+  '--json-schema',
+  '--permission-prompts',
+  '--bg',
+  '--background',
+]);
+const WORKTREE_FLAGS = new Set(['-w', '--worktree', '--tmux']);
+
+type ClaudeLocalArgsResult =
+  | { readonly ok: true; readonly args: string[] }
+  | { readonly ok: false; readonly error: string };
+
+export function validateClaudeLocalArgs(args: readonly string[]): ClaudeLocalArgsResult {
+  if (args.some((arg) => arg.includes('\0'))) {
+    return { ok: false, error: 'Claude arguments must not contain NUL.' };
+  }
+  for (const token of args) {
+    if (token === '--') break;
+    const flag = token.split('=', 1)[0] as string;
+    if (NON_INTERACTIVE_FLAGS.has(flag)) {
+      return {
+        ok: false,
+        error: `remi claude refuses ${flag}: Remi wraps interactive Claude sessions only. Run claude directly for print or background mode.`,
+      };
+    }
+    if (WORKTREE_FLAGS.has(flag)) {
+      return {
+        ok: false,
+        error: `remi claude refuses ${flag}: the user or Remi manages git worktrees. Create or open your worktree first, then launch remi there.`,
+      };
+    }
+  }
+  return { ok: true, args: [...args] };
+}
+
+export class ClaudeLaunchRefusal extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: 1 | 2,
+  ) {
+    super(message);
+    this.name = 'ClaudeLaunchRefusal';
+  }
+}
+
+export function claudeLaunchRefusal(error: unknown): { message: string; exitCode: 1 | 2 } | null {
+  return error instanceof ClaudeLaunchRefusal
+    ? { message: error.message, exitCode: error.exitCode }
+    : null;
+}
 
 const MAX_ARGS = 16;
 const MAX_ARG_LENGTH = 256;

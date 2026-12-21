@@ -118,15 +118,6 @@ export interface DecisionChannel {
 }
 
 /**
- * A session's chat history, for a harness that keeps it somewhere remi reads through the
- * harness and not as a file (Codex: its app-server, #1180). A harness without one (Claude: its
- * transcript file, read by the transcript handler) leaves `HarnessSession.chat` unset.
- *
- * Only history is on the seam. A harness sends its live updates itself, through the launch
- * context's `sendAndRecord`, as Claude's transcript binder does, so a client that is connected
- * sees a new message without asking.
- */
-/**
  * Where a replayed history entry's `createdAt` came from (M2, RV-M2-r2 #5). `timed: false` means
  * the history carried no usable time for it and the harness put a stand-in there (Codex uses the
  * reload time), so the entry must not be ordered against other rows by that time. Absent means
@@ -136,6 +127,7 @@ export interface HistoryEntryOrigin {
   readonly timed: boolean;
 }
 
+/** History from a harness's session or transcript file. The harness sends live updates separately. */
 export interface HarnessChat {
   /**
    * Replay the session's history oldest first through `emit`, one `transcript_content` per
@@ -146,6 +138,8 @@ export interface HarnessChat {
     emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
   ): Promise<number>;
 }
+
+export type TranscriptFileReader = (sessionId: UUID, filePath: string) => HarnessChat;
 
 /** Structured input never types an Enter into an unreadable harness modal (#1207). */
 export interface HarnessStructuredChat {
@@ -244,8 +238,8 @@ export interface HarnessSession {
   readonly acceptsTypedChat?: boolean;
   /**
    * The session's chat history, when the harness provides it itself (Codex, #1180). Absent means
-   * the history is a transcript file the transcript handler reads (Claude). The handler asks for
-   * it through `chatFor` when a client sends `transcript_load_request`.
+   * a client history request falls back to transcript-file lookup and the harness's file reader.
+   * The handler asks for this session chat through `chatFor` before looking up any file.
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
@@ -367,6 +361,9 @@ export interface Harness {
    * Claude: `<projectsDir>/<project path with every "/" replaced by "-">/<id>.jsonl`.
    */
   transcriptPath(projectPath: string, harnessSessionId: string): string | null;
+
+  /** Build a history reader for an already resolved transcript file. */
+  openTranscriptChat?(sessionId: UUID, filePath: string): HarnessChat;
 
   /**
    * Build the session's detection, binding and PTY, in the order the harness

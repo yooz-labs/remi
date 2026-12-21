@@ -22,6 +22,7 @@ import {
   type HookBridgeHandle,
   setupHookBridge,
 } from '../../src/cli/session-phases/hook-bridge-setup.ts';
+import { createClaudeTranscriptChat } from '../../src/harness/claude-chat.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -111,6 +112,7 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
       isHiddenOwner: () => false,
       transcriptDiscovery: new TranscriptDiscovery(),
       harness: { transcriptPath: () => null },
+      openTranscriptFile: createClaudeTranscriptChat,
       transcriptWatchers: watchers,
       bindingStore,
       transcriptIndex: new TranscriptIndex(join(home, 'transcript-index.json')),
