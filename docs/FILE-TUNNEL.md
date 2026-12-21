@@ -323,8 +323,12 @@ The existing development dependency `sharp` 0.33.5 passed five tiny source decod
 That candidate has no distributable or bounded-resource acceptance yet.
 Receipts and exact input hashes are retained in `/private/tmp/remi-1284-77yRf87N/tunnel-probe/`; these are local evidence, not repository dependencies.
 
-The standalone storage, decoder and download harnesses were retired in favor of
-`bun test packages/daemon/tests/tunnel packages/daemon/tests/terminal`.
+The standalone storage, decoder and download harnesses were retired.
+Only the download harness's `--cleanup-fault` mode moved into
+`packages/daemon/tests/tunnel/file-download-service.test.ts` through
+`packages/daemon/tests/helpers/file-download-cleanup-fault.ts`.
+The `--paused` and default real-clock modes of `clock-acceptance.ts` remain
+only in git history at `c57aa1cd`.
 The [storage](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-storage-proof), [decoder](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-decoder-proof)
 and [download](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-download-proof) sources are preserved at `c57aa1cd`.
 The historical storage runner built both Bun versions for the three supported targets, recorded source and
@@ -538,9 +542,11 @@ Implementation reviews and owner hardware/signing are separate future gates.
 
 ## Internal reservation accounting preparation
 
-The sole reservation and journal-schema implementations now live in
-`packages/daemon/src/tunnel/`; the standalone proof paths re-export them.
-`RecoveryError` is extracted once and shared by both paths, preserving constructor identity.
+The sole reservation and journal-schema implementations live in
+`packages/daemon/src/tunnel/`.
+The standalone proof paths re-exported those implementations and shared the
+extracted `RecoveryError` constructor until the proof directories were retired.
+The retired proof paths are preserved in git history at `c57aa1cd`.
 No daemon source imports the proof directory.
 
 This move preserves all accounting guards and limits, trusted private metadata,
@@ -563,7 +569,8 @@ transfer, physical allocation ceiling or power-loss guarantee.
 ## Internal descriptor admission adoption
 
 The daemon owns the existing descriptor admission implementation and exact
-`PrivateOps` type; the proof paths explicitly re-export the same classes and type.
+`PrivateOps` type.
+The proof paths re-exported the same classes and type before retirement.
 The shared ancestor checks, file admission rules and private-copy behavior are
 unchanged. There is no package index export or active daemon caller.
 
@@ -579,8 +586,8 @@ upload and capability advertisement remain upcoming.
 ## Internal journal lifecycle adoption
 
 The daemon owns the existing descriptor-backed recovery and settlement bodies.
-The proof paths explicitly re-export the same implementation and error constructor;
-mutation controls now target the moved source while preserving every guard and witness.
+The proof paths re-exported the same implementation and error constructor before retirement.
+The mutation controls targeted the moved source while preserving every guard and witness.
 No package index export, startup initialization or active transfer caller is added.
 
 The unchanged 88-group compiled profile passed all six supported Mac/Linux and
@@ -596,10 +603,11 @@ remain upcoming.
 ## Internal native journal helper adoption
 
 The daemon owns the existing `recoveryNative` factory, its byte-identical C
-asset and the sole C filename declaration. The proof module re-exports that same
-function; the old proof C source is removed. Both the factory and proof asset
-declaration reference the daemon-owned type declaration, so the original root
-TypeScript graph resolves the bundled asset without a focused-only files override.
+asset and the sole C filename declaration.
+The retired proof module re-exported that factory after the old proof C source was removed.
+The factory and proof asset declarations both referenced the daemon-owned type
+declaration, so the original root TypeScript graph resolved the bundled asset
+without a focused-only files override.
 
 The factory preserves descriptor-relative open/create, exact native errno,
 close-on-exec, nonblocking flock and unlink. Its link operation remains explicitly
@@ -627,13 +635,13 @@ upload availability and capability advertisement.
 
 The existing image header parser now lives in daemon
 `tunnel/image-admission.ts`; descriptor admission keeps its distinct module.
-The proof path explicitly re-exports the same constant, function and type.
+The proof path re-exported the same constant, function and type before retirement.
 Input, dimension, palette, segment and scan guards retain their existing behavior.
 Thirteen type assertions on byte reads already bounded by those guards satisfy
 the original root TypeScript settings. Their emitted JavaScript is byte-identical
 to the original parser; no runtime guard or configuration is changed.
 
-The default decoder proof now captures the moved daemon source through the same
+The default decoder proof captured the moved daemon source through the same
 repository-tree and compiled-entry facilities used by the held-answer profile.
 The final default 19-group and held 22-group profiles each passed all six
 supported platform/Bun cells. All 24 build/run exits are zero; original controls,
@@ -645,7 +653,7 @@ combined 43-test/520-assertion populations also pass. The four header source
 paths retain their reviewed hashes; these integration checks do not replace the
 source-qualified six-cell decoder receipts.
 
-These observations cover internal header admission and its existing standalone
+These observations cover internal header admission and its former standalone
 proof callers. Internal full decoding and direct decoder dependencies are
 recorded below. The owned worker entry and active staging lifecycle remain
 subsequent work.
@@ -656,12 +664,13 @@ or establish a universal process memory/CPU ceiling. Keep #1170 open.
 ## Internal full image decoder adoption
 
 `tunnel/image-decode.ts` owns the existing synchronous decoder function body.
-Only its status comment and admission import target change; the proof path
-re-exports the same function. Header admission remains outside the decoder's
+Only its status comment and admission import target changed during adoption.
+The proof path re-exported the same function before retirement.
+Header admission remains outside the decoder's
 try block. PNG CRC validation, strict JPEG options, dimension/pixel-length checks
 and normalized decode failure retain their existing behavior.
-The exact 602-byte PNG/CRC declaration now belongs to the daemon; the proof
-references it and retains its separate image asset declarations.
+The exact 602-byte PNG/CRC declaration belongs to the daemon.
+The retired proof referenced it and retained its separate image asset declarations.
 
 The daemon directly selects pngjs 7.0.0 and jpeg-js 0.4.4.
 Their installed 42-member dependency tree is byte-identical to the measured
@@ -669,8 +678,8 @@ candidate. Bun-generated lock changes add only those exact pins and relocate
 the unchanged PNG 5.0.0 entry for qrcode. All other package and workspace metadata
 is unchanged. Actual bundle/license checks find PNG 7/JPEG 0.4.4 in the decoder
 module and only PNG 5 in the existing 17-package CLI graph.
-The proof notices now describe the selected internal dependencies; license text
-is preserved. No package index export or startup decoder call is added.
+The retired proof notices described the selected internal dependencies and
+preserved the license text. No package index export or startup decoder call was added.
 
 Both original root TypeScript configurations pass without extra declaration or
 files inputs. Both focused populations pass 53 tests and 618 assertions, including
@@ -679,7 +688,7 @@ PNG CRC failure. Python diagnostics remain unchanged; scoped formatting,
 spelling and diff checks pass. Missing offline metadata/tarballs were resolved
 in an owned S1 install with a frozen lock; earlier setup failures are retained.
 
-Both existing profile runners capture the daemon manifest, moved source and root
+Both retired profile runners captured the daemon manifest, moved source and root
 lock. The final default 19-group and held 22-group profiles each passed all six
 supported platform/Bun cells: all 24 build/run exits are zero. Original ordered
 controls, fixture pixels, all 42 dependency members and clean owned temporary
@@ -699,9 +708,10 @@ is added. Keep #1170 open.
 
 `tunnel/image-process.ts` and `tunnel/image-worker.ts` now own the existing
 controller and worker bodies. Only ownership comments and admission/decoder
-import targets change. The proof modules explicitly re-export the same runtime
-and type symbols. No production child entry, startup caller, message registration
-or upload capability is added.
+import targets changed during adoption.
+The retired proof modules re-exported the same runtime and type symbols.
+No production child entry, startup caller, message registration or upload
+capability was added at this milestone.
 
 The controller retains owned input, its single busy slot, 4,096-byte output cap,
 at-most-5,000-ms deadline, SIGKILL cancellation and awaited child exit before
@@ -746,8 +756,9 @@ actual compiled executable, including arbitrary artifact names. It requires a
 locally generated private empty directory owned by the service; it accepts no
 client executable or command. The service must retain that directory exclusively
 until its child is reaped. The factory check does not protect against later
-mutation by the owning user. The controller adds only an optional cwd and two
-spawn properties; absent cwd preserves the original proof callers.
+mutation by the owning user. The controller added only an optional cwd and two
+spawn properties. Omitting cwd kept the original proof callers working until
+those callers were retired.
 Child environment, JIT policy, bounds, input ownership, cancellation and awaited
 exit remain unchanged. Normal CLI runtime configuration behavior is preserved;
 the private worker cwd prevents loading a repository's runtime configuration.

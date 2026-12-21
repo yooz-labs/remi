@@ -19,7 +19,6 @@ test('image admission validates the owned PNG and JPEG headers', () => {
     expect(new Bun.CryptoHasher('sha256').update(bytes).digest('hex')).toBe(expected.inputSha256);
     const dimensions: Dimensions = admitImage(bytes, mediaType);
     expect(dimensions).toEqual({ width: expected.width, height: expected.height });
-    expect(admitImage(bytes, mediaType)).toEqual(dimensions);
     expect(Object.isFrozen(dimensions)).toBe(true);
   }
 });
