@@ -141,7 +141,15 @@ export class BrowserLinkService {
   private flushing = false;
   private readonly ended: { lease: Lease; reason: BrowserLinkEndedReason }[] = [];
   constructor(private readonly host: BrowserLinkServiceHost) {
-    this.offerWindowMs = host.offerWindowMs ?? OFFER_WINDOW_MS;
+    const offerWindowMs = host.offerWindowMs ?? OFFER_WINDOW_MS;
+    if (
+      !Number.isSafeInteger(offerWindowMs) ||
+      offerWindowMs < 1 ||
+      offerWindowMs > OFFER_WINDOW_MS
+    ) {
+      throw new RangeError(`offerWindowMs must be an integer between 1 and ${OFFER_WINDOW_MS}`);
+    }
+    this.offerWindowMs = offerWindowMs;
   }
 
   private connection(id: UUID): Connection | null {

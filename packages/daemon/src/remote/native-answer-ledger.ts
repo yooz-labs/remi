@@ -141,6 +141,19 @@ function backgroundChoice(payload: relayV2.SecurePushPayload, answer: string): b
   return options.some((o) => o.value === answer);
 }
 
+function boundedPositiveInt(
+  name: string,
+  value: number | undefined,
+  fallback: number,
+  max: number,
+): number {
+  const resolved = value ?? fallback;
+  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
+    throw new RangeError(`${name} must be an integer between 1 and ${max}`);
+  }
+  return resolved;
+}
+
 export class NativeAnswerLedger {
   private readonly options: Readonly<NativeAnswerLedgerOptions>;
   private readonly maxEntries: number;
@@ -150,8 +163,18 @@ export class NativeAnswerLedger {
   private readonly byNonce = new Map<string, RecordEntry>();
   constructor(options: NativeAnswerLedgerOptions) {
     this.options = Object.freeze({ ...options });
-    this.maxEntries = options.maxEntries ?? MAX_RETAINED;
-    this.retainSeconds = options.retainSeconds ?? RETAIN_SECONDS;
+    this.maxEntries = boundedPositiveInt(
+      'maxEntries',
+      options.maxEntries,
+      MAX_RETAINED,
+      MAX_RETAINED,
+    );
+    this.retainSeconds = boundedPositiveInt(
+      'retainSeconds',
+      options.retainSeconds,
+      RETAIN_SECONDS,
+      RETAIN_SECONDS,
+    );
   }
 
   async answer(input: NativeAnswerMessage): Promise<AnswerResultOutcome> {

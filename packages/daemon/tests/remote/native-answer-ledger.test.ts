@@ -507,10 +507,24 @@ test('native ledger current content revision and full-title policy constrain the
   expect(await f.ledger.answer(await f.proof(changed))).toBe('delivered');
 });
 
-test('native ledger defaults omitted maxEntries and retainSeconds to 1024 and 5', async () => {
+test('native ledger defaults omitted maxEntries and retainSeconds to 1024 and 5 and rejects invalid overrides', async () => {
   const f = await fixture();
   expect(Reflect.get(f.ledger, 'maxEntries')).toBe(1024);
   expect(Reflect.get(f.ledger, 'retainSeconds')).toBe(5);
+  const base = {
+    machinePublicKey: '',
+    rid: '',
+    store: f.store,
+    contexts: f.contexts,
+    runtimeFor: () => undefined,
+    apply: async () => 'stale' as const,
+  };
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1025]) {
+    expect(() => new NativeAnswerLedger({ ...base, maxEntries: bad })).toThrow(RangeError);
+  }
+  for (const bad of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 6]) {
+    expect(() => new NativeAnswerLedger({ ...base, retainSeconds: bad })).toThrow(RangeError);
+  }
 });
 
 // With maxEntries injected to 64 (still crossing the 32-slot per-runtime push cap twice),

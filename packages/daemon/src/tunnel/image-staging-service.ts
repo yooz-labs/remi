@@ -102,6 +102,18 @@ const partialLifetime = 5 * 60 * 1000;
 const idleLifetime = 30 * 1000;
 const defaultMaintainInterval = 1000;
 const stagedLifetime = 24 * 60 * 60 * 1000;
+const boundedPositiveInt = (
+  name: string,
+  value: number | undefined,
+  fallback: number,
+  max: number,
+): number => {
+  const resolved = value ?? fallback;
+  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
+    throw new RangeError(`${name} must be an integer between 1 and ${max}`);
+  }
+  return resolved;
+};
 const fault = (code: ImageStagingRefusalCode): never => {
   throw new StagingFault(code);
 };
@@ -140,12 +152,30 @@ export class ImageStagingService {
     this.scratch = storage.scratch;
     this.metadata = storage.metadata;
     this.hub = storage.hub;
-    this.idleLifetimeMs = host.idleLifetimeMs ?? idleLifetime;
-    this.maintainIntervalMs = host.maintainIntervalMs ?? defaultMaintainInterval;
+    this.idleLifetimeMs = boundedPositiveInt(
+      'idleLifetimeMs',
+      host.idleLifetimeMs,
+      idleLifetime,
+      idleLifetime,
+    );
+    this.maintainIntervalMs = boundedPositiveInt(
+      'maintainIntervalMs',
+      host.maintainIntervalMs,
+      defaultMaintainInterval,
+      defaultMaintainInterval,
+    );
     this.decoder = createImageDecoder(workerCwd);
   }
 
   static async open(host: ImageStagingServiceHost): Promise<ImageStagingService> {
+    // Validate optional timing overrides before opening managed storage.
+    boundedPositiveInt('idleLifetimeMs', host.idleLifetimeMs, idleLifetime, idleLifetime);
+    boundedPositiveInt(
+      'maintainIntervalMs',
+      host.maintainIntervalMs,
+      defaultMaintainInterval,
+      defaultMaintainInterval,
+    );
     const storage = await openManagedTunnelStorage(host.home);
     let worker: string | undefined;
     try {

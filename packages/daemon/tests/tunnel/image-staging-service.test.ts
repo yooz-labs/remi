@@ -291,6 +291,30 @@ test('actual signed direct clients stage exact PNG/JPEG once and retain the orig
   const f = await fixture();
   expect(Reflect.get(f.service, 'idleLifetimeMs')).toBe(30_000);
   expect(Reflect.get(f.service, 'maintainIntervalMs')).toBe(1000);
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 30_001]) {
+    await expect(
+      ImageStagingService.open({
+        home: f.home,
+        identityStore: f.store,
+        sessionRegistry: f.registry,
+        bindingStore: f.binding,
+        directAdapter: f.directAdapter,
+        idleLifetimeMs: bad,
+      }),
+    ).rejects.toThrow(RangeError);
+  }
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1001]) {
+    await expect(
+      ImageStagingService.open({
+        home: f.home,
+        identityStore: f.store,
+        sessionRegistry: f.registry,
+        bindingStore: f.binding,
+        directAdapter: f.directAdapter,
+        maintainIntervalMs: bad,
+      }),
+    ).rejects.toThrow(RangeError);
+  }
   for (const file of ['fixture.png', 'fixture.jpg']) {
     const { request, bytes, accepted } = await start(f, file);
     const replay = await invoke(f.service, f.owner.id, request);

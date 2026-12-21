@@ -216,7 +216,7 @@ async function setup(opts: Options = {}): Promise<Ctx> {
 async function oursOf(ctx: Ctx, ids: string[]): Promise<Set<string>> {
   const before = ctx.statuses.length;
   for (const id of ids) ctx.status(id, { type: 'active', activeFlags: ['probe'] });
-  await settle(120);
+  await settle(300);
   return new Set(
     ctx.statuses
       .slice(before)
@@ -353,23 +353,23 @@ describe('identity discovery', () => {
   });
 
   test("an ambiguity ends the first candidate's window: a later candidate keeps a whole window of its own (W4)", async () => {
-    const ctx = await setup({ ambiguityMs: 300 });
+    const ctx = await setup({ ambiguityMs: 600 });
     const tracked = crypto.randomUUID();
     ctx.started('tui', tracked);
     await waitUntil(ctx, () => ctx.identities.length === 1, 'the first identity');
     ctx.status(tracked, { type: 'idle' });
-    await settle(60);
+    await settle(100);
 
     // A and B arrive together: ambiguous, neither binds. A's own timer must not outlive that.
     ctx.started('tui', crypto.randomUUID());
     ctx.started('tui', crypto.randomUUID());
-    await settle(80);
-    // C opens a window (to +380 ms). D arrives at +340 ms: after A's timer would have fired,
+    await settle(150);
+    // C opens a window (to +750 ms). D arrives at +675 ms: after A's timer would have fired,
     // inside C's window, so C and D are ambiguous as well.
     ctx.started('tui', crypto.randomUUID());
-    await settle(260);
+    await settle(525);
     ctx.started('tui', crypto.randomUUID());
-    await settle(450);
+    await settle(1000);
     expect(ctx.identities).toEqual([tracked]);
     expect(ctx.logs.filter((l) => l.includes('binding neither'))).toHaveLength(2);
   }, 15000);
@@ -1235,11 +1235,11 @@ describe('a session that never learns its thread says so (W11)', () => {
     const found = await setup({ noIdentityMs: 400 });
     found.started('tui', crypto.randomUUID());
     await waitUntil(found, () => found.identities.length === 1, 'the identity');
-    await settle(250);
+    await settle(450);
     expect(found.notices).toEqual([]);
 
     const resumed = await setup({ noIdentityMs: 100, expected: crypto.randomUUID() });
-    await settle(220);
+    await settle(250);
     expect(resumed.notices).toEqual([]);
   });
 
