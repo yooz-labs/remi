@@ -38,7 +38,7 @@ Native Swift and Xcode acceptance runs through the local gates in [the native in
 Validation runs on non-PR events and whenever the Git inventories or working copies of validator inputs differ or cannot be verified.
 The inventory covers `.github/workflows/`, `.github/actions/ci-scope/`, `.github/scripts/`, and the actionlint configuration.
 Validate mode checks workflow YAML for duplicate keys and integer job timeouts from 1 to 360 minutes.
-It runs actionlint with ShellCheck disabled, allowing the existing disabled E2E job finding in `ci.yml`.
+It runs actionlint with ShellCheck disabled and requires zero findings.
 It exercises the classifier, checks output wiring, and verifies the relay receipt reader can load the classifier exports.
 
 Relay R7 scheduling, manual dispatch, and the `relay-soak` PR-label entry point remain in the relay workflow.

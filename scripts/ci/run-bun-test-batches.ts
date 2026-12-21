@@ -1,17 +1,5 @@
-import {
-  existsSync,
-  linkSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import * as fs from 'node:fs';
+import { constants, tmpdir } from 'node:os';
 import path from 'node:path';
 import daemonWeights from './daemon-test-weights.json';
 import {
@@ -40,7 +28,7 @@ function compare(a: string, b: string): number {
 
 /** Mirror the pinned Bun scanner, including untracked tests. */
 export function discoverTests(root: string): string[] {
-  const config = Bun.TOML.parse(readFileSync(path.join(root, 'bunfig.toml'), 'utf8')) as {
+  const config = Bun.TOML.parse(fs.readFileSync(path.join(root, 'bunfig.toml'), 'utf8')) as {
     test?: Record<string, unknown>;
   };
   requireValue(
@@ -51,13 +39,13 @@ export function discoverTests(root: string): string[] {
   );
   const files: string[] = [];
   function walk(directory: string): void {
-    for (const item of readdirSync(directory, { withFileTypes: true })) {
+    for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, item.name);
       const lower = item.name.toLowerCase();
       const excluded = lower.startsWith('.') || lower === 'node_modules';
       if (
         excluded &&
-        (item.isDirectory() || (item.isSymbolicLink() && statSync(file).isDirectory()))
+        (item.isDirectory() || (item.isSymbolicLink() && fs.statSync(file).isDirectory()))
       )
         continue;
       requireValue(!item.isSymbolicLink(), 'Undeclared source symlink during discovery');
@@ -115,11 +103,12 @@ export function parseWorkerArgs(args: string[]): number | 'aggregate' {
 
 async function runWorker(root: string, workerIndex: number, files: string[]): Promise<void> {
   const output = path.join(root, 'coverage/test-lanes');
-  mkdirSync(path.dirname(output), { recursive: true });
-  mkdirSync(output);
-  const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'remi-ci-home-')));
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  fs.mkdirSync(output);
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'remi-ci-home-')));
   const started = performance.now();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let terminate: ((signal: NodeJS.Signals) => void) | undefined;
   try {
     const argv = [
       process.execPath,
@@ -144,31 +133,41 @@ async function runWorker(root: string, workerIndex: number, files: string[]): Pr
     const deadline = new Promise<null>((resolve) => {
       timeout = setTimeout(() => resolve(null), TIMEOUT_MS);
     });
-    const result = await Promise.race([child.exited, deadline]);
-    if (result === null) {
+    const killGroup = () => {
       // A negative PID targets the detached group, including ordinary child subprocesses.
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       }
+    };
+    let signalExitCode: number | undefined;
+    terminate = (signal) => {
+      signalExitCode ??= 128 + constants.signals[signal];
+      process.exitCode = signalExitCode;
+      killGroup();
+    };
+    process.on('SIGINT', terminate);
+    process.on('SIGTERM', terminate);
+    const result = await Promise.race([child.exited, deadline]);
+    if (result === null) {
+      killGroup();
       await child.exited;
     }
-    const exitCode = result ?? 124;
-    const receipt = {
-      workerIndex,
-      files,
-      exitCode,
-      runtime: Bun.revision,
-      elapsedMs: performance.now() - started,
-    };
-    writeFileSync(path.join(output, 'shard-result.json'), JSON.stringify(receipt, null, 2), {
+    const exitCode = signalExitCode ?? result ?? 124;
+    const elapsedMs = performance.now() - started;
+    const receipt = { workerIndex, files, exitCode, runtime: Bun.revision, elapsedMs };
+    fs.writeFileSync(path.join(output, 'shard-result.json'), JSON.stringify(receipt, null, 2), {
       flag: 'wx',
     });
     requireValue(exitCode === 0, `Worker ${workerIndex} exited ${exitCode}`);
   } finally {
+    if (terminate) {
+      process.off('SIGINT', terminate);
+      process.off('SIGTERM', terminate);
+    }
     clearTimeout(timeout);
-    rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   }
 }
 
@@ -195,15 +194,15 @@ function aggregateWorkers(root: string, shards: string[][]): void {
   const input = path.join(root, 'coverage/test-workers');
   const output = path.join(root, 'coverage/test-aggregate');
   const summary = path.join(root, 'test-output.txt');
-  requireValue(!existsSync(summary), 'Refusing existing threshold summary');
+  requireValue(!fs.existsSync(summary), 'Refusing existing threshold summary');
   const names = shards.map((_, index) => `worker-${index}`);
   requireValue(
-    JSON.stringify(readdirSync(input).sort(compare)) === JSON.stringify(names),
+    JSON.stringify(fs.readdirSync(input).sort(compare)) === JSON.stringify(names),
     'Missing or unexpected test worker',
   );
   const reports = names.map((name, index) => {
     const directory = path.join(input, name);
-    const result = JSON.parse(readFileSync(path.join(directory, 'shard-result.json'), 'utf8'));
+    const result = JSON.parse(fs.readFileSync(path.join(directory, 'shard-result.json'), 'utf8'));
     requireValue(
       result.workerIndex === index &&
         result.exitCode === 0 &&
@@ -216,34 +215,35 @@ function aggregateWorkers(root: string, shards: string[][]): void {
       JSON.stringify(result.files) === JSON.stringify(shards[index]),
       `Test partition mismatch for ${name}`,
     );
-    requireValue(statSync(path.join(directory, 'junit.xml')).size > 0, `Empty JUnit for ${name}`);
-    return readFileSync(path.join(directory, 'lcov.info'), 'utf8');
+    const junit = path.join(directory, 'junit.xml');
+    requireValue(fs.statSync(junit).size > 0, `Empty JUnit for ${name}`);
+    return fs.readFileSync(path.join(directory, 'lcov.info'), 'utf8');
   });
   const sources = coverageSources(root, reports);
   const merged = unionLineCoverage(
     reports.map((report) => parseLineCoverage(report, root, sources)),
   );
-  mkdirSync(output);
-  writeFileSync(path.join(output, 'lcov.info'), serializeLineCoverage(merged), { flag: 'wx' });
+  fs.mkdirSync(output);
+  fs.writeFileSync(path.join(output, 'lcov.info'), serializeLineCoverage(merged), { flag: 'wx' });
   const temporary = path.join(output, 'threshold-summary.txt');
-  writeFileSync(temporary, lineSummary(merged), { flag: 'wx' });
+  fs.writeFileSync(temporary, lineSummary(merged), { flag: 'wx' });
   try {
-    linkSync(temporary, summary);
+    fs.linkSync(temporary, summary);
   } finally {
-    unlinkSync(temporary);
+    fs.unlinkSync(temporary);
   }
 }
 
 if (import.meta.main) {
   try {
     const command = parseWorkerArgs(process.argv.slice(2));
-    const root = realpathSync(process.cwd());
+    const root = fs.realpathSync(process.cwd());
     const files = discoverTests(root);
     const shards = partitionTests(files);
     if (command === 'aggregate') aggregateWorkers(root, shards);
     else await runWorker(root, command, shards[command] as string[]);
   } catch (error) {
     console.error(error);
-    process.exitCode = 1;
+    process.exitCode ||= 1;
   }
 }

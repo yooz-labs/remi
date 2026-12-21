@@ -1,7 +1,6 @@
 /**
  * Raw-frame collection for the profile-launch privacy test (#1748).
  *
- * Collects raw frames for assertions on text that parsing drops.
  * Same handshake as `connectAndHello`, with every frame's text kept as received.
  */
 
