@@ -2,7 +2,7 @@
 
 > **Archived 2026-10-08. Do not implement from this file.** The earlier guide combined historical Capacitor work, obsolete daemon states, and an intended relay answer path as though they were a verified native implementation plan. None of the native Live Activity, ActivityKit push, App Intent answer, remote APNs, or Notification Service Extension paths described there ships in `packages/native`.
 
-Use [`packages/native/PLATFORM-KNOWLEDGE.md`](../packages/native/PLATFORM-KNOWLEDGE.md) for the current Apple-platform boundary and the root `AGENTS.md` for the current question, notification, authorization, and transport behavior. Git history retains the old implementation sketch if its design exploration is needed.
+Use [`packages/native/PLATFORM-KNOWLEDGE.md`](../../../packages/native/PLATFORM-KNOWLEDGE.md) for the current Apple-platform boundary and the root `AGENTS.md` for the current question, notification, authorization, and transport behavior. Git history retains the old implementation sketch if its design exploration is needed.
 
 ## Facts retained from the research
 
@@ -10,7 +10,7 @@ Use [`packages/native/PLATFORM-KNOWLEDGE.md`](../packages/native/PLATFORM-KNOWLE
 - Background Live Activity updates require ActivityKit push-token registration and the live-activity APNs topic. Remi has not implemented that mode, and credential or provisioning compatibility has not been verified.
 - Interactive Live Activity buttons use App Intents. A future answer intent must use the same authenticated, expiring, replay-resistant answer path as the app; there is no verified connection-independent native answer path today.
 - A Notification Service Extension can alter notification content before display, but notification action titles come from registered categories and are not dynamically defined per notification.
-- The old `evaluating` / `approved` lifecycle and auto-resolve language became obsolete when Remi deferred permission judgment to the harness (#1125, [ADR 0030](decisions/0030-defer-permission-judgment-to-the-harness.md)). A future activity must be designed from the protocol and daemon states that actually ship at implementation time.
+- The old `evaluating` / `approved` lifecycle and auto-resolve language became obsolete when Remi deferred permission judgment to the harness (#1125, [ADR 0030](../../decisions/0030-defer-permission-judgment-to-the-harness.md)). A future activity must be designed from the protocol and daemon states that actually ship at implementation time.
 
 ## Required restart point
 

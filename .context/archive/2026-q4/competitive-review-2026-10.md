@@ -97,7 +97,7 @@ Claims to avoid until true: "end-to-end encrypted" (#881), "peer-to-peer", "priv
 ## Addendum 2026-11-13: multiple accounts and account switching
 
 Date: 2026-11-13.
-Method: the A02 advisor review of [ADR 0049](decisions/0049-account-switching.md) (land-branches-2026-11) listed these sources; each was read again on this date by the ADR's author, and the quotes are kept in the A01 r2 evidence (`web-sources-r2.txt`).
+Method: the A02 advisor review of [ADR 0049](../../decisions/0049-account-switching.md) (land-branches-2026-11) listed these sources; each was read again on this date by the ADR's author, and the quotes are kept in the A01 r2 evidence (`web-sources-r2.txt`).
 It corrects #1157, which said that no reviewed competitor advertises per-session account switching: several now do.
 
 | Product | What it does with several accounts | How it handles credentials | Automatic switching | Source |

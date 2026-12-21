@@ -14,7 +14,7 @@ The supported native OS minimums are newer than those versions.
 ## Scope and policy
 
 Reuse the existing direct WS transport and signed device authentication.
-[ADR 0009](decisions/0009-transport-encryption-scope.md) permits the existing
+[ADR 0009](../../decisions/0009-transport-encryption-scope.md) permits the existing
 monitor path on owner-managed networks/tunnels; this does not enable new
 link/download features whose separate acceptance requires HTTPS/WSS.
 

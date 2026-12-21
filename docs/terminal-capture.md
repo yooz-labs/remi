@@ -1,6 +1,6 @@
 # Launch-time capture of the existing agent terminal (#1620)
 
-B3b of [the #1595 plan](../.context/issue-1595-backend-plan.md) connects the
+B3b of [the #1595 plan](../.context/archive/2026-q4/issue-1595-backend-plan.md) connects the
 bounded screen model and shared reservations to the existing agent PTY.
 It adds no terminal transport, capability advertisement or pane.
 Input stays in chat and approval controls.

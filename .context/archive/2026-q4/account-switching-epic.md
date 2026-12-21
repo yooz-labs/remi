@@ -1,6 +1,6 @@
 # Account continuation epic: issue drafts
 
-Design: [ADR 0049](decisions/0049-account-switching.md), accepted as the direction by the owner on 2026-11-13.
+Design: [ADR 0049](../../decisions/0049-account-switching.md), accepted as the direction by the owner on 2026-11-13.
 Status: phases 1, 2, 3, 4 and 5A are approved and ready to file; phases 5, 5B and 6 are not filed yet (they follow phase 5A passing, and phase 6 has an unmet condition, ADR 0049 "Owner decisions").
 Drafted in card A01 of land-branches-2026-11 and revised with the A02 advisor review (F1 to F12) and the owner's answers.
 Each issue below has a title and a body for `gh issue create --title "<title>" --body-file <body>`.

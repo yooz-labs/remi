@@ -1,7 +1,7 @@
 # Shared terminal model and view accounting (#1617)
 
 This standalone B3a component implements the home quotas from the approved
-[#1595 plan](../.context/issue-1595-backend-plan.md) and ADR0046/0047 and [ADR0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md).
+[#1595 plan](../.context/archive/2026-q4/issue-1595-backend-plan.md) and ADR0046/0047 and [ADR0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md).
 The original standalone phase added no production constructor or capture observer.
 [B3b (#1620)](terminal-capture.md) now composes model reservations with launch-time
 capture; the [signed service](terminal-view-service.md) implements direct WSS handlers.

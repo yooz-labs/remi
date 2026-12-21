@@ -1,7 +1,7 @@
 # Profiles in the apps: issue drafts
 
-Design: [ADR 0051](decisions/0051-account-profiles-in-the-apps.md), proposed on 2026-11-14 for #1784; the owner answered its questions Q1 to Q11 the same day.
-The daemon side is [ADR 0049](decisions/0049-account-switching.md) and its drafts in [account-switching-epic.md](account-switching-epic.md).
+Design: [ADR 0051](../../decisions/0051-account-profiles-in-the-apps.md), proposed on 2026-11-14 for #1784; the owner answered its questions Q1 to Q11 the same day.
+The daemon side is [ADR 0049](../../decisions/0049-account-switching.md) and its drafts in [account-switching-epic.md](account-switching-epic.md).
 
 Status: this file is the record of the text applied to GitHub on 2026-11-14, plus the two drafts not yet applied.
 Applied: the amended #1749, and the additions to #1748, #1750 and #1751; Apps 1 to 4 were filed as #1788, #1789, #1790 and #1791, each with the unknown-value acceptance item for profiles that run the Claude Code harness without Claude credentials, and the same item was added to #1749 and #1750.
