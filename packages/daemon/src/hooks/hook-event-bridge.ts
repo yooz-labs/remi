@@ -43,7 +43,7 @@ import {
 } from '@remi/shared';
 import type { AgentStatus, Question, QuestionOption, UUID } from '@remi/shared';
 import type { QuestionRegistrationOutcome } from '../api/message-api.ts';
-import { isMultiChoicePermission } from '../auto-approve/multichoice.ts';
+import { isMultiChoicePermission } from '../permission-relay/multichoice.ts';
 import type { HookServerEvents } from './hook-server.ts';
 import type {
   ElicitationHookInput,

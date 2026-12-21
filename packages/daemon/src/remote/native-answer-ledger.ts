@@ -56,6 +56,8 @@ export interface NativeAnswerLedgerOptions {
     answer: string,
     commit: AnswerCommit,
   ) => Promise<AnswerOutcome>;
+  readonly maxEntries?: number;
+  readonly retainSeconds?: number;
 }
 function sameSnapshot(a: SecurePushSnapshot, b: SecurePushSnapshot): boolean {
   return (
@@ -139,13 +141,40 @@ function backgroundChoice(payload: relayV2.SecurePushPayload, answer: string): b
   return options.some((o) => o.value === answer);
 }
 
+function boundedPositiveInt(
+  name: string,
+  value: number | undefined,
+  fallback: number,
+  max: number,
+): number {
+  const resolved = value ?? fallback;
+  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
+    throw new RangeError(`${name} must be an integer between 1 and ${max}`);
+  }
+  return resolved;
+}
+
 export class NativeAnswerLedger {
   private readonly options: Readonly<NativeAnswerLedgerOptions>;
+  private readonly maxEntries: number;
+  private readonly retainSeconds: number;
   private readonly records = new Set<RecordEntry>();
   private readonly byId = new Map<string, RecordEntry>();
   private readonly byNonce = new Map<string, RecordEntry>();
   constructor(options: NativeAnswerLedgerOptions) {
     this.options = Object.freeze({ ...options });
+    this.maxEntries = boundedPositiveInt(
+      'maxEntries',
+      options.maxEntries,
+      MAX_RETAINED,
+      MAX_RETAINED,
+    );
+    this.retainSeconds = boundedPositiveInt(
+      'retainSeconds',
+      options.retainSeconds,
+      RETAIN_SECONDS,
+      RETAIN_SECONDS,
+    );
   }
 
   async answer(input: NativeAnswerMessage): Promise<AnswerResultOutcome> {
@@ -222,7 +251,7 @@ export class NativeAnswerLedger {
           )
             return refused('action-not-current');
           if (
-            this.records.size >= MAX_RETAINED ||
+            this.records.size >= this.maxEntries ||
             [...this.records].filter(
               (entry) =>
                 entry.runtime.sessionId === message.sessionId && entry.outcome === undefined,
@@ -235,7 +264,7 @@ export class NativeAnswerLedger {
             digest,
             snapshot,
             runtime,
-            retainUntil: message.expiresAt + RETAIN_SECONDS,
+            retainUntil: message.expiresAt + this.retainSeconds,
           };
           // Claim both identities synchronously, before invoking the real core.
           this.records.add(record);

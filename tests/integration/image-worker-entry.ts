@@ -103,7 +103,7 @@ if (process.argv[2] === '--internal-image-worker') {
     }
   }
   try {
-    const fixtures = path.join(repo, 'scripts/tunnel-decoder-proof');
+    const fixtures = path.join(repo, 'packages/shared/tests/fixtures/image-staging');
     const inputs = JSON.parse(fs.readFileSync(path.join(fixtures, 'inputs.json'), 'utf8')) as {
       images: Array<{
         filename: string;

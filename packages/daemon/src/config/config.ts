@@ -138,12 +138,10 @@ export interface NotificationsConfig {
    * Subagent (foreground or background) commands worth an informational
    * push when Claude ran them without asking (its own allow rules permitted
    * them), sent when the call finishes (#807, #1155,
-   * `auto-approve/subagent-alert.ts`). A call that prompts gets its prompt's
+   * `permission-relay/subagent-alert.ts`). A call that prompts gets its prompt's
    * notice or card instead, never this too.
    * Matched as substrings of the command (or the bare tool name for a
-   * non-command tool). Moved here from `[auto_approve]` in #1125; a config
-   * that still sets only `auto_approve.subagent_alert` keeps working, with a
-   * deprecation notice.
+   * non-command tool). Moved here from `[auto_approve]` in #1125.
    */
   readonly subagent_alert: readonly string[];
 }
@@ -436,20 +434,11 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
 }
 
 /**
- * A loaded config plus what a boot notice must say about settings that no
- * longer exist (#1125, ADR 0030). The notice itself is built and printed by
- * the caller (`cli/auto-approve-removal.ts`), once, at boot; loading never
- * fails because of these keys.
+ * A loaded config plus retired-setting flags that callers warn about at boot.
  */
 export interface LoadedConfig {
   readonly config: RemiConfig;
   readonly removedRequireLocalAuth: boolean;
-  /** Top-level keys present in the removed `[auto_approve]` table, sorted.
-   *  Empty when the file has no such table. */
-  readonly removedAutoApproveKeys: readonly string[];
-  /** True when `[notifications] subagent_alert` was absent and the legacy
-   *  `auto_approve.subagent_alert` list was used in its place. */
-  readonly subagentAlertFromLegacy: boolean;
 }
 
 /**
@@ -471,8 +460,6 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
     if (code === 'ENOENT') {
       return {
         config: deepMerge(DEFAULT_CONFIG, {}),
-        removedAutoApproveKeys: [],
-        subagentAlertFromLegacy: false,
         removedRequireLocalAuth: false,
       };
     }
@@ -505,14 +492,7 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
       if ('tls' in daemon) assertDaemonTlsConfig((daemon as Record<string, unknown>)['tls']);
       if ('panes' in daemon) validateDaemonPanesTable((daemon as Record<string, unknown>)['panes']);
     }
-    const merged = deepMerge(DEFAULT_CONFIG, parsed);
-    const legacy = legacyAutoApprove(parsed);
-    const config = legacy.subagentAlert
-      ? {
-          ...merged,
-          notifications: { ...merged.notifications, subagent_alert: legacy.subagentAlert },
-        }
-      : merged;
+    const config = deepMerge(DEFAULT_CONFIG, parsed);
     validateAuth(config.auth, configPath);
     validateAgy(config.agy, configPath);
     validateAwake(config.awake, configPath);
@@ -526,8 +506,6 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
         typeof parsed['daemon'] === 'object' &&
         parsed['daemon'] !== null &&
         'require_local_auth' in parsed['daemon'],
-      removedAutoApproveKeys: legacy.keys,
-      subagentAlertFromLegacy: legacy.subagentAlert !== undefined,
     };
   } catch (err) {
     throw new Error(
@@ -657,39 +635,6 @@ function validateAuth(auth: AuthConfig, configPath: string): void {
   if (enabled !== 'auto' && enabled !== true && enabled !== false) {
     throw new Error(`Invalid auth.enabled in ${configPath}: expected "auto", true or false`);
   }
-}
-
-/**
- * What survives of a removed `[auto_approve]` table (#1125). Its keys are
- * reported, never validated: a stale value of any shape must not stop the
- * daemon from starting. The one setting that moved, `subagent_alert`, is
- * honored from here only when `[notifications] subagent_alert` is unset and
- * the legacy value is a list of strings.
- */
-function legacyAutoApprove(parsed: Record<string, unknown>): {
-  keys: readonly string[];
-  subagentAlert: readonly string[] | undefined;
-} {
-  if (!('auto_approve' in parsed)) return { keys: [], subagentAlert: undefined };
-  const table = parsed['auto_approve'];
-  if (table === null || typeof table !== 'object' || Array.isArray(table)) {
-    return { keys: ['auto_approve'], subagentAlert: undefined };
-  }
-  const t = table as Record<string, unknown>;
-  const notifications = parsed['notifications'] as Record<string, unknown> | undefined;
-  const legacyAlert = t['subagent_alert'];
-  const subagentAlert =
-    (notifications === undefined || !('subagent_alert' in notifications)) &&
-    Array.isArray(legacyAlert) &&
-    legacyAlert.every((p) => typeof p === 'string')
-      ? (legacyAlert as readonly string[])
-      : undefined;
-  // A legacy subagent_alert that is still honored is not "ignored": it gets
-  // its own "move it" line in the boot notice instead.
-  const keys = Object.keys(t)
-    .filter((k) => !(k === 'subagent_alert' && subagentAlert !== undefined))
-    .sort();
-  return { keys, subagentAlert };
 }
 
 /**

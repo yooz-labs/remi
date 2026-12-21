@@ -219,7 +219,7 @@ export interface PermissionRequestHookInput extends HookCommonInput {
    * disavowed third-party reimplementation — ADR 0006 — for the same
    * conclusion; the conclusion was right, the citation wasn't.) Declared as
    * an optional passthrough field so that if a future Claude Code version
-   * adds it, the external-resolution correlation in AutoApproveGate can
+   * adds it, the external-resolution correlation in PermissionRelayGate can
    * prefer an exact id match over the tool_name+tool_input signature
    * fallback with zero further plumbing.
    */
@@ -645,7 +645,7 @@ export type HookEventName = (typeof HOOK_EVENT_NAMES)[number];
  *   - `PermissionDenied`: a classifier-denied permission fires no tool call,
  *     so nothing else can prove a still-open escalation is resolved. Wired
  *     into the SAME external-resolution funnel PreToolUse/PostToolUse use
- *     (`AutoApproveGate.cancelExternallyResolved`).
+ *     (`PermissionRelayGate.cancelExternallyResolved`).
  *
  *     It DOES carry a `tool_use_id`, unlike `PermissionRequest`, and since
  *     #1126 that id is a live disambiguator. The registered side is built
@@ -653,7 +653,7 @@ export type HookEventName = (typeof HOOK_EVENT_NAMES)[number];
  *     `tool_use_id` (see `PermissionRequestHookInput` above, read out of the
  *     binary), so the gate pairs it on arrival with the in-flight
  *     `PreToolUse` of the same agent, tool and input (`pairToolUse`,
- *     `auto-approve-gate.ts`) and records that call's id. A paired escalation
+ *     `permission-relay-gate.ts`) and records that call's id. A paired escalation
  *     is then matched by exact id (`findOpenQuestionMatching`: when BOTH
  *     sides carry one, the id alone decides); an unpaired one (two identical
  *     calls in flight) falls back to `tool_name` + `tool_input` + `agentId`.

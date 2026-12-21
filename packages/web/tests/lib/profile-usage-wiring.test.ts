@@ -66,13 +66,6 @@ test('capability, pairing, replacement, disconnect and reconnect', () => {
 });
 test('App routes observed frames, preferences and warning taps', () => {
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  const notifications = readFileSync(
-    new URL('../../src/lib/notifications.ts', import.meta.url),
-    'utf8',
-  );
-  expect(notifications).toContain('foregroundUsageMarker(notification.data)');
-  expect(notifications).toContain('localNotificationActionPerformed');
-  expect(notifications).toContain('dispatchPushDefaultTap(data');
   for (const text of [
     'usageRef.current?.hello',
     'usageRef.current?.receive',

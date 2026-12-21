@@ -200,10 +200,7 @@ describe('help formatting', () => {
     expect(text).not.toContain('Auto-Approve');
     expect(text).not.toContain('--auto-approve');
     expect(text).not.toContain('remi model');
-  });
-
-  test('remi model help says it was removed', () => {
-    expect(formatCommandHelp('model')).toContain('Removed in #1125');
+    expect(text).not.toContain('remi migrate-permissions');
   });
 
   test('a term wider than the column still has a space before its description', () => {

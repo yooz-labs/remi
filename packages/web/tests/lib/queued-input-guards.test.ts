@@ -33,7 +33,7 @@ import {
 import { PTYSession } from '../../../daemon/src/pty/pty-session.ts';
 import { MessageAPI } from '../../../daemon/src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../../daemon/src/api/question-presence-tracker.ts';
-import { AutoApproveGate } from '../../../daemon/src/auto-approve/auto-approve-gate.ts';
+import { PermissionRelayGate } from '../../../daemon/src/permission-relay/permission-relay-gate.ts';
 import { HookEventBridge } from '../../../daemon/src/hooks/hook-event-bridge.ts';
 import { HookServer } from '../../../daemon/src/hooks/hook-server.ts';
 import { SessionRegistry } from '../../../daemon/src/session/session-registry.ts';
@@ -131,7 +131,7 @@ for (const scenario of [
       },
       onStatusChange: () => {},
     });
-    const gate = new AutoApproveGate(
+    const gate = new PermissionRelayGate(
       {
         sessionRegistry: registry,
         isInSubagentContext: () => bridge.isInSubagentContext(),

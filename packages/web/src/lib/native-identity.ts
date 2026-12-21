@@ -1,4 +1,3 @@
-import { Preferences } from '@capacitor/preferences';
 import { fingerprint, fromBase64, isEncrypted, relayV2, toBase64 } from '@remi/shared';
 import type { RemiIdentity } from '@remi/shared';
 import type { Base64, Fingerprint } from '@remi/shared';
@@ -9,7 +8,7 @@ import {
   removeIdentity,
   unlockStoredIdentity,
 } from './identity-client';
-import { isIOS, isNative } from './platform';
+import { isIOS } from './platform';
 
 interface Reply {
   readonly exists: true;
@@ -256,8 +255,7 @@ export async function chooseNativeIdentity(
     (isEncrypted(legacy) && !durable.requiresAppUnlock)
   )
     throw new Error('Native persistence was not verified. Legacy storage was preserved.');
-  // Rebind native direct answers first (RemiNativeStore); cleanup only after actual durable verification.
-  if (isNative()) await Preferences.remove({ key: 'remi-native-identity' });
+  // Rebind native direct answers first (RemiNativeStore); verify persistence before cleanup.
   const stillDurable = await read(signal);
   if (
     !valid() ||

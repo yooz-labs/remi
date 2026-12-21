@@ -13,11 +13,6 @@ import { MessageAPI } from '../../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../../src/api/question-presence-tracker.ts';
 import { SubagentViewRegistry } from '../../../src/api/subagent-view-registry.ts';
 import {
-  type SubagentAlert,
-  type SubagentAlertSink,
-  SubagentAlerter,
-} from '../../../src/auto-approve/subagent-alert.ts';
-import {
   createInputHandlers,
   gateAnswerDeps,
   trackerScreenDeps,
@@ -48,6 +43,11 @@ import {
   turnFailedCollapseId,
 } from '../../../src/notifications/turn-failed.ts';
 import { parseQuestion } from '../../../src/parser/question-parser.ts';
+import {
+  type SubagentAlert,
+  type SubagentAlertSink,
+  SubagentAlerter,
+} from '../../../src/permission-relay/subagent-alert.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
@@ -3892,7 +3892,7 @@ describe('setupHookBridge', () => {
   // `PermissionRequest` with an id Claude Code does not send -- a test that
   // passes about an input shape that never occurs, which is exactly the
   // coverage claim ADR 0014 says not to make. The branch itself IS covered,
-  // generically, by `auto-approve-gate.test.ts`. Reconsider when a capture
+  // generically, by `permission-relay-gate.test.ts`. Reconsider when a capture
   // shows `PermissionRequest` carrying an id.
   // ---------------------------------------------------------------------------
   describe('#889 (Q4): PermissionDenied external resolution', () => {
@@ -3978,7 +3978,7 @@ describe('setupHookBridge', () => {
       // Review gap: dropping the `sig.agentId !== observed.agentId` check in
       // `findOpenQuestionMatching` left all 160 tests in the two files this PR
       // touches green. The shared matcher is covered in
-      // `auto-approve-gate.test.ts`, but nothing proved the `agentId:
+      // `permission-relay-gate.test.ts`, but nothing proved the `agentId:
       // input.agent_id` passthrough on THIS wiring path actually scopes -- and
       // a PermissionDenied closing another agent's still-open question is the
       // swallow class #925 was. Same tool + same tool_input on purpose, so

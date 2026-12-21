@@ -5,7 +5,7 @@
  * Claude's. This walks the neutral modules, parses each with the TypeScript
  * compiler (so comments and string literals can never match, the same scan as
  * `license-boundary.test.ts`), and fails when one imports a Claude-specific
- * module: anything under `hooks/`, `auto-approve/`, `transcript/` or
+ * module: anything under `hooks/`, `permission-relay/`, `transcript/` or
  * `cli/session-phases/`, the Claude side of the harness (`harness/index`,
  * `harness/claude`, `harness/claude-session`,
  * `harness/claude-transcript-path`), the Claude session binding
@@ -69,7 +69,7 @@ const NEUTRAL_FILES = [
 ] as const;
 
 /** Claude-specific directories, as paths relative to `src`. */
-const FORBIDDEN_DIRS = ['hooks', 'auto-approve', 'transcript', 'cli/session-phases'] as const;
+const FORBIDDEN_DIRS = ['hooks', 'permission-relay', 'transcript', 'cli/session-phases'] as const;
 /** Claude-specific files, as paths relative to `src`, without extension. */
 const FORBIDDEN_FILES = [
   'harness/index',
@@ -191,7 +191,7 @@ describe('harness boundary detector (parses real import syntax only)', () => {
   test('flags every import form that reaches a Claude-specific module', () => {
     const cases: Record<string, string> = {
       'static import of hooks': `import { x } from '../../hooks/index.ts';`,
-      'type-only import of auto-approve': `import type { T } from '../../auto-approve/index.ts';`,
+      'type-only import of permission-relay': `import type { T } from '../../permission-relay/index.ts';`,
       'import of a transcript file': `import { x } from '../../transcript/transcript-binder.ts';`,
       'export from transcript': `export * from '../../transcript/index.ts';`,
       'output processor': `import { OutputProcessor } from '../../parser/output-processor.ts';`,
@@ -200,7 +200,7 @@ describe('harness boundary detector (parses real import syntax only)', () => {
       'extensionless specifier': `import { x } from '../../parser/status-parser';`,
       'dynamic import': `const m = await import('../../hooks/hook-server.ts');`,
       'require call': `const m = require('../../transcript/index.ts');`,
-      'type-position import': `type T = import('../../auto-approve/index.ts').Foo;`,
+      'type-position import': `type T = import('../../permission-relay/index.ts').Foo;`,
       'the harness barrel': `import { Harness } from '../../harness/index.ts';`,
       ClaudeHarness: `import { ClaudeHarness } from '../../harness/claude.ts';`,
       'the Claude launch': `import { createClaudeSession } from '../../harness/claude-session.ts';`,
@@ -224,7 +224,7 @@ describe('harness boundary detector (parses real import syntax only)', () => {
     const source = [
       `// import { x } from '../../hooks/index.ts';`,
       `/* const w = require('../../transcript/index.ts'); */`,
-      `const note = "import x from '../../auto-approve/index.ts'";`,
+      `const note = "import x from '../../permission-relay/index.ts'";`,
       'const tpl = `await import("../../hooks/index.ts")`;',
       `import { a } from '@remi/shared';`,
       `import { b } from '../logger.ts';`,
@@ -463,7 +463,7 @@ describe('the Codex import allowlists, detector', () => {
       '../index.ts',
       '../../hooks/index.ts',
       '../../hooks/hook-server.ts',
-      '../../auto-approve/index.ts',
+      '../../permission-relay/index.ts',
       '../../transcript/index.ts',
       '../../cli/session-phases/hook-bridge-setup.ts',
       '../../cli/session-phases/message-api-setup.ts',
@@ -628,7 +628,7 @@ describe('the Codex importer allowlist, detector', () => {
     'mdns/index.ts',
     'adapters/index.ts',
     'transcript/index.ts',
-    'auto-approve/index.ts',
+    'permission-relay/index.ts',
     'harness/claude.ts',
     'harness/types.ts',
     'harness/index.ts',
@@ -873,7 +873,7 @@ describe('the one hooks/ module Codex may import (#1178)', () => {
 
 /**
  * Antigravity's side of the seam (Card A1): standalone adapter with ZERO `hooks/`,
- * `auto-approve/`, `transcript/`, or `parser/` imports; only `cli.ts` may import it.
+ * `permission-relay/`, `transcript/`, or `parser/` imports; only `cli.ts` may import it.
  */
 const AGY_DIR = 'harness/agy';
 const AGY_IMPORTERS = ['cli.ts'] as const;
@@ -983,7 +983,7 @@ describe('Antigravity modules and everything else stay apart (Card A1)', () => {
     }
   });
 
-  test('no module under harness/agy/ imports anything off the allowlist (and never hooks/, auto-approve/, transcript/, parser/)', () => {
+  test('no module under harness/agy/ imports anything off the allowlist (and never hooks/, permission-relay/, transcript/, parser/)', () => {
     const offences: string[] = [];
     for (const file of agyFiles()) {
       for (const target of agyViolations(file, readFileSync(file, 'utf8'))) {
@@ -992,7 +992,7 @@ describe('Antigravity modules and everything else stay apart (Card A1)', () => {
     }
     expect(offences).toEqual([]);
     expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('hooks/'))).toBe(false);
-    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('auto-approve/'))).toBe(false);
+    expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('permission-relay/'))).toBe(false);
     expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('transcript/'))).toBe(false);
     expect(AGY_MAY_IMPORT.some((e) => e.target.startsWith('parser/'))).toBe(false);
   });

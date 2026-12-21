@@ -24,7 +24,6 @@ import { createIdentity, generateId, relayV2, unlockIdentity } from '@remi/share
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { SubagentAlerter } from '../../src/auto-approve/index.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { createMessageApiForSession } from '../../src/cli/session-phases/message-api-setup.ts';
 import { childRows } from '../../src/cli/status-bar.ts';
@@ -55,6 +54,7 @@ import { SecurePushTransport } from '../../src/notifications/secure-push-transpo
 import { createTurnEventSink } from '../../src/notifications/turn-events.ts';
 import { TurnTimer } from '../../src/notifications/turn-timer.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
+import { SubagentAlerter } from '../../src/permission-relay/index.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';

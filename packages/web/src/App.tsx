@@ -51,8 +51,6 @@ import {
   trackSend,
 } from '@/lib/message-ack-tracker';
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
-import { clearNativeRoute, setNativeRoute, syncNativeIdentity } from '@/lib/native-bridge';
-import { syncNativeStatusBarTheme } from '@/lib/native-theme';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
 import { markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
@@ -150,7 +148,6 @@ import type {
   UISession,
 } from '@/types';
 import { DEFAULT_SETTINGS } from '@/types';
-import { LocalNotifications } from '@capacitor/local-notifications';
 import type { ClientSigningIdentity, NativeSigningIdentity } from '@/lib/client-signer';
 import { NativeIdentityPanel } from '@/components/settings/NativeIdentityPanel';
 import { currentNativeIdentity, inspectNativeIdentity, unlockNativeIdentity, usesNativeIdentity } from '@/lib/native-identity';
@@ -243,10 +240,6 @@ function rememberSessionDaemon(sessionId: string, url: string): void {
  */
 function forgetEvictedSessions(evictedIds: readonly string[]): void {
   if (evictedIds.length === 0) return;
-  // Mirror eviction into native storage (#591 P2) so a stale daemon URL can't
-  // misdirect a lock-screen answer for a session that no longer exists.
-  // Fire-and-forget; no-op off-native, never throws.
-  for (const id of evictedIds) void clearNativeRoute(id);
   const evicted = new Set(evictedIds);
   try {
     const stored = localStorage.getItem(LOCALSTORAGE_SESSION_DAEMONS_KEY);
@@ -436,7 +429,6 @@ function App() {
 
   useEffect(() => {
     applyTheme(settings.theme);
-    void syncNativeStatusBarTheme();
 
     const fontSizeMap = { small: '14px', medium: '16px', large: '18px' } as const;
     document.documentElement.style.setProperty(
@@ -460,7 +452,6 @@ function App() {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handleChange = () => {
       applyTheme('system');
-      void syncNativeStatusBarTheme();
     };
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
@@ -759,13 +750,6 @@ function App() {
         const conn = connectionsRef.current.find((c) => c.connectionId === connectionId);
         if (conn?.url && conn.mode === 'direct') {
           rememberSessionDaemon(sessionId, conn.url);
-          // Store only the public daemon route for the native direct-answer
-          // handler. Its signer uses the durable native identity (#1199).
-          void setNativeRoute(sessionId, {
-            wsUrl: conn.url,
-            ...(ackClaudeSessionId !== undefined && { claudeSessionId: ackClaudeSessionId }),
-          });
-          void syncNativeIdentity();
         }
 
         // If the chat the user is CURRENTLY viewing belongs to this
@@ -2135,13 +2119,6 @@ function App() {
     resumingSessionRef.current = resumingSession;
   }, [resumingSession]);
 
-  // Cleanup of the old Preferences seed is permitted only after verified
-  // inward native migration (#1199). The native signer owns its durable key;
-  // this call never writes private bytes from JavaScript.
-  useEffect(() => {
-    void syncNativeIdentity();
-  }, []);
-
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
@@ -2481,21 +2458,7 @@ function App() {
   useEffect(() => {
     /** Notify user that the push answer could not be delivered */
     const notifyFailure = () => {
-      LocalNotifications.schedule({
-        notifications: [
-          {
-            title: 'Answer not delivered',
-            body: 'Open Remi to respond to the question.',
-            id: (Date.now() % 2_000_000_000) + Math.floor(Math.random() * 1000),
-            schedule: { at: new Date() },
-          },
-        ],
-      }).catch((err) => {
-        // Last-line fallback in the suspended-app path; if scheduling
-        // itself fails (permissions revoked, plugin unavailable) the user
-        // would otherwise see no signal that the push answer was lost.
-        console.error('[App] LocalNotifications.schedule failed:', err);
-      });
+      console.warn('[App] Answer not delivered: Open Remi to respond to the question.');
     };
 
     const handlePushAnswer = async (e: Event) => {

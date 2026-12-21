@@ -23,7 +23,7 @@
  * release (`remi unstick`) of a pending question: agy still takes the next prompt as its answer.
  *
  * Nothing here imports the daemon's handlers; `cli.ts` passes in what it needs. This file must
- * not import `hooks/`, `auto-approve/` or `transcript/` (harness-boundary.test.ts).
+ * not import `hooks/`, `permission-relay/` or `transcript/` (harness-boundary.test.ts).
  */
 
 import { boundedEscape, createTranscriptContent, generateId, now } from '@remi/shared';

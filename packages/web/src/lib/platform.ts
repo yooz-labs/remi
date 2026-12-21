@@ -1,17 +1,12 @@
 /**
- * Platform detection utilities.
- *
- * Wraps Capacitor's platform API with convenient helpers.
- * All functions are safe to call on web (non-native).
+ * Platform detection utilities (browser-only).
  */
-
-import { Capacitor } from '@capacitor/core';
 
 export type Platform = 'ios' | 'android' | 'web';
 
 /** Get the current platform */
 export function getPlatform(): Platform {
-  return Capacitor.getPlatform() as Platform;
+  return 'web';
 }
 
 /** Check if running on a specific platform */
@@ -21,20 +16,20 @@ export function isPlatform(platform: Platform): boolean {
 
 /** Check if running on iOS (native app) */
 export function isIOS(): boolean {
-  return isPlatform('ios');
+  return false;
 }
 
 /** Check if running on Android (native app) */
 export function isAndroid(): boolean {
-  return isPlatform('android');
+  return false;
 }
 
 /** Check if running as a native app (iOS or Android) */
 export function isNative(): boolean {
-  return Capacitor.isNativePlatform();
+  return false;
 }
 
 /** Check if running in a web browser */
 export function isWeb(): boolean {
-  return !isNative();
+  return true;
 }

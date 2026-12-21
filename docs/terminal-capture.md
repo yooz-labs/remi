@@ -1,6 +1,6 @@
 # Launch-time capture of the existing agent terminal (#1620)
 
-B3b of [the #1595 plan](../.context/issue-1595-backend-plan.md) connects the
+B3b of [the #1595 plan](../.context/archive/2026-q4/issue-1595-backend-plan.md) connects the
 bounded screen model and shared reservations to the existing agent PTY.
 It adds no terminal transport, capability advertisement or pane.
 Input stays in chat and approval controls.
@@ -255,7 +255,8 @@ held-No scenario and all 18 named negatives. Maximum retained increment is
 951,478/1,048,576 bytes; normal No is 0.687–15.570 ms;
 the 1,250 ms injected blocking controls observe 1247.312–1258.526 ms
 and all cross the original 1,000 ms failure threshold. Actual PTY input remains zero.
-The [integration receipt](terminal-capture-integration-qualification.json)
+The integration receipt (`terminal-capture-integration-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 records source/binary hashes and per-cell observations. The previous failed
 hosted registry setup and split-banner source failure stay preserved; these
 controls do not claim to resolve unrelated Mac wrapper/reset/quiet-wait issues.

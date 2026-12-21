@@ -15,7 +15,6 @@ import {
 } from '@remi/shared';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import {
   createInputHandlers,
   gateAnswerDeps,
@@ -30,6 +29,7 @@ import type { AnswerCommit } from '../../src/harness/decision.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -140,7 +140,7 @@ const NO: QuestionOption = {
 };
 async function claude(f: Awaited<ReturnType<typeof fixture>>) {
   let qid: UUID | undefined;
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,

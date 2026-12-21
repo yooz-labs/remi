@@ -81,7 +81,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         let script = tests.appendingPathComponent("Integration/image-staging-source-fixture.ts")
         let repository = tests.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let bytes = try Data(contentsOf: repository.appendingPathComponent("scripts/tunnel-decoder-proof/\(filename)"))
+        let bytes = try Data(contentsOf: repository.appendingPathComponent("packages/shared/tests/fixtures/image-staging/\(filename)"))
         let identity = ClientIdentity()
         let process = Process()
         let own = try Self.configureProcess(process, script: script,
@@ -534,7 +534,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         let script = tests.appendingPathComponent("Integration/image-staging-source-fixture.ts")
         let repository = tests.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let bytes = try Data(contentsOf: repository.appendingPathComponent("scripts/tunnel-decoder-proof/fixture.png"))
+        let bytes = try Data(contentsOf: repository.appendingPathComponent("packages/shared/tests/fixtures/image-staging/fixture.png"))
         let identity = ClientIdentity()
         let process = Process()
         let own = try Self.configureProcess(process, script: script,
@@ -629,7 +629,7 @@ private struct PreparedImageInstallation: @unchecked Sendable {
         let script = tests.appendingPathComponent("Integration/image-staging-source-fixture.ts")
         let repository = tests.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let bytes = try Data(contentsOf: repository.appendingPathComponent("scripts/tunnel-decoder-proof/fixture.png"))
+        let bytes = try Data(contentsOf: repository.appendingPathComponent("packages/shared/tests/fixtures/image-staging/fixture.png"))
         let identity = ClientIdentity()
         let process = Process()
         let own = try Self.configureProcess(process, script: script,

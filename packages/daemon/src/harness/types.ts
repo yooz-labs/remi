@@ -10,7 +10,7 @@
  * dependency, never looked up per session.
  *
  * This file is harness-neutral: it must not import a Claude-specific module
- * (`hooks/`, `auto-approve/`, `parser/`, `transcript/`);
+ * (`hooks/`, `permission-relay/`, `parser/`, `transcript/`);
  * `tests/harness/harness-boundary.test.ts` enforces it. Every member below
  * has a production caller; members that nothing calls yet (a launch command,
  * the harness id) are added by the phase that first needs them, not before.

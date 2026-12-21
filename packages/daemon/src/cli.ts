@@ -146,22 +146,9 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from './auth/relay-chat-authority.ts';
-import {
-  type SubagentAlert,
-  SubagentAlerter,
-  alertBody,
-  alertTitle,
-} from './auto-approve/index.ts';
-import {
-  MODEL_COMMAND_REMOVED_MESSAGE,
-  bootNoticeLines,
-  legacyEnginePaths,
-  removedAutoApproveEnvVars,
-} from './cli/auto-approve-removal.ts';
 import { detectAutostartState } from './cli/autostart-state.ts';
 import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from './cli/capabilities.ts';
 import { runConfigCommand } from './cli/cmd-config.ts';
-import { runMigratePermissionsCommand } from './cli/cmd-migrate-permissions.ts';
 import { runReloadCommand } from './cli/cmd-reload.ts';
 import { runUnstickCommand } from './cli/cmd-unstick.ts';
 import { PID_FILE, PROFILE_REFUSED_EXIT_CODE, readPidFileLive } from './cli/daemon-manager.ts';
@@ -348,6 +335,12 @@ import { SecurePushTransport } from './notifications/secure-push-transport.ts';
 import { createTurnEventSink } from './notifications/turn-events.ts';
 import { createTurnFailedRoutes } from './notifications/turn-failed.ts';
 import { TurnTimer } from './notifications/turn-timer.ts';
+import {
+  type SubagentAlert,
+  SubagentAlerter,
+  alertBody,
+  alertTitle,
+} from './permission-relay/index.ts';
 import { AwakeWiring } from './power/awake-wiring.ts';
 import { runProfileCommand } from './profiles/cmd-profile.ts';
 import { PTYManager, type PTYSession } from './pty/index.ts';
@@ -454,13 +447,6 @@ if (parsedArgs.showHelp) {
   process.exit(0);
 }
 
-// 'migrate-permissions' (#1125) reads the RAW config.toml itself, so it runs
-// before the config loader (which no longer knows [auto_approve]) and works
-// even when another section of the file would fail validation.
-if (parsedArgs.subcommand === 'migrate-permissions') {
-  process.exit(runMigratePermissionsCommand(parsedArgs.subcommandArg));
-}
-
 // ---------------------------------------------------------------------------
 // Load config file (before consuming parsed args, so config provides defaults)
 // ---------------------------------------------------------------------------
@@ -472,27 +458,6 @@ try {
 } catch (err) {
   console.error(errorToString(err));
   process.exit(1);
-}
-
-// #1125 (ADR 0030): settings and flags for the removed auto-approve judgment
-// are accepted and ignored, never fatal. Say so ONCE per boot (see
-// `bootNoticeLines` for which commands print what), not on every client
-// subcommand (`remi ls`, ...). process.stderr, not console.warn: Bun colors
-// console output even when piped, and the LaunchAgent captures this stream
-// into remi-stderr.log.
-for (const line of bootNoticeLines(
-  parsedArgs.subcommand,
-  {
-    configPath: CONFIG_PATH,
-    removedConfigKeys: loadedConfig.removedAutoApproveKeys,
-    subagentAlertFromLegacy: loadedConfig.subagentAlertFromLegacy,
-    removedFlags: parsedArgs.removedFlags,
-    removedEnvVars: removedAutoApproveEnvVars(process.env),
-    ...legacyEnginePaths(),
-  },
-  process.env,
-)) {
-  process.stderr.write(`${line}\n`);
 }
 
 if (loadedConfig.removedRequireLocalAuth)
@@ -523,16 +488,6 @@ if (parsedArgs.subcommand === 'config') {
 // Handle 'reload' subcommand
 if (parsedArgs.subcommand === 'reload') {
   process.exit(runReloadCommand());
-}
-
-// 'model' subcommand (#819) was removed with the local LLM evaluator (#1125,
-// ADR 0030). Still recognized, so `remi model pull x` never reaches Claude as
-// arguments; it explains the removal and exits 2.
-if (parsedArgs.subcommand === 'model') {
-  // process.stderr, not console.error: Bun colors console.error even when
-  // piped, and a script checking this line should see plain text.
-  process.stderr.write(`${MODEL_COMMAND_REMOVED_MESSAGE}\n`);
-  process.exit(2);
 }
 
 // Handle 'unstick' subcommand (#617): SIGUSR2 -> force-release stuck daemon(s).
