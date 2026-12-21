@@ -54,7 +54,7 @@ import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storag
 import { Reservations } from '../../src/tunnel/reservations';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
-const fixtures = resolve(import.meta.dir, '../../../../scripts/tunnel-decoder-proof');
+const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
 const cleanup: Array<() => Promise<void>> = [];
 
 afterEach(async () => {

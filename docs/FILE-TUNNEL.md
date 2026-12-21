@@ -323,15 +323,14 @@ The existing development dependency `sharp` 0.33.5 passed five tiny source decod
 That candidate has no distributable or bounded-resource acceptance yet.
 Receipts and exact input hashes are retained in `/private/tmp/remi-1284-77yRf87N/tunnel-probe/`; these are local evidence, not repository dependencies.
 
-The existing seven-control source is now reproducible through
-[`scripts/tunnel-storage-proof/`](../scripts/tunnel-storage-proof/README.md).
-Its runner builds both Bun versions for the three supported targets, records source and
-executable hashes, and accepts a runtime result only when its version,
-platform, architecture and named controls match.
-Missing executions remain explicit failures; `--build-only` exits 2 with an
-incomplete receipt. This tool selects no production
-helper. Its initial tooling PR (#1343) carried build preparation;
-the historical runtime results above belong to the earlier private source.
+The standalone storage, decoder and download harnesses were retired in favor of
+`bun test packages/daemon/tests/tunnel packages/daemon/tests/terminal`.
+The [storage](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-storage-proof), [decoder](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-decoder-proof)
+and [download](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/tunnel-download-proof) sources are preserved at `c57aa1cd`.
+The historical storage runner built both Bun versions for the three supported targets, recorded source and
+executable hashes, and matched the runtime version, platform, architecture and named controls.
+Missing executions were explicit failures. The initial tooling PR (#1343) carried build preparation.
+The historical runtime results above belong to the earlier private source.
 
 On 2026-10-10, after the owner approved installing Rosetta, the checked-in
 seven-control probe built and executed successfully on all eight target/version
@@ -372,8 +371,7 @@ Continue #1170 and this proposal; do not start another tunnel plan or duplicate 
 Paths below are proposed implementation locations, not modules already present.
 Keep each change to one subsystem and about 500 net implementation lines; split it when needed.
 
-The next bounded T0a change extends the existing standalone storage candidate
-under `scripts/tunnel-storage-proof/`; it selects no production helper.
+The T0a proposal called for extending the standalone storage candidate preserved at `c57aa1cd`.
 Its admission gate is fixed before execution: preserve all seven primitive
 controls and pass hidden/credential component refusal before any native open,
 configured credential-directory containment (including custom names, sibling
@@ -461,7 +459,7 @@ failed evidence, rather than acceptance.
 Private-copy preparation landed in #1381 at `0ebbcc92`; no storage helper or
 attachment capability is selected. The next bounded T0b change reuses the
 existing private pngjs 7.0.0/jpeg-js 0.4.4 admission candidate and valid-sample
-proofs under `scripts/tunnel-decoder-proof/`, sharing the supported-target
+proofs preserved at `c57aa1cd`, sharing the supported-target
 runner with storage rather than duplicating its Docker/platform logic.
 Before execution its gate is: six compiled runs reproduce exact owned PNG/JPEG
 input and pixel hashes; reject malformed/truncated headers, excessive input,

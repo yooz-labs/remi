@@ -415,7 +415,7 @@ import UniformTypeIdentifiers
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        return try Data(contentsOf: repoRoot.appendingPathComponent("scripts/tunnel-decoder-proof/\(filename)"))
+        return try Data(contentsOf: repoRoot.appendingPathComponent("packages/shared/tests/fixtures/image-staging/\(filename)"))
     }
 
     @MainActor

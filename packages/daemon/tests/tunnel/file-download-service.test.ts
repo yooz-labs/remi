@@ -660,10 +660,7 @@ test('original grant lock contention is bounded, retires owned work and never bo
 test('actual uncertain preparation poisons admission and keeps debt until owned process death/recovery', async () => {
   const directory = fs.mkdtempSync(join(process.env['TMPDIR'] ?? '/tmp', 'remi-download-fault-'));
   const receipt = join(directory, 'receipt.json');
-  const script = resolve(
-    import.meta.dir,
-    '../../../../scripts/tunnel-download-proof/clock-acceptance.ts',
-  );
+  const script = resolve(import.meta.dir, '../helpers/file-download-cleanup-fault.ts');
   const child = Bun.spawn([process.execPath, '--no-env-file', script, '--cleanup-fault', receipt], {
     cwd: directory,
     env: {
