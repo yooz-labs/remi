@@ -186,12 +186,15 @@ export function pushCategoryFor(question: Question): string | undefined {
  * the static category exactly as before #719 — never worse.
  *
  * INVARIANT CHAIN (#719 review): this gate is the narrowest of three — the
- * signaling worker's `wantsDynCategory` check and the NSE's own option-count
- * ceiling both allow up to 6 options, a defensive upper bound so loosening
- * THIS gate (2-4 -> up to 6) needs no worker/NSE change. Keep all three in
- * sync if the ceiling itself ever moves: packages/signaling/src/index.ts
- * (`wantsDynCategory`) and packages/web/ios/App/RemiNotificationService/
- * NotificationService.swift (`buildDynamicCategory`'s `0...5` loop).
+ * signaling worker's `wantsDynCategory` check (`packages/signaling/src/index.ts`)
+ * still accepts up to 6 options, while the deleted Capacitor notification
+ * extension was replaced by the shipped native SwiftUI app
+ * (`packages/native/iPhone/PhoneNotificationCoordinator.swift`,
+ * `packages/native/PhonePushService/NotificationService.swift`, and
+ * `RemiPushServiceExtension` in `packages/native/RemiKit/Sources/RemiPush/`),
+ * which publishes verified per-notification categories from the signed capsule
+ * instead of a dynamic `opt_0..5` loop. Keep the signaling worker and daemon
+ * gate in sync if the ceiling itself ever moves.
  */
 export function selectDynOptions(question: Question): boolean {
   if (question.kind === 'plan_approval' || question.terminalOnly === true) return false;

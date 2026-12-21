@@ -54,8 +54,7 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
   Mac hub settings (`settings` scope via `remi keys grant`) follow their
   accepted ADRs.
 - **Clients:**
-  Web/Capacitor client (`packages/web`), macOS WebView wrapper
-  (`packages/macos`), and native SwiftUI Mac/iPhone apps (`packages/native`).
+  Web client (`packages/web`) and native SwiftUI Mac/iPhone apps (`packages/native`).
 
 ## Active Workstreams
 
