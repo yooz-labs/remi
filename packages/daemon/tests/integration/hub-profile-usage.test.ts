@@ -316,7 +316,16 @@ exec 3<&0
     const beforeTimeout = await ask(first, createProfileUsageRequest(), 'profile_usage_response');
     const stagedAt = row(beforeTimeout, 'default')?.refreshedAt;
     if (stagedAt === undefined) throw new Error('missing successful refresh timestamp');
-    await Bun.sleep(Math.max(0, stagedAt + 30_000 - Date.now()));
+    const snapshotPath = path.join(directory, 'profile-usage', 'snapshots', 'default.json');
+    const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) as {
+      refresh?: { nonce: string; startedAt: number; completed?: true };
+      [key: string]: unknown;
+    };
+    if (!snapshot.refresh) throw new Error('missing refresh claim in usage snapshot');
+    // Backdate only the refresh claim start to clear the 30s production cooldown
+    // without altering refreshedAt or waiting 30s of wall clock.
+    snapshot.refresh.startedAt = Date.now() - 31_000;
+    fs.writeFileSync(snapshotPath, JSON.stringify(snapshot), { mode: 0o600 });
     hold = true;
     const since = performance.now();
     const timedReply = ask(

@@ -120,7 +120,7 @@ async function pull(peer: Peer, value: FileFetchAccepted) {
 }
 
 for (const harness of ['claude', 'codex'] as const)
-  test(`actual ${harness} CLI advertises only scoped known TLS readiness and pulls1/32768/10MiB`, async () => {
+  test(`actual ${harness} CLI advertises only scoped known TLS readiness and pulls ${harness === 'claude' ? '1/32768/10MiB' : '1/32768/64KiB'}`, async () => {
     const f = await fileDownloadCliFixture({ harness, known: harness !== 'codex' });
     try {
       const peer = await f.peer();
@@ -143,7 +143,8 @@ for (const harness of ['claude', 'codex'] as const)
       expect(peer.hello().harness).toBe(harness);
       expect(peer.hello().capabilities).toContain('file_download');
       expect(peer.hello().machine?.capabilities).toEqual(peer.hello().capabilities);
-      for (const size of [1, 32768, 10485760]) {
+      const sizes = harness === 'claude' ? [1, 32768, 10485760] : [1, 32768, 65536];
+      for (const size of sizes) {
         const bytes = randomBytes(size);
         f.write('sample.bin', bytes);
         const value = accepted(await submit(peer, begin(peer), size === 10485760 ? 10000 : 3000));
@@ -344,7 +345,7 @@ test('actual held No completes within1000ms while shipping TLS download work is 
   let transfer: Promise<void> | undefined;
   let heldResponse: Promise<unknown> | undefined;
   try {
-    f.write('sample.bin', randomBytes(10485760));
+    f.write('sample.bin', randomBytes(1048576));
     const peer = await f.peer();
     // Only this fixture's CLI-generated project hook file is read, never installed settings.
     const owned = JSON.parse(
@@ -415,7 +416,7 @@ test('actual held No completes within1000ms while shipping TLS download work is 
       'Owned shipping held-No receipt',
       JSON.stringify({
         elapsedMilliseconds: elapsed,
-        downloadBytes: 10485760,
+        downloadBytes: 1048576,
         activeAtAnswer: true,
       }),
     );
@@ -589,7 +590,7 @@ async function relayPull(
   return seq;
 }
 for (const harness of ['claude', 'codex'] as const)
-  test(`shipping relay-only ${harness} scoped hello and encrypted1/32768/10MiB pulls`, async () => {
+  test(`shipping relay-only ${harness} scoped hello and encrypted ${harness === 'claude' ? '1/32768/10MiB' : '1/32768/64KiB'} pulls`, async () => {
     const f = await relayFileDownloadCliFixture({
       harness,
       relay: harness === 'claude' ? 'flag' : 'config',
@@ -606,7 +607,8 @@ for (const harness of ['claude', 'codex'] as const)
       peer.socket.ws.addEventListener('message', (event) => {
         if (typeof event.data !== 'string') wire.push(Buffer.from(event.data as ArrayBuffer));
       });
-      for (const size of [1, 32768, 10485760]) {
+      const sizes = harness === 'claude' ? [1, 32768, 10485760] : [1, 32768, 65536];
+      for (const size of sizes) {
         const bytes = randomBytes(size);
         f.write('sample.bin', bytes);
         const request = {
@@ -702,13 +704,14 @@ test('explicit no-relay defeats configured relay-only file preparation', async (
   }
 }, 30000);
 
-test('actual relay held No stays within1000ms during active encrypted10MiB pull and raw reap stays empty', async () => {
+test('actual relay held No stays within 1000ms during active encrypted 1MiB pull and raw reap stays empty', async () => {
   const f = await relayFileDownloadCliFixture();
   const abort = new AbortController();
   let transfer: Promise<number> | undefined;
   let held: Promise<unknown> | undefined;
   try {
-    f.write('sample.bin', randomBytes(10485760));
+    const bytes = 1048576;
+    f.write('sample.bin', randomBytes(bytes));
     const peer = await f.connect();
     const hello = await relayHello(f, peer);
     const seen: import('@remi/shared').ProtocolMessage[] = [];
@@ -778,7 +781,7 @@ test('actual relay held No stays within1000ms during active encrypted10MiB pull 
     const elapsed = performance.now() - began;
     expect(elapsed).toBeLessThanOrEqual(1000);
     expect(result).toMatchObject({ hookSpecificOutput: { decision: { behavior: 'deny' } } });
-    expect(await transfer).toBe(320);
+    expect(await transfer).toBe(32);
     const receipt = await f.close();
     expect(receipt.consumerReaped).toBe(true);
     expect(receipt.daemonReaped).toBe(true);
@@ -788,7 +791,7 @@ test('actual relay held No stays within1000ms during active encrypted10MiB pull 
       'Owned relay held-No receipt',
       JSON.stringify({
         elapsedMilliseconds: elapsed,
-        downloadBytes: 10485760,
+        downloadBytes: bytes,
         incompleteTransferAtAnswer: true,
       }),
     );

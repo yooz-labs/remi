@@ -5,6 +5,7 @@ import {
   encodeRelayChatAuthority,
 } from '../../src/auth/relay-chat-authority.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
+import { BrowserLinkService } from '../../src/tunnel/browser-link-service.ts';
 import {
   type BrowserFixture,
   browserFixture,
@@ -22,6 +23,17 @@ afterEach(async () => {
 
 test('actual C1 executable offers to the selected signed TLS receiver, with replacement and release', async () => {
   const f = await fixture();
+  expect(Reflect.get(f.service, 'offerWindowMs')).toBe(60_000);
+  const host = {
+    identityStore: f.trust,
+    sessions: f.registry,
+    bindings: f.bindings,
+    directAdapter: () => f.adapter,
+    producerContextFor: () => null,
+  };
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 60_001]) {
+    expect(() => new BrowserLinkService({ ...host, offerWindowMs: bad })).toThrow(RangeError);
+  }
   const a = await f.client();
   const b = await f.client({ freshKey: true });
   expect(f.service.isAvailable(a.id)).toBe(true);
@@ -324,8 +336,9 @@ test('controlled scalar boundary: actual admitted pair reaches max without wrapp
   expect(f.service.offer(f.context(), 'https://example.invalid/no-wrap')).toBe(false);
 }, 15000);
 
-test('rolling clock: ten offers, no recipient/rate reset, actual60s expiry and zero host fetch', async () => {
-  const f = await fixture();
+test('rolling clock: ten offers, no recipient/rate reset, actual 2.5s expiry and zero host fetch', async () => {
+  const f = await browserFixture({ offerWindowMs: 2500 });
+  fixtures.push(f);
   const a = await f.client();
   await a.submit(a.request(1));
   let fetched = 0;
@@ -339,8 +352,10 @@ test('rolling clock: ten offers, no recipient/rate reset, actual60s expiry and z
   });
   try {
     const url = `http://127.0.0.1:${endpoint.port}/owned?no=fetch`;
+    f.service.offer(f.context(), url);
     const began = performance.now();
-    for (let i = 0; i < 10; i++) {
+    await Bun.sleep(5);
+    for (let i = 1; i < 10; i++) {
       f.service.offer(f.context(), url);
       await Bun.sleep(5);
     }
@@ -349,13 +364,13 @@ test('rolling clock: ten offers, no recipient/rate reset, actual60s expiry and z
     await a.submit(a.request(3));
     expect(f.service.offer(f.context(), url)).toBe(false);
     expect(f.service.offer(f.context(), 'file:///owned')).toBe(false);
-    await Bun.sleep(Math.max(0, 60030 - (performance.now() - began)));
+    await Bun.sleep(Math.max(0, 2750 - (performance.now() - began)));
     expect(f.service.offer(f.context(), url)).toBe(true);
     expect(fetched).toBe(0);
   } finally {
     endpoint.stop(true);
   }
-}, 65000);
+}, 15000);
 
 for (const retirement of ['enrollment', 'grant'] as const)
   test(`relay receiver retains original ${retirement}, never revives after remove/regrant`, async () => {

@@ -53,6 +53,8 @@ export interface ImageStagingServiceHost {
   readonly sessionRegistry: SessionRegistry;
   readonly bindingStore: SessionBindingStore;
   readonly directAdapter: () => WebSocketAdapter | undefined;
+  readonly idleLifetimeMs?: number;
+  readonly maintainIntervalMs?: number;
 }
 
 class StagingFault extends Error {
@@ -98,7 +100,20 @@ type Transfer = {
 
 const partialLifetime = 5 * 60 * 1000;
 const idleLifetime = 30 * 1000;
+const defaultMaintainInterval = 1000;
 const stagedLifetime = 24 * 60 * 60 * 1000;
+const boundedPositiveInt = (
+  name: string,
+  value: number | undefined,
+  fallback: number,
+  max: number,
+): number => {
+  const resolved = value ?? fallback;
+  if (!Number.isSafeInteger(resolved) || resolved < 1 || resolved > max) {
+    throw new RangeError(`${name} must be an integer between 1 and ${max}`);
+  }
+  return resolved;
+};
 const fault = (code: ImageStagingRefusalCode): never => {
   throw new StagingFault(code);
 };
@@ -125,6 +140,8 @@ export class ImageStagingService {
   private readonly store: Reservations;
   private readonly scratch: DirectoryRoot;
   private readonly metadata: DirectoryRoot;
+  private readonly idleLifetimeMs: number;
+  private readonly maintainIntervalMs: number;
 
   private constructor(
     private readonly host: ImageStagingServiceHost,
@@ -135,10 +152,30 @@ export class ImageStagingService {
     this.scratch = storage.scratch;
     this.metadata = storage.metadata;
     this.hub = storage.hub;
+    this.idleLifetimeMs = boundedPositiveInt(
+      'idleLifetimeMs',
+      host.idleLifetimeMs,
+      idleLifetime,
+      idleLifetime,
+    );
+    this.maintainIntervalMs = boundedPositiveInt(
+      'maintainIntervalMs',
+      host.maintainIntervalMs,
+      defaultMaintainInterval,
+      defaultMaintainInterval,
+    );
     this.decoder = createImageDecoder(workerCwd);
   }
 
   static async open(host: ImageStagingServiceHost): Promise<ImageStagingService> {
+    // Validate optional timing overrides before opening managed storage.
+    boundedPositiveInt('idleLifetimeMs', host.idleLifetimeMs, idleLifetime, idleLifetime);
+    boundedPositiveInt(
+      'maintainIntervalMs',
+      host.maintainIntervalMs,
+      defaultMaintainInterval,
+      defaultMaintainInterval,
+    );
     const storage = await openManagedTunnelStorage(host.home);
     let worker: string | undefined;
     try {
@@ -148,7 +185,7 @@ export class ImageStagingService {
       storage.recover();
       service.timer = setInterval(() => {
         void service.maintain().catch(() => {});
-      }, 1000);
+      }, service.maintainIntervalMs);
       return service;
     } catch (error) {
       storage.close();
@@ -564,8 +601,8 @@ export class ImageStagingService {
           sequence: 0,
           expiresAt: new Date(Date.now() + partialLifetime).toISOString(),
           totalUntil: now + partialLifetime,
-          idleUntil: now + idleLifetime,
-          idleWallUntil: Date.now() + idleLifetime,
+          idleUntil: now + this.idleLifetimeMs,
+          idleWallUntil: Date.now() + this.idleLifetimeMs,
           artifact: undefined,
           abort: new AbortController(),
           work: undefined,
@@ -617,8 +654,8 @@ export class ImageStagingService {
           current.writer.write(bytes);
           current.received += bytes.length;
           current.sequence++;
-          current.idleUntil = performance.now() + idleLifetime;
-          current.idleWallUntil = Date.now() + idleLifetime;
+          current.idleUntil = performance.now() + this.idleLifetimeMs;
+          current.idleWallUntil = Date.now() + this.idleLifetimeMs;
         });
         this.publish(
           current,
