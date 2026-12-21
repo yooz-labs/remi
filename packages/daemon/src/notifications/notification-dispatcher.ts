@@ -172,29 +172,23 @@ export function pushCategoryFor(question: Question): string | undefined {
 }
 
 /**
- * Whether a question qualifies for the NSE's per-notification dynamic
- * category (#719): a single-question prompt (never a multi-sub-question or
- * multi-select AskUserQuestion form, which stays app-routed via its summary,
- * #1127, and never a plan approval) with 2-4 options, each carrying a REAL
- * label (not just a fallback value — the entire point of the dynamic
- * category is showing the true option text).
+ * Whether a question qualifies for the legacy `/push` `dynOptions` hint (#719):
+ * a single-question prompt (never a multi-sub-question or multi-select
+ * AskUserQuestion form, which stays app-routed via its summary, #1127, and
+ * never a plan approval) with 2-4 options, each carrying a non-empty label.
  *
- * This is an ADDITIVE hint alongside `selectPushCategory`'s STATIC category,
- * which is always sent unconditionally as the fallback. A client without the
- * Notification Service Extension (or one where the NSE fails, races, or is
- * simply not yet installed) ignores `dynOptions` entirely and falls back to
- * the static category exactly as before #719 — never worse.
- *
- * INVARIANT CHAIN (#719 review): this gate is the narrowest of three — the
- * signaling worker's `wantsDynCategory` check (`packages/signaling/src/index.ts`)
- * still accepts up to 6 options, while the deleted Capacitor notification
- * extension was replaced by the shipped native SwiftUI app
- * (`packages/native/iPhone/PhoneNotificationCoordinator.swift`,
- * `packages/native/PhonePushService/NotificationService.swift`, and
- * `RemiPushServiceExtension` in `packages/native/RemiKit/Sources/RemiPush/`),
- * which publishes verified per-notification categories from the signed capsule
- * instead of a dynamic `opt_0..5` loop. Keep the signaling worker and daemon
- * gate in sync if the ceiling itself ever moves.
+ * The two push paths use separate metadata:
+ * - Legacy `/push`: sends `dynOptions` alongside `category`; the signaling
+ *   worker's `wantsDynCategory` check (`packages/signaling/src/index.ts`)
+ *   forwards the hint for 2-6 options (a looser ceiling than this 2-4 gate).
+ *   Keep the signaling worker and daemon gate in sync if the ceiling moves.
+ * - Native signed-capsule push (`remiPush`): does not use `dynOptions`.
+ *   `RemiPushServiceExtension`
+ *   (`packages/native/RemiKit/Sources/RemiPush/RemiPushServiceExtension.swift`)
+ *   publishes a verified per-notification category only after opening and
+ *   rechecking the signed capsule, and falls back to a category-free alert
+ *   ("Open Remi to view this notification.") when the carrier is missing or
+ *   verification fails.
  */
 export function selectDynOptions(question: Question): boolean {
   if (question.kind === 'plan_approval' || question.terminalOnly === true) return false;
