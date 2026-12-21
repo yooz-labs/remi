@@ -57,8 +57,11 @@ function writeJsonAtomic(path, data) {
   } catch (err) {
     try {
       unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup failure
+    } catch (cleanupErr) {
+      if (cleanupErr?.code !== 'ENOENT') {
+        const message = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        console.error(`sync-app-version: failed to remove temp file "${tmpPath}": ${message}`);
+      }
     }
     throw err;
   }

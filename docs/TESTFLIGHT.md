@@ -58,8 +58,9 @@ the Xcode project.
   ```bash
   REMI_BUILD_NUMBER=$(date +%y%m%d%H%M) ./scripts/testflight-ios.sh --upload
   ```
-- `bun run app:version` validates and updates `config/app-release.json` (read by
-  `scripts/testflight-ios.sh` and
+- `bun run app:version` validates and prints `config/app-release.json` without
+  modifying it, whereas `bun run app:version --bump-build` increments and writes
+  the next build number (read by `scripts/testflight-ios.sh` and
   `packages/native/scripts/testflight-native-macos.sh`). The legacy Capacitor iOS
   project (`packages/web/ios/`) has been retired in favor of `packages/native`.
 
