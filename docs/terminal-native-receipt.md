@@ -78,7 +78,8 @@ The initial grouped assertion failure did not identify its failing bit. The
 separate native TLS counterexample establishes why plaintext zero cannot prove
 disposal, not the exact cause of that earlier grouped failure.
 
-The [compact qualification receipt](terminal-native-receipt-qualification.json)
+The compact qualification receipt (`terminal-native-receipt-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 records exact source/binary hashes, per-cell values and causal negatives.
 The single fix-only R2 completed without Critical or Important findings. Parent
 integration and final-head hosted gates remain required before adoption.

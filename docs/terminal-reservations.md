@@ -147,8 +147,11 @@ in the same review round.
 
 The version-2 4 MiB/eight-model policy adds five actual migration groups, including
 live legacy charges, a reaped legacy process, the empty transition, old-writer
-refusal and unknown-policy refusal. The [service progress receipt](terminal-view-service-progress.json)
+refusal and unknown-policy refusal. The service progress receipt
+(`terminal-view-service-progress.json`, preserved in git history at commit `c57aa1cd`)
 records all 30 reservation and five migration groups passing on all six compiled
-cells under version 2. The [expanded receipt](terminal-view-service-expanded-qualification.json) also records
+cells under version 2. The expanded receipt
+(`terminal-view-service-expanded-qualification.json`, preserved in git history at
+commit `c57aa1cd`) also records
 passing current held-No and causal controls. Final-head hosted checks still gate
 merge; the version-1 receipts above remain historical.
