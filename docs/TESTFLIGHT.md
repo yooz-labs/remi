@@ -52,14 +52,16 @@ the Xcode project.
 - Build number: **bump before every upload** (App Store Connect rejects a
   duplicate build for the same marketing version):
   ```bash
-  bun run app:version --bump-build   # buildNumber++ in config + stamp; commit it
+  bun run app:version --bump-build   # buildNumber++ in config; commit it
   ```
   Or for a one-off unique build without touching config:
   ```bash
   REMI_BUILD_NUMBER=$(date +%y%m%d%H%M) ./scripts/testflight-ios.sh --upload
   ```
-- `bun run app:version` updates the release configuration used by the repository's
-  release tooling. The native archive receives the resolved values explicitly.
+- `bun run app:version` validates and updates `config/app-release.json` (read by
+  `scripts/testflight-ios.sh` and
+  `packages/native/scripts/testflight-native-macos.sh`). The legacy Capacitor iOS
+  project (`packages/web/ios/`) has been retired in favor of `packages/native`.
 
 ## App Store Connect API key (for `--upload`)
 

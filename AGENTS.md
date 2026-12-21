@@ -70,9 +70,9 @@ bun run dev          # web dev server
 REMI_HOME=/tmp/remi-dev bun run daemon   # daemon from source; state under REMI_HOME, not ~/.remi
 bun test             # tests (NO MOCKS); a bunfig preload unsets REMI_HOME for them
 
-# Mobile
-bun run build && npx cap sync ios && npx cap open ios
-bun run build && npx cap sync android && npx cap open android
+# Native apps (Mac and iPhone)
+# The legacy Capacitor iOS shell (packages/web/ios/) is retired in favor of packages/native.
+open packages/native/Remi.xcodeproj
 ```
 
 ## Architecture

@@ -8,13 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview",
-    "cap:init": "cap init Remi live.yooz.remi --web-dir dist",
-    "cap:add:ios": "cap add ios",
-    "cap:add:android": "cap add android",
-    "cap:sync": "cap sync",
-    "cap:open:ios": "cap open ios",
-    "cap:open:android": "cap open android"
+    "preview": "vite preview"
   },
   "dependencies": {
     "@assistant-ui/react": "^0.11.53",
