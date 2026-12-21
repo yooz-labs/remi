@@ -32,7 +32,6 @@ The rules currently select both relay outputs together.
 
 The lint extensions are `.json`, `.jsonc`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
 Native Swift and Xcode acceptance runs through the local gates in [the native instructions](../packages/native/AGENTS.md).
-The standalone macOS shell uses `macos-app.yml`, which runs only on `workflow_dispatch`.
 
 ## Workflow validation and release behavior
 
