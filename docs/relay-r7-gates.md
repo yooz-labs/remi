@@ -71,7 +71,7 @@ The existing R3 production half-open, confirmation and offer clock probes remain
 ## Local landing, default-on and owner gates
 
 The channel can land opt-in with the relay default still off.
-That is separate from closing R7 or enabling it by default: [plan section6](../.context/relay-rebuild-plan-2026-10.md#6-decision-gates) requires CI real-DO evidence, an unreaped session over an hour, replay/displacement/stranger refusal, ciphertext exclusion, real iPhone pairing and real-device NSE push decryption.
+That is separate from closing R7 or enabling it by default: [plan section6](../.context/archive/2026-q4/relay-rebuild-plan-2026-10.md#6-decision-gates-set-before-looking-at-results) requires CI real-DO evidence, an unreaped session over an hour, replay/displacement/stranger refusal, ciphertext exclusion, real iPhone pairing and real-device NSE push decryption.
 Push privacy may ship separately from the channel when entitlement/TestFlight work slips (gate4).
 [The roadmap](../.context/plan.md) additionally lists signed-device and deployed-Worker acceptance for R7 closure.
 

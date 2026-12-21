@@ -10,7 +10,7 @@ The parts you need most:
 - "Question Detection and Notifications": what a card means and how it is answered.
 - "Transport Options": how clients reach a machine today.
 
-The roadmap is [`.context/plan.md`](../../.context/plan.md); the native scope is [`.context/native-apps-plan-2026-10.md`](../../.context/native-apps-plan-2026-10.md); the epic is #1239.
+The roadmap is [`.context/plan.md`](../../.context/plan.md); the native scope is [`.context/archive/2026-q4/native-apps-plan-2026-10.md`](../../.context/archive/2026-q4/native-apps-plan-2026-10.md); the epic is #1239.
 
 ## Layout and ownership
 
