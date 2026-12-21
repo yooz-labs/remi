@@ -99,7 +99,7 @@ Claude Code is the default harness and Codex the second (status, command approva
 `Harness` (`types.ts`) is what the daemon asks of the CLI it wraps; `ClaudeHarness` (`claude.ts`) and `CodexHarness` (`codex/codex.ts`) implement it, and `ClaudeHarness.createSession` builds a session through `createClaudeSession` (`claude-session.ts`), which holds what `createNewSession` used to do inline: the question tracker, the PTY output parser, the pre-spawn session binding, the hook bridge and the unstarted PTY.
 `createNewSession` in `cli.ts` is the neutral shell around it (message API, the session's APNS dispatcher registered in `sessionNotifiers` before `createSession`, `registerSession`, the `starting` status, `start()`, the child pid), and the daemon reaches each session through `harnessSessions` (`HarnessSession`: `pty`, `decisions`, `start()`, `dispose()`, an optional `acceptsTypedChat`, false for Codex, which makes the chat handler refuse typed chat with `PROMPT_WAITING`, and an optional `chat` (`HarnessChat.readHistory`), set by Codex, which answers `transcript_load_request` from the app-server through the transcript handler's `chatFor`; `decisions` is a `DecisionChannel`: the permission gate's handle and the screen reads for Claude, `CodexDecisions` for Codex).
 The harness reads `hookServer`, `PORT`, the websocket port and `[prompts]` through getters, where the original read the global, because they change while the daemon runs or are known only after the harness is built.
-`tests/harness/harness-boundary.test.ts` keeps `harness/types.ts`, `harness/decision.ts`, `cli/current-session.ts`, `cli/session-phases/pty-session-setup.ts` (the PTY spawn, which takes its command, environment and output sink as parameters), `cli/handlers/`, `api/` and `session/` from importing `hooks/`, `auto-approve/`, `transcript/`, `cli/session-phases/`, `cli/claude-binding` or the Claude screen parsers, apart from two documented handler imports (chat-seam debt; #1274 removed `session-events.ts`'s); fix the import rather than adding to that list.
+`tests/harness/harness-boundary.test.ts` keeps `harness/types.ts`, `harness/decision.ts`, `cli/current-session.ts`, `cli/session-phases/pty-session-setup.ts` (the PTY spawn, which takes its command, environment and output sink as parameters), `cli/handlers/`, `api/` and `session/` from importing `hooks/`, `permission-relay/`, `transcript/`, `cli/session-phases/`, `cli/claude-binding` or the Claude screen parsers, apart from two documented handler imports (chat-seam debt; #1274 removed `session-events.ts`'s); fix the import rather than adding to that list.
 A second rule lets only `cli.ts` and `harness/` import `harness/index`, `harness/claude` or `harness/claude-session` at runtime, which keeps the launch path from becoming an import cycle.
 A third is an allowlist for `harness/codex/` (`CODEX_MAY_IMPORT` in the test): its own files, `node:*`, `@remi/shared`, `harness/types`, `harness/decision`, `cli/session-phases/pty-session-setup.ts` (and no other session phase) and, under `session/`, the session store, binding store, registry, live-sessions registry file, `legacy-writers` and `shell-quote`, plus `api/message-api` (the chat history's bullet structuring) and `notifications/turn-events` (as a type only, which a test pins); and only `cli.ts` may import `harness/codex/`, which is why `harness/index.ts` does not re-export it.
 `remi codex` is the Codex adapter (epic #1175, ADR 0033): it launches Codex, finds the session's thread on the shared app-server, reports its status, shows the thread's command approvals as phone cards (see `docs/agent-reference/harnesses-and-codex.md`, "Codex approvals"), pushes how each turn ended and serves the thread's chat (see `docs/agent-reference/harnesses-and-codex.md`, "Codex turn events and chat"), and typed chat from a client is refused (`PROMPT_WAITING`) (`.context/codex-epic-plan-2026-10.md`).
@@ -184,7 +184,7 @@ Standing invariants, each with its evidence in the reference file:
 
 - **remi relays permissions; Claude Code decides** (#1125, ADR 0030).
   There is no auto-approve evaluator or rule layer, and remi never answers a permission without a human choice.
-  `AutoApproveGate` is a historical name for the relay.
+  `PermissionRelayGate` owns every `PermissionRequest` hook response.
 - **A binary prompt is answered through its held hook while Claude's own dialog stays visible** (#1126, ADR 0031).
   The first answer wins; an answer maps the option's meaning to the hook response, never a position on Claude's screen; an empty response never decides anything.
   AskUserQuestion and ExitPlanMode are held the same way with a structured `updatedInput` (#1127).
@@ -203,10 +203,10 @@ Read [docs/agent-reference/questions-and-notifications.md](docs/agent-reference/
 ### No local model
 
 remi runs no local model any more (#1125): no Yooz engine or `llama-server`,
-no first-run model download, and no reserved model port. The old model
-command prints a one-line removal notice and exits 2. The old engine install under
-`~/.remi/engine` is left on disk; the boot notice says it can be deleted by
-hand.
+no first-run model download, and no reserved model port. The v0.7.16 removal
+notices (`remi model`, `remi migrate-permissions`, and the `~/.remi/engine`
+boot notice) have been retired. Any old engine install under `~/.remi/engine`
+is left on disk and can be deleted by hand.
 
 ### PTY-fallback question patterns
 

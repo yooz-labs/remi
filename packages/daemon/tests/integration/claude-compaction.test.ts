@@ -26,12 +26,12 @@ import {
 import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
-import { SubagentAlerter } from '../../src/auto-approve/index.ts';
 import { createCompactEventHandlers } from '../../src/cli/handlers/compact-events.ts';
 import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
 import { createClaudeSession } from '../../src/harness/claude-session.ts';
 import type { HarnessSession, RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { ForeignSessionEscalator, HookServer } from '../../src/hooks/index.ts';
+import { SubagentAlerter } from '../../src/permission-relay/index.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry.ts';

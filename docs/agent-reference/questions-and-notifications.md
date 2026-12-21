@@ -14,8 +14,7 @@ The old flow diagram (from before the held-hook relay, #1125/#1126) is archived 
 **remi relays permissions; Claude Code decides them** (#1125,
 [ADR 0030](../../.context/decisions/0030-defer-permission-judgment-to-the-harness.md)).
 There is no auto-approve evaluator and no rule layer: remi never answers a
-permission without a human choice. `AutoApproveGate` (a historical name; it is
-the relay) owns every `PermissionRequest` hook response.
+permission without a human choice. `PermissionRelayGate` owns every `PermissionRequest` hook response.
 
 **A binary prompt is answered through its held hook while Claude's own dialog
 stays visible** (#1126, [ADR 0031](../../.context/decisions/0031-held-hook-answers-with-native-dialog-visible.md)).
@@ -398,7 +397,7 @@ its hook is held (verified live), so the gate takes a required
   (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
 
 **`subagent_alert` covers what never prompts** (#807, #1155;
-`auto-approve/subagent-alert.ts`, patterns in `[notifications]
+`permission-relay/subagent-alert.ts`, patterns in `[notifications]
 subagent_alert`). It is for any subagent, foreground or background (any
 `agent_id`-tagged call), never the main agent. Because a call the allow rules
 permit fires no
@@ -416,21 +415,10 @@ its end. Before #1155 it was fed from the subagent `PermissionRequest`
 passthrough, the one event the allowlisted case never fires.
 
 **Old auto-approve settings.** An old `config.toml` with an `[auto_approve]`
-table still loads; the daemon warns once at boot (daemon, `remi serve`,
-`remi config`; not again in a hub-spawned session daemon, and `remi start`
-reports only removed flags) naming the ignored keys, and `--auto-approve*`
-flags are accepted and ignored so old LaunchAgent plists keep starting.
-`auto_approve.subagent_alert` is honored as a deprecated fallback when
-`[notifications] subagent_alert` is unset, and gets its own "move it" line
-instead of being listed as ignored. `remi migrate-permissions` prints the old
-`allow`/`deny` lists as a Claude Code `permissions` block for the user to
-paste into `~/.claude/settings.json`; it never writes a file. It never emits a
-rule broader than the old entry (a bare `Bash` allow, which remi never
-applied, is not carried over), and deny entries change meaning: remi matched
-them as substrings anywhere in a command, Claude Code matches from the start
-of each subcommand, so a migrated deny is narrower and mid-command patterns
-(`push --force`) are not carried over. Everything not carried over is listed
-on stderr with its reason.
+table still loads without failing; the table is unrecognized and ignored by the
+TOML merge, and `REMI_AUTO_APPROVE*` environment variables are ignored. The
+v0.7.16 CLI upgrade notices (`remi migrate-permissions`, `remi model`, and
+ignored `--auto-approve*` flags) have been retired.
 
 **Notification channels (APNS push, plus iPhone local question notifications):**
 

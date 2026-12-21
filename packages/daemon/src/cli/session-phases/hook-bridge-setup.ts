@@ -16,8 +16,7 @@
  *      — NOT /compact, which keeps the same session id) as a single atomic
  *      `session_rotated` event.
  *
- * A third concern, the **permission gate** (`AutoApproveGate`, a historical
- * name), used to be inlined here (#453 phase 1). The bridge does the session
+ * A third concern, the **permission gate** (`PermissionRelayGate`), used to be inlined here (#453 phase 1). The bridge does the session
  * filtering, then routes PermissionRequest to the gate, which since #1125
  * (ADR 0030) decides nothing on its own: since #1126 (ADR 0031) it holds a
  * binary prompt's hook for the phone's answer while Claude's dialog is on
@@ -90,12 +89,6 @@ import type { AgentStatus, ProtocolMessage, Question, ResolvedBy, UUID } from '@
 import type { MessageAPI, QuestionRegistrationOutcome } from '../../api/message-api.ts';
 import type { QuestionPresenceTracker } from '../../api/question-presence-tracker.ts';
 import type { SubagentViewRegistry } from '../../api/subagent-view-registry.ts';
-import { AutoApproveGate, subagentCall } from '../../auto-approve/index.ts';
-import type {
-  SubagentAlert,
-  SubagentAlertSink,
-  TerminalReleaseCause,
-} from '../../auto-approve/index.ts';
 import type { AnswerValidity } from '../../harness/decision.ts';
 import { HookEventBridge } from '../../hooks/index.ts';
 import type {
@@ -106,6 +99,12 @@ import type {
   StopFailureHookInput,
 } from '../../hooks/index.ts';
 import type { TerminalNoticeReason } from '../../notifications/notification-dispatcher.ts';
+import { PermissionRelayGate, subagentCall } from '../../permission-relay/index.ts';
+import type {
+  SubagentAlert,
+  SubagentAlertSink,
+  TerminalReleaseCause,
+} from '../../permission-relay/index.ts';
 import type {
   SessionBindingStore,
   SessionRegistry,
@@ -213,13 +212,13 @@ export interface HookBridgeDeps {
   subagentAlerts?: SubagentAlertSink;
   /**
    * Hold duration in ms or the per-tool selector used in production (#1837);
-   * see `AutoApproveGateDeps.holdMs`.
+   * see `PermissionRelayGateDeps.holdMs`.
    */
   holdMs: number | ((toolName: string) => number);
   /** Short post-handback terminal-prompt window. */
   terminalPromptMs: number;
   /** The registered PermissionRequest hook timeout, in ms (#1126). See
-   *  `AutoApproveGateDeps.hookTimeoutMs`. Required, so no session silently
+   *  `PermissionRelayGateDeps.hookTimeoutMs`. Required, so no session silently
    *  treats Claude's own timeout as a terminal No. */
   hookTimeoutMs: number;
   /**
@@ -293,7 +292,7 @@ export interface HookBridgeArgs {
   tracker: QuestionPresenceTracker;
   /** Whether this session has a local terminal (wrapper mode, #1126): it
    *  decides whether a subagent prompt is passed to that terminal or held
-   *  for the phone. See `AutoApproveGateDeps.hasLocalTerminal`. */
+   *  for the phone. See `PermissionRelayGateDeps.hasLocalTerminal`. */
   hasLocalTerminal: boolean;
 }
 
@@ -312,26 +311,26 @@ export interface SessionGateHandle {
    *  `retireQuestion`. */
   retireQuestion: (questionId: UUID) => void;
   /** Apply a phone answer to a held prompt (#1126). Forwards to
-   *  `AutoApproveGate.answerHeld`; see `HeldAnswerOutcome`. Typed as the gate's
+   *  `PermissionRelayGate.answerHeld`; see `HeldAnswerOutcome`. Typed as the gate's
    *  own method and never re-declared here: TypeScript accepts a function with
    *  fewer parameters wherever one with more is expected, so a hand-written
    *  signature once dropped the final authority `commit` and the answer ran
    *  without the subscription lock (#1201). Forward with `(...args)`. */
-  answerHeld: AutoApproveGate['answerHeld'];
+  answerHeld: PermissionRelayGate['answerHeld'];
   /** Is a main-agent prompt's hook held, with its dialog on screen (#1126)?
-   *  Forwards to `AutoApproveGate.hasMainHold`. */
+   *  Forwards to `PermissionRelayGate.hasMainHold`. */
   hasMainHold: () => boolean;
   /** Is a hook-backed dialog this gate knows about (or may be) on screen:
    *  a live main hold, or a prompt handed to the terminal less than
    *  `[prompts] hold_seconds` ago (#1837)? Forwards to
-   *  `AutoApproveGate.hasOpenHookPrompt`; read by `promptUpDeps` (#1155). */
+   *  `PermissionRelayGate.hasOpenHookPrompt`; read by `promptUpDeps` (#1155). */
   hasOpenHookPrompt: () => boolean;
   /** A bare Escape reached the terminal through remi (#1155): resolve the
    *  main agent's prompts waiting in the terminal. Forwards to
-   *  `AutoApproveGate.noteTerminalEscape`. */
+   *  `PermissionRelayGate.noteTerminalEscape`. */
   noteTerminalEscape: () => void;
   /** Is `questionId`'s hook held for the phone (#1126)? Forwards to
-   *  `AutoApproveGate.isHeld`; read by the tracker's live-question check
+   *  `PermissionRelayGate.isHeld`; read by the tracker's live-question check
    *  (`hasLiveQuestionOnScreen`). */
   isHeld: (questionId: UUID) => boolean;
   /** Force-release escape (#617 `remi unstick`): resolve and dismiss every
@@ -485,7 +484,7 @@ export function setupHookBridge(
    * confirm the target is really registered.
    *
    * Note the rule is the OPPOSITE of `cancelExternallyResolved`-before-
-   * register (`auto-approve-gate.ts`), which resolves the earlier entry so the
+   * register (`permission-relay-gate.ts`), which resolves the earlier entry so the
    * newer one wins. There, a re-requested permission genuinely re-renders, so
    * newest is the live prompt. Here a re-fired `Elicitation` is the SAME MCP
    * dialog, and the newer card is the one that does not exist; keeping the
@@ -630,7 +629,7 @@ export function setupHookBridge(
   // escalation and external-resolution cleanup. Constructed after the bridge +
   // handlers so it can wrap the two outward couplings (isInSubagentContext,
   // handlePermissionRequest) as injected callbacks.
-  const autoApproveGate = new AutoApproveGate(
+  const autoApproveGate = new PermissionRelayGate(
     {
       sessionRegistry,
       isInSubagentContext: () => hookBridge.isInSubagentContext(),

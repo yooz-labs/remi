@@ -47,8 +47,6 @@ import type { Question, ResolvedBy, UUID } from '@remi/shared';
 import { hasLiveQuestionOnScreen } from '../api/live-questions.ts';
 import { QuestionPresenceTracker } from '../api/question-presence-tracker.ts';
 import type { SubagentViewRegistry } from '../api/subagent-view-registry.ts';
-import { ALWAYS_ESCALATE_TOOLS } from '../auto-approve/index.ts';
-import type { SubagentAlertSink } from '../auto-approve/index.ts';
 import { resolveClaudeBinding } from '../cli/claude-binding.ts';
 import { permissionHoldPolicy } from '../cli/hold-policy.ts';
 import { log, logError } from '../cli/logger.ts';
@@ -68,6 +66,8 @@ import type {
 } from '../hooks/index.ts';
 import type { NotificationDispatcher } from '../notifications/notification-dispatcher.ts';
 import { OutputProcessor } from '../parser/output-processor.ts';
+import { ALWAYS_ESCALATE_TOOLS } from '../permission-relay/index.ts';
+import type { SubagentAlertSink } from '../permission-relay/index.ts';
 import type {
   SessionBindingStore,
   SessionRegistry,
@@ -317,7 +317,7 @@ export async function createClaudeSession(
       ),
     // #888/#920 hard requirement: a hook-less pending question (no
     // PermissionRequest/Notification ever fired for it) has no tool
-    // signature for AutoApproveGate to resolve it by, so its PTY render
+    // signature for PermissionRelayGate to resolve it by, so its PTY render
     // disappearing is its ONLY resolution evidence -- see the tracker's own
     // module doc. Remove it from the single pendingness owner (which
     // broadcasts question_snapshot via onQuestionsChanged, #798) and fire the

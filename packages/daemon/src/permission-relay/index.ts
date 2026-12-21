@@ -1,9 +1,9 @@
-export { AutoApproveGate } from './auto-approve-gate.ts';
+export { PermissionRelayGate } from './permission-relay-gate.ts';
 export type {
-  AutoApproveGateDeps,
+  PermissionRelayGateDeps,
   ObservedToolCall,
   TerminalReleaseCause,
-} from './auto-approve-gate.ts';
+} from './permission-relay-gate.ts';
 // Moved to the harness-neutral module in #1164; re-exported so the gate's own
 // importers keep their path.
 export type { HeldAnswer, HeldAnswerOutcome } from '../harness/decision.ts';

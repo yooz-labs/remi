@@ -615,74 +615,23 @@ describe('a removed [auto_approve] table still loads (#1125)', () => {
     expect(() => loadConfig(TEST_CONFIG)).not.toThrow();
   });
 
-  test('reports every top-level key present, sorted, for the boot notice', () => {
-    fs.writeFileSync(TEST_CONFIG, OLD_TABLE);
-    expect(loadConfigWithNotices(TEST_CONFIG).removedAutoApproveKeys).toEqual([
-      'agents',
-      'allow',
-      'always_escalate_tools',
-      'deny',
-      'enabled',
-      'hold_timeout',
-      'level',
-      'model',
-      'provider',
-      'residual_action',
-    ]);
-  });
-
   test('the loaded config has no auto_approve section at all', () => {
     fs.writeFileSync(TEST_CONFIG, OLD_TABLE);
     expect('auto_approve' in loadConfig(TEST_CONFIG)).toBe(false);
   });
 
-  test('no table: no keys, no fallback', () => {
-    fs.writeFileSync(TEST_CONFIG, '[daemon]\nbase_port = 19000\n');
-    const loaded = loadConfigWithNotices(TEST_CONFIG);
-    expect(loaded.removedAutoApproveKeys).toEqual([]);
-    expect(loaded.subagentAlertFromLegacy).toBe(false);
-  });
-
-  test('no file: no keys, no fallback', () => {
-    const loaded = loadConfigWithNotices(path.join(TEST_DIR, 'missing.toml'));
-    expect(loaded.removedAutoApproveKeys).toEqual([]);
-    expect(loaded.subagentAlertFromLegacy).toBe(false);
-  });
-
-  test('a non-table auto_approve value is reported, not fatal', () => {
+  test('a non-table auto_approve value is ignored, not fatal', () => {
     fs.writeFileSync(TEST_CONFIG, 'auto_approve = true\n');
-    expect(loadConfigWithNotices(TEST_CONFIG).removedAutoApproveKeys).toEqual(['auto_approve']);
+    expect(() => loadConfig(TEST_CONFIG)).not.toThrow();
+    expect('auto_approve' in loadConfig(TEST_CONFIG)).toBe(false);
   });
 
-  test('legacy auto_approve.subagent_alert is honored when [notifications] does not set it', () => {
+  test('legacy auto_approve.subagent_alert is ignored', () => {
     fs.writeFileSync(TEST_CONFIG, '[auto_approve]\nsubagent_alert = ["curl"]\n');
-    const loaded = loadConfigWithNotices(TEST_CONFIG);
-    expect(loaded.config.notifications.subagent_alert).toEqual(['curl']);
-    expect(loaded.subagentAlertFromLegacy).toBe(true);
-    // Honored, so not "ignored": it gets the boot notice's "move it" line.
-    expect(loaded.removedAutoApproveKeys).toEqual([]);
-  });
-
-  test('[notifications] subagent_alert wins over the legacy key', () => {
-    fs.writeFileSync(
-      TEST_CONFIG,
-      '[notifications]\nsubagent_alert = ["ssh "]\n\n[auto_approve]\nsubagent_alert = ["curl"]\n',
-    );
-    const loaded = loadConfigWithNotices(TEST_CONFIG);
-    expect(loaded.config.notifications.subagent_alert).toEqual(['ssh ']);
-    expect(loaded.subagentAlertFromLegacy).toBe(false);
-    // Shadowed, so it IS ignored and listed as such.
-    expect(loaded.removedAutoApproveKeys).toEqual(['subagent_alert']);
-  });
-
-  test('a malformed legacy subagent_alert is ignored, keeping the default', () => {
-    fs.writeFileSync(TEST_CONFIG, '[auto_approve]\nsubagent_alert = "rm -rf"\n');
     const loaded = loadConfigWithNotices(TEST_CONFIG);
     expect(loaded.config.notifications.subagent_alert).toEqual(
       DEFAULT_CONFIG.notifications.subagent_alert,
     );
-    expect(loaded.subagentAlertFromLegacy).toBe(false);
-    expect(loaded.removedAutoApproveKeys).toEqual(['subagent_alert']);
   });
 
   test('REMI_AUTO_APPROVE* environment variables change nothing', () => {

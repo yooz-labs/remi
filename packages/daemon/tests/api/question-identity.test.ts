@@ -13,7 +13,7 @@
  *     to follow it (#814/#808).
  *
  * This suite wires the REAL pipeline the way `hook-bridge-setup.ts` does
- * (`HookEventBridge` + `QuestionPresenceTracker` + `AutoApproveGate` +
+ * (`HookEventBridge` + `QuestionPresenceTracker` + `PermissionRelayGate` +
  * `SessionRegistry`, no mocks) and proves the id-per-prompt-cycle count is 1:
  * the tracker now ADOPTS the hook's id at merge time, so a PTY render that
  * pairs with a parked hook record carries the ORIGINAL hook id, and no
@@ -29,10 +29,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { generateId } from '@remi/shared';
 import type { Question, UUID } from '@remi/shared';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { HookEventBridge } from '../../src/hooks/hook-event-bridge.ts';
 import type { PermissionRequestHookInput } from '../../src/hooks/index.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import type { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionRegistry } from '../../src/session/session-registry.ts';
 
@@ -96,13 +96,13 @@ function ptyRender(text = 'Do you want to proceed?'): Question {
 }
 
 /** Builds the real pipeline (SessionRegistry + QuestionPresenceTracker +
- *  HookEventBridge + AutoApproveGate) the way `hook-bridge-setup.ts` wires
+ *  HookEventBridge + PermissionRelayGate) the way `hook-bridge-setup.ts` wires
  *  it, minus the transcript/binder machinery this test does not exercise. */
 function buildPipeline(submits: string[] = []): {
   SID: UUID;
   registry: SessionRegistry;
   tracker: QuestionPresenceTracker;
-  gate: AutoApproveGate;
+  gate: PermissionRelayGate;
   pushed: Question[];
   noticed: Question[];
   noticesCleared: UUID[];
@@ -137,7 +137,7 @@ function buildPipeline(submits: string[] = []): {
     },
   });
 
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: registry,
       isInSubagentContext: () => false,

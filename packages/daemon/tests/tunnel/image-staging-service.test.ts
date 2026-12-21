@@ -37,9 +37,9 @@ import { WebSocketAdapter } from '../../src/adapters/websocket-adapter';
 import { MessageAPI } from '../../src/api/message-api';
 import { Authenticator } from '../../src/auth/authenticator';
 import { IdentityStore } from '../../src/auth/identity-store';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate';
 import { createImageInsertionHandlers } from '../../src/cli/handlers/image-insertion-events';
 import { promptUpFor } from '../../src/cli/handlers/prompt-up';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate';
 import { PTYSession } from '../../src/pty/pty-session';
 import { SessionBindingStore } from '../../src/session/session-binding-store';
 import { SessionRegistry } from '../../src/session/session-registry';
@@ -82,7 +82,7 @@ async function fixture(parent = tmpdir()) {
     adapter?: WebSocketAdapter;
     service?: ImageStagingService;
     coordinator?: ImageInsertionCoordinator;
-    gate: AutoApproveGate | undefined;
+    gate: PermissionRelayGate | undefined;
   } = { gate: undefined };
   cleanup.push(async () => {
     resources.coordinator?.close();
@@ -220,7 +220,7 @@ async function fixture(parent = tmpdir()) {
     directAdapter,
     service,
     coordinator: resources.coordinator,
-    setPromptGate: (gate: AutoApproveGate | undefined) => {
+    setPromptGate: (gate: PermissionRelayGate | undefined) => {
       resources.gate = gate;
     },
     client,
@@ -472,7 +472,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
 test('strict wire held hook refuses without input; a fresh explicit ID works after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
   const reference = prepare().referencePath();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -613,7 +613,7 @@ test('coordinator captures caller fields and refuses request reuse after an actu
 
 test('coordinator held-hook refusal stays correlated; only a fresh explicit ID can try after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -759,7 +759,7 @@ test('actual closed terminal after retirement records uncertain and no fresh ID 
 
 test('actual held-hook attempts stop at128; expired artifacts free correlations for a new staged image', async () => {
   const { f, result: staged } = await stagedForInsertion();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -988,7 +988,7 @@ test('an actual held hook appearing behind queued input refuses retirement and a
   const { f, prepare } = await stagedForInsertion();
   const lease = prepare();
   const reference = lease.referencePath();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,

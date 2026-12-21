@@ -62,7 +62,7 @@ describe('question-trace promptId + callSite (#887)', () => {
         action: 'remove',
         questionId: 'question-1',
         promptId: 'turn-abc',
-        callSite: 'AutoApproveGate.resolveSupersededQuestion',
+        callSite: 'PermissionRelayGate.resolveSupersededQuestion',
       });
       // Both records share the same promptId -- the join key #887 asked for,
       // proving both belong to the same Claude turn without inferring it

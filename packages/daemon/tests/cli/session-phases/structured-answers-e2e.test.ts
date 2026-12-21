@@ -4,7 +4,7 @@
  *
  * Real components: the `HookServer` on port 0, driven by `fetch` the way
  * Claude Code's http hook posts; `setupHookBridge` with its real
- * `AutoApproveGate`, `QuestionPresenceTracker` and `TranscriptBinder`; a real
+ * `PermissionRelayGate`, `QuestionPresenceTracker` and `TranscriptBinder`; a real
  * `MessageAPI`; the real `SessionRegistry`; and the answer handler
  * (`createInputHandlers` with `gateAnswerDeps` + `trackerScreenDeps`, the
  * wiring `cli.ts` uses). The relay test adds the real `WebSocketServer` and

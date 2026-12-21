@@ -40,7 +40,7 @@
  *      to `null` / `[]` / `new Map(...)` / `new Set(...)` must appear EITHER
  *      in `REGISTRY` (classified) or in `EXCLUSIONS` (justified as NOT
  *      Question-valued). A field satisfying neither -- e.g. someone adds an
- *      eighth store to `auto-approve-gate.ts` -- fails this test.
+ *      eighth store to `permission-relay-gate.ts` -- fails this test.
  *   2. A repo-wide (not limited to the closed-world file list) scan for
  *      `private` fields whose TYPE literally names `Question` (a
  *      `Map<_, Question>`, `Set<Question>`, or bare `Question | null`
@@ -151,31 +151,31 @@ const REGISTRY: readonly Entry[] = [
     note: 'NEW, not in the #888 rescope table. PushDedup baseline (#409), instantiated as NotificationDispatcher.pushDedup. Gates the APNS push for a question that is ALREADY registered: message-api-setup.ts calls addQuestion (line ~158) before notifications.maybePush (line ~168), so this runs after the card exists.',
   },
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'openQuestionSignatures',
     cls: 'mixed',
     note: 'Every OPEN escalation this gate created, keyed by Question.id (#673/#799). A held (#1126) or passthrough escalation pushed at once is post-card metadata (the card is registered); a parked subagent entry (#751) never gets a card (its render pushes a notice, #1126), and a held prompt released at its deadline stays open after its card is dismissed (its dialog is still on screen). Per the #888 rescope comment.',
   },
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'holds',
     cls: 'post-card-metadata',
     note: 'NEW (#1126). The pending hook response of a held binary prompt, keyed by Question.id. The card is pushed by id in the same synchronous call that registers the hold (holdForAnswer -> onHeldEscalate -> pushHeldHook -> addQuestion), so the hold is metadata about a card the store owns; it is never an opinion on whether the question is pending.',
   },
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'closedHoldIds',
     cls: 'post-card-metadata',
     note: 'NEW (#1126). Bounded memory of held ids whose hold ended, so a late phone answer for that card is refused (answer at the terminal) rather than typed. Outlives the card, like resolved-answer-cache entries; consulted only to refuse.',
   },
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'terminalPrompts',
     cls: 'post-card-metadata',
     note: 'NEW (#1126). Open prompts whose dialog may be on screen and whose answer belongs to the terminal (released at the deadline or early, or a rendered wrapper-mode subagent dialog). A subset of openQuestionSignatures keys; its card, if any, is already dismissed, and it is closed only by a hook signal. Read by the tracker probe so the dialog is not rebuilt into a typed card.',
   },
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'terminalNotices',
     cls: 'post-card-metadata',
     note: 'NEW (#1126). Open prompts whose "answer at the terminal" notice was pushed, so resolving them also dismisses the notice. A subset of terminalPrompts.',
@@ -221,7 +221,7 @@ const REGISTRY: readonly Entry[] = [
  */
 const EXCLUSIONS: readonly ExcludedEntry[] = [
   {
-    file: 'auto-approve/auto-approve-gate.ts',
+    file: 'permission-relay/permission-relay-gate.ts',
     field: 'inFlightToolUses',
     note: "NEW (#1126). Claude's unfinished tool calls by tool_use_id (from PreToolUse), so a PermissionRequest can be paired with its call's id. Tool-call data, not Question data: an entry is consumed when a request pairs with it, before any card exists, and never says whether a question is pending.",
   },
@@ -262,7 +262,7 @@ const CLOSED_WORLD_FILES = [
   'api/question-dedup.ts',
   'notifications/push-dedup.ts',
   'notifications/notification-dispatcher.ts',
-  'auto-approve/auto-approve-gate.ts',
+  'permission-relay/permission-relay-gate.ts',
   'cli/handlers/resolved-answer-cache.ts',
   'session/pending-question-created-at-tracker.ts',
   'parser/output-processor.ts',

@@ -269,9 +269,9 @@ describe('question-store conformance: real daemon store <-> real web reducer (#8
     await assertConverges();
     expect(storeLiveIds().size).toBe(1);
 
-    // Resolve it the way AutoApproveGate.resolveSupersededQuestion does: a
+    // Resolve it the way PermissionRelayGate.resolveSupersededQuestion does: a
     // tool-signature match removes it, then broadcasts question_resolved.
-    sessionRegistry.removeQuestion(SID, hook.id, 'PostToolUse', 'Bash', 'AutoApproveGate.test');
+    sessionRegistry.removeQuestion(SID, hook.id, 'PostToolUse', 'Bash', 'PermissionRelayGate.test');
     adapter.sendRaw(connectionId as string, createQuestionResolved(SID, hook.id, 'cancelled'));
 
     await assertConverges();
