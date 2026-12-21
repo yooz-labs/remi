@@ -2,17 +2,17 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { resolve } from 'node:path';
-import { runTerminalBudgetMigrationProof } from '../helpers/terminal-budget-migration-proof.ts';
+import { runTerminalBudgetMigrationProof } from '../helpers/terminal-budget-migration-proof';
 import {
   runCrashedTerminalLockProof,
   runTerminalReservationProof,
-} from '../helpers/terminal-reservations-proof.ts';
+} from '../helpers/terminal-reservations-proof';
 
 test('actual terminal reservations: files, quotas, process ownership and corruption', async () => {
   const groups = await runTerminalReservationProof([
     process.execPath,
     '--no-env-file',
-    resolve(import.meta.dir, '../../../../scripts/terminal-reservations-proof.ts'),
+    resolve(import.meta.dir, '../helpers/terminal-reservations-child.ts'),
   ]);
   expect(groups.length).toBe(29);
 }, 30000);
@@ -22,7 +22,7 @@ test('actual killed terminal lock owner stays blocked until explicit repair', as
     await runCrashedTerminalLockProof([
       process.execPath,
       '--no-env-file',
-      resolve(import.meta.dir, '../../../../scripts/terminal-reservations-proof.ts'),
+      resolve(import.meta.dir, '../helpers/terminal-reservations-child.ts'),
     ]),
   ).toBe('real crashed owner requires explicit lock repair');
 }, 40000);
@@ -43,7 +43,7 @@ test('actual old and current terminal budget writers preserve mixed-policy owner
   const groups = await runTerminalBudgetMigrationProof([
     process.execPath,
     '--no-env-file',
-    resolve(import.meta.dir, '../../../../scripts/terminal-reservations-proof.ts'),
+    resolve(import.meta.dir, '../helpers/terminal-reservations-child.ts'),
   ]);
   expect(groups.length).toBe(5);
 }, 30000);

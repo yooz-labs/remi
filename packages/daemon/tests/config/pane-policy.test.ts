@@ -34,7 +34,7 @@ import { installFakeAgents } from '../helpers/fake-agent-clis.ts';
 const TEST_DIR = path.join(os.tmpdir(), `remi-pane-policy-test-${process.pid}`);
 const TEST_CONFIG = path.join(TEST_DIR, 'config.toml');
 const FIXTURE_PNG = fs.readFileSync(
-  path.resolve(import.meta.dir, '../../../../scripts/tunnel-decoder-proof/fixture.png'),
+  path.resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging/fixture.png'),
 );
 
 async function until(check: () => boolean, label: string, timeoutMs = 15_000): Promise<void> {

@@ -50,18 +50,12 @@ omitted the Worker's existing client `open` notice; that attempt failed and is
 retained separately. Consuming that existing notice fixed the probe sequencing;
 no Worker behavior changed.
 
-Run from the repository with an owned canonical HOME/TMPDIR, dependencies already
-installed, and either pinned Bun binary:
-
-```sh
-E2E_BUNDLER=esbuild bun --no-env-file scripts/terminal-relay-progress-proof.ts \
-  --run /private/tmp/remi-terminal-relay-positive
-```
-
-Add `--premature` or `--stall-shutdown` with a separate result directory for the expected nonzero
-negative control. Inspect `result.json`; a nonzero exit alone does not establish
-that the intended assertion failed. This manual probe is outside automatic Bun
-test discovery and is included in the root TypeScript check.
+The standalone relay progress probe was retired without an automated replacement
+in `bun test packages/daemon/tests/tunnel packages/daemon/tests/terminal`, including
+for its `--premature` and `--stall-shutdown` controls.
+The [manual probe (`terminal-relay-progress-proof.ts`)](https://github.com/yooz-labs/remi/blob/c57aa1cd/scripts/terminal-relay-progress-proof.ts)
+is preserved in git history at `c57aa1cd`.
+The manual probe results above apply to that historical qualification.
 
 Remaining production gates include original relay actor/grant/enrollment and
 child-generation authority, private admission/version negotiation, bounded

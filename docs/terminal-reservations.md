@@ -98,10 +98,11 @@ and unavailable, and models explicit repair only after its sole child owner is
 proved absent/reaped and no resources are admitted. No authority service is
 replaced by a mock.
 
-Run `bun test packages/daemon/tests/terminal/reservations.test.ts` or
-`bun run scripts/terminal-reservations-proof.ts`.
-Compiled qualification invokes the same entry point with `--compiled` so its
-children execute that exact compiled binary.
+Run `bun test packages/daemon/tests/terminal/reservations.test.ts` for the active reservation checks.
+The standalone harness was retired in favor of `bun test packages/daemon/tests/tunnel packages/daemon/tests/terminal`.
+The [original entry point](https://github.com/yooz-labs/remi/tree/c57aa1cd/scripts/terminal-reservations-proof.ts) is preserved at `c57aa1cd`.
+The historical compiled qualification invoked that entry point with `--compiled` so its
+children executed the same compiled binary.
 The original version-1 matrix passed all 30 groups on Mac ARM64, Linux ARM64 and Linux x64
 under both Bun 1.3.11 and 1.4.2 (180 group executions). Ten independent guard
 mutations failed their named assertion on both compiled Mac pins (20 negatives).

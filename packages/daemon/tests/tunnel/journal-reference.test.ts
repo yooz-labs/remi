@@ -50,7 +50,7 @@ async function fixture() {
 
 const image = (kind: 'png' | 'jpg') =>
   fs.readFileSync(
-    path.resolve(import.meta.dir, `../../../../scripts/tunnel-decoder-proof/fixture.${kind}`),
+    path.resolve(import.meta.dir, `../../../shared/tests/fixtures/image-staging/fixture.${kind}`),
   );
 
 test('owned staged references reuse exact PNG/JPEG names and retain their quota', async () => {
