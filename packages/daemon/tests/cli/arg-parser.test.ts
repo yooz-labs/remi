@@ -1160,10 +1160,14 @@ describe('--headless', () => {
     },
   );
 
-  test.each(['--daemon', '--install', '--uninstall', '--sessions', '--resume'])(
-    'refuses conflicting mode %s',
-    (flag) => {
-      expect(parseArgs(['serve', '--headless', flag]).error).toContain('another launch mode');
-    },
-  );
+  test.each([
+    '--daemon',
+    '--install',
+    '--uninstall',
+    '--sessions',
+    '--resume',
+    '--internal-delegation',
+  ])('refuses conflicting mode %s', (flag) => {
+    expect(parseArgs(['serve', '--headless', flag]).error).toContain('another launch mode');
+  });
 });

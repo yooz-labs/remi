@@ -34,4 +34,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD curl --fail --silent --show-error --max-time 4 "http://127.0.0.1:${REMI_PORT}/healthz" || exit 1
 
 ENTRYPOINT ["remi"]
-CMD ["serve", "--headless", "--relay"]
+CMD ["serve", "--headless"]

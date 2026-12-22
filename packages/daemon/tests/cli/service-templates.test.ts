@@ -78,10 +78,27 @@ test('headless system service requires a dedicated user and restricts writes', (
     'NoNewPrivileges=yes',
     'PrivateTmp=yes',
     'ProtectSystem=strict',
+    'ProtectHome=yes',
+    'PrivateDevices=yes',
+    'ProtectKernelTunables=yes',
+    'ProtectKernelModules=yes',
+    'ProtectKernelLogs=yes',
+    'ProtectControlGroups=yes',
+    'ProtectClock=yes',
+    'ProtectHostname=yes',
+    'CapabilityBoundingSet=',
+    'AmbientCapabilities=',
+    'RestrictSUIDSGID=yes',
+    'RestrictRealtime=yes',
+    'LockPersonality=yes',
+    'SystemCallArchitectures=native',
+    'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
     'ReadWritePaths=/var/lib/remi',
     'Restart=on-failure',
   ]) {
     expect(unit.split('\n')).toContain(line);
   }
-  expect(() => buildHeadlessSystemdUnit({ binaryPath: '/opt/remi/%n' })).toThrow();
+  for (const binaryPath of ['/opt/remi/%n', '/opt/remi/../bin/remi', '/opt/remi/..']) {
+    expect(() => buildHeadlessSystemdUnit({ binaryPath })).toThrow();
+  }
 });

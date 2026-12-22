@@ -449,11 +449,15 @@ export class WebSocketServer {
 
         // Liveness probes deliberately expose no daemon or connection metadata.
         if (url.pathname === '/healthz') {
+          const livenessHeaders = { 'X-Content-Type-Options': 'nosniff' };
           if (req.method !== 'GET' && req.method !== 'HEAD') {
-            return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
+            return new Response(null, {
+              status: 405,
+              headers: { ...livenessHeaders, Allow: 'GET, HEAD' },
+            });
           }
           return new Response(req.method === 'GET' ? '{"ok":true}' : null, {
-            headers: { ...jsonCorsHeaders, 'Cache-Control': 'no-store' },
+            headers: { ...jsonCorsHeaders, ...livenessHeaders, 'Cache-Control': 'no-store' },
           });
         }
 

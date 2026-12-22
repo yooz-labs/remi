@@ -35,7 +35,8 @@ The unit protects the system filesystem and allows writes under `/var/lib/remi` 
 
 For fleet bootstrap, stage the binary at `/usr/local/bin/remi` and the repository's unit at `/usr/local/share/remi/remi-hub.service` in an AMI before starting Remi.
 Use [cloud-init.yaml](../deploy/aws-hub/cloud-init.yaml) as instance user data after replacing its placeholder with a verified device public key.
-Add one public-only export per device under `/etc/remi/devices/`.
+Add one public-only export per device under `/etc/remi/devices/`, owned by `root:remi` with mode `0640`.
+Never place a private key in that directory.
 Cloud-init provisions the keys under the service UID before enabling the unit.
 The hub generates a machine identity on first start. Persist its state for the lifetime of that hub and initialize fresh state for each new machine.
 
@@ -60,8 +61,12 @@ See [device provisioning](PROVISIONING.md) for public export format, rotation an
   Allow only intended clients and health-check sources in network policy.
   A directly attached session uses its own listener, so clients need a route to the session ports as well as the hub port.
   See [direct TLS setup](DIRECT-TLS.md) for same-machine control and certificate configuration.
-- **Relay v2.** Keep the loopback bind and enable `[network] relay = true` in the hub's config or pass `--relay`.
-  The hub needs outbound TLS access to a compatible, deployed v2 Worker configured with `network.signaling_url`.
+  Avoid `tailscale serve` and other same-host reverse proxies for direct access (#873).
+  They hide the client's source address behind a local connection.
+  Never combine `--no-auth` with a reverse proxy.
+- **Relay v2.** Relay is off by default, and this repository's v2 Worker has yet to be deployed.
+  To opt in, keep the loopback bind, set `network.signaling_url` to a verified, compatible v2 Worker you have deployed, and pass `--relay` or set `[network] relay = true`.
+  The hub needs outbound TLS access to that Worker.
   Enroll the device for relay using the hub and `remi pair --relay` in the service-user context where supported.
   The public-key authorization steps above apply to direct device admission. Relay enrollment uses its own grant.
   The startup banner reports the relay setting. Confirm the actual deployment and client enrollment separately.
@@ -75,19 +80,20 @@ The image contains Remi and basic runtime utilities. It runs as UID/GID 10001.
 Use a volume writable by that UID at `/var/lib/remi` for identity, grants and session state.
 Give each hub its own state volume and keep a single running writer for that hub during replacement.
 Provision public keys against that same volume before startup or authorize them inside the running container as the service user.
+For the mount below, stage a verified public-only export in a directory readable by container UID/GID 10001.
 
 ```sh
 docker volume create remi-hub-state
 docker run --rm -v remi-hub-state:/var/lib/remi \
-  -v /etc/remi/devices:/devices:ro remi-hub \
+  -v "$PWD/device-exports:/devices:ro" remi-hub \
   authorize /devices/work-device.json --label 'Work device'
 docker run -d --name remi-hub -v remi-hub-state:/var/lib/remi remi-hub
 docker exec remi-hub curl --fail http://127.0.0.1:18765/healthz
 ```
 
-The default container command enables Relay v2 and keeps the HTTP listener inside the container.
-Use the same command and state mount in an ECS task definition, and configure the deployed Worker URL in the mounted config.
-The task needs outbound access to that Worker. A relay-only task can run without a load balancer or an inbound port mapping.
+The default container command is `serve --headless`, with Relay v2 off and the HTTP listener bound to loopback by default.
+To run a relay-only ECS task, set the task command to `["serve", "--headless", "--relay"]` and configure the verified Worker URL in the mounted config.
+The task needs outbound access to that Worker and can run without a load balancer or an inbound port mapping.
 Install the desired harness executables and dependencies in a derived image and persist each harness's user data where its CLI expects it.
 
 The Docker check polls `http://127.0.0.1:${REMI_PORT}/healthz` inside the container.
@@ -96,10 +102,13 @@ If changing the hub port, set `REMI_PORT` to match.
 If enabling daemon TLS for a direct task, override that probe to use HTTPS and validate the certificate with the matching DNS name and trust root.
 For an ALB target group, use `GET /healthz`, matcher `200`, and the target's actual listener port and HTTP or HTTPS protocol.
 The target must explicitly bind to an address reachable from the ALB and admit the ALB's health-check traffic.
+An HTTPS listener terminates TLS at the ALB. An HTTP target group carries backend HTTP and WebSocket traffic in plaintext, including session data.
+Use an HTTPS target group with daemon TLS to encrypt that hop. See [AWS target group routing configuration](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html#target-group-routing-configuration).
 An ALB health check covers hub liveness. A working WSS deployment also needs reachable session listeners.
 
-`GET /healthz` returns exactly `{"ok":true}` with `Cache-Control: no-store`.
+`GET /healthz` returns exactly `{"ok":true}` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 `HEAD` returns the same status and headers with an empty body. Other methods get `405`, and hostile browser origins get `403`.
+The hub listener also exposes `/health` and `/auth-info`, which report connection count and authentication metadata, respectively.
 A passing probe establishes listener liveness. Check device admission, relay connectivity and harness launches separately.
 
 ## Secrets and isolation (#1252)
@@ -108,5 +117,9 @@ A passing probe establishes listener liveness. Check device admission, relay con
 A same-UID Linux process can still inspect the daemon's `/proc/<pid>/environ` and argv.
 Codex commands execute through its shared app-server, which retains its own startup environment.
 Use a dedicated OS user, a container PID namespace, and mode `0600` secret files readable only by the hub UID.
-Harnesses sharing that UID and namespace can still access its files and processes, so run only trusted harness workloads in that hub.
+Harnesses sharing that UID and namespace can still access its files and processes, including modifying `authorized_keys.json`.
+Run only trusted harness workloads in that hub.
+The hub auto-generates an unencrypted `identity.json` with mode `0600`.
+To encrypt the identity at rest, use `remi keygen` with a passphrase before first startup and supply `REMI_PASSPHRASE` to unlock it in the headless service.
+Setting the environment variable alone leaves an auto-generated identity unencrypted.
 Keep secrets out of command-line arguments, image layers and cloud-init user data.

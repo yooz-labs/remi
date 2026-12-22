@@ -125,11 +125,13 @@ test('headless hub serves minimal liveness and admits only authorized devices wi
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe('application/json');
     expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
     expect(await response.text()).toBe(method === 'GET' ? '{"ok":true}' : '');
   }
   const post = await fetch(url, { method: 'POST' });
   expect(post.status).toBe(405);
   expect(post.headers.get('allow')).toBe('GET, HEAD');
+  expect(post.headers.get('x-content-type-options')).toBe('nosniff');
   expect((await fetch(url, { headers: { Origin: 'https://hostile.example' } })).status).toBe(403);
 
   const unknown = connect(port, await unlockIdentity(await createIdentity()));
@@ -216,7 +218,7 @@ test('container recipe uses only the daemon and shared code and starts an authen
   expect(dockerfile).toContain('REMI_HOME=/var/lib/remi/.remi');
   expect(dockerfile).toMatch(/^HEALTHCHECK.*\n.*127\.0\.0\.1:.*\/healthz/m);
   expect(dockerfile).toContain('ENTRYPOINT ["remi"]');
-  expect(dockerfile).toContain('CMD ["serve", "--headless", "--relay"]');
+  expect(dockerfile).toContain('CMD ["serve", "--headless"]');
   expect(dockerfile).not.toContain('--no-auth');
   expect(dockerfile).not.toMatch(/packages\/(?:native|web|signaling)\b/);
 });
