@@ -21,8 +21,7 @@ const REQ = 'req00000-0000-0000-0000-000000000000' as UUID;
 
 /**
  * Wait until the async transcript-read pipeline has published its final
- * envelope. The handler kicks off `watcher.start()` (promise) and fans out
- * send() calls from within a .then() block, so tests need to let the
+ * envelope. The handler starts a history read asynchronously, so tests need to let the
  * microtask queue drain. A small polling loop keeps the test resilient to
  * the exact number of microtask turns the pipeline needs.
  */

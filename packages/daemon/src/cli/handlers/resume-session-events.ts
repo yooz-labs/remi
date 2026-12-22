@@ -48,6 +48,7 @@ import type {
   HarnessId,
   MachineDescriptor,
   ProtocolMessage,
+  SessionChatMode,
   SessionProfileRef,
   UUID,
 } from '@remi/shared';
@@ -58,7 +59,6 @@ import type { ProfileSidecar } from '../../profiles/session-owner.ts';
 import { AmbiguousSessionIdentityError, isClaudeRecord } from '../../session/index.ts';
 import type { SessionBindingStore, SessionRegistry, SessionStore } from '../../session/index.ts';
 import type { StoredSession } from '../../session/session-store.ts';
-import type { TranscriptDiscovery } from '../../transcript/index.ts';
 import { DAEMON_CAPABILITIES } from '../capabilities.ts';
 import type { CurrentOwnedSession } from '../current-session.ts';
 import { log, logError } from '../logger.ts';
@@ -163,6 +163,8 @@ export interface ResumeSessionHandlerDeps {
    */
   capabilities?: readonly string[];
   capabilitiesForConnection?: (id: UUID) => readonly string[];
+  acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
+  chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   currentOwnedSession?: () => CurrentOwnedSession | null;
   profileForSession?: (id: UUID) => SessionProfileRef | undefined;
   sessionRegistry: SessionRegistry;
@@ -171,7 +173,11 @@ export interface ResumeSessionHandlerDeps {
   /** Binding-only reverse lookup (resolve by claude session id) — routed through
    *  the accessor so it cannot diverge from the other resume resolver. */
   bindingStore: SessionBindingStore;
-  transcriptDiscovery: TranscriptDiscovery;
+  transcriptDiscovery: {
+    findTranscriptBySessionId(sessionId: string): string | null;
+    profileOfTranscript(sessionId: string): string | undefined;
+    readTranscriptCwd(filePath: string): string | null;
+  };
   /** The clock for the "just resumed" window; a test gives its own. */
   now?: () => number;
   /** Builds the launch arguments that resume a stored session (`resumeArgs`). */
@@ -468,6 +474,8 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               },
               harnesses: machine?.harnesses ?? harnesses(),
               capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
+              chatMode: deps.chatMode?.(targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();
@@ -574,6 +582,8 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },
               harnesses: machine?.harnesses ?? harnesses(),
               capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
+              chatMode: deps.chatMode?.(newSessionId),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();

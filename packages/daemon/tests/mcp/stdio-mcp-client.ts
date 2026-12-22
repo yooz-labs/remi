@@ -1,7 +1,7 @@
 /**
  * The parent's MCP side for live scripts: the real remi stdio shim process
  * (`remi --internal-mcp-stdio`), spoken to over stdio with JSON-RPC, as an agent's MCP client
- * would. Shared by the M1 (`interactive-subagents-live.ts`) and A3b (`acp-remi-live.ts`) scripts.
+ * would. Used by the M1 (`interactive-subagents-live.ts`) script.
  */
 
 export interface McpToolReply {

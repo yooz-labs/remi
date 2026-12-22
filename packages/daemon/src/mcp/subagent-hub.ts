@@ -48,7 +48,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CreateSessionExtra } from '../server/client-message-events.ts';
 import {
-  type AgySources,
   CLAUDE_MANAGED_PATHS,
   CODEX_MANAGED_PATHS,
   type ChildLaunchResolution,
@@ -111,13 +110,6 @@ export const SUBAGENT_LIMITS = {
   /** Closed handles a parent still answers `close_agent` for after their records are dropped. */
   retiredHandles: 256,
 } as const;
-
-/**
- * A3b: the host argument that carries a delegated agy ACP parent's one MCP server (M1's stdio
- * shim) to its daemon, which hands it to `session/new`. Only the hub's private launch channel
- * sets it.
- */
-export const AGY_ACP_MCP_FLAG = '--remi-acp-mcp-server';
 
 /** What the hub hands the spawn path for a delegated launch. */
 export interface DelegatedLaunch {
@@ -222,12 +214,6 @@ export interface SubagentHubDeps {
    * Absent, Codex parents cannot enroll: the hub enables them for no home it has not been given.
    */
   readonly codexParentHome?: string | undefined;
-  /**
-   * A3b: the host's agy ACP qualification, read now. Present only when the host chose
-   * `[agy] hub_backend = "acp"`; absent, agy can be neither a delegating parent nor a worker
-   * (the PTY backend has no inbox writer).
-   */
-  readonly agyAcp?: (() => AgySources) | undefined;
   readonly closedRetentionMs?: number;
   readonly initialTaskWindowMs?: number;
 }
@@ -580,8 +566,7 @@ export class SubagentHub {
     harness: DelegatedHarness,
     directory: string,
     codexHome: string | undefined,
-  ): { claude?: ClaudeSources; codex?: CodexSources; agy?: AgySources } {
-    if (harness === 'agy') return { agy: this.agySources() };
+  ): { claude?: ClaudeSources; codex?: CodexSources } {
     if (harness === 'claude') return { claude: diskClaudeSources(directory, this.env) };
     return {
       codex: {
@@ -593,19 +578,6 @@ export class SubagentHub {
         projectCodex: existence(path.join(directory, '.codex')),
       },
     };
-  }
-
-  /** A3b: the host's agy ACP qualification, or why there is none. */
-  private agySources(): AgySources {
-    const read = this.deps.agyAcp;
-    if (read === undefined) {
-      return { ok: false, reason: 'agy ACP is not enabled on this host ([agy] hub_backend)' };
-    }
-    try {
-      return read();
-    } catch {
-      return { ok: false, reason: 'the agy ACP qualification could not be read' };
-    }
   }
 
   /** What a worker's launch reads, from its pinned commit and the host's directories. */
@@ -658,11 +630,8 @@ export class SubagentHub {
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const harness = args['harness'] ?? 'claude';
-    if (harness !== 'claude' && harness !== 'codex' && harness !== 'agy') {
-      return refused('unsupported', 'the harness must be claude, codex or agy');
-    }
-    if (harness === 'agy' && this.deps.agyAcp === undefined) {
-      return refused('unavailable', 'agy workers need [agy] hub_backend = "acp" on this host');
+    if (harness !== 'claude' && harness !== 'codex') {
+      return refused('unsupported', 'the harness must be claude or codex');
     }
     const task = args['task'];
     const taskRefusal = task === undefined ? null : agentTextRefusal(task);
@@ -685,10 +654,7 @@ export class SubagentHub {
       const checkout = await this.deps.childCheckout(parent.repository, branch);
       if (!checkout.ok) return refused('unavailable', checkout.error);
       const home = this.deps.ordinaryCodexHome();
-      const planned = resolveChildLaunch(
-        harness,
-        harness === 'agy' ? { agy: this.agySources() } : this.plannedChildSources(home, checkout),
-      );
+      const planned = resolveChildLaunch(harness, this.plannedChildSources(home, checkout));
       const contained = this.containment(parent, planned);
       if (contained !== null || !planned.ok) {
         return refused('posture', contained ?? 'the worker policy is not comparable');
@@ -712,22 +678,20 @@ export class SubagentHub {
       // The checkout as made (a checkout filter or hook can change it), before any port.
       const actual = resolveChildLaunch(
         harness,
-        harness === 'agy'
-          ? { agy: this.agySources() }
-          : harness === 'claude'
-            ? {
-                claude: diskClaudeWorkerSources(made.directory, this.env, {
-                  managedPaths: this.deps.claudeManagedPaths,
-                  remiStatusLine: this.deps.remiStatusLine,
-                }),
-              }
-            : {
-                codex: diskCodexWorkerSources(
-                  home,
-                  made.directory,
-                  this.deps.codexManagedPaths ?? CODEX_MANAGED_PATHS,
-                ),
-              },
+        harness === 'claude'
+          ? {
+              claude: diskClaudeWorkerSources(made.directory, this.env, {
+                managedPaths: this.deps.claudeManagedPaths,
+                remiStatusLine: this.deps.remiStatusLine,
+              }),
+            }
+          : {
+              codex: diskCodexWorkerSources(
+                home,
+                made.directory,
+                this.deps.codexManagedPaths ?? CODEX_MANAGED_PATHS,
+              ),
+            },
       );
       const drift =
         this.containment(parent, actual) ??
@@ -1141,11 +1105,8 @@ export class SubagentHub {
   private async enroll(args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.layout) throw new ToolError('the subagent socket is not running');
     const harness = args['harness'] ?? 'claude';
-    if (harness !== 'claude' && harness !== 'codex' && harness !== 'agy')
-      throw new ToolError('harness must be claude, codex or agy');
-    if (harness === 'agy' && this.deps.agyAcp === undefined) {
-      throw new ToolError('an agy parent needs [agy] hub_backend = "acp" on this host');
-    }
+    if (harness !== 'claude' && harness !== 'codex')
+      throw new ToolError('harness must be claude or codex');
     if (!this.deps.availableHarnesses().includes(harness)) {
       throw new ToolError(`${harness} is not available on this machine`);
     }
@@ -1187,14 +1148,7 @@ export class SubagentHub {
       credentialPath,
     ];
     const hostArgs = [...launchArgs];
-    if (harness === 'agy') {
-      // A3b: the ACP launch is fixed, so the shim reaches it as the session's only MCP server,
-      // passed to `session/new` (never as an agy argument or a file in the workspace).
-      hostArgs.push(
-        AGY_ACP_MCP_FLAG,
-        JSON.stringify({ name: 'remi', command: shim.command, args: shimArgs }),
-      );
-    } else if (harness === 'claude') {
+    if (harness === 'claude') {
       const descriptor = path.join(this.layout.launchDir, `${credential.id}.json`);
       writePrivateFile(
         descriptor,

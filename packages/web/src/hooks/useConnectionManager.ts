@@ -16,7 +16,7 @@ import {
   unlockStoredIdentity,
 } from '@/lib/identity-client';
 import { ConnectionApproval } from '@/lib/connection-approval';
-import { errorToString, hubSupport, type relayV2 } from '@remi/shared';
+import { errorToString, hubSupport, isSessionChatMode, type SessionChatMode, type relayV2 } from '@remi/shared';
 import type {
   RelayDevicesResponseMessage,
   RelayDeviceRevokeResponseMessage,
@@ -34,12 +34,15 @@ import { FileDownloadSave } from '@/lib/file-download-save';
 import type { FileDownloadBinding } from '../../../shared/src/file-download.ts';
 import {
   type ChatSubmitHandoff,
-  type CodexComposerSession,
   StructuredChatController,
   chatSubmissionLabel,
-  codexReadinessRefusal,
-  projectCodexComposerReadiness,
 } from '@/lib/structured-chat';
+import {
+  type ComposerConnection,
+  type ComposerSession,
+  composerReadinessRefusal,
+  projectComposerReadiness,
+} from '@/lib/composer-readiness';
 import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
@@ -98,6 +101,7 @@ const FORCE_RECONNECT_STAGGER_JITTER_MS = 2000;
 export type RelayChatContext = {
   harness: string;
   threadId: string | null;
+  chatMode?: SessionChatMode;
   capabilities: readonly string[];
   protocolVersion: unknown;
   attachState: 'attached' | 'queued' | undefined;
@@ -175,6 +179,7 @@ export function applyRelayHelloAck(mc: RelayHelloAckTarget, message: HelloAckMes
     attachment: previous?.helloId === message.id ? previous.attachment : {},
     harness: message.harness ?? 'claude',
     threadId: message.harnessSessionId ?? message.claudeSessionId ?? null,
+    ...(isSessionChatMode(message.chatMode) ? { chatMode: message.chatMode } : {}),
     capabilities: Array.isArray(message.capabilities)
       ? message.capabilities.filter((c): c is string => typeof c === 'string')
       : [],
@@ -185,6 +190,7 @@ export function applyRelayHelloAck(mc: RelayHelloAckTarget, message: HelloAckMes
     previous &&
     (previous.threadId !== next.threadId ||
       previous.harness !== next.harness ||
+      previous.chatMode !== next.chatMode ||
       previous.attachState !== next.attachState ||
       previous.protocolVersion !== next.protocolVersion ||
       JSON.stringify(previous.capabilities) !== JSON.stringify(next.capabilities))
@@ -211,6 +217,7 @@ interface ManagedConnection {
   sessionId: UUID | null;
   harness?: HarnessId;
   harnessSessionId?: string | null;
+  chatMode?: SessionChatMode;
   capabilities?: readonly string[];
   protocolVersion?: unknown;
   imageUploadAuthenticated: boolean;
@@ -353,6 +360,7 @@ export interface UseConnectionManagerReturn {
     content: string,
     claudeSessionId?: UUID,
     id?: UUID,
+    session?: ComposerSession,
   ) => boolean;
   downloadFile: (connectionId: ConnectionId, sessionId: UUID, relativePath: string) => void;
   cancelFileDownload: (connectionId: ConnectionId, sessionId: UUID) => void;
@@ -362,10 +370,10 @@ export interface UseConnectionManagerReturn {
   receiveBrowserLinks: (connectionId: ConnectionId, sessionId?: UUID) => void;
   stopBrowserLinks: (connectionId: ConnectionId, sessionId?: UUID) => void;
   openBrowserLink: (connectionId: ConnectionId, id: string, sessionId?: UUID) => void;
-  /** Validate Codex readiness on the live connection and synchronously start a structured send. */
+  /** Validate resolved chatMode and readiness on the live connection before starting a structured send. */
   submitStructuredChat: (
     connectionId: ConnectionId,
-    session: CodexComposerSession,
+    session: ComposerSession,
     content: string,
     id: UUID,
   ) => ChatSubmitHandoff;
@@ -460,6 +468,7 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
           harness: value.harness,
           threadId: value.threadId,
           attachState: value.attachState,
+          ...(value.chatMode !== undefined && { chatMode: value.chatMode }),
           capabilitySupported: hubSupport(
             { protocolVersion: value.protocolVersion, capabilities: value.capabilities },
             [STRUCTURED_CHAT_CAPABILITY],
@@ -483,6 +492,7 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     socket: mc.client instanceof WebSocketClient ? mc.client.imageUploadGeneration : null,
     harness: mc.harness,
     harnessSessionId: mc.harnessSessionId,
+    ...(mc.chatMode !== undefined && { chatMode: mc.chatMode }),
     browserLinks: mc.browserLinkController?.state,
     relayBrowserLinks: mc.relayBrowserLinks?.states,
     fileDownloadState: mc.fileDownloadController?.state,
@@ -504,6 +514,66 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     relayPin: mc.relayPin,
     relayConfirmation: mc.relayConfirmation,
   };
+}
+
+export function canSendTypedInputWithConnection(
+  liveConnection: ComposerConnection,
+  sessionId: UUID,
+  session?: ComposerSession,
+): boolean {
+  if (session) {
+    const readiness = projectComposerReadiness(session, liveConnection);
+    return readiness.chatMode === 'pty_guarded' && readiness.status === 'ready';
+  }
+  const relayChild =
+    liveConnection.mode === 'relay'
+      ? liveConnection.structuredChatRelayChildren?.find((entry) => entry.sessionId === sessionId)
+      : undefined;
+  const directMatches =
+    liveConnection.mode !== 'relay' && liveConnection.sessionId === sessionId;
+  const synthetic: ComposerSession = {
+    id: sessionId,
+    connectionId: liveConnection.connectionId,
+    connectionStatus: liveConnection.status,
+    source: 'daemon',
+    ...(relayChild
+      ? {
+          harness: relayChild.harness as HarnessId,
+          ...(relayChild.chatMode !== undefined && { chatMode: relayChild.chatMode }),
+          ...(relayChild.attachState !== undefined && { attachState: relayChild.attachState }),
+        }
+      : directMatches
+        ? {
+            ...(liveConnection.harness !== undefined && { harness: liveConnection.harness }),
+            ...(liveConnection.chatMode !== undefined && { chatMode: liveConnection.chatMode }),
+          }
+        : {}),
+  };
+  const readiness = projectComposerReadiness(synthetic, liveConnection);
+  return readiness.chatMode === 'pty_guarded' && readiness.status === 'ready';
+}
+
+export function submitStructuredChatWithConnection(
+  liveConnection: ComposerConnection,
+  controller: Pick<StructuredChatController, 'beginSubmit'> | undefined,
+  session: ComposerSession,
+  content: string,
+  id: UUID,
+): ChatSubmitHandoff {
+  if (!controller) {
+    const outcome = { outcome: 'refused', code: 'unsupported' } as const;
+    return { started: false, outcome, reason: chatSubmissionLabel(outcome) };
+  }
+  const readiness = projectComposerReadiness(session, liveConnection);
+  if (
+    readiness.status !== 'ready' ||
+    readiness.chatMode !== 'structured' ||
+    typeof readiness.threadId !== 'string' ||
+    readiness.threadId.length === 0
+  ) {
+    return composerReadinessRefusal(readiness);
+  }
+  return controller.beginSubmit(session.id, readiness.threadId, content, id);
 }
 
 export function useConnectionManager(
@@ -923,6 +993,10 @@ export function useConnectionManager(
             mc.attachState = message.attachState;
             mc.harness = nextHarness;
             mc.harnessSessionId = nextHarnessSessionId;
+            mc.chatMode =
+              message.sessionId !== null && isSessionChatMode(message.chatMode)
+                ? message.chatMode
+                : undefined;
             mc.fileDownloadBinding = message.sessionId && nextHarnessSessionId &&
               (nextHarness === 'claude' || nextHarness === 'codex')
               ? {harness: nextHarness, harnessSessionId: nextHarnessSessionId} : undefined;
@@ -1010,6 +1084,7 @@ export function useConnectionManager(
               mc.fileDownloadBinding = undefined;
             }
             mc.harness = harness; mc.harnessSessionId = thread;
+            if (isSessionChatMode(own.chatMode)) mc.chatMode = own.chatMode;
             syncState();
           }
           for (const session of message.sessions) {
@@ -1200,6 +1275,7 @@ export function useConnectionManager(
             mc.boardAttachment = undefined;
             mc.harness = undefined;
             mc.harnessSessionId = undefined;
+            mc.chatMode = undefined;
             clearConnectionCapabilities(mc);
           }
 
@@ -1686,7 +1762,12 @@ export function useConnectionManager(
       content: string,
       claudeSessionId?: UUID,
       id?: UUID,
+      session?: ComposerSession,
     ): boolean => {
+      const mc = connectionsMapRef.current.get(connectionId);
+      if (!mc || !canSendTypedInputWithConnection(toConnectionState(mc), sessionId, session)) {
+        return false;
+      }
       return sendToConnection(
         connectionId,
         createUserInput(sessionId, content, undefined, claudeSessionId, id),
@@ -1769,7 +1850,7 @@ export function useConnectionManager(
 
   const submitStructuredChat = useCallback((
     connectionId: ConnectionId,
-    session: CodexComposerSession,
+    session: ComposerSession,
     content: string,
     id: UUID,
   ): ChatSubmitHandoff => {
@@ -1778,15 +1859,10 @@ export function useConnectionManager(
       const outcome = { outcome: 'refused', code: 'unsupported' } as const;
       return { started: false, outcome, reason: chatSubmissionLabel(outcome) };
     }
-    const liveConnection = toConnectionState(mc);
-    const readiness = projectCodexComposerReadiness(session, liveConnection);
-    if (readiness.status !== 'ready') {
-      syncState();
-      return codexReadinessRefusal(readiness);
-    }
-    const handoff = mc.structuredChatController.beginSubmit(
-      session.id,
-      readiness.threadId,
+    const handoff = submitStructuredChatWithConnection(
+      toConnectionState(mc),
+      mc.structuredChatController,
+      session,
       content,
       id,
     );

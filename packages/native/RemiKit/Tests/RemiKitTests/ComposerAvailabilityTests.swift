@@ -69,10 +69,10 @@ struct ComposerAvailabilityTests {
     }
 
     @Test func codexNoticeOnlyPointsToEligibleTerminal() {
-        let web = "Codex chat is available in Remi Web on a compatible connection."
-        #expect(RemiReadOnlyChat.notice(harness: "codex") == web)
+        let notice = "Codex chat is unavailable on this connection."
+        #expect(RemiReadOnlyChat.notice(harness: "codex") == notice)
         #expect(RemiReadOnlyChat.notice(harness: "codex", terminalAvailable: true)
-            == web + " Terminal view is also available.")
+            == notice + " Terminal view is available.")
         #expect(DiscoverableSession.supportsNativeChat(harness: "claude"))
         #expect(DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: true))
         #expect(!DiscoverableSession.supportsNativeChat(harness: "agy", hasWriter: false))
@@ -285,6 +285,9 @@ struct StructuredChatProjectionFixture {
         var row = try #require((census["sessions"] as? [[String: Any]])?.first)
         row["sessionId"] = sessionID
         row["harness"] = "codex"
+        // v0.9.6 sessionHasChatWriter emits acceptsTypedChat true for structured Codex;
+        // the borrowed agy-pty fixture row carries false.
+        row["acceptsTypedChat"] = true
         row["canAttach"] = true
         row["wsPort"] = endpoint.port
         census["sessions"] = [row]

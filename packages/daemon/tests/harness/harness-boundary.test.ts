@@ -7,7 +7,7 @@
  * `license-boundary.test.ts`), and fails when one imports a Claude-specific
  * module: anything under `hooks/`, `permission-relay/`, `transcript/` or
  * `cli/session-phases/`, the Claude side of the harness (`harness/index`,
- * `harness/claude`, `harness/claude-session`,
+ * `harness/claude`, `harness/claude-chat`, `harness/claude-session`,
  * `harness/claude-transcript-path`), the Claude session binding
  * (`cli/claude-binding`), the three Claude screen parsers
  * (`parser/output-processor`, `parser/question-parser`,
@@ -18,7 +18,7 @@
  *
  * A second rule keeps the harness runtime modules from becoming a cycle: only
  * `cli.ts` and `harness/` itself may import `harness/index`, `harness/claude`
- * or `harness/claude-session` other than as a type. `cli/transcript-fallback.ts`
+ * or either Claude chat or session module other than as a type. `cli/transcript-fallback.ts`
  * did, through `ClaudeHarness`, and that closed a loop through
  * `harness/claude-session.ts` and `hook-bridge-setup.ts` (#1164).
  *
@@ -31,11 +31,8 @@
  * `harness/claude-transcript-path.ts` and `harness/index.ts` are deliberately
  * not neutral: they are Claude's side of the seam.
  *
- * It is a ratchet, not a clean bill. `DEBT` lists the imports that exist
- * today and are documented as chat-seam debt: three handlers still take
- * Claude's transcript types because the chat path is not behind the seam yet.
- * A new offender fails the test, and so does a debt entry whose import has
- * been removed, so the list can only shrink.
+ * The complete neutral import scan must have zero debt (ADR 0011).
+ * Claude history replay stays in `harness/claude-chat.ts` behind `HarnessChat`.
  *
  * Known limits, by design: a specifier computed at runtime (a variable, or a
  * template with substitutions) is not checked, nor is a path built by hand for
@@ -75,6 +72,7 @@ const FORBIDDEN_FILES = [
   'harness/index',
   'harness/claude',
   'harness/claude-session',
+  'harness/claude-chat',
   'harness/claude-transcript-path',
   'harness/claude-args',
   'parser/output-processor',
@@ -86,23 +84,19 @@ const FORBIDDEN_FILES = [
 ] as const;
 
 /** The harness modules only `cli.ts` and `harness/` may import at runtime. */
-const HARNESS_RUNTIME = ['harness/index', 'harness/claude', 'harness/claude-session'] as const;
+const HARNESS_RUNTIME = [
+  'harness/index',
+  'harness/claude',
+  'harness/claude-session',
+  'harness/claude-chat',
+] as const;
 const HARNESS_RUNTIME_IMPORTERS = ['cli.ts'] as const;
 
 const DAEMON_PACKAGE = JSON.parse(readFileSync(join(SRC, '..', 'package.json'), 'utf8')) as {
   exports: Record<string, string>;
 };
 
-/**
- * Today's offenders, as `<file> -> <imported module>` (both relative to `src`,
- * the module as resolved, with its `.ts` extension). Chat-seam debt: these
- * handlers type Claude's transcript files and discovery. Pay one down by
- * deleting its line.
- */
-const DEBT: readonly string[] = [
-  'cli/handlers/resume-session-events.ts -> transcript/index.ts',
-  'cli/handlers/transcript-events.ts -> transcript/index.ts',
-];
+const DEBT: readonly string[] = [];
 
 function stripExtension(p: string): string {
   return p.replace(/\.(ts|tsx|mts|cts)$/, '');
@@ -203,6 +197,7 @@ describe('harness boundary detector (parses real import syntax only)', () => {
       'type-position import': `type T = import('../../permission-relay/index.ts').Foo;`,
       'the harness barrel': `import { Harness } from '../../harness/index.ts';`,
       ClaudeHarness: `import { ClaudeHarness } from '../../harness/claude.ts';`,
+      'the Claude history reader': `import { createClaudeTranscriptChat } from '../../harness/claude-chat.ts';`,
       'the Claude launch': `import { createClaudeSession } from '../../harness/claude-session.ts';`,
       'the Claude transcript path leaf': `import { claudeTranscriptPath } from '../../harness/claude-transcript-path.ts';`,
       'the parser barrel': `import { parseQuestion } from '../../parser/index.ts';`,
@@ -251,7 +246,7 @@ describe('harness runtime import detector', () => {
   const FROM = join(SRC, 'cli', 'some-module.ts');
 
   test('flags a runtime import of each harness runtime module, and nothing else', () => {
-    for (const module of ['index', 'claude', 'claude-session']) {
+    for (const module of ['index', 'claude', 'claude-session', 'claude-chat']) {
       expect(
         harnessRuntimeImports(FROM, `import { X } from '../harness/${module}.ts';`),
         module,
@@ -281,25 +276,16 @@ describe('harness-neutral modules do not import Claude-specific modules', () => 
     for (const file of NEUTRAL_FILES) {
       expect(files).toContain(join(SRC, file));
     }
-    for (const entry of DEBT) {
-      const file = entry.split(' -> ')[0] as string;
-      expect(files, entry).toContain(join(SRC, file));
-    }
   });
 
-  test('no neutral module imports a Claude-specific one beyond the documented debt', () => {
-    const debt = new Set(DEBT);
-    expect(currentOffences().filter((offence) => !debt.has(offence))).toEqual([]);
-  });
-
-  test('every debt entry is still an offence, so paying one down removes it', () => {
-    const offences = new Set(currentOffences());
-    expect(DEBT.filter((entry) => !offences.has(entry))).toEqual([]);
+  test('no neutral module imports a Claude-specific one', () => {
+    expect(DEBT).toEqual([]);
+    expect(currentOffences()).toEqual([]);
   });
 });
 
 describe('only cli.ts reaches the harness runtime modules at runtime', () => {
-  test('no module outside harness/ imports harness/index, claude or claude-session except as a type', () => {
+  test('no module outside cli.ts and harness/ imports the Claude runtime at runtime', () => {
     const files = allSourceFiles();
     expect(files.length).toBeGreaterThan(150);
     // The rule is not vacuous: the one allowed importer really does import one.

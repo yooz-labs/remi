@@ -227,6 +227,33 @@ describe('validateAgyArgs', () => {
     }
   });
 
+  test.each([
+    ['-w', 'the user or Remi manages git worktrees'],
+    ['--worktree', 'the user or Remi manages git worktrees'],
+    ['--hub', 'Remi manages the hub'],
+    ['--hub-port', 'Remi manages the hub'],
+  ])('%s explains the launch refusal', (flag, reason) => {
+    const result = validateAgyArgs([flag, 'value']);
+    expect(result).toEqual({
+      ok: false,
+      error: expect.stringContaining(reason),
+    });
+    if (!result.ok) expect(result.error).toContain(flag);
+    expect(validateAgyRemoteArgs([flag, 'value']).ok).toBe(false);
+  });
+
+  test('refuses retired --backend flag with interactive PTY message', () => {
+    for (const argv of [['--backend', 'acp'], ['--backend', 'pty'], ['--backend=acp']]) {
+      const res = validateAgyArgs(argv);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toContain('--backend');
+        expect(res.error).toContain('interactive PTY mode only');
+      }
+      expect(validateAgyRemoteArgs(argv).ok).toBe(false);
+    }
+  });
+
   test('refuses acp, positional words, unknown flags, NUL bytes, and unexpected --', () => {
     const acpRes = validateAgyArgs(['acp']);
     expect(acpRes.ok).toBe(false);

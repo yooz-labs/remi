@@ -123,9 +123,7 @@ struct MacSessionDetail: View {
                 session: session,
                 offeredPanes: panes.offeredPanes,
                 terminalUnavailableReason: panes.availability.terminalUnavailableReason(
-                    isLiveSession: session.isLive,
-                    harness: session.harness,
-                    acceptsTypedChat: session.acceptsTypedChat
+                    isLiveSession: session.isLive
                 ),
                 selectedPane: paneSelectionBinding,
                 onCopyID: { copyToPasteboard(session.id) },

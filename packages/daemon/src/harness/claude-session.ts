@@ -77,6 +77,7 @@ import type {
 } from '../session/index.ts';
 import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index.ts';
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
+import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import type {
   CompactionGuardResult,
@@ -241,6 +242,9 @@ export async function createClaudeSession(
   ctx: HarnessLaunchContext,
   admitsBySession: Map<UUID, (input: HookInput) => boolean>,
 ): Promise<HarnessSession> {
+  const checked = validateClaudeLocalArgs(ctx.extraArgs);
+  if (!checked.ok) throw new ClaudeLaunchRefusal(checked.error, 2);
+
   const {
     sessionRegistry,
     sessionStore,
@@ -393,9 +397,14 @@ export async function createClaudeSession(
   // daemons in the same cwd cannot race-claim each other's transcripts
   // through mtime-based discovery.
   try {
+    // The prompt tail is literal. Keep it out of binding resolution and put injected flags
+    // before the separator so Claude sees them as options.
+    const separator = extraArgs.indexOf('--');
+    const optionArgs = separator === -1 ? extraArgs : extraArgs.slice(0, separator);
+    const promptArgs = separator === -1 ? [] : extraArgs.slice(separator);
     // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
     // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
-    const binding = resolveClaudeBinding([...extraArgs, ...(ctx.hostArgs ?? [])], {
+    const binding = resolveClaudeBinding([...optionArgs, ...(ctx.hostArgs ?? [])], {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(
@@ -540,7 +549,7 @@ export async function createClaudeSession(
       {
         sessionId,
         workingDirectory,
-        extraArgs: binding.args,
+        extraArgs: [...binding.args, ...promptArgs],
         passThrough,
         reservedRows,
         ...((browserLaunch || deps.profileEnv || deps.usageFor) && {

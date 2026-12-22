@@ -8,7 +8,7 @@ import { cleanPreviewText } from '@/lib/message-filter';
 import { dedupSessions } from '@/lib/session-dedup';
 import { delegationFrom, withDelegation } from '@/lib/subagent-board';
 import type { ConnectionId, UISession } from '@/types';
-import type { HelloAckMessage } from '@remi/shared';
+import { type HelloAckMessage, type SessionChatMode, isSessionChatMode } from '@remi/shared';
 import type { DiscoverableSession, UUID } from '@remi/shared/types.ts';
 
 /** Map DiscoverableSession status to UISession agent status */
@@ -29,6 +29,11 @@ function disambiguateSessions(sessions: UISession[]): UISession[] {
   });
 }
 
+/** Ignore unknown future wire values so clients fall back to legacy inference safely. */
+function validChatMode(value: unknown): SessionChatMode | undefined {
+  return isSessionChatMode(value) ? value : undefined;
+}
+
 /** What App.tsx has derived from a session-bearing `hello_ack` before it updates the list. */
 export interface HelloAckSessionUpdate {
   readonly connectionId: ConnectionId;
@@ -42,6 +47,7 @@ export interface HelloAckSessionUpdate {
     | 'harness'
     | 'harnessSessionId'
     | 'acceptsTypedChat'
+    | 'chatMode'
     | 'profile'
     | 'attachState'
     | 'isResume'
@@ -55,6 +61,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
   const { connectionId, sessionId, relayConnection, message, profileDisplay } = update;
   const ackClaudeSessionId = update.claudeSessionId;
   const ackTranscriptPath = update.transcriptPath;
+  const ackChatMode = validChatMode(message.chatMode);
   // A session-bearing ack is a current snapshot of its session's delegation (M2): absent fields
   // mean an ordinary session, which clears what a previous socket showed.
   const delegation = delegationFrom(message);
@@ -78,6 +85,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
             ...(message.harness !== undefined && { harness: message.harness }),
             ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
             ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
+            ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
             profile: message.profile,
             profileDisplay,
             // #662/#663: refresh on EVERY hello_ack, not just the
@@ -107,6 +115,7 @@ export function applyHelloAckSession(prev: UISession[], update: HelloAckSessionU
       ...(message.harness !== undefined && { harness: message.harness }),
       ...(message.harnessSessionId !== undefined && { harnessSessionId: message.harnessSessionId }),
       ...(message.acceptsTypedChat !== undefined && { acceptsTypedChat: message.acceptsTypedChat }),
+      ...(ackChatMode !== undefined && { chatMode: ackChatMode }),
       profile: message.profile,
       profileDisplay,
       ...(message.attachState !== undefined && { attachState: message.attachState }),
@@ -159,6 +168,7 @@ export function discoveredSessions(
       const isAttachedViaHelloAck = ds.sessionId === helloAckSessionId;
       const isDaemonSession = ds.source === 'daemon';
       const isInteractable = isActiveSession || isAttachedViaHelloAck || isDaemonSession;
+      const chatMode = validChatMode(ds.chatMode);
       return {
         id: ds.sessionId as UUID,
         name: ds.name || ds.projectPath.split('/').pop() || 'Session',
@@ -179,6 +189,7 @@ export function discoveredSessions(
         ...(ds.harness !== undefined && { harness: ds.harness }),
         ...(ds.harnessSessionId !== undefined && { harnessSessionId: ds.harnessSessionId }),
         ...(ds.acceptsTypedChat !== undefined && { acceptsTypedChat: ds.acceptsTypedChat }),
+        ...(chatMode !== undefined && { chatMode }),
         // A hub-delegated worker's parent and latch (M2); a row without them is no worker.
         ...withDelegationFields(ds),
       };
@@ -236,9 +247,11 @@ export function mergeSessionList(prev: UISession[], merge: SessionListMerge): UI
   }
   result.push(...discovered.map(session => {
     const previous = live.find(item => item.id === session.id && item.connectionId === connectionId);
-    // The ack's chat-writer flag (#1881 P2) survives a list entry that omits it (a relay row).
-    const kept = session.acceptsTypedChat === undefined && previous?.acceptsTypedChat !== undefined
+    // The ack's chat-writer flag (#1881 P2) and explicit chatMode survive a list entry that omits them.
+    const keptAccepts = session.acceptsTypedChat === undefined && previous?.acceptsTypedChat !== undefined
       ? { ...session, acceptsTypedChat: previous.acceptsTypedChat } : session;
+    const kept = keptAccepts.chatMode === undefined && previous?.chatMode !== undefined
+      ? { ...keptAccepts, chatMode: previous.chatMode } : keptAccepts;
     return previous?.attachState ? { ...kept, attachState: previous.attachState } : kept;
   }));
   // Ensure the hello_ack session is always marked connected
