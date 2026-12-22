@@ -210,7 +210,7 @@ test('the hub bounds the client capabilities it forwards to a child (#1818)', as
   }
 });
 
-test('an agy PTY session reports read_only and acceptsTypedChat false on both Direct and Relay', async () => {
+test('Relay forwards a read-only agy control child row and hello_ack unchanged', async () => {
   const deviceKey = await relayV2.generateIdentity();
   const f = await relayChatAcceptanceFixture(
     [Buffer.from(deviceKey.signer.publicKey).toString('base64')],

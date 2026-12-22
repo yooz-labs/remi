@@ -245,6 +245,30 @@ describe('projectComposerReadiness', () => {
         });
       }
     }
+
+    // Conflicting wire fields (e.g. chatMode: 'pty_guarded' or 'structured' on an agy row)
+    // still enforce read_only on both Direct and Relay routes.
+    for (const conflictingMode of ['pty_guarded', 'structured'] as const) {
+      for (const acceptsTypedChat of [false, true, undefined] as const) {
+        const conflictingAgy = makeSession({
+          harness: 'agy',
+          chatMode: conflictingMode,
+          ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
+        });
+        for (const mode of ['direct', 'relay'] as const) {
+          expect(resolveSessionChatMode(conflictingAgy, makeConnection({ mode }))).toEqual({
+            chatMode: 'read_only',
+            explicit: false,
+          });
+          expect(projectComposerReadiness(conflictingAgy, makeConnection({ mode }))).toEqual({
+            status: 'read_only',
+            chatMode: 'read_only',
+            routeMode: mode,
+            message: 'This Antigravity session is read-only from Remi; reply in the terminal.',
+          });
+        }
+      }
+    }
   });
 
   test('legacy Codex omitting chatMode matches v0.9.6 and pre-0.9.6 wire contracts', () => {

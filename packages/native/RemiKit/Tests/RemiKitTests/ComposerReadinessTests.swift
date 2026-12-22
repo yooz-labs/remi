@@ -145,6 +145,71 @@ struct ComposerReadinessTests {
             chatMode: .readOnly, routeMode: .relay, connectionState: .connected, isLiveSession: true,
             isQueued: false, acceptsTypedChat: false, structuredState: nil
         ) == .readOnly(chatMode: .readOnly, routeMode: .relay))
+
+        // Conflicting wire fields on agy stay strictly read_only on Direct and Relay.
+        for route in [ComposerRouteMode.direct, .relay] {
+            for conflicting in [SessionChatMode.ptyGuarded, .structured] {
+                for flag in [false, true, nil] as [Bool?] {
+                    #expect(UnifiedComposerReadiness.project(
+                        chatMode: conflicting, routeMode: route, harness: "agy",
+                        connectionState: .connected, isLiveSession: true, isQueued: false,
+                        acceptsTypedChat: flag, structuredState: .ready
+                    ) == .readOnly(chatMode: .readOnly, routeMode: route))
+                }
+            }
+        }
+    }
+
+    @MainActor @Test func storeEnforcesAgyReadOnlyAgainstConflictingWireChatModeOnDirectAndRelay() throws {
+        let direct = MachineEndpoint(host: "192.0.2.27", port: 28027)
+        let pin = try RelayMachinePin(
+            relayURL: "wss://relay.example.test",
+            machinePublicKey: Data(repeating: 9, count: 32).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        )
+        let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(
+            endpoints: [direct, relay], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+
+        for (endpoint, expectedRoute) in [(direct, ComposerRouteMode.direct), (relay, ComposerRouteMode.relay)] {
+            let machine = try #require(store.machines.first { $0.endpoint == endpoint })
+            let generation = try #require(store.connectionGenerations[endpoint])
+            let hubAck = try decodeHello([
+                "sessionId": NSNull(),
+                "harness": NSNull(),
+                "acceptsTypedChat": NSNull(),
+                "chatMode": NSNull(),
+            ])
+            store.ownedObserveParentHello(endpoint, key: nil)
+            store.receive(.hello(hubAck), from: endpoint, generation: generation)
+
+            let conflictingRow = try decodeSession([
+                "sessionId": "conflicting-agy-\(expectedRoute.rawValue)",
+                "harness": "agy",
+                "acceptsTypedChat": false,
+                "chatMode": "pty_guarded",
+                "wsPort": endpoint.port,
+            ])
+            let list = SessionListResponse(
+                type: "session_list_response",
+                id: "list-conflict-\(expectedRoute.rawValue)",
+                timestamp: "2026-12-21T00:00:00.000Z",
+                sessions: [conflictingRow],
+                requestId: "req-conflict-\(expectedRoute.rawValue)",
+                daemonPorts: nil,
+                machine: nil
+            )
+            store.receive(.sessions(list), from: endpoint, generation: generation)
+            let row = try #require(store.machine(withIdentifier: machine.id)?.sessions.first)
+            #expect(store.composerReadiness(machineID: machine.id, session: row)
+                == .readOnly(chatMode: .readOnly, routeMode: expectedRoute))
+            #expect(!store.nativeChatAvailable(machineID: machine.id, session: row))
+        }
     }
 
     @MainActor @Test func storeRequiresConnectedNonQueuedTransportForPtyGuardedAndMatchesLegacyCodexOmission() throws {

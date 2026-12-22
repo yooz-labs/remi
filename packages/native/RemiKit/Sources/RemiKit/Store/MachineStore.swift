@@ -3021,8 +3021,12 @@ public final class MachineStore {
         }
         let childAttachment = liveStructuredState?.attachments[key.sessionID]
         let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
-        let mode = explicitMode
-            ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+        let mode: SessionChatMode = if harness == "agy" {
+            .readOnly
+        } else {
+            explicitMode
+                ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+        }
         let routeMode: ComposerRouteMode
         if let route {
             routeMode = route.relayPin != nil ? .relay : .direct
@@ -3076,6 +3080,7 @@ public final class MachineStore {
         return UnifiedComposerReadiness.project(
             chatMode: mode,
             routeMode: routeMode,
+            harness: harness,
             connectionState: connectionState,
             isLiveSession: session.source == "daemon",
             isQueued: isQueued,
@@ -3085,11 +3090,7 @@ public final class MachineStore {
     }
 
     public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
-        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
-        if nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased() == "agy" {
-            return false
-        }
-        return composerReadiness(machineID: machineID, session: session).isReady
+        composerReadiness(machineID: machineID, session: session).isReady
     }
 
     public func structuredChatComposerState(machineID: String, session: DiscoverableSession) -> StructuredChatComposerState? {

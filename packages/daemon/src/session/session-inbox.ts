@@ -15,9 +15,7 @@
  * - A request captures the runtime incarnation at admission; at its turn and again at the
  *   effect boundary (the writer's guard) the incarnation, the latch and the fence are checked.
  * - A request that reaches its turn while the runtime is busy is refused `busy`, not queued
- *   further; an open prompt is `prompt_up`; no runtime is `unavailable`. A writer that admits
- *   only at once (`immediateAdmission`, agy ACP) never queues an agent request at all: while
- *   any operation runs or waits, or the writer is not ready, it is refused at admission.
+ *   further; an open prompt is `prompt_up`; no runtime is `unavailable`.
  * - Human input (any authenticated human chat path, or the owner's takeover) sets the
  *   `human_active` latch BEFORE its effect, and tells the writer any readiness it observed is
  *   stale. While it is set, agent input is refused `human_active`. Only `handBack` (the machine
@@ -74,12 +72,6 @@ export interface InboxWriter {
   ): Promise<WriterOutcome>;
   /** Human input reached (or is about to reach) the session: any readiness observed is stale. */
   noteHuman?(): void;
-  /**
-   * A3b: agent input is admitted only when it can be written now. A request that would wait in
-   * the queue (behind a running turn, say) is refused at admission with the writer's readiness,
-   * so it can never be written after the turn it arrived during.
-   */
-  readonly immediateAdmission?: boolean;
 }
 
 /**
@@ -187,15 +179,6 @@ export class SessionInbox {
     }
     const admitted = this.writer.incarnation();
     if (admitted === null) return Promise.resolve(REFUSED_UNAVAILABLE);
-    if (this.writer.immediateAdmission === true) {
-      // Nothing waits: an empty queue and a ready writer, or a refusal now. The operation below
-      // then runs synchronously to the writer's own check-and-write.
-      if (this.running !== null || this.queue.length > 0) {
-        return Promise.resolve({ outcome: 'refused', code: 'busy' });
-      }
-      const ready = this.writer.readiness();
-      if (ready !== 'ready') return Promise.resolve({ outcome: 'refused', code: ready });
-    }
     const sender: InboxSender = { kind: 'agent', parentSessionId };
     const result = this.admit('agent', async () => {
       if (agentTextRefusal(text) !== null) return REFUSED_UNAVAILABLE;

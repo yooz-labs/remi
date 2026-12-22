@@ -16,7 +16,6 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   type HelloAckMessage,
   type ProtocolMessage,
-  type SessionChatMode,
   type UUID,
   createHello,
   createPong,
@@ -35,7 +34,12 @@ import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { resolveDaemonWsTarget } from '../../src/cli/daemon-target.ts';
 import { createConnectionHandlers } from '../../src/cli/handlers/connection-events.ts';
 import { createSessionHandlers } from '../../src/cli/handlers/session-events.ts';
+import {
+  sessionChatMode,
+  sessionHasChatWriter,
+} from '../../src/cli/handlers/session-list-entries.ts';
 import { setPrimarySessionId } from '../../src/cli/session-state.ts';
+import type { HarnessStructuredChat } from '../../src/harness/types.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -114,14 +118,19 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
   const pty = new PTYSession({ command: '/bin/cat', cwd: process.cwd() }, {});
   const port = await reserveRange(1, 50, '127.0.0.1');
   const passive = () => {};
+  // Derive wire chat metadata through the production helpers (`sessionHasChatWriter`,
+  // `sessionChatMode`) for each harness shape; `agy-launch.test.ts` pins `AgyHarness` itself.
+  const harnessShape =
+    harness === 'agy'
+      ? ({ acceptsTypedChat: false } as const)
+      : harness === 'codex'
+        ? ({ acceptsTypedChat: false, structuredChat: {} as HarnessStructuredChat } as const)
+        : ({} as const);
   const acceptsTypedChat =
-    harness === 'agy' ? (id: UUID) => (id === sessionId ? false : undefined) : undefined;
-  const chatMode = (id: UUID): SessionChatMode | undefined => {
-    if (id !== sessionId) return undefined;
-    if (harness === 'agy') return 'read_only';
-    if (harness === 'codex') return 'structured';
-    return 'pty_guarded';
-  };
+    harness === 'agy'
+      ? (id: UUID) => (id === sessionId ? sessionHasChatWriter(harnessShape) : undefined)
+      : undefined;
+  const chatMode = (id: UUID) => (id === sessionId ? sessionChatMode(harnessShape) : undefined);
   setPrimarySessionId(sessionId);
   const connections = createConnectionHandlers({
     sessionRegistry: registry,

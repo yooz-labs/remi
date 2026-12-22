@@ -82,12 +82,16 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
     public static func project(
         chatMode: SessionChatMode,
         routeMode: ComposerRouteMode,
+        harness: String? = nil,
         connectionState: ComposerConnectionState = .connected,
         isLiveSession: Bool,
         isQueued: Bool = false,
         acceptsTypedChat: Bool?,
         structuredState: StructuredChatComposerState?
     ) -> UnifiedComposerReadiness {
+        if harness?.lowercased() == "agy" {
+            return .readOnly(chatMode: .readOnly, routeMode: routeMode)
+        }
         switch chatMode {
         case .structured:
             guard isLiveSession, !isQueued else {

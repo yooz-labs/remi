@@ -80,17 +80,28 @@ export type ComposerConnection = CodexComposerConnection & Pick<ConnectionState,
 /** Resolve the explicit wire `chatMode` when known, else fall back to legacy harness/flag rules. */
 export function resolveSessionChatMode(
   session: Pick<UISession, 'id' | 'connectionId' | 'harness' | 'acceptsTypedChat' | 'chatMode'>,
-  connection?: Pick<ConnectionState, 'connectionId' | 'mode' | 'sessionId' | 'chatMode'> | null,
+  connection?: Pick<ConnectionState, 'connectionId' | 'mode' | 'sessionId' | 'harness' | 'chatMode'> | null,
 ): { readonly chatMode: SessionChatMode; readonly explicit: boolean } {
-  if (isSessionChatMode(session.chatMode)) {
-    return { chatMode: session.chatMode, explicit: true };
-  }
   const connectionMatchesSession =
     connection != null &&
     connection.mode !== 'relay' &&
     connection.sessionId !== null &&
     connection.sessionId === session.id &&
     (!connection.connectionId || connection.connectionId === session.connectionId);
+  const isAgy =
+    session.harness === 'agy' ||
+    (connectionMatchesSession && session.harness === undefined && connection.harness === 'agy');
+  if (isAgy) {
+    return {
+      chatMode: 'read_only',
+      explicit:
+        session.chatMode === 'read_only' ||
+        (connectionMatchesSession && connection.chatMode === 'read_only'),
+    };
+  }
+  if (isSessionChatMode(session.chatMode)) {
+    return { chatMode: session.chatMode, explicit: true };
+  }
   if (connectionMatchesSession && isSessionChatMode(connection.chatMode)) {
     return { chatMode: connection.chatMode, explicit: true };
   }
@@ -161,6 +172,14 @@ export function projectComposerReadiness(
   }
 
   if (chatMode === 'pty_guarded') {
+    if (session.acceptsTypedChat === false) {
+      return {
+        status: 'read_only',
+        chatMode,
+        routeMode,
+        message: `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`,
+      };
+    }
     if (session.source === 'transcript') {
       return {
         status: 'read_only',
