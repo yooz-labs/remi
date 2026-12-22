@@ -9,6 +9,7 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
 import type { CodexVisibleNotice } from '@/lib/codex-startup-notice';
 import {
+  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
   AGY_RELAY_CHAT_UNAVAILABLE,
   type ComposerConnection,
   type ComposerSession,
@@ -34,7 +35,7 @@ import type { ImageUploadState } from './ImageUpload';
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
 
-export { AGY_RELAY_CHAT_UNAVAILABLE };
+export { AGY_ACP_RELAY_CHAT_UNAVAILABLE, AGY_RELAY_CHAT_UNAVAILABLE };
 
 /** Default time before an unbound Codex thread wait surfaces host guidance. */
 export const DEFAULT_CODEX_THREAD_STALL_MS = 10_000;

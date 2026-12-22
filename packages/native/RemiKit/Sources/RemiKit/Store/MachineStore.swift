@@ -446,6 +446,7 @@ public final class MachineStore {
         let harnessSessionId: String?
         let sessionId: String?
         let chatMode: SessionChatMode?
+        let attachState: String?
         let authorityKey: Data?
         let socketEpoch: UUID?
         let isSessionlessHub: Bool
@@ -2994,30 +2995,86 @@ public final class MachineStore {
     public func composerReadiness(machineID: String, session: DiscoverableSession) -> UnifiedComposerReadiness {
         let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
         let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
-        let liveHello: EndpointHelloRecord? = routeBySession[key].flatMap { route in
+        let machine = machine(withIdentifier: machineID)
+        let route = routeBySession[key]
+        let liveHello: EndpointHelloRecord? = route.flatMap { route in
             guard let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
                   let sid = hello.sessionId, WireGuards.same(sid, key.sessionID) else { return nil }
             return hello
         }
-        let explicitMode = session.chatMode ?? liveHello?.chatMode
+        let structuredEndpoint = machine.flatMap { structuredChatEndpoint(for: key, machine: $0) }
+        let liveStructuredState: StructuredChatRouteState? = structuredEndpoint.flatMap { endpoint in
+            guard let machine, let state = structuredChatRoutes[endpoint],
+                  state.lifetime == machine.pairingLifetime,
+                  state.connection == connectionGenerations[endpoint] else { return nil }
+            return state
+        }
+        let childAttachment = liveStructuredState?.attachments[key.sessionID]
+        let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
+        let hasLiveStructuredCapability = childAttachment?.supportsChat == true
+            || (structuredEndpoint.map { endpoint in
+                machine.map { blockedStructuredChat[endpoint] == $0.pairingLifetime } ?? false
+            } ?? false)
+            || liveStructuredState?.controller.blocked == true
         let mode: SessionChatMode
         if let explicitMode {
             mode = explicitMode
-        } else if harness == "codex" {
+        } else if harness == "codex", hasLiveStructuredCapability {
             mode = .structured
         } else {
             mode = SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
         }
         let routeMode: ComposerRouteMode
-        if let route = routeBySession[key] {
+        if let route {
             routeMode = route.relayPin != nil ? .relay : .direct
-        } else if let machine = machine(withIdentifier: machineID) {
+        } else if let machine {
             routeMode = machine.endpoint.relayPin != nil ? .relay : .direct
         } else {
             routeMode = .offline
         }
+        let connectionState: ComposerConnectionState
+        if let machine {
+            switch machine.status {
+            case .connecting:
+                connectionState = .connecting
+            case .connected:
+                if let route {
+                    if connectedRoutes.contains(route)
+                        || helloAcksByEndpoint[route]?.generation == connectionGenerations[route] {
+                        connectionState = .connected
+                    } else if connections[route] != nil
+                        && !failedDirectRoutes.contains(route)
+                        && !failedChildConnections.contains(route) {
+                        connectionState = .connecting
+                    } else {
+                        connectionState = .offline
+                    }
+                } else if machine.endpoint.relayPin != nil
+                    || session.wsPort == nil
+                    || session.wsPort == machine.endpoint.port {
+                    connectionState = .connected
+                } else if let port = session.wsPort {
+                    let child = machine.endpoint.sessionChild(port: port)
+                    if connectedRoutes.contains(child)
+                        || helloAcksByEndpoint[child]?.generation == connectionGenerations[child] {
+                        connectionState = .connected
+                    } else if connections[child] != nil && !failedChildConnections.contains(child) {
+                        connectionState = .connecting
+                    } else {
+                        connectionState = .offline
+                    }
+                } else {
+                    connectionState = .offline
+                }
+            default:
+                connectionState = .offline
+            }
+        } else {
+            connectionState = .offline
+        }
+        let isQueued = liveHello?.attachState == "queued" || childAttachment?.attachState == "queued"
         let signedDirectAttached: Bool
-        if let route = routeBySession[key], route.relayPin == nil,
+        if let route, route.relayPin == nil,
            let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
            hello.authorityKey != nil, hello.attachedSessionID == key.sessionID {
             signedDirectAttached = true
@@ -3030,7 +3087,9 @@ public final class MachineStore {
         return UnifiedComposerReadiness.project(
             chatMode: mode,
             routeMode: routeMode,
+            connectionState: connectionState,
             isLiveSession: session.source == "daemon",
+            isQueued: isQueued,
             acceptsTypedChat: session.acceptsTypedChat,
             signedDirectAttached: signedDirectAttached,
             structuredState: structuredState
@@ -4376,6 +4435,14 @@ public final class MachineStore {
         case .structuredChatAttachment(let sessionID, let attachment, let socket):
             guard let state = structuredChatRoutes[endpoint], state.controller.generation == socket else { return }
             structuredChatRoutes[endpoint]?.attachments[sessionID] = attachment
+            if let attachment {
+                applyChatMetadata(
+                    sessionID: sessionID,
+                    acceptsTypedChat: attachment.acceptsTypedChat,
+                    chatMode: attachment.chatMode,
+                    machineIndex: index
+                )
+            }
             if attachment == nil || attachment?.attached == false {
                 structuredChatRoutes[endpoint]?.unavailableChildren.insert(sessionID)
                 structuredChatRoutes[endpoint]?.requestedChildren.remove(sessionID)
@@ -4548,6 +4615,7 @@ public final class MachineStore {
                 harnessSessionId: acknowledgment.harnessSessionId,
                 sessionId: acknowledgment.sessionId,
                 chatMode: acknowledgment.chatMode,
+                attachState: acknowledgment.attachState,
                 authorityKey: authority,
                 socketEpoch: callbackEpoch,
                 isSessionlessHub: acknowledgment.isSessionlessHub,
@@ -5117,13 +5185,27 @@ public final class MachineStore {
     /// restores them before (or without) the list response that would otherwise carry them. A row
     /// not listed yet takes the fields from its own list entry.
     private func applyAckChatAcceptance(_ acknowledgment: HelloAckMessage, machineIndex index: Int) {
-        guard let sessionID = acknowledgment.sessionId,
-              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }) else { return }
-        if let accepts = acknowledgment.acceptsTypedChat,
+        guard let sessionID = acknowledgment.sessionId else { return }
+        applyChatMetadata(
+            sessionID: sessionID,
+            acceptsTypedChat: acknowledgment.acceptsTypedChat,
+            chatMode: acknowledgment.chatMode,
+            machineIndex: index
+        )
+    }
+
+    private func applyChatMetadata(
+        sessionID: String,
+        acceptsTypedChat: Bool?,
+        chatMode: SessionChatMode?,
+        machineIndex index: Int
+    ) {
+        guard let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }) else { return }
+        if let accepts = acceptsTypedChat,
            machines[index].sessions[row].acceptsTypedChat != accepts {
             machines[index].sessions[row].acceptsTypedChat = accepts
         }
-        if let mode = acknowledgment.chatMode,
+        if let mode = chatMode,
            machines[index].sessions[row].chatMode != mode {
             machines[index].sessions[row].chatMode = mode
         }

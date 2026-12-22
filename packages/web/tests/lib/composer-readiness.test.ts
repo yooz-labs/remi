@@ -9,6 +9,7 @@ import type { HarnessId, SessionChatMode } from '@remi/shared';
 import {
   AGY_ACP_CHAT_UNAVAILABLE,
   AGY_ACP_DIRECT_AUTH_REQUIRED,
+  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
   AGY_RELAY_CHAT_UNAVAILABLE,
   type ComposerConnection,
   type ComposerSession,
@@ -50,22 +51,48 @@ function makeConnection(overrides: Partial<ComposerConnection> = {}): ComposerCo
 }
 
 describe('resolveSessionChatMode', () => {
-  test('prefers explicit session chatMode, then connection chatMode, then legacy fallback', () => {
-    expect(resolveSessionChatMode({ harness: 'agy', acceptsTypedChat: false, chatMode: 'acp_prompt' })).toEqual({
-      chatMode: 'acp_prompt',
-      explicit: true,
-    });
+  test('prefers explicit session chatMode, scopes connection chatMode to matching session, else falls back', () => {
     expect(
-      resolveSessionChatMode(
-        { harness: 'agy', acceptsTypedChat: false },
-        { chatMode: 'acp_prompt' },
-      ),
+      resolveSessionChatMode({
+        id: SID,
+        connectionId: CID,
+        harness: 'agy',
+        acceptsTypedChat: false,
+        chatMode: 'acp_prompt',
+      }),
     ).toEqual({
       chatMode: 'acp_prompt',
       explicit: true,
     });
     expect(
+      resolveSessionChatMode(
+        { id: SID, connectionId: CID, harness: 'agy', acceptsTypedChat: false },
+        { connectionId: CID, mode: 'direct', sessionId: SID, chatMode: 'acp_prompt' },
+      ),
+    ).toEqual({
+      chatMode: 'acp_prompt',
+      explicit: true,
+    });
+    // Mismatched sessionId on connection must NEVER bleed Claude's pty_guarded onto a read-only Agy row.
+    const mismatchedConn = makeConnection({
+      sessionId: '33333333-3333-4333-8333-333333333333',
+      harness: 'claude',
+      chatMode: 'pty_guarded',
+    });
+    const agyRow = makeSession({ harness: 'agy', acceptsTypedChat: false });
+    expect(resolveSessionChatMode(agyRow, mismatchedConn)).toEqual({
+      chatMode: 'read_only',
+      explicit: false,
+    });
+    expect(projectComposerReadiness(agyRow, mismatchedConn)).toMatchObject({
+      status: 'read_only',
+      chatMode: 'read_only',
+      routeMode: 'direct',
+    });
+    expect(
       resolveSessionChatMode({
+        id: SID,
+        connectionId: CID,
         harness: 'agy',
         acceptsTypedChat: true,
         chatMode: 'future_mode' as SessionChatMode,
@@ -74,7 +101,14 @@ describe('resolveSessionChatMode', () => {
       chatMode: 'acp_prompt',
       explicit: false,
     });
-    expect(resolveSessionChatMode({ harness: 'claude', acceptsTypedChat: undefined })).toEqual({
+    expect(
+      resolveSessionChatMode({
+        id: SID,
+        connectionId: CID,
+        harness: 'claude',
+        acceptsTypedChat: undefined,
+      }),
+    ).toEqual({
       chatMode: 'pty_guarded',
       explicit: false,
     });
@@ -204,18 +238,21 @@ describe('projectComposerReadiness', () => {
     expect(unsigned.status !== 'ready' && unsigned.message).not.toContain('reply in the terminal');
 
     // Relay with relayChatView masking acceptsTypedChat: false while preserving chatMode: 'acp_prompt'.
+    // Explicit headless ACP must NOT tell the user to reply in a terminal.
     const relayAcp = makeSession({
       harness: 'agy',
       chatMode: 'acp_prompt',
       acceptsTypedChat: false,
     });
-    expect(projectComposerReadiness(relayAcp, makeConnection({ mode: 'relay' }))).toEqual({
+    const relayAcpReadiness = projectComposerReadiness(relayAcp, makeConnection({ mode: 'relay' }));
+    expect(relayAcpReadiness).toEqual({
       status: 'unavailable',
       chatMode: 'acp_prompt',
       routeMode: 'relay',
       reason: 'relay_not_supported',
-      message: AGY_RELAY_CHAT_UNAVAILABLE,
+      message: AGY_ACP_RELAY_CHAT_UNAVAILABLE,
     });
+    expect(relayAcpReadiness.status !== 'ready' && relayAcpReadiness.message).not.toContain('terminal');
 
     // Direct fenced/auth-off ACP: chatMode is still acp_prompt while acceptsTypedChat is false.
     const closedDirect = projectComposerReadiness(relayAcp, makeConnection({ harness: 'agy' }));

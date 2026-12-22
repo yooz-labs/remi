@@ -17,6 +17,7 @@ import {
 import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
 import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
 import {
+  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
   AGY_RELAY_CHAT_UNAVAILABLE,
   ChatView,
   chatReconnectAvailable,
@@ -296,7 +297,8 @@ describe('acks and lists through the production session state', () => {
     expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
     sessions = onList(sessions, list('agy', undefined));
     expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
-    expect(renderActive(sessions, relay)).toContain(AGY_RELAY_CHAT_UNAVAILABLE);
+    expect(renderActive(sessions, relay)).toContain(AGY_ACP_RELAY_CHAT_UNAVAILABLE);
+    expect(renderActive(sessions, relay)).not.toContain('reply in its terminal');
 
     // Explicit read_only from a modern daemon on Relay tells the user it is an agy PTY session.
     const ptySessions = onAck([], ack({ harness: 'agy', acceptsTypedChat: false, chatMode: 'read_only' }));

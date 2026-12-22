@@ -925,7 +925,10 @@ export function useConnectionManager(
             mc.attachState = message.attachState;
             mc.harness = nextHarness;
             mc.harnessSessionId = nextHarnessSessionId;
-            mc.chatMode = isSessionChatMode(message.chatMode) ? message.chatMode : undefined;
+            mc.chatMode =
+              message.sessionId !== null && isSessionChatMode(message.chatMode)
+                ? message.chatMode
+                : undefined;
             mc.fileDownloadBinding = message.sessionId && nextHarnessSessionId &&
               (nextHarness === 'claude' || nextHarness === 'codex')
               ? {harness: nextHarness, harnessSessionId: nextHarnessSessionId} : undefined;

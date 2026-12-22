@@ -30,6 +30,13 @@ public enum ComposerRouteMode: String, Sendable, Equatable {
     case offline
 }
 
+/// Transport connection state used by unified composer readiness.
+public enum ComposerConnectionState: String, Sendable, Equatable {
+    case connected
+    case connecting
+    case offline
+}
+
 /// One unified composer readiness state across Claude (`pty_guarded`), Codex (`structured`),
 /// Antigravity ACP (`acp_prompt`), and read-only (`read_only`) sessions on Direct and Relay routes.
 public enum UnifiedComposerReadiness: Sendable, Equatable {
@@ -76,14 +83,16 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
     public static func project(
         chatMode: SessionChatMode,
         routeMode: ComposerRouteMode,
+        connectionState: ComposerConnectionState = .connected,
         isLiveSession: Bool,
+        isQueued: Bool = false,
         acceptsTypedChat: Bool?,
         signedDirectAttached: Bool,
         structuredState: StructuredChatComposerState?
     ) -> UnifiedComposerReadiness {
         switch chatMode {
         case .structured:
-            guard isLiveSession else {
+            guard isLiveSession, !isQueued else {
                 return .readOnly(chatMode: .structured, routeMode: routeMode)
             }
             switch structuredState {
@@ -111,14 +120,29 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
             if acceptsTypedChat == false {
                 return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
             }
+            if isQueued {
+                return .readOnly(chatMode: .acpPrompt, routeMode: routeMode)
+            }
+            if connectionState == .connecting {
+                return .connecting(chatMode: .acpPrompt, routeMode: routeMode)
+            }
+            if connectionState != .connected {
+                return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
+            }
             if routeMode == .direct && signedDirectAttached {
                 return .ready(chatMode: .acpPrompt, routeMode: .direct)
             }
             return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
 
         case .ptyGuarded:
-            guard isLiveSession, acceptsTypedChat != false else {
+            guard isLiveSession, !isQueued, acceptsTypedChat != false else {
                 return .readOnly(chatMode: .ptyGuarded, routeMode: routeMode)
+            }
+            if connectionState == .connecting {
+                return .connecting(chatMode: .ptyGuarded, routeMode: routeMode)
+            }
+            if connectionState != .connected {
+                return .unavailable(chatMode: .ptyGuarded, routeMode: routeMode)
             }
             return .ready(chatMode: .ptyGuarded, routeMode: routeMode)
 

@@ -20,9 +20,13 @@ import {
   legacySessionChatMode,
 } from '@remi/shared';
 
-/** The composer notice for an `agy` session reached through the relay (CP-FINAL seam finding 2). */
+/** Notice for a legacy Relay `agy` session whose `chatMode` was omitted (CP-FINAL seam finding 2). */
 export const AGY_RELAY_CHAT_UNAVAILABLE =
   'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
+
+/** Notice for an explicit headless `agy` ACP session (`chatMode === 'acp_prompt'`) reached over Relay. */
+export const AGY_ACP_RELAY_CHAT_UNAVAILABLE =
+  'Antigravity ACP chat is not available over the relay. Connect directly with a signed device to chat with this session.';
 
 /** Notice for an `agy` ACP session whose writer is closed/fenced or whose host has auth disabled. */
 export const AGY_ACP_CHAT_UNAVAILABLE =
@@ -95,13 +99,19 @@ export type ComposerConnection = CodexComposerConnection & Pick<ConnectionState,
 
 /** Resolve the explicit wire `chatMode` when known, else fall back to legacy harness/flag rules. */
 export function resolveSessionChatMode(
-  session: Pick<UISession, 'harness' | 'acceptsTypedChat' | 'chatMode'>,
-  connection?: Pick<ConnectionState, 'chatMode'> | null,
+  session: Pick<UISession, 'id' | 'connectionId' | 'harness' | 'acceptsTypedChat' | 'chatMode'>,
+  connection?: Pick<ConnectionState, 'connectionId' | 'mode' | 'sessionId' | 'chatMode'> | null,
 ): { readonly chatMode: SessionChatMode; readonly explicit: boolean } {
   if (isSessionChatMode(session.chatMode)) {
     return { chatMode: session.chatMode, explicit: true };
   }
-  if (connection && isSessionChatMode(connection.chatMode)) {
+  const connectionMatchesSession =
+    connection != null &&
+    connection.mode !== 'relay' &&
+    connection.sessionId !== null &&
+    connection.sessionId === session.id &&
+    (!connection.connectionId || connection.connectionId === session.connectionId);
+  if (connectionMatchesSession && isSessionChatMode(connection.chatMode)) {
     return { chatMode: connection.chatMode, explicit: true };
   }
   return {
@@ -177,7 +187,7 @@ export function projectComposerReadiness(
         chatMode,
         routeMode,
         reason: 'relay_not_supported',
-        message: AGY_RELAY_CHAT_UNAVAILABLE,
+        message: explicit ? AGY_ACP_RELAY_CHAT_UNAVAILABLE : AGY_RELAY_CHAT_UNAVAILABLE,
       };
     }
     if (session.source === 'transcript') {
