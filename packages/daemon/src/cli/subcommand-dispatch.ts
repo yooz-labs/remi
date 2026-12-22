@@ -155,7 +155,12 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   } = deps;
 
   if (parsedArgs.subcommand === 'profile') {
-    process.exit(await runProfileCommand(parsedArgs.subcommandArgs, remiConfig.profiles));
+    process.exit(
+      await runProfileCommand(parsedArgs.subcommandArgs, remiConfig.profiles, undefined, {
+        host: parsedArgs.host,
+        port: parsedArgs.port,
+      }),
+    );
   }
 
   // Handle 'config' subcommand
