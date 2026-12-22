@@ -55,7 +55,7 @@ import { isNumberedMenu } from './screen-menu.ts';
 /** Which source says a prompt is up, in the order they are checked. */
 export type PromptUp = 'held' | 'terminal' | 'menu';
 
-/** The gate reads (`SessionGateHandle`, backed by `AutoApproveGate`). */
+/** The gate reads (`SessionGateHandle`, backed by `PermissionRelayGate`). */
 export interface PromptUpGate {
   hasMainHold(): boolean;
   /** A live main hold, or a hook-backed prompt waiting in the terminal

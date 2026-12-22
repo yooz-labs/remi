@@ -95,9 +95,13 @@ const NO_ALT_SCREEN = '--no-alt-screen';
  */
 const DENIED_FLAG_REASONS: ReadonlyArray<{ flags: readonly string[]; reason: string }> = [
   {
-    flags: ['-C', '--cd', '--worktree'],
+    flags: ['-C', '--cd'],
     reason:
       'remi identifies the session by its working directory, which this flag changes; change directory first',
+  },
+  {
+    flags: ['--worktree'],
+    reason: 'the user or Remi manages git worktrees; create or open your worktree first',
   },
   {
     flags: [
@@ -121,19 +125,20 @@ const DENIED_FLAG_REASONS: ReadonlyArray<{ flags: readonly string[]; reason: str
     reason: 'it changes who decides approval requests, which remi relays to the phone',
   },
   {
-    flags: ['--search', '--oss', '--local-provider'],
+    flags: ['--search', '--oss', '--local-provider', '--cloud', '--env'],
     reason: 'it changes the session setup in ways remi does not model yet',
   },
 ];
 
 /**
- * Codex subcommand names (and aliases) known to the installed 0.160.0, for the
+ * Codex subcommand names (and aliases through 0.179.0), for the
  * clear refusal when the first positional is one. Not a safety list: see the
  * file header.
  */
 const SUBCOMMAND_NAMES: readonly string[] = [
   'fork',
   'exec',
+  'e',
   'login',
   'logout',
   'mcp',

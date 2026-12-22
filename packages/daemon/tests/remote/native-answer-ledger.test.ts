@@ -18,7 +18,6 @@ import {
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate.ts';
 import {
   createInputHandlers,
   gateAnswerDeps,
@@ -30,6 +29,7 @@ import { HookServer } from '../../src/hooks/hook-server.ts';
 import { SecurePushContexts } from '../../src/notifications/secure-push-contexts.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { NativeAnswerLedger } from '../../src/remote/native-answer-ledger.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
@@ -44,7 +44,12 @@ afterEach(async () => {
 });
 
 async function fixture(
-  options: { beforeApply?: () => void; submitDelay?: () => Promise<void> } = {},
+  options: {
+    beforeApply?: () => void;
+    submitDelay?: () => Promise<void>;
+    maxEntries?: number;
+    retainSeconds?: number;
+  } = {},
 ) {
   const logs: string[] = [];
   configureLogger({ writeLog: (line) => logs.push(line) });
@@ -116,7 +121,7 @@ async function fixture(
     },
     onStatusChange: (status) => api.handleStatusChange(status),
   });
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: registry,
       isInSubagentContext: () => bridge.isInSubagentContext(),
@@ -165,6 +170,8 @@ async function fixture(
       options.beforeApply?.();
       return handlers.guardedAnswer(...args);
     },
+    ...(options.maxEntries !== undefined && { maxEntries: options.maxEntries }),
+    ...(options.retainSeconds !== undefined && { retainSeconds: options.retainSeconds }),
   });
   cleanups.push(async () => {
     gate.forceRelease('owned ledger cleanup');
@@ -500,17 +507,37 @@ test('native ledger current content revision and full-title policy constrain the
   expect(await f.ledger.answer(await f.proof(changed))).toBe('delivered');
 });
 
-// The two 1024-record tests answer 1,023 real held hooks, each under the real subscription lock
-// (#1201: the final authority commit now reaches Claude's held decision). Measured about 21 ms per
-// answer on Bun 1.3.11 (22 s for the loop) and 18 ms on Bun 1.4.2; the queued-PTY test then waits
-// out proof expiry for about 9 s. 30 s left no margin, so these two get 60 s.
-const CAPACITY_TEST_TIMEOUT_MS = 60_000;
+test('native ledger defaults omitted maxEntries and retainSeconds to 1024 and 5 and rejects invalid overrides', async () => {
+  const f = await fixture();
+  expect(Reflect.get(f.ledger, 'maxEntries')).toBe(1024);
+  expect(Reflect.get(f.ledger, 'retainSeconds')).toBe(5);
+  const base = {
+    machinePublicKey: '',
+    rid: '',
+    store: f.store,
+    contexts: f.contexts,
+    runtimeFor: () => undefined,
+    apply: async () => 'stale' as const,
+  };
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1025]) {
+    expect(() => new NativeAnswerLedger({ ...base, maxEntries: bad })).toThrow(RangeError);
+  }
+  for (const bad of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 6]) {
+    expect(() => new NativeAnswerLedger({ ...base, retainSeconds: bad })).toThrow(RangeError);
+  }
+});
+
+// With maxEntries injected to 64 (still crossing the 32-slot per-runtime push cap twice),
+// these tests exercise the exact same global capacity and retention rules without 1,024 sequential
+// held HTTP hooks in CI. Omitted defaults are pinned to 1024 / 5 above.
+const CAPACITY_LIMIT = 64;
+const CAPACITY_TEST_TIMEOUT_MS = 30_000;
 test(
-  'native ledger retains all 1024 actual outcomes across runtime replacement and refuses overflow without applying',
+  'native ledger retains all 64 actual outcomes across runtime replacement and refuses overflow without applying',
   async () => {
-    const f = await fixture();
+    const f = await fixture({ maxEntries: CAPACITY_LIMIT });
     let latest: NativeAnswerMessage | undefined;
-    for (let index = 0; index < 1024; index++) {
+    for (let index = 0; index < CAPACITY_LIMIT; index++) {
       // Real per-runtime push slots are bounded at 32. Replacing the runtime
       // clears those slots, but must not release child-global ledger capacity.
       if (index > 0 && index % 32 === 0) f.restart();
@@ -529,7 +556,7 @@ test(
     const excess = await f.proof(overflow.question);
     expect(await f.ledger.answer(excess)).toBe('busy');
     expect(f.gate.isHeld(overflow.question.id)).toBe(true);
-    expect(f.resolved).toHaveLength(1024);
+    expect(f.resolved).toHaveLength(CAPACITY_LIMIT);
     expect(f.pty.sessionState).toBe('created');
   },
   CAPACITY_TEST_TIMEOUT_MS,
@@ -541,13 +568,15 @@ test(
     const delayEntered = Promise.withResolvers<void>();
     const releaseDelay = Promise.withResolvers<void>();
     const f = await fixture({
+      maxEntries: CAPACITY_LIMIT,
+      retainSeconds: 1,
       submitDelay: async () => {
         delayEntered.resolve();
         await releaseDelay.promise;
       },
     });
     cleanups.push(async () => releaseDelay.resolve());
-    for (let index = 0; index < 1023; index++) {
+    for (let index = 0; index < CAPACITY_LIMIT - 1; index++) {
       if (index > 0 && index % 32 === 0) f.restart();
       const held = await f.hold();
       expect(await f.ledger.answer(await f.proof(held.question))).toBe('delivered');
@@ -570,7 +599,7 @@ test(
     expect(f.output()).not.toContain('y\r');
     const held = await f.hold();
     const excess = await f.proof(held.question);
-    while (Math.floor(Date.now() / 1000) <= proof.expiresAt + 5) await Bun.sleep(20);
+    while (Math.floor(Date.now() / 1000) <= proof.expiresAt + 1) await Bun.sleep(20);
     expect(f.output()).not.toContain('y\r');
     expect(await f.ledger.answer(excess)).toBe('busy');
     expect(f.gate.isHeld(held.question.id)).toBe(true);
@@ -586,7 +615,7 @@ test(
     expect(await (await held.response).json()).toMatchObject({
       hookSpecificOutput: { decision: { behavior: 'allow' } },
     });
-    expect(f.resolved).toHaveLength(1025);
+    expect(f.resolved).toHaveLength(CAPACITY_LIMIT + 1);
     expect(f.resolved.filter((id) => id === question.id)).toHaveLength(1);
   },
   CAPACITY_TEST_TIMEOUT_MS,

@@ -18,15 +18,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DEFAULT_CONFIG } from '../../src/config/config.ts';
-import {
-  AGY_ACP_RECEIPT_RELATIVE,
-  AGY_SETTINGS_RELATIVE,
-  AGY_SIGN_IN_TOKEN_RELATIVE,
-  buildAcpEnv,
-  buildAcpReceipt,
-  fileSha256,
-  writeAcpReceipt,
-} from '../../src/harness/agy/acp-qualification.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
 import {
   type HubHandle,
@@ -38,8 +29,6 @@ import {
 import { reserveRange } from '../session/port-test-helpers.ts';
 
 const ENTRY = path.resolve(import.meta.dir, '../../src/entry.ts');
-/** A3b: the ACP protocol fixture stands in for agy, pinned by a receipt like a qualified binary. */
-const AGY_FIXTURE = path.resolve(import.meta.dir, '../harness/agy/fixtures/fake-agy-acp.ts');
 
 // The descriptor 3 probe uses `true`, a regular builtin: a redirection error on the special
 // builtin `:` makes dash (Linux `/bin/sh`) exit with status 2 before `argv` is written.
@@ -72,8 +61,6 @@ interface Rig {
   repo: string;
   env: Record<string, string | undefined>;
   log: { text: string };
-  /** A3b: the owner-provisioned (here, test-made) strict agy home the hub's ACP launches use. */
-  agyHome: string;
 }
 
 let rig: Rig;
@@ -306,34 +293,6 @@ beforeAll(async () => {
   }
   fs.writeFileSync(path.join(bin, 'sh-path'), '#!/bin/sh\necho "$PATH"\n', { mode: 0o755 });
   fs.symlinkSync(process.execPath, path.join(bin, 'bun'));
-  // A3b: agy over ACP, qualified the way the daemon reads it: a strict home outside $HOME holding
-  // settings and a sign-in token, `[agy] hub_backend = "acp"`, and a 0600 receipt pinning `agy`.
-  const agyHome = fs.realpathSync(fs.mkdtempSync(path.join(work, 'agy-home-')));
-  fs.chmodSync(agyHome, 0o700);
-  fs.mkdirSync(path.join(agyHome, path.dirname(AGY_SETTINGS_RELATIVE)), { recursive: true });
-  fs.writeFileSync(path.join(agyHome, AGY_SETTINGS_RELATIVE), '{"toolPermission":"strict"}\n');
-  fs.writeFileSync(path.join(agyHome, AGY_SIGN_IN_TOKEN_RELATIVE), 'fake-token', { mode: 0o600 });
-  const agy = path.join(bin, 'agy');
-  fs.writeFileSync(agy, `#!/bin/sh\nexec '${process.execPath}' '${AGY_FIXTURE}' "$@"\n`, {
-    mode: 0o755,
-  });
-  fs.mkdirSync(path.join(home, '.remi'), { recursive: true });
-  fs.writeFileSync(
-    path.join(home, '.remi', 'config.toml'),
-    `[agy]\nhub_backend = "acp"\nacp_home = "${agyHome}"\n`,
-  );
-  writeAcpReceipt(
-    path.join(home, '.remi', AGY_ACP_RECEIPT_RELATIVE),
-    buildAcpReceipt({
-      binary: { path: fs.realpathSync(agy), sha256: fileSha256(agy), version: 'fixture' },
-      home: agyHome,
-      settingsSha256: fileSha256(path.join(agyHome, AGY_SETTINGS_RELATIVE)),
-      settings: { toolPermission: 'strict' },
-      userConfig: {},
-      envKeys: Object.keys(buildAcpEnv(process.env, agyHome, '/t')).sort(),
-      qualifiedAt: new Date().toISOString(),
-    }),
-  );
   const server = FakeAppServer.start();
   const port = await reserveRange(20, 50, DEFAULT_CONFIG.daemon.bind);
   const overrides = {
@@ -353,7 +312,7 @@ beforeAll(async () => {
       }
     })().catch(() => {});
   }
-  rig = { hub, server, fake, repo, env: isolatedEnv(home, overrides), log, agyHome };
+  rig = { hub, server, fake, repo, env: isolatedEnv(home, overrides), log };
 }, 30_000);
 
 afterAll(async () => {
@@ -701,50 +660,11 @@ describe('interactive subagents through the hub, the shim and the private channe
     fs.rmSync(path.join(home, 'rules'), { recursive: true });
   }, 60_000);
 
-  test('an agy ACP worker: the hub sends to it, confirmed by agy settling the prompt (A3b)', async () => {
-    const agyPrompts = (): string[] => {
-      const file = path.join(rig.agyHome, '.fake-agy', 'frames.jsonl');
-      if (!fs.existsSync(file)) return [];
-      return fs
-        .readFileSync(file, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((l) => JSON.parse(l) as Record<string, unknown>)
-        .filter((f) => f['method'] === 'session/prompt')
-        .map((f) =>
-          (f['params'] as { prompt: { text: string }[] }).prompt.map((b) => b.text).join(''),
-        );
-    };
-    const spawned = await mcp.call('spawn_agent', { harness: 'agy' });
-    expect(spawned.value['outcome'], `${spawned.text}\n${rig.log.text.slice(-2000)}`).toBe(
-      'accepted',
-    );
-    const agentId = spawned.value['agent_id'] as string;
-    const sendOnce = (message: string, requestId: string) =>
-      mcp.call('send_message', { agent_id: agentId, message, request_id: requestId });
-    // The worker reports ready once its ACP session is set up; until then a send is refused.
-    let sent = await sendOnce('hello agy worker', 'agy-1');
-    for (let i = 0; i < 100 && sent.value['outcome'] === 'refused'; i++) {
-      await new Promise((r) => setTimeout(r, 200));
-      sent = await sendOnce('hello agy worker', 'agy-1');
-    }
-    expect(sent.value, sent.text).toEqual({ outcome: 'accepted', method: 'session/prompt' });
-    expect(agyPrompts()).toEqual(['hello agy worker']);
-    const read = await mcp.call('read_messages', { agent_id: agentId });
-    const entries = read.value['entries'] as Array<Record<string, unknown>>;
-    expect(
-      entries.some(
-        (e) => e['kind'] === 'input' && e['sender'] === 'agent' && e['text'] === 'hello agy worker',
-      ),
-    ).toBe(true);
-    // A repeated request id is never written twice.
-    expect((await sendOnce('hello agy worker', 'agy-1')).value).toEqual(sent.value);
-    expect(agyPrompts()).toEqual(['hello agy worker']);
-    expect((await mcp.call('close_agent', { agent_id: agentId })).value).toEqual({
-      closed: true,
-      fenced: true,
-    });
-  }, 90_000);
+  test('agy is refused as unsupported for M1 interactive subagent delegation', async () => {
+    const refused = await mcp.call('spawn_agent', { harness: 'agy' });
+    expect(refused.value['outcome']).toBe('refused');
+    expect(refused.value['code']).toBe('unsupported');
+  });
 
   test('close_agent ends the delegation, idempotently; the session stays for the human', async () => {
     // Answered once the worker confirmed it is fenced.

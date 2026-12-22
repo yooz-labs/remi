@@ -337,6 +337,7 @@ describe('validateCodexArgs: a Codex subcommand name as the first positional is 
   const SUBCOMMANDS = [
     'fork',
     'exec',
+    'e',
     'login',
     'logout',
     'mcp',
@@ -399,7 +400,7 @@ describe('validateCodexArgs: a Codex subcommand name as the first positional is 
 });
 
 describe('validateCodexArgs: flags remi knows it must not pass, with the reason', () => {
-  const CWD_FLAGS = ['--cd', '--worktree'];
+  const CWD_FLAGS = ['--cd'];
   const SERVER_FLAGS = [
     '--config',
     '--enable',
@@ -412,7 +413,7 @@ describe('validateCodexArgs: flags remi knows it must not pass, with the reason'
     '--remote-auth-token-env',
   ];
   const APPROVAL_FLAGS = ['--approve-for-me', '--not-so-yolo'];
-  const SETUP_FLAGS = ['--search', '--oss', '--local-provider'];
+  const SETUP_FLAGS = ['--search', '--oss', '--local-provider', '--cloud', '--env'];
 
   function reasonedRefusal(args: string[], flag: string, reason: string): void {
     const error = refusal(validateCodexArgs(args));
@@ -465,9 +466,15 @@ describe('validateCodexArgs: flags remi knows it must not pass, with the reason'
     reasonedRefusal([`${flag}=value`], flag, reason);
   });
 
-  test('-C, --cd and --worktree say why: the session is identified by its working directory', () => {
-    for (const flag of ['-C', '--cd', '--worktree']) {
+  test('-C and --cd say why: the session is identified by its working directory', () => {
+    for (const flag of ['-C', '--cd']) {
       expect(refusal(validateCodexArgs([flag, '/x']))).toContain('change directory first');
+    }
+  });
+
+  test('worktree flags name who manages worktrees', () => {
+    for (const args of [['--worktree'], ['--worktree=value'], ['--worktree', 'value']]) {
+      reasonedRefusal(args, '--worktree', 'the user or Remi manages git worktrees');
     }
   });
 
@@ -659,6 +666,9 @@ describe('validateCodexRemoteArgs: the default-deny allowlist', () => {
       '--local-provider',
       '--cd',
       '--worktree',
+      'e',
+      '--cloud',
+      '--env',
     ];
     for (const arg of others) {
       expect(remoteRefused([arg]), arg).toContain('not allowed');

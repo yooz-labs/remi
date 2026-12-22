@@ -5,7 +5,7 @@
  */
 
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
-import type { HarnessId, SessionProfileRef } from '@remi/shared';
+import type { HarnessId, SessionChatMode, SessionProfileRef } from '@remi/shared';
 import type { QuestionResolvedMessage } from '@remi/shared/protocol.ts';
 import type { AgentStatus, MessageState, Timestamp, UUID } from '@remi/shared/types.ts';
 
@@ -58,6 +58,7 @@ export interface StructuredChatChildRoute {
   readonly threadId: string | null;
   readonly attachState: 'attached' | 'queued' | undefined;
   readonly capabilitySupported: boolean;
+  readonly chatMode?: SessionChatMode;
 }
 
 /** Currently in-flight structured chat submission on a connection. */
@@ -94,6 +95,8 @@ export interface ConnectionState {
   /** Harness binding on this connection's latest hello_ack. */
   readonly harness?: HarnessId;
   readonly harnessSessionId?: string | null;
+  /** Explicit remote chat mode on this connection's latest hello_ack, if sent. */
+  readonly chatMode?: SessionChatMode;
   /** Ephemeral browser receiver owned by this concrete connection. */
   readonly browserLinks?: import('@/lib/browser-links').BrowserLinksState;
   /** Independently owned child browser receivers on the encrypted machine channel. */
@@ -181,12 +184,6 @@ export interface UIMessage {
     readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain';
     readonly label: string;
   };
-  /**
-   * Sent to an Antigravity ACP session: `chatSubmission` settles only from that session's
-   * `user_input_result`, a refusal naming this id, or the loss of its connection, never from the
-   * receipt `ack` (`lib/acp-chat.ts`).
-   */
-  readonly acpChat?: boolean;
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;
@@ -289,6 +286,11 @@ export interface UISession {
    * before for Claude and Codex (`chatUnavailableReason`).
    */
   readonly acceptsTypedChat?: boolean;
+  /**
+   * Explicit remote chat mode from `hello_ack` and the session list (`'pty_guarded' | 'structured' |
+   * 'read_only'`). Absent from older daemons; projected via `projectComposerReadiness`.
+   */
+  readonly chatMode?: SessionChatMode;
   /**
    * This entry is a subagent view spawned by a parent session, not a
    * top-level session (epic #499 phase 3). Its `id` is the subagent's

@@ -76,7 +76,8 @@ capture loss retires the old view. No old incarnation follows a new grant.
 
 ## Develop integration (2026-10-30)
 
-The [integration receipt](terminal-view-service-integration-qualification.json)
+The integration receipt (`terminal-view-service-integration-qualification.json`,
+preserved in git history at commit `c57aa1cd`)
 records local qualification after merging develop `7f5dd87a`
 into the existing service branch without rewriting history. The single runner
 conflict retains the current three isolated workers, five-minute target and
@@ -121,7 +122,8 @@ acceptance remains separate.
 
 ## Pre-integration expanded qualification (2026-10-24)
 
-The [expanded receipt](terminal-view-service-expanded-qualification.json) records
+The expanded receipt (`terminal-view-service-expanded-qualification.json`,
+preserved in git history at commit `c57aa1cd`) records
 320 passing source cases on each Mac Bun pin (3,509/3,504 parent
 assertions), all five TypeScript configurations, lint (zero errors/68 baseline
 warnings), exact CI spelling, whitespace and bundle notices. Both actual five-minute
@@ -161,7 +163,8 @@ deadline or allowance was expanded. Per-scenario metadata survives owned cleanup
 The old missing-state-path failure remains preserved and its precise cause is
 unconfirmed: broad/narrow traces and the exact restored old binary passed. Current
 qualification follows the explicit fixture ownership and setup changes; it does
-not establish a runtime/JIT diagnosis. The [earlier checkpoint](terminal-view-service-progress.json)
+not establish a runtime/JIT diagnosis. The earlier checkpoint
+(`terminal-view-service-progress.json`, preserved in git history at commit `c57aa1cd`)
 remains a historical partial receipt, and no failed campaign is regraded.
 
 The hosted checkpoint exposed five obsolete pre-service close assertions. Real
@@ -197,7 +200,8 @@ failed cases and 25 unvisited files. Logged passing-case durations total
 1,192.23 seconds; those remaining files took 37.02 seconds in the prior passing
 run. This establishes active execution at the deadline, not a diagnosed hang.
 
-The [CI correction receipt](terminal-view-service-ci-validation.json) records
+The CI correction receipt (`terminal-view-service-ci-validation.json`, preserved in
+git history at commit `c57aa1cd`) records
 allocation of the unused target-lane budget to the same complete shared-cache
 cohort. The 22-minute controller ceiling, ten-second cleanup reserve, five-minute
 target cap, 25-minute job bound, case/ownership checks and coverage threshold stay
@@ -210,7 +214,8 @@ complete suite must finish and pass before merge; elapsed time alone is no waive
 
 ## Historical source qualification and failed 1 MiB gate
 
-The [source receipt](terminal-view-service-source-qualification.json) records
+The source receipt (`terminal-view-service-source-qualification.json`, preserved in
+git history at commit `c57aa1cd`) records
 261 passing cases on each Mac Bun pin (3,197/3,194 parent assertions), five
 TypeScript configurations, lint (zero errors/68 unchanged warnings), exact
 CItypos1.28.4, whitespace and bundle notices. Real private-CA signed WSS, identities,

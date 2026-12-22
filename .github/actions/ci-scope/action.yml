@@ -1,5 +1,5 @@
 name: Classify CI scope
-description: Classify CI scope and validate its contracts
+description: Classify CI scope and validate workflows
 inputs:
   mode:
     description: Run classify, validate, or both (all)
@@ -35,9 +35,6 @@ outputs:
   relay_soak:
     value: ${{ steps.scope.outputs.relay_soak }}
     description: Actual 61-minute relay gate
-  macos:
-    value: ${{ steps.scope.outputs.macos }}
-    description: macOS shell build and tests
 runs:
   using: composite
   steps:
@@ -47,12 +44,12 @@ runs:
       shell: bash
       run: python3 .github/scripts/ci-scope.py --validation-needed
     - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      if: inputs.mode != 'validate' || steps.validation.outputs.validation_required != 'false'
+      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
       with:
         version: 0.12.23
         enable-cache: false
     - name: Install pinned PyYAML
-      if: inputs.mode != 'validate' || steps.validation.outputs.validation_required != 'false'
+      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
       shell: bash
       run: |
         set -euo pipefail
@@ -73,19 +70,10 @@ runs:
         PYTHONPATH: ${{ runner.temp }}/remi-ci-python
         ACTIONLINT: ${{ runner.temp }}/remi-ci-tools/actionlint
       run: python3 .github/scripts/check-ci-scope.py
-    - name: Validate workflow YAML and execution contracts
-      if: inputs.mode != 'classify' && steps.validation.outputs.validation_required != 'false'
-      shell: bash
-      env:
-        PYTHONPATH: ${{ runner.temp }}/remi-ci-python
-        ACTIONLINT: ${{ runner.temp }}/remi-ci-tools/actionlint
-      run: python3 .github/scripts/workflow-scope.py
     - name: Classify complete diff
       id: scope
       if: inputs.mode != 'validate'
       shell: bash
-      env:
-        PYTHONPATH: ${{ runner.temp }}/remi-ci-python
       run: python3 .github/scripts/ci-scope.py
     - name: Validate mandatory scope outputs
       if: inputs.mode != 'validate'
@@ -101,5 +89,4 @@ runs:
         CI_SCOPE_TEST: ${{ steps.scope.outputs.test }}
         CI_SCOPE_RELAY: ${{ steps.scope.outputs.relay }}
         CI_SCOPE_RELAY_SOAK: ${{ steps.scope.outputs.relay_soak }}
-        CI_SCOPE_MACOS: ${{ steps.scope.outputs.macos }}
       run: python3 .github/scripts/check-scope-output.py

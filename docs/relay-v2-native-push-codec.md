@@ -86,13 +86,12 @@ Scoped validation at the source checkpoint `aa7ff637` and test checkpoint
   base still lack secure-push cases in daemon `Connection`/`attach-client`;
   the separately owned consumer fixes and merged-head gates remain required.
 
-Reproduce the scoped tests from a frozen checkout with owned output directories:
+Reproduce the shared vector checks from a frozen checkout (the historical
+`NativePushCodecTests` suite in the retired `RemiTests` target of
+`packages/macos/Remi.xcodeproj` was retired with `packages/macos` in favor of
+`packages/native`):
 
 ```sh
-xcodebuild test -project packages/macos/Remi.xcodeproj -scheme Remi \
-  -destination platform=macOS -derivedDataPath "$OWNED/DerivedData" \
-  -resultBundlePath "$OWNED/codec.xcresult" \
-  -only-testing:RemiTests/NativePushCodecTests CODE_SIGNING_ALLOWED=NO
 bun test packages/shared/tests/relay/push.test.ts \
   packages/shared/tests/relay/push-vectors.test.ts
 uv run --with cryptography python scripts/verify-push-vectors.py

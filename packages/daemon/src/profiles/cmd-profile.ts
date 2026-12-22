@@ -1,10 +1,16 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { errorToString } from '@remi/shared';
 import { PROFILE_USAGE } from '../cli/help.ts';
+import {
+  RemoteProfileStatusUnsupported,
+  fetchRemoteProfileStatus,
+  formatRemoteProfileStatus,
+} from '../cli/profile-ls-client.ts';
 import { CONFIG_PATH, parseConfigText } from '../config/config.ts';
 import { remiHome } from '../config/remi-home.ts';
-import { SessionRegistryFile } from '../session/session-registry-file.ts';
+import { DEFAULT_BASE_PORT, SessionRegistryFile } from '../session/session-registry-file.ts';
 import { SessionStore } from '../session/session-store.ts';
 import {
   editConfigFile,
@@ -479,6 +485,51 @@ async function runLogin(
   });
 }
 
+const LS_VALUE_OPTIONS = ['--host', '--port'];
+function lsArgsOptions(
+  args: readonly string[],
+): { host?: string; port?: number; error?: string } | undefined {
+  let host: string | undefined;
+  let port: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    let name: string;
+    let value: string | undefined;
+    if (LS_VALUE_OPTIONS.includes(arg)) {
+      name = arg;
+      value = args[i + 1];
+      if (value === undefined || value.startsWith('-')) {
+        return { error: `Error: ${name} requires a value.` };
+      }
+      i++;
+    } else if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      name = arg.slice(0, eq);
+      if (!LS_VALUE_OPTIONS.includes(name)) return undefined;
+      value = arg.slice(eq + 1);
+      if (!value) return { error: `Error: ${name} requires a value.` };
+    } else {
+      return undefined;
+    }
+
+    if (name === '--host') {
+      if (host !== undefined) return undefined;
+      host = value;
+    } else if (name === '--port') {
+      if (port !== undefined) return undefined;
+      if (!/^\d+$/.test(value)) {
+        return { error: `Error: Invalid port "${value}". Must be 1-65535.` };
+      }
+      const parsed = Number.parseInt(value, 10);
+      if (parsed < 1 || parsed > 65535) {
+        return { error: `Error: Invalid port "${value}". Must be 1-65535.` };
+      }
+      port = parsed;
+    }
+  }
+  return { ...(host !== undefined && { host }), ...(port !== undefined && { port }) };
+}
+
 export async function runProfileCommand(
   args: readonly string[],
   profiles: Profiles,
@@ -488,18 +539,59 @@ export async function runProfileCommand(
     cwd?: string;
     liveRegistry?: SessionRegistryFile;
     sessionStore?: SessionStore;
+    host?: string | undefined;
+    port?: number | undefined;
+    fetchRemoteProfiles?: typeof fetchRemoteProfileStatus;
   } = {},
 ): Promise<number> {
-  if ('error' in profiles) {
-    io.err(profiles.error);
-    return 1;
-  }
   const [verb, id, ...rest] = args;
-  const cwd = paths.cwd ?? process.cwd();
-  const configPath = paths.configPath ?? CONFIG_PATH;
-  const timeoutMs = profileCheckTimeoutSeconds(profiles) * 1000;
-  if (verb === 'add') return add(args.slice(1), configPath, io);
-  if (verb === 'ls' && args.length === 1) {
+  if (verb === 'ls') {
+    const lsOpts = lsArgsOptions(args.slice(1));
+    if (!lsOpts) {
+      io.err('Usage: remi profile ls [--host <host>] [--port <port>]');
+      return 1;
+    }
+    if (lsOpts.error) {
+      io.err(lsOpts.error);
+      return 1;
+    }
+    const host = lsOpts.host ?? paths.host;
+    const envPort = process.env['REMI_PORT']
+      ? Number.parseInt(process.env['REMI_PORT'], 10)
+      : undefined;
+    const explicitPort =
+      lsOpts.port ??
+      paths.port ??
+      (envPort !== undefined && !Number.isNaN(envPort) ? envPort : undefined);
+    if (host !== undefined) {
+      const fetchRemote = paths.fetchRemoteProfiles ?? fetchRemoteProfileStatus;
+      try {
+        const result = await fetchRemote(host, explicitPort ?? DEFAULT_BASE_PORT);
+        if (result.refused === 'profiles_invalid') {
+          io.err(
+            "This machine's profile settings have an error. Run remi profile ls on the machine.",
+          );
+          return 1;
+        }
+        if (result.refused) {
+          io.err(`Remote daemon refused profile status (${result.refused}).`);
+          return 1;
+        }
+        for (const line of formatRemoteProfileStatus(result.profiles)) {
+          io.out(line);
+        }
+        return 0;
+      } catch (err) {
+        io.err(errorToString(err));
+        return err instanceof RemoteProfileStatusUnsupported ? 2 : 1;
+      }
+    }
+    if ('error' in profiles) {
+      io.err(profiles.error);
+      return 1;
+    }
+    const cwd = paths.cwd ?? process.cwd();
+    const timeoutMs = profileCheckTimeoutSeconds(profiles) * 1000;
     io.out('default (built-in): your existing sign-ins; remi changes nothing');
     for (const [name, profile] of Object.entries(profiles.entries)) {
       io.out(`${name}  ${profile.label}${profiles.default === name ? ' (machine default)' : ''}`);
@@ -507,6 +599,14 @@ export async function runProfileCommand(
     }
     return 0;
   }
+  if ('error' in profiles) {
+    io.err(profiles.error);
+    return 1;
+  }
+  const cwd = paths.cwd ?? process.cwd();
+  const configPath = paths.configPath ?? CONFIG_PATH;
+  const timeoutMs = profileCheckTimeoutSeconds(profiles) * 1000;
+  if (verb === 'add') return add(args.slice(1), configPath, io);
   if (verb === 'rename') {
     const opts = argsOptions(rest);
     if (

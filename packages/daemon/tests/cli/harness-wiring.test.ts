@@ -17,17 +17,31 @@ const cli = stripComments(
   readFileSync(resolve(import.meta.dir, '..', '..', 'src', 'cli.ts'), 'utf8'),
 );
 
+const source = (file: string) =>
+  stripComments(readFileSync(resolve(import.meta.dir, '../../src/cli', file), 'utf8'));
+const endpoints = source('session-endpoints.ts');
+const hub = source('hub-runtime.ts');
+const wrapper = source('wrapper-runtime.ts');
+
 /** The text of the call that starts at `opener`, up to its closing `});`. */
 function call(opener: string): string {
-  const start = cli.indexOf(opener);
+  const start = endpoints.indexOf(opener);
   if (start === -1) throw new Error(`cli.ts has no ${opener}`);
-  return cli.slice(start, cli.indexOf('\n});', start));
+  return endpoints.slice(start, endpoints.indexOf('\n  });', start));
 }
 
 describe('cli.ts passes the harness to its handlers (#1179)', () => {
+  test('the entry point connects the handler factories to the harness registry and adapter events', () => {
+    expect(cli).toMatch(/createConnectionWiring\(\{[\s\S]*?harnessRegistry,/);
+    expect(cli).toMatch(/createResumeHandlers\(\{[\s\S]*?harnessRegistry,/);
+    expect(cli).toMatch(/createSessionManagement\(\{[\s\S]*?harnessRegistry,/);
+    expect(cli).toMatch(/createSharedEvents\(\{[\s\S]*?createSessionHandlers_,/);
+    expect(cli).toMatch(/registerNetworkAdapters\(\{[\s\S]*?eventRouting,/);
+  });
+
   test("the connection handlers get the daemon's harness and the available harnesses", () => {
     const block = call('createConnectionHandlers({');
-    expect(block).toContain('\n  harnessId,');
+    expect(block).toContain('\n    harnessId,');
     expect(block).toContain('harnesses: () => harnessRegistry.available(),');
     // A hub hosts no session, so its session-less ack must not name a harness (G9).
     expect(block).toContain('hubMode: serveMode,');
@@ -35,14 +49,14 @@ describe('cli.ts passes the harness to its handlers (#1179)', () => {
 
   test("the resume handlers get the daemon's harness and the available harnesses", () => {
     const block = call('createResumeSessionHandlers({');
-    expect(block).toContain('\n  harnessId,');
+    expect(block).toContain('\n    harnessId,');
     expect(block).toContain('harnesses: () => harnessRegistry.available(),');
   });
 
   test('the shared events name the create event; startSession is not a client-message event (#1129)', () => {
-    const start = cli.indexOf('let sharedEvents = {');
+    const start = endpoints.indexOf('let sharedEvents: Partial<AdapterEvents> = {');
     expect(start, 'the shared event object exists').toBeGreaterThan(-1);
-    const block = cli.slice(start, cli.indexOf('\n};', start));
+    const block = endpoints.slice(start, endpoints.indexOf('\n  };', start));
     // #1749: the handler runs inside the per-request remote-policy scope (RemotePolicyScope).
     expect(block).toContain(
       'onCreateSessionRequest: inPolicyScope(createSessionHandlers_.onCreateSessionRequest),',
@@ -59,7 +73,7 @@ describe('cli.ts passes the harness to its handlers (#1179)', () => {
   });
 
   test("the current-session resolver gets the daemon's harness", () => {
-    expect(call('makeCurrentSessionResolver({')).toContain('\n  harnessId,');
+    expect(call('makeCurrentSessionResolver({')).toContain('\n    harnessId,');
   });
 
   test('the create-session handlers get the registry', () => {
@@ -67,7 +81,9 @@ describe('cli.ts passes the harness to its handlers (#1179)', () => {
   });
 
   test('both live-sessions registrations name the harness', () => {
-    const registrations = cli.split('liveSessionsRegistry.register({').slice(1);
+    expect(cli).toMatch(/await startHubOrDaemonRuntime\(/);
+    expect(cli).toMatch(/await startWrapperRuntime\(/);
+    const registrations = `${hub}\n${wrapper}`.split('liveSessionsRegistry.register({').slice(1);
     expect(registrations).toHaveLength(2);
     for (const rest of registrations) {
       expect(rest.slice(0, rest.indexOf('});'))).toContain('...liveEntryHarness(),');

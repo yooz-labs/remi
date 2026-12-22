@@ -47,8 +47,6 @@ import type { Question, ResolvedBy, UUID } from '@remi/shared';
 import { hasLiveQuestionOnScreen } from '../api/live-questions.ts';
 import { QuestionPresenceTracker } from '../api/question-presence-tracker.ts';
 import type { SubagentViewRegistry } from '../api/subagent-view-registry.ts';
-import { ALWAYS_ESCALATE_TOOLS } from '../auto-approve/index.ts';
-import type { SubagentAlertSink } from '../auto-approve/index.ts';
 import { resolveClaudeBinding } from '../cli/claude-binding.ts';
 import { permissionHoldPolicy } from '../cli/hold-policy.ts';
 import { log, logError } from '../cli/logger.ts';
@@ -68,6 +66,8 @@ import type {
 } from '../hooks/index.ts';
 import type { NotificationDispatcher } from '../notifications/notification-dispatcher.ts';
 import { OutputProcessor } from '../parser/output-processor.ts';
+import { ALWAYS_ESCALATE_TOOLS } from '../permission-relay/index.ts';
+import type { SubagentAlertSink } from '../permission-relay/index.ts';
 import type {
   SessionBindingStore,
   SessionRegistry,
@@ -77,6 +77,7 @@ import type {
 } from '../session/index.ts';
 import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index.ts';
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
+import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import type {
   CompactionGuardResult,
@@ -241,6 +242,9 @@ export async function createClaudeSession(
   ctx: HarnessLaunchContext,
   admitsBySession: Map<UUID, (input: HookInput) => boolean>,
 ): Promise<HarnessSession> {
+  const checked = validateClaudeLocalArgs(ctx.extraArgs);
+  if (!checked.ok) throw new ClaudeLaunchRefusal(checked.error, 2);
+
   const {
     sessionRegistry,
     sessionStore,
@@ -317,7 +321,7 @@ export async function createClaudeSession(
       ),
     // #888/#920 hard requirement: a hook-less pending question (no
     // PermissionRequest/Notification ever fired for it) has no tool
-    // signature for AutoApproveGate to resolve it by, so its PTY render
+    // signature for PermissionRelayGate to resolve it by, so its PTY render
     // disappearing is its ONLY resolution evidence -- see the tracker's own
     // module doc. Remove it from the single pendingness owner (which
     // broadcasts question_snapshot via onQuestionsChanged, #798) and fire the
@@ -393,9 +397,14 @@ export async function createClaudeSession(
   // daemons in the same cwd cannot race-claim each other's transcripts
   // through mtime-based discovery.
   try {
+    // The prompt tail is literal. Keep it out of binding resolution and put injected flags
+    // before the separator so Claude sees them as options.
+    const separator = extraArgs.indexOf('--');
+    const optionArgs = separator === -1 ? extraArgs : extraArgs.slice(0, separator);
+    const promptArgs = separator === -1 ? [] : extraArgs.slice(separator);
     // Host arguments go after the caller's and before the binding's `--session-id` and `-n`,
     // so a variadic host flag (`--mcp-config <file>`) is always followed by a flag or nothing.
-    const binding = resolveClaudeBinding([...extraArgs, ...(ctx.hostArgs ?? [])], {
+    const binding = resolveClaudeBinding([...optionArgs, ...(ctx.hostArgs ?? [])], {
       displayName: `remi:${deps.wsPort()}`,
     });
     log(
@@ -540,7 +549,7 @@ export async function createClaudeSession(
       {
         sessionId,
         workingDirectory,
-        extraArgs: binding.args,
+        extraArgs: [...binding.args, ...promptArgs],
         passThrough,
         reservedRows,
         ...((browserLaunch || deps.profileEnv || deps.usageFor) && {

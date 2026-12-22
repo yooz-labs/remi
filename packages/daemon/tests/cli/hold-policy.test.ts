@@ -54,7 +54,6 @@ describe('cli.ts and harness/claude-session.ts take every per-mode value from th
   const cli = fs.readFileSync(path.resolve(import.meta.dir, '../../src/cli.ts'), 'utf8');
   // The session gate's wiring moved behind the harness seam in #1164. Read
   // with comments removed, so a commented-out line cannot satisfy a pin.
-  // `cli.ts` is read raw: its second test splits the file at a comment marker.
   const claudeSession = stripComments(
     fs.readFileSync(path.resolve(import.meta.dir, '../../src/harness/claude-session.ts'), 'utf8'),
   );
@@ -81,10 +80,16 @@ describe('cli.ts and harness/claude-session.ts take every per-mode value from th
   });
 
   test('the hook registration: 3600 s for both branches', () => {
-    const wrapperStart = cli.indexOf('// Wrapper mode: spawn Claude immediately');
-    expect(wrapperStart).toBeGreaterThan(0);
-    const daemonPart = cli.slice(0, wrapperStart);
-    const wrapperPart = cli.slice(wrapperStart);
+    expect(stripComments(cli)).toMatch(/if \(cliDaemonMode\) \{\s*await startHubOrDaemonRuntime\(/);
+    expect(stripComments(cli)).toMatch(/\} else \{\s*await startWrapperRuntime\(/);
+    const daemonPart = fs.readFileSync(
+      path.resolve(import.meta.dir, '../../src/cli/hub-runtime.ts'),
+      'utf8',
+    );
+    const wrapperPart = fs.readFileSync(
+      path.resolve(import.meta.dir, '../../src/cli/wrapper-runtime.ts'),
+      'utf8',
+    );
     expect(daemonPart).toContain('permissionHoldPolicy(false, remiConfig.prompts)');
     expect(daemonPart).not.toContain('permissionHoldPolicy(true, remiConfig.prompts)');
     expect(wrapperPart).toContain('permissionHoldPolicy(true, remiConfig.prompts)');

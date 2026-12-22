@@ -70,9 +70,9 @@ bun run dev          # web dev server
 REMI_HOME=/tmp/remi-dev bun run daemon   # daemon from source; state under REMI_HOME, not ~/.remi
 bun test             # tests (NO MOCKS); a bunfig preload unsets REMI_HOME for them
 
-# Mobile
-bun run build && npx cap sync ios && npx cap open ios
-bun run build && npx cap sync android && npx cap open android
+# Native apps (Mac and iPhone)
+# The legacy Capacitor iOS shell (packages/web/ios/) is retired in favor of packages/native.
+open packages/native/Remi.xcodeproj
 ```
 
 ## Architecture
@@ -97,21 +97,28 @@ bun run build && npx cap sync android && npx cap open android
 **The harness seam (epic #1161, [ADR 0032](.context/decisions/0032-harness-seam-and-identity-shim.md)).**
 Claude Code is the default harness and Codex the second (status, command approvals, turn events and chat, `remi codex`), both behind `packages/daemon/src/harness/`.
 `Harness` (`types.ts`) is what the daemon asks of the CLI it wraps; `ClaudeHarness` (`claude.ts`) and `CodexHarness` (`codex/codex.ts`) implement it, and `ClaudeHarness.createSession` builds a session through `createClaudeSession` (`claude-session.ts`), which holds what `createNewSession` used to do inline: the question tracker, the PTY output parser, the pre-spawn session binding, the hook bridge and the unstarted PTY.
-`createNewSession` in `cli.ts` is the neutral shell around it (message API, the session's APNS dispatcher registered in `sessionNotifiers` before `createSession`, `registerSession`, the `starting` status, `start()`, the child pid), and the daemon reaches each session through `harnessSessions` (`HarnessSession`: `pty`, `decisions`, `start()`, `dispose()`, an optional `acceptsTypedChat`, false for Codex, which makes the chat handler refuse typed chat with `PROMPT_WAITING`, and an optional `chat` (`HarnessChat.readHistory`), set by Codex, which answers `transcript_load_request` from the app-server through the transcript handler's `chatFor`; `decisions` is a `DecisionChannel`: the permission gate's handle and the screen reads for Claude, `CodexDecisions` for Codex).
+`createNewSession` in `cli.ts` is the neutral shell around it (message API, the session's APNS dispatcher registered in `sessionNotifiers` before `createSession`, `registerSession`, the `starting` status, `start()`, the child pid), and the daemon reaches each session through `harnessSessions` (`HarnessSession`: `pty`, `decisions`, `start()`, `dispose()`, an optional `acceptsTypedChat`, false for Codex and Antigravity, which makes the chat handler refuse typed chat with `PROMPT_WAITING`, and an optional `chat` (`HarnessChat.readHistory`), set by Codex and Antigravity, which answers `transcript_load_request` through the transcript handler's `chatFor`; `decisions` is a `DecisionChannel`: the permission gate's handle and the screen reads for Claude, `CodexDecisions` for Codex, `AgyDecisions` for Antigravity).
 The harness reads `hookServer`, `PORT`, the websocket port and `[prompts]` through getters, where the original read the global, because they change while the daemon runs or are known only after the harness is built.
-`tests/harness/harness-boundary.test.ts` keeps `harness/types.ts`, `harness/decision.ts`, `cli/current-session.ts`, `cli/session-phases/pty-session-setup.ts` (the PTY spawn, which takes its command, environment and output sink as parameters), `cli/handlers/`, `api/` and `session/` from importing `hooks/`, `auto-approve/`, `transcript/`, `cli/session-phases/`, `cli/claude-binding` or the Claude screen parsers, apart from two documented handler imports (chat-seam debt; #1274 removed `session-events.ts`'s); fix the import rather than adding to that list.
-A second rule lets only `cli.ts` and `harness/` import `harness/index`, `harness/claude` or `harness/claude-session` at runtime, which keeps the launch path from becoming an import cycle.
+`tests/harness/harness-boundary.test.ts` keeps `harness/types.ts`, `harness/decision.ts`, `cli/current-session.ts`, `cli/session-phases/pty-session-setup.ts` (the PTY spawn, which takes its command, environment and output sink as parameters), `cli/handlers/`, `api/` and `session/` from importing `hooks/`, `permission-relay/`, `transcript/`, `cli/session-phases/`, `cli/claude-binding` or the Claude screen parsers, with zero import debt.
+Claude JSONL history uses `ClaudeHarness.openTranscriptChat`, and handlers use structural lookup types.
+A second rule lets only `cli.ts` and `harness/` import `harness/index`, `harness/claude`, `harness/claude-session` or `harness/claude-chat` at runtime, which keeps the launch path from becoming an import cycle.
 A third is an allowlist for `harness/codex/` (`CODEX_MAY_IMPORT` in the test): its own files, `node:*`, `@remi/shared`, `harness/types`, `harness/decision`, `cli/session-phases/pty-session-setup.ts` (and no other session phase) and, under `session/`, the session store, binding store, registry, live-sessions registry file, `legacy-writers` and `shell-quote`, plus `api/message-api` (the chat history's bullet structuring) and `notifications/turn-events` (as a type only, which a test pins); and only `cli.ts` may import `harness/codex/`, which is why `harness/index.ts` does not re-export it.
 `remi codex` is the Codex adapter (epic #1175, ADR 0033): it launches Codex, finds the session's thread on the shared app-server, reports its status, shows the thread's command approvals as phone cards (see `docs/agent-reference/harnesses-and-codex.md`, "Codex approvals"), pushes how each turn ended and serves the thread's chat (see `docs/agent-reference/harnesses-and-codex.md`, "Codex turn events and chat"), and typed chat from a client is refused (`PROMPT_WAITING`) (`.context/codex-epic-plan-2026-10.md`).
 Structured remote chat (#1207, proposed ADR0043) uses a separate strict submit/result pair and HarnessSession.structuredChat without typing text or Enter.
 The signed direct service checks the original grant, attachment, binding and runtime and holds the grant lock through the app-server send.
 The conditional structured_chat capability and its two callers, web Send and the native RemiKit `StructuredChatController` (Mac and iPhone, Direct and Relay, #1949), distinguish acceptance, refusal and uncertain delivery; unknown input is never automatically replayed.
+Explicit `SessionChatMode` (`'pty_guarded' | 'structured' | 'read_only'`, additive under `protocolVersion = 1`) is emitted on `DiscoverableSession` and session-bearing `hello_ack` alongside backwards-compatible `acceptsTypedChat`, and Web (`projectComposerReadiness`) and Native (`ComposerReadiness.swift`, `MachineStore.composerReadiness`) project one unified message-box readiness model across Claude, Codex, and `agy`. The headless Antigravity ACP backend was retired (Owner Q6); `remi agy` runs strictly in interactive PTY mode (`chatMode: 'read_only'`, `acceptsTypedChat: false`), refusing `--backend` and `[agy] hub_backend = "acp"` while ignoring legacy `[agy] hub_backend = "pty"` and `acp_home` on upgrade.
 Legacy user_input remains refused for Codex. Relay child chat reuses the original grant/enrollment snapshot and the child's sequence owner; losing that owner retires the machine channel. Warm/cold native startup and accountless direct/relay admission controls are recorded; hosted checks, physical-device and signed-build acceptance remain separate gates. See docs/codex-remote-chat.md.
 The wire names the harness (`harness`, `harnessSessionId`, `hello_ack.harnesses`; see "Harness identity and `create_session_request`" in `docs/agent-reference/harnesses-and-codex.md`).
 `Harness` has no `command`: the PTY spawn takes an optional `launch: {command, childEnv}` and an `outputSink`, and absent `launch` it is the Claude launch; whatever the launch, the agent's process does not inherit remi's own secrets (`REMI_PASSPHRASE`, `REMI_PUSH_SECRET`, `TELEGRAM_BOT_TOKEN`; `pty/child-env.ts`, #1249), and a test fails if a secret-named string literal under `packages/daemon/src` is not on that list (except a short, named list of literals that are not environment variables, such as the push paths' error codes, which a second test keeps out of every environment read). That stops inheritance only: a same-user process can still read the daemon's environment and arguments (`ps eww`, `/proc/<pid>/environ`; #1252), and commands Codex runs execute in its shared app-server, which keeps its own environment; `CodexHarness.preflight` (not a `Harness` member) is what `cli.ts` calls before it boots a Codex launch.
 `Harness.transcriptPath` may return `null` (no transcript file), which every reader treats as "no file".
 The store reads are harness-aware (#1176): `getMostRecent('claude')` and `resolveStoredSession(..., {harness: 'claude'})` (Claude-only since #1179: nothing resolved a Codex record by remi id or prefix, so that branch is gone) skip or refuse a record of another harness, `findByClaudeSessionId` and `updateClaudeSessionId` are Claude-only, and `--sessions` labels a record `claude:<first 8 of its id>` or, for another harness, `<harness>:<last 8 of its id>` (a Codex thread id is a UUIDv7, whose first eight characters are a timestamp).
 `session/legacy-writers.ts` (the older-daemon gate, read before any Codex record is written) and `harness/codex/codex-args.ts` (argument validation) are called by the Codex launch; the gate narrows the older-daemon hazard and does not close it (see its header).
+
+Local Claude, Codex and Antigravity session launches check arguments before boot.
+The interactive wrappers refuse harness-owned worktrees. Create or open the worktree first, or use Remi workspace creation.
+Claude refuses print and background flags before the CLI's end-of-options marker.
+When a recent folder can select a different harness, Claude validation waits for profile resolution.
 
 ## Repository Structure
 
@@ -121,7 +128,6 @@ remi/
 │   ├── daemon/          # Bun + TypeScript backend, CLI, PTY, sessions
 │   ├── shared/          # Protocol, crypto, identity, types
 │   ├── signaling/       # Cloudflare relay Worker (machine rooms, admission, global limiter, legacy /push)
-│   ├── macos/           # WebView Mac app (a Swift shell around the web client)
 │   ├── native/          # Native SwiftUI Mac and iPhone apps (Xcode; see packages/native/AGENTS.md)
 │   └── web/             # React + Vite + Capacitor client
 ├── tests/
@@ -132,7 +138,7 @@ remi/
 └── .rules/              # Repo-specific standards
 ```
 
-`packages/daemon` and `packages/shared` are the Apache-2.0 packages (see `LICENSE.md`); they must never import code from the PolyForm Shield packages (`packages/web`, `packages/signaling`, `packages/macos`, `packages/native`).
+`packages/daemon` and `packages/shared` are the Apache-2.0 packages (see `LICENSE.md`); they must never import code from the PolyForm Shield packages (`packages/web`, `packages/signaling`, `packages/native`).
 `packages/daemon/tests/license-boundary.test.ts` enforces it.
 
 Key directories to know:
@@ -152,6 +158,13 @@ Key directories to know:
 ## Hub mode (`remi serve` / `remi start`)
 
 The hub (epic #648) is a session-less supervisor.
+The CLI composes launch dispatch, session endpoints, and runtime helpers.
+`packages/daemon/src/cli/hub-runtime.ts` owns hub and daemon startup, cleanup, and network observers.
+`remi serve --headless` suppresses mDNS and desktop settings and exits with status 2 if auth is disabled on a non-loopback bind.
+The listener's `GET /healthz` returns only `{"ok":true}` with `Cache-Control: no-store`, and `HEAD` returns the headers with no body.
+The existing Origin policy applies to both methods.
+Linux container, systemd, and cloud-init assets live under `deploy/aws-hub/`. See [AWS hub deployment](docs/AWS-HUB-DEPLOY.md).
+
 It binds the well-known port (18765 preferred, 20-port probe), runs the shared services (WebSocket, mDNS, the relay when enabled, Telegram, device tokens), serves the machine's session list, and spawns child `remi --daemon` session daemons on create-session requests.
 It never spawns Claude, never installs Claude hook config in its cwd, and never registers itself in live-sessions.
 `remi serve` is the foreground hub (the LaunchAgent entrypoint); `remi start` is the detached launcher; `remi stop` and `remi status` manage it.
@@ -185,7 +198,7 @@ Standing invariants, each with its evidence in the reference file:
 
 - **remi relays permissions; Claude Code decides** (#1125, ADR 0030).
   There is no auto-approve evaluator or rule layer, and remi never answers a permission without a human choice.
-  `AutoApproveGate` is a historical name for the relay.
+  `PermissionRelayGate` owns every `PermissionRequest` hook response.
 - **A binary prompt is answered through its held hook while Claude's own dialog stays visible** (#1126, ADR 0031).
   The first answer wins; an answer maps the option's meaning to the hook response, never a position on Claude's screen; an empty response never decides anything.
   AskUserQuestion and ExitPlanMode are held the same way with a structured `updatedInput` (#1127).
@@ -204,10 +217,10 @@ Read [docs/agent-reference/questions-and-notifications.md](docs/agent-reference/
 ### No local model
 
 remi runs no local model any more (#1125): no Yooz engine or `llama-server`,
-no first-run model download, and no reserved model port. The old model
-command prints a one-line removal notice and exits 2. The old engine install under
-`~/.remi/engine` is left on disk; the boot notice says it can be deleted by
-hand.
+no first-run model download, and no reserved model port. The v0.7.16 removal
+notices (`remi model`, `remi migrate-permissions`, and the `~/.remi/engine`
+boot notice) have been retired. Any old engine install under `~/.remi/engine`
+is left on disk and can be deleted by hand.
 
 ### PTY-fallback question patterns
 

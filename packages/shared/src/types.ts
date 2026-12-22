@@ -8,7 +8,7 @@
  * - All timestamps are ISO 8601 strings for serialization
  */
 
-import type { AnswerPath, HarnessId } from './harness.ts';
+import type { AnswerPath, HarnessId, SessionChatMode } from './harness.ts';
 
 /** Unique identifier for messages, sessions, etc. */
 export type UUID = string;
@@ -607,12 +607,17 @@ export interface DiscoverableSession {
    * Whether this session has a chat writer at all (#1881 P2): typed chat, or a structured writer
    * (Codex). A static property of the session: `false` means remote chat is refused for the
    * session's lifetime (an `agy` PTY session), so a client disables its composer and says to reply
-   * in the terminal. One route exception: the relay reports `false` for an `agy` ACP session,
-   * whose chat needs a signed direct connection (`relayChatView` in the daemon's
-   * `remote/child-proxy.ts`). Sent for the daemon's own sessions. Absent means an older daemon:
-   * a client keeps its earlier behavior (Claude and Codex as before).
+   * in the terminal. Sent for the daemon's own sessions. Absent means an older daemon: a client
+   * keeps its earlier behavior (Claude and Codex as before).
    */
   readonly acceptsTypedChat?: boolean | undefined;
+
+  /**
+   * Explicit remote chat mode for this session (additive under `protocolVersion = 1`):
+   * `'pty_guarded'`, `'structured'`, or `'read_only'`. Absent from older daemons; clients fall
+   * back via `legacySessionChatMode`.
+   */
+  readonly chatMode?: SessionChatMode | undefined;
 
   /**
    * The Remi session id of the parent that delegated this live worker (M2, hub-delegated

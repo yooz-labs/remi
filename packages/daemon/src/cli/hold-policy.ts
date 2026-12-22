@@ -1,3 +1,5 @@
+import type { PromptsConfig } from '../config/index.ts';
+import { DAEMON_PERMISSION_REQUEST_HOOK_TIMEOUT } from '../hooks/index.ts';
 /**
  * Hold and hook registration policy (#1126, #1837, ADR 0031).
  * Wrapper permission prompts use hold_seconds; AskUserQuestion and ExitPlanMode
@@ -5,9 +7,7 @@
  * All sessions register a 3600 s hook so it outlasts either configured hold.
  * The session gate and both CLI hook registrations read this policy.
  */
-import { ALWAYS_ESCALATE_TOOLS } from '../auto-approve/multichoice.ts';
-import type { PromptsConfig } from '../config/index.ts';
-import { DAEMON_PERMISSION_REQUEST_HOOK_TIMEOUT } from '../hooks/index.ts';
+import { ALWAYS_ESCALATE_TOOLS } from '../permission-relay/multichoice.ts';
 
 export interface PermissionHoldPolicy {
   readonly hasLocalTerminal: boolean;

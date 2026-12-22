@@ -57,7 +57,7 @@ import type { SessionRegistryFile } from '../session/session-registry-file.ts';
 import type { SessionStore } from '../session/session-store.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import { normalizeSecureRegistration } from '../storage/secure-push-subscriptions.ts';
-import { ChildProxy, relayChatView } from './child-proxy.ts';
+import { ChildProxy } from './child-proxy.ts';
 import { NotificationDeviceStore } from './notification-device-store.ts';
 import { RelayDeviceStore } from './relay-device-store.ts';
 import { legacyRelayUrlNotice, relayWorkerUrl } from './relay-url.ts';
@@ -1075,8 +1075,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       const entry = liveAtEmission.get(session.sessionId);
       return [
         {
-          // An agy session's ACP chat is refused over this route, so its row says so.
-          ...relayChatView(semantic),
+          ...semantic,
           ...(currentWait && { limitWait: currentWait }),
           ...(entry &&
             list &&

@@ -5,7 +5,6 @@ build
 .env
 *.log
 .claude
-.serena
 .context
 .rules
 packages/web/node_modules

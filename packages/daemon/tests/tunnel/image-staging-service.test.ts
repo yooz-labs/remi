@@ -37,9 +37,9 @@ import { WebSocketAdapter } from '../../src/adapters/websocket-adapter';
 import { MessageAPI } from '../../src/api/message-api';
 import { Authenticator } from '../../src/auth/authenticator';
 import { IdentityStore } from '../../src/auth/identity-store';
-import { AutoApproveGate } from '../../src/auto-approve/auto-approve-gate';
 import { createImageInsertionHandlers } from '../../src/cli/handlers/image-insertion-events';
 import { promptUpFor } from '../../src/cli/handlers/prompt-up';
+import { PermissionRelayGate } from '../../src/permission-relay/permission-relay-gate';
 import { PTYSession } from '../../src/pty/pty-session';
 import { SessionBindingStore } from '../../src/session/session-binding-store';
 import { SessionRegistry } from '../../src/session/session-registry';
@@ -54,14 +54,17 @@ import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storag
 import { Reservations } from '../../src/tunnel/reservations';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
-const fixtures = resolve(import.meta.dir, '../../../../scripts/tunnel-decoder-proof');
+const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
 const cleanup: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(parent = tmpdir()) {
+async function fixture(
+  parent = tmpdir(),
+  timing: { idleLifetimeMs?: number; maintainIntervalMs?: number } = {},
+) {
   const home = mkdtempSync(join(parent, 'remi-staging-service-'));
   const store = new IdentityStore(join(home, 'auth'));
   const registry = new SessionRegistry();
@@ -82,7 +85,7 @@ async function fixture(parent = tmpdir()) {
     adapter?: WebSocketAdapter;
     service?: ImageStagingService;
     coordinator?: ImageInsertionCoordinator;
-    gate: AutoApproveGate | undefined;
+    gate: PermissionRelayGate | undefined;
   } = { gate: undefined };
   cleanup.push(async () => {
     resources.coordinator?.close();
@@ -146,6 +149,10 @@ async function fixture(parent = tmpdir()) {
     sessionRegistry: registry,
     bindingStore: binding,
     directAdapter,
+    ...(timing.idleLifetimeMs !== undefined && { idleLifetimeMs: timing.idleLifetimeMs }),
+    ...(timing.maintainIntervalMs !== undefined && {
+      maintainIntervalMs: timing.maintainIntervalMs,
+    }),
   });
   resources.service = service;
   resources.coordinator = new ImageInsertionCoordinator(
@@ -220,7 +227,7 @@ async function fixture(parent = tmpdir()) {
     directAdapter,
     service,
     coordinator: resources.coordinator,
-    setPromptGate: (gate: AutoApproveGate | undefined) => {
+    setPromptGate: (gate: PermissionRelayGate | undefined) => {
       resources.gate = gate;
     },
     client,
@@ -282,6 +289,32 @@ function operation(
 
 test('actual signed direct clients stage exact PNG/JPEG once and retain the original outcome', async () => {
   const f = await fixture();
+  expect(Reflect.get(f.service, 'idleLifetimeMs')).toBe(30_000);
+  expect(Reflect.get(f.service, 'maintainIntervalMs')).toBe(1000);
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 30_001]) {
+    await expect(
+      ImageStagingService.open({
+        home: f.home,
+        identityStore: f.store,
+        sessionRegistry: f.registry,
+        bindingStore: f.binding,
+        directAdapter: f.directAdapter,
+        idleLifetimeMs: bad,
+      }),
+    ).rejects.toThrow(RangeError);
+  }
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1001]) {
+    await expect(
+      ImageStagingService.open({
+        home: f.home,
+        identityStore: f.store,
+        sessionRegistry: f.registry,
+        bindingStore: f.binding,
+        directAdapter: f.directAdapter,
+        maintainIntervalMs: bad,
+      }),
+    ).rejects.toThrow(RangeError);
+  }
   for (const file of ['fixture.png', 'fixture.jpg']) {
     const { request, bytes, accepted } = await start(f, file);
     const replay = await invoke(f.service, f.owner.id, request);
@@ -472,7 +505,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
 test('strict wire held hook refuses without input; a fresh explicit ID works after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
   const reference = prepare().referencePath();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -613,7 +646,7 @@ test('coordinator captures caller fields and refuses request reuse after an actu
 
 test('coordinator held-hook refusal stays correlated; only a fresh explicit ID can try after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -759,7 +792,7 @@ test('actual closed terminal after retirement records uncertain and no fresh ID 
 
 test('actual held-hook attempts stop at128; expired artifacts free correlations for a new staged image', async () => {
   const { f, result: staged } = await stagedForInsertion();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -988,7 +1021,7 @@ test('an actual held hook appearing behind queued input refuses retirement and a
   const { f, prepare } = await stagedForInsertion();
   const lease = prepare();
   const reference = lease.referencePath();
-  const gate = new AutoApproveGate(
+  const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
       isInSubagentContext: () => false,
@@ -1235,14 +1268,16 @@ test('a wrong completed digest is refused and cancellation during completion pub
 });
 
 test('the actual idle deadline cleans an unfinished partial while its signed socket stays live', async () => {
-  const f = await fixture();
+  const f = await fixture(tmpdir(), { idleLifetimeMs: 600, maintainIntervalMs: 100 });
+  const began = performance.now();
   const { request } = await start(f);
-  await Bun.sleep(31000);
+  await pollUntil(() => f.ledger()[0]?.state === 'settled', 3000, 'idle partial settled');
+  expect(performance.now() - began).toBeGreaterThanOrEqual(580);
   expect(f.adapter.getDirectConnection(f.owner.id)?.isConnected).toBe(true);
   expect(f.ledger()[0]?.state).toBe('settled');
   const replay = await invoke(f.service, f.owner.id, request);
   expect(replay.type === 'image_upload_refused' && replay.code).toBe('unavailable');
-}, 35000);
+}, 10000);
 
 test('settled retry slots are bounded per device; evicted cancellation cannot recreate effects', async () => {
   const f = await fixture();

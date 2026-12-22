@@ -86,7 +86,7 @@ enum WireGuards {
 
 /// The harness a session is attached to (ADR 0045, 0047). Image operations accept `claude` only;
 /// file fetch accepts `claude` and `codex` (`AttachedHarness.fileFetch`). `agy` is a terminal-view
-/// binding for its PTY launch; a headless `agy` (ACP) session has no terminal and the host refuses it.
+/// binding for its PTY launch; a session without a terminal is refused by the host.
 public enum AttachedHarness: String, Sendable, Equatable, CaseIterable {
     case claude
     case codex

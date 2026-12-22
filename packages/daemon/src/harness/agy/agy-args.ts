@@ -73,9 +73,21 @@ const DENIED_FLAG_REASONS: ReadonlyArray<{
     reason: 'remote agent control bypasses local PTY monitoring and workspace hooks',
   },
   {
+    flags: ['-w', '--worktree'],
+    reason: 'the user or Remi manages git worktrees; create or open your worktree first',
+  },
+  {
+    flags: ['--hub', '--hub-port'],
+    reason: 'Remi manages the hub and wraps individual Antigravity sessions',
+  },
+  {
     flags: ['--settings'],
     reason:
       'Antigravity refuses hooks in --settings; remi manages <cwd>/.agents/hooks.json directly',
+  },
+  {
+    flags: ['--backend'],
+    reason: 'the Antigravity ACP backend was retired; remi agy runs in interactive PTY mode only',
   },
 ];
 

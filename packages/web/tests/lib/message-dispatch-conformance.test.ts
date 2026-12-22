@@ -18,7 +18,7 @@
  *   1. the real `WebSocketClient`'s ordinary or dedicated strict event receives it,
  *      byte-for-byte round-tripped over the wire (real TCP, real JSON
  *      serialize/deserialize -- not an in-process function call), and
- *   2. `packages/web/src/App.tsx`'s `handleMessage` switch has a real,
+ *   2. `useProtocolMessageHandler.ts`'s `handleMessage` switch has a real,
  *      explicit `case` for that type.
  *
  * ## Why (2) greps the switch instead of querying a dispatch map
@@ -31,7 +31,7 @@
  * and 8 locally-defined composite helper closures, one of which recurses into
  * the enclosing `useCallback` for `replay_batch`) that made verbatim
  * extraction judged too risky for this change. Only stage (a) shipped: grouped
- * explicit-ignore cases plus `assertNever` in App.tsx's existing switch, which
+ * explicit-ignore cases plus `assertNever` in the protocol handler's switch, which
  * already gets the real prize (a missing case is a compile error -- see the
  * break-it-then-fix-it evidence in the PR body). Without a `MessageHandlers`
  * object to query, assertion 2 above substitutes the best available REAL
@@ -65,8 +65,10 @@ import { decodeFileDownloadFrame } from '../../../shared/src/file-download.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = join(HERE, '../../../shared/tests/fixtures/protocol');
-const APP_TSX_PATH = join(HERE, '../../src/App.tsx');
-const APP_TSX_SOURCE = readFileSync(APP_TSX_PATH, 'utf-8');
+const DISPATCH_PATH = join(HERE, '../../src/hooks/useProtocolMessageHandler.ts');
+const DISPATCH_SOURCE = readFileSync(DISPATCH_PATH, 'utf-8');
+const APP_SOURCE = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
+const DISPATCH_SWITCH = DISPATCH_SOURCE.slice(DISPATCH_SOURCE.indexOf('switch (message.type) {'));
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -183,19 +185,34 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
       expect(serialize(got as ProtocolMessage)).toBe(serialize(fixture));
     });
 
-    test("App.tsx's handleMessage switch has a real, explicit case for it", () => {
+    test('The handleMessage switch has a real, explicit case for it', () => {
       // See the module doc: this greps the shipped switch itself (the only
       // total-dispatch artifact stage (a) produced) rather than a parallel
-      // map, so it cannot drift from what App.tsx actually does.
-      expect(APP_TSX_SOURCE).toContain(`case '${type}':`);
+      // map, so it cannot drift from the shipped handler.
+      expect(DISPATCH_SWITCH).toContain(`case '${type}':`);
     });
+  });
+
+  test('App wires the exhaustive dispatcher and the dispatcher validates nested replay messages', () => {
+    expect(APP_SOURCE).toMatch(/const handleMessage = useProtocolMessageHandler\(/);
+    expect(APP_SOURCE).toContain('onMessage: handleMessage');
+    expect(DISPATCH_SOURCE).toContain('switch (message.type) {');
+    expect(DISPATCH_SWITCH).toMatch(/default:\s*assertNever\(message\);/);
+    const replay = DISPATCH_SWITCH.slice(
+      DISPATCH_SWITCH.indexOf("case 'replay_batch':"),
+      DISPATCH_SWITCH.indexOf('\n      case ', DISPATCH_SWITCH.indexOf("case 'replay_batch':")),
+    );
+    expect(replay).toMatch(/if \(!isValidMessage\(replayMsg\)\) \{[^}]*continue;\s*\}/);
+    expect(replay.indexOf('if (!isValidMessage(replayMsg))')).toBeLessThan(
+      replay.indexOf('handleMessage(connectionId, replayMsg, true)'),
+    );
   });
 
   test('replay_batch nested messages survive a real socket round-trip (R2: replay recursion input)', async () => {
     // The checked-in replay_batch.json fixture is intentionally minimal
-    // (empty `messages`, shared package golden-fixture convention). App.tsx's
+    // (empty `messages`, shared package golden-fixture convention). The handler's
     // `replay_batch` case recursively re-dispatches each nested message with
-    // `inReplay=true` (App.tsx, the case right after `question_snapshot`) --
+    // `inReplay=true` (the case right after `question_snapshot`) --
     // the risk this suite exists to guard is nested delivery fidelity, which
     // an empty array can't exercise. Build a realistic non-empty batch here.
     const nested: ProtocolMessage[] = [loadFixture('question'), loadFixture('session_update')];
@@ -222,16 +239,16 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
   });
 
   test('an unknown message type nested in a replay batch survives the round trip unfiltered', async () => {
-    // The forward-compat hazard behind App.tsx's replay-batch guard: `deserialize`
+    // The forward-compat hazard behind the protocol handler's replay-batch guard: `deserialize`
     // validates only the OUTER envelope, so a nested message with a type this
     // build has never heard of arrives intact rather than being dropped in
     // transport. An older client replaying a batch from a newer daemon hits
-    // exactly this. App.tsx must therefore validate each nested message itself
+    // exactly this. The handler must therefore validate each nested message itself
     // before recursing, or `assertNever` throws and errors the connection --
     // where the pre-exhaustiveness code silently ignored it.
     //
     // This test pins the TRANSPORT half of that claim (nothing filters it),
-    // which is what makes the App.tsx guard load-bearing rather than defensive
+    // which is what makes the handler guard load-bearing rather than defensive
     // decoration.
     const unknownNested = {
       type: 'totally_unknown_future_type',
@@ -260,7 +277,7 @@ describe('web total dispatch: real daemon <-> real web client conformance (#897)
     expect(got.messages).toHaveLength(1);
     expect((got.messages[0] as { type: string }).type).toBe('totally_unknown_future_type');
 
-    // And the guard App.tsx applies to it rejects it, so the recursion skips
+    // And the guard the handler applies to it rejects it, so the recursion skips
     // rather than falling through to assertNever.
     expect(isValidMessage(got.messages[0])).toBe(false);
     expect(isValidMessage(got)).toBe(true);

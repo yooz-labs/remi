@@ -32,7 +32,7 @@ import {
   decodeFileDownloadFrame,
   encodeFileDownloadFrame,
 } from './file-download.ts';
-import type { HarnessId, ResolvedBy, SessionIdentity } from './harness.ts';
+import type { HarnessId, ResolvedBy, SessionChatMode, SessionIdentity } from './harness.ts';
 import {
   type ImageInsertRequest,
   type ImageInsertResult,
@@ -603,10 +603,15 @@ export interface HelloAckMessage {
    * Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry
    * (`DiscoverableSession.acceptsTypedChat`). Sent on an ack that names a session, so a direct
    * client knows before the first `session_list_response`, reconnects included. Absent on a
-   * session-less ack and from an older daemon. False for an `agy` ACP session's ack forwarded
-   * over the relay, where its chat is refused.
+   * session-less ack and from an older daemon.
    */
   readonly acceptsTypedChat?: boolean | undefined;
+  /**
+   * Explicit remote chat mode for the ack's session (additive under `protocolVersion = 1`),
+   * matching `DiscoverableSession.chatMode`. Sent on an ack that names a session; absent on a
+   * session-less ack and from an older daemon.
+   */
+  readonly chatMode?: SessionChatMode | undefined;
   /**
    * The delegating parent of the ack's session, when it is a live hub-delegated worker (M2) and
    * the parent is visible to this device, as on its session-list entry. Absent otherwise.
@@ -707,10 +712,8 @@ export interface AckMessage {
  * `messageId` is that `user_input`'s own `id`.
  *
  * For Claude it is a positive signal only: its absence means unconfirmed, never refused, because
- * the daemon matches a prompt only by exact equality and says nothing when it cannot. An `agy`
- * ACP session (A3b) also sends `uncertain` when that prompt's outcome was lost (no stop reason, a
- * lost response, the process gone): the message may or may not have reached agy, and the client
- * must not resend it. A client reads any outcome other than `accepted` as not delivered.
+ * the daemon matches a prompt only by exact equality and says nothing when it cannot. A client
+ * reads any outcome other than `accepted` as not delivered.
  */
 export interface UserInputResultMessage {
   readonly type: 'user_input_result';
@@ -722,8 +725,8 @@ export interface UserInputResultMessage {
 }
 
 /**
- * The outcomes a `user_input_result` can name: `accepted` (#1818), and `uncertain`, sent only by
- * an `agy` ACP session whose prompt outcome was lost (A3b, PR #1927 review).
+ * The outcomes a `user_input_result` can name: `accepted` (#1818), and `uncertain` (kept on the
+ * wire under `protocolVersion = 1` for backward compatibility).
  */
 export type UserInputResultOutcome = 'accepted' | 'uncertain';
 
@@ -2664,6 +2667,8 @@ export interface CreateHelloAckOptions {
   capabilities?: readonly string[] | undefined;
   /** Whether the ack's session has a chat writer (#1881 P2); omitted when unknown. */
   acceptsTypedChat?: boolean | undefined;
+  /** Explicit remote chat mode for the ack's session; omitted when unknown. */
+  chatMode?: SessionChatMode | undefined;
   /** The ack's session's visible delegating parent (M2); omitted when none or hidden. */
   parentSessionId?: UUID | undefined;
   /** The ack's session's `human_active` latch while it is a delegated worker (M2). */
@@ -2716,6 +2721,7 @@ export function createHelloAck(
     ...(harnesses !== undefined && { harnesses }),
     ...(sessionId !== null &&
       options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
+    ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
     ...(sessionId !== null &&
       options.parentSessionId !== undefined && { parentSessionId: options.parentSessionId }),
     ...(sessionId !== null &&
@@ -2795,8 +2801,7 @@ export function createAck(ack: Acknowledgment): AckMessage {
 }
 
 /**
- * Create the `user_input_result` that tells a sender its agent accepted its chat message (#1818),
- * or, for an `agy` ACP session, that the outcome was lost (`uncertain`).
+ * Create the `user_input_result` that tells a sender its agent accepted its chat message (#1818).
  */
 export function createUserInputResult(
   sessionId: UUID,

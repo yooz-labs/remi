@@ -88,14 +88,10 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
   image_insertion: 'add an image to the attached Claude draft',
   structured_chat: 'send chat to the attached Codex session',
   /**
-   * `user_input_result`: a session reports, per chat message, that its agent took it. Two
-   * daemons list it (ADR 0011: say what ships):
-   * - a Claude session with the hook bridge (#1818): Claude Code submitted the prompt the message
-   *   typed (its `UserPromptSubmit` hook carried the same text);
-   * - an `agy` ACP session daemon with authentication on (A3b): agy settled the prompt the message
-   *   sent with a stop reason (`cli/handlers/agy-acp-ingress.ts`); it also reports `uncertain`
-   *   when that prompt's outcome was lost.
-   * Sent only to the connection that sent the message. Absence of a result never means refusal.
+   * `user_input_result`: a Claude session with the hook bridge (#1818) reports, per chat message,
+   * that Claude Code submitted the prompt the message typed (its `UserPromptSubmit` hook carried
+   * the same text). Sent only to the connection that sent the message. Absence of a result never
+   * means refusal.
    */
   chat_acceptance: 'confirm that the attached Claude session accepted a sent chat message',
   browser_links: 'receive browser links from the attached Claude session',

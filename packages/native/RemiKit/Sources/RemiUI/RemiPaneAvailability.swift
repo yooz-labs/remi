@@ -622,17 +622,11 @@ public struct RemiPaneAvailability: Sendable, Equatable {
     public let files: RemiPaneState
     /// The few-word form of `terminal.reason` for a menu item, when the block has a known fix.
     private let terminalMenuReason: String?
-    /// The terminal block came from the relay route (`PaneTransportBlock.relay`).
-    private let terminalBlockedByRelay: Bool
 
     /// Short labels for a disabled Terminal menu item (T1). Each names what would make it work.
     public enum TerminalMenuReason {
         public static let session = "Unavailable for this session"
         public static let relay = "Requires direct Secure (WSS) connection"
-        /// An `agy` session on a relay: the relay reports `acceptsTypedChat` false for agy ACP too
-        /// (`relayChatView`), so the app cannot tell a headless ACP session from a PTY one there
-        /// and does not promise that a direct connection would show a terminal.
-        public static let relayAgy = "Unavailable on relay (PTY sessions require direct Secure WSS)"
         public static let notSecureDirect = "Requires Secure (WSS) profile + [daemon.tls]"
         /// The host omits `terminal_view` when `[daemon.panes] terminal_view` is off, and also when
         /// screen capture or session binding is unavailable, so the copy names the setting as a check.
@@ -660,7 +654,6 @@ public struct RemiPaneAvailability: Sendable, Equatable {
             terminal = Self.state(ack!, .terminalView)
         }
         terminalMenuReason = Self.menuReason(ack: isConnected ? ack : nil, terminalBlock: terminalBlock)
-        terminalBlockedByRelay = terminalBlock.flatMap(PaneTransportBlock.init(terminalBlock:)) == .relay
         if let filesBlock {
             files = .unavailable(reason: filesBlock)
         } else if !isConnected || ack == nil {
@@ -694,22 +687,13 @@ public struct RemiPaneAvailability: Sendable, Equatable {
     }
 
     /// Why Terminal cannot be opened for this session, in a few words for a disabled menu item, or
-    /// nil when it can. A finished or headless session is refused before the route is consulted;
-    /// an `agy` session on a relay gets neutral copy, since the relay hides whether it is headless;
-    /// otherwise this is `terminal.reason`, shortened when the block has a known fix.
-    public func terminalUnavailableReason(isLiveSession: Bool, harness: String, acceptsTypedChat: Bool) -> String? {
-        if !isLiveSession || Self.isHeadlessSession(harness: harness, acceptsTypedChat: acceptsTypedChat) {
+    /// nil when it can. A finished session is refused before the route is consulted.
+    public func terminalUnavailableReason(isLiveSession: Bool) -> String? {
+        if !isLiveSession {
             return TerminalMenuReason.session
         }
         guard let reason = terminal.reason else { return nil }
-        if terminalBlockedByRelay, harness == "agy" { return TerminalMenuReason.relayAgy }
         return terminalMenuReason ?? reason
-    }
-
-    /// On Direct, the agy writer flag identifies an ACP launch with no terminal. Relay masks
-    /// that flag for all agy sessions. Codex structured chat is independent of its terminal.
-    public static func isHeadlessSession(harness: String, acceptsTypedChat: Bool) -> Bool {
-        harness == "agy" && acceptsTypedChat
     }
 
     /// Nothing but chat can be offered.

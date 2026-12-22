@@ -108,7 +108,7 @@ export interface QuestionTraceRecord {
   /**
    * The internal function that emitted THIS record (#887), e.g.
    * `'SessionRegistry.addQuestion'`, `'SessionRegistry.removeQuestion'`,
-   * `'AutoApproveGate.resolveSupersededQuestion'`. Distinct from `signal`, which names the
+   * `'PermissionRelayGate.resolveSupersededQuestion'`. Distinct from `signal`, which names the
    * EXTERNAL reason (a Claude Code hook event name, an internal reason
    * string) — several different internal call sites can legitimately share
    * one `signal` (e.g. both the main and subagent PostToolUse listeners in
@@ -123,7 +123,7 @@ export interface QuestionTraceRecord {
    * reading `'SessionRegistry.removeQuestion'` do NOT prove "one path fired
    * twice" — they may be two different upstream callers that have not been
    * threaded yet. Only a value naming a specific upstream (e.g.
-   * `'AutoApproveGate.resolveSupersededQuestion'`) is evidence about which path ran. When
+   * `'PermissionRelayGate.resolveSupersededQuestion'`) is evidence about which path ran. When
    * chasing the #888 double-removal, treat an unthreaded default as UNKNOWN,
    * not as a match.
    */
@@ -140,7 +140,7 @@ export interface QuestionTraceRecord {
   // 'user_answer:cancel', :701 the general answered/stale-prompt path) sit
   // inside a function that takes `answer: string` as a parameter. But
   // `QuestionStore.remove` only receives `signal`/`toolName`/`callSite`
-  // today, and every OTHER removal call site repo-wide (auto-approve-gate.ts
+  // today, and every OTHER removal call site repo-wide (permission-relay-gate.ts
   // x3, hook-bridge-setup.ts, pty-session-setup.ts, cli.ts) is hook- or
   // system-driven, not answer-driven, with no answer text available at all --
   // and even within `handleAnswer`, the ':460 cancel' site has no meaningful

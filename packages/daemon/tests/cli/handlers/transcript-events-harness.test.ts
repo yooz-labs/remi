@@ -23,6 +23,7 @@ import {
   createTranscriptHandlers,
 } from '../../../src/cli/handlers/transcript-events.ts';
 import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.ts';
+import { createClaudeTranscriptChat } from '../../../src/harness/claude-chat.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
 import { TranscriptIndex } from '../../../src/session/transcript-index.ts';
@@ -64,18 +65,25 @@ describe('createTranscriptHandlers durable-index load, driven by the harness (#1
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  /** A real harness; only the transcript path differs from Claude's. */
+  /** Resolve a custom path and read it with the production Claude reader. */
   function standInHarness(): { harness: TranscriptHandlerDeps['harness']; transcriptFile: string } {
     const transcriptFile = path.join(standInDir, `${CLAUDE_ID}.jsonl`);
     return {
       transcriptFile,
       harness: {
         transcriptPath: (_projectPath, id) => path.join(standInDir, `${id}.jsonl`),
+        openTranscriptChat: createClaudeTranscriptChat,
       },
     };
   }
 
-  function loadFromIndex(harness: TranscriptHandlerDeps['harness']): void {
+  function loadFromIndex(
+    harness: TranscriptHandlerDeps['harness'],
+    send: TranscriptHandlerDeps['send'] = (_connectionId, message) => {
+      sent.push(message);
+      return true;
+    },
+  ): void {
     createTranscriptHandlers({
       isHiddenOwner: noHiddenOwner,
       transcriptDiscovery: discovery,
@@ -85,12 +93,32 @@ describe('createTranscriptHandlers durable-index load, driven by the harness (#1
       transcriptIndex,
       currentOwnedSession: () => null,
       subagentViews: new SubagentViewRegistry(),
-      send: (_connectionId, message) => {
-        sent.push(message);
-        return true;
-      },
+      send,
     }).onTranscriptLoadRequest(CID, REMI_ID, REQ);
   }
+
+  test('a resolved file without a reader returns LOAD_FAILED', () => {
+    const { harness, transcriptFile } = standInHarness();
+    fs.writeFileSync(transcriptFile, '');
+    transcriptIndex.record(REMI_ID, CLAUDE_ID, PROJECT);
+    loadFromIndex({ transcriptPath: harness.transcriptPath });
+    expect(sent).toEqual([expect.objectContaining({ type: 'error', code: 'LOAD_FAILED' })]);
+  });
+
+  test('a disconnected requester gets no LOAD_FAILED or completion during file replay', async () => {
+    const { harness, transcriptFile } = standInHarness();
+    fs.copyFileSync(
+      path.join(import.meta.dir, '../../fixtures/transcript/queued-command-excerpt.jsonl'),
+      transcriptFile,
+    );
+    transcriptIndex.record(REMI_ID, CLAUDE_ID, PROJECT);
+    loadFromIndex(harness, (_connectionId, message) => {
+      sent.push(message);
+      return false;
+    });
+    await Bun.sleep(0);
+    expect(sent).toEqual([expect.objectContaining({ type: 'transcript_content' })]);
+  });
 
   async function settled(): Promise<void> {
     const deadline = Date.now() + 2000;

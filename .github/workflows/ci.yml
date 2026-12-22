@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'epic/*']
 
 # Cancel only superseded heads of this PR; main's release train stays independent.
 concurrency:
@@ -163,11 +163,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: [scope]
     if: ${{ !cancelled() && needs.scope.outputs.stable_bump != 'true' }}
-    timeout-minutes: 25
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        worker: [0, 1, 2, 3, 4]
+        worker: [0, 1, 2, 3, 4, 5]
     steps:
       - name: Fail unvalidated scope
         if: needs.scope.result != 'success'
@@ -220,8 +220,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: [scope, scope-validate, test-workers]
     if: ${{ !cancelled() && needs.scope.outputs.stable_bump != 'true' }}
-    # #1206: previous runs stopped before module-body entry; no root cause is established.
-    # Keep the 25-minute job bound, above the runner's 22-minute controller budget.
     timeout-minutes: 25
     steps:
       - name: Fail unvalidated scope
@@ -276,6 +274,11 @@ jobs:
         with:
           name: test-worker-4-${{ github.run_id }}
           path: coverage/test-workers/worker-4
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
+        with:
+          name: test-worker-5-${{ github.run_id }}
+          path: coverage/test-workers/worker-5
       - name: Aggregate coverage
         if: needs.scope.result == 'success' && needs.scope.outputs.test != 'false'
         run: |
@@ -317,23 +320,6 @@ jobs:
       - name: Report scoped skip
         if: needs.scope.result == 'success' && needs.scope.outputs.test == 'false'
         run: echo "test skipped; no relevant inputs changed." >> "$GITHUB_STEP_SUMMARY"
-
-  e2e:
-    timeout-minutes: 30
-    name: E2E Tests
-    runs-on: ubuntu-latest
-    needs: [test]
-    # E2E is informational only, not a release gate.
-    # Docker-based Playwright tests are too heavy for CI.
-    if: false
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - run: bun install --frozen-lockfile
-      - run: bunx playwright install chromium --with-deps
-      - run: bun run test:e2e
 
   # Dev-version counters are incremented by auto-bump-dev.yml on pushes to
   # develop (version-only; no build or publish). Production binaries and npm

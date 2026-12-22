@@ -10,7 +10,7 @@
  * dependency, never looked up per session.
  *
  * This file is harness-neutral: it must not import a Claude-specific module
- * (`hooks/`, `auto-approve/`, `parser/`, `transcript/`);
+ * (`hooks/`, `permission-relay/`, `parser/`, `transcript/`);
  * `tests/harness/harness-boundary.test.ts` enforces it. Every member below
  * has a production caller; members that nothing calls yet (a launch command,
  * the harness id) are added by the phase that first needs them, not before.
@@ -109,23 +109,8 @@ export interface DecisionChannel {
   forceRelease(reason: string): { resolved: number };
   /** The rendered-screen reads, when the harness has a screen to read. */
   readonly screen?: DecisionScreen | undefined;
-  /**
-   * A3b: why the harness itself just refused or closed an answer to `questionId` (its writer was
-   * busy, a permission was held, the workspace gained a hook, the qualified setup changed), for
-   * the person; undefined when the answer was refused for a generic reason.
-   */
-  answerRefusalMessage?(questionId: UUID): string | undefined;
 }
 
-/**
- * A session's chat history, for a harness that keeps it somewhere remi reads through the
- * harness and not as a file (Codex: its app-server, #1180). A harness without one (Claude: its
- * transcript file, read by the transcript handler) leaves `HarnessSession.chat` unset.
- *
- * Only history is on the seam. A harness sends its live updates itself, through the launch
- * context's `sendAndRecord`, as Claude's transcript binder does, so a client that is connected
- * sees a new message without asking.
- */
 /**
  * Where a replayed history entry's `createdAt` came from (M2, RV-M2-r2 #5). `timed: false` means
  * the history carried no usable time for it and the harness put a stand-in there (Codex uses the
@@ -136,6 +121,7 @@ export interface HistoryEntryOrigin {
   readonly timed: boolean;
 }
 
+/** History from a harness's session or transcript file. The harness sends live updates separately. */
 export interface HarnessChat {
   /**
    * Replay the session's history oldest first through `emit`, one `transcript_content` per
@@ -146,6 +132,8 @@ export interface HarnessChat {
     emit: (message: TranscriptContentMessage, origin?: HistoryEntryOrigin) => void,
   ): Promise<number>;
 }
+
+export type TranscriptFileReader = (sessionId: UUID, filePath: string) => HarnessChat;
 
 /** Structured input never types an Enter into an unreadable harness modal (#1207). */
 export interface HarnessStructuredChat {
@@ -243,9 +231,10 @@ export interface HarnessSession {
    */
   readonly acceptsTypedChat?: boolean;
   /**
-   * The session's chat history, when the harness provides it itself (Codex, #1180). Absent means
-   * the history is a transcript file the transcript handler reads (Claude). The handler asks for
-   * it through `chatFor` when a client sends `transcript_load_request`.
+   * The session's chat history, when the harness provides it itself (Codex, #1180; Antigravity).
+   * Absent means a client history request falls back to transcript-file lookup and the harness's
+   * file reader. The handler asks for this session chat through `chatFor` before looking up any
+   * file.
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
@@ -254,12 +243,6 @@ export interface HarnessSession {
    * on an idle thread and refuses `busy` while one runs, never steering it.
    */
   readonly agentChat?: HarnessStructuredChat | undefined;
-  /**
-   * A3b: the session's idle-gated prompt writer (agy ACP), when it has one. Set, the chat handler
-   * sends authorized typed chat through it instead of a terminal, and a delegated worker's inbox
-   * writes through it.
-   */
-  readonly promptWriter?: HarnessPromptWriter | undefined;
   readonly compact?:
     | ((
         request: CompactionRequest,
@@ -280,67 +263,6 @@ export interface HarnessSession {
    * turn-filter registration). Safe to call twice.
    */
   dispose(): void;
-}
-
-/**
- * A3b: the outcome of one prompt a strictly idle-gated writer sent (agy ACP `session/prompt`).
- * `accepted` needs the harness's own correlated settlement of that exact prompt (an ACP
- * `stopReason` for its request id), never a transport write. `rejected` is the harness's own
- * correlated error for it: whether part of the turn ran first is unknown, so it is never reported
- * delivered (a parent hears `uncertain`, a client an explicit not-delivered error). `uncertain` (a
- * deadline, process loss, a broken link) is the same without the harness's answer. Both fence the
- * writer for the rest of the runtime; neither is ever retried.
- */
-export type PromptSendOutcome =
-  | { readonly kind: 'accepted'; readonly stopReason: string }
-  | { readonly kind: 'rejected'; readonly reason: string }
-  | { readonly kind: 'uncertain' };
-
-/** Why a prompt writer wrote nothing. `hook_present`: a workspace hook was found at the final check. */
-export type PromptWriterRefusal = 'busy' | 'prompt_up' | 'unavailable' | 'hook_present';
-
-export type PromptWriterReadiness = 'ready' | 'busy' | 'prompt_up' | 'unavailable';
-
-/** Who a normal prompt is from; an answer to a pending question has its own path (the decisions). */
-export type PromptWriterSource = 'human' | 'agent';
-
-export type PromptSendStart =
-  | { readonly kind: 'refused'; readonly code: PromptWriterRefusal }
-  | { readonly kind: 'sent'; readonly settled: Promise<PromptSendOutcome> };
-
-/**
- * A3b: the single authoritative writer of a headless harness that takes a prompt only while idle
- * (agy ACP). Human chat, a delegating parent's message and a pending question's answer all reach
- * the harness through it, so one synchronous reservation decides between them.
- *
- * `send` is synchronous up to and including the frame write: readiness, the caller's `guard`
- * (its authority checks), the workspace check and the reservation run in one tick with no await,
- * and the reservation is held until the exact prompt settles. Busy, a held permission and a
- * pending question refuse before anything is written.
- */
-export interface HarnessPromptWriter {
-  /** An opaque key of the current verified runtime and binding; null while none is usable. */
-  incarnation(): string | null;
-  readiness(): PromptWriterReadiness;
-  send(text: string, source: PromptWriterSource, guard: () => boolean): PromptSendStart;
-  /** An authorized cancel of the running prompt (ACP `session/cancel`); false when none runs. */
-  cancel(): boolean;
-  /** True once the writer is fenced or its session ended: it never writes again. */
-  retired(): boolean;
-  /**
-   * The harness session id every prompt is written to (the ACP session id), or null before it is
-   * bound. Callers compare it with the durable binding at their effect boundary.
-   */
-  boundSessionId(): string | null;
-}
-
-/**
- * A3b: a session with no terminal at all (agy ACP). It is produced with its runtime instead of a
- * PTY; every terminal operation refuses or does nothing before it would touch one (A3a).
- */
-export interface HeadlessHarnessSession extends Omit<HarnessSession, 'pty'> {
-  readonly pty?: undefined;
-  readonly runtime: SessionRuntime;
 }
 
 export interface Harness {
@@ -368,19 +290,16 @@ export interface Harness {
    */
   transcriptPath(projectPath: string, harnessSessionId: string): string | null;
 
+  /** Build a history reader for an already resolved transcript file. */
+  openTranscriptChat?(sessionId: UUID, filePath: string): HarnessChat;
+
   /**
    * Build the session's detection, binding and PTY, in the order the harness
    * needs them, and return it unstarted. May throw (the caller lets it
    * propagate, as the inline code did).
    */
   /** Rejected asynchronous construction owns and joins its not-yet-returned resources. */
-  createSession(
-    ctx: HarnessLaunchContext,
-  ):
-    | HarnessSession
-    | HeadlessHarnessSession
-    | Promise<HarnessSession>
-    | Promise<HeadlessHarnessSession>;
+  createSession(ctx: HarnessLaunchContext): HarnessSession | Promise<HarnessSession>;
 }
 
 /**

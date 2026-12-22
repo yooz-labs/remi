@@ -1,6 +1,6 @@
 {
   "name": "remi",
-  "version": "0.9.6",
+  "version": "0.9.7-dev.7",
   "private": true,
   "license": "SEE LICENSE IN LICENSE.md",
   "workspaces": ["packages/*"],
@@ -26,7 +26,6 @@
     "build:all": "bun run build:darwin-arm64 && bun run build:linux-x64 && bun run build:linux-arm64",
     "install:local": "mkdir -p ~/.local/bin && cp dist/remi ~/.local/bin/remi",
     "app:version": "bun scripts/sync-app-version.mjs",
-    "build:macos-web": "bash scripts/stage-macos-web.sh",
     "testflight:ios": "bash scripts/testflight-ios.sh",
     "test:testflight-ios": "bash scripts/test-testflight-ios.sh",
     "test:native-ci": "bash scripts/test-native-ci-workflow.sh",
@@ -44,9 +43,6 @@
     "lefthook": "^2.1.3",
     "typescript": "^5.7.0",
     "esbuild": "0.27.0"
-  },
-  "dependencies": {
-    "@capacitor/push-notifications": "^8.0.3"
   },
   "patchedDependencies": {
     "@xterm/headless@6.0.0": "patches/@xterm%2Fheadless@6.0.0.patch"

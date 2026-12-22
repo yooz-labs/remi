@@ -138,12 +138,10 @@ export interface NotificationsConfig {
    * Subagent (foreground or background) commands worth an informational
    * push when Claude ran them without asking (its own allow rules permitted
    * them), sent when the call finishes (#807, #1155,
-   * `auto-approve/subagent-alert.ts`). A call that prompts gets its prompt's
+   * `permission-relay/subagent-alert.ts`). A call that prompts gets its prompt's
    * notice or card instead, never this too.
    * Matched as substrings of the command (or the bare tool name for a
-   * non-command tool). Moved here from `[auto_approve]` in #1125; a config
-   * that still sets only `auto_approve.subagent_alert` keeps working, with a
-   * deprecation notice.
+   * non-command tool). Moved here from `[auto_approve]` in #1125.
    */
   readonly subagent_alert: readonly string[];
 }
@@ -235,22 +233,10 @@ export type AgyPermissionCardsMode = 'auto' | 'always' | 'never';
 /** Antigravity (`agy`) harness settings (#1881). */
 export interface AgyConfig {
   readonly permission_cards: AgyPermissionCardsMode;
-  /**
-   * The backend for agy sessions the hub starts (hub create requests and delegated launches).
-   * Only host configuration chooses it; `"pty"` is the default.
-   */
-  readonly hub_backend: AgyHubBackend;
-  /**
-   * The absolute home directory for ACP launches. Absent means ACP is unavailable. Config
-   * validation checks only the path's shape; existence and ownership are checked at launch.
-   */
-  readonly acp_home?: string;
 }
 
-/** The backend for hub-started Antigravity sessions. */
-export type AgyHubBackend = 'pty' | 'acp';
-
-const AGY_KEYS: ReadonlySet<string> = new Set(['permission_cards', 'hub_backend', 'acp_home']);
+const AGY_KEYS: ReadonlySet<string> = new Set(['permission_cards']);
+const RETIRED_AGY_KEYS: ReadonlySet<string> = new Set(['hub_backend', 'acp_home']);
 
 /** Complete Remi configuration */
 export interface RemiConfig {
@@ -273,7 +259,7 @@ export interface RemiConfig {
 export const DEFAULT_CONFIG: RemiConfig = {
   profiles: { entries: {}, notices: [] },
   harness: { default: 'claude' },
-  agy: { permission_cards: 'auto', hub_backend: 'pty' },
+  agy: { permission_cards: 'auto' },
   awake: {
     level1: true,
     question_hold_minutes: 30,
@@ -385,16 +371,6 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
     return result;
   }
 
-  // acp_home has no default, so the generic merge (default keys only) would drop it.
-  function mergeAgy(
-    defaults: AgyConfig,
-    overrides: Record<string, unknown> | undefined,
-  ): AgyConfig {
-    const merged = mergeSection(defaults, overrides);
-    if (overrides && 'acp_home' in overrides) merged.acp_home = overrides['acp_home'];
-    return merged;
-  }
-
   const rawDaemon = partial['daemon'] as Record<string, unknown> | undefined;
   const mergedDaemon = mergeSection(base.daemon, rawDaemon);
   if (rawDaemon && 'panes' in rawDaemon) {
@@ -409,7 +385,7 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
   return {
     profiles: parseProfiles(partial['profiles']),
     harness: mergeSection(base.harness, partial['harness'] as Record<string, unknown> | undefined),
-    agy: mergeAgy(base.agy, partial['agy'] as Record<string, unknown> | undefined),
+    agy: mergeSection(base.agy, partial['agy'] as Record<string, unknown> | undefined),
     daemon: mergedDaemon,
     awake: mergeSection(base.awake, partial['awake'] as Record<string, unknown> | undefined),
     network: mergeSection(base.network, partial['network'] as Record<string, unknown> | undefined),
@@ -436,20 +412,11 @@ function deepMerge(base: RemiConfig, partial: Record<string, unknown>): RemiConf
 }
 
 /**
- * A loaded config plus what a boot notice must say about settings that no
- * longer exist (#1125, ADR 0030). The notice itself is built and printed by
- * the caller (`cli/auto-approve-removal.ts`), once, at boot; loading never
- * fails because of these keys.
+ * A loaded config plus retired-setting flags that callers warn about at boot.
  */
 export interface LoadedConfig {
   readonly config: RemiConfig;
   readonly removedRequireLocalAuth: boolean;
-  /** Top-level keys present in the removed `[auto_approve]` table, sorted.
-   *  Empty when the file has no such table. */
-  readonly removedAutoApproveKeys: readonly string[];
-  /** True when `[notifications] subagent_alert` was absent and the legacy
-   *  `auto_approve.subagent_alert` list was used in its place. */
-  readonly subagentAlertFromLegacy: boolean;
 }
 
 /**
@@ -471,8 +438,6 @@ export function loadConfigWithNotices(configPath: string = CONFIG_PATH): LoadedC
     if (code === 'ENOENT') {
       return {
         config: deepMerge(DEFAULT_CONFIG, {}),
-        removedAutoApproveKeys: [],
-        subagentAlertFromLegacy: false,
         removedRequireLocalAuth: false,
       };
     }
@@ -505,14 +470,7 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
       if ('tls' in daemon) assertDaemonTlsConfig((daemon as Record<string, unknown>)['tls']);
       if ('panes' in daemon) validateDaemonPanesTable((daemon as Record<string, unknown>)['panes']);
     }
-    const merged = deepMerge(DEFAULT_CONFIG, parsed);
-    const legacy = legacyAutoApprove(parsed);
-    const config = legacy.subagentAlert
-      ? {
-          ...merged,
-          notifications: { ...merged.notifications, subagent_alert: legacy.subagentAlert },
-        }
-      : merged;
+    const config = deepMerge(DEFAULT_CONFIG, parsed);
     validateAuth(config.auth, configPath);
     validateAgy(config.agy, configPath);
     validateAwake(config.awake, configPath);
@@ -526,8 +484,6 @@ export function parseConfigText(raw: string, configPath: string = CONFIG_PATH): 
         typeof parsed['daemon'] === 'object' &&
         parsed['daemon'] !== null &&
         'require_local_auth' in parsed['daemon'],
-      removedAutoApproveKeys: legacy.keys,
-      subagentAlertFromLegacy: legacy.subagentAlert !== undefined,
     };
   } catch (err) {
     throw new Error(
@@ -604,7 +560,9 @@ function validateAgyTable(table: unknown, configPath: string): void {
   if (prototype !== Object.prototype && prototype !== null) {
     throw new Error(`Invalid agy in ${configPath}: expected a table with permission_cards`);
   }
-  const unknown = Object.keys(table).filter((key) => !AGY_KEYS.has(key));
+  const unknown = Object.keys(table).filter(
+    (key) => !AGY_KEYS.has(key) && !RETIRED_AGY_KEYS.has(key),
+  );
   if (unknown.length > 0) {
     throw new Error(`Invalid agy in ${configPath}: unsupported key(s): ${unknown.join(', ')}`);
   }
@@ -615,27 +573,16 @@ function validateAgyTable(table: unknown, configPath: string): void {
       `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
     );
   }
-  if (record['hub_backend'] !== undefined) assertAgyHubBackend(record['hub_backend'], configPath);
-  if ('acp_home' in record) assertAgyAcpHome(record['acp_home'], configPath);
-}
-
-function assertAgyHubBackend(value: unknown, configPath: string): void {
-  if (value !== 'pty' && value !== 'acp') {
-    throw new Error(`Invalid agy.hub_backend in ${configPath}: expected "pty" or "acp"`);
+  const hubBackend = record['hub_backend'];
+  if (hubBackend === 'acp') {
+    throw new Error(
+      `Invalid agy.hub_backend in ${configPath}: the Antigravity ACP backend was retired; remove hub_backend to run remi agy in interactive PTY mode`,
+    );
   }
-}
-
-/** Shape only: no filesystem access here; the launch checks existence and ownership. */
-function assertAgyAcpHome(value: unknown, configPath: string): void {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.includes('\0') ||
-    value.startsWith('~') ||
-    !path.isAbsolute(value) ||
-    path.resolve(value) !== value
-  ) {
-    throw new Error(`Invalid agy.acp_home in ${configPath}: expected an absolute path`);
+  if (hubBackend !== undefined && hubBackend !== 'pty') {
+    throw new Error(
+      `Invalid agy.hub_backend in ${configPath}: the Antigravity ACP backend was retired; remove hub_backend (only legacy "pty" is ignored)`,
+    );
   }
 }
 
@@ -647,8 +594,6 @@ function validateAgy(cfg: AgyConfig, configPath: string): void {
       `Invalid agy.permission_cards in ${configPath}: expected "auto", "always" or "never"`,
     );
   }
-  assertAgyHubBackend(cfg.hub_backend, configPath);
-  if (cfg.acp_home !== undefined) assertAgyAcpHome(cfg.acp_home, configPath);
 }
 
 /** #873: only exact enum values may reach the authentication decision. */
@@ -657,39 +602,6 @@ function validateAuth(auth: AuthConfig, configPath: string): void {
   if (enabled !== 'auto' && enabled !== true && enabled !== false) {
     throw new Error(`Invalid auth.enabled in ${configPath}: expected "auto", true or false`);
   }
-}
-
-/**
- * What survives of a removed `[auto_approve]` table (#1125). Its keys are
- * reported, never validated: a stale value of any shape must not stop the
- * daemon from starting. The one setting that moved, `subagent_alert`, is
- * honored from here only when `[notifications] subagent_alert` is unset and
- * the legacy value is a list of strings.
- */
-function legacyAutoApprove(parsed: Record<string, unknown>): {
-  keys: readonly string[];
-  subagentAlert: readonly string[] | undefined;
-} {
-  if (!('auto_approve' in parsed)) return { keys: [], subagentAlert: undefined };
-  const table = parsed['auto_approve'];
-  if (table === null || typeof table !== 'object' || Array.isArray(table)) {
-    return { keys: ['auto_approve'], subagentAlert: undefined };
-  }
-  const t = table as Record<string, unknown>;
-  const notifications = parsed['notifications'] as Record<string, unknown> | undefined;
-  const legacyAlert = t['subagent_alert'];
-  const subagentAlert =
-    (notifications === undefined || !('subagent_alert' in notifications)) &&
-    Array.isArray(legacyAlert) &&
-    legacyAlert.every((p) => typeof p === 'string')
-      ? (legacyAlert as readonly string[])
-      : undefined;
-  // A legacy subagent_alert that is still honored is not "ignored": it gets
-  // its own "move it" line in the boot notice instead.
-  const keys = Object.keys(t)
-    .filter((k) => !(k === 'subagent_alert' && subagentAlert !== undefined))
-    .sort();
-  return { keys, subagentAlert };
 }
 
 /**
@@ -1021,11 +933,6 @@ default = "${DEFAULT_CONFIG.harness.default}"
 # terminals without an explicit --mode; holds only run_command for --mode accept-edits;
 # and holds write/command tools in headless sessions or explicit --mode plan / default.
 permission_cards = "${DEFAULT_CONFIG.agy.permission_cards}"
-# Backend for agy sessions the hub starts (hub create requests and delegated launches):
-# "pty" | "acp". Only this host setting chooses it; "acp" also needs acp_home.
-hub_backend = "${DEFAULT_CONFIG.agy.hub_backend}"
-# Absolute home directory for ACP launches. No default: unset means ACP is unavailable.
-# acp_home = "/absolute/path"
 
 ${registryTemplateTable('awake')}
 [daemon]
@@ -1162,10 +1069,6 @@ export function formatConfig(config: RemiConfig, configPath: string = CONFIG_PAT
   lines.push('');
   lines.push('[agy]');
   lines.push(`  permission_cards = "${config.agy.permission_cards}"`);
-  lines.push(`  hub_backend = "${config.agy.hub_backend}"`);
-  lines.push(
-    `  acp_home = ${config.agy.acp_home === undefined ? '(not set)' : `"${config.agy.acp_home}"`}`,
-  );
   lines.push('');
   lines.push('[awake]');
   lines.push(`  level1 = ${config.awake.level1}`);

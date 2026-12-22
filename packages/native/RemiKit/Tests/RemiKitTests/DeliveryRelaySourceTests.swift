@@ -83,13 +83,21 @@ struct DeliveryRelaySourceTests {
         }
         let agy = try #require(machine.activeSessions.first { $0.harness == "agy" })
         #expect(agy.acceptsTypedChat == false)
+        #expect(agy.chatMode == .readOnly)
+        #expect(store.composerReadiness(machineID: machine.id, session: agy)
+            == .readOnly(chatMode: .readOnly, routeMode: .relay))
         #expect(!store.nativeChatAvailable(machineID: machine.id, session: agy))
-        #expect(await !store.sendChat(machineID: machine.id, sessionId: agy.sessionId, content: "owned relay ACP draft"))
+        let agyInputs = store.paneAvailabilityInputs(machineID: machine.id, sessionID: agy.sessionId)
+        let agyPanes = RemiPaneAvailability(ack: agyInputs.ack, isConnected: agyInputs.isConnected,
+            terminalBlock: agyInputs.terminalBlock, filesBlock: agyInputs.filesBlock)
+        #expect(!agyPanes.terminal.isAvailable)
+        #expect(agyPanes.terminalUnavailableReason(isLiveSession: true) == RemiPaneAvailability.TerminalMenuReason.relay)
+        #expect(await !store.sendChat(machineID: machine.id, sessionId: agy.sessionId, content: "owned relay agy PTY draft"))
         #expect(store.outgoingHistory.isEmpty)
         try await process.writeLine("stats")
         let stats = try await process.readJSONObject()
         #expect(stats["inputs"] as? [String] == [])
-        print("C0-NATIVE encrypted Worker/HubRelay: three Codex writer shapes, Terminal unavailable, \((stats["inputs"] as? [String])?.count ?? -1) legacy inputs; agy ACP writer hidden")
+        print("C0-NATIVE encrypted Worker/HubRelay: three Codex writer shapes, Terminal unavailable, \((stats["inputs"] as? [String])?.count ?? -1) legacy inputs; agy PTY read_only")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["REMI_DELIVERY_RELAY_TESTS"] == "1",

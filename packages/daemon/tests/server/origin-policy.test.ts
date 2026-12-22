@@ -186,9 +186,9 @@ describe('WebSocketServer enforces the origin policy', () => {
     expect(res.headers.get('access-control-allow-origin')).toBeNull();
   });
 
-  test('a hostile page cannot read /auth-info or /health', async () => {
+  test('a hostile page cannot read /auth-info, /health or /healthz', async () => {
     await startServer();
-    for (const p of ['/auth-info', '/health']) {
+    for (const p of ['/auth-info', '/health', '/healthz']) {
       const res = await fetch(`http://127.0.0.1:${port}${p}`, {
         headers: { Origin: 'https://evil.example' },
       });

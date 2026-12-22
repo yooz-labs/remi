@@ -9,7 +9,11 @@ test('actual TLS sender retains nine native receipt and uncertain-disposal scena
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'terminal-tls-receipt-test-')));
   const root = resolve(import.meta.dir, '../../../..');
   const child = Bun.spawn(
-    [process.execPath, '--no-env-file', 'scripts/terminal-view-tls-proof.ts'],
+    [
+      process.execPath,
+      '--no-env-file',
+      resolve(import.meta.dir, '../helpers/terminal-view-tls-child.ts'),
+    ],
     {
       cwd: root,
       env: {

@@ -85,6 +85,40 @@ describe('parseArgs', () => {
       expect(r.claudeArgs).toEqual([]);
     });
 
+    test('remi new recent acts as alias for --recent', () => {
+      const r = parseArgs(['new', 'recent']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new recent --host X --remi-profile P parses all flags', () => {
+      const r = parseArgs(['new', 'recent', '--host', 'hallucinating', '--remi-profile', 'sccn']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.host).toBe('hallucinating');
+      expect(r.remiProfile).toBe('sccn');
+      expect(r.error).toBeUndefined();
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new --host X --remi-profile P recent keeps subcommand new', () => {
+      const r = parseArgs(['new', '--host', 'hallucinating', '--remi-profile', 'sccn', 'recent']);
+      expect(r.subcommand).toBe('new');
+      expect(r.recent).toBe(true);
+      expect(r.host).toBe('hallucinating');
+      expect(r.remiProfile).toBe('sccn');
+      expect(r.error).toBeUndefined();
+      expect(r.claudeArgs).toEqual([]);
+    });
+
+    test('remi new recent conflicts with --dir', () => {
+      const a = parseArgs(['new', 'recent', '--dir', '/tmp']);
+      expect(a.error).toBe('Error: --dir and --recent are mutually exclusive.');
+      const b = parseArgs(['new', '--dir', '/tmp', 'recent']);
+      expect(b.error).toBe('Error: --dir and --recent are mutually exclusive.');
+    });
+
     test('remi new --host X --recent parses both', () => {
       const r = parseArgs(['new', '--host', '10.0.0.1', '--recent']);
       expect(r.subcommand).toBe('new');
@@ -777,103 +811,17 @@ describe('parseHostPath', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Removed auto-approve flags (#1125, ADR 0030): accepted and ignored, so an
-// existing LaunchAgent plist or script keeps starting. Nothing reads their
-// values; the caller prints one notice naming them.
-// ---------------------------------------------------------------------------
-describe('parseArgs - removed auto-approve flags', () => {
-  test('no removed flags by default', () => {
-    expect(parseArgs([]).removedFlags).toEqual([]);
+describe('parseArgs - --all (#859)', () => {
+  test('remi stop --all sets stopAll', () => {
+    expect(parseArgs(['stop', '--all']).stopAll).toBe(true);
   });
 
-  test('--auto-approve and --no-auto-approve are accepted, recorded, not passed to Claude', () => {
-    const r = parseArgs(['--auto-approve', '--no-auto-approve']);
-    expect(r.error).toBeUndefined();
-    expect(r.removedFlags).toEqual(['--auto-approve', '--no-auto-approve']);
-    expect(r.claudeArgs).toEqual([]);
+  test('plain remi stop does not', () => {
+    expect(parseArgs(['stop']).stopAll).toBe(false);
   });
 
-  test('value flags swallow their value, so it never reaches Claude or the subcommand', () => {
-    const r = parseArgs([
-      '--auto-approve-model',
-      'yooz-light-v3',
-      '--auto-approve-provider',
-      'yooz',
-      '--auto-approve-api-key',
-      'sk-test-123',
-      '--auto-approve-allow',
-      'git push',
-      '--auto-approve-deny',
-      'sudo ',
-      '--auto-approve-instructions',
-      'Be conservative',
-      '--auto-approve-multichoice',
-      'evaluate',
-      '--auto-approve-multichoice-model',
-      'big',
-    ]);
-    expect(r.error).toBeUndefined();
-    expect(r.removedFlags).toEqual([
-      '--auto-approve-model',
-      '--auto-approve-provider',
-      '--auto-approve-api-key',
-      '--auto-approve-allow',
-      '--auto-approve-deny',
-      '--auto-approve-instructions',
-      '--auto-approve-multichoice',
-      '--auto-approve-multichoice-model',
-    ]);
-    expect(r.claudeArgs).toEqual([]);
-  });
-
-  test('a removed value flag with no value is not an error any more', () => {
-    const r = parseArgs(['--auto-approve-model']);
-    expect(r.error).toBeUndefined();
-    expect(r.removedFlags).toEqual(['--auto-approve-model']);
-  });
-
-  test('a removed value flag does not swallow a following flag', () => {
-    const r = parseArgs(['--auto-approve-model', '--daemon']);
-    expect(r.removedFlags).toEqual(['--auto-approve-model']);
-    expect(r.daemonMode).toBe(true);
-  });
-
-  test('removed flags alongside a subcommand and real flags', () => {
-    const r = parseArgs([
-      'serve',
-      '--auto-approve',
-      '--auto-approve-model',
-      'llama3.2',
-      '--port',
-      '19001',
-    ]);
-    expect(r.subcommand).toBe('serve');
-    expect(r.port).toBe(19001);
-    expect(r.removedFlags).toEqual(['--auto-approve', '--auto-approve-model']);
-  });
-
-  describe('--all (#859)', () => {
-    test('remi stop --all sets stopAll', () => {
-      expect(parseArgs(['stop', '--all']).stopAll).toBe(true);
-    });
-
-    test('plain remi stop does not', () => {
-      expect(parseArgs(['stop']).stopAll).toBe(false);
-    });
-
-    test('remi model ls --all still reaches the model subcommand', () => {
-      // `--all` is consumed by the model branch's OWN_FLAGS before the new
-      // top-level branch sees it. Nothing pinned that ordering, so a future
-      // edit to either branch could silently break `remi model ls --all`.
-      const r = parseArgs(['model', 'ls', '--all']);
-      expect(r.subcommand).toBe('model');
-      expect(r.subcommandArgs).toEqual(['ls', '--all']);
-    });
-
-    test('remi --sessions all still selects the sessions view', () => {
-      expect(parseArgs(['--sessions', 'all']).showSessions).toBe('all');
-    });
+  test('remi --sessions all still selects the sessions view', () => {
+    expect(parseArgs(['--sessions', 'all']).showSessions).toBe('all');
   });
 });
 
@@ -1219,5 +1167,41 @@ describe('--internal-delegation (M1)', () => {
     const r = parseArgs(['--daemon', '--', '--internal-delegation']);
     expect(r.internalDelegation).toBe(false);
     expect(r.explicitArgs).toEqual(['--internal-delegation']);
+  });
+});
+
+describe('--headless', () => {
+  test('opts into foreground serve without consuming harness passthrough', () => {
+    expect(parseArgs(['serve', '--headless'])).toMatchObject({
+      subcommand: 'serve',
+      headless: true,
+      error: undefined,
+    });
+    expect(parseArgs(['serve']).headless).toBe(false);
+    expect(parseArgs(['codex', '--', '--headless'])).toMatchObject({
+      headless: false,
+      explicitArgs: ['--headless'],
+      error: undefined,
+    });
+  });
+
+  test.each([[[]], [['start']], [['codex']], [['profile', 'ls']], [['--daemon']]])(
+    'rejects headless outside serve (%j)',
+    (args) => {
+      expect(parseArgs([...args, '--headless']).error).toBe(
+        'Error: --headless is only valid with remi serve.',
+      );
+    },
+  );
+
+  test.each([
+    '--daemon',
+    '--install',
+    '--uninstall',
+    '--sessions',
+    '--resume',
+    '--internal-delegation',
+  ])('refuses conflicting mode %s', (flag) => {
+    expect(parseArgs(['serve', '--headless', flag]).error).toContain('another launch mode');
   });
 });
