@@ -3068,6 +3068,8 @@ function App() {
         return true;
       }
 
+      const selectedConnection =
+        connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
       if (selected?.harness === 'codex') {
         const messageId = generateId();
         const send = beginCodexComposerSend(
@@ -3100,6 +3102,13 @@ function App() {
         return true;
       }
 
+      if (selected) {
+        const readiness = projectComposerReadiness(selected, selectedConnection);
+        if (readiness.chatMode !== 'pty_guarded' || readiness.status === 'read_only') {
+          return false;
+        }
+      }
+
       // Claim the confirmed image Send once before queuing ordinary input (including an empty image-only turn).
       const messageId = generateId();
       const hasImageDraft = takeImageDraftForSend(connId, activeSessionId, messageId);
@@ -3124,13 +3133,14 @@ function App() {
 
       setMessages((prev) => [...prev, newMessage]);
 
-      const activeBinding = sessions.find((s) => s.id === activeSessionId)?.claudeSessionId;
+      const activeBinding = selected?.claudeSessionId;
       const success = sendInput(
         connId,
         activeSessionId,
         wireContent,
         activeBinding as UUID | undefined,
         messageId,
+        selected,
       );
       if (success) {
         setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, state: 'sent' } : m)));
@@ -3183,10 +3193,10 @@ function App() {
     (message: UIMessage) => {
       if (message.inputMayBePartial || message.chatSubmission) return;
       const sid = message.sessionId;
-      const connId =
-        sessionsRef.current.find((s) => s.id === sid)?.connectionId ?? getActiveConnectionId();
+      const retrySession = sessionsRef.current.find((s) => s.id === sid);
+      const connId = retrySession?.connectionId ?? getActiveConnectionId();
       if (!connId) return;
-      const binding = sessionsRef.current.find((s) => s.id === sid)?.claudeSessionId;
+      const binding = retrySession?.claudeSessionId;
 
       setMessages((prev) =>
         prev.map((m) => (m.id === message.id ? { ...m, state: 'sending' as const } : m)),
@@ -3198,6 +3208,7 @@ function App() {
         message.content,
         binding as UUID | undefined,
         message.id,
+        retrySession,
       );
       if (success) {
         setMessages((prev) =>
@@ -3248,12 +3259,14 @@ function App() {
         // (e.g. disconnected by now), don't wait for a second timeout to
         // say so -- fail immediately, the outcome is already known.
         const { entry } = outcome;
+        const sweepSession = sessionsRef.current.find((s) => s.id === entry.sessionId);
         const resent = sendInput(
           entry.connectionId as ConnectionId,
           entry.sessionId as UUID,
           entry.content,
           entry.claudeSessionId as UUID | undefined,
           entry.messageId as UUID,
+          sweepSession,
         );
         if (!resent) {
           pendingSendsRef.current = acknowledgeSend(

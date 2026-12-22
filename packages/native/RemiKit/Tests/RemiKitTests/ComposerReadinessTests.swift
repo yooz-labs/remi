@@ -647,6 +647,120 @@ struct ComposerReadinessTests {
         #expect(!store.nativeChatAvailable(machineID: machineID, session: updated))
     }
 
+    @MainActor @Test func sendChatRefusesReadOnlyCodexRowEvenWithReadyStructuredAttachment() async throws {
+        let direct = MachineEndpoint(host: "192.0.2.28", port: 28028)
+        let pin = try RelayMachinePin(
+            relayURL: "wss://relay.example.test",
+            machinePublicKey: Data(repeating: 5, count: 32).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        )
+        let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(
+            endpoints: [direct, relay], identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+
+        let threadID = UUID().uuidString.lowercased()
+        let directKey = Data(repeating: 3, count: 32)
+        let relayKey = Data(repeating: 5, count: 32)
+
+        for (endpoint, expectedRoute, authorityKey) in [
+            (direct, ComposerRouteMode.direct, directKey),
+            (relay, ComposerRouteMode.relay, relayKey),
+        ] {
+            let machine = try #require(store.machines.first { $0.endpoint == endpoint })
+            let generation = try #require(store.connectionGenerations[endpoint])
+            let socket = UUID()
+            let explicitID = UUID().uuidString.lowercased()
+            let legacyID = UUID().uuidString.lowercased()
+
+            let hubAck = try decodeHello([
+                "sessionId": NSNull(),
+                "harness": NSNull(),
+                "acceptsTypedChat": NSNull(),
+                "chatMode": NSNull(),
+            ])
+            if expectedRoute == .direct {
+                store.ownedObserveParentHello(endpoint, key: authorityKey)
+            }
+            store.receive(.hello(hubAck, authorityPublicKey: authorityKey), from: endpoint, generation: generation)
+            store.receive(.structuredChatAdmission(socket), from: endpoint, generation: generation)
+
+            // Both an explicit `chatMode: "read_only"` Codex row (even with acceptsTypedChat: true)
+            // and a legacy `acceptsTypedChat: false` Codex row (with chatMode omitted) must be refused.
+            let explicitReadOnly = try decodeSession([
+                "sessionId": explicitID,
+                "harness": "codex",
+                "harnessSessionId": threadID,
+                "canAttach": true,
+                "acceptsTypedChat": true,
+                "chatMode": "read_only",
+                "wsPort": endpoint.port,
+            ])
+            let legacyReadOnly = try decodeSession([
+                "sessionId": legacyID,
+                "harness": "codex",
+                "harnessSessionId": threadID,
+                "canAttach": true,
+                "acceptsTypedChat": false,
+                "chatMode": NSNull(),
+                "wsPort": endpoint.port,
+            ])
+            let list = SessionListResponse(
+                type: "session_list_response",
+                id: "list-send-ro-\(expectedRoute.rawValue)",
+                timestamp: "2026-12-21T00:00:00.000Z",
+                sessions: [explicitReadOnly, legacyReadOnly],
+                requestId: "req-send-ro-\(expectedRoute.rawValue)",
+                daemonPorts: nil,
+                machine: nil
+            )
+            store.receive(.sessions(list), from: endpoint, generation: generation)
+
+            // Attach ready structured_chat capabilities + bound thread for both sessions so only
+            // the resolved `read_only` chatMode stands between sendChat and structured submission.
+            for (sid, ackAcceptsTypedChat) in [(explicitID, true), (legacyID, false)] {
+                let readyAck = try decodeHello([
+                    "sessionId": sid,
+                    "harness": "codex",
+                    "harnessSessionId": threadID,
+                    "acceptsTypedChat": ackAcceptsTypedChat,
+                    "chatMode": NSNull(),
+                    "attachState": "attached",
+                    "capabilities": ["structured_chat"],
+                ])
+                store.receive(
+                    .structuredChatAttachment(
+                        sessionID: sid,
+                        StructuredChatAttachment(readyAck),
+                        generation: socket
+                    ),
+                    from: endpoint,
+                    generation: generation
+                )
+                let row = try #require(
+                    store.machine(withIdentifier: machine.id)?.sessions.first { $0.sessionId == sid }
+                )
+                #expect(store.composerReadiness(machineID: machine.id, session: row)
+                    == .readOnly(chatMode: .readOnly, routeMode: expectedRoute))
+                #expect(!store.nativeChatAvailable(machineID: machine.id, session: row))
+
+                let sent = await store.sendChat(
+                    machineID: machine.id,
+                    sessionId: sid,
+                    content: "must not route to structured send"
+                )
+                #expect(!sent)
+                #expect(store.outgoingMessages(machineID: machine.id, sessionID: sid).isEmpty)
+                #expect(store.outgoingHistory.isEmpty)
+                #expect(store.latestOperationError?.contains("cannot accept chat") == true)
+            }
+        }
+    }
+
     @Test func codexReadOnlyNoticeNeverClaimsWebOnlyAvailability() {
         #expect(!RemiReadOnlyChat.notice(harness: "codex").contains("Remi Web"))
         #expect(!RemiReadOnlyChat.notice(harness: "codex", terminalAvailable: true).contains("Remi Web"))

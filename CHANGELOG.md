@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Antigravity (`agy`) ACP backend retired:** Removed the opt-in headless ACP backend (`[agy] hub_backend = "acp"`, `remi agy --backend`). `remi agy` runs strictly in interactive PTY read-only mode (`chatMode: "read_only"`, `acceptsTypedChat: false`). Legacy `[agy]` config keys `hub_backend = "pty"` and `acp_home` are tolerated on upgrade; users with `hub_backend = "acp"` in `~/.remi/config.toml` should remove that line so `remi` starts cleanly.
+
 ## [0.9.6] - 2026-12-17
 
 - **Web Codex composer readiness and Send admission (`#1946`, for #1207):** The Web composer for a Codex session projects one readiness state (`connecting`, `waiting_for_thread`, `ready`, `submitting`, `unavailable` or `needs_reconnect`) that both the UI and Send use.

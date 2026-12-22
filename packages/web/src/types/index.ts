@@ -58,6 +58,7 @@ export interface StructuredChatChildRoute {
   readonly threadId: string | null;
   readonly attachState: 'attached' | 'queued' | undefined;
   readonly capabilitySupported: boolean;
+  readonly chatMode?: SessionChatMode;
 }
 
 /** Currently in-flight structured chat submission on a connection. */

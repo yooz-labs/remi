@@ -47,6 +47,91 @@ const NON_INTERACTIVE_FLAGS = new Set([
   '--background',
 ]);
 const WORKTREE_FLAGS = new Set(['-w', '--worktree', '--tmux']);
+/**
+ * Non-interactive / utility Claude CLI subcommands (`claude --help`, Claude Code 2.1.354,
+ * plus historical `config` and `migrate-installer`). Refused when given as the first
+ * positional argument before `--`; literal prompt text after `--` is preserved.
+ */
+const NON_INTERACTIVE_SUBCOMMANDS = new Set([
+  'accept-program',
+  'agents',
+  'attach',
+  'auth',
+  'auto-mode',
+  'config',
+  'doctor',
+  'gateway',
+  'import',
+  'install',
+  'kill',
+  'logs',
+  'mcp',
+  'migrate-installer',
+  'plugin',
+  'plugins',
+  'purge',
+  'respawn',
+  'rm',
+  'setup-token',
+  'stop',
+  'ultrareview',
+  'update',
+  'upgrade',
+]);
+/** Claude CLI options that consume one separate following token as their value. */
+const SINGLE_VALUE_LOCAL_FLAGS = new Set([
+  '--agent',
+  '--agents',
+  '--append-system-prompt',
+  '--append-system-prompt-file',
+  '--autocompact',
+  '--debug-file',
+  '--effort',
+  '--environment',
+  '--fallback-model',
+  '--max-budget-usd',
+  '--model',
+  '-n',
+  '--name',
+  '--permission-mode',
+  '--plugin-dir',
+  '--plugin-url',
+  '--remote-control-session-name-prefix',
+  '--session-id',
+  '--setting-sources',
+  '--settings',
+  '--system-prompt',
+  '--system-prompt-file',
+  '--system-prompt-snapshot',
+]);
+/** Claude CLI options that optionally consume one following non-flag token. */
+const OPTIONAL_VALUE_LOCAL_FLAGS = new Set([
+  '--cloud',
+  '-d',
+  '--debug',
+  '--from-pr',
+  '--prompt-suggestions',
+  '--remote-control',
+  '-r',
+  '--resume',
+  '--teleport',
+]);
+/** Claude CLI variadic options (`<args...>`) that consume following non-flag tokens. */
+const VARIADIC_LOCAL_FLAGS = new Set([
+  '--add-dir',
+  '--allowedTools',
+  '--allowed-tools',
+  '--betas',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--file',
+  '--mcp-config',
+  '--tools',
+]);
+
+function looksLikeFlag(token: string): boolean {
+  return token.length > 1 && token.startsWith('-');
+}
 
 type ClaudeLocalArgsResult =
   | { readonly ok: true; readonly args: string[] }
@@ -56,20 +141,48 @@ export function validateClaudeLocalArgs(args: readonly string[]): ClaudeLocalArg
   if (args.some((arg) => arg.includes('\0'))) {
     return { ok: false, error: 'Claude arguments must not contain NUL.' };
   }
-  for (const token of args) {
+  let sawPositional = false;
+  let inVariadicOption = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i] as string;
     if (token === '--') break;
-    const flag = token.split('=', 1)[0] as string;
-    if (NON_INTERACTIVE_FLAGS.has(flag)) {
-      return {
-        ok: false,
-        error: `remi claude refuses ${flag}: Remi wraps interactive Claude sessions only. Run claude directly for print or background mode.`,
-      };
+    if (looksLikeFlag(token)) {
+      inVariadicOption = false;
+      const eq = token.indexOf('=');
+      const flag = eq === -1 ? token : token.slice(0, eq);
+      if (NON_INTERACTIVE_FLAGS.has(flag)) {
+        return {
+          ok: false,
+          error: `remi claude refuses ${flag}: Remi wraps interactive Claude sessions only. Run claude directly for print or background mode.`,
+        };
+      }
+      if (WORKTREE_FLAGS.has(flag)) {
+        return {
+          ok: false,
+          error: `remi claude refuses ${flag}: the user or Remi manages git worktrees. Create or open your worktree first, then launch remi there.`,
+        };
+      }
+      if (eq === -1) {
+        if (SINGLE_VALUE_LOCAL_FLAGS.has(flag) || OPTIONAL_VALUE_LOCAL_FLAGS.has(flag)) {
+          const next = args[i + 1];
+          if (next !== undefined && next !== '--' && !looksLikeFlag(next)) {
+            i++;
+          }
+        } else if (VARIADIC_LOCAL_FLAGS.has(flag)) {
+          inVariadicOption = true;
+        }
+      }
+      continue;
     }
-    if (WORKTREE_FLAGS.has(flag)) {
-      return {
-        ok: false,
-        error: `remi claude refuses ${flag}: the user or Remi manages git worktrees. Create or open your worktree first, then launch remi there.`,
-      };
+    if (inVariadicOption) continue;
+    if (!sawPositional) {
+      if (NON_INTERACTIVE_SUBCOMMANDS.has(token)) {
+        return {
+          ok: false,
+          error: `remi claude refuses ${token}: Remi wraps interactive Claude sessions only. Run \`claude ${token}\` directly, or pass \`-- ${token}\` to send it as prompt text.`,
+        };
+      }
+      sawPositional = true;
     }
   }
   return { ok: true, args: [...args] };
