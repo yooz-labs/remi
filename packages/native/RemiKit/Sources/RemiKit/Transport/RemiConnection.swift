@@ -848,6 +848,39 @@ public actor RemiConnection {
         } catch { return false }
     }
 
+    /// Validates and builds the structured attachment for a Relay child `hello_ack`.
+    static func relayChildStructuredAttachment(
+        from message: HelloAckMessage,
+        parentSessionID: String?,
+        requestedChildren: Set<String>,
+        acceptIdentity: (MachineDescriptor?) -> Bool
+    ) throws -> (sessionID: String, attachment: StructuredChatAttachment)? {
+        guard let sessionID = message.sessionId, sessionID != parentSessionID else { return nil }
+        guard requestedChildren.contains(sessionID),
+              acceptIdentity(message.machine) else { throw RelayFailure.malformed }
+        return (sessionID, StructuredChatAttachment(message))
+    }
+
+    /// Decodes a raw Relay child `hello_ack` JSON frame through the same child validation and
+    /// `StructuredChatAttachment` builder used on the live transport path.
+    static func relayChildStructuredAttachmentEvent(
+        from data: Data,
+        parentSessionID: String?,
+        requestedChildren: Set<String>,
+        generation: UUID,
+        decoder: JSONDecoder = JSONDecoder(),
+        acceptIdentity: (MachineDescriptor?) -> Bool = { _ in true }
+    ) throws -> RemiInboundEvent? {
+        let message = try decoder.decode(HelloAckMessage.self, from: data)
+        guard let child = try relayChildStructuredAttachment(
+            from: message,
+            parentSessionID: parentSessionID,
+            requestedChildren: requestedChildren,
+            acceptIdentity: acceptIdentity
+        ) else { return nil }
+        return .structuredChatAttachment(sessionID: child.sessionID, child.attachment, generation: generation)
+    }
+
     private func publishStructuredAttachment(_ sessionID: String, _ attachment: StructuredChatAttachment?) {
         guard let generation = structuredChatGeneration else { return }
         if attachment?.harness == "codex" { knownCodexSessions.insert(sessionID) }
@@ -1654,10 +1687,13 @@ public actor RemiConnection {
             // Legacy machine Hellos can name the machine's own session. Only a different,
             // explicitly requested session on an admitted channel is a structured child.
             if configuration.relayPin != nil, applicationAdmitted,
-               let sessionID = message.sessionId, sessionID != admittedHello?.sessionId {
-                guard relayStructuredChatChildren.contains(sessionID),
-                      acceptMachineIdentity(descriptor: message.machine) else { throw RelayFailure.malformed }
-                publishStructuredAttachment(sessionID, StructuredChatAttachment(message))
+               let child = try Self.relayChildStructuredAttachment(
+                   from: message,
+                   parentSessionID: admittedHello?.sessionId,
+                   requestedChildren: relayStructuredChatChildren,
+                   acceptIdentity: { acceptMachineIdentity(descriptor: $0) }
+               ) {
+                publishStructuredAttachment(child.sessionID, child.attachment)
                 return
             }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }

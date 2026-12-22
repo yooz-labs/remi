@@ -3021,20 +3021,8 @@ public final class MachineStore {
         }
         let childAttachment = liveStructuredState?.attachments[key.sessionID]
         let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
-        let hasLiveStructuredCapability = childAttachment?.supportsChat == true
-            || (liveHello.map { HubSupport.check($0.ack, needs: [.structuredChat]).isSupported } == true)
-            || (structuredEndpoint.map { endpoint in
-                machine.map { blockedStructuredChat[endpoint] == $0.pairingLifetime } ?? false
-            } ?? false)
-            || liveStructuredState?.controller.blocked == true
-        let mode: SessionChatMode
-        if let explicitMode {
-            mode = explicitMode
-        } else if harness == "codex", hasLiveStructuredCapability {
-            mode = .structured
-        } else {
-            mode = SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
-        }
+        let mode = explicitMode
+            ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
         let routeMode: ComposerRouteMode
         if let route {
             routeMode = route.relayPin != nil ? .relay : .direct

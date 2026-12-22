@@ -285,6 +285,9 @@ struct StructuredChatProjectionFixture {
         var row = try #require((census["sessions"] as? [[String: Any]])?.first)
         row["sessionId"] = sessionID
         row["harness"] = "codex"
+        // v0.9.6 sessionHasChatWriter emits acceptsTypedChat true for structured Codex;
+        // the borrowed agy-pty fixture row carries false.
+        row["acceptsTypedChat"] = true
         row["canAttach"] = true
         row["wsPort"] = endpoint.port
         census["sessions"] = [row]

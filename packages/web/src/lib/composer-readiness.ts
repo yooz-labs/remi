@@ -15,9 +15,7 @@ import {
 } from '@/lib/structured-chat';
 import type { ConnectionState, UISession } from '@/types';
 import {
-  STRUCTURED_CHAT_CAPABILITY,
   type SessionChatMode,
-  hubSupport,
   isSessionChatMode,
   legacySessionChatMode,
 } from '@remi/shared';
@@ -99,55 +97,10 @@ export type ComposerSession = CodexComposerSession & Pick<UISession, 'chatMode'>
 
 export type ComposerConnection = CodexComposerConnection & Pick<ConnectionState, 'chatMode'>;
 
-function hasLiveStructuredCapability(
-  session: Pick<UISession, 'id' | 'connectionId'>,
-  connection:
-    | Pick<
-        ConnectionState,
-        | 'connectionId'
-        | 'status'
-        | 'mode'
-        | 'sessionId'
-        | 'capabilities'
-        | 'protocolVersion'
-        | 'structuredChatRelayChildren'
-      >
-    | null
-    | undefined,
-): boolean {
-  if (!connection || connection.status !== 'connected') return false;
-  if (connection.connectionId && session.connectionId && connection.connectionId !== session.connectionId) {
-    return false;
-  }
-  if (connection.mode === 'relay') {
-    const child = connection.structuredChatRelayChildren?.find(
-      (entry) => entry.sessionId === session.id,
-    );
-    return child?.capabilitySupported === true;
-  }
-  if (connection.sessionId !== session.id || connection.capabilities === undefined) return false;
-  return hubSupport(
-    { protocolVersion: connection.protocolVersion, capabilities: connection.capabilities },
-    [STRUCTURED_CHAT_CAPABILITY],
-  ).supported;
-}
-
 /** Resolve the explicit wire `chatMode` when known, else fall back to legacy harness/flag rules. */
 export function resolveSessionChatMode(
   session: Pick<UISession, 'id' | 'connectionId' | 'harness' | 'acceptsTypedChat' | 'chatMode'>,
-  connection?:
-    | Pick<
-        ConnectionState,
-        | 'connectionId'
-        | 'status'
-        | 'mode'
-        | 'sessionId'
-        | 'chatMode'
-        | 'capabilities'
-        | 'protocolVersion'
-        | 'structuredChatRelayChildren'
-      >
-    | null,
+  connection?: Pick<ConnectionState, 'connectionId' | 'mode' | 'sessionId' | 'chatMode'> | null,
 ): { readonly chatMode: SessionChatMode; readonly explicit: boolean } {
   if (isSessionChatMode(session.chatMode)) {
     return { chatMode: session.chatMode, explicit: true };
@@ -160,13 +113,6 @@ export function resolveSessionChatMode(
     (!connection.connectionId || connection.connectionId === session.connectionId);
   if (connectionMatchesSession && isSessionChatMode(connection.chatMode)) {
     return { chatMode: connection.chatMode, explicit: true };
-  }
-  if (
-    session.harness === 'codex' &&
-    session.acceptsTypedChat === false &&
-    hasLiveStructuredCapability(session, connection)
-  ) {
-    return { chatMode: 'structured', explicit: false };
   }
   return {
     chatMode: legacySessionChatMode(session.harness, session.acceptsTypedChat),

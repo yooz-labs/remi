@@ -300,74 +300,115 @@ describe('projectComposerReadiness', () => {
     });
   });
 
-  test('legacy Codex omitting chatMode with acceptsTypedChat false resolves by structured_chat capability', () => {
-    const legacyCodex = makeSession({
+  test('legacy Codex omitting chatMode matches v0.9.6 and pre-0.9.6 wire contracts', () => {
+    // v0.9.6 read-only Codex sends acceptsTypedChat: false; stays read_only even if connection advertises structured_chat.
+    const readOnlyLegacyCodex = makeSession({
       harness: 'codex',
       harnessSessionId: THREAD,
       acceptsTypedChat: false,
     });
-    // Direct WITH structured_chat capability resolves chatMode to structured.
-    const withCap = makeConnection({
+    const signedDirectCap = makeConnection({
       harness: 'codex',
       harnessSessionId: THREAD,
+      signedDirect: true,
       capabilities: ['structured_chat'],
     });
-    expect(resolveSessionChatMode(legacyCodex, withCap)).toEqual({
-      chatMode: 'structured',
-      explicit: false,
-    });
-    expect(projectComposerReadiness(legacyCodex, withCap).chatMode).toBe('structured');
-
-    // Direct WITHOUT structured_chat capability resolves to read_only.
-    const withoutCap = makeConnection({
-      harness: 'codex',
-      harnessSessionId: THREAD,
-      capabilities: ['workspaces'],
-    });
-    expect(resolveSessionChatMode(legacyCodex, withoutCap)).toEqual({
+    expect(resolveSessionChatMode(readOnlyLegacyCodex, signedDirectCap)).toEqual({
       chatMode: 'read_only',
       explicit: false,
     });
-    expect(projectComposerReadiness(legacyCodex, withoutCap)).toMatchObject({
+    expect(projectComposerReadiness(readOnlyLegacyCodex, signedDirectCap)).toMatchObject({
       status: 'read_only',
       chatMode: 'read_only',
+      routeMode: 'direct',
     });
 
-    // Relay WITH child structured_chat capability resolves chatMode to structured; without -> read_only.
-    const relayWithCap = makeConnection({
-      mode: 'relay',
-      sessionId: null,
-      structuredChatRelayChildren: [
-        {
-          sessionId: SID,
-          harness: 'codex',
-          threadId: THREAD,
-          attachState: 'attached',
-          capabilitySupported: true,
-        },
-      ],
-    });
-    expect(resolveSessionChatMode(legacyCodex, relayWithCap)).toEqual({
-      chatMode: 'structured',
-      explicit: false,
-    });
-    const relayWithoutCap = makeConnection({
-      mode: 'relay',
-      sessionId: null,
-      structuredChatRelayChildren: [
-        {
-          sessionId: SID,
-          harness: 'codex',
-          threadId: THREAD,
-          attachState: 'attached',
-          capabilitySupported: false,
-        },
-      ],
-    });
-    expect(resolveSessionChatMode(legacyCodex, relayWithoutCap)).toEqual({
-      chatMode: 'read_only',
-      explicit: false,
-    });
+    // Pre-0.9.6 (acceptsTypedChat omitted) and v0.9.6 writable Codex (acceptsTypedChat: true) resolve to structured.
+    for (const acceptsTypedChat of [undefined, true] as const) {
+      const writableLegacyCodex = makeSession({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
+      });
+      expect(resolveSessionChatMode(writableLegacyCodex, signedDirectCap)).toEqual({
+        chatMode: 'structured',
+        explicit: false,
+      });
+      expect(projectComposerReadiness(writableLegacyCodex, signedDirectCap)).toEqual({
+        status: 'ready',
+        chatMode: 'structured',
+        routeMode: 'direct',
+        threadId: THREAD,
+      });
+
+      // Unsigned Direct reports unavailable (signed-Direct required), never read_only.
+      const unsignedDirectCap = makeConnection({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        signedDirect: false,
+        capabilities: ['structured_chat'],
+      });
+      expect(projectComposerReadiness(writableLegacyCodex, unsignedDirectCap)).toMatchObject({
+        status: 'unavailable',
+        chatMode: 'structured',
+        routeMode: 'direct',
+        reason: 'unsupported',
+      });
+
+      // Signed Direct without structured_chat capability reports unavailable (unsupported).
+      const directNoCap = makeConnection({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        signedDirect: true,
+        capabilities: ['workspaces'],
+      });
+      expect(projectComposerReadiness(writableLegacyCodex, directNoCap)).toMatchObject({
+        status: 'unavailable',
+        chatMode: 'structured',
+        routeMode: 'direct',
+        reason: 'unsupported',
+      });
+
+      // Relay child with/without structured_chat capability reports ready vs unavailable (unsupported).
+      const relayWithCap = makeConnection({
+        mode: 'relay',
+        sessionId: null,
+        structuredChatRelayChildren: [
+          {
+            sessionId: SID,
+            harness: 'codex',
+            threadId: THREAD,
+            attachState: 'attached',
+            capabilitySupported: true,
+          },
+        ],
+      });
+      expect(projectComposerReadiness(writableLegacyCodex, relayWithCap)).toEqual({
+        status: 'ready',
+        chatMode: 'structured',
+        routeMode: 'relay',
+        threadId: THREAD,
+      });
+      const relayNoCap = makeConnection({
+        mode: 'relay',
+        sessionId: null,
+        structuredChatRelayChildren: [
+          {
+            sessionId: SID,
+            harness: 'codex',
+            threadId: THREAD,
+            attachState: 'attached',
+            capabilitySupported: false,
+          },
+        ],
+      });
+      expect(projectComposerReadiness(writableLegacyCodex, relayNoCap)).toMatchObject({
+        status: 'unavailable',
+        chatMode: 'structured',
+        routeMode: 'relay',
+        reason: 'unsupported',
+      });
+    }
   });
 
   test('unknown harness without chatMode falls back safely by acceptsTypedChat', () => {

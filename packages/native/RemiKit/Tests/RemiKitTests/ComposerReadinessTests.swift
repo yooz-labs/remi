@@ -222,16 +222,11 @@ struct ComposerReadinessTests {
             == .ready(chatMode: .ptyGuarded, routeMode: .direct))
         #expect(store.nativeChatAvailable(machineID: machineID, session: readyClaude))
 
-        // Legacy Codex row with acceptsTypedChat == false and no structured_chat capability resolves to readOnly.
-        let codexRow = try #require(store.machines.first?.sessions.first { $0.sessionId == "legacy-codex-id" })
-        #expect(store.composerReadiness(machineID: machineID, session: codexRow)
-            == .readOnly(chatMode: .readOnly, routeMode: .direct))
-        #expect(!store.nativeChatAvailable(machineID: machineID, session: codexRow))
-
-        // Once the same legacy Codex session advertises structured_chat capability, it resolves to structured.
+        // v0.9.6 read-only Codex row (acceptsTypedChat == false, chatMode omitted) stays readOnly
+        // even when the connection advertises structured_chat capability.
         let threadID = UUID().uuidString.lowercased()
         let codexSocket = UUID()
-        let codexAck = try decodeHello([
+        let readOnlyCodexAck = try decodeHello([
             "sessionId": "legacy-codex-id",
             "harness": "codex",
             "harnessSessionId": threadID,
@@ -240,22 +235,90 @@ struct ComposerReadinessTests {
             "attachState": "attached",
             "capabilities": ["structured_chat"],
         ])
-        store.receive(.hello(codexAck, authorityPublicKey: Data(repeating: 2, count: 32)),
+        store.receive(.hello(readOnlyCodexAck, authorityPublicKey: Data(repeating: 2, count: 32)),
                       from: endpoint, generation: generation)
         store.receive(.structuredChatAdmission(codexSocket), from: endpoint, generation: generation)
         store.receive(
             .structuredChatAttachment(
                 sessionID: "legacy-codex-id",
-                StructuredChatAttachment(codexAck),
+                StructuredChatAttachment(readOnlyCodexAck),
                 generation: codexSocket
             ),
             from: endpoint,
             generation: generation
         )
-        let upgradedCodex = try #require(store.machines.first?.sessions.first { $0.sessionId == "legacy-codex-id" })
-        #expect(store.composerReadiness(machineID: machineID, session: upgradedCodex)
+        let codexRow = try #require(store.machines.first?.sessions.first { $0.sessionId == "legacy-codex-id" })
+        #expect(store.composerReadiness(machineID: machineID, session: codexRow)
+            == .readOnly(chatMode: .readOnly, routeMode: .direct))
+        #expect(!store.nativeChatAvailable(machineID: machineID, session: codexRow))
+
+        // Pre-0.9.6 legacy Codex (acceptsTypedChat omitted, chatMode omitted) resolves to structured:
+        // unavailable without structured_chat capability, and ready once signed Direct + structured_chat attaches.
+        let omittedCodexRow = try decodeSession([
+            "sessionId": "omitted-codex-id",
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": NSNull(),
+            "chatMode": NSNull(),
+        ])
+        store.receive(.sessions(SessionListResponse(
+            type: "session_list_response",
+            id: "list-legacy-codex-2",
+            timestamp: "2026-12-21T00:00:00.000Z",
+            sessions: [claudeRow, legacyCodexReadOnly, omittedCodexRow],
+            requestId: "req-legacy-codex-2",
+            daemonPorts: nil,
+            machine: nil
+        )), from: endpoint, generation: generation)
+        let noCapAck = try decodeHello([
+            "sessionId": "omitted-codex-id",
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": NSNull(),
+            "chatMode": NSNull(),
+            "attachState": "attached",
+            "capabilities": ["workspaces"],
+        ])
+        store.receive(.hello(noCapAck, authorityPublicKey: Data(repeating: 2, count: 32)),
+                      from: endpoint, generation: generation)
+        store.receive(
+            .structuredChatAttachment(
+                sessionID: "omitted-codex-id",
+                StructuredChatAttachment(noCapAck),
+                generation: codexSocket
+            ),
+            from: endpoint,
+            generation: generation
+        )
+        let omittedNoCap = try #require(store.machines.first?.sessions.first { $0.sessionId == "omitted-codex-id" })
+        #expect(store.composerReadiness(machineID: machineID, session: omittedNoCap)
+            == .unavailable(chatMode: .structured, routeMode: .direct))
+        #expect(!store.nativeChatAvailable(machineID: machineID, session: omittedNoCap))
+
+        let capAck = try decodeHello([
+            "sessionId": "omitted-codex-id",
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": NSNull(),
+            "chatMode": NSNull(),
+            "attachState": "attached",
+            "capabilities": ["structured_chat"],
+        ])
+        store.receive(.hello(capAck, authorityPublicKey: Data(repeating: 2, count: 32)),
+                      from: endpoint, generation: generation)
+        store.receive(
+            .structuredChatAttachment(
+                sessionID: "omitted-codex-id",
+                StructuredChatAttachment(capAck),
+                generation: codexSocket
+            ),
+            from: endpoint,
+            generation: generation
+        )
+        let omittedReady = try #require(store.machines.first?.sessions.first { $0.sessionId == "omitted-codex-id" })
+        #expect(store.composerReadiness(machineID: machineID, session: omittedReady)
             == .ready(chatMode: .structured, routeMode: .direct))
-        #expect(store.nativeChatAvailable(machineID: machineID, session: upgradedCodex))
+        #expect(store.nativeChatAvailable(machineID: machineID, session: omittedReady))
     }
 
     @MainActor @Test func retiredRelayRouteWithClearedGenerationIsNeverReportedReady() throws {
@@ -391,9 +454,19 @@ struct ComposerReadinessTests {
         #expect(before.chatMode == nil)
         #expect(before.acceptsTypedChat == nil)
 
-        // Production Codex Relay child hello_ack arrives via HelloAckMessage -> StructuredChatAttachment -> MachineStore.
-        let childAck = try decodeHello([
+        // Production Codex Relay child hello_ack JSON frame flows through RemiConnection's wire
+        // decoder/validator -> StructuredChatAttachment -> .structuredChatAttachment -> MachineStore.
+        let childJSON = try JSONSerialization.data(withJSONObject: [
+            "type": "hello_ack",
+            "id": UUID().uuidString.lowercased(),
+            "timestamp": "2026-12-21T00:00:01.000Z",
+            "serverVersion": "1.0.0",
+            "protocolVersion": 1,
             "sessionId": sessionID,
+            "isResume": false,
+            "replayCount": 0,
+            "nextBulletId": 1,
+            "daemonVersion": "0.9.7",
             "harness": "codex",
             "harnessSessionId": threadID,
             "acceptsTypedChat": true,
@@ -401,18 +474,13 @@ struct ComposerReadinessTests {
             "attachState": "attached",
             "capabilities": ["structured_chat"],
         ])
-        let attachment = StructuredChatAttachment(childAck)
-        #expect(attachment.chatMode == .structured)
-        #expect(attachment.acceptsTypedChat == true)
-        store.receive(
-            .structuredChatAttachment(
-                sessionID: sessionID,
-                attachment,
-                generation: socket
-            ),
-            from: endpoint,
-            generation: generation
-        )
+        let childEvent = try #require(try RemiConnection.relayChildStructuredAttachmentEvent(
+            from: childJSON,
+            parentSessionID: hubAck.sessionId,
+            requestedChildren: [sessionID],
+            generation: socket
+        ))
+        store.receive(childEvent, from: endpoint, generation: generation)
         let after = try #require(store.machines.first?.sessions.first)
         #expect(after.chatMode == .structured)
         #expect(after.acceptsTypedChat == true)
@@ -420,9 +488,18 @@ struct ComposerReadinessTests {
             == .ready(chatMode: .structured, routeMode: .relay))
         #expect(store.nativeChatAvailable(machineID: machineID, session: after))
 
-        // A refreshed child ack switching to read_only updates the row cleanly.
-        let readOnlyAck = try decodeHello([
+        // A refreshed Relay child hello_ack JSON frame switching to read_only updates the row cleanly.
+        let readOnlyJSON = try JSONSerialization.data(withJSONObject: [
+            "type": "hello_ack",
+            "id": UUID().uuidString.lowercased(),
+            "timestamp": "2026-12-21T00:00:02.000Z",
+            "serverVersion": "1.0.0",
+            "protocolVersion": 1,
             "sessionId": sessionID,
+            "isResume": false,
+            "replayCount": 0,
+            "nextBulletId": 1,
+            "daemonVersion": "0.9.7",
             "harness": "codex",
             "harnessSessionId": threadID,
             "acceptsTypedChat": false,
@@ -430,15 +507,13 @@ struct ComposerReadinessTests {
             "attachState": "attached",
             "capabilities": [],
         ])
-        store.receive(
-            .structuredChatAttachment(
-                sessionID: sessionID,
-                StructuredChatAttachment(readOnlyAck),
-                generation: socket
-            ),
-            from: endpoint,
-            generation: generation
-        )
+        let readOnlyEvent = try #require(try RemiConnection.relayChildStructuredAttachmentEvent(
+            from: readOnlyJSON,
+            parentSessionID: hubAck.sessionId,
+            requestedChildren: [sessionID],
+            generation: socket
+        ))
+        store.receive(readOnlyEvent, from: endpoint, generation: generation)
         let updated = try #require(store.machines.first?.sessions.first)
         #expect(updated.chatMode == .readOnly)
         #expect(updated.acceptsTypedChat == false)
