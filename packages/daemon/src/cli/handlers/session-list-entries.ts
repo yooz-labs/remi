@@ -97,18 +97,15 @@ export function sessionHasChatWriter(
 
 /**
  * Derive the explicit {@link SessionChatMode} for a hosted session:
- * - `promptWriter !== undefined` always reports `'acp_prompt'` (truthfully identifying a headless
- *   ACP session even when retired or auth is off, while `acceptsTypedChat` reports `false`).
  * - `structuredChat !== undefined` reports `'structured'`.
  * - `acceptsTypedChat === false` reports `'read_only'`.
  * - otherwise `'pty_guarded'`.
  * Undefined when no session is known.
  */
 export function sessionChatMode(
-  session: Pick<HarnessSession, 'acceptsTypedChat' | 'structuredChat' | 'promptWriter'> | undefined,
+  session: Pick<HarnessSession, 'acceptsTypedChat' | 'structuredChat'> | undefined,
 ): SessionChatMode | undefined {
   if (session === undefined) return undefined;
-  if (session.promptWriter !== undefined) return 'acp_prompt';
   if (session.structuredChat !== undefined) return 'structured';
   if (session.acceptsTypedChat === false) return 'read_only';
   return 'pty_guarded';

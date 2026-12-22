@@ -1822,11 +1822,22 @@ describe('MessageIdTracker', () => {
 });
 
 describe('SessionChatMode protocol compatibility', () => {
-  test('isSessionChatMode accepts all four known modes and rejects unknown or non-string values', () => {
+  test('isSessionChatMode accepts all three known modes and rejects unknown or non-string values', () => {
+    expect(SESSION_CHAT_MODES).toEqual(['pty_guarded', 'structured', 'read_only']);
     for (const mode of SESSION_CHAT_MODES) {
       expect(isSessionChatMode(mode)).toBe(true);
     }
-    for (const invalid of ['unknown_mode', 'PTY_GUARDED', '', null, undefined, 42, true, {}]) {
+    for (const invalid of [
+      'acp_prompt',
+      'unknown_mode',
+      'PTY_GUARDED',
+      '',
+      null,
+      undefined,
+      42,
+      true,
+      {},
+    ]) {
       expect(isSessionChatMode(invalid)).toBe(false);
     }
   });
@@ -1843,13 +1854,13 @@ describe('SessionChatMode protocol compatibility', () => {
     expect(legacySessionChatMode('codex', false)).toBe('read_only');
     expect(legacySessionChatMode('agy', undefined)).toBe('read_only');
     expect(legacySessionChatMode('agy', false)).toBe('read_only');
-    expect(legacySessionChatMode('agy', true)).toBe('acp_prompt');
+    expect(legacySessionChatMode('agy', true)).toBe('read_only');
     expect(legacySessionChatMode('opencode', true)).toBe('pty_guarded');
     expect(legacySessionChatMode('opencode', false)).toBe('read_only');
     expect(legacySessionChatMode('opencode', undefined)).toBe('read_only');
   });
 
-  test('hello_ack round-trips all four chatMode values and omits chatMode on session-less or legacy acks', () => {
+  test('hello_ack round-trips all three chatMode values and omits chatMode on session-less or legacy acks', () => {
     const sid = generateId();
     for (const mode of SESSION_CHAT_MODES) {
       const ack = createHelloAck('1.0.0', sid, {

@@ -38,13 +38,13 @@ struct ComposerReadinessTests {
         return try #require(list.sessions.first)
     }
 
-    @Test func decodesAllFourChatModesOnHelloAckAndSession() throws {
+    @Test func decodesAllThreeChatModesOnHelloAckAndSession() throws {
         let pairs: [(String, SessionChatMode)] = [
             ("pty_guarded", .ptyGuarded),
             ("structured", .structured),
-            ("acp_prompt", .acpPrompt),
             ("read_only", .readOnly),
         ]
+        #expect(SessionChatMode.allCases.count == 3)
         for (wire, expected) in pairs {
             let ack = try decodeHello(["chatMode": wire])
             #expect(ack.chatMode == expected)
@@ -57,13 +57,21 @@ struct ComposerReadinessTests {
     }
 
     @Test func unknownWireChatModeDecodesSafelyToNilAndFallsBack() throws {
+        let retiredAcpAck = try decodeHello([
+            "harness": "agy",
+            "acceptsTypedChat": true,
+            "chatMode": "acp_prompt",
+        ])
+        #expect(retiredAcpAck.chatMode == nil)
+        #expect(retiredAcpAck.effectiveChatMode == .readOnly)
+
         let ack = try decodeHello([
             "harness": "agy",
             "acceptsTypedChat": true,
             "chatMode": "future_chat_mode_v9",
         ])
         #expect(ack.chatMode == nil)
-        #expect(ack.effectiveChatMode == .acpPrompt)
+        #expect(ack.effectiveChatMode == .readOnly)
 
         let session = try decodeSession([
             "harness": "claude",
@@ -85,72 +93,58 @@ struct ComposerReadinessTests {
         #expect(SessionChatMode.legacy(harness: "codex", acceptsTypedChat: false) == .readOnly)
         #expect(SessionChatMode.legacy(harness: "agy", acceptsTypedChat: nil) == .readOnly)
         #expect(SessionChatMode.legacy(harness: "agy", acceptsTypedChat: false) == .readOnly)
-        #expect(SessionChatMode.legacy(harness: "agy", acceptsTypedChat: true) == .acpPrompt)
+        #expect(SessionChatMode.legacy(harness: "agy", acceptsTypedChat: true) == .readOnly)
         #expect(SessionChatMode.legacy(harness: "opencode", acceptsTypedChat: true) == .ptyGuarded)
         #expect(SessionChatMode.legacy(harness: "opencode", acceptsTypedChat: false) == .readOnly)
         #expect(SessionChatMode.legacy(harness: "opencode", acceptsTypedChat: nil) == .readOnly)
     }
 
-    @Test func unifiedProjectionHandlesAllFourModesAcrossDirectAndRelay() {
+    @Test func unifiedProjectionHandlesAllThreeModesAcrossDirectAndRelay() {
         // pty_guarded: requires connected transport and non-queued attachment
         #expect(UnifiedComposerReadiness.project(
             chatMode: .ptyGuarded, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
+            isQueued: false, acceptsTypedChat: true, structuredState: nil
         ) == .ready(chatMode: .ptyGuarded, routeMode: .direct))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .ptyGuarded, routeMode: .direct, connectionState: .offline, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
+            isQueued: false, acceptsTypedChat: true, structuredState: nil
         ) == .unavailable(chatMode: .ptyGuarded, routeMode: .direct))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .ptyGuarded, routeMode: .direct, connectionState: .connecting, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
+            isQueued: false, acceptsTypedChat: true, structuredState: nil
         ) == .connecting(chatMode: .ptyGuarded, routeMode: .direct))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .ptyGuarded, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: true, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
+            isQueued: true, acceptsTypedChat: true, structuredState: nil
         ) == .readOnly(chatMode: .ptyGuarded, routeMode: .direct))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .ptyGuarded, routeMode: .relay, connectionState: .connected, isLiveSession: false,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
+            isQueued: false, acceptsTypedChat: true, structuredState: nil
         ) == .readOnly(chatMode: .ptyGuarded, routeMode: .relay))
 
         // structured
         #expect(UnifiedComposerReadiness.project(
             chatMode: .structured, routeMode: .relay, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: .waitingForThread
+            isQueued: false, acceptsTypedChat: true, structuredState: .waitingForThread
         ) == .waitingForThread(chatMode: .structured, routeMode: .relay))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .structured, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: true, structuredState: .ready
+            isQueued: false, acceptsTypedChat: true, structuredState: .ready
         ) == .ready(chatMode: .structured, routeMode: .direct))
         #expect(UnifiedComposerReadiness.project(
             chatMode: .structured, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: true, structuredState: .needsReconnect
+            isQueued: false, acceptsTypedChat: true, structuredState: .needsReconnect
         ) == .needsReconnect(chatMode: .structured, routeMode: .direct))
 
-        // acp_prompt: Direct signed only; Relay and closed Direct stay unavailable
-        #expect(UnifiedComposerReadiness.project(
-            chatMode: .acpPrompt, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: true, structuredState: nil
-        ) == .ready(chatMode: .acpPrompt, routeMode: .direct))
-        #expect(UnifiedComposerReadiness.project(
-            chatMode: .acpPrompt, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: true, signedDirectAttached: false, structuredState: nil
-        ) == .unavailable(chatMode: .acpPrompt, routeMode: .direct))
-        #expect(UnifiedComposerReadiness.project(
-            chatMode: .acpPrompt, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: false, signedDirectAttached: true, structuredState: nil
-        ) == .unavailable(chatMode: .acpPrompt, routeMode: .direct))
-        #expect(UnifiedComposerReadiness.project(
-            chatMode: .acpPrompt, routeMode: .relay, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: false, signedDirectAttached: true, structuredState: nil
-        ) == .unavailable(chatMode: .acpPrompt, routeMode: .relay))
-
-        // read_only
+        // read_only (Agy PTY and non-writable sessions on Direct and Relay)
         #expect(UnifiedComposerReadiness.project(
             chatMode: .readOnly, routeMode: .direct, connectionState: .connected, isLiveSession: true,
-            isQueued: false, acceptsTypedChat: false, signedDirectAttached: true, structuredState: nil
+            isQueued: false, acceptsTypedChat: false, structuredState: nil
         ) == .readOnly(chatMode: .readOnly, routeMode: .direct))
+        #expect(UnifiedComposerReadiness.project(
+            chatMode: .readOnly, routeMode: .relay, connectionState: .connected, isLiveSession: true,
+            isQueued: false, acceptsTypedChat: false, structuredState: nil
+        ) == .readOnly(chatMode: .readOnly, routeMode: .relay))
     }
 
     @MainActor @Test func storeRequiresConnectedNonQueuedTransportForPtyGuardedAndMatchesLegacyCodexOmission() throws {
@@ -532,12 +526,12 @@ struct ComposerReadinessTests {
         let machineID = try #require(store.machines.first?.id)
         let generation = try #require(store.connectionGenerations[endpoint])
 
-        // Initial list entry carries explicit acp_prompt.
+        // Initial list entry carries explicit pty_guarded.
         let initialRow = try decodeSession([
             "sessionId": "fixture-session-id",
-            "harness": "agy",
-            "acceptsTypedChat": false,
-            "chatMode": "acp_prompt",
+            "harness": "claude",
+            "acceptsTypedChat": true,
+            "chatMode": "pty_guarded",
         ])
         let initialList = SessionListResponse(
             type: "session_list_response",
@@ -550,15 +544,12 @@ struct ComposerReadinessTests {
         )
         store.receive(.sessions(initialList), from: endpoint, generation: generation)
         let first = try #require(store.machines.first?.sessions.first)
-        #expect(first.chatMode == .acpPrompt)
-        #expect(store.composerReadiness(machineID: machineID, session: first)
-            == .unavailable(chatMode: .acpPrompt, routeMode: .direct))
-        #expect(!store.nativeChatAvailable(machineID: machineID, session: first))
+        #expect(first.chatMode == .ptyGuarded)
 
         // Partial list omitting chatMode preserves previously known chatMode.
         let partialRow = try decodeSession([
             "sessionId": "fixture-session-id",
-            "harness": "agy",
+            "harness": "claude",
             "acceptsTypedChat": NSNull(),
             "chatMode": NSNull(),
         ])
@@ -573,7 +564,7 @@ struct ComposerReadinessTests {
         )
         store.receive(.sessions(partialList), from: endpoint, generation: generation)
         let preserved = try #require(store.machines.first?.sessions.first)
-        #expect(preserved.chatMode == .acpPrompt)
+        #expect(preserved.chatMode == .ptyGuarded)
 
         // Admitted hello_ack with chatMode read_only overrides the row before any list response.
         let ack = try decodeHello([
@@ -588,6 +579,7 @@ struct ComposerReadinessTests {
         #expect(updated.chatMode == .readOnly)
         #expect(store.composerReadiness(machineID: machineID, session: updated)
             == .readOnly(chatMode: .readOnly, routeMode: .direct))
+        #expect(!store.nativeChatAvailable(machineID: machineID, session: updated))
     }
 
     @Test func codexReadOnlyNoticeNeverClaimsWebOnlyAvailability() {

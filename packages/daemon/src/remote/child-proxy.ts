@@ -7,7 +7,6 @@ import {
   MESSAGE_DIRECTION,
   type NativeAnswerMessage,
   type ProtocolMessage,
-  type SessionChatMode,
   type SessionListResponseMessage,
   createHello,
   createPong,
@@ -33,26 +32,6 @@ const MAX_LOGGED_UNKNOWN_TYPES = 32;
 
 function incarnation(entry: LiveSessionEntry): string {
   return JSON.stringify([entry.pid, entry.wsPort, entry.startedAt]);
-}
-
-/**
- * What the relay says of a session's composer. Chat into an `agy` ACP session needs a signed
- * direct connection, and the ingress refuses the relay route with nothing written
- * (`cli/handlers/agy-acp-ingress.ts`), so a row or ack the relay carries reports
- * `acceptsTypedChat: false` for legacy clients while preserving truthful `chatMode: 'acp_prompt'`
- * so modern clients distinguish headless ACP from `agy` PTY (`chatMode: 'read_only'`).
- */
-export function relayChatView<
-  T extends {
-    readonly harness?: string | undefined;
-    readonly acceptsTypedChat?: boolean | undefined;
-    readonly chatMode?: SessionChatMode | undefined;
-  },
->(item: T): T {
-  return (item.chatMode === 'acp_prompt' || item.harness === 'agy') &&
-    item.acceptsTypedChat === true
-    ? { ...item, acceptsTypedChat: false }
-    : item;
 }
 
 function supportsChatAcceptance(hello: HelloAckMessage): boolean {
@@ -440,8 +419,7 @@ export class ChildProxy {
                 current.advertisedChatAcceptance = false;
                 this.listChanged?.();
               }
-              if (current.helloDelivered && previous !== incoming)
-                this.receive(relayChatView(incoming));
+              if (current.helloDelivered && previous !== incoming) this.receive(incoming);
             }
             return;
           }
@@ -556,7 +534,7 @@ export class ChildProxy {
     if (pendingList) pendingList.ws = child.ws;
     if (message.type === 'hello') {
       child.helloDelivered = true;
-      if (child.hello) this.receive(relayChatView(child.hello));
+      if (child.hello) this.receive(child.hello);
     } else {
       if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
         throw new Error('CHILD_PROOF_EXPIRED');

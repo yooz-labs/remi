@@ -40,7 +40,6 @@ import type { SessionRuntime, TerminalHandle } from '../../harness/types.ts';
 import type { ManagedSession, SessionBindingStore, SessionRegistry } from '../../session/index.ts';
 import { traceQuestionEvent } from '../../session/question-trace.ts';
 import { log, logError } from '../logger.ts';
-import type { AcpChatIngress } from './agy-acp-ingress.ts';
 import type { ChatAcceptanceTracker } from './chat-acceptance.ts';
 import type { PromptUp } from './prompt-up.ts';
 import { ResolvedAnswerCache, answerCacheKey } from './resolved-answer-cache.ts';
@@ -87,11 +86,6 @@ export interface InputHandlerDeps {
     commit?: AnswerCommit,
   ) => HeldAnswerOutcome | Promise<HeldAnswerOutcome>;
   /** Undefined preserves older channels; null explicitly refuses a new async reply. */
-  /**
-   * A3b: why the harness itself refused or closed this answer (its decision channel's
-   * `answerRefusalMessage`), told to the person instead of a generic reason. Absent: none.
-   */
-  answerRefusalMessage?: (sessionId: UUID, questionId: UUID) => string | undefined;
   prepareAnswerCommit?: (
     connectionId: UUID,
     sessionId: UUID,
@@ -137,11 +131,6 @@ export interface InputHandlerDeps {
    * no confirmation is ever sent.
    */
   chatAcceptance?: Pick<ChatAcceptanceTracker, 'record' | 'sentTime'>;
-  /**
-   * A3b: a headless agy ACP session's chat goes through its idle-gated prompt writer, never a
-   * terminal; a bare Escape is its authorized cancel. Absent changes nothing.
-   */
-  acpIngress?: Pick<AcpChatIngress, 'handles' | 'submit' | 'cancel'> | undefined;
   /**
    * Cross-client question dismissal (#585, P7). Called after a question is
    * answered here so the daemon broadcasts `question_resolved` to every client and
@@ -632,7 +621,6 @@ export function createInputHandlers(deps: InputHandlerDeps) {
     acceptsTypedChat,
     humanInput,
     chatAcceptance,
-    acpIngress,
     onQuestionResolved,
     isPromptCurrent,
     isPromptObservedOnPTY,
@@ -978,10 +966,6 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       }
       const closed = outcome === 'closed';
       const authorityRefused = outcome === 'authority-refused';
-      // A3b: the harness's own reason, when it refused or closed this answer itself.
-      const harnessRefusal = authorityRefused
-        ? undefined
-        : deps.answerRefusalMessage?.(session.sessionId, questionId);
       log(
         closed
           ? `[Answer] refusing ${questionId.slice(0, 8)}: its hold has ended, answer at the terminal; nothing typed`
@@ -997,18 +981,15 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         signal: 'STALE_ANSWER',
         callSite: 'input-events.handleAnswer:heldPrompt',
         detail: {
-          reason:
-            harnessRefusal !== undefined
-              ? 'harness-refused'
-              : closed
-                ? 'hold-closed'
-                : authorityRefused
-                  ? 'authority-refused'
-                  : active.terminalOnly === true
-                    ? 'terminal-only'
-                    : held.kind === 'ambiguous'
-                      ? 'ambiguous-option'
-                      : 'not-a-held-option',
+          reason: closed
+            ? 'hold-closed'
+            : authorityRefused
+              ? 'authority-refused'
+              : active.terminalOnly === true
+                ? 'terminal-only'
+                : held.kind === 'ambiguous'
+                  ? 'ambiguous-option'
+                  : 'not-a-held-option',
           source: active.source,
         },
       });
@@ -1026,21 +1007,19 @@ export function createInputHandlers(deps: InputHandlerDeps) {
           connectionId,
           createError(
             'STALE_ANSWER',
-            harnessRefusal !== undefined
-              ? harnessRefusal
-              : closed
-                ? 'This prompt is no longer waiting for the phone; answer it in the terminal'
-                : authorityRefused
-                  ? 'This device or connection is no longer authorized to answer. Reconnect to this host.'
-                  : active.terminalOnly === true
-                    ? TERMINAL_ONLY_MESSAGE
-                    : held.kind === 'ambiguous'
-                      ? named?.kind === 'ambiguous' && named.cause === 'value-label'
-                        ? AMBIGUOUS_VALUE_LABEL_MESSAGE
-                        : AMBIGUOUS_DISPLAY_LABEL_MESSAGE
-                      : selections !== undefined
-                        ? 'Answer every question: one choice, or your own text of up to 2000 characters, for each single-choice question, and at least one choice for each multiple-choice question'
-                        : 'This prompt takes one of its own options',
+            closed
+              ? 'This prompt is no longer waiting for the phone; answer it in the terminal'
+              : authorityRefused
+                ? 'This device or connection is no longer authorized to answer. Reconnect to this host.'
+                : active.terminalOnly === true
+                  ? TERMINAL_ONLY_MESSAGE
+                  : held.kind === 'ambiguous'
+                    ? named?.kind === 'ambiguous' && named.cause === 'value-label'
+                      ? AMBIGUOUS_VALUE_LABEL_MESSAGE
+                      : AMBIGUOUS_DISPLAY_LABEL_MESSAGE
+                    : selections !== undefined
+                      ? 'Answer every question: one choice, or your own text of up to 2000 characters, for each single-choice question, and at least one choice for each multiple-choice question'
+                      : 'This prompt takes one of its own options',
             {
               sessionId,
               // A refused answer leaves the card live, and a client drops the
@@ -1625,14 +1604,6 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         // Enter. Awaited (#795) so it queues onto the same per-session write
         // chain as submitInput() and a failure from a queued write is still
         // caught here.
-        // A3b: an ACP session has no terminal; a bare Escape is its authorized cancel.
-        if (session.terminal === undefined && acpIngress?.handles(session) === true) {
-          if (content !== ESC || !acpIngress.cancel(connectionId, session.sessionId)) {
-            log('[Input] raw input refused: an Antigravity ACP session takes only a cancel');
-            send(connectionId, createInputNotDeliveredError(session.sessionId, messageId));
-          }
-          return;
-        }
         // Raw keystrokes need a terminal (A3a); refused before any latch or write.
         if (session.terminal === undefined) {
           log('[PTY] raw write refused: the session has no terminal');
@@ -1684,12 +1655,6 @@ export function createInputHandlers(deps: InputHandlerDeps) {
           connectionId,
           createPromptWaitingError(session.sessionId, messageId, CHAT_NOT_ACCEPTED_MESSAGE),
         );
-        return;
-      }
-
-      // A3b: an ACP session's chat is a prompt through its one writer, before any terminal path.
-      if (acpIngress?.handles(session) === true) {
-        await acpIngress.submit(connectionId, session.sessionId, content, messageId);
         return;
       }
 

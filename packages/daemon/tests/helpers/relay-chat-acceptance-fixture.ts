@@ -101,8 +101,8 @@ function startChildProcess(
  * handlers own the ack and census, using the real registry, binding store and WebSocket adapter.
  * These controls need no hook server or provider session. The Codex control registers a Codex
  * daemon row without requiring a Codex login or app-server in the test environment. The agy
- * control reports a chat writer (`acceptsTypedChat: true`), as an ACP session's daemon does, on
- * its ack and its list row; it has no ACP writer behind it, so it is for what clients are told.
+ * control reports read-only PTY chat (`acceptsTypedChat: false`, `chatMode: 'read_only'`) on its
+ * ack and its list row.
  */
 type ControlHarness = 'claude' | 'codex' | 'agy';
 async function runControlChild(home: string, harness: ControlHarness, sessionId: UUID) {
@@ -115,10 +115,10 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
   const port = await reserveRange(1, 50, '127.0.0.1');
   const passive = () => {};
   const acceptsTypedChat =
-    harness === 'agy' ? (id: UUID) => (id === sessionId ? true : undefined) : undefined;
+    harness === 'agy' ? (id: UUID) => (id === sessionId ? false : undefined) : undefined;
   const chatMode = (id: UUID): SessionChatMode | undefined => {
     if (id !== sessionId) return undefined;
-    if (harness === 'agy') return 'acp_prompt';
+    if (harness === 'agy') return 'read_only';
     if (harness === 'codex') return 'structured';
     return 'pty_guarded';
   };

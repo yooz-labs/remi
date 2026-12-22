@@ -5,7 +5,6 @@ import Foundation
 public enum SessionChatMode: String, Codable, Sendable, Equatable, CaseIterable {
     case ptyGuarded = "pty_guarded"
     case structured = "structured"
-    case acpPrompt = "acp_prompt"
     case readOnly = "read_only"
 
     /// Derives the chat mode for an older daemon that omits `chatMode` or sends an unknown value.
@@ -14,7 +13,7 @@ public enum SessionChatMode: String, Codable, Sendable, Equatable, CaseIterable 
         case "codex":
             return acceptsTypedChat == false ? .readOnly : .structured
         case "agy":
-            return acceptsTypedChat == true ? .acpPrompt : .readOnly
+            return .readOnly
         case nil, "claude":
             return acceptsTypedChat == false ? .readOnly : .ptyGuarded
         default:
@@ -38,7 +37,7 @@ public enum ComposerConnectionState: String, Sendable, Equatable {
 }
 
 /// One unified composer readiness state across Claude (`pty_guarded`), Codex (`structured`),
-/// Antigravity ACP (`acp_prompt`), and read-only (`read_only`) sessions on Direct and Relay routes.
+/// and read-only (`read_only`) sessions on Direct and Relay routes.
 public enum UnifiedComposerReadiness: Sendable, Equatable {
     case ready(chatMode: SessionChatMode, routeMode: ComposerRouteMode)
     case connecting(chatMode: SessionChatMode, routeMode: ComposerRouteMode)
@@ -87,7 +86,6 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
         isLiveSession: Bool,
         isQueued: Bool = false,
         acceptsTypedChat: Bool?,
-        signedDirectAttached: Bool,
         structuredState: StructuredChatComposerState?
     ) -> UnifiedComposerReadiness {
         switch chatMode {
@@ -109,30 +107,6 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
             case .unavailable, nil:
                 return .unavailable(chatMode: .structured, routeMode: routeMode)
             }
-
-        case .acpPrompt:
-            guard isLiveSession else {
-                return .readOnly(chatMode: .acpPrompt, routeMode: routeMode)
-            }
-            if routeMode == .relay {
-                return .unavailable(chatMode: .acpPrompt, routeMode: .relay)
-            }
-            if acceptsTypedChat == false {
-                return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
-            }
-            if isQueued {
-                return .readOnly(chatMode: .acpPrompt, routeMode: routeMode)
-            }
-            if connectionState == .connecting {
-                return .connecting(chatMode: .acpPrompt, routeMode: routeMode)
-            }
-            if connectionState != .connected {
-                return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
-            }
-            if routeMode == .direct && signedDirectAttached {
-                return .ready(chatMode: .acpPrompt, routeMode: .direct)
-            }
-            return .unavailable(chatMode: .acpPrompt, routeMode: routeMode)
 
         case .ptyGuarded:
             guard isLiveSession, !isQueued, acceptsTypedChat != false else {

@@ -3070,15 +3070,6 @@ public final class MachineStore {
             connectionState = .offline
         }
         let isQueued = liveHello?.attachState == "queued" || childAttachment?.attachState == "queued"
-        let signedDirectAttached: Bool
-        if let route, route.relayPin == nil, connections[route] != nil,
-           let generation = connectionGenerations[route],
-           let hello = helloAcksByEndpoint[route], hello.generation == generation,
-           hello.authorityKey != nil, hello.attachedSessionID == key.sessionID {
-            signedDirectAttached = true
-        } else {
-            signedDirectAttached = false
-        }
         let structuredState = mode == .structured
             ? structuredChatComposerState(machineID: machineID, session: session)
             : nil
@@ -3089,13 +3080,16 @@ public final class MachineStore {
             isLiveSession: session.source == "daemon",
             isQueued: isQueued,
             acceptsTypedChat: session.acceptsTypedChat,
-            signedDirectAttached: signedDirectAttached,
             structuredState: structuredState
         )
     }
 
     public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
-        composerReadiness(machineID: machineID, session: session).isReady
+        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
+        if nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased() == "agy" {
+            return false
+        }
+        return composerReadiness(machineID: machineID, session: session).isReady
     }
 
     public func structuredChatComposerState(machineID: String, session: DiscoverableSession) -> StructuredChatComposerState? {
