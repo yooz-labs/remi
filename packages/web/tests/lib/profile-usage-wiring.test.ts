@@ -66,15 +66,18 @@ test('capability, pairing, replacement, disconnect and reconnect', () => {
 });
 test('App routes observed frames, preferences and warning taps', () => {
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  for (const text of [
-    'usageRef.current?.hello',
-    'usageRef.current?.receive',
-    'usageRef.current?.refresh',
-    'legacyPushPreferences(next',
-    'routeNotificationTap(data',
-    'usageRef.current?.disconnect',
-  ])
-    expect(app).toContain(text);
+  const protocolSource = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+  const profileSource = readFileSync(new URL('../../src/hooks/useProfilePanelState.ts', import.meta.url), 'utf8');
+  const pushSource = readFileSync(new URL('../../src/hooks/useSecurePushEffects.ts', import.meta.url), 'utf8');
+  expect(app).toContain('useProtocolMessageHandler(');
+  expect(app).toContain('useProfileSettingsViews(');
+  expect(app).toContain('useSecurePushEffects(');
+  expect(protocolSource).toContain('usageRef.current?.hello');
+  expect(protocolSource).toContain('usageRef.current?.receive');
+  expect(app).toContain('usageRef.current?.refresh');
+  expect(pushSource.replace(/\s+/g, '')).toContain('legacyPushPreferences(next');
+  expect(pushSource).toMatch(/routeNotificationTap\(\s*data,/);
+  expect(profileSource).toContain('usageRef.current?.disconnect');
 });
 
 test('foreground mirror retains only a fixed warning route', () => {
@@ -107,7 +110,9 @@ test('hello re-registers a connected token once when usage support is learned', 
   expect(registrations).toHaveLength(2);
   expect(registrations.filter((item) => item.prefs.usageWarning !== undefined)).toHaveLength(1);
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  expect(app).toContain('helloUsageRegistration(usageCapabilitiesRef.current, connectionId');
+  const protocolSource = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+  expect(app).toContain('useProtocolMessageHandler(');
+  expect(protocolSource.replace(/\s+/g, '')).toContain('helloUsageRegistration(usageCapabilitiesRef.current,connectionId');
 });
 
 test('refresh refusal affects its row; list and auth refusals clear the machine', () => {
@@ -184,5 +189,7 @@ test('older machine hello uses the host label and never a relay key', () => {
   state.hello('relay:public-key', ack, usageConnectionLabel('relay', null, 'relay:public-key'));
   expect(state.views().map((view) => view.label)).toEqual(['studio.example', 'Relay machine']);
   const app = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  expect(app).toContain('usageConnectionLabel(connectionModeRef.current');
+  const protocolSource = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+  expect(app).toContain('useProtocolMessageHandler(');
+  expect(protocolSource.replace(/\s+/g, '')).toContain('usageConnectionLabel(connectionModeRef.current');
 });

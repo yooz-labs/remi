@@ -8,17 +8,13 @@
 
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { HarnessId } from '@remi/shared';
 import type { DiscoverableSession } from '@remi/shared/types.ts';
 import { applyHelloAckSession, discoveredSessions } from '../../src/lib/session-list-state';
 import type { ConnectionId, UISession } from '../../src/types';
 
-const SOURCE = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'App.tsx'),
-  'utf-8',
-);
+const SOURCE = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+const APP_SOURCE = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
 
 /** The text of one `case '<type>': {` block, up to the next `case` at the same indent. */
 function caseBlock(type: string): string {
@@ -39,6 +35,10 @@ const ack = (prev: UISession[], harness: HarnessId): UISession[] =>
   });
 
 describe('App.tsx copies the harness onto the sessions it shows (#1179)', () => {
+  test('App installs the harness dispatcher', () => {
+    expect(APP_SOURCE).toContain('useProtocolMessageHandler(');
+  });
+
   test('hello_ack: onto an existing session and onto a new one', () => {
     expect(caseBlock('hello_ack')).toContain('applyHelloAckSession(prev, {');
     const created = ack([], 'codex');
