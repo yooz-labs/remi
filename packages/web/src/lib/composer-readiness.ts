@@ -2,8 +2,9 @@
  * Unified composer readiness projection across Claude (`pty_guarded`), Codex (`structured`),
  * and read-only (`read_only`) sessions on Direct and Relay routes.
  *
- * Resolves explicit wire `chatMode` first, falling back to `legacySessionChatMode` only when
- * `chatMode` is omitted (older daemon) or unrecognized (newer daemon).
+ * Enforces `read_only` for `agy` sessions first (regardless of conflicting wire fields), then
+ * resolves explicit wire `chatMode`, falling back to `legacySessionChatMode` only when `chatMode`
+ * is omitted (older daemon) or unrecognized (newer daemon).
  */
 
 import { harnessLabel } from '@/lib/session-display';

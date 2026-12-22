@@ -6,6 +6,10 @@ import * as path from 'node:path';
 import type { Question, TranscriptContentMessage } from '@remi/shared';
 import { generateId } from '@remi/shared';
 import { MessageAPI } from '../../../src/api/message-api.ts';
+import {
+  sessionChatMode,
+  sessionHasChatWriter,
+} from '../../../src/cli/handlers/session-list-entries.ts';
 import type { DeviceTokenEntry } from '../../../src/cli/handlers/trivial-events.ts';
 import { buildLaunchAgentPlist, launchAgentPath } from '../../../src/cli/service-templates.ts';
 import { HEARTBEAT_MS, childRows } from '../../../src/cli/status-bar.ts';
@@ -734,6 +738,8 @@ describe('AgyHarness end-to-end session launch with fake agy executable', () => 
     });
     launched.push(session);
     expect(session.acceptsTypedChat).toBe(false);
+    expect(sessionHasChatWriter(session)).toBe(false);
+    expect(sessionChatMode(session)).toBe('read_only');
     expect(session.chat).toBeDefined();
 
     // Normalized once and registered before start(), as cli.ts does (A3a).
