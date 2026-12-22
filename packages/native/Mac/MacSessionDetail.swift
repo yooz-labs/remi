@@ -125,7 +125,8 @@ struct MacSessionDetail: View {
                 terminalUnavailableReason: panes.availability.terminalUnavailableReason(
                     isLiveSession: session.isLive,
                     harness: session.harness,
-                    acceptsTypedChat: session.acceptsTypedChat
+                    acceptsTypedChat: session.acceptsTypedChat,
+                    chatMode: session.chatMode
                 ),
                 selectedPane: paneSelectionBinding,
                 onCopyID: { copyToPasteboard(session.id) },

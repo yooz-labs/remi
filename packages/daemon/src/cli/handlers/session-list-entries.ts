@@ -8,7 +8,13 @@
  */
 
 import { createSessionListResponse, errorToString, generateId } from '@remi/shared';
-import type { DiscoverableSession, MachineDescriptor, ProtocolMessage, UUID } from '@remi/shared';
+import type {
+  DiscoverableSession,
+  MachineDescriptor,
+  ProtocolMessage,
+  SessionChatMode,
+  UUID,
+} from '@remi/shared';
 import type { Harness, HarnessSession } from '../../harness/types.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
 import {
@@ -58,6 +64,11 @@ export interface SessionListDeps {
    */
   readonly acceptsTypedChat?: ((id: UUID) => boolean | undefined) | undefined;
   /**
+   * Explicit remote chat mode (`sessionChatMode`), set on its entry as `chatMode` alongside
+   * `acceptsTypedChat`. Undefined omits the field.
+   */
+  readonly chatMode?: ((id: UUID) => SessionChatMode | undefined) | undefined;
+  /**
    * M2: a hosted delegated worker's Board state (`parentSessionId` only when the parent is
    * visible, and `humanActive`), set on its entry. Undefined for every other session.
    */
@@ -82,6 +93,25 @@ export function sessionHasChatWriter(
 ): boolean | undefined {
   if (session === undefined) return undefined;
   return session.acceptsTypedChat !== false || session.structuredChat !== undefined;
+}
+
+/**
+ * Derive the explicit {@link SessionChatMode} for a hosted session:
+ * - `promptWriter !== undefined` always reports `'acp_prompt'` (truthfully identifying a headless
+ *   ACP session even when retired or auth is off, while `acceptsTypedChat` reports `false`).
+ * - `structuredChat !== undefined` reports `'structured'`.
+ * - `acceptsTypedChat === false` reports `'read_only'`.
+ * - otherwise `'pty_guarded'`.
+ * Undefined when no session is known.
+ */
+export function sessionChatMode(
+  session: Pick<HarnessSession, 'acceptsTypedChat' | 'structuredChat' | 'promptWriter'> | undefined,
+): SessionChatMode | undefined {
+  if (session === undefined) return undefined;
+  if (session.promptWriter !== undefined) return 'acp_prompt';
+  if (session.structuredChat !== undefined) return 'structured';
+  if (session.acceptsTypedChat === false) return 'read_only';
+  return 'pty_guarded';
 }
 
 export interface SessionList {
@@ -235,11 +265,13 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
     if (owner.owner === 'hidden') return [];
     const ref = sessionProfileRef(owner, record?.profileSnapshot, profiles);
     const chat = deps.acceptsTypedChat?.(s.sessionId as UUID);
+    const mode = deps.chatMode?.(s.sessionId as UUID);
     const board = deps.subagentBoard?.(s.sessionId as UUID);
     const decorated: DiscoverableSession = {
       ...s,
       ...(ref && { profile: ref }),
       ...(chat !== undefined && { acceptsTypedChat: chat }),
+      ...(mode !== undefined && { chatMode: mode }),
       ...(board?.parentSessionId !== undefined && { parentSessionId: board.parentSessionId }),
       ...(board?.humanActive !== undefined && { humanActive: board.humanActive }),
     };

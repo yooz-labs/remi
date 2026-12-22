@@ -290,6 +290,20 @@ describe('acks and lists through the production session state', () => {
     expect(disabledTextarea(renderActive(sessions, { ...ready, mode: 'direct' }))).toBe(false);
   });
 
+  test('explicit chatMode survives partial session_list_response updates and distinguishes Relay agy ACP vs PTY', () => {
+    const relay: ConnectionState = { ...ready, mode: 'relay' };
+    let sessions = onAck([], ack({ harness: 'agy', acceptsTypedChat: false, chatMode: 'acp_prompt' }));
+    expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
+    sessions = onList(sessions, list('agy', undefined));
+    expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
+    expect(renderActive(sessions, relay)).toContain(AGY_RELAY_CHAT_UNAVAILABLE);
+
+    // Explicit read_only from a modern daemon on Relay tells the user it is an agy PTY session.
+    const ptySessions = onAck([], ack({ harness: 'agy', acceptsTypedChat: false, chatMode: 'read_only' }));
+    expect(ptySessions.find((s) => s.id === SID)?.chatMode).toBe('read_only');
+    expect(renderActive(ptySessions, relay)).toContain('This Antigravity session is read-only from Remi; reply in the terminal.');
+  });
+
   test('a Codex session that needs a fresh socket renders the Reconnect button', () => {
     const codex = ack({ harness: 'codex', harnessSessionId: THREAD_ID, acceptsTypedChat: true });
     let sessions = onAck([], codex);

@@ -517,7 +517,8 @@ struct SessionScreen: View {
         panes.availability.terminalUnavailableReason(
             isLiveSession: session.isLive,
             harness: session.harness,
-            acceptsTypedChat: session.acceptsTypedChat
+            acceptsTypedChat: session.acceptsTypedChat,
+            chatMode: session.chatMode
         )
     }
 

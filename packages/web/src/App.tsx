@@ -24,10 +24,8 @@ import {
   validateNativePushRegistration,
 } from '@/lib/native-push-registration';
 import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
-import {
-  chatSubmissionLabel,
-  projectCodexComposerReadiness,
-} from '@/lib/structured-chat';
+import { projectComposerReadiness } from '@/lib/composer-readiness';
+import { chatSubmissionLabel } from '@/lib/structured-chat';
 import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
 import {
   acpPendingFields,
@@ -3900,19 +3898,20 @@ function App() {
   );
 
   const sessionReplyContext = activeSessionId ? (replyContexts.get(activeSessionId) ?? null) : null;
-  const activeCodexReadiness = activeSession?.harness === 'codex'
-    ? projectCodexComposerReadiness(activeSession, activeConnection)
+  const activeComposerReadiness = activeSession
+    ? projectComposerReadiness(activeSession, activeConnection)
     : null;
-  const activeCodexStatus = activeCodexReadiness?.status ?? null;
+  const activeStructuredStatus =
+    activeComposerReadiness?.chatMode === 'structured' ? activeComposerReadiness.status : null;
   useEffect(() => {
-    if (activeCodexStatus === 'ready') {
+    if (activeStructuredStatus === 'ready') {
       setSendRefusal((prev) =>
         prev?.sessionId === activeSessionId && prev.kind === 'route'
           ? null
           : prev,
       );
     }
-  }, [activeCodexStatus, activeSessionId]);
+  }, [activeStructuredStatus, activeSessionId]);
 
   useEffect(() => {
     const prevStatuses = previousConnectionStatusesRef.current;
@@ -3964,7 +3963,7 @@ function App() {
       questions={sessionQuestions}
       error={chatError}
       onSend={handleSend}
-      codexReadiness={activeCodexReadiness}
+      composerReadiness={activeComposerReadiness}
       codexNotice={activeCodexNotice}
       onDismissCodexNotice={() =>
         setCodexNotices((prev) =>

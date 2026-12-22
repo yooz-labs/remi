@@ -226,6 +226,7 @@ test('an agy ACP session offers its composer to a direct client and never over t
       sessionId: agy.sessionId,
       harness: 'agy',
       acceptsTypedChat: true,
+      chatMode: 'acp_prompt',
     });
 
     const peer = await f.connect(deviceKey.signer, true);
@@ -236,10 +237,16 @@ test('an agy ACP session offers its composer to a direct client and never over t
       (message) => message.requestId === request.id,
     );
     const agyRow = list.sessions.find((row) => row.sessionId === agy.sessionId);
-    expect(agyRow).toMatchObject({ harness: 'agy', source: 'daemon', acceptsTypedChat: false });
+    expect(agyRow).toMatchObject({
+      harness: 'agy',
+      source: 'daemon',
+      acceptsTypedChat: false,
+      chatMode: 'acp_prompt',
+    });
     // The Claude child's row is not touched.
     expect(list.sessions.find((row) => row.sessionId === f.capable.sessionId)).toMatchObject({
       harness: 'claude',
+      chatMode: 'pty_guarded',
     });
 
     // The child's own ack, forwarded through the relay, says the same.
@@ -250,24 +257,43 @@ test('an agy ACP session offers its composer to a direct client and never over t
       (message) => message.sessionId === agy.sessionId,
       before,
     );
-    expect(relayed).toMatchObject({ harness: 'agy', acceptsTypedChat: false });
+    expect(relayed).toMatchObject({
+      harness: 'agy',
+      acceptsTypedChat: false,
+      chatMode: 'acp_prompt',
+    });
   } finally {
     await f.close();
   }
 }, 60000);
 
-test('relayChatView reports false only for an agy session that has a chat writer', () => {
-  const acp: { harness: string; acceptsTypedChat?: boolean } = {
+test('relayChatView masks acceptsTypedChat for agy ACP while preserving chatMode acp_prompt', () => {
+  const acp: {
+    harness: string;
+    acceptsTypedChat?: boolean;
+    chatMode?: 'pty_guarded' | 'structured' | 'acp_prompt' | 'read_only';
+  } = {
     harness: 'agy',
     acceptsTypedChat: true,
+    chatMode: 'acp_prompt',
   };
   expect(relayChatView(acp)).toEqual({
     harness: 'agy',
     acceptsTypedChat: false,
+    chatMode: 'acp_prompt',
   });
-  const pty = { harness: 'agy', acceptsTypedChat: false };
-  const claude = { harness: 'claude', acceptsTypedChat: true };
+  const legacyAcp: { harness: string; acceptsTypedChat?: boolean } = {
+    harness: 'agy',
+    acceptsTypedChat: true,
+  };
+  expect(relayChatView(legacyAcp)).toEqual({
+    harness: 'agy',
+    acceptsTypedChat: false,
+  });
+  const pty = { harness: 'agy', acceptsTypedChat: false, chatMode: 'read_only' as const };
+  const claude = { harness: 'claude', acceptsTypedChat: true, chatMode: 'pty_guarded' as const };
+  const codex = { harness: 'codex', acceptsTypedChat: true, chatMode: 'structured' as const };
   const legacy = { harness: undefined, acceptsTypedChat: true };
   const unknown = { harness: 'agy' };
-  for (const row of [pty, claude, legacy, unknown]) expect(relayChatView(row)).toBe(row);
+  for (const row of [pty, claude, codex, legacy, unknown]) expect(relayChatView(row)).toBe(row);
 });

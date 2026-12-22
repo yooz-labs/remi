@@ -33,6 +33,43 @@ export function isHarnessId(value: unknown): value is HarnessId {
 }
 
 /**
+ * Explicit remote chat mode for a session (additive under `protocolVersion = 1`):
+ * - `'pty_guarded'`: interactive PTY session with guarded typed chat (Claude).
+ * - `'structured'`: structured remote chat via `chat_submit_request` (Codex).
+ * - `'acp_prompt'`: headless ACP prompt writer (Direct-only; preserved over Relay even while
+ *   `acceptsTypedChat` is masked to `false` for legacy clients).
+ * - `'read_only'`: PTY session with no remote chat writer (e.g. `agy` PTY).
+ */
+export const SESSION_CHAT_MODES = ['pty_guarded', 'structured', 'acp_prompt', 'read_only'] as const;
+
+/** Explicit remote chat mode for a session. Narrow with {@link isSessionChatMode}. */
+export type SessionChatMode = (typeof SESSION_CHAT_MODES)[number];
+
+/** True when `value` is exactly one of {@link SESSION_CHAT_MODES} (case-sensitive). */
+export function isSessionChatMode(value: unknown): value is SessionChatMode {
+  return typeof value === 'string' && (SESSION_CHAT_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * Fallback chat mode for a legacy daemon that omits `chatMode` (or sends an unknown future value).
+ */
+export function legacySessionChatMode(
+  harness: string | undefined,
+  acceptsTypedChat: boolean | undefined,
+): SessionChatMode {
+  if (harness === 'codex') {
+    return acceptsTypedChat === false ? 'read_only' : 'structured';
+  }
+  if (harness === 'agy') {
+    return acceptsTypedChat === true ? 'acp_prompt' : 'read_only';
+  }
+  if (harness === undefined || harness === 'claude') {
+    return acceptsTypedChat === false ? 'read_only' : 'pty_guarded';
+  }
+  return acceptsTypedChat === true ? 'pty_guarded' : 'read_only';
+}
+
+/**
  * A session's harness-neutral identity: which harness, and that harness's own
  * id for the session. `harnessSessionId` is null while the harness has not
  * reported one yet (Claude's id is pre-assigned at spawn, but a resumed or

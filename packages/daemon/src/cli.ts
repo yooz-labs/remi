@@ -119,6 +119,7 @@ import type {
   MachineDescriptor,
   ProtocolMessage,
   ResolvedBy,
+  SessionChatMode,
   UUID,
   UnlockedIdentity,
 } from '@remi/shared';
@@ -188,6 +189,7 @@ import {
   buildSessionList,
   visibleLivePorts as filterVisibleLivePorts,
   pushCodexBindingCommit,
+  sessionChatMode,
   sessionHasChatWriter,
 } from './cli/handlers/session-list-entries.ts';
 import { createSessionProfilesHandlers } from './cli/handlers/session-profiles-events.ts';
@@ -1579,6 +1581,10 @@ function sessionAcceptsChat(sessionId: UUID): boolean | undefined {
   }
   return sessionHasChatWriter(session);
 }
+/** The session list's and hello_ack's explicit `chatMode` alongside `acceptsTypedChat`. */
+function sessionChatModeFor(sessionId: UUID): SessionChatMode | undefined {
+  return sessionChatMode(harnessSessions.get(sessionId));
+}
 const usageRefreshClosers = new Map<UUID, () => void>();
 function disposeUsageRefresh(sessionId: UUID): void {
   const close = usageRefreshClosers.get(sessionId);
@@ -1804,6 +1810,7 @@ const sessionListBroadcastDeps = () => ({
   profileOfSession: (sid: UUID) => sessionStore.findByRemiSessionId(sid),
   limitWait: currentProfileLimitWait,
   acceptsTypedChat: sessionAcceptsChat,
+  chatMode: sessionChatModeFor,
   subagentBoard: subagentBoardFor,
   withholdTranscriptPaths: selectedProfile !== undefined,
   currentPort: () => PORT,
@@ -1874,6 +1881,7 @@ const bindingStore = new SessionBindingStore(
                             harnesses: () => harnessRegistry.available(),
                             remiVersion: REMI_VERSION,
                             acceptsTypedChat: sessionAcceptsChat,
+                            chatMode: sessionChatModeFor,
                             subagentBoard: subagentBoardFor,
                           },
                           connId,
@@ -2445,6 +2453,7 @@ function collectLiveSessionsUpdateInScope(): LiveSessionsCollectResult | null {
       profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
       limitWait: currentProfileLimitWait,
       acceptsTypedChat: sessionAcceptsChat,
+      chatMode: sessionChatModeFor,
       subagentBoard: subagentBoardFor,
       withholdTranscriptPaths: selectedProfile !== undefined,
     },
@@ -3847,6 +3856,7 @@ const sessionHandlers: SessionHandlers = createSessionHandlers({
   profileOfSession: (id) => sessionStore.findByRemiSessionId(id),
   limitWait: currentProfileLimitWait,
   acceptsTypedChat: sessionAcceptsChat,
+  chatMode: sessionChatModeFor,
   subagentBoard: subagentBoardFor,
   visibleLivePorts,
   withholdTranscriptPaths: selectedProfile !== undefined,
@@ -4030,6 +4040,8 @@ const resumeSessionHandlers: ResumeSessionHandlers = createResumeSessionHandlers
   machine: machineDescriptor,
   currentOwnedSession,
   capabilitiesForConnection,
+  acceptsTypedChat: sessionAcceptsChat,
+  chatMode: sessionChatModeFor,
   // `remi serve` is session-less and must never run Claude (#1124): a resume there starts a child
   // session daemon with `--resume` through the create-session path (#1129). Every other process
   // resumes in its own.
@@ -4213,6 +4225,7 @@ function publishSessionReadiness(
           remiVersion: REMI_VERSION,
           harnesses: () => harnessRegistry.available(),
           acceptsTypedChat: sessionAcceptsChat,
+          chatMode: sessionChatModeFor,
           subagentBoard: subagentBoardFor,
         },
         id,
@@ -4268,6 +4281,7 @@ const connectionHandlers: ConnectionHandlers = createConnectionHandlers({
   harnessId,
   harnesses: () => harnessRegistry.available(),
   acceptsTypedChat: sessionAcceptsChat,
+  chatMode: sessionChatModeFor,
   subagentBoard: subagentBoardFor,
   // M2: an opted-in connection that attaches gets the worker's kept agent rows again.
   afterAttach: (id, sessionId) => subagentBoard.replayAgentRows(id, sessionId),

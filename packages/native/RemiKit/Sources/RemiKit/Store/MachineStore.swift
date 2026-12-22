@@ -445,6 +445,7 @@ public final class MachineStore {
         let harness: String?
         let harnessSessionId: String?
         let sessionId: String?
+        let chatMode: SessionChatMode?
         let authorityKey: Data?
         let socketEpoch: UUID?
         let isSessionlessHub: Bool
@@ -2990,18 +2991,54 @@ public final class MachineStore {
         return listedHarness
     }
 
-    public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
+    public func composerReadiness(machineID: String, session: DiscoverableSession) -> UnifiedComposerReadiness {
         let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
         let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
-        switch harness {
-        case "codex": return structuredChatComposerState(machineID: machineID, session: session) == .ready
-        case "agy":
-            guard session.acceptsChat, let route = routeBySession[key], route.relayPin == nil,
-                  let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
-                  hello.authorityKey != nil, hello.attachedSessionID == key.sessionID else { return false }
-            return true
-        default: return session.acceptsChat
+        let liveHello: EndpointHelloRecord? = routeBySession[key].flatMap { route in
+            guard let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
+                  let sid = hello.sessionId, WireGuards.same(sid, key.sessionID) else { return nil }
+            return hello
         }
+        let explicitMode = session.chatMode ?? liveHello?.chatMode
+        let mode: SessionChatMode
+        if let explicitMode {
+            mode = explicitMode
+        } else if harness == "codex" {
+            mode = .structured
+        } else {
+            mode = SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+        }
+        let routeMode: ComposerRouteMode
+        if let route = routeBySession[key] {
+            routeMode = route.relayPin != nil ? .relay : .direct
+        } else if let machine = machine(withIdentifier: machineID) {
+            routeMode = machine.endpoint.relayPin != nil ? .relay : .direct
+        } else {
+            routeMode = .offline
+        }
+        let signedDirectAttached: Bool
+        if let route = routeBySession[key], route.relayPin == nil,
+           let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
+           hello.authorityKey != nil, hello.attachedSessionID == key.sessionID {
+            signedDirectAttached = true
+        } else {
+            signedDirectAttached = false
+        }
+        let structuredState = mode == .structured
+            ? structuredChatComposerState(machineID: machineID, session: session)
+            : nil
+        return UnifiedComposerReadiness.project(
+            chatMode: mode,
+            routeMode: routeMode,
+            isLiveSession: session.source == "daemon",
+            acceptsTypedChat: session.acceptsTypedChat,
+            signedDirectAttached: signedDirectAttached,
+            structuredState: structuredState
+        )
+    }
+
+    public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
+        composerReadiness(machineID: machineID, session: session).isReady
     }
 
     public func structuredChatComposerState(machineID: String, session: DiscoverableSession) -> StructuredChatComposerState? {
@@ -4510,6 +4547,7 @@ public final class MachineStore {
                 harness: acknowledgment.harness,
                 harnessSessionId: acknowledgment.harnessSessionId,
                 sessionId: acknowledgment.sessionId,
+                chatMode: acknowledgment.chatMode,
                 authorityKey: authority,
                 socketEpoch: callbackEpoch,
                 isSessionlessHub: acknowledgment.isSessionlessHub,
@@ -5074,20 +5112,26 @@ public final class MachineStore {
         routeBySession[key].flatMap { connections[$0] }
     }
 
-    /// Applies an admitted ack's `acceptsTypedChat` to the row of the session it names (#1881 P2).
-    /// The flag is static for a session's lifetime, so a reconnect's ack restores the composer state
-    /// before (or without) the list response that would otherwise carry it. A row not listed yet takes
-    /// the field from its own list entry.
+    /// Applies an admitted ack's `acceptsTypedChat` and `chatMode` to the row of the session it
+    /// names (#1881 P2). Both fields describe the session's composer mode, so a reconnect ack
+    /// restores them before (or without) the list response that would otherwise carry them. A row
+    /// not listed yet takes the fields from its own list entry.
     private func applyAckChatAcceptance(_ acknowledgment: HelloAckMessage, machineIndex index: Int) {
-        guard let sessionID = acknowledgment.sessionId, let accepts = acknowledgment.acceptsTypedChat,
-              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }),
-              machines[index].sessions[row].acceptsTypedChat != accepts else { return }
-        machines[index].sessions[row].acceptsTypedChat = accepts
+        guard let sessionID = acknowledgment.sessionId,
+              let row = machines[index].sessions.firstIndex(where: { $0.sessionId == sessionID }) else { return }
+        if let accepts = acknowledgment.acceptsTypedChat,
+           machines[index].sessions[row].acceptsTypedChat != accepts {
+            machines[index].sessions[row].acceptsTypedChat = accepts
+        }
+        if let mode = acknowledgment.chatMode,
+           machines[index].sessions[row].chatMode != mode {
+            machines[index].sessions[row].chatMode = mode
+        }
     }
 
-    /// Merges a list response into the stored rows. An entry that omits `acceptsTypedChat` (a hub
-    /// listing a session another daemon hosts, or an older daemon) keeps the value a list entry or
-    /// ack already gave the same session (#1881 P2).
+    /// Merges a list response into the stored rows. An entry that omits `acceptsTypedChat` or
+    /// `chatMode` (a hub listing a session another daemon hosts, or an older daemon) keeps the
+    /// value a list entry or ack already gave the same session (#1881 P2).
     private func mergeSessions(
         _ existing: [DiscoverableSession],
         with incoming: [DiscoverableSession]
@@ -5096,6 +5140,9 @@ public final class MachineStore {
         for var session in incoming {
             if session.acceptsTypedChat == nil {
                 session.acceptsTypedChat = sessions[session.sessionId]?.acceptsTypedChat
+            }
+            if session.chatMode == nil {
+                session.chatMode = sessions[session.sessionId]?.chatMode
             }
             // Only a session's own daemon (its `source: "daemon"` entry) states its delegation
             // (M2), and there an absent field clears it; any other entry keeps what is known.

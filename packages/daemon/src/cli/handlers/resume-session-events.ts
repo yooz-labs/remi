@@ -48,6 +48,7 @@ import type {
   HarnessId,
   MachineDescriptor,
   ProtocolMessage,
+  SessionChatMode,
   SessionProfileRef,
   UUID,
 } from '@remi/shared';
@@ -162,6 +163,8 @@ export interface ResumeSessionHandlerDeps {
    */
   capabilities?: readonly string[];
   capabilitiesForConnection?: (id: UUID) => readonly string[];
+  acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
+  chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   currentOwnedSession?: () => CurrentOwnedSession | null;
   profileForSession?: (id: UUID) => SessionProfileRef | undefined;
   sessionRegistry: SessionRegistry;
@@ -471,6 +474,8 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               },
               harnesses: machine?.harnesses ?? harnesses(),
               capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
+              chatMode: deps.chatMode?.(targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();
@@ -577,6 +582,8 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },
               harnesses: machine?.harnesses ?? harnesses(),
               capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
+              chatMode: deps.chatMode?.(newSessionId),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();
