@@ -3,6 +3,7 @@
  */
 
 import { beforeEach, describe, expect, test } from 'bun:test';
+import { SESSION_CHAT_MODES, isSessionChatMode, legacySessionChatMode } from '../src/harness.ts';
 import {
   INPUT_NOT_DELIVERED_ERROR_CODE,
   INPUT_NOT_DELIVERED_MESSAGE,
@@ -50,7 +51,13 @@ import {
   serialize,
 } from '../src/protocol.ts';
 import type { AgentOutputMessage, HelloMessage, HubStatusMessage } from '../src/protocol.ts';
-import type { Acknowledgment, Message, Question, StructuredMessage } from '../src/types.ts';
+import type {
+  Acknowledgment,
+  DiscoverableSession,
+  Message,
+  Question,
+  StructuredMessage,
+} from '../src/types.ts';
 
 describe('generateId()', () => {
   test('generates valid UUID v4 format', () => {
@@ -1811,5 +1818,89 @@ describe('MessageIdTracker', () => {
       // Should complete in reasonable time
       expect(duration).toBeLessThan(1000);
     });
+  });
+});
+
+describe('SessionChatMode protocol compatibility', () => {
+  test('isSessionChatMode accepts all four known modes and rejects unknown or non-string values', () => {
+    for (const mode of SESSION_CHAT_MODES) {
+      expect(isSessionChatMode(mode)).toBe(true);
+    }
+    for (const invalid of ['unknown_mode', 'PTY_GUARDED', '', null, undefined, 42, true, {}]) {
+      expect(isSessionChatMode(invalid)).toBe(false);
+    }
+  });
+
+  test('legacySessionChatMode resolves older daemons across harnesses and acceptsTypedChat flags', () => {
+    expect(legacySessionChatMode(undefined, undefined)).toBe('pty_guarded');
+    expect(legacySessionChatMode(undefined, true)).toBe('pty_guarded');
+    expect(legacySessionChatMode(undefined, false)).toBe('read_only');
+    expect(legacySessionChatMode('claude', undefined)).toBe('pty_guarded');
+    expect(legacySessionChatMode('claude', true)).toBe('pty_guarded');
+    expect(legacySessionChatMode('claude', false)).toBe('read_only');
+    expect(legacySessionChatMode('codex', undefined)).toBe('structured');
+    expect(legacySessionChatMode('codex', true)).toBe('structured');
+    expect(legacySessionChatMode('codex', false)).toBe('read_only');
+    expect(legacySessionChatMode('agy', undefined)).toBe('read_only');
+    expect(legacySessionChatMode('agy', false)).toBe('read_only');
+    expect(legacySessionChatMode('agy', true)).toBe('acp_prompt');
+    expect(legacySessionChatMode('opencode', true)).toBe('pty_guarded');
+    expect(legacySessionChatMode('opencode', false)).toBe('read_only');
+    expect(legacySessionChatMode('opencode', undefined)).toBe('read_only');
+  });
+
+  test('hello_ack round-trips all four chatMode values and omits chatMode on session-less or legacy acks', () => {
+    const sid = generateId();
+    for (const mode of SESSION_CHAT_MODES) {
+      const ack = createHelloAck('1.0.0', sid, {
+        chatMode: mode,
+        acceptsTypedChat: mode !== 'read_only',
+      });
+      expect(ack.protocolVersion).toBe(1);
+      expect(ack.chatMode).toBe(mode);
+      const decoded = deserialize(serialize(ack));
+      expect(decoded?.type).toBe('hello_ack');
+      if (decoded?.type === 'hello_ack') {
+        expect(decoded.chatMode).toBe(mode);
+        expect(decoded.protocolVersion).toBe(1);
+      }
+    }
+
+    const sessionless = createHelloAck('1.0.0', null, { chatMode: 'pty_guarded' });
+    expect('chatMode' in sessionless).toBe(false);
+    const legacy = createHelloAck('1.0.0', sid);
+    expect('chatMode' in legacy).toBe(false);
+    const decodedLegacy = deserialize(serialize(legacy));
+    expect(decodedLegacy?.type).toBe('hello_ack');
+    if (decodedLegacy?.type === 'hello_ack') {
+      expect(decodedLegacy.chatMode).toBeUndefined();
+    }
+  });
+
+  test('session_list_response round-trips chatMode on DiscoverableSession and preserves legacy omission', () => {
+    const base: DiscoverableSession = {
+      sessionId: generateId(),
+      projectPath: '/tmp/project',
+      status: 'active',
+      lastActivity: now(),
+      messageCount: 1,
+      source: 'daemon',
+      canAttach: true,
+      canResume: false,
+    };
+    const sessions: DiscoverableSession[] = [
+      ...SESSION_CHAT_MODES.map((chatMode) => ({
+        ...base,
+        sessionId: generateId(),
+        chatMode,
+      })),
+      { ...base, sessionId: generateId() },
+    ];
+    const response = createSessionListResponse(sessions, generateId());
+    const decoded = deserialize(serialize(response));
+    expect(decoded?.type).toBe('session_list_response');
+    if (decoded?.type === 'session_list_response') {
+      expect(decoded.sessions.map((s) => s.chatMode)).toEqual([...SESSION_CHAT_MODES, undefined]);
+    }
   });
 });

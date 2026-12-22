@@ -629,9 +629,9 @@ public struct RemiPaneAvailability: Sendable, Equatable {
     public enum TerminalMenuReason {
         public static let session = "Unavailable for this session"
         public static let relay = "Requires direct Secure (WSS) connection"
-        /// An `agy` session on a relay: the relay reports `acceptsTypedChat` false for agy ACP too
-        /// (`relayChatView`), so the app cannot tell a headless ACP session from a PTY one there
-        /// and does not promise that a direct connection would show a terminal.
+        /// An `agy` session on a relay from a legacy daemon that omits `chatMode`: the relay masks
+        /// `acceptsTypedChat` to false for agy ACP too (`relayChatView`), so the app cannot tell a
+        /// headless ACP session from a PTY one there and does not promise a terminal over Direct.
         public static let relayAgy = "Unavailable on relay (PTY sessions require direct Secure WSS)"
         public static let notSecureDirect = "Requires Secure (WSS) profile + [daemon.tls]"
         /// The host omits `terminal_view` when `[daemon.panes] terminal_view` is off, and also when
@@ -695,21 +695,38 @@ public struct RemiPaneAvailability: Sendable, Equatable {
 
     /// Why Terminal cannot be opened for this session, in a few words for a disabled menu item, or
     /// nil when it can. A finished or headless session is refused before the route is consulted;
-    /// an `agy` session on a relay gets neutral copy, since the relay hides whether it is headless;
-    /// otherwise this is `terminal.reason`, shortened when the block has a known fix.
-    public func terminalUnavailableReason(isLiveSession: Bool, harness: String, acceptsTypedChat: Bool) -> String? {
-        if !isLiveSession || Self.isHeadlessSession(harness: harness, acceptsTypedChat: acceptsTypedChat) {
+    /// an `agy` session on a relay gets neutral copy only for legacy daemons omitting `chatMode`,
+    /// because modern daemons preserve `chatMode == .acpPrompt` vs `.readOnly` across Relay.
+    public func terminalUnavailableReason(
+        isLiveSession: Bool,
+        harness: String,
+        acceptsTypedChat: Bool,
+        chatMode: SessionChatMode? = nil
+    ) -> String? {
+        if !isLiveSession || Self.isHeadlessSession(
+            harness: harness,
+            acceptsTypedChat: acceptsTypedChat,
+            chatMode: chatMode
+        ) {
             return TerminalMenuReason.session
         }
         guard let reason = terminal.reason else { return nil }
-        if terminalBlockedByRelay, harness == "agy" { return TerminalMenuReason.relayAgy }
+        if terminalBlockedByRelay, harness == "agy", chatMode == nil { return TerminalMenuReason.relayAgy }
         return terminalMenuReason ?? reason
     }
 
-    /// On Direct, the agy writer flag identifies an ACP launch with no terminal. Relay masks
-    /// that flag for all agy sessions. Codex structured chat is independent of its terminal.
-    public static func isHeadlessSession(harness: String, acceptsTypedChat: Bool) -> Bool {
-        harness == "agy" && acceptsTypedChat
+    /// Prefers explicit `chatMode == .acpPrompt` so Relay `agy` ACP stays unambiguously headless
+    /// even when `acceptsTypedChat` is masked to false. Falls back to the legacy boolean rule only
+    /// when `chatMode` is nil (older daemon).
+    public static func isHeadlessSession(
+        harness: String,
+        acceptsTypedChat: Bool,
+        chatMode: SessionChatMode? = nil
+    ) -> Bool {
+        if let chatMode {
+            return chatMode == .acpPrompt
+        }
+        return harness == "agy" && acceptsTypedChat
     }
 
     /// Nothing but chat can be offered.

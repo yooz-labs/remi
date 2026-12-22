@@ -161,6 +161,38 @@ struct RemiPaneAvailabilityTests {
         #expect(!RemiPaneAvailability.isHeadlessSession(harness: "codex", acceptsTypedChat: false))
     }
 
+    @Test func explicitChatModeDisambiguatesRelayAgyAcpVsPty() {
+        let relay = RemiPaneAvailability(
+            ack: ack(["terminal_view"]), isConnected: true, terminalBlock: PaneTransportPolicy.relayBlockedReason)
+        let open = RemiPaneAvailability(ack: ack(["terminal_view"]), isConnected: true)
+
+        // Relay agy ACP: relayChatView masks acceptsTypedChat to false while preserving chatMode acp_prompt.
+        #expect(RemiPaneAvailability.isHeadlessSession(
+            harness: "agy", acceptsTypedChat: false, chatMode: .acpPrompt))
+        #expect(relay.terminalUnavailableReason(
+            isLiveSession: true, harness: "agy", acceptsTypedChat: false, chatMode: .acpPrompt) == Short.session)
+        #expect(open.terminalUnavailableReason(
+            isLiveSession: true, harness: "agy", acceptsTypedChat: false, chatMode: .acpPrompt) == Short.session)
+
+        // Relay agy PTY: explicit read_only proves it has a terminal over Direct Secure WSS.
+        #expect(!RemiPaneAvailability.isHeadlessSession(
+            harness: "agy", acceptsTypedChat: false, chatMode: .readOnly))
+        #expect(relay.terminalUnavailableReason(
+            isLiveSession: true, harness: "agy", acceptsTypedChat: false, chatMode: .readOnly) == Short.relay)
+        #expect(open.terminalUnavailableReason(
+            isLiveSession: true, harness: "agy", acceptsTypedChat: false, chatMode: .readOnly) == nil)
+
+        // Non-ACP explicit chat modes are never headless.
+        #expect(!RemiPaneAvailability.isHeadlessSession(
+            harness: "claude", acceptsTypedChat: true, chatMode: .ptyGuarded))
+        #expect(!RemiPaneAvailability.isHeadlessSession(
+            harness: "codex", acceptsTypedChat: true, chatMode: .structured))
+
+        // Legacy daemon omitting chatMode retains the neutral relayAgy hedge.
+        #expect(relay.terminalUnavailableReason(
+            isLiveSession: true, harness: "agy", acceptsTypedChat: false, chatMode: nil) == Short.relayAgy)
+    }
+
     @Test func anAdvertisedCapabilityIsNotOfferedOnABlockedRoute() {
         let reason = "Needs a secure connection."
         let panes = RemiPaneAvailability(

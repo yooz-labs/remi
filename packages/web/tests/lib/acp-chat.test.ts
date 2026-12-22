@@ -61,7 +61,10 @@ function sent(acp: boolean, connectionId = CONNECTION): UIMessage {
 }
 
 describe('which sends wait for agy', () => {
-  test('only an agy session with a chat writer sends as ACP chat', () => {
+  test('only an agy session with chatMode acp_prompt (or legacy acceptsTypedChat true) sends as ACP chat', () => {
+    expect(sendsAsAcpChat({ harness: 'agy', chatMode: 'acp_prompt', acceptsTypedChat: false })).toBe(true);
+    expect(sendsAsAcpChat({ harness: 'agy', chatMode: 'read_only', acceptsTypedChat: true })).toBe(false);
+    expect(sendsAsAcpChat({ harness: 'claude', chatMode: 'pty_guarded', acceptsTypedChat: true })).toBe(false);
     expect(sendsAsAcpChat({ harness: 'agy', acceptsTypedChat: true })).toBe(true);
     expect(sendsAsAcpChat({ harness: 'agy', acceptsTypedChat: false })).toBe(false);
     expect(sendsAsAcpChat({ harness: 'agy' })).toBe(false);

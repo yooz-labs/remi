@@ -17,6 +17,7 @@ import {
 import goldenAck from '../../../shared/tests/fixtures/protocol/hello_ack_accepts_typed_chat.json';
 import goldenList from '../../../shared/tests/fixtures/protocol/session_list_response_accepts_typed_chat.json';
 import {
+  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
   AGY_RELAY_CHAT_UNAVAILABLE,
   ChatView,
   chatReconnectAvailable,
@@ -288,6 +289,21 @@ describe('acks and lists through the production session state', () => {
     // A hub that omits the field, too; and the same session direct keeps its composer.
     expect(renderActive(onList([], list('agy', undefined)), relay)).toContain(AGY_RELAY_CHAT_UNAVAILABLE);
     expect(disabledTextarea(renderActive(sessions, { ...ready, mode: 'direct' }))).toBe(false);
+  });
+
+  test('explicit chatMode survives partial session_list_response updates and distinguishes Relay agy ACP vs PTY', () => {
+    const relay: ConnectionState = { ...ready, mode: 'relay' };
+    let sessions = onAck([], ack({ harness: 'agy', acceptsTypedChat: false, chatMode: 'acp_prompt' }));
+    expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
+    sessions = onList(sessions, list('agy', undefined));
+    expect(sessions.find((s) => s.id === SID)?.chatMode).toBe('acp_prompt');
+    expect(renderActive(sessions, relay)).toContain(AGY_ACP_RELAY_CHAT_UNAVAILABLE);
+    expect(renderActive(sessions, relay)).not.toContain('reply in its terminal');
+
+    // Explicit read_only from a modern daemon on Relay tells the user it is an agy PTY session.
+    const ptySessions = onAck([], ack({ harness: 'agy', acceptsTypedChat: false, chatMode: 'read_only' }));
+    expect(ptySessions.find((s) => s.id === SID)?.chatMode).toBe('read_only');
+    expect(renderActive(ptySessions, relay)).toContain('This Antigravity session is read-only from Remi; reply in the terminal.');
   });
 
   test('a Codex session that needs a fresh socket renders the Reconnect button', () => {

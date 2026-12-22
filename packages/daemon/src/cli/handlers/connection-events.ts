@@ -17,7 +17,13 @@
  */
 
 import { createError, createHelloAck, createReplayBatch } from '@remi/shared';
-import type { CreateHelloAckOptions, HarnessId, MachineDescriptor, UUID } from '@remi/shared';
+import type {
+  CreateHelloAckOptions,
+  HarnessId,
+  MachineDescriptor,
+  SessionChatMode,
+  UUID,
+} from '@remi/shared';
 
 import type { AdapterMetadata } from '../../adapters/index.ts';
 import type { SessionRegistry } from '../../session/index.ts';
@@ -59,6 +65,11 @@ export interface ConnectionHandlerDeps {
    * Undefined (no getter, or no session behind the id) omits the field.
    */
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
+  /**
+   * Explicit remote chat mode (`sessionChatMode`), named on every ack for that session alongside
+   * `acceptsTypedChat`. Undefined omits the field.
+   */
+  chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   /**
    * M2: a hosted delegated worker's Board fields, named on every ack for that session, as on its
    * session-list entry. Undefined for every other session.
@@ -115,6 +126,7 @@ export function createConnectionHello(
     | 'harnesses'
     | 'remiVersion'
     | 'acceptsTypedChat'
+    | 'chatMode'
     | 'subagentBoard'
   >,
   connectionId: UUID,
@@ -128,12 +140,15 @@ export function createConnectionHello(
   const acceptsTypedChat =
     options.acceptsTypedChat ??
     (sessionId === null ? undefined : deps.acceptsTypedChat?.(sessionId));
+  const chatMode =
+    options.chatMode ?? (sessionId === null ? undefined : deps.chatMode?.(sessionId));
   const board = sessionId === null ? undefined : deps.subagentBoard?.(sessionId);
   return createHelloAck('1.0.0', sessionId, {
     ...(board?.parentSessionId !== undefined && { parentSessionId: board.parentSessionId }),
     ...(board?.humanActive !== undefined && { humanActive: board.humanActive }),
     ...options,
     acceptsTypedChat,
+    chatMode,
     daemonVersion: deps.remiVersion,
     harnesses: machine?.harnesses ?? deps.harnesses(),
     capabilities: selectedCapabilities,

@@ -7,6 +7,7 @@ import {
   MESSAGE_DIRECTION,
   type NativeAnswerMessage,
   type ProtocolMessage,
+  type SessionChatMode,
   type SessionListResponseMessage,
   createHello,
   createPong,
@@ -38,16 +39,18 @@ function incarnation(entry: LiveSessionEntry): string {
  * What the relay says of a session's composer. Chat into an `agy` ACP session needs a signed
  * direct connection, and the ingress refuses the relay route with nothing written
  * (`cli/handlers/agy-acp-ingress.ts`), so a row or ack the relay carries reports
- * `acceptsTypedChat: false` for every `agy` session: a relay client disables its composer while a
- * signed direct client still sees the session's own `true` (CP-FINAL seam finding 2).
+ * `acceptsTypedChat: false` for legacy clients while preserving truthful `chatMode: 'acp_prompt'`
+ * so modern clients distinguish headless ACP from `agy` PTY (`chatMode: 'read_only'`).
  */
 export function relayChatView<
   T extends {
     readonly harness?: string | undefined;
     readonly acceptsTypedChat?: boolean | undefined;
+    readonly chatMode?: SessionChatMode | undefined;
   },
 >(item: T): T {
-  return item.harness === 'agy' && item.acceptsTypedChat === true
+  return (item.chatMode === 'acp_prompt' || item.harness === 'agy') &&
+    item.acceptsTypedChat === true
     ? { ...item, acceptsTypedChat: false }
     : item;
 }

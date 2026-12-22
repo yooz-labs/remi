@@ -8,15 +8,17 @@
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useKeyboard } from '@/hooks/useKeyboard';
 import type { CodexVisibleNotice } from '@/lib/codex-startup-notice';
+import {
+  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
+  AGY_RELAY_CHAT_UNAVAILABLE,
+  type ComposerConnection,
+  type ComposerSession,
+  type UnifiedComposerReadiness,
+  projectComposerReadiness,
+} from '@/lib/composer-readiness';
 import { hapticImpact } from '@/lib/haptics';
 import type { ReplyContext } from '@/lib/reply-format';
-import { harnessLabel } from '@/lib/session-display';
-import {
-  type CodexComposerConnection,
-  type CodexComposerReadiness,
-  type CodexComposerSession,
-  projectCodexComposerReadiness,
-} from '@/lib/structured-chat';
+import type { CodexComposerReadiness } from '@/lib/structured-chat';
 import type { UIMessage, UIQuestion, UISession } from '@/types';
 import { clsx } from 'clsx';
 import { Lock } from 'lucide-react';
@@ -33,45 +35,33 @@ import type { ImageUploadState } from './ImageUpload';
 /** View mode for the chat interface */
 export type ViewMode = 'compact' | 'chat';
 
-/** The composer notice for an `agy` session reached through the relay (CP-FINAL seam finding 2). */
-export const AGY_RELAY_CHAT_UNAVAILABLE =
-  'Antigravity chat is not available over the relay. Connect directly with a signed device to chat with an ACP session, or reply in its terminal.';
+export { AGY_ACP_RELAY_CHAT_UNAVAILABLE, AGY_RELAY_CHAT_UNAVAILABLE };
 
 /** Default time before an unbound Codex thread wait surfaces host guidance. */
 export const DEFAULT_CODEX_THREAD_STALL_MS = 10_000;
 
 /**
- * Why the composer is off for a session, or null when it is ready (#1881 P2).
+ * Why the composer is off for a session, or null when it is ready.
  *
- * The daemon's `acceptsTypedChat` controls legacy chat: `false` means the session has no writer,
- * so the composer says to reply in the terminal. Over the relay, every `agy` session is off
- * whatever the flag says, and the notice says so rather than pointing at a terminal a headless ACP
- * session does not have. For Codex, readiness comes from the shared `projectCodexComposerReadiness`
- * projection (connecting, waiting for thread, submitting, ready, needs reconnect, or unavailable).
+ * Delegates to the unified `projectComposerReadiness` state machine across Claude (`pty_guarded`),
+ * Codex (`structured`), Antigravity ACP (`acp_prompt`), and `read_only` sessions on Direct and
+ * Relay routes.
  */
 export function chatUnavailableReason(
-  session: CodexComposerSession,
-  connection: CodexComposerConnection | null | undefined,
+  session: ComposerSession,
+  connection: ComposerConnection | null | undefined,
 ): string | null {
-  if (session.harness === 'codex') {
-    const readiness = projectCodexComposerReadiness(session, connection);
-    return readiness.status === 'ready' ? null : readiness.message;
-  }
-  if (session.harness === 'agy' && connection?.mode === 'relay') return AGY_RELAY_CHAT_UNAVAILABLE;
-  const legacyWriter = session.harness === undefined || session.harness === 'claude';
-  if (session.acceptsTypedChat === false || (session.acceptsTypedChat === undefined && !legacyWriter)) {
-    return `This ${harnessLabel(session.harness) ?? 'Claude'} session is read-only from Remi; reply in the terminal.`;
-  }
-  return null;
+  const readiness = projectComposerReadiness(session, connection);
+  return readiness.status === 'ready' ? null : readiness.message;
 }
 
-/** Only an uncertain delivery on the currently attached Codex route offers Reconnect. */
+/** Only an uncertain delivery on the currently attached structured route offers Reconnect. */
 export function chatReconnectAvailable(
-  session: CodexComposerSession,
-  connection: CodexComposerConnection | null | undefined,
+  session: ComposerSession,
+  connection: ComposerConnection | null | undefined,
 ): boolean {
-  return session.harness === 'codex' &&
-    projectCodexComposerReadiness(session, connection).status === 'needs_reconnect';
+  const readiness = projectComposerReadiness(session, connection);
+  return readiness.chatMode === 'structured' && readiness.status === 'needs_reconnect';
 }
 
 interface ChatViewProps {
@@ -85,6 +75,7 @@ interface ChatViewProps {
    *  into a markdown blockquote inside this callback's caller (#401). Returning
    *  `false` indicates a pre-invocation refusal and keeps the draft. */
   readonly onSend: (message: string) => boolean | void;
+  readonly composerReadiness?: UnifiedComposerReadiness | null | undefined;
   readonly codexReadiness?: CodexComposerReadiness | null | undefined;
   readonly codexNotice?: CodexVisibleNotice | null | undefined;
   readonly onDismissCodexNotice?: (() => void) | undefined;
@@ -151,6 +142,7 @@ export function ChatView({
   questions,
   error,
   onSend,
+  composerReadiness,
   codexReadiness,
   codexNotice,
   onDismissCodexNotice,
@@ -228,29 +220,41 @@ export function ChatView({
   }, [onBack]);
   const swipeBackHandlers = useEdgeSwipeBack(handleEdgeSwipeBack);
 
-  const composerUnavailable = codexReadiness
-    ? codexReadiness.status !== 'ready'
+  const activeReadiness = composerReadiness ?? codexReadiness;
+  const isStructuredMode =
+    activeReadiness != null &&
+    ('chatMode' in activeReadiness
+      ? activeReadiness.chatMode === 'structured'
+      : session.harness === 'codex');
+  const composerUnavailable = activeReadiness
+    ? activeReadiness.status !== 'ready'
     : Boolean(chatUnavailable);
   const composerPlaceholder = !isConnected
     ? 'Not connected'
     : isQueued
       ? 'Read-only'
-      : codexReadiness
-        ? codexReadiness.status === 'ready'
-          ? 'Message Codex…'
-          : codexReadiness.status === 'connecting'
-            ? 'Connecting to Codex…'
-            : codexReadiness.status === 'waiting_for_thread'
+      : activeReadiness
+        ? activeReadiness.status === 'ready'
+          ? isStructuredMode
+            ? 'Message Codex…'
+            : 'Type a message...'
+          : activeReadiness.status === 'connecting'
+            ? isStructuredMode
+              ? 'Connecting to Codex…'
+              : 'Connecting…'
+            : activeReadiness.status === 'waiting_for_thread'
               ? 'Waiting for Codex thread…'
-              : codexReadiness.status === 'submitting'
+              : activeReadiness.status === 'submitting'
                 ? 'Sending…'
-                : codexReadiness.status === 'needs_reconnect'
+                : activeReadiness.status === 'needs_reconnect'
                   ? 'Reconnect required before sending…'
-                  : codexReadiness.reason === 'read_only' || codexReadiness.reason === 'queued'
+                  : activeReadiness.status === 'read_only'
                     ? 'Read-only'
-                    : codexReadiness.reason === 'offline'
-                      ? 'Not connected'
-                      : 'Unavailable'
+                    : activeReadiness.reason === 'read_only' || activeReadiness.reason === 'queued'
+                      ? 'Read-only'
+                      : activeReadiness.reason === 'offline'
+                        ? 'Not connected'
+                        : 'Unavailable'
         : 'Type a message...';
 
   return (
@@ -343,8 +347,8 @@ export function ChatView({
             </div>
           )}
           <ComposerStatus
-            key={JSON.stringify([session.connectionId, session.id, codexReadiness?.status])}
-            readiness={codexReadiness}
+            key={JSON.stringify([session.connectionId, session.id, activeReadiness?.status])}
+            readiness={activeReadiness}
             chatUnavailable={chatUnavailable}
             stallMs={codexThreadStallMs}
             suppressGenericStalledCopy={codexNotice?.coversStalledWait === true}
@@ -413,7 +417,7 @@ function ComposerStatus({
   onRefreshSession,
   onReconnectChat,
 }: {
-  readonly readiness: ChatViewProps['codexReadiness'];
+  readonly readiness: UnifiedComposerReadiness | CodexComposerReadiness | null | undefined;
   readonly chatUnavailable: ChatViewProps['chatUnavailable'];
   readonly stallMs: number;
   readonly suppressGenericStalledCopy?: boolean;

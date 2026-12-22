@@ -53,6 +53,7 @@ export { DAEMON_BASE_PORT, DAEMON_PORT_RANGE } from './daemon-ports.ts';
 // Harness identity and the cross-harness decision vocabulary (#1162, ADR 0032)
 export type {
   HarnessId,
+  SessionChatMode,
   SessionIdentity,
   AnswerPath,
   LocalRender,
@@ -63,6 +64,9 @@ export {
   HARNESS_IDS,
   DEFAULT_HARNESS,
   isHarnessId,
+  SESSION_CHAT_MODES,
+  isSessionChatMode,
+  legacySessionChatMode,
   identityFromClaudeId,
 } from './harness.ts';
 

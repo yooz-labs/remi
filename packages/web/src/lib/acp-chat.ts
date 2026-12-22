@@ -22,7 +22,11 @@
 
 import { markInputReceipt } from '@/lib/input-refusal';
 import type { ConnectionState, UIMessage, UISession } from '@/types';
-import { CHAT_ACCEPTANCE_CAPABILITY, type UserInputResultMessage } from '@remi/shared';
+import {
+  CHAT_ACCEPTANCE_CAPABILITY,
+  type UserInputResultMessage,
+  isSessionChatMode,
+} from '@remi/shared';
 
 export const ACP_CHAT_LABELS = {
   accepted: 'Taken by Antigravity',
@@ -35,11 +39,13 @@ export const ACP_CHAT_LABELS = {
     'Antigravity did not confirm this message, so whether it ran is unknown. Check the conversation before sending again.',
 } as const;
 
-/** Whether a send to this session is an ACP prompt: an `agy` session with a chat writer. */
+/** Whether a send to this session is an ACP prompt: prefers explicit `chatMode === 'acp_prompt'`. */
 export function sendsAsAcpChat(
-  session: Pick<UISession, 'harness' | 'acceptsTypedChat'> | undefined,
+  session: Pick<UISession, 'harness' | 'acceptsTypedChat' | 'chatMode'> | undefined,
 ): boolean {
-  return session?.harness === 'agy' && session.acceptsTypedChat === true;
+  if (!session) return false;
+  if (isSessionChatMode(session.chatMode)) return session.chatMode === 'acp_prompt';
+  return session.harness === 'agy' && session.acceptsTypedChat === true;
 }
 
 /** A new ACP send's settlement fields: pending until the daemon says how it ended. */

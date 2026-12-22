@@ -8,7 +8,7 @@
  * - All timestamps are ISO 8601 strings for serialization
  */
 
-import type { AnswerPath, HarnessId } from './harness.ts';
+import type { AnswerPath, HarnessId, SessionChatMode } from './harness.ts';
 
 /** Unique identifier for messages, sessions, etc. */
 export type UUID = string;
@@ -613,6 +613,15 @@ export interface DiscoverableSession {
    * a client keeps its earlier behavior (Claude and Codex as before).
    */
   readonly acceptsTypedChat?: boolean | undefined;
+
+  /**
+   * Explicit remote chat mode for this session (additive under `protocolVersion = 1`):
+   * `'pty_guarded'`, `'structured'`, `'acp_prompt'`, or `'read_only'`. Over the relay,
+   * `'acp_prompt'` is preserved even while `acceptsTypedChat` is masked to `false` for older
+   * clients, so modern clients can distinguish headless ACP from `agy` PTY (`'read_only'`).
+   * Absent from older daemons; clients fall back via `legacySessionChatMode`.
+   */
+  readonly chatMode?: SessionChatMode | undefined;
 
   /**
    * The Remi session id of the parent that delegated this live worker (M2, hub-delegated

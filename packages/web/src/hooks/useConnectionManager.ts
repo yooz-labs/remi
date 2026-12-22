@@ -16,7 +16,7 @@ import {
   unlockStoredIdentity,
 } from '@/lib/identity-client';
 import { ConnectionApproval } from '@/lib/connection-approval';
-import { errorToString, hubSupport, type relayV2 } from '@remi/shared';
+import { errorToString, hubSupport, isSessionChatMode, type SessionChatMode, type relayV2 } from '@remi/shared';
 import type {
   RelayDevicesResponseMessage,
   RelayDeviceRevokeResponseMessage,
@@ -211,6 +211,7 @@ interface ManagedConnection {
   sessionId: UUID | null;
   harness?: HarnessId;
   harnessSessionId?: string | null;
+  chatMode?: SessionChatMode;
   capabilities?: readonly string[];
   protocolVersion?: unknown;
   imageUploadAuthenticated: boolean;
@@ -483,6 +484,7 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     socket: mc.client instanceof WebSocketClient ? mc.client.imageUploadGeneration : null,
     harness: mc.harness,
     harnessSessionId: mc.harnessSessionId,
+    ...(mc.chatMode !== undefined && { chatMode: mc.chatMode }),
     browserLinks: mc.browserLinkController?.state,
     relayBrowserLinks: mc.relayBrowserLinks?.states,
     fileDownloadState: mc.fileDownloadController?.state,
@@ -923,6 +925,10 @@ export function useConnectionManager(
             mc.attachState = message.attachState;
             mc.harness = nextHarness;
             mc.harnessSessionId = nextHarnessSessionId;
+            mc.chatMode =
+              message.sessionId !== null && isSessionChatMode(message.chatMode)
+                ? message.chatMode
+                : undefined;
             mc.fileDownloadBinding = message.sessionId && nextHarnessSessionId &&
               (nextHarness === 'claude' || nextHarness === 'codex')
               ? {harness: nextHarness, harnessSessionId: nextHarnessSessionId} : undefined;
@@ -1010,6 +1016,7 @@ export function useConnectionManager(
               mc.fileDownloadBinding = undefined;
             }
             mc.harness = harness; mc.harnessSessionId = thread;
+            if (isSessionChatMode(own.chatMode)) mc.chatMode = own.chatMode;
             syncState();
           }
           for (const session of message.sessions) {
@@ -1200,6 +1207,7 @@ export function useConnectionManager(
             mc.boardAttachment = undefined;
             mc.harness = undefined;
             mc.harnessSessionId = undefined;
+            mc.chatMode = undefined;
             clearConnectionCapabilities(mc);
           }
 

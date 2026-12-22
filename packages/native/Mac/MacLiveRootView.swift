@@ -1277,6 +1277,7 @@ struct MacLiveRootView: View {
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
+                    chatMode: session.chatMode,
                     structuredChat: store.structuredChatComposerState(machineID: machine.id, session: session),
                     structuredChatTransportID: store.structuredChatTransportID(machineID: machine.id, sessionID: session.sessionId),
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),

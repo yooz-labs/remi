@@ -16,6 +16,7 @@ import {
   CHAT_ACCEPTANCE_CAPABILITY,
   type HelloAckMessage,
   type ProtocolMessage,
+  type SessionChatMode,
   type UUID,
   createHello,
   createPong,
@@ -115,6 +116,12 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
   const passive = () => {};
   const acceptsTypedChat =
     harness === 'agy' ? (id: UUID) => (id === sessionId ? true : undefined) : undefined;
+  const chatMode = (id: UUID): SessionChatMode | undefined => {
+    if (id !== sessionId) return undefined;
+    if (harness === 'agy') return 'acp_prompt';
+    if (harness === 'codex') return 'structured';
+    return 'pty_guarded';
+  };
   setPrimarySessionId(sessionId);
   const connections = createConnectionHandlers({
     sessionRegistry: registry,
@@ -130,6 +137,7 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
     send: (id, message) => adapter.sendRaw(id, message),
     remiVersion: 'owned-control',
     acceptsTypedChat,
+    chatMode,
   });
   const sessions = createSessionHandlers({
     profiles: noProfiles,
@@ -146,6 +154,7 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
     onConnectionRemoved: passive,
     send: (id, message) => adapter.sendRaw(id, message),
     acceptsTypedChat,
+    chatMode,
   });
   const adapter = new WebSocketAdapter(
     {

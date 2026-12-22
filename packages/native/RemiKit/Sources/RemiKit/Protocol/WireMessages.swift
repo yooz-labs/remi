@@ -112,6 +112,9 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// Whether the ack's session has a chat writer (#1881 P2), as on its session-list entry;
     /// absent on a session-less ack and from an older daemon.
     public let acceptsTypedChat: Bool?
+    /// Explicit remote chat mode (additive under `protocolVersion = 1`). Unknown wire strings
+    /// decode to `nil` so callers fall back through `effectiveChatMode`.
+    public let chatMode: SessionChatMode?
     /// The ack's session's visible delegating parent and `human_active` latch (M2), as on its
     /// session-list entry; absent for an ordinary session, a session-less ack and an older daemon.
     public let parentSessionId: String?
@@ -126,6 +129,46 @@ public struct HelloAckMessage: Decodable, Sendable, Equatable {
     /// The attached session's visible profile (#1749); absent for the default or a hidden one.
     /// It grants nothing: the capability comes from `capabilities` alone.
     public let profile: SessionProfileRef?
+
+    /// The explicit wire chat mode when known, else the legacy fallback from harness and flag.
+    public var effectiveChatMode: SessionChatMode {
+        chatMode ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: acceptsTypedChat)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type, id, timestamp, serverVersion, protocolVersion, capabilities, sessionId
+        case claudeSessionId, harness, harnessSessionId, harnesses, acceptsTypedChat, chatMode
+        case parentSessionId, humanActive, transcriptPath, isResume, replayCount, nextBulletId
+        case attachState, daemonVersion, machine, profile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        type = try values.decode(String.self, forKey: .type)
+        id = try values.decode(String.self, forKey: .id)
+        timestamp = try values.decode(String.self, forKey: .timestamp)
+        serverVersion = try values.decode(String.self, forKey: .serverVersion)
+        protocolVersion = try values.decodeIfPresent(Int.self, forKey: .protocolVersion)
+        capabilities = try values.decodeIfPresent([String].self, forKey: .capabilities)
+        sessionId = try values.decodeIfPresent(String.self, forKey: .sessionId)
+        claudeSessionId = try values.decodeIfPresent(String.self, forKey: .claudeSessionId)
+        harness = try values.decodeIfPresent(String.self, forKey: .harness)
+        harnessSessionId = try values.decodeIfPresent(String.self, forKey: .harnessSessionId)
+        harnesses = try values.decodeIfPresent([String].self, forKey: .harnesses)
+        acceptsTypedChat = try values.decodeIfPresent(Bool.self, forKey: .acceptsTypedChat)
+        chatMode = try values.decodeIfPresent(String.self, forKey: .chatMode)
+            .flatMap(SessionChatMode.init(rawValue:))
+        parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
+        humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
+        transcriptPath = try values.decodeIfPresent(String.self, forKey: .transcriptPath)
+        isResume = try values.decodeIfPresent(Bool.self, forKey: .isResume)
+        replayCount = try values.decodeIfPresent(Int.self, forKey: .replayCount)
+        nextBulletId = try values.decodeIfPresent(Int.self, forKey: .nextBulletId)
+        attachState = try values.decodeIfPresent(String.self, forKey: .attachState)
+        daemonVersion = try values.decodeIfPresent(String.self, forKey: .daemonVersion)
+        machine = try values.decodeIfPresent(MachineDescriptor.self, forKey: .machine)
+        profile = try values.decodeIfPresent(SessionProfileRef.self, forKey: .profile)
+    }
 }
 
 public struct AuthChallengeMessage: Decodable, Sendable, Equatable {
