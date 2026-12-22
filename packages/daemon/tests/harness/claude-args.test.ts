@@ -93,17 +93,26 @@ describe('validateClaudeLocalArgs', () => {
     if (!result.ok) expect(result.error).toContain(args[0] as string);
   });
 
-  test('refuses non-interactive subcommands after interactive options before --', () => {
+  test('refuses non-interactive subcommands after interactive options or immediately after --', () => {
     for (const args of [
       ['--model', 'opus', 'auth', 'status'],
       ['--model=opus', 'doctor'],
       ['--verbose', 'mcp', 'list'],
+      ['--', 'auth', 'status'],
+      ['--', 'doctor'],
+      ['--model', 'opus', '--', 'auth', 'status'],
+      ['--add-dir', '/tmp', '--', 'doctor'],
     ]) {
       const result = validateClaudeLocalArgs(args);
       expect(result).toEqual({
         ok: false,
         error: expect.stringContaining('interactive Claude sessions only'),
       });
+      if (!result.ok) {
+        expect(result.error).toContain('directly outside Remi');
+        expect(result.error).not.toContain('-- auth');
+        expect(result.error).not.toContain('-- doctor');
+      }
     }
   });
 
@@ -127,11 +136,10 @@ describe('validateClaudeLocalArgs', () => {
       ['--add-dir', '/tmp', 'doctor'],
       ['fix', 'auth'],
       ['explain', 'doctor'],
+      ['fix', '--', 'auth'],
       ['--', '-p'],
       ['--', '--worktree'],
-      ['--', 'auth', 'status'],
-      ['--', 'doctor'],
-      ['--model', 'opus', '--', 'auth', 'status'],
+      ['--', 'fix', 'auth'],
     ]) {
       expect(validateClaudeLocalArgs(args)).toEqual({ ok: true, args });
     }

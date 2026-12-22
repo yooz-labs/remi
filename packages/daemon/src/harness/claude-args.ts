@@ -50,7 +50,9 @@ const WORKTREE_FLAGS = new Set(['-w', '--worktree', '--tmux']);
 /**
  * Non-interactive / utility Claude CLI subcommands (`claude --help`, Claude Code 2.1.354,
  * plus historical `config` and `migrate-installer`). Refused when given as the first
- * positional argument before `--`; literal prompt text after `--` is preserved.
+ * positional argument, including immediately after `--` (verified live on Claude Code
+ * 2.1.354: `claude --session-id <id> -- auth status` still dispatches the `auth`
+ * subcommand and exits).
  */
 const NON_INTERACTIVE_SUBCOMMANDS = new Set([
   'accept-program',
@@ -143,10 +145,15 @@ export function validateClaudeLocalArgs(args: readonly string[]): ClaudeLocalArg
   }
   let sawPositional = false;
   let inVariadicOption = false;
+  let afterSeparator = false;
   for (let i = 0; i < args.length; i++) {
     const token = args[i] as string;
-    if (token === '--') break;
-    if (looksLikeFlag(token)) {
+    if (!afterSeparator && token === '--') {
+      afterSeparator = true;
+      inVariadicOption = false;
+      continue;
+    }
+    if (!afterSeparator && looksLikeFlag(token)) {
       inVariadicOption = false;
       const eq = token.indexOf('=');
       const flag = eq === -1 ? token : token.slice(0, eq);
@@ -174,16 +181,17 @@ export function validateClaudeLocalArgs(args: readonly string[]): ClaudeLocalArg
       }
       continue;
     }
-    if (inVariadicOption) continue;
+    if (!afterSeparator && inVariadicOption) continue;
     if (!sawPositional) {
       if (NON_INTERACTIVE_SUBCOMMANDS.has(token)) {
         return {
           ok: false,
-          error: `remi claude refuses ${token}: Remi wraps interactive Claude sessions only. Run \`claude ${token}\` directly, or pass \`-- ${token}\` to send it as prompt text.`,
+          error: `remi claude refuses ${token}: Remi wraps interactive Claude sessions only. Run \`claude ${token}\` directly outside Remi (or rephrase if you meant an interactive prompt).`,
         };
       }
       sawPositional = true;
     }
+    if (afterSeparator) break;
   }
   return { ok: true, args: [...args] };
 }

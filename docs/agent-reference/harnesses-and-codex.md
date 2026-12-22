@@ -5,7 +5,7 @@ Moved out of `AGENTS.md` to keep it under the instruction-size limit; `AGENTS.md
 ## Harness identity and `create_session_request` (epic #1175 phase 5, #1179, ADR 0033)
 
 Local launch preflight keeps local session launches (wrappers and daemons) interactive and leaves git worktrees to the user or Remi's workspace tools.
-Claude refuses print and background flags, non-interactive subcommands, and `-w`, `--worktree` and `--tmux`.
+Claude refuses print and background flags, non-interactive subcommands (including immediately after `--`, since Claude CLI still dispatches them as subcommands), and `-w`, `--worktree` and `--tmux`.
 Use a second `--` in `remi -- -- -p` to pass a literal `-p` prompt to Claude.
 With `--recent`, Remi checks arguments before the picker when Claude is already selected and checks again after profile arguments are resolved.
 A folder profile may select another harness when Claude was only the default.
