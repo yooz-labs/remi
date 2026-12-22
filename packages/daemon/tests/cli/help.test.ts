@@ -126,6 +126,8 @@ describe('formatCommandHelp', () => {
     const output = formatCommandHelp('serve');
     expect(output).toContain('--port');
     expect(output).toContain('remi new');
+    expect(output).toContain('remi serve --headless');
+    expect(output).toContain('GET /healthz');
   });
 
   test('keygen help includes force and passphrase', () => {

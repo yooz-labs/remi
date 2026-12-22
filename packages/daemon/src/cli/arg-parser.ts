@@ -90,6 +90,7 @@ export interface ParsedArgs {
   readonly noTelegram: boolean;
   readonly maxBulletLength: number | undefined;
   readonly daemonMode: boolean;
+  readonly headless: boolean;
   readonly signalingUrl: string | undefined;
   readonly noRelay: boolean;
   readonly relay: boolean;
@@ -175,6 +176,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let noTelegram = false;
   let maxBulletLength: number | undefined;
   let daemonMode = false;
+  let headless = false;
   let signalingUrl: string | undefined;
   let noRelay = false;
   let relay = false;
@@ -238,6 +240,8 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
 
     if (arg === '--daemon') {
       daemonMode = true;
+    } else if (arg === '--headless') {
+      headless = true;
     } else if (arg === '--internal-delegation') {
       internalDelegation = true;
     } else if (arg === '--resume') {
@@ -456,7 +460,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         while (
           args[i + 1] &&
           (subcommand === 'profile'
-            ? !['--help', '-h', '--version', '-v'].includes(args[i + 1] as string)
+            ? !['--help', '-h', '--version', '-v', '--headless'].includes(args[i + 1] as string)
             : !(args[i + 1] as string).startsWith('-') || OWN_FLAGS.has(args[i + 1] as string))
         ) {
           subcommandArgs.push(args[i + 1] as string);
@@ -517,6 +521,16 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     error = 'Error: --qr-version cannot be combined with --relay.';
   }
 
+  if (error === undefined && headless && subcommand !== 'serve') {
+    error = 'Error: --headless is only valid with remi serve.';
+  } else if (
+    error === undefined &&
+    headless &&
+    (daemonMode || internalDelegation || install || uninstall || showSessions || resume)
+  ) {
+    error = 'Error: remi serve --headless cannot be combined with another launch mode.';
+  }
+
   return {
     remiProfile,
     internalDelegation,
@@ -524,6 +538,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     noTelegram,
     maxBulletLength,
     daemonMode,
+    headless,
     signalingUrl,
     noRelay,
     relay,

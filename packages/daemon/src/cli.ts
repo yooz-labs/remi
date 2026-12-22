@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import { type HarnessId, type ProtocolMessage, type UUID, createRemiStatus } from '@remi/shared';
 import { AdapterRegistry } from './adapters/index.ts';
 import { parseArgs } from './cli/arg-parser.ts';
+import { HUB_ROUTE_CAPABILITIES } from './cli/capabilities.ts';
 import { createDelegationRuntime, createSubagentHub } from './cli/delegation-runtime.ts';
 import {
   type InputHandlers,
@@ -162,6 +163,7 @@ configureLogger({ writeLog: writeToLog });
 // ---------------------------------------------------------------------------
 
 const parsedArgs = parseArgs(process.argv.slice(2));
+const { headless } = parsedArgs;
 
 handleHelpAndVersion({
   parsedArgs,
@@ -192,7 +194,7 @@ const {
   relayWanted,
   cliOrphanTimeout,
   cliSignalingUrl,
-  cliNoMdns,
+  cliNoMdns: requestedNoMdns,
   cliNoRelay,
   cliHost,
 } = await dispatchSubcommands({
@@ -207,6 +209,8 @@ const {
   validateClaudeLocalArgs,
   validateCodexArgs,
 });
+
+const cliNoMdns = headless || requestedNoMdns;
 
 // A session daemon selects once, after its working directory is known and
 // before constructing the harness or transcript discovery.
@@ -237,6 +241,7 @@ const network = await readNetworkConfig({
   cliAuth,
   cliDaemonMode,
   cliPort,
+  headless,
   liveSessionsRegistry,
   loadedConfig,
   remiConfig,
@@ -246,6 +251,7 @@ const network = await readNetworkConfig({
 });
 const {
   authEnabled,
+  isLocalhostBind,
   nativeImagesEnabled,
   daemonTls,
   terminalViewEnabled,
@@ -317,12 +323,18 @@ const endpoints = createSessionEndpoints({
 });
 const {
   terminalViewService,
-  capabilitiesForConnection,
   terminalCaptureHost,
-  configEventHandlers,
   isNativeImageCaller,
   canServeNativeImageIngress,
 } = endpoints;
+// Omit desktop routes from both the event wiring and every connection's hello.
+const configEventHandlers = headless ? null : endpoints.configEventHandlers;
+const capabilitiesForConnection: typeof endpoints.capabilitiesForConnection = headless
+  ? (...args) =>
+      endpoints
+        .capabilitiesForConnection(...args)
+        .filter((capability) => !HUB_ROUTE_CAPABILITIES.includes(capability))
+  : endpoints.capabilitiesForConnection;
 /**
  * Force-release every session's gate (#617, `remi unstick` -> SIGUSR2): the "just
  * get me out" lever when cards are stuck. Each gate resolves and dismisses every
@@ -1155,13 +1167,13 @@ const networkIdentity = await initializeNetworkIdentity({
   bindHost,
   daemonTls,
   harnessRegistry,
+  isLocalhostBind,
   pushLeaseMs,
   REMI_DIR,
   REMI_VERSION,
   serveMode,
 });
 const {
-  isLocalhostBind,
   serverFingerprint,
   localCapabilityToken,
   relayTrust,
