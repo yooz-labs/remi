@@ -67,7 +67,7 @@ describe('resolveSessionChatMode', () => {
     expect(
       resolveSessionChatMode(
         { id: SID, connectionId: CID, harness: 'agy', acceptsTypedChat: false },
-        { connectionId: CID, mode: 'direct', sessionId: SID, chatMode: 'acp_prompt' },
+        makeConnection({ mode: 'direct', sessionId: SID, chatMode: 'acp_prompt' }),
       ),
     ).toEqual({
       chatMode: 'acp_prompt',
@@ -297,6 +297,76 @@ describe('projectComposerReadiness', () => {
       routeMode: 'relay',
       reason: 'relay_not_supported',
       message: AGY_RELAY_CHAT_UNAVAILABLE,
+    });
+  });
+
+  test('legacy Codex omitting chatMode with acceptsTypedChat false resolves by structured_chat capability', () => {
+    const legacyCodex = makeSession({
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      acceptsTypedChat: false,
+    });
+    // Direct WITH structured_chat capability resolves chatMode to structured.
+    const withCap = makeConnection({
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      capabilities: ['structured_chat'],
+    });
+    expect(resolveSessionChatMode(legacyCodex, withCap)).toEqual({
+      chatMode: 'structured',
+      explicit: false,
+    });
+    expect(projectComposerReadiness(legacyCodex, withCap).chatMode).toBe('structured');
+
+    // Direct WITHOUT structured_chat capability resolves to read_only.
+    const withoutCap = makeConnection({
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      capabilities: ['workspaces'],
+    });
+    expect(resolveSessionChatMode(legacyCodex, withoutCap)).toEqual({
+      chatMode: 'read_only',
+      explicit: false,
+    });
+    expect(projectComposerReadiness(legacyCodex, withoutCap)).toMatchObject({
+      status: 'read_only',
+      chatMode: 'read_only',
+    });
+
+    // Relay WITH child structured_chat capability resolves chatMode to structured; without -> read_only.
+    const relayWithCap = makeConnection({
+      mode: 'relay',
+      sessionId: null,
+      structuredChatRelayChildren: [
+        {
+          sessionId: SID,
+          harness: 'codex',
+          threadId: THREAD,
+          attachState: 'attached',
+          capabilitySupported: true,
+        },
+      ],
+    });
+    expect(resolveSessionChatMode(legacyCodex, relayWithCap)).toEqual({
+      chatMode: 'structured',
+      explicit: false,
+    });
+    const relayWithoutCap = makeConnection({
+      mode: 'relay',
+      sessionId: null,
+      structuredChatRelayChildren: [
+        {
+          sessionId: SID,
+          harness: 'codex',
+          threadId: THREAD,
+          attachState: 'attached',
+          capabilitySupported: false,
+        },
+      ],
+    });
+    expect(resolveSessionChatMode(legacyCodex, relayWithoutCap)).toEqual({
+      chatMode: 'read_only',
+      explicit: false,
     });
   });
 

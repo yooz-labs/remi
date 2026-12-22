@@ -2992,26 +2992,37 @@ public final class MachineStore {
         return listedHarness
     }
 
+    private func isLiveConnectedRoute(_ endpoint: MachineEndpoint) -> Bool {
+        guard connections[endpoint] != nil, let generation = connectionGenerations[endpoint] else {
+            return false
+        }
+        return connectedRoutes.contains(endpoint)
+            || helloAcksByEndpoint[endpoint]?.generation == generation
+    }
+
     public func composerReadiness(machineID: String, session: DiscoverableSession) -> UnifiedComposerReadiness {
         let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
         let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
         let machine = machine(withIdentifier: machineID)
         let route = routeBySession[key]
         let liveHello: EndpointHelloRecord? = route.flatMap { route in
-            guard let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
+            guard connections[route] != nil, let generation = connectionGenerations[route],
+                  let hello = helloAcksByEndpoint[route], hello.generation == generation,
                   let sid = hello.sessionId, WireGuards.same(sid, key.sessionID) else { return nil }
             return hello
         }
         let structuredEndpoint = machine.flatMap { structuredChatEndpoint(for: key, machine: $0) }
         let liveStructuredState: StructuredChatRouteState? = structuredEndpoint.flatMap { endpoint in
-            guard let machine, let state = structuredChatRoutes[endpoint],
+            guard let machine, connections[endpoint] != nil, let generation = connectionGenerations[endpoint],
+                  let state = structuredChatRoutes[endpoint],
                   state.lifetime == machine.pairingLifetime,
-                  state.connection == connectionGenerations[endpoint] else { return nil }
+                  state.connection == generation else { return nil }
             return state
         }
         let childAttachment = liveStructuredState?.attachments[key.sessionID]
         let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
         let hasLiveStructuredCapability = childAttachment?.supportsChat == true
+            || (liveHello.map { HubSupport.check($0.ack, needs: [.structuredChat]).isSupported } == true)
             || (structuredEndpoint.map { endpoint in
                 machine.map { blockedStructuredChat[endpoint] == $0.pairingLifetime } ?? false
             } ?? false)
@@ -3039,12 +3050,10 @@ public final class MachineStore {
                 connectionState = .connecting
             case .connected:
                 if let route {
-                    if connectedRoutes.contains(route)
-                        || helloAcksByEndpoint[route]?.generation == connectionGenerations[route] {
+                    if isLiveConnectedRoute(route) {
                         connectionState = .connected
-                    } else if connections[route] != nil
-                        && !failedDirectRoutes.contains(route)
-                        && !failedChildConnections.contains(route) {
+                    } else if connections[route] != nil, connectionGenerations[route] != nil,
+                              !failedDirectRoutes.contains(route), !failedChildConnections.contains(route) {
                         connectionState = .connecting
                     } else {
                         connectionState = .offline
@@ -3052,13 +3061,13 @@ public final class MachineStore {
                 } else if machine.endpoint.relayPin != nil
                     || session.wsPort == nil
                     || session.wsPort == machine.endpoint.port {
-                    connectionState = .connected
+                    connectionState = isLiveConnectedRoute(machine.endpoint) ? .connected : .offline
                 } else if let port = session.wsPort {
                     let child = machine.endpoint.sessionChild(port: port)
-                    if connectedRoutes.contains(child)
-                        || helloAcksByEndpoint[child]?.generation == connectionGenerations[child] {
+                    if isLiveConnectedRoute(child) {
                         connectionState = .connected
-                    } else if connections[child] != nil && !failedChildConnections.contains(child) {
+                    } else if connections[child] != nil, connectionGenerations[child] != nil,
+                              !failedChildConnections.contains(child) {
                         connectionState = .connecting
                     } else {
                         connectionState = .offline
@@ -3074,8 +3083,9 @@ public final class MachineStore {
         }
         let isQueued = liveHello?.attachState == "queued" || childAttachment?.attachState == "queued"
         let signedDirectAttached: Bool
-        if let route, route.relayPin == nil,
-           let hello = helloAcksByEndpoint[route], hello.generation == connectionGenerations[route],
+        if let route, route.relayPin == nil, connections[route] != nil,
+           let generation = connectionGenerations[route],
+           let hello = helloAcksByEndpoint[route], hello.generation == generation,
            hello.authorityKey != nil, hello.attachedSessionID == key.sessionID {
             signedDirectAttached = true
         } else {

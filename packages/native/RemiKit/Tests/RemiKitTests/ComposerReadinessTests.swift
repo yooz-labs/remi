@@ -227,9 +227,118 @@ struct ComposerReadinessTests {
         #expect(store.composerReadiness(machineID: machineID, session: codexRow)
             == .readOnly(chatMode: .readOnly, routeMode: .direct))
         #expect(!store.nativeChatAvailable(machineID: machineID, session: codexRow))
+
+        // Once the same legacy Codex session advertises structured_chat capability, it resolves to structured.
+        let threadID = UUID().uuidString.lowercased()
+        let codexSocket = UUID()
+        let codexAck = try decodeHello([
+            "sessionId": "legacy-codex-id",
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": false,
+            "chatMode": NSNull(),
+            "attachState": "attached",
+            "capabilities": ["structured_chat"],
+        ])
+        store.receive(.hello(codexAck, authorityPublicKey: Data(repeating: 2, count: 32)),
+                      from: endpoint, generation: generation)
+        store.receive(.structuredChatAdmission(codexSocket), from: endpoint, generation: generation)
+        store.receive(
+            .structuredChatAttachment(
+                sessionID: "legacy-codex-id",
+                StructuredChatAttachment(codexAck),
+                generation: codexSocket
+            ),
+            from: endpoint,
+            generation: generation
+        )
+        let upgradedCodex = try #require(store.machines.first?.sessions.first { $0.sessionId == "legacy-codex-id" })
+        #expect(store.composerReadiness(machineID: machineID, session: upgradedCodex)
+            == .ready(chatMode: .structured, routeMode: .direct))
+        #expect(store.nativeChatAvailable(machineID: machineID, session: upgradedCodex))
     }
 
-    @MainActor @Test func relayChildHelloAckPropagatesChatModeAndAcceptsTypedChatAfterOmittedCensus() throws {
+    @MainActor @Test func retiredRelayRouteWithClearedGenerationIsNeverReportedReady() throws {
+        let key = ClientIdentity().publicKeyRaw
+        let machineIdentity = try MachineIdentityVerifier.machineID(forPublicKey: key)
+        let keyEncoded = RelayCrypto.b64(key)
+        let pin = try RelayMachinePin(relayURL: "wss://relay.example.test", machinePublicKey: keyEncoded)
+        let direct = MachineEndpoint(host: "127.0.0.1", port: 28040)
+        let relay = MachineEndpoint(host: "relay.example.test", port: 443, relayPin: pin)
+        let store = MachineStore(
+            profiles: [
+                MachineRouteProfile(
+                    machineID: machineIdentity,
+                    routes: [relay],
+                    displayName: "Dual Route",
+                    machinePublicKey: keyEncoded,
+                    navigationID: relay.id
+                ),
+                MachineRouteProfile(machineID: nil, routes: [direct], displayName: "Direct"),
+            ],
+            identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        store.ownedSuppressConnectionStart = true
+        store.start()
+        defer { store.stop() }
+        let directGen = try #require(store.connectionGenerations[direct])
+        let relayGen = try #require(store.connectionGenerations[relay])
+
+        let descriptor: [String: Any] = [
+            "id": machineIdentity,
+            "name": "Dual Route",
+            "platform": "darwin",
+            "remiVersion": "0.9.7",
+            "harnesses": ["claude"],
+            "capabilities": [],
+        ]
+        let hubAck = try decodeHello([
+            "sessionId": NSNull(),
+            "harness": NSNull(),
+            "acceptsTypedChat": NSNull(),
+            "chatMode": NSNull(),
+            "machine": descriptor,
+        ])
+
+        // Relay connects first and lists a live Claude pty_guarded session pinned to the relay route.
+        store.receive(.hello(hubAck, authorityPublicKey: key), from: relay, generation: relayGen)
+        let claudeRow = try decodeSession([
+            "sessionId": "retired-relay-session",
+            "harness": "claude",
+            "acceptsTypedChat": true,
+            "chatMode": "pty_guarded",
+        ])
+        store.receive(.sessions(SessionListResponse(
+            type: "session_list_response",
+            id: "list-retire-1",
+            timestamp: "2026-12-21T00:00:00.000Z",
+            sessions: [claudeRow],
+            requestId: "req-retire-1",
+            daemonPorts: nil,
+            machine: nil
+        )), from: relay, generation: relayGen)
+        let relayMachineID = try #require(store.machines.first { $0.routes.contains(relay) }?.id)
+        let liveOverRelay = try #require(store.machine(withIdentifier: relayMachineID)?.sessions.first)
+        let sessionKey = store.sessionKey(machineID: relayMachineID, sessionID: liveOverRelay.sessionId)
+        #expect(store.ownedSessionRoutes[sessionKey] == relay)
+        #expect(store.composerReadiness(machineID: relayMachineID, session: liveOverRelay)
+            == .ready(chatMode: .ptyGuarded, routeMode: .relay))
+
+        // Direct authenticates with the same machine identity, consolidates, and retires the Relay route.
+        store.ownedObserveParentHello(direct, key: key)
+        store.receive(.hello(hubAck, authorityPublicKey: key), from: direct, generation: directGen)
+        #expect(store.machines.count == 1)
+        #expect(store.connectionGenerations[relay] == nil)
+        #expect(store.helloAcksByEndpoint[relay] == nil)
+        let consolidated = try #require(store.machines.first)
+        #expect(consolidated.id == relayMachineID)
+        let afterRetire = try #require(consolidated.sessions.first)
+        #expect(store.ownedSessionRoutes[store.sessionKey(machineID: consolidated.id, sessionID: afterRetire.sessionId)] == relay)
+        #expect(store.composerReadiness(machineID: consolidated.id, session: afterRetire)
+            == .unavailable(chatMode: .ptyGuarded, routeMode: .relay))
+        #expect(!store.nativeChatAvailable(machineID: consolidated.id, session: afterRetire))
+    }
+
+    @MainActor @Test func relayChildHelloAckPropagatesCodexChatModeAndAcceptsTypedChatAfterOmittedCensus() throws {
         let pin = try RelayMachinePin(
             relayURL: "wss://relay.example.test",
             machinePublicKey: Data(repeating: 7, count: 32).base64EncodedString()
@@ -246,6 +355,8 @@ struct ComposerReadinessTests {
         let machineID = try #require(store.machines.first?.id)
         let generation = try #require(store.connectionGenerations[endpoint])
         let socket = UUID()
+        let sessionID = UUID().uuidString.lowercased()
+        let threadID = UUID().uuidString.lowercased()
 
         // Relay hub hello admits the machine channel.
         let hubAck = try decodeHello([
@@ -258,10 +369,11 @@ struct ComposerReadinessTests {
                       from: endpoint, generation: generation)
         store.receive(.structuredChatAdmission(socket), from: endpoint, generation: generation)
 
-        // Partial session census omits chatMode and acceptsTypedChat.
+        // Partial session census lists a Codex session omitting chatMode and acceptsTypedChat.
         let omittedRow = try decodeSession([
-            "sessionId": "fixture-session-id",
-            "harness": "agy",
+            "sessionId": sessionID,
+            "harness": "codex",
+            "canAttach": true,
             "acceptsTypedChat": NSNull(),
             "chatMode": NSNull(),
         ])
@@ -279,29 +391,60 @@ struct ComposerReadinessTests {
         #expect(before.chatMode == nil)
         #expect(before.acceptsTypedChat == nil)
 
-        // Relay child hello_ack arrives carrying masked acceptsTypedChat: false and explicit chatMode: acp_prompt.
+        // Production Codex Relay child hello_ack arrives via HelloAckMessage -> StructuredChatAttachment -> MachineStore.
         let childAck = try decodeHello([
-            "sessionId": "fixture-session-id",
-            "harness": "agy",
-            "acceptsTypedChat": false,
-            "chatMode": "acp_prompt",
+            "sessionId": sessionID,
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": true,
+            "chatMode": "structured",
             "attachState": "attached",
+            "capabilities": ["structured_chat"],
         ])
+        let attachment = StructuredChatAttachment(childAck)
+        #expect(attachment.chatMode == .structured)
+        #expect(attachment.acceptsTypedChat == true)
         store.receive(
             .structuredChatAttachment(
-                sessionID: "fixture-session-id",
-                StructuredChatAttachment(childAck),
+                sessionID: sessionID,
+                attachment,
                 generation: socket
             ),
             from: endpoint,
             generation: generation
         )
         let after = try #require(store.machines.first?.sessions.first)
-        #expect(after.chatMode == .acpPrompt)
-        #expect(after.acceptsTypedChat == false)
+        #expect(after.chatMode == .structured)
+        #expect(after.acceptsTypedChat == true)
         #expect(store.composerReadiness(machineID: machineID, session: after)
-            == .unavailable(chatMode: .acpPrompt, routeMode: .relay))
-        #expect(!store.nativeChatAvailable(machineID: machineID, session: after))
+            == .ready(chatMode: .structured, routeMode: .relay))
+        #expect(store.nativeChatAvailable(machineID: machineID, session: after))
+
+        // A refreshed child ack switching to read_only updates the row cleanly.
+        let readOnlyAck = try decodeHello([
+            "sessionId": sessionID,
+            "harness": "codex",
+            "harnessSessionId": threadID,
+            "acceptsTypedChat": false,
+            "chatMode": "read_only",
+            "attachState": "attached",
+            "capabilities": [],
+        ])
+        store.receive(
+            .structuredChatAttachment(
+                sessionID: sessionID,
+                StructuredChatAttachment(readOnlyAck),
+                generation: socket
+            ),
+            from: endpoint,
+            generation: generation
+        )
+        let updated = try #require(store.machines.first?.sessions.first)
+        #expect(updated.chatMode == .readOnly)
+        #expect(updated.acceptsTypedChat == false)
+        #expect(store.composerReadiness(machineID: machineID, session: updated)
+            == .readOnly(chatMode: .readOnly, routeMode: .relay))
+        #expect(!store.nativeChatAvailable(machineID: machineID, session: updated))
     }
 
     @MainActor @Test func storePropagatesChatModeFromHelloAckAndPreservesAcrossPartialLists() throws {
