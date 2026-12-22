@@ -28,9 +28,9 @@ public extension RemiSessionInteractionState {
 /// The notice shown in place of the native composer.
 public enum RemiReadOnlyChat {
     public static func notice(harness: String, terminalAvailable: Bool = false) -> String {
-        if !DiscoverableSession.supportsNativeChat(harness: harness) {
-            let web = "Codex chat is available in Remi Web on a compatible connection."
-            return terminalAvailable ? web + " Terminal view is also available." : web
+        if harness.lowercased() == "codex" {
+            let message = "Codex chat is unavailable on this connection."
+            return terminalAvailable ? message + " Terminal view is available." : message
         }
         let message = "This \(RemiHarnessDisplay.name(harness)) session is read-only from Remi."
         return terminalAvailable ? message + " Terminal view is available." : message

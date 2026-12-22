@@ -1,7 +1,6 @@
 /**
  * sharedEvents handler for one-shot transcript reads:
- *   onTranscriptLoadRequest, read an entire Claude Code JSONL transcript
- *     once (no long-lived watch), stream each message back to the caller,
+ *   onTranscriptLoadRequest, stream history through a harness chat to the caller,
  *     then send a transcript_load_complete envelope.
  *
  * Separate from the live streaming watchers that createNewSession sets up:
@@ -10,8 +9,8 @@
  * session ID, the handler falls back to the live watcher's file path so
  * callers don't need to know which naming scheme the session uses.
  *
- * A session whose harness reads its own history (`HarnessSession.chat`, Codex,
- * #1180) is answered from that chat instead, by remi session id, before any
+ * A session whose harness reads its own history (`HarnessSession.chat`)
+ * is answered from that chat by Remi session ID before any
  * file is looked up.
  */
 
@@ -19,16 +18,14 @@ import * as fs from 'node:fs';
 import { createError, createTranscriptLoadComplete, errorToString } from '@remi/shared';
 import type { StaleSessionErrorDetails, TranscriptContentMessage, UUID } from '@remi/shared';
 
-import { MessageAPI } from '../../api/message-api.ts';
 import type { SubagentViewRegistry } from '../../api/subagent-view-registry.ts';
-import type { Harness, HarnessChat, HistoryEntryOrigin } from '../../harness/types.ts';
-import type { SessionBindingStore, TranscriptIndex } from '../../session/index.ts';
 import type {
-  TranscriptDiscovery,
-  TranscriptWatcher as TranscriptWatcherType,
-} from '../../transcript/index.ts';
-import { TranscriptMessageBridge, TranscriptWatcher } from '../../transcript/index.ts';
-import type { AssistantEntry } from '../../transcript/index.ts';
+  Harness,
+  HarnessChat,
+  HistoryEntryOrigin,
+  TranscriptFileReader,
+} from '../../harness/types.ts';
+import type { SessionBindingStore, TranscriptIndex } from '../../session/index.ts';
 import type { CurrentOwnedSession } from '../current-session.ts';
 import { log, logError } from '../logger.ts';
 import type { SendToConnection } from './trivial-events.ts';
@@ -39,11 +36,13 @@ export interface TranscriptHandlerDeps {
    * the not-found path. Required with no default, so a caller that forgets it fails to compile.
    */
   isHiddenOwner: (sessionId: string) => boolean;
-  transcriptDiscovery: TranscriptDiscovery;
+  transcriptDiscovery: { findTranscriptBySessionId(sessionId: string): string | null };
   /** Rebuilds a transcript path from the durable index's project path and id. */
-  harness: Pick<Harness, 'transcriptPath'>;
+  harness: Pick<Harness, 'transcriptPath' | 'openTranscriptChat'>;
+  /** File reader used when the active harness does not own the transcript format. */
+  openTranscriptFile?: TranscriptFileReader;
   /** Live watchers keyed by Remi session ID (for Remi-UUID fallback resolution). */
-  transcriptWatchers: Map<UUID, TranscriptWatcherType>;
+  transcriptWatchers: Map<UUID, { readonly filePath: string }>;
   /** Authoritative Remi-UUID -> claudeSessionId binding, used as a last-resort
    *  resolver when no live watcher exists (e.g. a wedged/rotated session). */
   bindingStore: SessionBindingStore;
@@ -94,6 +93,7 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
     currentOwnedSession,
     subagentViews,
     chatFor,
+    openTranscriptFile,
     send,
   } = deps;
 
@@ -336,54 +336,19 @@ export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
         return;
       }
 
-      // Build a temporary MessageAPI + bridge to parse each entry and stream it.
-      const messageApi = new MessageAPI({ sessionId: sessionId as UUID });
-      let messageCount = 0;
-      const extras = extraRowMerger(connectionId, sessionId);
-
-      const bridge = new TranscriptMessageBridge({ sessionId: sessionId as UUID }, messageApi, {
-        onTranscriptContent: (message) => {
-          extras.before(message);
-          messageCount++;
-          send(connectionId, message);
-        },
-      });
-
-      const watcher = new TranscriptWatcher(
-        {
-          filePath,
-          readExisting: true,
-          pollIntervalMs: 0, // One-shot read, not a live watch.
-        },
-        {
-          onAssistantMessage: (entry: AssistantEntry) => {
-            bridge.handleAssistantEntry(entry);
-          },
-          onUserMessage: (entry) => {
-            bridge.handleUserEntry(entry);
-          },
-          onError: (error) => {
-            logError(`[TranscriptLoad] Error reading ${sessionId}:`, error.message);
-          },
-        },
-      );
-
-      watcher
-        .start()
-        .then(() => {
-          // Stop immediately since we only wanted existing entries.
-          watcher.stop();
-          messageCount += extras.finish();
-          log(`Transcript load complete for ${sessionId}: ${messageCount} messages`);
-          send(connectionId, createTranscriptLoadComplete(sessionId, messageCount, requestId));
-        })
-        .catch((error: Error) => {
-          logError(`[TranscriptLoad] Failed to read ${sessionId}:`, error);
-          send(
-            connectionId,
-            createError('LOAD_FAILED', `Failed to load transcript: ${errorToString(error)}`),
-          );
-        });
+      try {
+        const fileChat =
+          openTranscriptFile?.(sessionId as UUID, filePath) ??
+          harness.openTranscriptChat?.(sessionId as UUID, filePath);
+        if (!fileChat) throw new Error('No transcript file reader is configured.');
+        loadFromChat(fileChat, connectionId, sessionId, requestId);
+      } catch (error) {
+        logError(`[TranscriptLoad] Failed to open the chat of ${sessionId}:`, error);
+        send(
+          connectionId,
+          createError('LOAD_FAILED', `Failed to load transcript: ${errorToString(error)}`),
+        );
+      }
     },
   };
 }

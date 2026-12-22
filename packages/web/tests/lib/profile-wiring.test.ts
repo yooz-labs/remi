@@ -27,13 +27,16 @@ import type { DiscoverableSession } from '@remi/shared/types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_SOURCE = readFileSync(join(HERE, '../../src/App.tsx'), 'utf-8');
+const PROTOCOL_SOURCE = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+const PROFILE_SOURCE = readFileSync(new URL('../../src/hooks/useProfilePanelState.ts', import.meta.url), 'utf8');
+const LIFECYCLE_SOURCE = readFileSync(new URL('../../src/hooks/useSessionLifecycleActions.ts', import.meta.url), 'utf8');
 const HOOK_SOURCE = readFileSync(join(HERE, '../../src/hooks/useConnectionManager.ts'), 'utf-8');
 
 function caseBlock(type: string): string {
-  const start = APP_SOURCE.indexOf(`      case '${type}': {`);
+  const start = PROTOCOL_SOURCE.indexOf(`      case '${type}': {`);
   if (start === -1) throw new Error(`no case for ${type}`);
-  const next = APP_SOURCE.indexOf('\n      case ', start + 1);
-  return APP_SOURCE.slice(start, next === -1 ? undefined : next);
+  const next = PROTOCOL_SOURCE.indexOf('\n      case ', start + 1);
+  return PROTOCOL_SOURCE.slice(start, next === -1 ? undefined : next);
 }
 
 function readyProfileState(): ProfileSheetState {
@@ -88,9 +91,12 @@ describe('App profile wiring', () => {
   });
 
   test('App drops per-connection profile evidence when a connection is removed', () => {
-    expect(APP_SOURCE).toContain('removeProfileConnectionState(');
-    expect(APP_SOURCE).toContain('profileSharingRef.current.keys()');
-    expect(APP_SOURCE).toContain("profileSheetState.lookup.status === 'ready'");
+        expect(APP_SOURCE).toContain('useProtocolMessageHandler(');
+    expect(APP_SOURCE).toContain('useProfilePanelState(');
+    expect(APP_SOURCE).toContain('useSessionLifecycleActions(');
+    expect(PROFILE_SOURCE).toContain('removeProfileConnectionState(');
+    expect(PROFILE_SOURCE).toContain('profileSharingRef.current.keys()');
+    expect(PROFILE_SOURCE).toContain("profileSheetState.lookup.status === 'ready'");
   });
 
   test('a profile lookup without session_profiles emits no frame', () => {
@@ -189,9 +195,9 @@ describe('App profile wiring', () => {
   });
 
   test('the App validates a profile create before calling requestNewSession', () => {
-    const start = APP_SOURCE.slice(
-      APP_SOURCE.indexOf('const handleStartSessionInDir = useCallback('),
-      APP_SOURCE.indexOf('// Surface a system message in a specific session', APP_SOURCE.indexOf('const handleStartSessionInDir = useCallback(')),
+    const start = LIFECYCLE_SOURCE.slice(
+      LIFECYCLE_SOURCE.indexOf('const handleStartSessionInDir = useCallback('),
+      LIFECYCLE_SOURCE.indexOf('// Surface a system message in a specific session', LIFECYCLE_SOURCE.indexOf('const handleStartSessionInDir = useCallback(')),
     );
     expect(start).toContain('runProfileCreateIfAllowed(');
     expect(start).toContain("type: 'create-start-rejected'");

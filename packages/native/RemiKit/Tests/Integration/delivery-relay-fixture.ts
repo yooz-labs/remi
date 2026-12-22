@@ -32,10 +32,10 @@ await trust.addAuthorizedKey(publicKey, 'owned-native-delivery');
 await new RelayDeviceStore(directory, trust).add(publicKey, 'owned-native-delivery');
 const identity = await trust.unlock();
 // These rows exercise native decoding over the real encrypted census without running a provider.
-// The hub's production relay projection also strips direct-only agy ACP chat.
 const fixtureSession = (
   harness: 'codex' | 'agy',
   acceptsTypedChat?: boolean,
+  chatMode?: 'read_only',
 ): DiscoverableSession => ({
   sessionId: generateId(),
   projectPath: directory,
@@ -47,13 +47,14 @@ const fixtureSession = (
   canResume: false,
   harness,
   acceptsTypedChat,
+  ...(chatMode !== undefined && { chatMode }),
 });
 const sessions = codexCensus
   ? [
       fixtureSession('codex', true),
       fixtureSession('codex'),
       fixtureSession('codex', false),
-      fixtureSession('agy', true),
+      fixtureSession('agy', false, 'read_only'),
     ]
   : [];
 const worker = await startWorker();

@@ -3,8 +3,7 @@
     "default": "claude"
   },
   "agy": {
-    "permission_cards": "auto",
-    "hub_backend": "pty"
+    "permission_cards": "auto"
   },
   "daemon": {
     "tls": null,

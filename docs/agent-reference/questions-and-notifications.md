@@ -14,8 +14,7 @@ The old flow diagram (from before the held-hook relay, #1125/#1126) is archived 
 **remi relays permissions; Claude Code decides them** (#1125,
 [ADR 0030](../../.context/decisions/0030-defer-permission-judgment-to-the-harness.md)).
 There is no auto-approve evaluator and no rule layer: remi never answers a
-permission without a human choice. `AutoApproveGate` (a historical name; it is
-the relay) owns every `PermissionRequest` hook response.
+permission without a human choice. `PermissionRelayGate` owns every `PermissionRequest` hook response.
 
 **A binary prompt is answered through its held hook while Claude's own dialog
 stays visible** (#1126, [ADR 0031](../../.context/decisions/0031-held-hook-answers-with-native-dialog-visible.md)).
@@ -398,7 +397,7 @@ its hook is held (verified live), so the gate takes a required
   (`agy`) cards" in [harnesses-and-codex.md](harnesses-and-codex.md).
 
 **`subagent_alert` covers what never prompts** (#807, #1155;
-`auto-approve/subagent-alert.ts`, patterns in `[notifications]
+`permission-relay/subagent-alert.ts`, patterns in `[notifications]
 subagent_alert`). It is for any subagent, foreground or background (any
 `agent_id`-tagged call), never the main agent. Because a call the allow rules
 permit fires no
@@ -416,21 +415,10 @@ its end. Before #1155 it was fed from the subagent `PermissionRequest`
 passthrough, the one event the allowlisted case never fires.
 
 **Old auto-approve settings.** An old `config.toml` with an `[auto_approve]`
-table still loads; the daemon warns once at boot (daemon, `remi serve`,
-`remi config`; not again in a hub-spawned session daemon, and `remi start`
-reports only removed flags) naming the ignored keys, and `--auto-approve*`
-flags are accepted and ignored so old LaunchAgent plists keep starting.
-`auto_approve.subagent_alert` is honored as a deprecated fallback when
-`[notifications] subagent_alert` is unset, and gets its own "move it" line
-instead of being listed as ignored. `remi migrate-permissions` prints the old
-`allow`/`deny` lists as a Claude Code `permissions` block for the user to
-paste into `~/.claude/settings.json`; it never writes a file. It never emits a
-rule broader than the old entry (a bare `Bash` allow, which remi never
-applied, is not carried over), and deny entries change meaning: remi matched
-them as substrings anywhere in a command, Claude Code matches from the start
-of each subcommand, so a migrated deny is narrower and mid-command patterns
-(`push --force`) are not carried over. Everything not carried over is listed
-on stderr with its reason.
+table still loads without failing; the table is unrecognized and ignored by the
+TOML merge, and `REMI_AUTO_APPROVE*` environment variables are ignored. The
+v0.7.16 CLI upgrade notices (`remi migrate-permissions`, `remi model`, and
+ignored `--auto-approve*` flags) have been retired.
 
 **Notification channels (APNS push, plus iPhone local question notifications):**
 
@@ -450,8 +438,8 @@ on stderr with its reason.
   Otherwise `cli.ts` builds no service (it logs why, with the failure class and no message text) and the hub answers `secure_push_register_request` with `UNSUPPORTED` instead of acknowledging a subscription nothing could serve (#1200).
   The registration's `pushPrefs` pass `sanitizePushPreferences` at the store and in the hub branch, so a malformed or unknown preference registers and delivers.
 - Signaling server (Cloudflare Worker) relays push payloads to APNS.
-- iOS categories `REMI_YN`, `REMI_YNA`, `REMI_MULTI` registered in `AppDelegate.swift`. Their actions are positional (`OPT_i` sends option i) and the first two have hardcoded titles, so `selectPushCategory` picks by meaning, not count (#1134): `REMI_YN` only for exactly [one-time Yes, No]; `REMI_YNA` only for exactly [one-time Yes, an always-allow rule, No], the middle option marked `standingGrant: 'addRules'` (#1126: only there is its static "Yes, always" title true; a `setMode` or unmarked standing option gets no category; its "Yes, always" button is the only static action that requires an unlocked device). A one-time Yes is an option labeled exactly "Yes"; any other Yes is a standing grant, as is any Yes after the first option and a session-grant action. A card with a standing option in any other layout gets NO category (a plain notification, answered in the app), because `REMI_MULTI`'s buttons do not require an unlocked device. No card with a standing option gets the `dynOptions` hint, `REMI_YNA` included: the extension builds its dynamic buttons without `.authenticationRequired`, so a standing grant behind one could be tapped while locked. A permission card with `detail` gets no category and no `dynOptions` either (`hasUnseenDetail`, #1178): a Codex command cut for the lock screen or one that runs in another directory, and, since #1200, every Claude tool input whose summary was shortened (a Bash command or a `command`, `path`, `url` or `description` field over `SUMMARY_MAX`, 120 characters, which `hook-event-bridge.ts` keeps whole in `detail`), on the legacy and the secure path alike.
-Its Yes needs the app, where the whole card is, and its push shows the ask, not the start of the detail. Every other 2-4 option card gets `REMI_MULTI`, except by kind (`pushCategoryFor`, #1127): an AskUserQuestion card gets `REMI_MULTI` (with `dynOptions`) only when it is one single-select question, whose tap (the option's label) answers that option through the held hook, and none otherwise; a plan approval never gets a category (approving a plan is not a lock-screen tap). When the Notification Service Extension does not run, `REMI_MULTI` shows all four static "Option N" buttons whatever the option count; a button with no option behind it sends no answer (`RemiAnswerRelay` finds no `opt_n` and defers to the app), and any answer that does arrive still passes the `handleAnswer` guards (an iOS follow-up will add 2- and 3-button categories).
+- Push categories `REMI_YN`, `REMI_YNA`, and `REMI_MULTI` are selected by meaning, not count (#1134). On the shipped native SwiftUI app (`packages/native/iPhone/PhoneNotificationCoordinator.swift`, `packages/native/PhonePushService/NotificationService.swift`, and `RemiPush` in `packages/native/RemiKit/Sources/RemiPush/`), `RemiPushServiceExtension` opens and verifies each signed capsule before publishing a per-notification category, and `RemiPushActions.swift` (`choices(_:)`) builds lock-screen answer buttons only for eligible signed `REMI_YN` and `REMI_YNA` notifications (`REMI_MULTI` is forwarded on legacy `/push`, may appear in signed payloads decoded by `NativePushCodec.swift`, and does not get lock-screen answer buttons in the native SwiftUI app). Local question notifications use `LocalQuestionNotificationActions` in `PhoneNotificationCoordinator.swift` (plain held permissions get Yes/No buttons with the exact question body). On the daemon side, `selectPushCategory` picks `REMI_YN` only for exactly [one-time Yes, No], and `REMI_YNA` only for exactly [one-time Yes, an always-allow rule, No], the middle option marked `standingGrant: 'addRules'` (#1126: only there is the always-allow title true; a `setMode` or unmarked standing option gets no category; its always-allow action requires an unlocked device). A one-time Yes is an option labeled exactly "Yes"; any other Yes is a standing grant, as is any Yes after the first option and a session-grant action. A card with a standing option in any other layout gets NO category (a plain notification, answered in the app). No card with a standing option gets the `dynOptions` hint, `REMI_YNA` included. A permission card with `detail` gets no category and no `dynOptions` either (`hasUnseenDetail`, #1178): a Codex command cut for the lock screen or one that runs in another directory, and, since #1200, every Claude tool input whose summary was shortened (a Bash command or a `command`, `path`, `url` or `description` field over `SUMMARY_MAX`, 120 characters, which `hook-event-bridge.ts` keeps whole in `detail`), on the legacy and the secure path alike.
+Its Yes needs the app, where the whole card is, and its push shows the ask, not the start of the detail. On the legacy `/push` path, `pushCategoryFor` (#1127) assigns `REMI_MULTI` to other 2-4 option cards (and `REMI_MULTI` with `dynOptions` to a single single-select `AskUserQuestion`); a plan approval never gets a category (approving a plan is not a lock-screen tap). On the secure path (`packages/daemon/src/notifications/secure-push-contexts.ts`), questions carrying `current.questions` are excluded from actionable payloads, so native users answer `AskUserQuestion` in the app.
 
 **Push classes and who can mute them** (#968):
 

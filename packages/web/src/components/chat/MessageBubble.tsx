@@ -400,14 +400,12 @@ export function MessageBubble({
 
           {/* Delivery status (only for user messages). A failed send with a
               retry handler renders as a tappable "Retry" affordance instead
-              of a bare icon (#663). An ACP refusal reads "Not delivered", not
-              "Not sent": agy may have answered with an error after part of the
-              turn ran. */}
+              of a bare icon (#663). */}
           {isUser && message.chatSubmission ? (
             <span role="status" className="text-[10px] font-medium">
               {message.chatSubmission.outcome === 'pending' ? 'Sending…' :
                 message.chatSubmission.outcome === 'accepted' ? message.chatSubmission.label :
-                  message.chatSubmission.outcome === 'refused' ? (message.acpChat ? 'Not delivered' : 'Not sent') : 'Delivery unknown'}
+                  message.chatSubmission.outcome === 'refused' ? 'Not sent' : 'Delivery unknown'}
             </span>
           ) : isUser && message.inputMayBePartial ? (
             <span role="status" className="flex items-center gap-1 text-[10px] font-medium text-[var(--color-error)]">

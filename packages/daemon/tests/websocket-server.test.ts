@@ -110,6 +110,24 @@ describe('WebSocketServer', () => {
       expect(typeof data.connections).toBe('number');
     });
 
+    test('healthz exposes only liveness and accepts only GET and HEAD', async () => {
+      await server.start();
+      const url = `http://localhost:${testPort}/healthz`;
+      for (const method of ['GET', 'HEAD']) {
+        const response = await fetch(url, { method });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('content-type')).toBe('application/json');
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        expect(await response.text()).toBe(method === 'GET' ? '{"ok":true}' : '');
+      }
+      for (const method of ['POST', 'OPTIONS', 'DELETE']) {
+        const response = await fetch(url, { method });
+        expect(response.status).toBe(405);
+        expect(response.headers.get('allow')).toBe('GET, HEAD');
+        expect(await response.text()).toBe('');
+      }
+    });
+
     test('returns 404 for unknown paths', async () => {
       await server.start();
 

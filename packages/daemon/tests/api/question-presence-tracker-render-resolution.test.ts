@@ -6,7 +6,7 @@
  * Root cause (#920, measured from a real capture): a genuinely hook-less
  * question (no PermissionRequest/Notification hook ever fired for it -- an
  * agent-team native prompt, a bare subprocess `(y/n)`) has no tool signature
- * for `AutoApproveGate.cancelExternallyResolved` or the Stop/SubagentStop
+ * for `PermissionRelayGate.cancelExternallyResolved` or the Stop/SubagentStop
  * sweeps to match. Its only pre-#888 exits were the user answering it, or
  * the `MAX_PENDING_QUESTIONS` LRU cap -- 12 of 29 source-less questions were
  * measured never removed over one working day, one still pending 2h51m

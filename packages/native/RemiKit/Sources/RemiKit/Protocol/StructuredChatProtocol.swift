@@ -141,12 +141,18 @@ public enum StructuredChatFrame: Sendable {
 public struct StructuredChatAttachment: Sendable, Equatable {
     public let hello: HubSupportAck
     public let harness: String?
+    public let acceptsTypedChat: Bool?
+    public let chatMode: SessionChatMode?
+    public let attachState: String?
     public private(set) var threadID: String?
     public private(set) var attached: Bool
 
     init(_ acknowledgment: HelloAckMessage) {
         hello = HubSupportAck(acknowledgment)
         harness = acknowledgment.harness
+        acceptsTypedChat = acknowledgment.acceptsTypedChat
+        chatMode = acknowledgment.chatMode
+        attachState = acknowledgment.attachState
         threadID = acknowledgment.harnessSessionId
         attached = acknowledgment.attachState == "attached"
     }

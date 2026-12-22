@@ -7,7 +7,7 @@
  *
  * NO MOCKS of decision logic (repo rule): every component that decides
  * whether a question is added/removed is the real production class,
- * unmodified -- `HookEventBridge`, `AutoApproveGate`, `QuestionPresenceTracker`,
+ * unmodified -- `HookEventBridge`, `PermissionRelayGate`, `QuestionPresenceTracker`,
  * `MessageAPI` (real `QuestionDedup` inside it), `SessionRegistry` /
  * `QuestionStore`, `TranscriptBinder`, all wired through the real
  * `setupHookBridge` (the exact function `cli.ts` calls per session). Two
@@ -68,14 +68,14 @@
  *   (`build-hook-corpus.ts`: at most 2 kept per (event, tool_name, key-set)
  *   shape group; 72/71 records total against 354 `PermissionRequest`s). A
  *   card whose only resolution signal would have been a matching
- *   `PreToolUse`/`PostToolUse` (`AutoApproveGate.cancelExternallyResolved`)
+ *   `PreToolUse`/`PostToolUse` (`PermissionRelayGate.cancelExternallyResolved`)
  *   can therefore look unresolved here purely because the corpus builder
  *   dropped the matching record, not because remi failed to resolve it.
  *   This file does NOT synthesize a matching event to paper over that --
  *   per #888's instruction, a replay of invented data proves nothing. It
  *   instead relies on the two resolution signals `PreToolUse`/`PostToolUse`
  *   down-sampling cannot remove, because they are kept in FULL (`Stop`: 80,
- *   `SubagentStop`: 87, `SessionEnd`: 7): `AutoApproveGate.cancelStale('Stop',
+ *   `SubagentStop`: 87, `SessionEnd`: 7): `PermissionRelayGate.cancelStale('Stop',
  *   {mainOnly:true})` sweeps every still-open MAIN escalation, and
  *   `cancelStaleForAgent` (SubagentStop) sweeps every still-open escalation
  *   for that exact agent. Those two are the assertions below.
@@ -89,13 +89,13 @@
  * ## A real phantom this harness found (#948, fixed)
  *
  * Building this harness surfaced a genuine #808-class bug: the full-teardown
- * path (`AutoApproveGate.cancelStale` without `mainOnly`, used by
+ * path (`PermissionRelayGate.cancelStale` without `mainOnly`, used by
  * `SessionEnd`) and `forceRelease` cleared `openQuestionSignatures` without
  * resolving each entry, so a passthrough escalation (e.g. `AskUserQuestion`)
  * still open when `SessionEnd` fired with no intervening `Stop` survived in
  * the store. Fixed in #948: both paths now route every survivor through
  * `resolveSupersededQuestion` (`resolveAllOpenQuestions`), pinned by
- * `auto-approve-gate.test.ts`'s "full teardown resolves ALL survivors (#948)".
+ * `permission-relay-gate.test.ts`'s "full teardown resolves ALL survivors (#948)".
  *
  * The REPLAY below never had that shape: every session in the current 962-event
  * corpus that reaches a captured `SessionEnd` also has a `Stop` earlier in
@@ -527,7 +527,7 @@ describe('hook corpus replay (#888 criterion iv)', () => {
 
           // Checkpoint 1 (non-downsampled resolution signal): immediately
           // after a Stop where Claude is genuinely idling (not intercepted),
-          // AutoApproveGate.cancelStale('Stop', {mainOnly:true}) has just
+          // PermissionRelayGate.cancelStale('Stop', {mainOnly:true}) has just
           // swept EVERY still-open MAIN escalation synchronously. Nothing
           // replayed so far could leave one behind.
           if (event['hook_event_name'] === 'Stop' && event['stop_hook_active'] !== true) {

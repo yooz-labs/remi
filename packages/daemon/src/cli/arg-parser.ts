@@ -34,8 +34,6 @@ const SUBCOMMAND_LIST = [
   'status',
   'logs',
   'serve',
-  'model',
-  'migrate-permissions',
   'codex',
   'claude',
   'agy',
@@ -59,36 +57,17 @@ const SUBCOMMANDS_WITH_POSITIONAL_ARG: ReadonlySet<Subcommand> = new Set<Subcomm
   'kill',
   'detach',
   'unstick',
-  'model',
-  'migrate-permissions',
 ]);
 
-/** Subcommands that take a VERB plus its own operands (`remi model pull <id>`),
+/** Subcommands that take a VERB plus its own operands (`remi devices ...`),
  *  rather than the single positional every other subcommand takes. Their words
  *  are collected into `subcommandArgs` instead of falling through to
- *  `claudeArgs` -- a stray `pull` reaching Claude would be nonsense. #819 */
+ *  `claudeArgs`. #819 */
 const SUBCOMMANDS_WITH_ARG_LIST: ReadonlySet<Subcommand> = new Set<Subcommand>([
-  'model',
   'devices',
   'profile',
   // `remi keys grant|revoke <fingerprint> settings` (#1805); bare `remi keys` still lists.
   'keys',
-]);
-
-/** Auto-approve switches removed in #1125 (ADR 0030). Accepted and ignored. */
-const REMOVED_SWITCH_FLAGS: ReadonlySet<string> = new Set(['--auto-approve', '--no-auto-approve']);
-
-/** Auto-approve flags removed in #1125 that took a value. Accepted and ignored,
- *  value included. */
-const REMOVED_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--auto-approve-model',
-  '--auto-approve-provider',
-  '--auto-approve-api-key',
-  '--auto-approve-allow',
-  '--auto-approve-deny',
-  '--auto-approve-instructions',
-  '--auto-approve-multichoice',
-  '--auto-approve-multichoice-model',
 ]);
 
 export function isSubcommand(s: string): s is Subcommand {
@@ -111,6 +90,7 @@ export interface ParsedArgs {
   readonly noTelegram: boolean;
   readonly maxBulletLength: number | undefined;
   readonly daemonMode: boolean;
+  readonly headless: boolean;
   readonly signalingUrl: string | undefined;
   readonly noRelay: boolean;
   readonly relay: boolean;
@@ -122,8 +102,8 @@ export interface ParsedArgs {
   readonly uninstall: boolean;
   readonly subcommand: Subcommand | undefined;
   readonly subcommandArg: string | undefined;
-  /** All operands of a verb-taking subcommand (#819): `remi model pull foo` ->
-   *  `['pull', 'foo']`. Empty for every other subcommand; `subcommandArg`
+  /** All operands of a verb-taking subcommand (#819): e.g. `remi profile add foo`
+   *  -> `['add', 'foo']`. Empty for every other subcommand; `subcommandArg`
    *  remains the first element so existing callers are unaffected. */
   readonly subcommandArgs: readonly string[];
   readonly codeRefresh: boolean;
@@ -147,12 +127,6 @@ export interface ParsedArgs {
   readonly recent: boolean;
   readonly pushSecret: string | undefined;
   readonly orphanTimeout: number | undefined;
-  /**
-   * Removed auto-approve flags that were given (#1125, ADR 0030), in order,
-   * without their values. Accepted and ignored so existing LaunchAgent plists
-   * and scripts keep starting; the caller prints one notice naming them.
-   */
-  readonly removedFlags: readonly string[];
   readonly claudeArgs: readonly string[];
   /**
    * The words `claudeArgs` holds, with the user's own `--` kept in place (#1177). `remi codex`
@@ -172,13 +146,6 @@ export interface ParsedArgs {
    * of `new` lists it.
    */
   readonly harness: HarnessId | undefined;
-  /**
-   * `--backend <pty|acp>` (A3b): the Antigravity backend for this launch, absent when not given.
-   * Parsed before `--` only, and only with an explicit agy harness (`remi agy`, `--agy`,
-   * `--harness agy`); any other harness, or none, is an error. The parser does not decide whether
-   * the combination can run; the launch refuses unsupported ones.
-   */
-  readonly agyBackend?: 'pty' | 'acp';
   readonly remiProfile: string | undefined;
   /**
    * `--internal-delegation` (M1): this session daemon was launched by the hub for interactive
@@ -209,6 +176,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let noTelegram = false;
   let maxBulletLength: number | undefined;
   let daemonMode = false;
+  let headless = false;
   let signalingUrl: string | undefined;
   let noRelay = false;
   let relay = false;
@@ -240,7 +208,6 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let pushSecret: string | undefined;
   let dir: string | undefined;
   let recent = false;
-  const removedFlags: string[] = [];
   let showVersion = false;
   let showHelp = false;
   let error: string | undefined;
@@ -250,7 +217,6 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let harness: HarnessId | undefined;
   let sawAgyFlag = false;
   let sawHarnessFlag = false;
-  let agyBackend: 'pty' | 'acp' | undefined;
   let remiProfile: string | undefined;
   let internalDelegation = false;
 
@@ -274,6 +240,8 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
 
     if (arg === '--daemon') {
       daemonMode = true;
+    } else if (arg === '--headless') {
+      headless = true;
     } else if (arg === '--internal-delegation') {
       internalDelegation = true;
     } else if (arg === '--resume') {
@@ -469,24 +437,6 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         harness = nextArg;
         i++;
       }
-    } else if (arg === '--backend' || arg?.startsWith('--backend=')) {
-      const inline = arg !== '--backend';
-      const value = inline ? arg.slice('--backend='.length) : nextArg;
-      if (!inline && nextArg !== undefined && !nextArg.startsWith('-')) i++;
-      if (value !== 'pty' && value !== 'acp') {
-        if (error === undefined) error = 'Error: --backend expects "pty" or "acp".';
-      } else if (agyBackend !== undefined && agyBackend !== value) {
-        if (error === undefined) error = 'Error: --backend given twice with different values.';
-      } else {
-        agyBackend = value;
-      }
-    } else if (arg !== undefined && REMOVED_SWITCH_FLAGS.has(arg)) {
-      removedFlags.push(arg);
-    } else if (arg !== undefined && REMOVED_VALUE_FLAGS.has(arg)) {
-      // Swallow the value too, so it is not mistaken for a Claude argument or
-      // a subcommand. A missing value is not an error any more: nothing reads it.
-      removedFlags.push(arg);
-      if (nextArg !== undefined && !nextArg.startsWith('-')) i++;
     } else if (arg === '--version' || arg === '-v') {
       showVersion = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -509,14 +459,14 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
         // Consume every following operand up to the first flag: the verb and
         // its arguments both belong to this subcommand.
         //
-        // Flags are NOT swallowed wholesale -- `remi model --help` must still
+        // Flags are NOT swallowed wholesale -- `<subcommand> --help` must still
         // reach the global help branch -- so only flags this subcommand
         // actually defines are collected, by name.
         const OWN_FLAGS: ReadonlySet<string> = new Set(['--all']);
         while (
           args[i + 1] &&
           (subcommand === 'profile'
-            ? !['--help', '-h', '--version', '-v'].includes(args[i + 1] as string)
+            ? !['--help', '-h', '--version', '-v', '--headless'].includes(args[i + 1] as string)
             : !(args[i + 1] as string).startsWith('-') || OWN_FLAGS.has(args[i + 1] as string))
         ) {
           subcommandArgs.push(args[i + 1] as string);
@@ -577,16 +527,21 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     const flagName = sawAgyFlag && !sawHarnessFlag ? '--agy' : `--harness ${harness}`;
     error = `Error: ${flagName} conflicts with the ${subcommand} subcommand.`;
   }
-  if (error === undefined && agyBackend !== undefined) {
-    // Only an explicit agy choice: the parser cannot see the configured default or a profile.
-    const alias = isHarnessSubcommand(subcommand) ? subcommand : undefined;
-    if ((harness ?? alias) !== 'agy') error = 'Error: --backend is only for remi agy.';
-  }
   if (error === undefined && qrVersion !== undefined && subcommand !== 'pair') {
     error = 'Error: --qr-version is only valid with remi pair.';
   }
   if (error === undefined && qrVersion !== undefined && relay) {
     error = 'Error: --qr-version cannot be combined with --relay.';
+  }
+
+  if (error === undefined && headless && subcommand !== 'serve') {
+    error = 'Error: --headless is only valid with remi serve.';
+  } else if (
+    error === undefined &&
+    headless &&
+    (daemonMode || internalDelegation || install || uninstall || showSessions || resume)
+  ) {
+    error = 'Error: remi serve --headless cannot be combined with another launch mode.';
   }
 
   return {
@@ -596,6 +551,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     noTelegram,
     maxBulletLength,
     daemonMode,
+    headless,
     signalingUrl,
     noRelay,
     relay,
@@ -626,13 +582,11 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     pushSecret,
     dir,
     recent,
-    removedFlags,
     orphanTimeout,
     claudeArgs,
     passthroughArgs,
     explicitArgs,
     harness,
-    ...(agyBackend === undefined ? {} : { agyBackend }),
     showVersion,
     showHelp,
     error,

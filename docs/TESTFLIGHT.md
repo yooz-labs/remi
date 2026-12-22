@@ -52,14 +52,17 @@ the Xcode project.
 - Build number: **bump before every upload** (App Store Connect rejects a
   duplicate build for the same marketing version):
   ```bash
-  bun run app:version --bump-build   # buildNumber++ in config + stamp; commit it
+  bun run app:version --bump-build   # buildNumber++ in config; commit it
   ```
   Or for a one-off unique build without touching config:
   ```bash
   REMI_BUILD_NUMBER=$(date +%y%m%d%H%M) ./scripts/testflight-ios.sh --upload
   ```
-- `bun run app:version` updates the release configuration used by the repository's
-  release tooling. The native archive receives the resolved values explicitly.
+- `bun run app:version` validates and prints `config/app-release.json` without
+  modifying it, whereas `bun run app:version --bump-build` increments and writes
+  the next build number (read by `scripts/testflight-ios.sh` and
+  `packages/native/scripts/testflight-native-macos.sh`). The legacy Capacitor iOS
+  project (`packages/web/ios/`) has been retired in favor of `packages/native`.
 
 ## App Store Connect API key (for `--upload`)
 
@@ -125,8 +128,8 @@ The live backend/relay, owner and physical-device checklist is
 ## macOS
 
 `bun run testflight:macos` selects the native SwiftUI `RemiMac` app and its
-`MacPushService` extension. It replaces the older WebView app in the Mac
-TestFlight train. Do not use `scripts/testflight-macos.sh` for native releases.
+`MacPushService` extension. It replaces the retired WebView app in the Mac
+TestFlight train.
 
 ```bash
 # Settings and source checks, no signing or upload

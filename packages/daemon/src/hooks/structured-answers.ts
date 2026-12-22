@@ -20,7 +20,7 @@
  *     again.
  *
  * Everything here is pure, so the mapping can be tested without a gate. The
- * gate (`AutoApproveGate.answerHeld`) calls it with the tool input it stashed
+ * gate (`PermissionRelayGate.answerHeld`) calls it with the tool input it stashed
  * when the hold began; nothing in an answer is trusted (the protocol does not
  * validate `selections`), and every answer the user did not fully give is
  * refused, never completed with a guess.

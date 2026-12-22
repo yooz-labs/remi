@@ -503,31 +503,48 @@ describe('cli.ts wires the sink (source pins)', () => {
     fs.readFileSync(path.join(import.meta.dir, '..', '..', 'src', 'cli.ts'), 'utf8'),
   );
 
+  const runtimeSource = (file: string) =>
+    stripComments(fs.readFileSync(path.join(import.meta.dir, '../../src/cli', file), 'utf8'));
+  const push = runtimeSource('secure-push-runtime.ts');
+  const hub = runtimeSource('hub-runtime.ts');
+  const wrapper = runtimeSource('wrapper-runtime.ts');
+
   /** The text of the call that starts at `opening`, to its closing `});`. */
   function callFrom(opening: string): string {
-    const start = CLI.indexOf(opening);
+    const start = push.indexOf(opening);
     expect(start, `cli.ts has ${opening}`).toBeGreaterThanOrEqual(0);
-    return CLI.slice(start, CLI.indexOf('\n});', start));
+    return push.slice(start, push.indexOf('\n  });', start));
   }
 
   test("onTurnStop is Claude's turn-stop handler, built from the harness's #914 filter, the turn timer, the primary session id and the sink", () => {
     const call = callFrom('const onTurnStop = createClaudeTurnStop({');
-    expect(call).toContain('admits: (input) => claudeHarness.admitsAnySession(input),');
+    expect(CLI).toMatch(
+      /startNotificationRuntime\(\{[\s\S]*?get claudeHarness\(\) \{\s*return claudeHarness;/,
+    );
+    expect(call).toContain('admits: (input) => deps.claudeHarness.admitsAnySession(input),');
     expect(call).toContain('timer: turnTimer,');
     expect(call).toContain('primarySessionId: getPrimarySessionId,');
     expect(call).toContain('sink: turnEvents,');
   });
 
   test('cli.ts holds no turn-stop logic of its own: the handler and the sink own the filter order, the gate, the text and the fan-out', () => {
-    expect(CLI).not.toContain('function onTurnStop(');
-    expect(CLI).not.toContain('shouldNotifyTurnComplete');
-    expect(CLI).not.toContain('buildTurnCompleteText');
-    expect(CLI).not.toContain('turnTimer.elapsedMs');
+    for (const source of [CLI, push, hub, wrapper]) {
+      expect(source).not.toContain('function onTurnStop(');
+      expect(source).not.toContain('shouldNotifyTurnComplete');
+      expect(source).not.toContain('buildTurnCompleteText');
+      expect(source).not.toContain('turnTimer.elapsedMs');
+    }
   });
 
   test('the timer the handler reads is the one every hook event feeds, and the handler is the Stop listener of both launch modes', () => {
-    expect(CLI.split('onAnyEvent: (input) => turnTimer.observe(input.prompt_id)')).toHaveLength(3);
-    expect(CLI.split("hookServer.on('Stop', onTurnStop);")).toHaveLength(3);
+    expect(CLI).toMatch(/startHubOrDaemonRuntime\(\{[\s\S]*?onTurnStop,[\s\S]*?turnTimer,/);
+    expect(CLI).toMatch(/startWrapperRuntime\(\{[\s\S]*?onTurnStop,[\s\S]*?turnTimer,/);
+    for (const source of [hub, wrapper]) {
+      expect(
+        source.split('onAnyEvent: (input) => turnTimer.observe(input.prompt_id)'),
+      ).toHaveLength(2);
+      expect(source.split("hookServer.on('Stop', onTurnStop);")).toHaveLength(2);
+    }
   });
 
   test("the Codex harness is built with the daemon's sink, and Claude's StopFailure routes are untouched", () => {
@@ -536,7 +553,7 @@ describe('cli.ts wires the sink (source pins)', () => {
     // Claude's StopFailure wiring stays exactly as it was (#1153).
     expect(CLI).toContain('pushTurnFailed: turnFailedRoutes.push,');
     expect(CLI).toContain('dismissTurnFailed: turnFailedRoutes.dismiss,');
-    expect(CLI).toContain('createTurnFailedRoutes(sessionNotifiers)');
+    expect(push).toContain('createTurnFailedRoutes(sessionNotifiers)');
   });
 
   test('the sink reads the same config, devices, endpoint, secret and session name the inline code did', () => {

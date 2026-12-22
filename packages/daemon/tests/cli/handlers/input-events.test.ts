@@ -2455,7 +2455,7 @@ describe('createInputHandlers', () => {
       for (const callName of ['createInputHandlers', 'createSessionHandlers']) {
         const start = code.indexOf(`${callName}({`);
         if (start < 0) return `no ${callName} call`;
-        const end = code.indexOf('\n});', start);
+        const end = code.indexOf(callName === 'createInputHandlers' ? '\n});' : '\n  });', start);
         const call = code.slice(start, end);
         const spread = /^[ \t]*\.\.\.promptUpWiring,?[ \t]*$/m.exec(call);
         if (!spread) return `${callName}: spread missing`;
@@ -2470,10 +2470,20 @@ describe('createInputHandlers', () => {
       path.join(import.meta.dir, '..', '..', '..', 'src', 'cli.ts'),
       'utf8',
     );
-    const SPREAD = '  ...promptUpWiring,';
+    const endpoints = fs.readFileSync(
+      path.join(import.meta.dir, '..', '..', '..', 'src', 'cli', 'session-endpoints.ts'),
+      'utf8',
+    );
+    const wiring = `${cliSource}\n${endpoints}`;
+    const SPREAD = '...promptUpWiring,';
 
     test('cli.ts builds it once and spreads it into the chat and Stop handlers', () => {
-      expect(promptUpVerdict(cliSource)).toBe('ok');
+      const entry = stripComments(cliSource);
+      expect(entry).toMatch(
+        /\{ promptUpWiring, chatAcceptance, trivialHandlers \} = createInputSupport\(/,
+      );
+      expect(entry).toMatch(/createSessionManagement\(\{[\s\S]*?\n\s+promptUpWiring,/);
+      expect(promptUpVerdict(wiring)).toBe('ok');
     });
 
     /** `src` with the `n`th (0-based) `SPREAD` replaced: 0 is the input
@@ -2514,14 +2524,14 @@ describe('createInputHandlers', () => {
         'the gate read dropped from the definition',
         (s: string) =>
           s.replace(
-            '(sessionId) => harnessSessions.get(sessionId)?.decisions,\n  (sessionId) => harnessSessions',
-            '() => undefined,\n  (sessionId) => harnessSessions',
+            '(sessionId) => harnessSessions.get(sessionId)?.decisions,\n    (sessionId) => harnessSessions',
+            '() => undefined,\n    (sessionId) => harnessSessions',
           ),
         'definition changed',
       ],
     ])('the check fails with %s', (_name, mutate, verdict) => {
-      const mutated = mutate(cliSource);
-      expect(mutated).not.toBe(cliSource);
+      const mutated = mutate(wiring);
+      expect(mutated).not.toBe(wiring);
       expect(promptUpVerdict(mutated)).toBe(verdict);
     });
   });

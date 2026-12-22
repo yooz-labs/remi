@@ -34,7 +34,12 @@ import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { resolveDaemonWsTarget } from '../../src/cli/daemon-target.ts';
 import { createConnectionHandlers } from '../../src/cli/handlers/connection-events.ts';
 import { createSessionHandlers } from '../../src/cli/handlers/session-events.ts';
+import {
+  sessionChatMode,
+  sessionHasChatWriter,
+} from '../../src/cli/handlers/session-list-entries.ts';
 import { setPrimarySessionId } from '../../src/cli/session-state.ts';
+import type { HarnessStructuredChat } from '../../src/harness/types.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -100,8 +105,8 @@ function startChildProcess(
  * handlers own the ack and census, using the real registry, binding store and WebSocket adapter.
  * These controls need no hook server or provider session. The Codex control registers a Codex
  * daemon row without requiring a Codex login or app-server in the test environment. The agy
- * control reports a chat writer (`acceptsTypedChat: true`), as an ACP session's daemon does, on
- * its ack and its list row; it has no ACP writer behind it, so it is for what clients are told.
+ * control reports read-only PTY chat (`acceptsTypedChat: false`, `chatMode: 'read_only'`) on its
+ * ack and its list row.
  */
 type ControlHarness = 'claude' | 'codex' | 'agy';
 async function runControlChild(home: string, harness: ControlHarness, sessionId: UUID) {
@@ -113,8 +118,19 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
   const pty = new PTYSession({ command: '/bin/cat', cwd: process.cwd() }, {});
   const port = await reserveRange(1, 50, '127.0.0.1');
   const passive = () => {};
+  // Derive wire chat metadata through the production helpers (`sessionHasChatWriter`,
+  // `sessionChatMode`) for each harness shape; `agy-launch.test.ts` pins `AgyHarness` itself.
+  const harnessShape =
+    harness === 'agy'
+      ? ({ acceptsTypedChat: false } as const)
+      : harness === 'codex'
+        ? ({ acceptsTypedChat: false, structuredChat: {} as HarnessStructuredChat } as const)
+        : ({} as const);
   const acceptsTypedChat =
-    harness === 'agy' ? (id: UUID) => (id === sessionId ? true : undefined) : undefined;
+    harness === 'agy'
+      ? (id: UUID) => (id === sessionId ? sessionHasChatWriter(harnessShape) : undefined)
+      : undefined;
+  const chatMode = (id: UUID) => (id === sessionId ? sessionChatMode(harnessShape) : undefined);
   setPrimarySessionId(sessionId);
   const connections = createConnectionHandlers({
     sessionRegistry: registry,
@@ -130,6 +146,7 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
     send: (id, message) => adapter.sendRaw(id, message),
     remiVersion: 'owned-control',
     acceptsTypedChat,
+    chatMode,
   });
   const sessions = createSessionHandlers({
     profiles: noProfiles,
@@ -146,6 +163,7 @@ async function runControlChild(home: string, harness: ControlHarness, sessionId:
     onConnectionRemoved: passive,
     send: (id, message) => adapter.sendRaw(id, message),
     acceptsTypedChat,
+    chatMode,
   });
   const adapter = new WebSocketAdapter(
     {

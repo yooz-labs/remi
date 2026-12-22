@@ -126,6 +126,8 @@ describe('formatCommandHelp', () => {
     const output = formatCommandHelp('serve');
     expect(output).toContain('--port');
     expect(output).toContain('remi new');
+    expect(output).toContain('remi serve --headless');
+    expect(output).toContain('GET /healthz');
   });
 
   test('keygen help includes force and passphrase', () => {
@@ -200,10 +202,7 @@ describe('help formatting', () => {
     expect(text).not.toContain('Auto-Approve');
     expect(text).not.toContain('--auto-approve');
     expect(text).not.toContain('remi model');
-  });
-
-  test('remi model help says it was removed', () => {
-    expect(formatCommandHelp('model')).toContain('Removed in #1125');
+    expect(text).not.toContain('remi migrate-permissions');
   });
 
   test('a term wider than the column still has a space before its description', () => {
@@ -311,10 +310,9 @@ describe('the codex help (#1177)', () => {
     expect(agyHelp).toContain('remi --agy');
     expect(agyHelp).toContain('remi agy -r <id>');
     expect(agyHelp).toContain('.agents/hooks.json');
-    expect(agyHelp).toContain('remi agy --backend acp --daemon');
-    expect(agyHelp).toContain('needs [agy] acp_home and a qualification receipt');
-    expect(agyHelp).toContain('--backend pty|acp');
-    expect(agyHelp).toContain('[agy] hub_backend');
+    expect(agyHelp).not.toContain('--backend');
+    expect(agyHelp).not.toContain('hub_backend');
+    expect(agyHelp).not.toContain('acp_home');
 
     const newHelp = plain(formatCommandHelp('new'));
     expect(newHelp).toContain('claude, codex, or agy');

@@ -8,7 +8,10 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { validateClaudeRemoteArgs } from '../../src/harness/claude-args.ts';
+import {
+  validateClaudeLocalArgs,
+  validateClaudeRemoteArgs,
+} from '../../src/harness/claude-args.ts';
 
 const UUID = '3f9c2a1e-0000-4000-8000-000000000001';
 
@@ -22,6 +25,126 @@ const refused = (args: unknown): string => {
   if (result.ok) throw new Error(`accepted: ${JSON.stringify(result.args)}`);
   return result.error;
 };
+
+describe('validateClaudeLocalArgs', () => {
+  test.each([
+    '-p',
+    '--print',
+    '--print=true',
+    '--input-format',
+    '--output-format',
+    '--output-format=stream-json',
+    '--json-schema',
+    '--permission-prompts',
+    '--bg',
+    '--background',
+  ])('refuses non-interactive flag %s', (flag) => {
+    const result = validateClaudeLocalArgs(['prompt', flag]);
+    expect(result).toEqual({
+      ok: false,
+      error: expect.stringContaining('interactive Claude sessions only'),
+    });
+    if (!result.ok) expect(result.error).toContain(flag.split('=')[0] as string);
+  });
+
+  test.each(['-w', '--worktree', '--worktree=feat', '--tmux'])(
+    'refuses worktree flag %s',
+    (flag) => {
+      const result = validateClaudeLocalArgs([flag]);
+      expect(result).toEqual({
+        ok: false,
+        error: expect.stringContaining('the user or Remi manages git worktrees'),
+      });
+      if (!result.ok) expect(result.error).toContain(flag.split('=')[0] as string);
+    },
+  );
+
+  test.each([
+    [['auth', 'status']],
+    [['config', 'list']],
+    [['doctor']],
+    [['install']],
+    [['mcp', 'list']],
+    [['migrate-installer']],
+    [['plugin', 'list']],
+    [['plugins']],
+    [['setup-token']],
+    [['update']],
+    [['upgrade']],
+    [['accept-program']],
+    [['agents']],
+    [['attach', 'abc123']],
+    [['auto-mode']],
+    [['gateway']],
+    [['import']],
+    [['logs', 'abc123']],
+    [['purge']],
+    [['respawn']],
+    [['rm', 'abc123']],
+    [['stop', 'abc123']],
+    [['kill', 'abc123']],
+    [['ultrareview']],
+  ])('refuses non-interactive subcommand %j before --', (args) => {
+    const result = validateClaudeLocalArgs(args);
+    expect(result).toEqual({
+      ok: false,
+      error: expect.stringContaining('interactive Claude sessions only'),
+    });
+    if (!result.ok) expect(result.error).toContain(args[0] as string);
+  });
+
+  test('refuses non-interactive subcommands after interactive options or immediately after --', () => {
+    for (const args of [
+      ['--model', 'opus', 'auth', 'status'],
+      ['--model=opus', 'doctor'],
+      ['--verbose', 'mcp', 'list'],
+      ['--', 'auth', 'status'],
+      ['--', 'doctor'],
+      ['--model', 'opus', '--', 'auth', 'status'],
+      ['--add-dir', '/tmp', '--', 'doctor'],
+    ]) {
+      const result = validateClaudeLocalArgs(args);
+      expect(result).toEqual({
+        ok: false,
+        error: expect.stringContaining('interactive Claude sessions only'),
+      });
+      if (!result.ok) {
+        expect(result.error).toContain('directly outside Remi');
+        expect(result.error).not.toContain('-- auth');
+        expect(result.error).not.toContain('-- doctor');
+      }
+    }
+  });
+
+  test('rejects NUL even in literal prompt text', () => {
+    for (const args of [['in\0valid'], ['--', 'in\0valid']]) {
+      expect(validateClaudeLocalArgs(args)).toEqual({
+        ok: false,
+        error: expect.stringContaining('NUL'),
+      });
+    }
+  });
+
+  test('keeps interactive options and literal prompt tokens unchanged', () => {
+    for (const args of [
+      ['--model', 'opus', '--permission-mode', 'acceptEdits', 'prompt'],
+      ['--resume', UUID, '--fork-session'],
+      ['--continue'],
+      ['--model', 'doctor'],
+      ['-n', 'update'],
+      ['--resume', 'auth'],
+      ['--add-dir', '/tmp', 'doctor'],
+      ['fix', 'auth'],
+      ['explain', 'doctor'],
+      ['fix', '--', 'auth'],
+      ['--', '-p'],
+      ['--', '--worktree'],
+      ['--', 'fix', 'auth'],
+    ]) {
+      expect(validateClaudeLocalArgs(args)).toEqual({ ok: true, args });
+    }
+  });
+});
 
 describe('validateClaudeRemoteArgs: what is allowed', () => {
   test('nothing at all', () => {
@@ -97,12 +220,21 @@ describe('validateClaudeRemoteArgs: what is refused', () => {
     '--allowedTools',
     '--print',
     '-p',
+    '-w',
+    '--worktree',
+    '--tmux',
+    '--bg',
+    '--background',
     '-n',
     '--name',
     '--bare',
     '--no-auth',
     '--daemon',
     '--bind',
+    'auth',
+    'doctor',
+    'mcp',
+    'update',
     'a prompt',
     '',
   ])('%j', (token) => {

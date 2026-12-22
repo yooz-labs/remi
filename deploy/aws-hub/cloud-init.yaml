@@ -1,0 +1,52 @@
+#cloud-config
+# Stage the architecture-matched binary at /usr/local/bin/remi and the unit
+# at /usr/local/share/remi/remi-hub.service in the AMI before first boot.
+users:
+  - default
+  - name: remi
+    primary_group: remi
+    system: true
+    homedir: /var/lib/remi
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+
+groups:
+  - remi
+
+write_files:
+  # Replace this placeholder with a verified public-only device export.
+  - path: /etc/remi/devices/work-device.json
+    owner: root:remi
+    permissions: "0640"
+    # Write after cloud-init creates the remi group.
+    defer: true
+    content: '{"publicKey":"<device public key>"}'
+  - path: /usr/local/sbin/provision-remi-hub
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      install -d -o remi -g remi -m 0700 /var/lib/remi /var/lib/remi/.remi
+      found=0
+      for file in /etc/remi/devices/*.json; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        found=1
+        label=$(basename "$file" .json)
+        if out=$(runuser -u remi -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/lib/remi REMI_HOME=/var/lib/remi/.remi \
+            /usr/local/bin/remi authorize "$file" --label "$label" 2>&1); then
+          printf '%s\n' "authorized $label"
+        else
+          case "$out" in
+            *"already authorized"*) printf '%s\n' "already authorized: $label" ;;
+            *) printf '%s\n' "could not authorize $label: $out" >&2; exit 1 ;;
+          esac
+        fi
+      done
+      [ "$found" -eq 1 ] || { printf '%s\n' 'No device public keys found' >&2; exit 2; }
+      install -m 0644 /usr/local/share/remi/remi-hub.service /etc/systemd/system/remi-hub.service
+      systemctl daemon-reload
+      systemctl enable --now remi-hub.service
+
+runcmd:
+  - [/usr/local/sbin/provision-remi-hub]

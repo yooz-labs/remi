@@ -27,7 +27,6 @@ import { generateId, now } from '@remi/shared';
 import type { MessageAPI } from '../api/message-api.ts';
 import type {
   HarnessSession,
-  HeadlessHarnessSession,
   RegisteredHarnessSession,
   SessionLaunch,
   SessionRuntime,
@@ -586,7 +585,7 @@ export class SessionRegistry {
      * Which upstream path asked for the removal (#887).
      *
      * Threaded from the caller, NOT hardcoded here. Every resolution route in
-     * `AutoApproveGate` funnels through this one method, so a literal
+     * `PermissionRelayGate` funnels through this one method, so a literal
      * `'SessionRegistry.removeQuestion'` cannot distinguish "one path fired
      * twice" from "two paths raced" -- which is exactly the question the
      * double-removal investigation in #888 needs answered. Callers that know
@@ -880,17 +879,6 @@ export function normalizeHarnessSession(
 ): RegisteredHarnessSession & { readonly terminal: TerminalHandle } {
   const { pty, ...rest } = produced;
   return { ...rest, ...ptySessionLaunch(pty) };
-}
-
-/**
- * A3b: a headless session (agy ACP) keeps the runtime it was produced with and has no terminal,
- * so every terminal operation refuses before it would touch one (A3a).
- */
-export function normalizeHeadlessHarnessSession(
-  produced: HeadlessHarnessSession,
-): RegisteredHarnessSession & { readonly terminal?: undefined } {
-  const { pty: _none, ...rest } = produced;
-  return { ...rest, terminal: undefined };
 }
 
 /**

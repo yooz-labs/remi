@@ -44,6 +44,9 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// static property of the session; `false` (an `agy` PTY session) means remote chat is refused
     /// for its lifetime. Absent from an older daemon; read it through `acceptsChat`.
     public var acceptsTypedChat: Bool?
+    /// Explicit remote chat mode (additive under `protocolVersion = 1`). Unknown wire strings
+    /// decode to `nil` so callers fall back through `effectiveChatMode`.
+    public var chatMode: SessionChatMode?
     /// The delegating parent of a live hub-delegated worker (M2, `subagent_board`). Sent by the
     /// worker's own daemon only while the delegation lasts and the parent is visible to this
     /// device; absent for an ordinary session, a hidden parent, an ended delegation and an older
@@ -54,8 +57,92 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
     /// parent is hidden.
     public var humanActive: Bool?
 
+    enum CodingKeys: String, CodingKey {
+        case sessionId, name, projectPath, status, lastActivity, source, lastMessage, harness
+        case canAttach, chatAcceptance, wsPort, claudeSessionId, transcriptPath, canResume
+        case machineId, harnessSessionId, profile, acceptsTypedChat, chatMode
+        case parentSessionId, humanActive
+    }
+
+    public init(
+        sessionId: String,
+        name: String?,
+        projectPath: String,
+        status: String,
+        lastActivity: String?,
+        source: String,
+        lastMessage: String?,
+        harness: String?,
+        canAttach: Bool?,
+        chatAcceptance: Bool? = nil,
+        wsPort: Int?,
+        claudeSessionId: String?,
+        transcriptPath: String?,
+        canResume: Bool?,
+        machineId: String?,
+        harnessSessionId: String? = nil,
+        profile: SessionProfileRef? = nil,
+        acceptsTypedChat: Bool? = nil,
+        chatMode: SessionChatMode? = nil,
+        parentSessionId: String? = nil,
+        humanActive: Bool? = nil
+    ) {
+        self.sessionId = sessionId
+        self.name = name
+        self.projectPath = projectPath
+        self.status = status
+        self.lastActivity = lastActivity
+        self.source = source
+        self.lastMessage = lastMessage
+        self.harness = harness
+        self.canAttach = canAttach
+        self.chatAcceptance = chatAcceptance
+        self.wsPort = wsPort
+        self.claudeSessionId = claudeSessionId
+        self.transcriptPath = transcriptPath
+        self.canResume = canResume
+        self.machineId = machineId
+        self.harnessSessionId = harnessSessionId
+        self.profile = profile
+        self.acceptsTypedChat = acceptsTypedChat
+        self.chatMode = chatMode
+        self.parentSessionId = parentSessionId
+        self.humanActive = humanActive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try values.decode(String.self, forKey: .sessionId)
+        name = try values.decodeIfPresent(String.self, forKey: .name)
+        projectPath = try values.decode(String.self, forKey: .projectPath)
+        status = try values.decode(String.self, forKey: .status)
+        lastActivity = try values.decodeIfPresent(String.self, forKey: .lastActivity)
+        source = try values.decode(String.self, forKey: .source)
+        lastMessage = try values.decodeIfPresent(String.self, forKey: .lastMessage)
+        harness = try values.decodeIfPresent(String.self, forKey: .harness)
+        canAttach = try values.decodeIfPresent(Bool.self, forKey: .canAttach)
+        chatAcceptance = try values.decodeIfPresent(Bool.self, forKey: .chatAcceptance)
+        wsPort = try values.decodeIfPresent(Int.self, forKey: .wsPort)
+        claudeSessionId = try values.decodeIfPresent(String.self, forKey: .claudeSessionId)
+        transcriptPath = try values.decodeIfPresent(String.self, forKey: .transcriptPath)
+        canResume = try values.decodeIfPresent(Bool.self, forKey: .canResume)
+        machineId = try values.decodeIfPresent(String.self, forKey: .machineId)
+        harnessSessionId = try values.decodeIfPresent(String.self, forKey: .harnessSessionId)
+        profile = try values.decodeIfPresent(SessionProfileRef.self, forKey: .profile)
+        acceptsTypedChat = try values.decodeIfPresent(Bool.self, forKey: .acceptsTypedChat)
+        chatMode = try values.decodeIfPresent(String.self, forKey: .chatMode)
+            .flatMap(SessionChatMode.init(rawValue:))
+        parentSessionId = try values.decodeIfPresent(String.self, forKey: .parentSessionId)
+        humanActive = try values.decodeIfPresent(Bool.self, forKey: .humanActive)
+    }
+
     /// Whether this row is a live delegated worker (M2): either delegation field is present.
     public var isDelegatedWorker: Bool { parentSessionId != nil || humanActive != nil }
+
+    /// The explicit wire chat mode when known, else the legacy fallback from harness and flag.
+    public var effectiveChatMode: SessionChatMode {
+        chatMode ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: acceptsTypedChat)
+    }
 
     /// The daemon's writer flag, with the historical harness fallback for older daemons.
     public var acceptsChat: Bool {

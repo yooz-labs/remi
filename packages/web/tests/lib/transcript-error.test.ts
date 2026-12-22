@@ -25,6 +25,7 @@ import {
 import { WebSocketClient } from '../../src/lib/websocket-client.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const DISPATCH_SOURCE = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
 const APP_TSX_SOURCE = readFileSync(join(HERE, '../../src/App.tsx'), 'utf-8');
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -183,7 +184,8 @@ describe('transcript NOT_FOUND error display (#1868)', () => {
   });
 
   test('App.tsx routes daemon errors and retry unblocking through transcript-error helpers', () => {
-    expect(APP_TSX_SOURCE).toContain('formatDaemonErrorText(message)');
-    expect(APP_TSX_SOURCE).toContain('failedTranscriptSessionId(message)');
+    expect(APP_TSX_SOURCE).toContain('useProtocolMessageHandler(');
+    expect(DISPATCH_SOURCE).toContain('formatDaemonErrorText(message)');
+    expect(DISPATCH_SOURCE).toContain('failedTranscriptSessionId(message)');
   });
 });

@@ -29,20 +29,23 @@ function source(...segments: string[]): string {
 }
 
 const cli = source('cli.ts');
+const launcher = source('cli', 'session-launcher.ts');
 const claudeSession = source('harness', 'claude-session.ts');
 
 describe('the session notifier registration', () => {
   test('exactly one place registers it, and it is the shell', () => {
     const count = (text: string) => text.split(REGISTRATION).length - 1;
-    expect(count(cli)).toBe(1);
+    expect(cli).toMatch(/\{ createNewSession \} = createSessionLauncher\(/);
+    expect(count(cli)).toBe(0);
+    expect(count(launcher)).toBe(1);
     expect(count(claudeSession)).toBe(0);
   });
 
   test('the shell registers it before it asks the harness to build the session', () => {
-    const shellStart = cli.indexOf('async function createNewSession(');
-    const shellEnd = cli.indexOf('\n}\n', shellStart);
+    const shellStart = launcher.indexOf('async function createNewSession(');
+    const shellEnd = launcher.indexOf('\n  }\n', shellStart);
     expect(shellStart).toBeGreaterThan(0);
-    const shell = cli.slice(shellStart, shellEnd);
+    const shell = launcher.slice(shellStart, shellEnd);
     const registered = shell.indexOf(REGISTRATION);
     const created = shell.indexOf('harness.createSession({');
     expect(registered).toBeGreaterThan(0);

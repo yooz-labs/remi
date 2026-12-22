@@ -23,13 +23,30 @@ describe('cli.ts actually uses the decision', () => {
   // file is defending a user-visible regression that shipped once already.
   const cli = fs.readFileSync(path.join(import.meta.dir, '..', '..', 'src', 'cli.ts'), 'utf8');
 
+  const hub = fs.readFileSync(
+    path.join(import.meta.dir, '..', '..', 'src', 'cli', 'hub-runtime.ts'),
+    'utf8',
+  );
+  const wrapper = fs.readFileSync(
+    path.join(import.meta.dir, '..', '..', 'src', 'cli', 'wrapper-runtime.ts'),
+    'utf8',
+  );
+
+  test('both launch modes use the network observer for mDNS', () => {
+    expect(cli).toMatch(/= createNetworkObservers\(/);
+    expect(cli).toMatch(/startHubOrDaemonRuntime\(\{[\s\S]*?startMdnsIfNeeded,/);
+    expect(cli).toMatch(/startWrapperRuntime\(\{[\s\S]*?startMdnsIfNeeded,/);
+    expect(hub).toMatch(/await startMdnsIfNeeded\(/);
+    expect(wrapper).toMatch(/await startMdnsIfNeeded\(/);
+  });
+
   test('the silent suppression return is gone', () => {
-    expect(cli).not.toContain('|| isLocalhostBind) return null;');
+    expect(hub).not.toContain('|| isLocalhostBind) return null;');
   });
 
   test('the suppression path logs the decision', () => {
-    expect(cli).toContain('mdnsSuppression(');
-    expect(cli).toContain('logFn(mdnsSuppressionMessage(');
+    expect(hub).toContain('mdnsSuppression(');
+    expect(hub).toContain('logFn(mdnsSuppressionMessage(');
   });
 });
 

@@ -43,6 +43,8 @@ export interface SessionHandlerDeps {
   limitWait?: SessionListDeps['limitWait'];
   /** Whether a listed session has a chat writer (#1881 P2), set on its entry. */
   acceptsTypedChat?: SessionListDeps['acceptsTypedChat'];
+  /** Explicit remote chat mode for a listed session, set on its entry. */
+  chatMode?: SessionListDeps['chatMode'];
   /** A hosted delegated worker's Board fields (M2), set on its entry. */
   subagentBoard?: SessionListDeps['subagentBoard'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
@@ -162,6 +164,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           profileOfSession: deps.profileOfSession,
           limitWait: deps.limitWait,
           acceptsTypedChat: deps.acceptsTypedChat,
+          chatMode: deps.chatMode,
           subagentBoard: deps.subagentBoard,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },

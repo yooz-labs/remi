@@ -14,7 +14,7 @@ import { resolve } from 'node:path';
 import { createImageDecoder, imageWorkerCommand } from '../../src/tunnel/image-worker-command';
 
 const entry = resolve(import.meta.dir, '../../src/entry.ts');
-const fixtures = resolve(import.meta.dir, '../../../../scripts/tunnel-decoder-proof');
+const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
 const metadata = JSON.parse(readFileSync(resolve(fixtures, 'inputs.json'), 'utf8')) as {
   images: Array<{
     filename: string;

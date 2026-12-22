@@ -194,6 +194,8 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let profileBadge: RemiSessionProfileBadge?
     /// Whether the native store can send chat for this session on its current route.
     public let acceptsTypedChat: Bool
+    /// Explicit wire chat mode when the host provided one; nil for older daemons.
+    public let chatMode: SessionChatMode?
     public let structuredChat: StructuredChatComposerState?
     public let structuredChatTransportID: UUID?
     /// The session as a delegated worker (M2): badge and Take over control; nil otherwise.
@@ -204,11 +206,12 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     /// A live session whose composer is on: the Board's composer keys and focus order.
     public var hasComposer: Bool { isLive && acceptsTypedChat }
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, structuredChat: StructuredChatComposerState? = nil, structuredChatTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, structuredChatTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
         self.subagent = subagent
         self.subagentAttention = subagentAttention
         self.acceptsTypedChat = acceptsTypedChat
+        self.chatMode = chatMode
         self.structuredChat = structuredChat
         self.structuredChatTransportID = structuredChatTransportID
         self.id = id

@@ -1,7 +1,7 @@
 # Read-only terminal screen characterization (#1595, B1 #1608)
 
 2026-10-22. Source baseline: `58024f069505ef7580147d0981b7dd78f21bfc0e`.
-The owner approved terminal-first execution of the [backend plan](../.context/issue-1595-backend-plan.md), merged through [#1607](https://github.com/yooz-labs/remi/pull/1607).
+The owner approved terminal-first execution of the [backend plan](../.context/archive/2026-q4/issue-1595-backend-plan.md), merged through [#1607](https://github.com/yooz-labs/remi/pull/1607).
 This report preserves the original 256 KiB checkpoint; the later owner-approved
 1 MiB qualification is recorded in [the bounded-model continuation](terminal-screen-bounded-model.md).
 
