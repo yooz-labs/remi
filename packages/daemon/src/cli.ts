@@ -63,6 +63,8 @@ import {
   createSessionHosts,
   createSessionLauncher,
 } from './cli/session-launcher.ts';
+import { probeDaemonSessionPort, probeWrapperSessionPort } from './cli/session-port-probes.ts';
+import { startSessionPort } from './cli/session-port-start.ts';
 import { createSessionCore, createSessionRegistries } from './cli/session-runtime.ts';
 import { getPrimarySessionId } from './cli/session-state.ts';
 import { resolveShellPath } from './cli/shell-path.ts';
@@ -1243,8 +1245,11 @@ resolveShellPath(
 );
 sweepSessionUsage(REMI_DIR, serveMode, logError);
 
+// Both modes use the same port allocation helpers with the configured hub reservation.
+const sessionPorts = { probeDaemonSessionPort, probeWrapperSessionPort, startSessionPort };
 if (cliDaemonMode) {
   await startHubOrDaemonRuntime({
+    sessionPorts,
     agyLaunchArgs,
     agyLaunchRefusal,
     authenticator,
@@ -1313,6 +1318,7 @@ if (cliDaemonMode) {
   });
 } else {
   await startWrapperRuntime({
+    sessionPorts,
     agyLaunchArgs,
     agyLaunchRefusal,
     awakeHoldEntry,

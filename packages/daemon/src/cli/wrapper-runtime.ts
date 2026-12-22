@@ -38,8 +38,8 @@ import {
 import { guardLogFiles } from './log-rotation.ts';
 import { log, logError } from './logger.ts';
 import { PtyQuiescenceGate } from './pty-quiescence-gate.ts';
-import { probeWrapperSessionPort } from './session-port-probes.ts';
-import { startSessionPort } from './session-port-start.ts';
+import type { probeWrapperSessionPort } from './session-port-probes.ts';
+import type { startSessionPort } from './session-port-start.ts';
 import { setPrimarySessionId } from './session-state.ts';
 import { StatusBar, childRows } from './status-bar.ts';
 import type { StatusWriter } from './status-writer.ts';
@@ -126,6 +126,10 @@ export function createWrapperTerminal() {
 }
 
 interface StartWrapperRuntimeDeps {
+  readonly sessionPorts: {
+    readonly probeWrapperSessionPort: typeof probeWrapperSessionPort;
+    readonly startSessionPort: typeof startSessionPort;
+  };
   readonly agyLaunchArgs: string[];
   readonly agyLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly awakeHoldEntry: (sessionId: string) => { awakeHold?: AwakeHoldObservation };
@@ -292,7 +296,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
   let wsProbeSucceeded = true;
   if (!portExplicitlySet) {
     const liveUsed = new Set(liveSessionsRegistry.listLive().map((e) => e.wsPort));
-    const probed = await probeWrapperSessionPort(
+    const probed = await deps.sessionPorts.probeWrapperSessionPort(
       deps.network.PORT,
       DEFAULT_PORT_RANGE,
       liveUsed,
@@ -332,7 +336,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
   if (wsProbeSucceeded) {
     try {
       if (!portExplicitlySet) {
-        await startSessionPort(
+        await deps.sessionPorts.startSessionPort(
           deps.network.PORT,
           DEFAULT_PORT_RANGE,
           hubBasePort,

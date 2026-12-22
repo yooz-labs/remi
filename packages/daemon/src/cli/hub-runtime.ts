@@ -123,8 +123,8 @@ import {
 } from './log-rotation.ts';
 import { log, logError } from './logger.ts';
 import { defaultMachineName, machineIdForKey } from './machine.ts';
-import { probeDaemonSessionPort } from './session-port-probes.ts';
-import { startSessionPort } from './session-port-start.ts';
+import type { probeDaemonSessionPort } from './session-port-probes.ts';
+import type { startSessionPort } from './session-port-start.ts';
 import { getPrimarySessionId, setPrimarySessionId } from './session-state.ts';
 import type { StatusBar } from './status-bar.ts';
 import type { RemiStatus } from './status-writer.ts';
@@ -1461,6 +1461,10 @@ export function createCleanupRunner(deps: CreateCleanupRunnerDeps) {
 }
 
 export interface HubRuntimeDeps {
+  readonly sessionPorts: {
+    readonly probeDaemonSessionPort: typeof probeDaemonSessionPort;
+    readonly startSessionPort: typeof startSessionPort;
+  };
   readonly agyLaunchArgs: string[];
   readonly agyLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly authenticator: Authenticator | undefined;
@@ -1630,7 +1634,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   // Phase 2: Probe for available WebSocket port, then start
   if (!portExplicitlySet) {
     const liveUsed = new Set(liveSessionsRegistry.listLive().map((e) => e.wsPort));
-    const probed = await probeDaemonSessionPort(
+    const probed = await deps.sessionPorts.probeDaemonSessionPort(
       deps.network.PORT,
       DEFAULT_PORT_RANGE,
       liveUsed,
@@ -1661,7 +1665,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
 
   try {
     if (!serveMode && !portExplicitlySet) {
-      await startSessionPort(
+      await deps.sessionPorts.startSessionPort(
         deps.network.PORT,
         DEFAULT_PORT_RANGE,
         hubBasePort,
