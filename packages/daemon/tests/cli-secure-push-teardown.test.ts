@@ -15,8 +15,14 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { stripComments } from './helpers/strip-comments.ts';
 
-const source = stripComments(readFileSync(resolve(import.meta.dir, '../src/cli.ts'), 'utf8'));
-function between(start: string, end: string, after = ''): string {
+const source = (file: string) =>
+  stripComments(readFileSync(resolve(import.meta.dir, '../src', file), 'utf8'));
+const cli = source('cli.ts');
+const sessions = source('cli/session-runtime.ts');
+const hub = source('cli/hub-runtime.ts');
+const launcher = source('cli/session-launcher.ts');
+const securePush = source('cli/secure-push-runtime.ts');
+function between(source: string, start: string, end: string, after = ''): string {
   const from = source.indexOf(start, after ? source.indexOf(after) : 0);
   expect(from, `start marker ${start}`).toBeGreaterThan(-1);
   const to = source.indexOf(end, from);
@@ -25,25 +31,42 @@ function between(start: string, end: string, after = ''): string {
 }
 const sites = {
   'a session closing': between(
+    sessions,
     'onSessionClosed: (sessionId, reason, pendingQuestionIds) => {',
     'onSessionOrphaned:',
   ),
   'the daemon cleaning up': between(
+    hub,
     'async function performCleanup(): Promise<void> {',
-    'installProcessGuards(',
+    'const PUSH_DRAIN_TIMEOUT_MS',
   ),
   'a session whose creation failed': between(
-    '  } catch (error) {',
+    launcher,
+    '    } catch (error) {',
     'throw error;',
     'async function createNewSession(',
   ),
 };
+
+test('the entry point wires the cleanup paths to the secure push runtime', () => {
+  for (const factory of [
+    'createSessionRegistries',
+    'createCleanupRunner',
+    'createSessionLauncher',
+  ]) {
+    const wiring = between(cli, `${factory}({`, '\n});');
+    expect(wiring).toContain('retireSecurePushRuntime,');
+    expect(wiring).toContain('closeSecurePushRuntime,');
+  }
+  expect(cli).toMatch(/= createSecurePushRuntime\(/);
+});
 
 describe('the secure push runtime outlives the teardown that dismisses its cards', () => {
   for (const [name, text] of Object.entries(sites)) {
     test(`${name}: retired first, finished only after the session is disposed`, () => {
       if (name === 'the daemon cleaning up') {
         const entry = between(
+          hub,
           'function cleanup(): Promise<void> {',
           'async function performCleanup(): Promise<void> {',
         );
@@ -66,7 +89,7 @@ describe('the secure push runtime outlives the teardown that dismisses its cards
 });
 
 test('the closing step dismisses the cards the disposal did not, before it waits (#1200, B3)', () => {
-  const body = between('async function closeSecurePushRuntime(', '\n}\n');
+  const body = between(securePush, 'async function closeSecurePushRuntime(', '\n  }\n');
   const dismiss = body.indexOf('dismissUndismissedQuestions(');
   const drain = body.indexOf('.drain(');
   expect(dismiss, 'it dismisses the undismissed cards').toBeGreaterThan(-1);
@@ -78,7 +101,7 @@ test('a closing session dismisses the cards it held before its secure runtime cl
   const text = sites['a session closing'];
   // The registry's pending ids are dismissed through the session's dispatcher, which sends the
   // secure dismissal too; the runtime must still be open for it, so the close comes after.
-  const pending = text.indexOf('onQuestionResolved(sessionId, questionId,');
+  const pending = text.search(/onQuestionResolved\(\s*sessionId,\s*questionId,/);
   const close = text.search(/\bcloseSecurePushRuntime\(/);
   expect(pending, 'the pending cards are dismissed').toBeGreaterThan(-1);
   expect(close).toBeGreaterThan(pending);
@@ -90,6 +113,6 @@ test('a closing session closes its secure runtime even when the disposal throws 
   // dispose leaves the runtime open (and its pushed cards undismissed) until process cleanup.
   const start = text.indexOf('} finally {');
   expect(start, 'the teardown has a finally').toBeGreaterThan(-1);
-  const block = text.slice(start, text.indexOf('\n      }', start));
+  const block = text.slice(start, text.indexOf('\n        }', start));
   expect(block).toMatch(/\bcloseSecurePushRuntime\(/);
 });
