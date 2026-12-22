@@ -18,6 +18,7 @@ function startFakeHub(opts: {
   capabilities?: readonly string[];
   profiles?: readonly ProfileStatusEntry[];
   refused?: ProfileStatusRefusal;
+  responseDelayMs?: number;
 }) {
   return Bun.serve({
     port: 0,
@@ -39,9 +40,20 @@ function startFakeHub(opts: {
             ),
           );
         } else if (msg.type === 'profile_status_request') {
-          ws.send(
-            serialize(createProfileStatusResponse(msg.id, opts.profiles ?? [], opts.refused)),
+          const reply = serialize(
+            createProfileStatusResponse(msg.id, opts.profiles ?? [], opts.refused),
           );
+          if (opts.responseDelayMs && opts.responseDelayMs > 0) {
+            setTimeout(() => {
+              try {
+                ws.send(reply);
+              } catch {
+                // Socket may already be closed by client timeout test.
+              }
+            }, opts.responseDelayMs);
+          } else {
+            ws.send(reply);
+          }
         }
       },
     },
@@ -182,5 +194,35 @@ describe('remi profile ls --host', () => {
       'work  Work (machine default) [selectable]',
       '  claude: unknown (timeout)',
     ]);
+  });
+
+  test('uses separate response deadline and diagnostic after profile_status_request is sent', async () => {
+    const slowOkHub = startFakeHub({
+      responseDelayMs: 150,
+      profiles: [
+        {
+          id: 'default',
+          label: 'Default',
+          isDefault: true,
+          selectable: true,
+          harnesses: [],
+        },
+      ],
+    });
+    servers.push(slowOkHub);
+
+    // Response takes longer than connect timeout (80ms), but succeeds within response timeout (600ms).
+    const result = await fetchRemoteProfileStatus('127.0.0.1', slowOkHub.port ?? 0, 80, 600);
+    expect(result.profiles).toHaveLength(1);
+
+    const timedOutHub = startFakeHub({ responseDelayMs: 250 });
+    servers.push(timedOutHub);
+
+    // Response exceeds response timeout (80ms) and reports a response-wait diagnostic (not connect).
+    await expect(
+      fetchRemoteProfileStatus('127.0.0.1', timedOutHub.port ?? 0, 500, 80),
+    ).rejects.toThrow(
+      `Timed out waiting for profile status from daemon at 127.0.0.1:${timedOutHub.port}`,
+    );
   });
 });

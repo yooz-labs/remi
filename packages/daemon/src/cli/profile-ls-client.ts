@@ -69,10 +69,18 @@ export function formatRemoteProfileStatus(profiles: readonly ProfileStatusEntry[
   return lines;
 }
 
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * Hub profile login checks default to 10s and may be configured up to 120s
+ * (`profile-config.ts`); allow 130s once `profile_status_request` is sent.
+ */
+const DEFAULT_RESPONSE_TIMEOUT_MS = 130_000;
+
 export async function fetchRemoteProfileStatus(
   host: string,
   port: number,
-  timeout = 10000,
+  timeout = DEFAULT_CONNECT_TIMEOUT_MS,
+  responseTimeout = DEFAULT_RESPONSE_TIMEOUT_MS,
 ): Promise<RemoteProfileStatusResult> {
   return new Promise<RemoteProfileStatusResult>((resolve, reject) => {
     let settled = false;
@@ -89,7 +97,7 @@ export async function fetchRemoteProfileStatus(
       return;
     }
 
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> = setTimeout(() => {
       ws.close();
       if (!settled) {
         settled = true;
@@ -120,6 +128,16 @@ export async function fetchRemoteProfileStatus(
         }
         const request = createProfileStatusRequest();
         pendingRequestId = request.id;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          ws.close();
+          if (!settled) {
+            settled = true;
+            reject(
+              new Error(`Timed out waiting for profile status from daemon at ${host}:${port}`),
+            );
+          }
+        }, responseTimeout);
         ws.send(serialize(request));
       } else if (msg.type === 'profile_status_response') {
         if (pendingRequestId && msg.requestId !== pendingRequestId) return;
