@@ -32,6 +32,7 @@ import {
   setPtyStdoutFd,
   setWrapperDetached,
 } from '../../src/cli/wrapper-state.ts';
+import { ClaudeLaunchRefusal } from '../../src/harness/claude-args.ts';
 import type { ClaudeLaunchDeps } from '../../src/harness/claude-session.ts';
 import type { AnswerCommit } from '../../src/harness/decision.ts';
 import { ClaudeHarness } from '../../src/harness/index.ts';
@@ -209,7 +210,12 @@ describe('ClaudeHarness.createSession', () => {
 
   async function launch(
     harness: ClaudeHarness,
-    opts: { passThrough?: boolean; reservedRows?: number; register?: boolean } = {},
+    opts: {
+      passThrough?: boolean;
+      reservedRows?: number;
+      register?: boolean;
+      extraArgs?: string[];
+    } = {},
   ) {
     const sessionId: UUID = generateId();
     const { messageApi, sendAndRecord } = createMessageApiForSession(
@@ -227,7 +233,7 @@ describe('ClaudeHarness.createSession', () => {
     const session = await harness.createSession({
       sessionId,
       workingDirectory: tmpDir,
-      extraArgs: [],
+      extraArgs: opts.extraArgs ?? [],
       passThrough: opts.passThrough ?? false,
       reservedRows: opts.reservedRows ?? 0,
       messageApi,
@@ -242,6 +248,19 @@ describe('ClaudeHarness.createSession', () => {
     }
     return { session, sessionId, messageApi };
   }
+
+  test.each(['-p', '--worktree'])(
+    'refuses %s before persisting a session binding',
+    async (flag) => {
+      const refused = launch(newHarness(), { extraArgs: [flag] });
+      await expect(refused).rejects.toBeInstanceOf(ClaudeLaunchRefusal);
+      await expect(refused).rejects.toMatchObject({
+        exitCode: 2,
+        message: expect.stringContaining(flag),
+      });
+      expect(sessionStore.list()).toEqual([]);
+    },
+  );
 
   function claudeSessionIdOf(sessionId: UUID): string {
     const id = bindingStore.get(sessionId)?.claudeSessionId;
@@ -1738,7 +1757,7 @@ describe('what cli.ts hands the harness (#1164)', () => {
     for (const field of [
       'sessionId,',
       'workingDirectory,',
-      'extraArgs: binding.args,',
+      'extraArgs: [...binding.args, ...promptArgs],',
       'passThrough,',
       'reservedRows,',
     ])

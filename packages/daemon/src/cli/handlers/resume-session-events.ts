@@ -58,7 +58,6 @@ import type { ProfileSidecar } from '../../profiles/session-owner.ts';
 import { AmbiguousSessionIdentityError, isClaudeRecord } from '../../session/index.ts';
 import type { SessionBindingStore, SessionRegistry, SessionStore } from '../../session/index.ts';
 import type { StoredSession } from '../../session/session-store.ts';
-import type { TranscriptDiscovery } from '../../transcript/index.ts';
 import { DAEMON_CAPABILITIES } from '../capabilities.ts';
 import type { CurrentOwnedSession } from '../current-session.ts';
 import { log, logError } from '../logger.ts';
@@ -171,7 +170,11 @@ export interface ResumeSessionHandlerDeps {
   /** Binding-only reverse lookup (resolve by claude session id) — routed through
    *  the accessor so it cannot diverge from the other resume resolver. */
   bindingStore: SessionBindingStore;
-  transcriptDiscovery: TranscriptDiscovery;
+  transcriptDiscovery: {
+    findTranscriptBySessionId(sessionId: string): string | null;
+    profileOfTranscript(sessionId: string): string | undefined;
+    readTranscriptCwd(filePath: string): string | null;
+  };
   /** The clock for the "just resumed" window; a test gives its own. */
   now?: () => number;
   /** Builds the launch arguments that resume a stored session (`resumeArgs`). */

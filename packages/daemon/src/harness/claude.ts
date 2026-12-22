@@ -10,9 +10,11 @@ import type { UUID } from '@remi/shared';
 
 import type { HookInput } from '../hooks/index.ts';
 import type { TranscriptDiscovery } from '../transcript/index.ts';
+import { validateClaudeLocalArgs } from './claude-args.ts';
+import { createClaudeTranscriptChat } from './claude-chat.ts';
 import { type ClaudeLaunchDeps, createClaudeSession } from './claude-session.ts';
 import { claudeTranscriptPath } from './claude-transcript-path.ts';
-import type { Harness, HarnessLaunchContext, HarnessSession } from './types.ts';
+import type { Harness, HarnessChat, HarnessLaunchContext, HarnessSession } from './types.ts';
 
 export class ClaudeHarness implements Harness {
   readonly gracefulExitInput = '/exit';
@@ -46,6 +48,16 @@ export class ClaudeHarness implements Harness {
 
   transcriptPath(projectPath: string, harnessSessionId: string): string {
     return claudeTranscriptPath(this.transcriptDiscovery, projectPath, harnessSessionId);
+  }
+
+  openTranscriptChat(sessionId: UUID, filePath: string): HarnessChat {
+    return createClaudeTranscriptChat(sessionId, filePath);
+  }
+
+  preflight(userArgs: readonly string[]) {
+    const checked = validateClaudeLocalArgs(userArgs);
+    if (checked.ok) return checked;
+    return { ok: false, message: checked.error, exitCode: 2 } as const;
   }
 
   async createSession(ctx: HarnessLaunchContext): Promise<HarnessSession> {
