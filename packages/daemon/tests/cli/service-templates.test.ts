@@ -6,6 +6,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  buildHeadlessSystemdUnit,
   buildLaunchAgentPlist,
   buildSystemdUnit,
   launchAgentPath,
@@ -66,4 +67,21 @@ describe('launchAgentPath / systemdUnitPath (#788)', () => {
   test('systemdUnitPath matches the unit --install writes', () => {
     expect(systemdUnitPath(home)).toBe(`${home}/.config/systemd/user/remi.service`);
   });
+});
+
+test('headless system service requires a dedicated user and restricts writes', () => {
+  const unit = buildHeadlessSystemdUnit({ binaryPath: '/opt/remi/bin/remi' });
+  for (const line of [
+    'ExecStart=/opt/remi/bin/remi serve --headless',
+    'User=remi',
+    'Group=remi',
+    'NoNewPrivileges=yes',
+    'PrivateTmp=yes',
+    'ProtectSystem=strict',
+    'ReadWritePaths=/var/lib/remi',
+    'Restart=on-failure',
+  ]) {
+    expect(unit.split('\n')).toContain(line);
+  }
+  expect(() => buildHeadlessSystemdUnit({ binaryPath: '/opt/remi/%n' })).toThrow();
 });

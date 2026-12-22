@@ -1,0 +1,23 @@
+[Unit]
+Description=Remi headless hub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=remi
+Group=remi
+WorkingDirectory=/var/lib/remi
+Environment=HOME=/var/lib/remi
+Environment=REMI_HOME=/var/lib/remi/.remi
+ExecStart=/usr/local/bin/remi serve --headless
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/remi
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

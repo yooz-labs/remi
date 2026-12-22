@@ -85,3 +85,37 @@ RestartSec=5
 [Install]
 WantedBy=default.target`;
 }
+
+/** System service for a dedicated Linux hub account. Keep the deploy asset in sync. */
+export function buildHeadlessSystemdUnit({
+  binaryPath = '/usr/local/bin/remi',
+}: { readonly binaryPath?: string } = {}): string {
+  // ExecStart interprets systemd specifiers and quoting even without a shell.
+  if (!/^\/[a-zA-Z0-9_./-]+$/.test(binaryPath)) {
+    throw new Error('Expected an absolute, unquoted remi binary path.');
+  }
+  return `[Unit]
+Description=Remi headless hub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=remi
+Group=remi
+WorkingDirectory=/var/lib/remi
+Environment=HOME=/var/lib/remi
+Environment=REMI_HOME=/var/lib/remi/.remi
+ExecStart=${binaryPath} serve --headless
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/remi
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+`;
+}

@@ -141,6 +141,7 @@ interface ReadNetworkConfigDeps {
   readonly cliAuth: boolean | undefined;
   readonly cliDaemonMode: boolean;
   readonly cliPort: number | undefined;
+  readonly headless: boolean;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly loadedConfig: LoadedConfig;
   readonly remiConfig: RemiConfig;
@@ -153,6 +154,7 @@ export async function readNetworkConfig(deps: ReadNetworkConfigDeps) {
     cliAuth,
     cliDaemonMode,
     cliPort,
+    headless,
     liveSessionsRegistry,
     loadedConfig,
     remiConfig,
@@ -176,6 +178,18 @@ export async function readNetworkConfig(deps: ReadNetworkConfigDeps) {
     );
   }
 
+  // Refuse before even probing a port. Use the same loopback classification as
+  // identity startup and mDNS so the headless refusal cannot diverge from them.
+  const isLocalhostBind =
+    bindHost === 'localhost' || bindHost === '127.0.0.1' || bindHost === '::1';
+  const authEnabled = cliAuth ?? remiConfig.auth.enabled !== false;
+  if (headless && !authEnabled && !isLocalhostBind) {
+    console.error(
+      'Headless non-loopback hubs require Ed25519 authentication. Remove --no-auth and set auth.enabled = "auto" if disabled in config.',
+    );
+    process.exit(2);
+  }
+
   let daemonTls: ReturnType<typeof loadDaemonTls>;
   try {
     daemonTls = loadDaemonTls(remiConfig.daemon.tls, CONFIG_PATH);
@@ -183,8 +197,6 @@ export async function readNetworkConfig(deps: ReadNetworkConfigDeps) {
     console.error('TLS_CONFIG_INVALID: cannot load configured TLS files.');
     process.exit(1);
   }
-  const configAuth = remiConfig.auth.enabled;
-  const authEnabled = cliAuth ?? configAuth !== false;
   const publicWsScheme: 'ws' | 'wss' = daemonTls ? 'wss' : 'ws';
   // Startup-only pane gates (#1641, #1313): SIGUSR1 config reload never toggles them mid-run.
   const terminalViewEnabled = remiConfig.daemon.panes?.terminal_view === true;
@@ -273,6 +285,7 @@ export async function readNetworkConfig(deps: ReadNetworkConfigDeps) {
       PORT = value;
     },
     authEnabled,
+    isLocalhostBind,
     nativeImagesEnabled,
     daemonTls,
     terminalViewEnabled,
@@ -604,6 +617,7 @@ interface InitializeNetworkIdentityDeps {
   readonly bindHost: string;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessRegistry: HarnessRegistry;
+  readonly isLocalhostBind: boolean;
   readonly pushLeaseMs: number;
   readonly REMI_DIR: string;
   readonly REMI_VERSION: string;
@@ -616,6 +630,7 @@ export async function initializeNetworkIdentity(deps: InitializeNetworkIdentityD
     bindHost,
     daemonTls,
     harnessRegistry,
+    isLocalhostBind,
     pushLeaseMs,
     REMI_DIR,
     REMI_VERSION,
@@ -656,12 +671,6 @@ export async function initializeNetworkIdentity(deps: InitializeNetworkIdentityD
     console.error('TLS_LOCAL_CONTROL_UNAVAILABLE: cannot initialize local control.');
     process.exit(1);
   }
-  const isLocalhostBind =
-    bindHost === 'localhost' || bindHost === '127.0.0.1' || bindHost === '::1';
-
-  // Determine whether auth should be enabled
-  // #873: CLI flag > config file > default (on for every bind).
-
   let authenticator: Authenticator | undefined;
   /** Stable machine identity for the hub-owned v2 room. */
   let relayIdentity: UnlockedIdentity | undefined;
@@ -801,7 +810,6 @@ export async function initializeNetworkIdentity(deps: InitializeNetworkIdentityD
   }
   return {
     machineDescriptor,
-    isLocalhostBind,
     serverFingerprint,
     localCapabilityToken,
     relayTrust,
@@ -1842,17 +1850,32 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       }
     }
 
-    console.log('');
-    console.log('Remi hub ready!');
-    console.log(`  WebSocket: ${publicWsScheme}://${bindHost}:${deps.network.PORT}/ws`);
-    console.log(`  Port: ${deps.network.PORT} (use --port to change)`);
-    console.log('  Sessions: create from the app or `remi new`');
-    if (deps.networkObservers.mdnsPublisher?.isRunning) {
-      console.log('  mDNS: Advertising on local network');
+    if (parsedArgs.headless) {
+      const host = bindHost.includes(':') ? `[${bindHost}]` : bindHost;
+      const address = `${publicWsScheme}://${host}:${deps.network.PORT}/ws`;
+      const relay = deps.hubRelay ? 'enabled' : 'off';
+      const auth = authenticator
+        ? `machine fingerprint ${authenticator.serverFingerprint}`
+        : 'authentication off';
+      console.log(`Remi headless hub ready at ${address} (relay ${relay}, ${auth}).`);
+      if (authenticator) {
+        console.log(
+          "Approve a device with remi authorize <fingerprint> --label '<name>' (see docs/PROVISIONING.md).",
+        );
+      }
+    } else {
+      console.log('');
+      console.log('Remi hub ready!');
+      console.log(`  WebSocket: ${publicWsScheme}://${bindHost}:${deps.network.PORT}/ws`);
+      console.log(`  Port: ${deps.network.PORT} (use --port to change)`);
+      console.log('  Sessions: create from the app or `remi new`');
+      if (deps.networkObservers.mdnsPublisher?.isRunning) {
+        console.log('  mDNS: Advertising on local network');
+      }
+      console.log('');
+      console.log('Press Ctrl+C to stop');
+      console.log('');
     }
-    console.log('');
-    console.log('Press Ctrl+C to stop');
-    console.log('');
   } else {
     // Create the daemon's single session (one session per daemon).
     // NOTE: when --dir/--recent was passed, we already `process.chdir()`'d to

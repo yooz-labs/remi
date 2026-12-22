@@ -1135,3 +1135,35 @@ describe('--internal-delegation (M1)', () => {
     expect(r.explicitArgs).toEqual(['--internal-delegation']);
   });
 });
+
+describe('--headless', () => {
+  test('opts into foreground serve without consuming harness passthrough', () => {
+    expect(parseArgs(['serve', '--headless'])).toMatchObject({
+      subcommand: 'serve',
+      headless: true,
+      error: undefined,
+    });
+    expect(parseArgs(['serve']).headless).toBe(false);
+    expect(parseArgs(['codex', '--', '--headless'])).toMatchObject({
+      headless: false,
+      explicitArgs: ['--headless'],
+      error: undefined,
+    });
+  });
+
+  test.each([[[]], [['start']], [['codex']], [['profile', 'ls']], [['--daemon']]])(
+    'rejects headless outside serve (%j)',
+    (args) => {
+      expect(parseArgs([...args, '--headless']).error).toBe(
+        'Error: --headless is only valid with remi serve.',
+      );
+    },
+  );
+
+  test.each(['--daemon', '--install', '--uninstall', '--sessions', '--resume'])(
+    'refuses conflicting mode %s',
+    (flag) => {
+      expect(parseArgs(['serve', '--headless', flag]).error).toContain('another launch mode');
+    },
+  );
+});
