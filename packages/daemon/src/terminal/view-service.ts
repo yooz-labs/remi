@@ -157,8 +157,8 @@ export class TerminalViewService {
       !runtime ||
       !context ||
       !binding?.harnessSessionId ||
-      // `agy` is admitted for its PTY launch only: a headless `agy` (ACP) session has no
-      // terminal and already returned null at the A3a check above.
+      // Only PTY-backed harnesses with a live terminal reach here; any session without a
+      // terminal already returned null at the A3a check above.
       (binding.harness !== 'claude' && binding.harness !== 'codex' && binding.harness !== 'agy')
     )
       return null;

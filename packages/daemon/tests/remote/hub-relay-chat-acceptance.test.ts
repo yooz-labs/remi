@@ -13,7 +13,7 @@ import {
 } from '@remi/shared';
 import { DAEMON_CAPABILITIES, HUB_CAPABILITIES } from '../../src/cli/capabilities.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
-import { ChildProxy, childHello, relayChatView } from '../../src/remote/child-proxy.ts';
+import { ChildProxy, childHello } from '../../src/remote/child-proxy.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { relayBrowserFixture } from '../helpers/browser-link-service-fixture.ts';
 import { relayChatAcceptanceFixture } from '../helpers/relay-chat-acceptance-fixture.ts';
@@ -210,7 +210,7 @@ test('the hub bounds the client capabilities it forwards to a child (#1818)', as
   }
 });
 
-test('an agy ACP session offers its composer to a direct client and never over the relay (CP-FINAL seam finding 2)', async () => {
+test('Relay forwards a read-only agy control child row and hello_ack unchanged', async () => {
   const deviceKey = await relayV2.generateIdentity();
   const f = await relayChatAcceptanceFixture(
     [Buffer.from(deviceKey.signer.publicKey).toString('base64')],
@@ -220,13 +220,12 @@ test('an agy ACP session offers its composer to a direct client and never over t
   try {
     const { agy } = f;
     if (!agy) throw new Error('agy control missing');
-    // The session's own daemon says it has a chat writer, as an ACP session's daemon does.
     const direct = await f.childHello(agy);
     expect(direct).toMatchObject({
       sessionId: agy.sessionId,
       harness: 'agy',
-      acceptsTypedChat: true,
-      chatMode: 'acp_prompt',
+      acceptsTypedChat: false,
+      chatMode: 'read_only',
     });
 
     const peer = await f.connect(deviceKey.signer, true);
@@ -241,7 +240,7 @@ test('an agy ACP session offers its composer to a direct client and never over t
       harness: 'agy',
       source: 'daemon',
       acceptsTypedChat: false,
-      chatMode: 'acp_prompt',
+      chatMode: 'read_only',
     });
     // The Claude child's row is not touched.
     expect(list.sessions.find((row) => row.sessionId === f.capable.sessionId)).toMatchObject({
@@ -260,40 +259,9 @@ test('an agy ACP session offers its composer to a direct client and never over t
     expect(relayed).toMatchObject({
       harness: 'agy',
       acceptsTypedChat: false,
-      chatMode: 'acp_prompt',
+      chatMode: 'read_only',
     });
   } finally {
     await f.close();
   }
 }, 60000);
-
-test('relayChatView masks acceptsTypedChat for agy ACP while preserving chatMode acp_prompt', () => {
-  const acp: {
-    harness: string;
-    acceptsTypedChat?: boolean;
-    chatMode?: 'pty_guarded' | 'structured' | 'acp_prompt' | 'read_only';
-  } = {
-    harness: 'agy',
-    acceptsTypedChat: true,
-    chatMode: 'acp_prompt',
-  };
-  expect(relayChatView(acp)).toEqual({
-    harness: 'agy',
-    acceptsTypedChat: false,
-    chatMode: 'acp_prompt',
-  });
-  const legacyAcp: { harness: string; acceptsTypedChat?: boolean } = {
-    harness: 'agy',
-    acceptsTypedChat: true,
-  };
-  expect(relayChatView(legacyAcp)).toEqual({
-    harness: 'agy',
-    acceptsTypedChat: false,
-  });
-  const pty = { harness: 'agy', acceptsTypedChat: false, chatMode: 'read_only' as const };
-  const claude = { harness: 'claude', acceptsTypedChat: true, chatMode: 'pty_guarded' as const };
-  const codex = { harness: 'codex', acceptsTypedChat: true, chatMode: 'structured' as const };
-  const legacy = { harness: undefined, acceptsTypedChat: true };
-  const unknown = { harness: 'agy' };
-  for (const row of [pty, claude, codex, legacy, unknown]) expect(relayChatView(row)).toBe(row);
-});

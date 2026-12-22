@@ -20,14 +20,9 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ChatSubmitOutcome, ProtocolMessage } from '@remi/shared';
-import type {
-  DecisionChannel,
-  HarnessPromptWriter,
-  HarnessStructuredChat,
-} from '../harness/types.ts';
+import type { DecisionChannel, HarnessStructuredChat } from '../harness/types.ts';
 import type { PTYSession } from '../pty/index.ts';
 import {
-  type AgySources,
   CODEX_MANAGED_PATHS,
   type ChildLaunchResolution,
   type RemiHooks,
@@ -131,8 +126,6 @@ export function workerLaunchRefusal(
     readonly remiStatusLine?: string | undefined;
     readonly claudeManagedPaths?: readonly string[];
     readonly codexManagedPaths?: readonly string[];
-    /** A3b: the host's agy ACP qualification, read now (an agy worker only). */
-    readonly agy?: (() => AgySources) | undefined;
   },
 ): string | null {
   if (launch.role !== 'child') return null;
@@ -154,8 +147,6 @@ export function workerLaunchRefusal(
         options.codexManagedPaths ?? CODEX_MANAGED_PATHS,
       ),
     });
-  } else if (harness === 'agy' && options.agy !== undefined) {
-    resolved = resolveChildLaunch('agy', { agy: options.agy() });
   } else {
     return `the ${harness} harness cannot be a delegated worker`;
   }
@@ -871,88 +862,6 @@ export class CodexInboxWriter implements InboxWriter {
       default:
         return { kind: 'refused', code: 'unavailable' };
     }
-  }
-}
-
-export interface AcpWriterDeps {
-  /** The session's one idle-gated ACP prompt writer (`HarnessSession.promptWriter`). */
-  readonly writer: () => HarnessPromptWriter | undefined;
-  readonly running: () => boolean;
-  /** The session's durable agy binding (its ACP session id), read fresh; undefined when none. */
-  readonly binding: () => string | undefined;
-}
-
-/**
- * A3b, agy ACP: a parent's message is a `session/prompt` through the session's one writer, the
- * same writer human chat and card answers use, so its synchronous reservation decides between
- * them. Busy (a prompt outstanding), a held permission or a pending question refuse before any
- * frame; the inbox's guard runs inside the writer's synchronous check-and-write. The outcome is
- * agy's own settlement of that exact prompt: `accepted` with its stop reason, or `uncertain`
- * (lost, or agy answered with an error after which part of the turn may have run; either fences
- * the writer), never retried. The writer's bound ACP session must be the durable binding, both
- * for the incarnation and at the effect boundary.
- */
-export class AcpInboxWriter implements InboxWriter {
-  /** A parent's message never waits behind a running turn; it is refused at admission. */
-  readonly immediateAdmission = true;
-
-  constructor(private readonly deps: AcpWriterDeps) {}
-
-  incarnation(): string | null {
-    if (!this.deps.running()) return null;
-    const writer = this.deps.writer();
-    const key = writer?.incarnation() ?? null;
-    if (key === null || writer === undefined || !this.boundToBinding(writer)) return null;
-    return `agy-acp:${key}`;
-  }
-
-  /** Does the writer send to the session's durable binding (never to another ACP session)? */
-  private boundToBinding(writer: HarnessPromptWriter): boolean {
-    let binding: string | undefined;
-    try {
-      binding = this.deps.binding();
-    } catch {
-      return false;
-    }
-    const bound = writer.boundSessionId();
-    return bound !== null && binding !== undefined && bound === binding;
-  }
-
-  readiness(): InboxReadiness {
-    if (this.incarnation() === null) return 'unavailable';
-    return this.deps.writer()?.readiness() ?? 'unavailable';
-  }
-
-  async write(
-    text: string,
-    guard: () => InboxRefusalCode | null,
-    claim: () => void,
-  ): Promise<WriterOutcome> {
-    const writer = this.deps.writer();
-    if (!writer) return { kind: 'refused', code: 'unavailable' };
-    let refusal: InboxRefusalCode | null = null;
-    const start = writer.send(text, 'agent', () => {
-      refusal = guard();
-      if (refusal === null && !this.boundToBinding(writer)) refusal = 'unavailable';
-      if (refusal !== null) return false;
-      claim();
-      return true;
-    });
-    if (start.kind === 'refused') {
-      if (refusal !== null) return { kind: 'refused', code: refusal };
-      switch (start.code) {
-        case 'busy':
-          return { kind: 'refused', code: 'busy' };
-        case 'prompt_up':
-          return { kind: 'refused', code: 'prompt_up' };
-        default:
-          return { kind: 'refused', code: 'unavailable' };
-      }
-    }
-    const outcome = await start.settled;
-    return outcome.kind === 'accepted'
-      ? { kind: 'accepted', method: 'session/prompt' }
-      : { kind: 'uncertain' };
   }
 }
 

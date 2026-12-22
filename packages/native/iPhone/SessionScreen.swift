@@ -514,12 +514,7 @@ struct SessionScreen: View {
 
     /// Why Terminal is not offered for this session, nil when it is.
     private var terminalUnavailableReason: String? {
-        panes.availability.terminalUnavailableReason(
-            isLiveSession: session.isLive,
-            harness: session.harness,
-            acceptsTypedChat: session.acceptsTypedChat,
-            chatMode: session.chatMode
-        )
+        panes.availability.terminalUnavailableReason(isLiveSession: session.isLive)
     }
 
     /// The menu has something to hold: a pane switch, Exit, or Terminal's reason.

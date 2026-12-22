@@ -39,9 +39,9 @@ export const TERMINAL_VIEW_REFUSAL_CODES = [
 ] as const;
 export type TerminalViewRefusalCode = (typeof TERMINAL_VIEW_REFUSAL_CODES)[number];
 /**
- * The harnesses whose launch runs in a real PTY the view can capture. `agy` is listed for its
- * PTY launch; a headless `agy` (ACP) session has no terminal and the daemon refuses it before
- * the binding is compared (`TerminalViewService.actor`, A3a).
+ * The harnesses whose launch runs in a real PTY the view can capture. A session without a
+ * terminal is refused by the daemon before the binding is compared (`TerminalViewService.actor`,
+ * A3a).
  */
 export const TERMINAL_VIEW_HARNESSES = ['claude', 'codex', 'agy'] as const;
 export type TerminalViewHarness = (typeof TERMINAL_VIEW_HARNESSES)[number];

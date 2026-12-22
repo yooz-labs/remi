@@ -85,6 +85,10 @@ const DENIED_FLAG_REASONS: ReadonlyArray<{
     reason:
       'Antigravity refuses hooks in --settings; remi manages <cwd>/.agents/hooks.json directly',
   },
+  {
+    flags: ['--backend'],
+    reason: 'the Antigravity ACP backend was retired; remi agy runs in interactive PTY mode only',
+  },
 ];
 
 function refuse(error: string): AgyArgsResult {

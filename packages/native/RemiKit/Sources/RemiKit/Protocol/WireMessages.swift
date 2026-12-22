@@ -28,8 +28,8 @@ public struct UserInputResultMessage: Decodable, Sendable, Equatable {
     public let messageId: String
     public let outcome: String
 
-    /// The only outcome this app reads. An `agy` ACP session also sends `uncertain`
-    /// (PR #1927), which `RemiConnection` reports as unsupported, never as acceptance.
+    /// The only outcome this app reads. Any other outcome value is reported by
+    /// `RemiConnection` as unsupported, never as acceptance.
     static let accepted = "accepted"
 }
 

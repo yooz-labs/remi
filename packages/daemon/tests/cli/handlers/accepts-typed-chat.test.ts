@@ -27,7 +27,7 @@ import {
   setPrimarySessionId,
 } from '../../../src/cli/session-state.ts';
 import { ClaudeHarness } from '../../../src/harness/index.ts';
-import type { HarnessPromptWriter, HarnessStructuredChat } from '../../../src/harness/types.ts';
+import type { HarnessStructuredChat } from '../../../src/harness/types.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
@@ -37,13 +37,9 @@ import { emptySidecar, noProfiles, noRecord } from '../../helpers/no-profiles-po
 
 /** Present means "a structured writer exists"; only its presence is read here. */
 const STRUCTURED = {} as HarnessStructuredChat;
-const ACP_WRITER = { retired: () => false } as HarnessPromptWriter;
-const RETIRED_ACP_WRITER = { retired: () => true } as HarnessPromptWriter;
 
-/** The four shapes the harnesses build today (agy-session.ts, acp-session.ts, codex-session.ts, claude-session.ts). */
+/** The three shapes the harnesses build today (agy-session.ts, codex-session.ts, claude-session.ts). */
 const AGY_PTY = { acceptsTypedChat: false } as const;
-const AGY_ACP = { acceptsTypedChat: true, promptWriter: ACP_WRITER } as const;
-const AGY_ACP_RETIRED = { acceptsTypedChat: false, promptWriter: RETIRED_ACP_WRITER } as const;
 const CODEX = { acceptsTypedChat: false, structuredChat: STRUCTURED } as const;
 const CLAUDE = {} as const;
 
@@ -69,17 +65,12 @@ describe('sessionHasChatWriter (#1881 P2)', () => {
 });
 
 describe('sessionChatMode', () => {
-  test('maps all four harness shapes truthfully', () => {
+  test('maps all three harness shapes truthfully', () => {
     expect(sessionChatMode(CLAUDE)).toBe('pty_guarded');
     expect(sessionChatMode({ acceptsTypedChat: true })).toBe('pty_guarded');
     expect(sessionChatMode(CODEX)).toBe('structured');
-    expect(sessionChatMode(AGY_ACP)).toBe('acp_prompt');
     expect(sessionChatMode(AGY_PTY)).toBe('read_only');
     expect(sessionChatMode(undefined)).toBeUndefined();
-  });
-
-  test('a retired ACP session still reports chatMode acp_prompt so headless identity is preserved', () => {
-    expect(sessionChatMode(AGY_ACP_RETIRED)).toBe('acp_prompt');
   });
 });
 
@@ -154,10 +145,9 @@ describe('acceptsTypedChat on the wire', () => {
       expect(listed(getter(CODEX))[0]?.acceptsTypedChat).toBe(true);
     });
 
-    test('all four chatMode values are emitted on session list entries', () => {
+    test('all three chatMode values are emitted on session list entries', () => {
       expect(listed(getter(CLAUDE), modeGetter(CLAUDE))[0]?.chatMode).toBe('pty_guarded');
       expect(listed(getter(CODEX), modeGetter(CODEX))[0]?.chatMode).toBe('structured');
-      expect(listed(getter(AGY_ACP), modeGetter(AGY_ACP))[0]?.chatMode).toBe('acp_prompt');
       expect(listed(getter(AGY_PTY), modeGetter(AGY_PTY))[0]?.chatMode).toBe('read_only');
       expect(listed()[0]).not.toHaveProperty('chatMode');
     });
@@ -271,12 +261,11 @@ describe('acceptsTypedChat on the wire', () => {
       expect(refreshed.chatMode).toBe('read_only');
     });
 
-    test('hello_ack emits all four chatMode values and omits chatMode on session-less acks', async () => {
+    test('hello_ack emits all three chatMode values and omits chatMode on session-less acks', async () => {
       setPrimarySessionId(sessionId);
       for (const [shape, expected] of [
         [CLAUDE, 'pty_guarded'],
         [CODEX, 'structured'],
-        [AGY_ACP, 'acp_prompt'],
         [AGY_PTY, 'read_only'],
       ] as const) {
         sent = [];

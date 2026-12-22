@@ -1,16 +1,12 @@
 /**
- * Unified composer readiness projection across all four `SessionChatMode` values
- * (`pty_guarded`, `structured`, `acp_prompt`, `read_only`) on Direct, Relay, and offline routes,
+ * Unified composer readiness projection across all three `SessionChatMode` values
+ * (`pty_guarded`, `structured`, `read_only`) on Direct, Relay, and offline routes,
  * plus legacy omission and unknown future wire values.
  */
 
 import { describe, expect, test } from 'bun:test';
 import type { HarnessId, SessionChatMode } from '@remi/shared';
 import {
-  AGY_ACP_CHAT_UNAVAILABLE,
-  AGY_ACP_DIRECT_AUTH_REQUIRED,
-  AGY_ACP_RELAY_CHAT_UNAVAILABLE,
-  AGY_RELAY_CHAT_UNAVAILABLE,
   type ComposerConnection,
   type ComposerSession,
   projectComposerReadiness,
@@ -58,19 +54,19 @@ describe('resolveSessionChatMode', () => {
         connectionId: CID,
         harness: 'agy',
         acceptsTypedChat: false,
-        chatMode: 'acp_prompt',
+        chatMode: 'read_only',
       }),
     ).toEqual({
-      chatMode: 'acp_prompt',
+      chatMode: 'read_only',
       explicit: true,
     });
     expect(
       resolveSessionChatMode(
-        { id: SID, connectionId: CID, harness: 'agy', acceptsTypedChat: false },
-        makeConnection({ mode: 'direct', sessionId: SID, chatMode: 'acp_prompt' }),
+        { id: SID, connectionId: CID, harness: 'codex', acceptsTypedChat: true },
+        makeConnection({ mode: 'direct', sessionId: SID, chatMode: 'structured' }),
       ),
     ).toEqual({
-      chatMode: 'acp_prompt',
+      chatMode: 'structured',
       explicit: true,
     });
     // Mismatched sessionId on connection must NEVER bleed Claude's pty_guarded onto a read-only Agy row.
@@ -98,7 +94,7 @@ describe('resolveSessionChatMode', () => {
         chatMode: 'future_mode' as SessionChatMode,
       }),
     ).toEqual({
-      chatMode: 'acp_prompt',
+      chatMode: 'read_only',
       explicit: false,
     });
     expect(
@@ -215,89 +211,64 @@ describe('projectComposerReadiness', () => {
     });
   });
 
-  test('acp_prompt (Agy ACP): ready only on signed Direct with acceptsTypedChat !== false', () => {
-    const acp = makeSession({
-      harness: 'agy',
-      chatMode: 'acp_prompt',
-      acceptsTypedChat: true,
-    });
-    expect(projectComposerReadiness(acp, makeConnection({ harness: 'agy' }))).toEqual({
-      status: 'ready',
-      chatMode: 'acp_prompt',
-      routeMode: 'direct',
-    });
-    // Unsigned Direct is refused without falsely pointing to a terminal.
-    const unsigned = projectComposerReadiness(acp, makeConnection({ harness: 'agy', signedDirect: false }));
-    expect(unsigned).toMatchObject({
-      status: 'unavailable',
-      chatMode: 'acp_prompt',
-      routeMode: 'direct',
-      reason: 'direct_unsigned',
-      message: AGY_ACP_DIRECT_AUTH_REQUIRED,
-    });
-    expect(unsigned.status !== 'ready' && unsigned.message).not.toContain('reply in the terminal');
-
-    // Relay with relayChatView masking acceptsTypedChat: false while preserving chatMode: 'acp_prompt'.
-    // Explicit headless ACP must NOT tell the user to reply in a terminal.
-    const relayAcp = makeSession({
-      harness: 'agy',
-      chatMode: 'acp_prompt',
-      acceptsTypedChat: false,
-    });
-    const relayAcpReadiness = projectComposerReadiness(relayAcp, makeConnection({ mode: 'relay' }));
-    expect(relayAcpReadiness).toEqual({
-      status: 'unavailable',
-      chatMode: 'acp_prompt',
-      routeMode: 'relay',
-      reason: 'relay_not_supported',
-      message: AGY_ACP_RELAY_CHAT_UNAVAILABLE,
-    });
-    expect(relayAcpReadiness.status !== 'ready' && relayAcpReadiness.message).not.toContain('terminal');
-
-    // Direct fenced/auth-off ACP: chatMode is still acp_prompt while acceptsTypedChat is false.
-    const closedDirect = projectComposerReadiness(relayAcp, makeConnection({ harness: 'agy' }));
-    expect(closedDirect).toEqual({
-      status: 'unavailable',
-      chatMode: 'acp_prompt',
-      routeMode: 'direct',
-      reason: 'acp_closed',
-      message: AGY_ACP_CHAT_UNAVAILABLE,
-    });
-    expect(closedDirect.status !== 'ready' && closedDirect.message).not.toContain('reply in the terminal');
-  });
-
-  test('read_only (Agy PTY): distinguishes explicit read_only on Relay from legacy masked Relay', () => {
-    // Modern daemon emits chatMode: 'read_only' for agy PTY, so even over Relay it is known PTY.
-    const modernPty = makeSession({
+  test('read_only (Agy PTY): always read-only with terminal copy on Direct and Relay', () => {
+    const agyReadOnly = makeSession({
       harness: 'agy',
       chatMode: 'read_only',
       acceptsTypedChat: false,
     });
-    expect(projectComposerReadiness(modernPty, makeConnection({ mode: 'relay' }))).toEqual({
+    expect(projectComposerReadiness(agyReadOnly, makeConnection({ mode: 'relay' }))).toEqual({
       status: 'read_only',
       chatMode: 'read_only',
       routeMode: 'relay',
       message: 'This Antigravity session is read-only from Remi; reply in the terminal.',
     });
-    expect(projectComposerReadiness(modernPty, makeConnection({ mode: 'direct' }))).toEqual({
+    expect(projectComposerReadiness(agyReadOnly, makeConnection({ mode: 'direct' }))).toEqual({
       status: 'read_only',
       chatMode: 'read_only',
       routeMode: 'direct',
       message: 'This Antigravity session is read-only from Remi; reply in the terminal.',
     });
 
-    // Legacy daemon omits chatMode on Relay, so agy remains ambiguous and gets AGY_RELAY_CHAT_UNAVAILABLE.
-    const legacyRelayAgy = makeSession({
-      harness: 'agy',
-      acceptsTypedChat: false,
-    });
-    expect(projectComposerReadiness(legacyRelayAgy, makeConnection({ mode: 'relay' }))).toEqual({
-      status: 'unavailable',
-      chatMode: 'read_only',
-      routeMode: 'relay',
-      reason: 'relay_not_supported',
-      message: AGY_RELAY_CHAT_UNAVAILABLE,
-    });
+    // Even a legacy daemon omitting chatMode (or sending acceptsTypedChat: true) resolves agy to read_only.
+    for (const acceptsTypedChat of [undefined, false, true] as const) {
+      const legacyAgy = makeSession({
+        harness: 'agy',
+        ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
+      });
+      for (const mode of ['direct', 'relay'] as const) {
+        expect(projectComposerReadiness(legacyAgy, makeConnection({ mode }))).toEqual({
+          status: 'read_only',
+          chatMode: 'read_only',
+          routeMode: mode,
+          message: 'This Antigravity session is read-only from Remi; reply in the terminal.',
+        });
+      }
+    }
+
+    // Conflicting wire fields (e.g. chatMode: 'pty_guarded' or 'structured' on an agy row)
+    // still enforce read_only on both Direct and Relay routes.
+    for (const conflictingMode of ['pty_guarded', 'structured'] as const) {
+      for (const acceptsTypedChat of [false, true, undefined] as const) {
+        const conflictingAgy = makeSession({
+          harness: 'agy',
+          chatMode: conflictingMode,
+          ...(acceptsTypedChat !== undefined && { acceptsTypedChat }),
+        });
+        for (const mode of ['direct', 'relay'] as const) {
+          expect(resolveSessionChatMode(conflictingAgy, makeConnection({ mode }))).toEqual({
+            chatMode: 'read_only',
+            explicit: false,
+          });
+          expect(projectComposerReadiness(conflictingAgy, makeConnection({ mode }))).toEqual({
+            status: 'read_only',
+            chatMode: 'read_only',
+            routeMode: mode,
+            message: 'This Antigravity session is read-only from Remi; reply in the terminal.',
+          });
+        }
+      }
+    }
   });
 
   test('legacy Codex omitting chatMode matches v0.9.6 and pre-0.9.6 wire contracts', () => {

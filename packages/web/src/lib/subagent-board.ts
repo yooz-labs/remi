@@ -24,8 +24,7 @@ import {
 
 /**
  * Push features the web client opts into in every `hello.clientCapabilities`: `chat_acceptance`
- * so an Antigravity ACP send can settle from its `user_input_result` (`lib/acp-chat.ts`), and
- * `subagent_board` for the Board.
+ * for Claude prompt acceptance (`user_input_result`, #1818), and `subagent_board` for the Board.
  */
 export const WEB_CLIENT_CAPABILITIES: readonly string[] = [
   CHAT_ACCEPTANCE_CAPABILITY,

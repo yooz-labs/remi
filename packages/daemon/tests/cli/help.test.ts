@@ -308,10 +308,9 @@ describe('the codex help (#1177)', () => {
     expect(agyHelp).toContain('remi --agy');
     expect(agyHelp).toContain('remi agy -r <id>');
     expect(agyHelp).toContain('.agents/hooks.json');
-    expect(agyHelp).toContain('remi agy --backend acp --daemon');
-    expect(agyHelp).toContain('needs [agy] acp_home and a qualification receipt');
-    expect(agyHelp).toContain('--backend pty|acp');
-    expect(agyHelp).toContain('[agy] hub_backend');
+    expect(agyHelp).not.toContain('--backend');
+    expect(agyHelp).not.toContain('hub_backend');
+    expect(agyHelp).not.toContain('acp_home');
 
     const newHelp = plain(formatCommandHelp('new'));
     expect(newHelp).toContain('claude, codex, or agy');

@@ -3021,8 +3021,12 @@ public final class MachineStore {
         }
         let childAttachment = liveStructuredState?.attachments[key.sessionID]
         let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
-        let mode = explicitMode
-            ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+        let mode: SessionChatMode = if harness == "agy" {
+            .readOnly
+        } else {
+            explicitMode
+                ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+        }
         let routeMode: ComposerRouteMode
         if let route {
             routeMode = route.relayPin != nil ? .relay : .direct
@@ -3070,26 +3074,17 @@ public final class MachineStore {
             connectionState = .offline
         }
         let isQueued = liveHello?.attachState == "queued" || childAttachment?.attachState == "queued"
-        let signedDirectAttached: Bool
-        if let route, route.relayPin == nil, connections[route] != nil,
-           let generation = connectionGenerations[route],
-           let hello = helloAcksByEndpoint[route], hello.generation == generation,
-           hello.authorityKey != nil, hello.attachedSessionID == key.sessionID {
-            signedDirectAttached = true
-        } else {
-            signedDirectAttached = false
-        }
         let structuredState = mode == .structured
             ? structuredChatComposerState(machineID: machineID, session: session)
             : nil
         return UnifiedComposerReadiness.project(
             chatMode: mode,
             routeMode: routeMode,
+            harness: harness,
             connectionState: connectionState,
             isLiveSession: session.source == "daemon",
             isQueued: isQueued,
             acceptsTypedChat: session.acceptsTypedChat,
-            signedDirectAttached: signedDirectAttached,
             structuredState: structuredState
         )
     }

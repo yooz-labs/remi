@@ -242,6 +242,18 @@ describe('validateAgyArgs', () => {
     expect(validateAgyRemoteArgs([flag, 'value']).ok).toBe(false);
   });
 
+  test('refuses retired --backend flag with interactive PTY message', () => {
+    for (const argv of [['--backend', 'acp'], ['--backend', 'pty'], ['--backend=acp']]) {
+      const res = validateAgyArgs(argv);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toContain('--backend');
+        expect(res.error).toContain('interactive PTY mode only');
+      }
+      expect(validateAgyRemoteArgs(argv).ok).toBe(false);
+    }
+  });
+
   test('refuses acp, positional words, unknown flags, NUL bytes, and unexpected --', () => {
     const acpRes = validateAgyArgs(['acp']);
     expect(acpRes.ok).toBe(false);

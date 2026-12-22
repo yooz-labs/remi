@@ -27,17 +27,6 @@ import { SecurePushSubscriptions } from '@/lib/secure-push-subscriptions';
 import { projectComposerReadiness } from '@/lib/composer-readiness';
 import { chatSubmissionLabel } from '@/lib/structured-chat';
 import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
-import {
-  acpPendingFields,
-  applyAcpResult,
-  awaitingAcpSettlement,
-  connectionListsAcceptance,
-  noReceiptFor,
-  receiptFor,
-  refusalFor,
-  sendsAsAcpChat,
-  settleLostAcpSends,
-} from '@/lib/acp-chat';
 import type { RelayAnswerStatus } from '@/lib/relay-requests';
 import { getIdentityRevision, hasIdentity, isIdentityEncrypted, loadIdentity, unlockStoredIdentity } from '@/lib/identity-client';
 import {
@@ -51,7 +40,7 @@ import {
 import { mergeResyncSurvivors, selectResyncSurvivors } from '@/lib/message-resync';
 import { setSoundEnabled } from '@/lib/notifications';
 import { promptWaitingRefusedMessageId } from '@/lib/prompt-waiting';
-import { markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
+import { markInputReceipt, markPartialInput, partialInputMessageId, refusedInputMessageId } from '@/lib/input-refusal';
 import { helloUsageRegistration, legacyPushPreferences, pushPreferencesEqual, pushPreferencesFromSettings } from '@/lib/push-preferences';
 import { ProfileUsageState, routeNotificationTap, usageConnectionLabel } from '@/lib/profile-usage';
 import { ProfileStatusState, shouldTrackProfileStatusHello } from '@/lib/profile-status';
@@ -386,8 +375,6 @@ function App() {
   // updated every send/ack/tick and read by an interval, none of which
   // should trigger a re-render on their own.
   const pendingSendsRef = useRef<PendingSendMap>(EMPTY_PENDING_SENDS);
-  /** The socket each ACP send went out on (A3b); its result can arrive only there. */
-  const acpSentOnRef = useRef(new Map<string, object | null | undefined>());
   // Fallback timer so the new-session sheet leaves its loading state even if the
   // daemon never answers session_history_request (#638 review).
   const historyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1616,7 +1603,7 @@ function App() {
           pendingSendsRef.current = rejectSend(pendingSendsRef.current, refusedMessageId);
           setMessages((prev) => prev.map((m) =>
             m.id === refusedMessageId && m.sender === 'user' && m.connectionId === connectionId
-              ? refusalFor(m, errorText) : m,
+              ? { ...m, state: 'failed' as const } : m,
           ));
         }
         // NOT_ACTIVE_CONNECTION (#662/#663): this connection is read-only --
@@ -1836,14 +1823,10 @@ function App() {
         const { pending, matched } = acknowledgeSend(pendingSendsRef.current, message.ack.messageId);
         pendingSendsRef.current = pending;
         if (matched) {
-          // An ACP send's ack is receipt only; it stays pending for its user_input_result.
-          const acceptanceListed = connectionListsAcceptance(
-            connectionsRef.current.find((c) => c.connectionId === connectionId),
-          );
           setMessages((prev) =>
             prev.map((m) =>
               m.id === message.ack.messageId && m.sender === 'user'
-                ? receiptFor(m, acceptanceListed)
+                ? markInputReceipt(m)
                 : m,
             ),
           );
@@ -1953,13 +1936,9 @@ function App() {
       case 'relay_device_revoke_response':
         break;
 
-      // #1818 / A3b: a session's report on a sent chat message. An Antigravity ACP send stays
-      // pending until this arrives on its own connection (lib/acp-chat.ts): `accepted` reads
-      // delivered, `uncertain` (agy's outcome was lost) reads "Delivery unknown". A Claude
-      // bubble still reads delivered on the daemon's receipt ack, so a Claude result matches no
-      // pending ACP send and changes nothing.
+      // #1818: a Claude session's prompt acceptance confirmation. Claude web bubbles
+      // still read delivered on the daemon's receipt ack.
       case 'user_input_result':
-        setMessages((prev) => applyAcpResult(prev, message, connectionId));
         break;
 
       // #1751: session compaction wire messages (UI sheet ships separately in A4).
@@ -2250,16 +2229,6 @@ function App() {
   useEffect(() => {
     for (const settlement of subagentBoardRef.current.reconcileSockets(connections)) {
       settleSubagentControlRef.current(settlement);
-    }
-  }, [connections]);
-
-  // A3b: an ACP send whose socket closed or was replaced can no longer hear its result.
-  useEffect(() => {
-    setMessages((prev) => settleLostAcpSends(prev, connections, acpSentOnRef.current));
-    // Forget the socket of every send that has settled or left the list.
-    const sentOn = acpSentOnRef.current;
-    for (const id of sentOn.keys()) {
-      if (!messagesRef.current.some((m) => m.id === id && awaitingAcpSettlement(m))) sentOn.delete(id);
     }
   }, [connections]);
 
@@ -3141,15 +3110,6 @@ function App() {
       // `ack.messageId` echoes back whatever id we send, so this is what
       // lets an inbound ack find its bubble. Also what a retry reuses so
       // the daemon's MessageIdTracker dedups it.
-
-      // A3b: an ACP send is pending until its own result, refusal or lost socket settles it.
-      const acp = sendsAsAcpChat(selected);
-      if (acp) {
-        acpSentOnRef.current.set(
-          messageId,
-          connectionsRef.current.find((c) => c.connectionId === connId)?.socket,
-        );
-      }
       const newMessage: UIMessage = {
         id: messageId,
         sessionId: activeSessionId,
@@ -3160,7 +3120,6 @@ function App() {
         state: 'sending',
         isEditing: false,
         source: 'optimistic',
-        ...(acp && acpPendingFields()),
       };
 
       setMessages((prev) => [...prev, newMessage]);
@@ -3182,9 +3141,6 @@ function App() {
           content: wireContent,
           claudeSessionId: activeBinding,
           sentAt: Date.now(),
-          // A3b: an ACP send is never resent, even on a reconnected socket; no receipt by the
-          // deadline reads "Delivery unknown" (PR #1927 review finding 1).
-          ...(acp && { noRetry: true }),
         });
         // Reply context is consumed on send; the next message starts clean
         // unless the user explicitly long-presses another message.
@@ -3266,9 +3222,7 @@ function App() {
 
   // Ack-timeout sweep (#663): messages sent via handleSend/handleRetryMessage
   // that don't get an `ack` within ACK_TIMEOUT_MS get one automatic retry
-  // (same message id), then flip to 'failed' if that also times out. An
-  // Antigravity ACP send (`noRetry`) is never resent: its first timeout
-  // settles it as "Delivery unknown" (A3b). Runs
+  // (same message id), then flip to 'failed' if that also times out. Runs
   // more frequently than the timeout itself so the UI transition lands
   // close to the deadline rather than up to a full tick late.
   useEffect(() => {
@@ -3283,7 +3237,7 @@ function App() {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === outcome.entry.messageId
-                ? noReceiptFor(m)
+                ? { ...m, state: 'failed' as const }
                 : m,
             ),
           );
@@ -3309,7 +3263,7 @@ function App() {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === entry.messageId
-                ? noReceiptFor(m)
+                ? { ...m, state: 'failed' as const }
                 : m,
             ),
           );
