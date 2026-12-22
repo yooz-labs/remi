@@ -12,8 +12,6 @@
 
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { ResumeSessionResponseMessage } from '@remi/shared';
 import {
   FOLLOW_WINDOW_MS,
@@ -106,10 +104,9 @@ describe('followLanding', () => {
 });
 
 describe('App.tsx follows a resumed child session (#1129)', () => {
-  const SOURCE = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'App.tsx'),
-    'utf-8',
-  );
+  const APP_SOURCE = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
+  const SOURCE = readFileSync(new URL('../../src/hooks/useProtocolMessageHandler.ts', import.meta.url), 'utf8');
+  const LIFECYCLE_SOURCE = readFileSync(new URL('../../src/hooks/useSessionLifecycleActions.ts', import.meta.url), 'utf8');
   const caseBlock = (type: string): string => {
     const start = SOURCE.indexOf(`      case '${type}': {`);
     if (start === -1) throw new Error(`no case for ${type}`);
@@ -120,10 +117,12 @@ describe('App.tsx follows a resumed child session (#1129)', () => {
   const flat = (text: string): string => text.replace(/\s+/g, '');
 
   test('the session the person is on is captured when they ask, not when the answer arrives (#688)', () => {
-    const start = SOURCE.indexOf('const handleResumeSession = useCallback(');
+    expect(APP_SOURCE).toContain('useProtocolMessageHandler(');
+    expect(APP_SOURCE).toContain('useSessionLifecycleActions(');
+    const start = LIFECYCLE_SOURCE.indexOf('const handleResumeSession = useCallback(');
     expect(start).toBeGreaterThan(-1);
     const handler = flat(
-      SOURCE.slice(start, SOURCE.indexOf('[sessions, requestResumeSession', start)),
+      LIFECYCLE_SOURCE.slice(start, LIFECYCLE_SOURCE.indexOf('[sessions, requestResumeSession', start)),
     );
     expect(handler).toContain('resumeAskedFromRef.current=activeSessionIdRef.current');
     // Before the request goes out, so nothing the person does afterwards is mistaken for "where they were".
