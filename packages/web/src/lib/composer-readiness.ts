@@ -9,11 +9,13 @@
 
 import { harnessLabel } from '@/lib/session-display';
 import {
+  type ChatSubmitHandoff,
   type CodexComposerConnection,
   type CodexComposerSession,
   type CodexComposerUnavailableReason,
   projectCodexComposerReadiness,
 } from '@/lib/structured-chat';
+import type { ChatSubmitOutcome } from '@remi/shared';
 import type { ConnectionState, UISession } from '@/types';
 import {
   type SessionChatMode,
@@ -81,7 +83,17 @@ export type ComposerConnection = CodexComposerConnection & Pick<ConnectionState,
 /** Resolve the explicit wire `chatMode` when known, else fall back to legacy harness/flag rules. */
 export function resolveSessionChatMode(
   session: Pick<UISession, 'id' | 'connectionId' | 'harness' | 'acceptsTypedChat' | 'chatMode'>,
-  connection?: Pick<ConnectionState, 'connectionId' | 'mode' | 'sessionId' | 'harness' | 'chatMode'> | null,
+  connection?:
+    | Pick<
+        ConnectionState,
+        | 'connectionId'
+        | 'mode'
+        | 'sessionId'
+        | 'harness'
+        | 'chatMode'
+        | 'structuredChatRelayChildren'
+      >
+    | null,
 ): { readonly chatMode: SessionChatMode; readonly explicit: boolean } {
   const connectionMatchesSession =
     connection != null &&
@@ -89,19 +101,28 @@ export function resolveSessionChatMode(
     connection.sessionId !== null &&
     connection.sessionId === session.id &&
     (!connection.connectionId || connection.connectionId === session.connectionId);
+  const relayChild =
+    connection?.mode === 'relay'
+      ? connection.structuredChatRelayChildren?.find((entry) => entry.sessionId === session.id)
+      : undefined;
   const isAgy =
     session.harness === 'agy' ||
-    (connectionMatchesSession && session.harness === undefined && connection.harness === 'agy');
+    (connectionMatchesSession && session.harness === undefined && connection.harness === 'agy') ||
+    (session.harness === undefined && relayChild?.harness === 'agy');
   if (isAgy) {
     return {
       chatMode: 'read_only',
       explicit:
         session.chatMode === 'read_only' ||
+        relayChild?.chatMode === 'read_only' ||
         (connectionMatchesSession && connection.chatMode === 'read_only'),
     };
   }
   if (isSessionChatMode(session.chatMode)) {
     return { chatMode: session.chatMode, explicit: true };
+  }
+  if (relayChild && isSessionChatMode(relayChild.chatMode)) {
+    return { chatMode: relayChild.chatMode, explicit: true };
   }
   if (connectionMatchesSession && isSessionChatMode(connection.chatMode)) {
     return { chatMode: connection.chatMode, explicit: true };
@@ -110,6 +131,30 @@ export function resolveSessionChatMode(
     chatMode: legacySessionChatMode(session.harness, session.acceptsTypedChat),
     explicit: false,
   };
+}
+
+/** Map a non-ready or non-structured unified composer readiness state to a structured-send refusal. */
+export function composerReadinessRefusal(
+  readiness: UnifiedComposerReadiness,
+): Extract<ChatSubmitHandoff, { started: false }> {
+  let code: Extract<ChatSubmitOutcome, { readonly outcome: 'refused' }>['code'] = 'unavailable';
+  if (readiness.status === 'read_only') {
+    return { started: false, outcome: { outcome: 'refused', code: 'unsupported' }, reason: readiness.message };
+  }
+  if (readiness.status === 'ready') {
+    return {
+      started: false,
+      outcome: { outcome: 'refused', code: 'unsupported' },
+      reason: 'This session does not accept structured chat.',
+    };
+  }
+  if (readiness.status === 'submitting' || readiness.status === 'needs_reconnect') {
+    code = 'busy';
+  } else if (readiness.status === 'unavailable') {
+    if (readiness.reason === 'binding_mismatch') code = 'binding_changed';
+    if (readiness.reason === 'unsupported' || readiness.reason === 'read_only') code = 'unsupported';
+  }
+  return { started: false, outcome: { outcome: 'refused', code }, reason: readiness.message };
 }
 
 /**

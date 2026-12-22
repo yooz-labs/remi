@@ -5,13 +5,18 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import type { HarnessId, SessionChatMode } from '@remi/shared';
+import { type ChatSubmitRequest, type HarnessId, type SessionChatMode, generateId } from '@remi/shared';
+import {
+  canSendTypedInputWithConnection,
+  submitStructuredChatWithConnection,
+} from '../../src/hooks/useConnectionManager.ts';
 import {
   type ComposerConnection,
   type ComposerSession,
   projectComposerReadiness,
   resolveSessionChatMode,
 } from '../../src/lib/composer-readiness.ts';
+import { StructuredChatController } from '../../src/lib/structured-chat.ts';
 import type { ConnectionId, UISession } from '../../src/types/index.ts';
 
 const SID = '11111111-1111-4111-8111-111111111111' as UISession['id'];
@@ -394,5 +399,187 @@ describe('projectComposerReadiness', () => {
       chatMode: 'pty_guarded',
       routeMode: 'direct',
     });
+  });
+});
+
+describe('send entry-point chatMode enforcement', () => {
+  function makeController() {
+    const generation = {};
+    const sent: ChatSubmitRequest[] = [];
+    const controller = new StructuredChatController(
+      {
+        context: (sessionId, threadId) => ({ generation, sessionId, threadId }),
+        send: (request) => {
+          sent.push(request);
+          return true;
+        },
+      },
+      1000,
+    );
+    controller.syncGeneration(generation);
+    return { controller, sent };
+  }
+
+  test('submitStructuredChatWithConnection refuses read_only Codex rows even with a ready Direct or Relay attachment', () => {
+    const readyDirect = makeConnection({
+      mode: 'direct',
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      signedDirect: true,
+      capabilities: ['structured_chat'],
+    });
+    const readyRelay = makeConnection({
+      mode: 'relay',
+      sessionId: null,
+      structuredChatRelayChildren: [
+        {
+          sessionId: SID,
+          harness: 'codex',
+          threadId: THREAD,
+          attachState: 'attached',
+          capabilitySupported: true,
+        },
+      ],
+    });
+
+    const readOnlyRows: ComposerSession[] = [
+      // Explicit chatMode: 'read_only' even if acceptsTypedChat is true or omitted.
+      makeSession({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        chatMode: 'read_only',
+        acceptsTypedChat: true,
+      }),
+      makeSession({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        chatMode: 'read_only',
+      }),
+      // Legacy v0.9.6 read-only Codex (chatMode omitted, acceptsTypedChat: false).
+      makeSession({
+        harness: 'codex',
+        harnessSessionId: THREAD,
+        acceptsTypedChat: false,
+      }),
+    ];
+
+    for (const row of readOnlyRows) {
+      for (const conn of [readyDirect, readyRelay]) {
+        const { controller, sent } = makeController();
+        const handoff = submitStructuredChatWithConnection(
+          conn,
+          controller,
+          row,
+          'must not send',
+          generateId(),
+        );
+        expect(handoff).toMatchObject({
+          started: false,
+          outcome: { outcome: 'refused', code: 'unsupported' },
+        });
+        expect(sent).toEqual([]);
+        expect(controller.pendingTarget).toBeNull();
+        controller.dispose();
+      }
+    }
+
+    // Relay child hello_ack advertising read_only also blocks send when row omits chatMode.
+    const relayReadOnlyChild = makeConnection({
+      mode: 'relay',
+      sessionId: null,
+      structuredChatRelayChildren: [
+        {
+          sessionId: SID,
+          harness: 'codex',
+          threadId: THREAD,
+          attachState: 'attached',
+          chatMode: 'read_only',
+          capabilitySupported: true,
+        },
+      ],
+    });
+    const omittedRow = makeSession({ harness: 'codex', harnessSessionId: THREAD });
+    const { controller: relayController, sent: relaySent } = makeController();
+    expect(
+      submitStructuredChatWithConnection(
+        relayReadOnlyChild,
+        relayController,
+        omittedRow,
+        'blocked by relay child chatMode',
+        generateId(),
+      ),
+    ).toMatchObject({
+      started: false,
+      outcome: { outcome: 'refused', code: 'unsupported' },
+    });
+    expect(relaySent).toEqual([]);
+    relayController.dispose();
+
+    // Positive control: writable structured Codex row sends one frame through the same entry point.
+    const writableRow = makeSession({
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      chatMode: 'structured',
+      acceptsTypedChat: true,
+    });
+    const { controller: writableController, sent: writableSent } = makeController();
+    const handoff = submitStructuredChatWithConnection(
+      readyDirect,
+      writableController,
+      writableRow,
+      'allowed codex prompt',
+      generateId(),
+    );
+    expect(handoff.started).toBe(true);
+    expect(writableSent).toHaveLength(1);
+    expect(writableSent[0]?.content).toBe('allowed codex prompt');
+    writableController.dispose();
+  });
+
+  test('canSendTypedInputWithConnection allows only ready pty_guarded sessions and refuses read_only / structured', () => {
+    const directClaude = makeConnection({
+      mode: 'direct',
+      harness: 'claude',
+      chatMode: 'pty_guarded',
+    });
+    const directReadOnly = makeConnection({
+      mode: 'direct',
+      harness: 'codex',
+      chatMode: 'read_only',
+    });
+    const claudeSession = makeSession({
+      harness: 'claude',
+      chatMode: 'pty_guarded',
+      acceptsTypedChat: true,
+    });
+    const readOnlyClaude = makeSession({
+      harness: 'claude',
+      chatMode: 'read_only',
+      acceptsTypedChat: false,
+    });
+    const readOnlyCodex = makeSession({
+      harness: 'codex',
+      chatMode: 'read_only',
+      acceptsTypedChat: true,
+    });
+    const structuredCodex = makeSession({
+      harness: 'codex',
+      harnessSessionId: THREAD,
+      chatMode: 'structured',
+      acceptsTypedChat: true,
+    });
+    const agySession = makeSession({
+      harness: 'agy',
+      chatMode: 'read_only',
+      acceptsTypedChat: false,
+    });
+
+    expect(canSendTypedInputWithConnection(directClaude, SID, claudeSession)).toBe(true);
+    expect(canSendTypedInputWithConnection(directClaude, SID)).toBe(true);
+    expect(canSendTypedInputWithConnection(directClaude, SID, readOnlyClaude)).toBe(false);
+    expect(canSendTypedInputWithConnection(directClaude, SID, readOnlyCodex)).toBe(false);
+    expect(canSendTypedInputWithConnection(directClaude, SID, structuredCodex)).toBe(false);
+    expect(canSendTypedInputWithConnection(directClaude, SID, agySession)).toBe(false);
+    expect(canSendTypedInputWithConnection(directReadOnly, SID)).toBe(false);
   });
 });

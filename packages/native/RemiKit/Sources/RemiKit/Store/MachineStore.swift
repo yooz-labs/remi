@@ -3000,6 +3000,36 @@ public final class MachineStore {
             || helloAcksByEndpoint[endpoint]?.generation == generation
     }
 
+    private func resolvedChatMode(
+        for key: MachineSessionKey,
+        session: DiscoverableSession,
+        machine: MachineState?
+    ) -> SessionChatMode {
+        let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
+        let route = routeBySession[key]
+        let liveHello: EndpointHelloRecord? = route.flatMap { route in
+            guard connections[route] != nil, let generation = connectionGenerations[route],
+                  let hello = helloAcksByEndpoint[route], hello.generation == generation,
+                  let sid = hello.sessionId, WireGuards.same(sid, key.sessionID) else { return nil }
+            return hello
+        }
+        let structuredEndpoint = machine.flatMap { structuredChatEndpoint(for: key, machine: $0) }
+        let liveStructuredState: StructuredChatRouteState? = structuredEndpoint.flatMap { endpoint in
+            guard let machine, connections[endpoint] != nil, let generation = connectionGenerations[endpoint],
+                  let state = structuredChatRoutes[endpoint],
+                  state.lifetime == machine.pairingLifetime,
+                  state.connection == generation else { return nil }
+            return state
+        }
+        let childAttachment = liveStructuredState?.attachments[key.sessionID]
+        let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
+        if harness == "agy" {
+            return .readOnly
+        }
+        return explicitMode
+            ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
+    }
+
     public func composerReadiness(machineID: String, session: DiscoverableSession) -> UnifiedComposerReadiness {
         let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
         let harness = nativeChatHarness(for: key, listedHarness: session.harness)?.lowercased()
@@ -3020,13 +3050,7 @@ public final class MachineStore {
             return state
         }
         let childAttachment = liveStructuredState?.attachments[key.sessionID]
-        let explicitMode = session.chatMode ?? childAttachment?.chatMode ?? liveHello?.chatMode
-        let mode: SessionChatMode = if harness == "agy" {
-            .readOnly
-        } else {
-            explicitMode
-                ?? SessionChatMode.legacy(harness: harness, acceptsTypedChat: session.acceptsTypedChat)
-        }
+        let mode = resolvedChatMode(for: key, session: session, machine: machine)
         let routeMode: ComposerRouteMode
         if let route {
             routeMode = route.relayPin != nil ? .relay : .direct
@@ -3133,6 +3157,7 @@ public final class MachineStore {
               state.connection == connectionGenerations[endpoint], state.lifetime == machine.pairingLifetime,
               let session = machine.sessions.first(where: { $0.sessionId == key.sessionID }),
               session.source == "daemon", session.canAttach != false,
+              resolvedChatMode(for: key, session: session, machine: machine) == .structured,
               let threadID = state.attachments[key.sessionID]?.boundThread else { return nil }
         return .init(generation: state.controller.generation, sessionID: key.sessionID, threadID: threadID)
     }
@@ -3207,6 +3232,11 @@ public final class MachineStore {
     }
 
     private func sendStructuredChat(_ content: String, key: MachineSessionKey, machine: MachineState) -> Bool {
+        if let listed = machine.sessions.first(where: { WireGuards.same($0.sessionId, key.sessionID) }),
+           resolvedChatMode(for: key, session: listed, machine: machine) != .structured {
+            setTransientOperationError("This session cannot accept chat on its current connection. Your draft is still here.")
+            return false
+        }
         guard let endpoint = routeBySession[key], let connection = connections[endpoint],
               let state = structuredChatRoutes[endpoint], blockedStructuredChat[endpoint] != machine.pairingLifetime,
               structuredChatReconnects[endpoint] == nil else {
@@ -3251,7 +3281,18 @@ public final class MachineStore {
             return false
         }
         let listed = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }
-        if nativeChatHarness(for: key, listedHarness: listed?.harness)?.lowercased() == "codex" {
+        if let listed {
+            let readiness = composerReadiness(machineID: machine.id, session: listed)
+            switch readiness.chatMode {
+            case .readOnly:
+                setTransientOperationError("This session cannot accept chat on its current connection. Your draft is still here.")
+                return false
+            case .structured:
+                return sendStructuredChat(content, key: key, machine: machine)
+            case .ptyGuarded:
+                break
+            }
+        } else if nativeChatHarness(for: key, listedHarness: nil)?.lowercased() == "codex" {
             return sendStructuredChat(content, key: key, machine: machine)
         }
         guard let endpoint = routeBySession[key], let generation = connectionGenerations[endpoint],
@@ -3264,7 +3305,10 @@ public final class MachineStore {
         let currentSession = current.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }
         let currentHarness = nativeChatHarness(for: key, listedHarness: currentSession?.harness)?.lowercased()
         guard currentHarness != "codex",
-              currentSession.map({ nativeChatAvailable(machineID: current.id, session: $0) }) ?? (currentHarness == nil) else {
+              currentSession.map({
+                  let readiness = composerReadiness(machineID: current.id, session: $0)
+                  return readiness.chatMode == .ptyGuarded && readiness.isReady
+              }) ?? (currentHarness == nil) else {
             setTransientOperationError("This session cannot accept chat on its current connection. Your draft is still here.")
             return false
         }
