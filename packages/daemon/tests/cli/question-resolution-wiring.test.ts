@@ -9,30 +9,40 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-const CLI = fs.readFileSync(path.join(import.meta.dir, '../../src/cli.ts'), 'utf-8');
+const source = (file: string) =>
+  fs.readFileSync(path.join(import.meta.dir, '../../src', file), 'utf-8');
+const CLI = source('cli.ts');
+const PUSH = source('cli/secure-push-runtime.ts');
+const SESSIONS = source('cli/session-runtime.ts');
 
 /** The source of the block that starts at `start`, up to the first `end` after it. */
-function block(start: string, end: string): string {
-  const from = CLI.indexOf(start);
+function block(source: string, start: string, end: string): string {
+  const from = source.indexOf(start);
   if (from < 0) throw new Error(`not found: ${start}`);
-  const to = CLI.indexOf(end, from);
+  const to = source.indexOf(end, from);
   if (to < 0) throw new Error(`no end after: ${start}`);
-  return CLI.slice(from, to);
+  return source.slice(from, to);
 }
 
 describe('cli.ts wires the question resolver (#1235)', () => {
   test('every dismissal goes through the one resolver, with its cause', () => {
-    const fn = block('const onQuestionResolved = (', '\n};');
+    expect(CLI).toMatch(/= createQuestionResolution\(/);
+    const fn = block(PUSH, 'const onQuestionResolved = (', '\n  };');
     expect(fn).toContain('resolvedBy?: ResolvedBy');
     expect(fn).toContain('questionResolver.resolve(sessionId, questionId, reason, resolvedBy)');
     // Nothing else builds a question_resolved.
-    expect(CLI).not.toContain('createQuestionResolved(');
+    for (const text of [CLI, PUSH, SESSIONS]) {
+      expect(text).not.toContain('createQuestionResolved(');
+    }
   });
 
   test("a session's close names the cause its reason gives", () => {
-    const loop = block('disposeAndDismiss({', '\n        });');
-    expect(loop).toContain(
-      "onQuestionResolved(sessionId, questionId, 'cancelled', causeOfSessionClose(reason))",
+    expect(CLI).toMatch(
+      /= createSessionRegistries\(\{[\s\S]*?get onQuestionResolved\(\) \{\s*return onQuestionResolved;/,
+    );
+    const loop = block(SESSIONS, 'disposeAndDismiss({', '\n          });');
+    expect(loop).toMatch(
+      /onQuestionResolved\(\s*sessionId,\s*questionId,\s*'cancelled',\s*causeOfSessionClose\(reason\),?\s*\)/,
     );
   });
 
@@ -44,6 +54,7 @@ describe('cli.ts wires the question resolver (#1235)', () => {
 
   test('a card the registry holds again can be resolved again', () => {
     const changed = block(
+      SESSIONS,
       'onQuestionsChanged: (sessionId, questions) => {',
       'liveSessionsRegistry',
     );

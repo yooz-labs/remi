@@ -1718,24 +1718,28 @@ describe('ClaudeHarness.createSession', () => {
 
 describe('what cli.ts hands the harness (#1164)', () => {
   const cli = source('cli.ts');
+  const launcher = source('cli', 'session-launcher.ts');
+  const sessions = source('cli', 'session-runtime.ts');
+  const hub = source('cli', 'hub-runtime.ts');
+  const push = source('cli', 'secure-push-runtime.ts');
   const claudeSession = source('harness', 'claude-session.ts');
 
   /** The text of `cli.ts` from `marker` to the first `end` after it. */
-  function slice(marker: string, end: string): string {
-    const start = cli.indexOf(marker);
+  function slice(text: string, marker: string, end: string): string {
+    const start = text.indexOf(marker);
     expect(start, marker).toBeGreaterThan(0);
-    const stop = cli.indexOf(end, start);
+    const stop = text.indexOf(end, start);
     expect(stop, `${marker} ... ${end}`).toBeGreaterThan(start);
-    return cli.slice(start, stop);
+    return text.slice(start, stop);
   }
 
   // Scoped to the harness's own construction: `currentPort: () => PORT` is
   // also spelled by other dependencies elsewhere in the file.
-  const construction = () => slice('const claudeHarness = new ClaudeHarness(', '\n});');
+  const construction = () => slice(cli, 'const claudeHarness = new ClaudeHarness(', '\n});');
 
   test('getters for hookServer, the port, the websocket port and [prompts]', () => {
-    expect(construction()).toContain('hookServer: () => hookServer,');
-    expect(construction()).toContain('currentPort: () => PORT,');
+    expect(construction()).toContain('hookServer: () => hooks.hookServer,');
+    expect(construction()).toContain('currentPort: () => network.PORT,');
     expect(construction()).toContain('wsPort: () => remiStatus.wsPort,');
     expect(construction()).toContain('prompts: () => remiConfig.prompts,');
   });
@@ -1747,7 +1751,8 @@ describe('what cli.ts hands the harness (#1164)', () => {
   });
 
   test('createNewSession passes passThrough and reservedRows to createSession', () => {
-    const call = slice('harness.createSession({', '});');
+    expect(cli).toMatch(/= createSessionLauncher\(\{[\s\S]*?get harness\(\) \{\s*return harness;/);
+    const call = slice(launcher, 'harness.createSession({', '});');
     expect(call).toContain('passThrough,');
     expect(call).toContain('reservedRows,');
     expect(call).toContain('extraArgs,');
@@ -1775,12 +1780,12 @@ describe('what cli.ts hands the harness (#1164)', () => {
   });
 
   /** The text of the top-level function `name` in `cli.ts`, to its closing brace. */
-  function functionBody(name: string): string {
-    return slice(`function ${name}(`, '\n}\n');
+  function functionBody(text: string, name: string, indent = ''): string {
+    return slice(text, `function ${name}(`, `\n${indent}}\n`);
   }
 
   test('createNewSession stores the session after createSession returns, before it registers it', () => {
-    const shell = slice('async function createNewSession(', '\n}\n');
+    const shell = slice(launcher, 'async function createNewSession(', '\n  }\n');
     const created = shell.indexOf('harness.createSession({');
     const stored = shell.indexOf('harnessSessions.set(sessionId, session);');
     const registered = shell.indexOf('sessionRegistry.registerSession(');
@@ -1790,7 +1795,7 @@ describe('what cli.ts hands the harness (#1164)', () => {
   });
 
   test('remi unstick force-releases every harness session and logs the session count', () => {
-    const body = functionBody('forceReleaseAllSessions');
+    const body = functionBody(cli, 'forceReleaseAllSessions');
     expect(body).toContain('harnessSessions.entries()');
     expect(body).toContain("session.decisions.forceRelease('force-release (remi unstick)')");
     // A session with no hook server counts too: it has 0 cards to resolve.
@@ -1798,12 +1803,14 @@ describe('what cli.ts hands the harness (#1164)', () => {
   });
 
   test('session close disposes the harness session before it drops it', () => {
+    expect(cli).toMatch(/= createSessionRegistries\(/);
     const closed = slice(
+      sessions,
       'onSessionClosed: (sessionId, reason, pendingQuestionIds) => {',
       'sessionNotifiers.delete(sessionId);',
     );
     const disposed = closed.indexOf('dispose: () => harnessSessions.get(sessionId)?.dispose()');
-    const dismissed = closed.indexOf('onQuestionResolved(sessionId, questionId,');
+    const dismissed = closed.search(/onQuestionResolved\(\s*sessionId,\s*questionId,/);
     const dropped = closed.indexOf('harnessSessions.delete(sessionId);');
     expect(disposed).toBeGreaterThan(0);
     // The cards the session held are dismissed after the harness's teardown (the order inside
@@ -1818,9 +1825,10 @@ describe('what cli.ts hands the harness (#1164)', () => {
   });
 
   test('cleanup stops the hook server before it disposes the sessions, and keeps them in the map', () => {
-    const guard = functionBody('cleanup');
+    expect(cli).toMatch(/= createCleanupRunner\(/);
+    const guard = functionBody(hub, 'cleanup', '  ');
     expect(guard).toContain('cleanupTask ??= performCleanup()');
-    const body = functionBody('performCleanup');
+    const body = functionBody(hub, 'performCleanup', '  ');
     const stopped = body.indexOf('hookServer.stop();');
     const disposed = body.indexOf('session.dispose();');
     expect(stopped).toBeGreaterThan(0);
@@ -1830,13 +1838,18 @@ describe('what cli.ts hands the harness (#1164)', () => {
 
   test('the answer handlers and the turn-stop listener read the harness sessions', () => {
     // The gate handlers (answer, retire, terminal Escape) read the session's decisions.
-    const handlers = slice('const inputHandlers: InputHandlers = createInputHandlers({', '\n});');
+    const handlers = slice(
+      cli,
+      'const inputHandlers: InputHandlers = createInputHandlers({',
+      '\n});',
+    );
     expect(handlers).toContain(
       '...gateAnswerDeps((sessionId) => harnessSessions.get(sessionId)?.decisions),',
     );
     // onTurnStop is built with the #914 session filter: it asks the harness whether any session claims the
     // event (its order against the timer is `notifications/claude-turn-stop.ts`'s, pinned in its own test).
-    expect(cli).toContain('admits: (input) => claudeHarness.admitsAnySession(input),');
+    expect(cli).toMatch(/= startNotificationRuntime\(/);
+    expect(push).toContain('admits: (input) => deps.claudeHarness.admitsAnySession(input),');
   });
 
   test('a commented-out line does not satisfy a pin', () => {

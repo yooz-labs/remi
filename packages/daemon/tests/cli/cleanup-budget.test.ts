@@ -11,17 +11,22 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stripComments } from '../helpers/strip-comments.ts';
 
-const cli = stripComments(readFileSync(join(import.meta.dir, '../../src/cli.ts'), 'utf8'));
+const source = (file: string) =>
+  stripComments(readFileSync(join(import.meta.dir, '../../src', file), 'utf8'));
+const cli = source('cli.ts');
+const hub = source('cli/hub-runtime.ts');
 
 function cleanupBody(): string {
-  const from = cli.indexOf('async function performCleanup(): Promise<void> {');
+  const from = hub.indexOf('async function performCleanup(): Promise<void> {');
   expect(from).toBeGreaterThan(-1);
-  const to = cli.indexOf('\n}\n', from);
+  const to = hub.indexOf('\n  }\n', from);
   expect(to).toBeGreaterThan(from);
-  return cli.slice(from, to);
+  return hub.slice(from, to);
 }
 
 test('the push drain runs beside the adapters stopping, within one budget', () => {
+  expect(cli).toMatch(/= createCleanupRunner\(/);
+  expect(cli).toContain('installProcessGuards({ logError, onFatal: cleanup });');
   const body = cleanupBody();
   const drainStarts = body.indexOf('const draining = drainPushDeliveries(PUSH_DRAIN_TIMEOUT_MS);');
   const stops = body.indexOf('() => registry.stopAll(),');
@@ -30,7 +35,7 @@ test('the push drain runs beside the adapters stopping, within one budget', () =
   expect(stops).toBeGreaterThan(drainStarts);
   expect(drained, 'and is awaited after them').toBeGreaterThan(stops);
   // The shared cleanup task awaits every callback in order, even after a prior close fails.
-  expect(cli).toContain('cleanupTask ??= performCleanup();');
+  expect(hub).toContain('cleanupTask ??= performCleanup();');
   expect(body).toContain('for (const close of [');
   expect(body.indexOf('await close();')).toBeGreaterThan(drained);
   // The last drain (pushes the session shutdown started) gets what is left of the same budget.
