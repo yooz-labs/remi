@@ -172,6 +172,10 @@ struct RemiOrderedTranscriptTests {
             contentsOf: packageRoot.appendingPathComponent("Sources/RemiKit/Store/MachineStore.swift"),
             encoding: .utf8
         )
+        let chatAndSessionsStore = try String(
+            contentsOf: packageRoot.appendingPathComponent("Sources/RemiKit/Store/MachineStore+ChatAndSessions.swift"),
+            encoding: .utf8
+        )
         let orderedStore = try String(
             contentsOf: packageRoot.appendingPathComponent("Sources/RemiKit/RemiOrderedTranscript.swift"),
             encoding: .utf8
@@ -181,8 +185,8 @@ struct RemiOrderedTranscriptTests {
         let receiveEnd = try #require(receiveSource.range(of: "\n        case .sessionViews"))
         let receiveBody = String(receiveSource[..<receiveEnd.lowerBound])
 
-        let finishStart = try #require(machineStore.range(of: "private func finishTranscriptLoad("))
-        let finishSource = machineStore[finishStart.lowerBound...]
+        let finishStart = try #require(chatAndSessionsStore.range(of: "func finishTranscriptLoad("))
+        let finishSource = chatAndSessionsStore[finishStart.lowerBound...]
         let finishEnd = try #require(finishSource.range(of: "\n    /// Whether the key"))
         let finishBody = String(finishSource[..<finishEnd.lowerBound])
         let transcriptCode = codeLines(orderedStore)
