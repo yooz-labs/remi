@@ -79,7 +79,12 @@ test("a profile daemon's download roots protect the profile directories, not onl
 });
 
 test("cli.ts builds the download host's roots from the daemon's selected profile", () => {
-  const source = fs.readFileSync(path.join(import.meta.dir, '../../src/cli.ts'), 'utf8');
+  const cli = fs.readFileSync(path.join(import.meta.dir, '../../src/cli.ts'), 'utf8');
+  expect(cli).toMatch(/createSessionHosts\(\{[\s\S]*?selectedProfile,/);
+  const source = fs.readFileSync(
+    path.join(import.meta.dir, '../../src/cli/session-launcher.ts'),
+    'utf8',
+  );
   const call = /rootsFor: launchDownloadRoots\(\{([^}]*)\}\)/.exec(source);
   expect(call, 'cli.ts builds rootsFor with launchDownloadRoots').not.toBeNull();
   expect(call?.[1]).toContain('profile: selectedProfile,');
@@ -90,15 +95,26 @@ test("cli.ts builds the download host's roots from the daemon's selected profile
 });
 
 test('cli uses the same profile status line launch helper at both sites', () => {
-  const source = fs.readFileSync(path.join(import.meta.dir, '../../src/cli.ts'), 'utf8');
-  expect(
-    source.match(
-      /installStatusLineForLaunch\(selectedProfile, REMI_DIR, isRemiHomeOverridden\(\)\)/g,
-    ),
-  ).toHaveLength(2);
-  expect(source.match(/installStatusLine\(/g) ?? []).toHaveLength(0);
-  expect(source).toContain(
+  const source = (file: string) =>
+    fs.readFileSync(path.join(import.meta.dir, '../../src', file), 'utf8');
+  const cli = source('cli.ts');
+  for (const [module, entry] of [
+    ['hub-runtime.ts', 'startHubOrDaemonRuntime'],
+    ['wrapper-runtime.ts', 'startWrapperRuntime'],
+  ]) {
+    const branch = source(`cli/${module}`);
+    expect(cli).toMatch(new RegExp(`${entry}\\(\\{[\\s\\S]*?selectedProfile,`));
+    expect(
+      branch.match(
+        /installStatusLineForLaunch\(selectedProfile, REMI_DIR, isRemiHomeOverridden\(\)\)/g,
+      ),
+    ).toHaveLength(1);
+    expect(branch.match(/installStatusLine\(/g) ?? []).toHaveLength(0);
+  }
+  expect(cli).toMatch(/createSessionCore\(\{[\s\S]*?selectedProfile,/);
+  const sessions = source('cli/session-runtime.ts');
+  expect(sessions).toContain(
     'profileTranscriptPrimary(selectedProfile.claude.dir, profileMetadata?.profile)',
   );
-  expect(source).toContain('...(serveMode && {\n    profileRoots:');
+  expect(sessions).toMatch(/\.\.\.\(serveMode && \{\s*profileRoots:/);
 });

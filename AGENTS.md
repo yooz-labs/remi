@@ -158,6 +158,13 @@ Key directories to know:
 ## Hub mode (`remi serve` / `remi start`)
 
 The hub (epic #648) is a session-less supervisor.
+The CLI composes launch dispatch, session endpoints, and runtime helpers.
+`packages/daemon/src/cli/hub-runtime.ts` owns hub and daemon startup, cleanup, and network observers.
+`remi serve --headless` suppresses mDNS and desktop settings and exits with status 2 if auth is disabled on a non-loopback bind.
+The listener's `GET /healthz` returns only `{"ok":true}` with `Cache-Control: no-store`, and `HEAD` returns the headers with no body.
+The existing Origin policy applies to both methods.
+Linux container, systemd, and cloud-init assets live under `deploy/aws-hub/`. See [AWS hub deployment](docs/AWS-HUB-DEPLOY.md).
+
 It binds the well-known port (18765 preferred, 20-port probe), runs the shared services (WebSocket, mDNS, the relay when enabled, Telegram, device tokens), serves the machine's session list, and spawns child `remi --daemon` session daemons on create-session requests.
 It never spawns Claude, never installs Claude hook config in its cwd, and never registers itself in live-sessions.
 `remi serve` is the foreground hub (the LaunchAgent entrypoint); `remi start` is the detached launcher; `remi stop` and `remi status` manage it.

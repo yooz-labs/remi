@@ -329,18 +329,23 @@ describe('ProfileStatusState wiring and epoch gating (P2E)', () => {
 
   test('App.tsx wires profile_status responses, forget(), hubForConnection, and error refuse break', () => {
     const appPath = path.resolve(import.meta.dir, '../../src/App.tsx');
-    const source = fs.readFileSync(appPath, 'utf8');
-    expect(source).toContain('shouldTrackProfileStatusHello(');
-    expect(source).toContain("case 'profile_status_response':");
-    expect(source).toContain('profileStatusRef.current?.receiveStatus(connectionId, message)');
-    expect(source).toContain("case 'profile_settings_response':");
-    expect(source).toContain('profileStatusRef.current?.receiveSettings(connectionId, message)');
-    expect(source).toContain("case 'profile_guide_response':");
-    expect(source).toContain('profileStatusRef.current?.receiveGuide(connectionId, message)');
-    expect(source).toContain('profileStatusRef.current?.forget(view.connectionId)');
-    expect(source).toContain('profileStatusRef.current?.hubForConnection(');
-    expect(source).toContain('profileStatusRef.current?.refuse(');
-    expect(source).toContain('profileMachines={profileStatusMachines}');
-    expect(source).toContain('profileStatusMachine={newSessionProfileStatus}');
+    const app = fs.readFileSync(appPath, 'utf8');
+    const protocol = fs.readFileSync(path.resolve(import.meta.dir, '../../src/hooks/useProtocolMessageHandler.ts'), 'utf8');
+    const profile = fs.readFileSync(path.resolve(import.meta.dir, '../../src/hooks/useProfilePanelState.ts'), 'utf8');
+    expect(app).toContain('useProtocolMessageHandler(');
+    expect(app).toContain('useProfileSettingsViews(');
+    expect(app).toContain('useProfilePanelState(');
+    expect(protocol).toContain('shouldTrackProfileStatusHello(');
+    expect(protocol).toContain("case 'profile_status_response':");
+    expect(protocol).toContain('profileStatusRef.current?.receiveStatus(connectionId, message)');
+    expect(protocol).toContain("case 'profile_settings_response':");
+    expect(protocol).toContain('profileStatusRef.current?.receiveSettings(connectionId, message)');
+    expect(protocol).toContain("case 'profile_guide_response':");
+    expect(protocol).toContain('profileStatusRef.current?.receiveGuide(connectionId, message)');
+    expect(profile).toContain('profileStatusRef.current?.forget(view.connectionId)');
+    expect(profile).toContain('profileStatusRef.current?.hubForConnection(');
+    expect(protocol).toContain('profileStatusRef.current?.refuse(');
+    expect(app).toContain('profileMachines={profileStatusMachines}');
+    expect(app).toContain('profileStatusMachine={newSessionProfileStatus}');
   });
 });

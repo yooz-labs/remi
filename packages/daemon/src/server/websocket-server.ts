@@ -447,6 +447,20 @@ export class WebSocketServer {
           );
         }
 
+        // Liveness probes deliberately expose no daemon or connection metadata.
+        if (url.pathname === '/healthz') {
+          const livenessHeaders = { 'X-Content-Type-Options': 'nosniff' };
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            return new Response(null, {
+              status: 405,
+              headers: { ...livenessHeaders, Allow: 'GET, HEAD' },
+            });
+          }
+          return new Response(req.method === 'GET' ? '{"ok":true}' : null, {
+            headers: { ...jsonCorsHeaders, ...livenessHeaders, 'Cache-Control': 'no-store' },
+          });
+        }
+
         // Auth-info endpoint: lets clients probe whether this daemon will
         // require an Ed25519 challenge before opening the WebSocket. Only actual
         // TCP loopback with a valid daemon capability bypasses configured auth

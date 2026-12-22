@@ -8,16 +8,13 @@
 
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const SOURCE = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'App.tsx'),
-  'utf-8',
-);
+const SOURCE = readFileSync(new URL('../../src/hooks/useSecurePushEffects.ts', import.meta.url), 'utf8');
+const APP_SOURCE = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8');
 
 describe('App.tsx wires secure relay push (#1200)', () => {
   test('the manager registers through the relay connection with a native ticket', () => {
+    expect(APP_SOURCE).toContain('useSecurePushEffects(');
     expect(SOURCE).toContain('new SecurePushSubscriptions(');
     expect(SOURCE).toContain('registerRelayPush(connectionId as ConnectionId, registration)');
     expect(SOURCE).toContain('validate: () => validateNativePushRegistration(ticket)');
@@ -34,17 +31,17 @@ describe('App.tsx wires secure relay push (#1200)', () => {
     expect(SOURCE).toContain(
       "connection.mode === 'relay' && connection.status === 'connected' && connection.relayPin",
     );
-    expect(SOURCE).toContain('const targets = nativeIdentityKey === null ? [] :');
+    expect(SOURCE.replace(/\s+/g, '')).toContain('consttargets=nativeIdentityKey===null?[]:');
   });
 
   test('Settings offers the enable control only with a native identity and a relay machine', () => {
-    expect(SOURCE).toContain(
-      'nativeIdentity && hasRelayMachine ? () => enableNativeSecurePush(nativeIdentity) : undefined',
+    expect(APP_SOURCE.replace(/\s+/g, '')).toContain(
+      'nativeIdentity&&hasRelayMachine?()=>enableNativeSecurePush(nativeIdentity):undefined',
     );
   });
 
   test('forgetting a machine unregisters before the synchronous disconnect', () => {
-    const forget = SOURCE.slice(SOURCE.indexOf('forget={async () => {'));
+    const forget = APP_SOURCE.slice(APP_SOURCE.indexOf('forget={async () => {'));
     const unregister = forget.indexOf('void unregisterRelayPush(deviceConnectionId)');
     const disconnect = forget.indexOf('disconnectConnection(deviceConnectionId);');
     expect(unregister).toBeGreaterThan(-1);

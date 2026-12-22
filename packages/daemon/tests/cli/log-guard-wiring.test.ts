@@ -7,19 +7,21 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripComments } from '../helpers/strip-comments.ts';
 
 const src = (rel: string) => readFileSync(join(import.meta.dir, '../../src', rel), 'utf8');
-const cli = src('cli.ts');
+const cli = stripComments(src('cli.ts'));
 
-function cliFrom(marker: string, length = 1500): string {
-  const at = cli.indexOf(marker);
+function bodyFrom(source: string, marker: string, length = 1500): string {
+  const at = source.indexOf(marker);
   expect(at).toBeGreaterThanOrEqual(0);
-  return cli.slice(at, at + length);
+  return source.slice(at, at + length);
 }
 
 describe('long-lived processes keep their logs bounded (#729)', () => {
   test('a daemon or hub guards the files behind its stdout and stderr', () => {
-    const daemon = cliFrom('if (cliDaemonMode) {\n  console.log(serveMode');
+    expect(cli).toMatch(/if \(cliDaemonMode\) \{\s*await startHubOrDaemonRuntime\(/);
+    const daemon = bodyFrom(src('cli/hub-runtime.ts'), 'console.log(serveMode');
     expect(daemon).toMatch(/planStdioLogGuard\(\s*\[1, 2\],\s*\[/);
     expect(daemon).toContain('guardLogFiles(stdioLogs.guarded);');
     // Says what it guards, and why it guards nothing when it cannot.
@@ -30,7 +32,8 @@ describe('long-lived processes keep their logs bounded (#729)', () => {
   });
 
   test('a wrapper guards remi.log when it opened it', () => {
-    const wrapper = cliFrom('startLogFileSession(LOG_FILE');
+    expect(cli).toMatch(/\} else \{\s*await startWrapperRuntime\(/);
+    const wrapper = bodyFrom(src('cli/wrapper-runtime.ts'), 'startLogFileSession(LOG_FILE');
     expect(wrapper).toMatch(/if \(logSession\.path === LOG_FILE\) guardLogFiles\(\[LOG_FILE\]\);/);
   });
 });
