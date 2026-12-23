@@ -131,31 +131,37 @@ export class ComposerClient {
       digest: digest(bytes),
     };
   }
-  /** One chunk in flight, as the clients do. `each` runs after every acknowledged chunk. */
-  async upload(bytes: Uint8Array, each?: (seq: number) => unknown): Promise<ImageUploadResult> {
+  /** Begins an upload and gives the transfer that the session accepted. */
+  async accepted(bytes: Uint8Array): Promise<string> {
     const begin = this.begin(bytes);
     await this.send(begin);
-    const accepted = await this.reply(begin.id, 'the upload to begin');
-    if (accepted.type !== 'image_upload_accepted') throw new Error(JSON.stringify(accepted));
-    const { transferId } = accepted;
-    for (let at = 0, seq = 0; at < bytes.length; at += 32768, seq++) {
-      const chunk = {
-        ...this.uploadEnvelope(),
-        type: 'image_upload_chunk' as const,
-        transferId,
-        seq,
-        data: Buffer.from(bytes.subarray(at, at + 32768)).toString('base64url'),
-      };
+    const answer = await this.reply(begin.id, 'the upload to begin');
+    if (answer.type !== 'image_upload_accepted') throw new Error(JSON.stringify(answer));
+    return answer.transferId;
+  }
+  chunk(bytes: Uint8Array, transferId: string, seq: number) {
+    return {
+      ...this.uploadEnvelope(),
+      type: 'image_upload_chunk' as const,
+      transferId,
+      seq,
+      data: Buffer.from(bytes.subarray(seq * 32768, (seq + 1) * 32768)).toString('base64url'),
+    };
+  }
+  complete(transferId: string) {
+    return { ...this.uploadEnvelope(), type: 'image_upload_complete' as const, transferId };
+  }
+  /** One chunk in flight, as the clients do. `each` runs after every acknowledged chunk. */
+  async upload(bytes: Uint8Array, each?: (seq: number) => unknown): Promise<ImageUploadResult> {
+    const transferId = await this.accepted(bytes);
+    for (let seq = 0; seq * 32768 < bytes.length; seq++) {
+      const chunk = this.chunk(bytes, transferId, seq);
       await this.send(chunk);
       const answer = await this.reply(chunk.id, `chunk ${seq}`);
       if (answer.type !== 'image_upload_chunk_ack') throw new Error(JSON.stringify(answer));
       await each?.(seq);
     }
-    const complete = {
-      ...this.uploadEnvelope(),
-      type: 'image_upload_complete' as const,
-      transferId,
-    };
+    const complete = this.complete(transferId);
     await this.send(complete);
     // The largest image is read back in 320 steps, and then decoded.
     const staged = await this.reply(complete.id, 'the staged image', 30_000);
@@ -219,8 +225,6 @@ export async function connectDirect(
 export interface RelayChannel {
   readonly socket: Socket;
   readonly messages: ProtocolMessage[];
-  /** Every binary frame between this device and the Worker, in both directions. */
-  readonly frames: Uint8Array[];
   hubAck: HelloAckMessage | null;
   ended: boolean;
   send(message: ProtocolMessage): Promise<void>;
@@ -253,22 +257,21 @@ export async function connectRelay(
   socket.sendText(start.hello);
   const auth = await start.onHelloAck(await socket.text(10_000), Date.now());
   socket.sendText(auth.auth);
-  const frames: Uint8Array[] = [];
   const channel = await auth.onReady(await socket.text(10_000), Date.now(), {
-    emit: (bytes) => {
-      frames.push(Uint8Array.from(bytes));
-      socket.sendBinary(bytes);
-    },
+    emit: (bytes) => socket.sendBinary(bytes),
     close: (code) => socket.close(code),
   });
   const clients = new Map<string, ComposerClient>();
   const messages: ProtocolMessage[] = [];
   const raw = (bytes: string | Uint8Array) =>
     channel.send(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
+  // Every hello of a client names the same ones.
+  const capabilities = options.clientCapabilities && {
+    clientCapabilities: options.clientCapabilities,
+  };
   const relay: RelayChannel = {
     socket,
     messages,
-    frames,
     hubAck: null,
     ended: false,
     raw,
@@ -279,7 +282,7 @@ export async function connectRelay(
       await relay.send(
         createHello('fixture-device', 'fixture client', {
           resumeSessionId: child.sessionId,
-          ...(options.clientCapabilities && { clientCapabilities: options.clientCapabilities }),
+          ...capabilities,
         }),
       );
       await client.until(() => client.ack !== null, 'the child hello_ack');
@@ -297,7 +300,6 @@ export async function connectRelay(
     inbound = inbound
       .then(async () => {
         if (typeof bytes === 'string') return;
-        frames.push(Uint8Array.from(bytes));
         const opened = await channel.receive(bytes);
         if (!opened) return end();
         const message = deserialize(new TextDecoder().decode(opened));
@@ -312,7 +314,7 @@ export async function connectRelay(
       .catch(end);
   });
   if (options.hello === false) return relay;
-  await relay.send(createHello('fixture-device', 'fixture client'));
+  await relay.send(createHello('fixture-device', 'fixture client', { ...capabilities }));
   const deadline = Date.now() + 10_000;
   while (relay.hubAck === null) {
     if (Date.now() > deadline || relay.ended) throw new Error('The hub sent no hello_ack');

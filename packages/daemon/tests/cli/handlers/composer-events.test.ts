@@ -3,7 +3,10 @@
  * what a lost grant, attachment, binding or connection leaves. The programs are inert.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
-import type { ComposerSubmitRequest, UnlockedIdentity } from '@remi/shared';
+import { rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import type { ComposerSubmitRequest, ComposerSubmitResult, UnlockedIdentity } from '@remi/shared';
 import { paste, report, turn } from '../../composer/fixture.ts';
 import {
   type ComposerClient,
@@ -75,6 +78,17 @@ const outcome = (code: string) =>
   ['delivery_unknown', 'partial_input', 'receipt_expired'].includes(code)
     ? { outcome: 'uncertain', code }
     : { outcome: 'refused', code };
+
+/** Takes the devices' grant lock, as another process of this machine would, and gives its release. */
+function holdGrantLock({ state }: ComposerFixture): () => void {
+  const file = join(state, 'authorized_keys.json.lock');
+  const owner = { version: 1, ownerId: crypto.randomUUID(), pid: process.pid, host: hostname() };
+  writeFileSync(file, JSON.stringify({ ...owner, acquiredAt: Date.now() }), {
+    flag: 'wx',
+    mode: 0o600,
+  });
+  return () => rmSync(file);
+}
 
 describe('1. one message and one result', () => {
   for (const mode of ['direct', 'no-auth', 'relay'] as const)
@@ -278,6 +292,19 @@ describe('4. a grant that ends between the paste and the Enter', () => {
           expect(child.results[0]).toMatchObject(outcome('partial_input'));
           expect(child.results[0]).not.toHaveProperty('turnId');
           expect(await written(child)).toEqual([paste('half')]);
+          if (mode === 'direct') {
+            // The socket stays open, and the device reads only that much.
+            const result = await client.result(request, 0);
+            expect(result).toMatchObject(outcome('partial_input'));
+            expect(result).not.toHaveProperty('turnId');
+            expect(client.closed).toBe(false);
+          } else {
+            // The hub ends the channel, and the session's result stays behind it.
+            await client.until(() => client.closed, 'the channel to end');
+            expect(client.received.some(({ type }) => type === 'composer_submit_result')).toBe(
+              false,
+            );
+          }
         },
         TIMEOUT,
       );
@@ -384,7 +411,10 @@ describe('7. the connection closes while a message waits', () => {
       async () => {
         const { child, client } = await queue(mode);
         client.close();
-        await client.until(() => child.adapter.connectionCount === 0, 'the child socket to close');
+        // The turn still runs: the close itself ends the wait, and no later check of a write does.
+        await client.until(() => child.settled.length > 0, 'the cancellation');
+        expect(child.settled).toEqual([{ outcome: 'refused', code: 'unavailable' }]);
+        expect(child.adapter.connectionCount).toBe(0);
         await child.command('idle');
         await Bun.sleep(400);
         expect(await written(child)).toEqual([]);
@@ -394,11 +424,30 @@ describe('7. the connection closes while a message waits', () => {
     );
 
   test(
+    'over signed Direct one with an image is dropped at once as well',
+    async () => {
+      const { child, client } = await start('direct', 'opencode');
+      const { artifactId } = await client.upload(PNG);
+      await child.command('busy');
+      const request = client.request('look', { attachments: [artifactId] });
+      expect(await client.submit(request)).toMatchObject({ delivery: 'queued' });
+      client.close();
+      await client.until(() => child.settled.length > 0, 'the cancellation');
+      expect(child.settled).toEqual([{ outcome: 'refused', code: 'unavailable' }]);
+      await child.command('idle');
+      await Bun.sleep(400);
+      expect(await written(child)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     'over signed Direct it is written once, and nobody gets a result',
     async () => {
       const { child, client, connect } = await queue('direct');
       client.close();
       await client.until(() => child.adapter.connectionCount === 0, 'the socket to close');
+      expect(child.settled).toEqual([]);
       const other = await connect();
       await child.command('idle');
       await client.until(() => child.launched.bytes().endsWith('\r'), 'the queued message');
@@ -411,6 +460,44 @@ describe('7. the connection closes while a message waits', () => {
     },
     TIMEOUT,
   );
+
+  for (const revoked of [false, true])
+    test(
+      `also when it closes before the device could hear that it waits${revoked ? ', unless the grant ends' : ''}`,
+      async () => {
+        const { running, child, client } = await start('direct', 'opencode');
+        await child.command('busy');
+        const [connection] = child.adapter.directConnections();
+        let release = () => {};
+        child.onceWaiting(() => {
+          // Another process has the lock, so the first result has to wait, and then the socket closes.
+          release = holdGrantLock(running);
+          setTimeout(() => child.adapter.closeConnection(connection?.id ?? '', 'fixture'), 0);
+        });
+        void client.send(client.request('later'));
+        await client.until(() => client.closed, 'the socket to close');
+        await Bun.sleep(300);
+        release();
+        // Nobody was told anything, and the message still waits.
+        expect(child.results).toEqual([]);
+        expect(child.settled).toEqual([]);
+        if (revoked) running.revoke();
+        await child.command('idle');
+        if (revoked) {
+          await client.until(() => child.settled.length > 0, 'the refusal');
+          expect(child.settled).toMatchObject([{ outcome: 'refused' }]);
+          expect(await written(child)).toEqual([]);
+          return;
+        }
+        await client.until(() => child.launched.bytes().endsWith('\r'), 'the queued message');
+        await child.launched.took('later');
+        await client.until(() => child.settled.length > 0, 'the outcome');
+        expect(child.settled).toMatchObject([{ outcome: 'accepted' }]);
+        expect(await written(child)).toEqual([`${paste('later')}\r`]);
+        expect(child.results).toEqual([]);
+      },
+      TIMEOUT,
+    );
 
   const ends: Record<string, (it: { running: ComposerFixture; child: ComposerChild }) => unknown> =
     {
@@ -454,9 +541,71 @@ describe('7. the connection closes while a message waits', () => {
         'the detach',
       );
       client.close();
-      await client.until(() => child.adapter.connectionCount === 0, 'the socket to close');
+      await client.until(() => child.settled.length > 0, 'the cancellation');
+      expect(child.settled).toEqual([{ outcome: 'refused', code: 'unavailable' }]);
       await child.command('idle');
       await Bun.sleep(400);
+      expect(await written(child)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+});
+
+describe('requests that wait for the grant lock', () => {
+  /** A hundred at once from one connection, while another process has the lock. */
+  async function flood() {
+    const it = await start('direct', 'claude');
+    const { running, child, client } = it;
+    const id = child.adapter.directConnections()[0]?.id ?? '';
+    const { trust } = running;
+    const tries = { count: 0 };
+    const ask = trust.withAuthorizationEpochNonblocking.bind(trust);
+    trust.withAuthorizationEpochNonblocking = (...args) => {
+      tries.count += 1;
+      return ask(...args);
+    };
+    const release = holdGrantLock(running);
+    const answers: ComposerSubmitResult[] = [];
+    const requests = Array.from({ length: 100 }, (_, at) => client.request(`text ${at}`));
+    const from = performance.now();
+    const all = Promise.all(
+      requests.map((request) =>
+        child.service.handle(id, request, (result) => answers.push(result)),
+      ),
+    );
+    return { ...it, id, tries, release, answers, all, from };
+  }
+
+  test(
+    'are 32 at most for one connection, and wait together',
+    async () => {
+      const { child, connect, release, answers, all, from } = await flood();
+      // The others are refused at once and in the same step, so nothing of them is kept.
+      expect(answers.map(({ seq }) => seq)).toEqual(Array.from({ length: 68 }, (_, at) => at + 33));
+      for (const answer of answers) expect(answer).toMatchObject(outcome('unavailable'));
+      await all;
+      // One wait of 250 ms for each would be eight seconds.
+      expect(performance.now() - from).toBeLessThan(4000);
+      expect(answers).toHaveLength(100);
+      release();
+      expect(await written(child)).toEqual([]);
+      const again = await connect();
+      expect(await again.submit(again.request('/model'))).toMatchObject({ outcome: 'accepted' });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'end with their connection',
+    async () => {
+      const { child, client, id, tries, release, all } = await flood();
+      await client.until(() => tries.count > 1, 'another try');
+      child.adapter.closeConnection(id, 'fixture');
+      const { count } = tries;
+      await all;
+      await Bun.sleep(300);
+      expect(tries.count).toBe(count);
+      release();
       expect(await written(child)).toEqual([]);
     },
     TIMEOUT,

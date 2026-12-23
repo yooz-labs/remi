@@ -25,6 +25,7 @@ import {
   relayV2,
 } from '@remi/shared';
 import { startWorker } from '../../../signaling/tests/e2e/harness.ts';
+import { AdapterRegistry } from '../../src/adapters/adapter-registry.ts';
 import type { AdapterEvents } from '../../src/adapters/connection-adapter.ts';
 import { WebSocketAdapter } from '../../src/adapters/websocket-adapter.ts';
 import { Authenticator } from '../../src/auth/authenticator.ts';
@@ -46,8 +47,12 @@ import {
   sessionHasChatWriter,
 } from '../../src/cli/handlers/session-list-entries.ts';
 import { StructuredChatService } from '../../src/cli/handlers/structured-chat-events.ts';
+import { createConnectionWiring } from '../../src/cli/session-endpoints.ts';
+import type { RemiStatus } from '../../src/cli/status-writer.ts';
 import { composerOf } from '../../src/composer/index.ts';
-import type { SessionComposer } from '../../src/composer/index.ts';
+import type { QueuedSend, SessionComposer } from '../../src/composer/index.ts';
+import { HarnessRegistry } from '../../src/harness/registry.ts';
+import type { InputOutcome, RegisteredHarnessSession } from '../../src/harness/types.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { HubRelay } from '../../src/remote/hub-relay.ts';
 import { NotificationDeviceStore } from '../../src/remote/notification-device-store.ts';
@@ -60,6 +65,7 @@ import { ImageStagingService } from '../../src/tunnel/image-staging-service.ts';
 import { Fixtures, type HarnessName, type Launched } from '../composer/fixture.ts';
 import { directTlsFixture } from './direct-tls-fixture.ts';
 import { emptySidecar, noProfiles, noProfilesRelayPolicy, noRecord } from './no-profiles-policy.ts';
+import { tapWorker } from './worker-tap.ts';
 
 export const COMPOSER_MODES = ['direct', 'direct-tls', 'relay', 'no-auth'] as const;
 export type ComposerMode = (typeof COMPOSER_MODES)[number];
@@ -90,6 +96,10 @@ export interface ComposerFixtureOptions {
   readonly host?: string;
   /** An older hub in front of the sessions, and the capabilities that it lists. */
   readonly hub?: { readonly relay: typeof HubRelay; readonly capabilities: readonly string[] };
+  /** Sessions whose harness gave no input driver. */
+  readonly driverless?: boolean;
+  /** Record every frame between the Worker and its peers. */
+  readonly tapWorker?: boolean;
   /** Test seam: let another harness's composer queue as well. */
   readonly queues?: (harness: ComposerHarness) => boolean;
 }
@@ -121,7 +131,10 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
   const program: HarnessName = harness === 'opencode' ? 'claude' : harness;
   const launched: Launched = await programs.launch(program);
   await launched.start();
-  const { sessionId, registry, registered: session } = launched;
+  const { sessionId, registry } = launched;
+  const session: RegisteredHarnessSession = options.driverless
+    ? { ...launched.registered, input: undefined }
+    : launched.registered;
   let { bindings } = launched;
   if (harness === 'opencode') {
     const store = new SessionStore(join(state, 'opencode-sessions.json'));
@@ -180,8 +193,23 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     harnessFor,
     directAdapter: adapterOf,
   };
+  /** The final outcome of every send that waited, also of one that nobody hears about. */
+  const settled: InputOutcome[] = [];
+  const waiting: { next: (() => unknown) | undefined } = { next: undefined };
   const service = new SessionComposerService({
     ...shared,
+    // Where the daemon puts a delegated worker's inbox. It passes a send on, and sees it wait.
+    humanChat: async (effect) => {
+      const sent = await effect();
+      const { outcome, final } = sent as Partial<QueuedSend>;
+      if (outcome === 'queued' && final) {
+        void final.then((value) => settled.push(value));
+        const { next } = waiting;
+        waiting.next = undefined;
+        next?.();
+      }
+      return sent;
+    },
     authEnabled,
     images: () => images,
     mayUpload,
@@ -254,6 +282,67 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       () => session.decisions.screen,
     ),
   });
+  // The daemon's own wiring of a disconnect, over this session's services.
+  let status: RemiStatus = {
+    pid: process.pid,
+    connections: 0,
+    sessionStatus: 'idle',
+    adapters: [],
+    wsPort: 0,
+    sessionId,
+    repo: '',
+    branch: '',
+  };
+  const { connectionHandlers } = createConnectionWiring({
+    cancelOrphanTimeout: () => {},
+    capabilitiesForConnection: () => DAEMON_CAPABILITIES,
+    currentOwnedSession: () => null,
+    forgetConnectionToken: () => {},
+    harnessId: program,
+    harnessRegistry: new HarnessRegistry({}),
+    hubClientTracker: null,
+    machineDescriptor: () => undefined,
+    profileUsageHandlers: {
+      forget: () => {},
+      tick: () => {},
+      onProfileUsageRequest: () => {},
+      onProfileUsageRefreshRequest: async () => {},
+    },
+    registry: new AdapterRegistry(),
+    REMI_VERSION: 'fixture',
+    get remiStatus() {
+      return status;
+    },
+    sendToConnection: send,
+    serveMode: false,
+    sessionAcceptsChat: () => sessionHasChatWriter(session),
+    sessionChatModeFor: () => sessionChatMode(session),
+    sessionRegistry: registry,
+    subagentBoard: {
+      boardFor: () => undefined,
+      publishState: () => {},
+      recordAgentInput: () => {},
+      agentRowsFor: () => [],
+      replayAgentRows: () => {},
+      showAttention: () => {},
+      controlTarget: () => null,
+    },
+    subagentBoardFor: () => undefined,
+    terminalViewService: {},
+    updateRemiStatus: (patch) => {
+      status = { ...status, ...patch };
+    },
+    waitForBrowserStartup: async () => true,
+    endpoints: {
+      browserLinkService: undefined,
+      composerService: service,
+      fileDownloadSessionHost: undefined,
+      imageInsertionCoordinator: insertion,
+      imageStagingService: images,
+      structuredChatService: structured,
+    },
+    delegation: { subagentControlService: undefined },
+  });
   const adapter: WebSocketAdapter = new WebSocketAdapter(
     {
       host: options.host ?? '127.0.0.1',
@@ -270,14 +359,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
         registry.attachConnection(sessionId, id);
         send(id, hello(id));
       },
-      onDisconnect(id) {
-        // The order of `connection-events.ts`: the composer first, while the attachment is known.
-        service.forgetConnection(id);
-        registry.detachConnection(id);
-        structured?.forgetConnection(id);
-        void images?.invalidateConnection(id);
-        insertion?.invalidateConnection(id);
-      },
+      onDisconnect: (id, reason) => void connectionHandlers.onDisconnect(id, reason),
       onDetachSession: (id) => registry.detachConnection(id),
       onSessionListRequest: (id, request) => {
         send(id, createSessionListResponse(rows(), request));
@@ -345,6 +427,11 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     requests,
     /** Every composer result this session sent, also into a socket that nobody reads any more. */
     results,
+    settled,
+    /** Run `effect` once, in the step in which the next send starts to wait. */
+    onceWaiting: (effect: () => unknown) => {
+      waiting.next = effect;
+    },
     /** The binding that a client puts into its request. */
     binding: () => ({ harness, harnessSessionId: identity()?.harnessSessionId ?? null }),
     turns,
@@ -414,6 +501,8 @@ export async function startComposerFixture(options: ComposerFixtureOptions) {
     // Before the programs: they change PATH.
     const worker = mode === 'relay' ? await startWorker() : undefined;
     if (worker) cleanups.push(() => worker.stop());
+    const tap = worker && options.tapWorker ? tapWorker(worker.wsUrl) : undefined;
+    if (tap) cleanups.push(tap.stop);
     const certificate = mode === 'direct-tls' ? directTlsFixture() : undefined;
     if (certificate) cleanups.push(certificate.cleanup);
 
@@ -534,6 +623,8 @@ export async function startComposerFixture(options: ComposerFixtureOptions) {
       identity,
       trust,
       worker,
+      /** With `tapWorker`: the frames at both ends of the Worker so far. */
+      workerFrames: tap?.frames ?? [],
       relay,
       /** What the hub logged. */
       hubLog,

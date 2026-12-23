@@ -13,6 +13,7 @@ import type {
   ComposerSupport,
   UUID,
 } from '@remi/shared';
+import { sameComposerBinding } from '@remi/shared';
 import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
 import {
@@ -34,6 +35,8 @@ import type { ImageStagingService } from '../../tunnel/image-staging-service';
 
 const MAX_CONNECTIONS = 128;
 const MAX_SESSIONS = 64;
+/** Requests of one connection that are not answered yet. Clients send one at a time. */
+const MAX_PENDING = 32;
 /** Another process can hold the grant's lock for a moment, which is no revocation. */
 const LOCK_WAIT_MS = 250;
 
@@ -88,6 +91,13 @@ interface Queued {
   detached: boolean;
 }
 
+/** What one connection has sent that is not answered yet. */
+interface Arrivals {
+  pending: number;
+  /** The capture before the next one: requests keep the order they arrived in. */
+  last: Promise<unknown>;
+}
+
 interface Pair {
   readonly sequence: ComposerSequence;
   authority: Authority | null;
@@ -109,8 +119,7 @@ export class SessionComposerService {
   // Never evict a live pair: forgetting its high-water mark would permit old input again.
   private readonly connections = new Map<UUID, Map<UUID, Pair>>();
   private readonly queued = new Set<Queued>();
-  /** Per connection, the capture before the next one: requests keep the order they arrived in. */
-  private readonly arrivals = new Map<UUID, Promise<unknown>>();
+  private readonly arrivals = new Map<UUID, Arrivals>();
   private closed = false;
 
   constructor(private readonly host: ComposerServiceHost) {}
@@ -231,21 +240,33 @@ export class SessionComposerService {
       : this.host.identityStore.withAuthorizationEpochNonblocking(device, operation, migrate);
   }
 
-  private capture(connection: Connection, route: Route, sessionId: UUID) {
+  /** The wait counts from the arrival, so requests that came together share one and not a chain. */
+  private capture(connection: Connection, route: Route, sessionId: UUID, arrivals: Arrivals) {
     const device = route === 'local' ? null : connectionDeviceKey(connection);
-    const captured = (this.arrivals.get(connection.id) ?? Promise.resolve()).then(() =>
-      this.patiently(() =>
-        this.locked(device, (grant) => this.authority(connection, route, sessionId, grant), true),
+    const arrived = performance.now();
+    const captured = arrivals.last.then(() =>
+      this.patiently(
+        connection,
+        () =>
+          this.locked(device, (grant) => this.authority(connection, route, sessionId, grant), true),
+        arrived,
       ),
     );
-    this.arrivals.set(connection.id, captured);
+    arrivals.last = captured;
     return captured;
   }
 
-  /** Try again while only the lock is busy. Null when it stays so, or when `operation` throws. */
-  private async patiently<T>(operation: () => T): Promise<T | null> {
-    const deadline = performance.now() + LOCK_WAIT_MS;
-    for (;;) {
+  /**
+   * Try again while only the lock is busy. Null when it stays so, when `operation` throws, and
+   * without another try once the connection has closed.
+   */
+  private async patiently<T>(
+    connection: Connection,
+    operation: () => T,
+    since = performance.now(),
+  ): Promise<T | null> {
+    const deadline = since + LOCK_WAIT_MS;
+    while (!this.closed && this.connection(connection.id) === connection) {
       try {
         return operation();
       } catch (error) {
@@ -254,6 +275,7 @@ export class SessionComposerService {
         await Bun.sleep(5);
       }
     }
+    return null;
   }
 
   /**
@@ -320,13 +342,41 @@ export class SessionComposerService {
   ): Promise<void> {
     const connection = this.connection(id);
     const route = connection && this.route(connection);
-    const authority =
-      connection && route ? await this.capture(connection, route, request.sessionId) : null;
-    const pair =
-      connection && route && connection === this.connection(id)
-        ? this.pair(id, request.sessionId)
-        : null;
-    if (this.closed || !connection || !pair) {
+    // Before anything waits or is kept: the limits of a pair count only after the capture.
+    const arrivals = route ? this.arrivalsOf(id) : null;
+    if (!connection || !route || !arrivals || arrivals.pending >= MAX_PENDING) {
+      deliver(composerResult(request, UNAVAILABLE));
+      return;
+    }
+    arrivals.pending += 1;
+    try {
+      await this.admitted(connection, route, arrivals, request, deliver);
+    } finally {
+      arrivals.pending -= 1;
+    }
+  }
+
+  private arrivalsOf(id: UUID): Arrivals | null {
+    let arrivals = this.arrivals.get(id);
+    if (!arrivals) {
+      if (this.closed || this.arrivals.size >= MAX_CONNECTIONS) return null;
+      arrivals = { pending: 0, last: Promise.resolve() };
+      this.arrivals.set(id, arrivals);
+    }
+    return arrivals;
+  }
+
+  private async admitted(
+    connection: Connection,
+    route: Route,
+    arrivals: Arrivals,
+    request: ComposerSubmitRequest,
+    deliver: (result: ComposerSubmitResult) => void,
+  ): Promise<void> {
+    const { id } = connection;
+    const authority = await this.capture(connection, route, request.sessionId, arrivals);
+    const pair = connection === this.connection(id) ? this.pair(id, request.sessionId) : null;
+    if (this.closed || !pair) {
       deliver(composerResult(request, UNAVAILABLE));
       return;
     }
@@ -346,9 +396,10 @@ export class SessionComposerService {
       if (result.outcome !== 'accepted' || result.delivery !== 'queued')
         await this.report(connection, authority, result, deliver);
       else if (!authority || !(await this.owned(authority, () => deliver(result))))
-        // Whoever may not hear that it waits gets one result only, that it was not sent.
+        // Whoever may not hear that it waits gets one result only, that it was not sent. A send that
+        // outlives its closed connection has nobody to tell, and its write asks for the grant again.
         for (const entry of this.queued)
-          if (entry.id === request.id && entry.authority === authority)
+          if (entry.id === request.id && entry.authority === authority && !entry.detached)
             entry.send.cancel('unavailable');
     } finally {
       first.resolve();
@@ -373,11 +424,7 @@ export class SessionComposerService {
 
   private async send(authority: Authority, request: ComposerSubmitRequest) {
     const { binding, attachments } = request;
-    if (
-      binding.harness !== authority.harness ||
-      binding.harnessSessionId !== authority.harnessSessionId
-    )
-      return refused('binding_changed');
+    if (!sameComposerBinding(binding, authority)) return refused('binding_changed');
     if (attachments && !authority.takesImages) return refused('unsupported');
     const images = attachments ? await this.reserve(authority, attachments) : null;
     if (attachments && !images) return refused('attachment_unavailable');
@@ -462,7 +509,7 @@ export class SessionComposerService {
     const { harness, harnessSessionId } = authority;
     if (!service || !authority.device || harnessSessionId === null) return null;
     let images: ImageReservation | null = null;
-    await this.patiently(() =>
+    await this.patiently(authority.connection, () =>
       this.hold(authority, (grant) => {
         images = service.reserveInsideLock(
           grant,
@@ -477,7 +524,10 @@ export class SessionComposerService {
   }
 
   private async owned(authority: Authority, deliver: () => void): Promise<boolean> {
-    return (await this.patiently(() => this.hold(authority, deliver, { learned: true }))) === true;
+    const held = await this.patiently(authority.connection, () =>
+      this.hold(authority, deliver, { learned: true }),
+    );
+    return held === true;
   }
 
   /** The result, to the sender it belongs to. Without its authority the socket gets a reduced one. */
@@ -520,6 +570,7 @@ export class SessionComposerService {
   close(): void {
     this.closed = true;
     for (const id of [...this.connections.keys()]) this.forgetConnection(id);
+    this.arrivals.clear();
     for (const entry of [...this.queued]) entry.send.cancel('unavailable');
   }
 }

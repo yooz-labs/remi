@@ -11,13 +11,13 @@ import {
   RELAY_CHAT_AUTHORITY_HEADER,
   encodeRelayChatAuthority,
 } from '../../../src/auth/relay-chat-authority.ts';
-import { SessionComposerService } from '../../../src/cli/handlers/composer-events.ts';
 import { SecurePushStore } from '../../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../../src/remote/relay-device-store.ts';
 import {
   type DirectOptions,
   JPEG,
   connectDirect,
+  connectRelay,
   newDevice,
 } from '../../helpers/composer-client.ts';
 import {
@@ -222,22 +222,31 @@ describe('with authentication off', () => {
   );
 });
 
-test(
-  'a session without a driver is not offered, and an unknown one is not described',
-  async () => {
-    const { running, child } = await start({ mode: 'no-auth' });
-    const { launched } = child;
-    const service = new SessionComposerService({
-      authEnabled: false,
-      identityStore: running.trust,
-      sessions: launched.registry,
-      bindings: child.bindings,
-      harnessFor: (id) =>
-        id === child.sessionId ? { ...launched.registered, input: undefined } : undefined,
-      directAdapter: () => child.adapter,
-    });
-    expect(service.supportOf(child.sessionId)).toEqual({ input: false, attachments: false });
-    expect(service.supportOf(crypto.randomUUID())).toBeUndefined();
-  },
-  TIMEOUT,
-);
+for (const mode of ['direct', 'no-auth', 'relay'] as const)
+  test(
+    `a session without a driver says so over ${mode}, and still speaks the contract`,
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({
+        mode,
+        driverless: true,
+        devices: [device.publicKeyRaw],
+      });
+      const client =
+        mode === 'relay'
+          ? await (await connectRelay(running, device)).open(child)
+          : await connectDirect(running, child, { ...(mode === 'direct' && { device }) });
+      const none = { input: false, attachments: false };
+      expect(client.ack).toMatchObject({ sessionId: child.sessionId, composer: none });
+      expect(client.ack?.capabilities).toContain('unified_composer');
+      expect(child.rows()[0]?.composer).toEqual(none);
+      expect(await client.submit(client.request('no'))).toMatchObject({
+        outcome: 'refused',
+        code: 'unavailable',
+      });
+      expect(await child.written()).toBe('');
+      // One that this daemon does not host is not described at all.
+      expect(child.service.supportOf(crypto.randomUUID())).toBeUndefined();
+    },
+    TIMEOUT,
+  );
