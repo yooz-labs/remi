@@ -74,6 +74,8 @@ const AUTHORITY_GRACE_MS = 50;
 interface StrictIngress {
   readonly requestId: string;
   readonly sessionId: string;
+  /** An image upload, which also needs the device's own hello to the machine. */
+  readonly image: boolean;
   /** What the device gets when the frame never left the hub. */
   readonly unavailable: () => ProtocolMessage;
 }
@@ -86,6 +88,7 @@ function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
     return {
       requestId: request.id,
       sessionId: request.sessionId,
+      image: false,
       unavailable: () => composerResult(request, { outcome: 'refused', code: 'unavailable' }),
     };
   }
@@ -107,6 +110,7 @@ function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
   return {
     requestId,
     sessionId,
+    image: isUpload(operation),
     // The members keep the order in which v0.9.x clients read them.
     unavailable: () => {
       const envelope = { id: generateId(), timestamp: now(), sessionId, requestId };
@@ -1156,7 +1160,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       throw new Error('RELAY_REVOKED');
     try {
       if (!peer.proxy) throw new Error('CHILD_UNAVAILABLE');
-      await peer.proxy.sendOriginal(frame.sessionId, original);
+      // That hello says whether this is a native caller, so no image goes ahead of it.
+      if (frame.image && peer.connection?.isConnected !== true) throw new Error('RELAY_NO_HELLO');
+      await peer.proxy.sendOriginal(frame.sessionId, original, { image: frame.image });
     } catch {
       // sendOriginal consumes ownership before ws.send. A send throw retires that owner
       // and synchronously cancels this peer via install's failed callback. Only a still-current
