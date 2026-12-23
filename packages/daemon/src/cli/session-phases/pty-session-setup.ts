@@ -264,6 +264,10 @@ export function createPtySessionForSession(
   const command = launch?.command ?? 'claude';
   const env = launch?.childEnv ?? buildClaudeChildEnv(wsPort, reservedRows);
 
+  // One reading for both: whoever gets the output answers the program's queries.
+  const localTerminalFd = (): number | null =>
+    passThrough && !isWrapperDetached() ? getPtyStdoutFd() : null;
+
   const ptySession: PTYSession = new PTYSession(
     {
       command,
@@ -272,13 +276,13 @@ export function createPtySessionForSession(
       size: termSize,
       env,
       completeEnv: launch?.completeEnv ?? false,
-      hasLocalTerminal: passThrough,
+      hasLocalTerminal: () => localTerminalFd() !== null,
     },
     {
       onRawData: (data: Uint8Array) => {
         // Write to the local terminal when wrapper is still attached.
-        const stdoutFd = getPtyStdoutFd();
-        if (passThrough && stdoutFd !== null && !isWrapperDetached()) {
+        const stdoutFd = localTerminalFd();
+        if (stdoutFd !== null) {
           let wroteToLocalTerminal = false;
           try {
             fs.writeSync(stdoutFd, data);

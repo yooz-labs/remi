@@ -74,10 +74,11 @@ export interface PTYSessionConfig {
   readonly size?: TerminalSize;
 
   /**
-   * Whether a local terminal shows this session and answers the program's queries. Only `false`
-   * lets the session answer the OSC 7501 query itself. Default: true.
+   * Whether a local terminal shows this session's output now and so answers the program's queries.
+   * Only `false` lets the session answer the OSC 7501 query itself. It is read at each query, after
+   * the output that holds it was passed on, because a terminal can detach. Default: always true.
    */
-  readonly hasLocalTerminal?: boolean;
+  readonly hasLocalTerminal?: () => boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -172,7 +173,7 @@ export class PTYSession {
       env: config.env ?? {},
       completeEnv: config.completeEnv ?? false,
       size: config.size ?? DEFAULT_SIZE,
-      hasLocalTerminal: config.hasLocalTerminal ?? true,
+      hasLocalTerminal: config.hasLocalTerminal ?? (() => true),
     };
   }
 
@@ -517,7 +518,7 @@ export class PTYSession {
    * a terminal reply: it has no origin, so it is neither a draft nor an Escape.
    */
   private answerAgentStateQuery(): void {
-    if (this.config.hasLocalTerminal) return;
+    if (this.config.hasLocalTerminal()) return;
     void this.enqueueWrite(() => {
       if (this.state === 'running' && this.process?.terminal) {
         this.termWrite(AGENT_STATE_QUERY_REPLY);
@@ -668,7 +669,6 @@ export class PTYSession {
     this.observeRead((observer) => observer.output(data));
     // `observeFromLaunch` has one observer, which terminal capture uses, so these read here.
     this.modes.observe(data);
-    this.agentState.observe(data);
     // Emit raw bytes first for direct terminal pass-through (no decode/encode).
     // Isolate so a throw here does not prevent text processing from running.
     try {
@@ -676,6 +676,9 @@ export class PTYSession {
     } catch (err) {
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
+    // After the pass-through, which can find out that the local terminal is gone: a query in this
+    // chunk is then Remi's to answer.
+    this.agentState.observe(data);
     // Then decode for text processing (stream: true handles split UTF-8)
     const text = this.textDecoder.decode(data, { stream: true });
     if (text.length > 0) {

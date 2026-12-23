@@ -347,7 +347,7 @@ describe('the OSC 7501 query', () => {
 
   test('is answered once per query without a local terminal, and is neither draft nor Escape', async () => {
     let escapes = 0;
-    const session = await open({ startup: query, config: { hasLocalTerminal: false } });
+    const session = await open({ startup: query, config: { hasLocalTerminal: () => false } });
     session.input.onBareEscape(() => escapes++);
     await until(() => received().length > 0, 'the answer');
     expect(await settled(session)).toBe(AGENT_STATE_QUERY_REPLY);
@@ -355,7 +355,7 @@ describe('the OSC 7501 query', () => {
   });
 
   test('is left to the local terminal, with zero bytes from Remi', async () => {
-    for (const config of [{ hasLocalTerminal: true }, {}]) {
+    for (const config of [{ hasLocalTerminal: () => true }, {}]) {
       fs.writeFileSync(file, '');
       const session = await open({ startup: query, config });
       expect(await settled(session)).toBe('');
