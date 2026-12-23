@@ -340,6 +340,57 @@ describe('submitBracketedInput', () => {
     }
   });
 
+  test('text of submitInput whose Enter was refused is a draft, unless it went to a dialog', async () => {
+    for (const [target, after] of [
+      ['message', 'draft'],
+      ['dialog', 'clean'],
+    ] as const) {
+      const session = await open();
+      await session.submitInput('hello', (phase) => phase === 'text', target);
+      expect([target, session.input.state]).toEqual([target, after]);
+      // Refused before the text, there is nothing in the box.
+      const other = await open();
+      await other.submitInput('hello', () => false, target);
+      expect(other.input.state).toBe('clean');
+    }
+  });
+
+  test('an Enter whose commit asks to be tried again is written once, or never', async () => {
+    const session = await open();
+    let asked = 0;
+    expect(
+      await session.submitBracketedInput('hello', (phase, write) => {
+        if (phase === 'enter' && ++asked < 3) return 'retry';
+        return always(phase, write);
+      }),
+    ).toBe('submitted');
+    expect([asked, await settled(session)]).toEqual([3, `${paste('hello')}\r`]);
+    fs.writeFileSync(file, '');
+    const other = await open();
+    const result = await other.submitBracketedInput('hello', (phase, write) => {
+      if (phase === 'enter') return ++asked < 6 ? 'retry' : false;
+      return always(phase, write);
+    });
+    expect([result, other.input.state]).toEqual(['partial', 'draft']);
+    expect(await settled(other)).toBe(paste('hello'));
+  });
+
+  test('each Enter that sends a message is announced after it, and no other write is', async () => {
+    const session = await open();
+    let enters = 0;
+    const remove = session.onMessageEnter(() => enters++);
+    await session.submitInput('one');
+    await session.submitBracketedInput('two', always);
+    expect(enters).toBe(2);
+    await session.submitInput('1', undefined, 'dialog');
+    await session.submitInput('three', (phase) => phase === 'text');
+    await session.write('typed\r', undefined, 'local');
+    expect(enters).toBe(2);
+    remove();
+    await session.submitInput('four');
+    expect(enters).toBe(2);
+  });
+
   test('a dialog answer leaves a draft that a person has open', async () => {
     const session = await open();
     await session.write('hello', undefined, 'local');

@@ -102,8 +102,11 @@ export type InputPhase = 'text' | 'enter';
  * What happened to the bytes decides the `BracketedInputResult`, never this return value or an
  * exception, so a failure after the write causes no retry. An exception, and a return value that
  * does not match, are reported through `onError` with the phase and the outcome of the write.
+ *
+ * For the Enter it may return `retry` instead of calling `write`, to be asked again shortly. Other
+ * writes wait meanwhile, so the caller must stop returning it after a short time.
  */
-export type InputCommit = (phase: InputPhase, write: () => void) => boolean;
+export type InputCommit = (phase: InputPhase, write: () => void) => boolean | 'retry';
 /**
  * - `submitted`: the paste and its Enter were written.
  * - `refused`: nothing was written.
@@ -114,6 +117,9 @@ export type BracketedInputResult = 'submitted' | 'refused' | 'partial' | 'unknow
 
 /** NUL, ESC, every other C0 control except tab and newline, DEL, and the C1 controls. */
 const UNSAFE_IN_PASTE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
+
+/** How soon an Enter whose `commit` returned `retry` is asked for again. */
+const ENTER_RETRY_MS = 10;
 
 /** Default terminal size */
 const DEFAULT_SIZE: TerminalSize = {
@@ -171,6 +177,7 @@ export class PTYSession {
     onReport: (report) => this.publishAgentState(report),
   });
   private readonly agentStateListeners = new Set<(report: AgentStateReport) => void>();
+  private readonly messageEnterListeners = new Set<() => void>();
 
   constructor(
     config: PTYSessionConfig = {},
@@ -417,6 +424,7 @@ export class PTYSession {
    *
    * With the target `dialog`, `input` does not wait for a submit signal for this Enter. Otherwise
    * the next message's signal would be taken for it, and that message would stay a draft (U1a).
+   * A message whose text was written and whose Enter was not leaves `input` a draft.
    */
   async submitInput(
     text: string,
@@ -438,18 +446,25 @@ export class PTYSession {
       if (guard && !guard('text')) return;
       // Write the text first
       this.termWrite(text);
+      let entered = false;
+      try {
+        // Small delay to let Claude Code process the text
+        await this.submitDelay();
 
-      // Small delay to let Claude Code process the text
-      await this.submitDelay();
-
-      if (this.state !== 'running' || !this.process?.terminal) {
-        throw new Error(`Cannot write to session in state: ${this.state}`);
+        if (this.state !== 'running' || !this.process?.terminal) {
+          throw new Error(`Cannot write to session in state: ${this.state}`);
+        }
+        // A prompt can also appear during the text-to-Enter delay (#1488).
+        if (guard && !guard('enter')) return;
+        // Send CR (Enter key) separately
+        this.termWrite('\r');
+        entered = true;
+      } finally {
+        if (target === 'message') {
+          if (entered) this.noteMessageEnter();
+          else this.input.markDraft();
+        }
       }
-      // A prompt can also appear during the text-to-Enter delay (#1488).
-      if (guard && !guard('enter')) return;
-      // Send CR (Enter key) separately
-      this.termWrite('\r');
-      if (target === 'message') this.input.noteEnter();
     });
   }
 
@@ -479,9 +494,13 @@ export class PTYSession {
           waited = false;
           this.reportInputFailure('delay', 'not-called', errorName(error));
         }
-        const enter = waited ? this.commitWrite('enter', '\r', commit) : 'not-called';
+        let enter = waited ? this.commitWrite('enter', '\r', commit) : 'not-called';
+        while (enter === 'retry') {
+          await Bun.sleep(ENTER_RETRY_MS);
+          enter = this.commitWrite('enter', '\r', commit);
+        }
         if (enter === 'written') {
-          this.input.noteEnter();
+          this.noteMessageEnter();
           return 'submitted';
         }
         if (enter === 'failed') {
@@ -502,7 +521,7 @@ export class PTYSession {
     phase: InputPhase,
     data: string,
     commit: InputCommit,
-  ): 'written' | 'failed' | 'not-called' {
+  ): 'written' | 'failed' | 'not-called' | 'retry' {
     if (this.state !== 'running' || !this.process?.terminal || !this.modes.bracketedPaste) {
       return 'not-called';
     }
@@ -517,7 +536,8 @@ export class PTYSession {
     };
     try {
       const called = commit(phase, write);
-      if (called === open) this.reportInputFailure(phase, result, 'return value');
+      if (called === 'retry' && phase === 'enter' && open) return 'retry';
+      if ((called === true) === open) this.reportInputFailure(phase, result, 'return value');
     } catch (error) {
       this.reportInputFailure(phase, result, errorName(error));
     } finally {
@@ -542,6 +562,22 @@ export class PTYSession {
     return () => {
       this.agentStateListeners.delete(listener);
     };
+  }
+
+  /**
+   * Call `listener` after each Enter with which Remi sent a message, on every path: `submitInput`
+   * with the target `message`, and `submitBracketedInput`. Returns the remover.
+   */
+  onMessageEnter(listener: () => void): () => void {
+    this.messageEnterListeners.add(listener);
+    return () => {
+      this.messageEnterListeners.delete(listener);
+    };
+  }
+
+  private noteMessageEnter(): void {
+    this.input.noteEnter();
+    for (const listener of [...this.messageEnterListeners]) this.isolate(listener);
   }
 
   private publishAgentState(report: AgentStateReport): void {
