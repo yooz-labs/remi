@@ -27,8 +27,9 @@ const SIMPLE_CHARACTER = /^[\x20-\x7e]$|^\p{L}$|^\p{N}$/u;
 const LOCK_MODIFIERS = 64 | 128;
 const SHIFT = 1;
 const CTRL = 4;
-/** The protocol's private range: keypad, media and modifier keys. */
-const FUNCTIONAL_KEYS = 57344;
+/** The protocol's reserved range, for keypad, media and modifier keys. Emoji lie above it. */
+const FUNCTIONAL_KEYS_START = 57344;
+const FUNCTIONAL_KEYS_END = 63743;
 
 type ParserState =
   | 'ground'
@@ -257,10 +258,13 @@ export class WrapperInputArbitrator {
       return;
     }
     if (character === 'u') {
-      const [key = '', modifiers = ''] = parameters.split(';');
+      const [key = '', modifiers = '', typed = ''] = parameters.split(';');
       const [modifier = '', event = ''] = modifiers.split(':');
       if (event === '3') return; // A key release.
-      this.codedKey(Number(key.split(':')[0]), Number(modifier || '1'));
+      const text = associatedText(typed);
+      // The text is what the key put into the box, whichever key and modifiers it took.
+      if (text.length > 0) for (const each of text) this.key(each);
+      else this.codedKey(Number(key.split(':')[0]), Number(modifier || '1'));
       return;
     }
     // xterm's form of the same: CSI 27 ; modifiers ; key ~
@@ -290,7 +294,8 @@ export class WrapperInputArbitrator {
       this.key(String.fromCharCode(code - 96));
       return;
     }
-    if ((modifiers & ~SHIFT) === 0 && code >= 32 && code < FUNCTIONAL_KEYS && code !== 127) {
+    const functional = code >= FUNCTIONAL_KEYS_START && code <= FUNCTIONAL_KEYS_END;
+    if ((modifiers & ~SHIFT) === 0 && isPrintable(code) && !functional) {
       this.key(String.fromCodePoint(code));
       return;
     }
@@ -365,6 +370,20 @@ export class WrapperInputArbitrator {
 function isKittyEscape(text: string): boolean {
   const match = /^\x1b\[27(?:;(\d+)(?::1)?)?u$/.exec(text);
   return match !== null && ((Number(match[1] ?? '1') - 1) & ~LOCK_MODIFIERS) === 0;
+}
+
+function isPrintable(code: number): boolean {
+  return code >= 32 && code <= 0x10ffff && !(code >= 127 && code <= 159);
+}
+
+/** The third field of a kitty key: the code points of the text that the key produced. */
+function associatedText(field: string): string[] {
+  if (field === '') return [];
+  return field
+    .split(':')
+    .map(Number)
+    .filter(isPrintable)
+    .map((code) => String.fromCodePoint(code));
 }
 
 function isTerminalReply(parameters: string, final: string): boolean {

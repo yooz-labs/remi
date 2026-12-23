@@ -66,6 +66,34 @@ describe('WrapperInputArbitrator', () => {
     expect(typed('\x1b[13;2u').state).toBe('draft');
   });
 
+  test('a kitty key above the functional range is a character', () => {
+    // An emoji by its code point, in a private-use plane, and the last code point there is.
+    for (const key of ['\x1b[128512u', '\x1b[128512;1:1u', '\x1b[983040u', '\x1b[1114111u']) {
+      expect([key, typed(key).state]).toEqual([key, 'draft']);
+    }
+    // Media and modifier keys at both ends of the range, and numbers that are no code point.
+    for (const key of ['\x1b[57344u', '\x1b[57441;2u', '\x1b[63743u', '\x1b[1114112u']) {
+      expect([key, typed(key).state]).toEqual([key, 'clean']);
+    }
+  });
+
+  test('the text that a kitty key carries is typing, whatever the key', () => {
+    for (const key of [
+      '\x1b[0;;128512u', // text without a known key, from an input method
+      '\x1b[97;3;229u', // Alt-a that types a letter
+      '\x1b[57399;;48u', // keypad 0
+      '\x1b[128512;;128512u',
+      '\x1b[0;;104:105u',
+    ]) {
+      expect([key, typed(key).state]).toEqual([key, 'draft']);
+    }
+    expect(typed('\x1b[97:65;2;65u', BACKSPACE).state).toBe('clean');
+    expect(typed('\x1b[0;;104:105u', BACKSPACE).state).toBe('draft');
+    // A release types nothing, and a control character is not text.
+    expect(typed('\x1b[97;1:3;97u').state).toBe('clean');
+    expect(typed('a', '\x1b[117;5;21u').state).toBe('clean');
+  });
+
   test('typing and as many Backspaces is clean again', () => {
     expect(typed('a', 'b', 'c', BACKSPACE, BACKSPACE).state).toBe('draft');
     expect(typed('a', 'b', 'c', BACKSPACE, BACKSPACE, BACKSPACE).state).toBe('clean');
