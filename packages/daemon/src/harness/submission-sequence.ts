@@ -206,12 +206,15 @@ function isWaiting<Outcome extends { readonly outcome: string }>(
   return outcome.outcome === 'queued';
 }
 
-function response<Outcome>(
+/** The members keep this order: not one byte of the older family's frames changes. */
+function response<Type extends string, Outcome>(
+  type: Type,
   request: { readonly sessionId: string; readonly seq: number; readonly id: string },
   outcome: Outcome,
 ) {
   return {
     ...outcome,
+    type,
     id: randomUUID() as string,
     timestamp: new Date().toISOString(),
     sessionId: request.sessionId,
@@ -246,10 +249,9 @@ export class SubmissionSequence extends RequestSequence<
         });
       },
       result(request, outcome) {
-        const message: ChatSubmitResult = Object.freeze({
-          ...response(request, outcome),
-          type: 'chat_submit_result',
-        });
+        const message: ChatSubmitResult = Object.freeze(
+          response('chat_submit_result', request, outcome),
+        );
         if (
           decodeStructuredChatFrame(encodeStructuredChatFrame(message))?.type !==
           'chat_submit_result'
@@ -266,10 +268,9 @@ export function composerResult(
   request: Pick<ComposerSubmitRequest, 'id' | 'sessionId' | 'seq'>,
   outcome: ComposerSubmitOutcome,
 ): ComposerSubmitResult {
-  const message: ComposerSubmitResult = Object.freeze({
-    ...response(request, outcome),
-    type: 'composer_submit_result',
-  });
+  const message: ComposerSubmitResult = Object.freeze(
+    response('composer_submit_result', request, outcome),
+  );
   encodeComposerFrame(message);
   return message;
 }
