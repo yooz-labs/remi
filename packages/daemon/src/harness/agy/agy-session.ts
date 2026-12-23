@@ -512,7 +512,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     },
   );
 
-  // agy fires no hook when Escape ends a turn; these two are what remains (E7).
+  // agy fires no hook when Escape ends a turn; these two are what remains
+  // (`docs/unified-composer-characterization.md`, E7).
   pty.input.onBareEscape(() => decisions.endObserved());
   pty.onAgentState((report) => {
     if (report.state === 'idle') decisions.endObserved();
