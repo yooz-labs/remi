@@ -10,7 +10,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createIdentity } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
-import { AGENT_STATE_QUERY_REPLY } from '../../src/pty/agent-state-observer.ts';
 import {
   type InputCommit,
   type InputPhase,
@@ -20,6 +19,9 @@ import {
 } from '../../src/pty/pty-session.ts';
 
 const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+/** The answer that U0 sent and that Claude accepted. Written out, so that a changed byte fails. */
+const QUERY_REPLY =
+  '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
 const always: InputCommit = (_phase, write) => {
   write();
   return true;
@@ -332,23 +334,33 @@ describe('submitBracketedInput', () => {
         await store.addAuthorizedKey(identity.publicKey, 'phone');
         const granted = store.captureAuthorizationEpoch(identity.publicKey);
         expect(granted).toBeString();
+        // The session catches what the delay throws, so nothing is asserted in there.
+        let removed: boolean | undefined;
+        let delayFinished = false;
         const session = await open({
           submitDelay: async () => {
-            expect(store.removeAuthorizedKey(identity.fingerprint)).toBe(true);
+            removed = store.removeAuthorizedKey(identity.fingerprint);
             if (again) await store.addAuthorizedKey(identity.publicKey, 'phone');
+            delayFinished = true;
           },
         });
-        const held: InputPhase[] = [];
+        const commits: Array<{ phase: InputPhase; epoch: string | null; wrote: boolean }> = [];
         const result = await session.submitBracketedInput('hello', (phase, write) =>
-          store.withAuthorizationEpochNonblocking(identity.publicKey, (current) => {
-            if (current === null || current !== granted) return false;
-            held.push(phase);
-            write();
-            return true;
+          store.withAuthorizationEpochNonblocking(identity.publicKey, (epoch) => {
+            const wrote = epoch !== null && epoch === granted;
+            commits.push({ phase, epoch, wrote });
+            if (wrote) write();
+            return wrote;
           }),
         );
+        expect([removed, delayFinished]).toEqual([true, true]);
+        // The Enter was asked for, under the lock, and refused because of the grant it found.
+        expect(commits).toEqual([
+          { phase: 'text', epoch: granted, wrote: true },
+          { phase: 'enter', epoch: again ? expect.any(String) : null, wrote: false },
+        ]);
+        expect(commits[1]?.epoch).not.toBe(granted);
         expect(result).toBe('partial');
-        expect(held).toEqual(['text']);
         expect(await settled(session)).toBe(paste('hello'));
         expect(returns()).toBe(0);
         expect(session.input.state).toBe('draft');
@@ -396,7 +408,7 @@ describe('the OSC 7501 query', () => {
     const session = await open({ startup: query, config: { hasLocalTerminal: () => false } });
     session.input.onBareEscape(() => escapes++);
     await until(() => received().length > 0, 'the answer');
-    expect(await settled(session)).toBe(AGENT_STATE_QUERY_REPLY);
+    expect(await settled(session)).toBe(QUERY_REPLY);
     expect([session.input.state, session.input.generation, escapes]).toEqual(['clean', 0, 0]);
   });
 

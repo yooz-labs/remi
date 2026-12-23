@@ -5,7 +5,7 @@
  * Remi installed in `.agents/hooks.json`, run as agy runs them, so each call goes through the real
  * bridge script and the real loopback listener.
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -52,6 +52,7 @@ beforeEach(() => {
   sessions = [];
 });
 afterEach(async () => {
+  jest.useRealTimers();
   for (const session of sessions) {
     if (session.pty.isRunning) session.pty.signal('SIGKILL');
     session.dispose();
@@ -69,9 +70,7 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
-async function launch(
-  options: { cards?: AgyPermissionCardsSetting; terminalPromptTtlMs?: number } = {},
-) {
+async function launch(options: { cards?: AgyPermissionCardsSetting } = {}) {
   const work = path.join(directory, 'repo');
   const fake = path.join(directory, 'fake');
   fs.mkdirSync(work);
@@ -94,7 +93,6 @@ async function launch(
       onStatusChange: (status) => statuses.push(status),
     },
   );
-  const { terminalPromptTtlMs } = options;
   const session = new AgyHarness({
     command,
     hooksDir: path.join(directory, 'hooks'),
@@ -110,7 +108,6 @@ async function launch(
     permissionCards: () => options.cards ?? 'auto',
     permissionTimeoutSec: () => 90,
     holdMsForTool: () => 5000,
-    ...(terminalPromptTtlMs !== undefined && { terminalPromptTtlMs: () => terminalPromptTtlMs }),
     maxBulletLength: () => 200,
     onQuestionResolved: () => {},
     log: () => {},
@@ -237,13 +234,23 @@ describe('an observed agy call, in the local auto policy', () => {
     expect(agy.decisions.hasOpenHookPrompt()).toBe(true);
   });
 
-  test('never expires, unlike a prompt tracked in the terminal', async () => {
-    const agy = await launch({ terminalPromptTtlMs: 60 });
+  test('is still open after the 90 seconds that end a prompt tracked in the terminal', async () => {
+    const agy = await launch();
+    // From here timers and `Date` only move when told to. The hooks still run as real processes
+    // that post to the real loopback listener.
+    jest.useFakeTimers();
     expect(await agy.preToolUse('ask_question', 'question')).toEqual({ decision: 'allow' });
-    await until(() => !agy.decisions.hasOpenHookPrompt(), 'the terminal prompt to expire');
-    await agy.preToolUse('run_command', 'one');
-    await Bun.sleep(300);
+    expect(await agy.preToolUse('run_command', 'one')).toEqual({ decision: 'ask' });
+    // The question beside it shows that the clock reaches the production limit.
+    jest.advanceTimersByTime(89_999);
+    expect(agy.statuses.at(-1)).toBe('waiting');
+    jest.advanceTimersByTime(2);
+    expect(agy.statuses.at(-1)).not.toBe('waiting');
     expect(agy.decisions.hasOpenHookPrompt()).toBe(true);
+    jest.advanceTimersByTime(24 * 60 * 60_000);
+    expect(agy.decisions.hasOpenHookPrompt()).toBe(true);
+    await agy.postToolUse('run_command', 'one');
+    expect(agy.decisions.hasOpenHookPrompt()).toBe(false);
   });
 
   test('ask_question is still answered allow, with its card', async () => {
