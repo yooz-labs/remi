@@ -13,7 +13,7 @@ Clients decide with `hubSupport(ack, needs)`, never by comparing `daemonVersion`
 
 ### The composer contract (ADR 0053)
 
-`composer_submit_request` sends a message, with up to four staged images, to a session of any harness; `composer_submit_result` says what became of it.
+`composer_submit_request` sends a message to a session of any harness, and to Claude and Codex also up to four staged images; `composer_submit_result` says what became of it.
 `packages/shared/src/composer.ts` and `ComposerProtocol.swift` decode both strictly and run the same `packages/shared/tests/fixtures/composer/vectors.json`.
 `SessionComposerService` (`cli/handlers/composer-events.ts`) serves it.
 

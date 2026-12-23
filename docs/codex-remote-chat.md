@@ -191,7 +191,7 @@ Web reference callers are `packages/web/src/lib/structured-chat.ts`,
 RemiKit supplies the strict codec and one submission controller per verified transport.
 Mac and iPhone detail and Board use the same `MachineStore` readiness projection.
 Codex composers send text only.
-This is the older contract, kept for v0.9.x clients. [ADR 0053](../.context/decisions/0053-unified-composer.md) has the one that takes the same text, and images, to every harness; no client uses it yet.
+This is the older contract, kept for v0.9.x clients. [ADR 0053](../.context/decisions/0053-unified-composer.md) has the one that takes text to every harness, and images to Claude and Codex; no client uses it yet.
 
 ### Client behavior
 

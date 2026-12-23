@@ -55,7 +55,7 @@ A hub never adds, removes or changes the capability or the field of a session be
 | on | any | signed device | signed Direct |
 | any | loopback | capability token and relay descriptor | relay child |
 | on | loopback | capability token only | refused, `unavailable` |
-| on | any | none | still challenged; the frame is not decoded |
+| on | any | none | still challenged: no `hello_ack`, and the frame is not decoded |
 | off | loopback | none needed | local |
 | off | not loopback, or unknown | none | refused, `unavailable` |
 
@@ -70,7 +70,9 @@ A relay descriptor keeps its own checks also on a daemon without authentication,
 ### 4. How long that holds
 
 One authority is captured at admission: the device key and its grant epoch, the enrollment epoch and child socket on the relay, the connection and attachment, the session, its runtime, the binding, and the driver's context.
-It is compared again in the synchronous step of each write, at the paste and at the Enter, under the device's grant lock.
+It is compared again in the synchronous step of each write, at the paste and at the Enter.
+For a sender with a device key, signed Direct and relay, that step runs under the device's grant lock.
+A local sender on a daemon without authentication has no grant and no lock: its connection, attachment, session, binding and driver context are compared in the same step.
 
 - Lost before the paste: `refused`, zero bytes.
 - Lost between the paste and the Enter: `partial_input`, and no Enter. A grant that is given again in that gap has a new epoch, so it changes nothing.
@@ -82,9 +84,14 @@ It is compared again in the synchronous step of each write, at the paste and at 
 | A queued message with images | dropped | dropped | has none |
 | Its result | nobody gets one | nobody; the machine channel ends | nobody gets one |
 
+A connection that closes before it could hear `queued` is treated the same way.
+The cancellations happen at the close and do not wait for the turn to end.
 The relay child owned the sequence and the receipts, so nothing could report an outcome.
 A detach, a revocation, a new grant, a new conversation, a restart or 30 minutes ends a surviving message with zero bytes.
 A reconnect starts a new sequence. A request id that is queued or among the last 64 finished ones is refused as `conflict`, and nothing is ever replayed.
+
+One connection has at most 32 requests that are not answered yet; the next one is refused as `unavailable` before anything waits for it.
+Requests that arrive together share one wait of 250 ms for the grant lock, and a closed connection waits for it no longer.
 
 ### 5. One owner of a staged image
 
@@ -106,6 +113,8 @@ The Worker does not change and carries only channel frames.
 One chunk is in flight per transfer. The largest image needs 320 round trips inside ADR 0041's five minutes, which is 0.9 seconds each (computed); a slower link gets `expired`.
 
 A native caller also needs the owner's `[daemon.panes].native_images`.
+The device's machine `hello` says whether it is one, so the hub refuses every image before it.
+The hub opens a child socket with one `hello`, perhaps before the device's own. A child that was told otherwise than the device says takes no image on that channel, and the hub refuses the frame. Any later `hello` can make the caller native, and none can take that back.
 `image_staging` and `image_insertion` keep their v0.9.x meaning, signed Direct and Claude only, and are never listed on the relay.
 
 ### 7. What the older frames keep
