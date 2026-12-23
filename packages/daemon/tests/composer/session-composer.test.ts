@@ -1,0 +1,311 @@
+/** The queue, the ids and the older paths beside the composer, on a real Claude session. */
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { type UUID, generateId } from '@remi/shared';
+import {
+  QUEUE_LIMITS,
+  type QueuedSend,
+  type SessionComposer,
+  composerOf,
+} from '../../src/composer/index.ts';
+import type { InputAdmission } from '../../src/harness/types.ts';
+import { ClaudeInboxWriter } from '../../src/mcp/delegated-session.ts';
+import { SessionInbox } from '../../src/session/session-inbox.ts';
+import { written } from './conformance.ts';
+import { Fixtures, type Launched, open, paste, refused, uncertain, until } from './fixture.ts';
+
+let fixtures: Fixtures;
+let it: Launched;
+beforeEach(async () => {
+  fixtures = new Fixtures();
+  it = await fixtures.launch('claude');
+  await it.start();
+});
+afterEach(() => fixtures.close());
+
+describe('5. a queue, which no shipped session has', () => {
+  let composer: SessionComposer;
+  beforeEach(async () => {
+    composer = it.composerWith({ queueWhenBusy: true });
+    await it.took('from the terminal');
+  });
+
+  const send = (text: string, more: { id?: string; admission?: InputAdmission } = {}) =>
+    composer.send({
+      id: more.id ?? generateId(),
+      text,
+      context: it.driver.context() ?? {},
+      admission: more.admission ?? open(),
+      refuseKnownId: true,
+    });
+  const queue = async (text: string, more: Parameters<typeof send>[1] = {}) => {
+    const result = await send(text, more);
+    if (result.outcome !== 'queued') throw new Error(`Not queued: ${JSON.stringify(result)}`);
+    return result as QueuedSend;
+  };
+  const enters = () => it.bytes().split('\r').length - 1;
+
+  test('is written after the turn, in order, one per turn, exactly once', async () => {
+    const first = await queue('first');
+    const second = await queue('second');
+    await Bun.sleep(250);
+    expect(await written(it)).toEqual([]);
+    await it.ended();
+    await until(() => enters() === 1, 'the first message');
+    await it.took('first');
+    expect(await first.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    await Bun.sleep(250);
+    expect(await written(it)).toEqual([`${paste('first')}\r`]);
+    await it.ended();
+    await until(() => enters() === 2, 'the second message');
+    await it.took('second');
+    expect(await second.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    await it.ended();
+    await Bun.sleep(250);
+    expect(await written(it)).toEqual([`${paste('first')}\r${paste('second')}\r`]);
+  });
+
+  test('a later direct send waits behind it', async () => {
+    const first = await queue('first');
+    await it.type('mine'); // Holds the queue back after the turn.
+    await it.ended();
+    await it.type('\x15');
+    const second = await queue('second');
+    second.cancel('unavailable');
+    await until(() => enters() === 1, 'the first message');
+    await it.took('first');
+    expect(await first.final).toMatchObject({ outcome: 'accepted' });
+  });
+
+  test('a draft and a prompt delay it', async () => {
+    const waiting = await queue('hello');
+    await it.type('mine');
+    await it.ended();
+    await Bun.sleep(250);
+    expect(await written(it)).toEqual(['mine']);
+    await it.type('\x15');
+    await until(() => enters() === 1, 'the message');
+    await it.took('hello');
+    expect(await waiting.final).toMatchObject({ outcome: 'accepted' });
+    await it.prompt();
+    const next = await queue('next').catch((error: Error) => error.message);
+    expect(next).toContain('prompt_up');
+  });
+
+  test('a cancelled one is never written', async () => {
+    const waiting = await queue('hello');
+    waiting.cancel('unavailable');
+    expect(await waiting.final).toEqual(refused('unavailable'));
+    await it.ended();
+    await Bun.sleep(250);
+    expect(await written(it)).toEqual([]);
+  });
+
+  test('a cancel between the paste and the Enter stops the Enter', async () => {
+    const waiting = await queue('hello');
+    it.beforeEnter(() => waiting.cancel('unavailable'));
+    await it.ended();
+    expect(await waiting.final).toEqual(uncertain('partial_input'));
+    expect(await written(it)).toEqual([paste('hello')]);
+  });
+
+  test('a cancel while the release waits for the terminal means zero bytes', async () => {
+    const waiting = await queue('hello');
+    const seen: string[] = [];
+    const written_ = it.pty.write('', () => {
+      seen.push('first in line');
+      waiting.cancel('unavailable');
+      return false;
+    });
+    await it.ended();
+    await written_;
+    expect(await waiting.final).toEqual(refused('unavailable'));
+    expect([seen, await written(it)]).toEqual([['first in line'], []]);
+  });
+
+  test('is never written after its device was revoked', async () => {
+    const grant = await fixtures.grant();
+    const waiting = await queue('hello', { admission: grant.admission });
+    grant.revoke();
+    await grant.grantAgain();
+    await it.ended();
+    expect(await waiting.final).toEqual(refused('unavailable'));
+    expect(await written(it)).toEqual([]);
+  });
+
+  test('is never written into another conversation, or after the program has exited', async () => {
+    const first = await queue('hello');
+    await it.hook('SessionStart', { source: 'clear' });
+    expect(await first.final).toEqual(refused('binding_changed'));
+    expect(await written(it)).toEqual([]);
+    await it.took('from the terminal');
+    const second = await queue('hello');
+    it.pty.signal('SIGKILL');
+    expect(await second.final).toEqual(refused('unavailable'));
+  });
+
+  test('ends as expired', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 50 });
+    const waiting = await queue('hello');
+    expect(await waiting.final).toEqual(refused('queue_expired'));
+    await it.ended();
+    await Bun.sleep(150);
+    expect(await written(it)).toEqual([]);
+    expect(QUEUE_LIMITS.lifetimeMs).toBe(30 * 60_000);
+  });
+
+  test('holds 8 messages and 64 KiB', async () => {
+    const all = [];
+    for (let i = 0; i < 8; i++) all.push(await queue(`message ${i}`));
+    expect(await send('one more')).toEqual(refused('queue_full'));
+    for (const each of all) each.cancel('unavailable');
+    const big = await queue('x'.repeat(60 * 1024));
+    expect(await send('é'.repeat(3 * 1024))).toEqual(refused('queue_full'));
+    big.cancel('unavailable');
+  });
+
+  test('9. the id of a waiting message is refused, and the message is written once', async () => {
+    const id = generateId();
+    const waiting = await queue('hello', { id });
+    expect(await send('hello', { id })).toEqual(refused('conflict'));
+    await it.ended();
+    await until(() => enters() === 1, 'the message');
+    await it.took('hello');
+    await waiting.final;
+    expect(await send('hello', { id })).toEqual(refused('conflict'));
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test('11. two seconds of silence after an Escape release no queued message', async () => {
+    const file = path.join(path.dirname(it.directory), 'transcript.jsonl');
+    const at = new Date(Date.now() + 5).toISOString();
+    const answer = { type: 'assistant', timestamp: at, message: { content: [{ type: 'text' }] } };
+    fs.writeFileSync(file, `${JSON.stringify(answer)}\n`);
+    const waiting = await queue('hello');
+    await it.type('\x1b');
+    await until(() => it.driver.turn?.() === 'interrupted', 'two seconds of silence', 3_000);
+    expect(it.driver.readiness()).toBe('ready');
+    await Bun.sleep(300);
+    expect(await written(it)).toEqual(['\x1b']);
+    waiting.cancel('unavailable');
+    expect(await waiting.final).toEqual(refused('unavailable'));
+  });
+
+  test('7. a delegated worker never queues', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, hasInbox: () => true });
+    await it.ended();
+    await send('hello'); // Claimed, and never reported.
+    expect(await send('again')).toEqual(refused('busy'));
+  });
+});
+
+test('7. a delegated worker: its inbox keeps the order, and both see each other', async () => {
+  const writer = new ClaudeInboxWriter({
+    sessionId: it.sessionId,
+    pty: () => it.pty,
+    decisions: () => it.session.decisions,
+    promptUp: () => null,
+    binding: () => it.bindings.get(it.sessionId)?.claudeSessionId ?? undefined,
+  });
+  const inbox = new SessionInbox(writer);
+  writer.noteStatus('idle');
+  const agent = inbox.sendAgent('agent-1', 'parent', 'from the parent');
+  const human = inbox.runHuman(() => it.send('from a person'));
+  expect(await agent).toMatchObject({ outcome: 'accepted' });
+  // The parent's Enter is a turn that nobody has reported yet, so the composer refuses.
+  expect(await human).toEqual(refused('busy'));
+  expect(await inbox.sendAgent('agent-2', 'parent', 'next')).toEqual({
+    outcome: 'refused',
+    code: 'human_active',
+  });
+  expect(await written(it)).toEqual(['from the parent\r']);
+});
+
+test('the last 64 finished ids are known', async () => {
+  await it.type('draft');
+  const ids = Array.from({ length: 65 }, () => generateId());
+  for (const id of ids) await it.send('hello', open(), { id });
+  const again = (id = '') => it.send('hello', open(), { id, refuseKnownId: true });
+  expect(await again(ids[1])).toEqual(refused('conflict'));
+  expect(await again(ids[0])).toEqual(refused('tui_busy'));
+});
+
+describe('an older client beside the composer', () => {
+  test('its message during a turn is typed at once, with the bytes it always had', async () => {
+    await it.took('from the terminal');
+    await it.legacy('hello\nthere');
+    expect(await written(it)).toEqual(['hello\nthere\r']);
+    expect(it.replies).toEqual([]);
+  });
+
+  test('neither a draft, a claimed turn nor a missing start signal refuses it', async () => {
+    const fresh = await fixtures.launch('claude');
+    await fresh.legacy('early');
+    await fresh.type('mine');
+    await fresh.legacy('hello');
+    expect(await written(fresh)).toEqual(['early\rminehello\r']);
+    expect(fresh.replies).toEqual([]);
+  });
+
+  test('it never lands inside a composer send, nor a composer send inside it', async () => {
+    let legacy: Promise<void> | undefined;
+    it.beforeEnter(() => {
+      legacy = it.legacy('typed');
+    });
+    await it.send('pasted');
+    await legacy;
+    await it.took('pasted');
+    await it.took('typed');
+    const other = it.legacy('typed again');
+    expect(await it.send('pasted again')).toEqual({
+      outcome: 'accepted',
+      delivery: 'pty_submitted',
+    });
+    await other;
+    expect(await written(it)).toEqual([
+      `${paste('pasted')}\rtyped\rtyped again\r${paste('pasted again')}\r`,
+    ]);
+  });
+
+  test('its Enter claims the turn, and text left without one is a draft', async () => {
+    await it.legacy('hello');
+    expect(await it.send('next')).toEqual(refused('busy'));
+    await it.took('hello');
+    await it.ended();
+    it.beforeEnter(() => it.prompt());
+    await it.legacy('half');
+    expect(it.replies).toMatchObject([{ type: 'error', code: 'PROMPT_WAITING' }]);
+    expect(it.pty.input.state).toBe('draft');
+    expect(await written(it)).toEqual(['hello\rhalf']);
+  });
+});
+
+describe('13. what production does with it', () => {
+  const src = path.resolve(import.meta.dir, '..', '..', 'src');
+  const files = (fs.readdirSync(src, { recursive: true }) as string[]).filter((file) =>
+    file.endsWith('.ts'),
+  );
+  const naming = (what: RegExp) =>
+    files.filter((file) => what.test(fs.readFileSync(path.join(src, file), 'utf8'))).sort();
+
+  test('only the composer itself names the queue option, and a session has one composer', async () => {
+    expect(files.length).toBeGreaterThan(150);
+    expect(naming(/queueWhenBusy/)).toEqual(['composer/session-composer.ts']);
+    expect(naming(/new SessionComposer\(/)).toEqual(['composer/session-composer.ts']);
+    expect(composerOf(it.session)).toBe(it.composer);
+    await it.took('from the terminal');
+    await it.ended();
+    await it.send('hello');
+    expect(await it.send('again')).toEqual(refused('busy'));
+  });
+
+  test('a session without a driver refuses every send', async () => {
+    const composer = composerOf({});
+    expect(composer.context()).toBeNull();
+    const id = generateId() as UUID;
+    expect(await composer.send({ id, text: 'x', context: {}, admission: open() })).toEqual(
+      refused('unavailable'),
+    );
+  });
+});

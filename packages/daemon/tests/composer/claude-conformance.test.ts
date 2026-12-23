@@ -1,0 +1,301 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { isReportedAs } from '../../src/harness/claude-input.ts';
+import { conformance, written } from './conformance.ts';
+import { Fixtures, type Launched, paste, refused, report, uncertain, until } from './fixture.ts';
+
+conformance('claude');
+
+describe('claude: its own cases', () => {
+  let fixtures: Fixtures;
+  let it: Launched;
+  beforeEach(async () => {
+    fixtures = new Fixtures();
+    it = await fixtures.launch('claude');
+  });
+  afterEach(() => fixtures.close());
+
+  const accepted = (delivery: 'started' | 'pty_submitted') => ({
+    outcome: 'accepted' as const,
+    delivery,
+  });
+  const transcript = () => path.join(path.dirname(it.directory), 'transcript.jsonl');
+  const entry = (type: string, blocks: string[], at = Date.now() + 5, more = {}) =>
+    `${JSON.stringify({ type, timestamp: new Date(at).toISOString(), message: { content: blocks.map((block) => ({ type: block })) }, ...more })}\n`;
+  /** The composer's send, with the Enter on its way to the program. */
+  const entered = async (text: string) => {
+    const before = it.bytes().length;
+    const sent = it.send(text);
+    await until(() => it.bytes().slice(before).endsWith('\r'), 'the Enter');
+    return sent;
+  };
+
+  test('any later hook of this Claude is a start signal too', async () => {
+    // A delegated worker registers no `SessionStart`.
+    await it.hook('Notification', { notification_type: 'idle_prompt', message: '' });
+    expect(it.driver.readiness()).toBe('ready');
+  });
+
+  test("another Claude's hook is none", async () => {
+    await it.hook('Notification', { notification_type: 'auth_success', message: '' });
+    const other = await fixtures.launch('claude');
+    await other.hook('SessionStart', { source: 'startup', session_id: 'someone-else' });
+    expect(await other.send('hello')).toEqual(refused('starting'));
+  });
+
+  test('4. a message during a reported turn is typed at once', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    expect(await it.send('more')).toEqual(accepted('pty_submitted'));
+    expect(await it.send('and more')).toEqual(accepted('pty_submitted'));
+    expect(await written(it)).toEqual([`${paste('more')}\r${paste('and more')}\r`]);
+  });
+
+  test('4. a claimed turn that no hook reported is busy', async () => {
+    await it.start();
+    expect(await it.send('hello')).toEqual(accepted('pty_submitted'));
+    expect(await it.send('again')).toEqual(refused('busy'));
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test('4. the paste claims the turn, before its Enter', async () => {
+    await it.start();
+    let between: unknown;
+    it.beforeEnter(() => {
+      between = [it.driver.readiness(), it.driver.turn?.()];
+    });
+    await entered('hello');
+    expect(between).toEqual(['busy', 'running']);
+  });
+
+  test('every other check holds for a message that joins a turn', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.print(report('blocked:kind=permission'));
+    expect(await it.send('more')).toEqual(refused('prompt_up'));
+    await it.print(report('working'));
+    it.beforeEnter(() => it.print(report('blocked:kind=permission')));
+    expect(await it.send('more')).toEqual(uncertain('partial_input'));
+    await it.print(report('working'));
+    expect(await it.send('more')).toEqual(refused('tui_busy'));
+    await it.type('\x15');
+    it.beforeEnter(() => it.prompt());
+    expect(await it.send('more')).toEqual(uncertain('partial_input'));
+    expect(await written(it)).toEqual([`${paste('more')}\x15${paste('more')}`]);
+  });
+
+  test('a turn that a subagent reports is not the main one', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.hook('SubagentStop', { agent_id: 'a', agent_type: 't' });
+    await it.hook('Stop', { agent_id: 'a', stop_hook_active: false });
+    expect(it.driver.turn?.()).toBe('running');
+    await it.hook('StopFailure', { error: 'rate_limit' });
+    expect(it.driver.turn?.()).toBe('idle');
+  });
+
+  test('/compact and /clear start no turn; SessionStart ends the claim and its Enter', async () => {
+    await it.start();
+    for (const source of ['compact', 'clear']) {
+      expect(await it.send(`/${source}`)).toEqual(accepted('pty_submitted'));
+      expect(await it.send('hello')).toEqual(refused('busy'));
+      await it.hook('SessionStart', { source });
+      expect(it.driver.readiness()).toBe('ready');
+    }
+    // No Enter is left waiting that would take the next message's report.
+    await it.type('from the terminal\r');
+    await it.took('from the terminal');
+    expect(it.pty.input.state).toBe('clean');
+  });
+
+  test('a command that ends with an idle report is retired once', async () => {
+    await it.start();
+    await it.send('/compact');
+    await it.print(report('working') + report('idle'));
+    expect(it.driver.readiness()).toBe('ready');
+    await it.type('mine\r');
+    // The same command's second signal must not count for the person's Enter.
+    await it.hook('SessionStart', { source: 'compact' });
+    expect(it.pty.input.state).toBe('draft');
+    await it.took('mine');
+    expect(it.pty.input.state).toBe('clean');
+  });
+
+  test('a compaction that Claude starts by itself does not end the turn', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    await it.hook('SessionStart', { source: 'compact' });
+    expect(it.driver.turn?.()).toBe('running');
+  });
+
+  test('/clear replaces the context that a sender was admitted against', async () => {
+    await it.start();
+    const before = it.driver.context();
+    expect(it.driver.context()).toBe(before);
+    await it.hook('SessionStart', { source: 'clear' });
+    expect(it.driver.context()).not.toBe(before);
+  });
+
+  test('a queued message that Claude took into its turn leaves no Enter behind', async () => {
+    await it.start();
+    await it.took('from the terminal');
+    fs.writeFileSync(transcript(), '');
+    await it.hook('PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't' });
+    expect(await it.send('more')).toEqual(accepted('pty_submitted'));
+    // As Claude writes a message it took from its queue (#1838).
+    const at = new Date().toISOString();
+    const line = JSON.stringify({
+      type: 'attachment',
+      uuid: 'queued',
+      timestamp: at,
+      attachment: {
+        type: 'queued_command',
+        prompt: 'more',
+        commandMode: 'prompt',
+        origin: { kind: 'human' },
+        timestamp: at,
+      },
+    });
+    await it.type('mine\r');
+    expect(it.pty.input.state).toBe('draft');
+    await Bun.sleep(300); // The watcher has read the empty file, so the next line is a live one.
+    fs.appendFileSync(transcript(), `${line}\n`);
+    await Bun.sleep(1_200);
+    await it.took('mine');
+    expect(it.pty.input.state).toBe('clean');
+  });
+
+  describe('11. an Escape during a turn', () => {
+    beforeEach(async () => {
+      await it.start();
+      await it.took('from the terminal');
+      fs.writeFileSync(transcript(), entry('assistant', ['text']));
+    });
+
+    test('ends with an idle report', async () => {
+      await it.print(report('working'));
+      await it.type('\x1b');
+      expect(await it.send('hello')).toEqual(refused('tui_busy'));
+      await it.print(report('idle'));
+      await until(() => it.driver.readiness() === 'ready', 'the check of the transcript', 500);
+      expect(it.driver.turn?.()).toBe('idle');
+      expect(await entered('hello')).toEqual(accepted('pty_submitted'));
+    });
+
+    test('an idle report without work before it says nothing', async () => {
+      await it.print(report('idle'));
+      expect(it.driver.turn?.()).toBe('running');
+    });
+
+    test('without any report: refused before two seconds, accepted after', async () => {
+      await it.type('\x1b');
+      await until(() => it.driver.readiness() === 'busy', 'the check of the transcript', 500);
+      await Bun.sleep(1_300);
+      expect(await it.send('hello')).toEqual(refused('busy'));
+      await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 1_500);
+      expect(it.driver.turn?.()).toBe('interrupted');
+      expect(await entered('hello')).toEqual(accepted('pty_submitted'));
+    });
+
+    test('a hook within two seconds shows that the turn goes on', async () => {
+      await it.type('\x1b');
+      await it.hook('PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't' });
+      expect(it.driver.turn?.()).toBe('running');
+      await Bun.sleep(2_200);
+      expect(it.driver.turn?.()).toBe('running');
+    });
+
+    test('an idle report changes nothing while a prompt is up or a draft is open', async () => {
+      await it.print(report('working'));
+      await it.type('\x1b');
+      await it.type('mine');
+      await it.print(report('idle'));
+      expect(await it.send('hello')).toEqual(refused('tui_busy'));
+      await it.type('\x15');
+      await until(() => it.driver.readiness() === 'ready', 'an empty box', 500);
+      await it.prompt();
+      await it.print(report('working') + report('idle'));
+      expect(await it.send('hello')).toEqual(refused('prompt_up'));
+      expect(await written(it)).toEqual(['\x1bmine\x15']);
+    });
+  });
+
+  describe('12. the message that Claude puts back', () => {
+    const escapeTurn = async () => {
+      await it.type('\x1b');
+      await it.print(report('idle'));
+      expect(await it.send('hello')).toEqual(refused('tui_busy'));
+    };
+    beforeEach(async () => {
+      await it.start();
+      // An answer of the turn before, written late.
+      fs.writeFileSync(transcript(), entry('assistant', ['text'], Date.now() - 1_000));
+      await it.took('from the terminal');
+      await it.print(report('working'));
+    });
+
+    test('counts as a draft when the answer had not begun', async () => {
+      fs.appendFileSync(
+        transcript(),
+        entry('assistant', ['text'], Date.now() - 1_000) +
+          entry('user', ['text']) +
+          entry('assistant', ['thinking']) +
+          entry('assistant', ['text'], undefined, { isSidechain: true }),
+      );
+      await escapeTurn();
+      await Bun.sleep(1_200);
+      expect(await it.send('hello')).toEqual(refused('tui_busy'));
+      expect(it.pty.input.state).toBe('draft');
+      await it.type('\x15');
+      expect(it.driver.readiness()).toBe('ready');
+    });
+
+    test('is none when the answer had begun, also when that is written after the Escape', async () => {
+      await escapeTurn();
+      fs.appendFileSync(transcript(), entry('assistant', ['text']));
+      await until(() => it.driver.readiness() === 'ready', 'the answer to be found', 500);
+      expect(it.pty.input.state).toBe('clean');
+    });
+
+    test('may be one that waited for its turn, whatever the answer shows', async () => {
+      fs.appendFileSync(transcript(), entry('assistant', ['text']));
+      expect(await it.send('more')).toEqual(accepted('pty_submitted'));
+      await escapeTurn();
+      expect(it.pty.input.state).toBe('draft');
+    });
+  });
+
+  test('a picker that a command opened is released by an Escape, not taken for a draft', async () => {
+    await it.start();
+    await it.print(report('idle'));
+    expect(await it.send('/model')).toEqual(accepted('pty_submitted'));
+    await Bun.sleep(50);
+    await it.type('\x1b');
+    expect(it.driver.readiness()).toBe('busy');
+    await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 2_500);
+    expect(it.pty.input.state).toBe('clean');
+  });
+});
+
+describe('claude: whether the reported text is the sent one', () => {
+  // The wrapper as Claude Code 2.1.357 sent it (`claude-03-inline`).
+  const wrap = (text: string, end = '6271') =>
+    `\n\n<pasted_content id="6271">\n${text}\n</pasted_content id="${end}">\n`;
+
+  test('allows for tabs and for the wrapper of a long paste, and nothing else', () => {
+    expect(isReportedAs('a\r\n\tb', 'a\n    b')).toBe(true);
+    expect(isReportedAs('one\n\ttwo', wrap('one\n    two'))).toBe(true);
+    for (const [sent, reported] of [
+      ['a', 'a '],
+      ['a', 'A'],
+      ['a  b', 'a b'],
+      ['a', wrap('b')],
+      ['a', wrap('a', '6272')],
+      ['a', `x${wrap('a')}`],
+      ['a', `${wrap('a')}x`],
+    ] as const) {
+      expect(isReportedAs(sent, reported)).toBe(false);
+    }
+  });
+});

@@ -57,6 +57,7 @@ import {
   createPtySessionForSession,
 } from '../cli/session-phases/pty-session-setup.ts';
 import type { PromptsConfig } from '../config/index.ts';
+import { REMI_REGISTERED_HOOK_EVENTS } from '../hooks/hook-types.ts';
 import type {
   ForeignSessionEscalator,
   HookInput,
@@ -78,6 +79,7 @@ import type {
 import type { TranscriptDiscovery, TranscriptWatcher } from '../transcript/index.ts';
 import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
 import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
+import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
 import type {
   CompactionGuardResult,
@@ -284,6 +286,9 @@ export async function createClaudeSession(
     disposed ? null : sessionRegistry.getQuestion(sessionId, questionId),
   );
   let closeBinder: (() => void) | null = null;
+  /** Set with the PTY, before Claude starts and any hook can arrive. */
+  let input: ClaudeInput | null = null;
+  const removeHookListeners: Array<() => void> = [];
   let browserLaunch: BrowserLinkLaunch | undefined;
   let usage: ReturnType<NonNullable<ClaudeLaunchDeps['usageFor']>>;
   const DEFAULT_COMPACT_TIMEOUT_MS = 60_000;
@@ -483,11 +488,20 @@ export async function createClaudeSession(
               ...(summary !== undefined && { summary }),
             });
           },
-          ...(chatAcceptance && { chatAcceptance }),
-          onSessionStart: ({ source, newStart }) =>
+          chatAcceptance: {
+            promptSubmitted: (sid, prompt) => chatAcceptance?.promptSubmitted(sid, prompt) ?? false,
+            queuedCommand: (...command) => {
+              input?.noteQueuedMessage();
+              return chatAcceptance?.queuedCommand?.(...command) ?? false;
+            },
+            forget: (sid) => chatAcceptance?.forget(sid),
+          },
+          onSessionStart: ({ source, newStart }) => {
             log(
               `[Hooks] SessionStart source=${boundedEscape(source ?? 'none', 20)} newStart=${newStart} for remi=${sessionId.slice(0, 8)}`,
-            ),
+            );
+            input?.noteSessionStart(source);
+          },
         },
         {
           hookServer: launchHookServer,
@@ -512,6 +526,16 @@ export async function createClaudeSession(
       // #914: lets the out-of-bridge turn-complete listener apply the same
       // session filter every in-bridge listener already uses.
       admitsBySession.set(sessionId, hookBridgeHandle.admits);
+      // After the bridge's own listeners, so the binding and the draft are up to date. The bridge
+      // reports `SessionStart` itself, because only it knows a restart from another session's.
+      for (const event of REMI_REGISTERED_HOOK_EVENTS) {
+        if (event === 'SessionStart') continue;
+        removeHookListeners.push(
+          launchHookServer.on(event, (hook) => {
+            if (hookBridgeHandle.admits(hook)) input?.noteHook(hook);
+          }),
+        );
+      }
     }
 
     const ptySession = createPtySessionForSession(
@@ -575,6 +599,14 @@ export async function createClaudeSession(
     );
 
     browserLaunch?.attach(ptySession);
+    // Without hooks nothing says when Claude is ready, so there is no driver and only typed chat.
+    if (launchHookServer) {
+      input = createClaudeInput({
+        pty: ptySession,
+        decisions,
+        conversation: () => bindingStore.get(sessionId)?.claudeSessionId ?? null,
+      });
+    }
     const compact = launchHookServer
       ? async (
           request: CompactionRequest,
@@ -714,6 +746,7 @@ export async function createClaudeSession(
       pty: ptySession,
       decisions,
       ...(compact !== undefined && { compact }),
+      ...(input !== null && { input: input.driver }),
       ...(usage && {
         usage: {
           read: async (deadline: number, current: () => boolean) =>
@@ -748,6 +781,8 @@ export async function createClaudeSession(
           code: 'unavailable',
           reason: 'Session closed before compaction completed.',
         });
+        for (const remove of removeHookListeners) remove();
+        input?.dispose();
         try {
           usage?.dispose();
         } catch {
@@ -767,6 +802,8 @@ export async function createClaudeSession(
     };
   } catch (error) {
     disposed = true;
+    for (const remove of removeHookListeners) remove();
+    input?.dispose();
     try {
       usage?.dispose();
     } catch {
