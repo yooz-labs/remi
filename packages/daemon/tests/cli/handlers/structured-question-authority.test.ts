@@ -25,7 +25,7 @@ import { createInputHandlers } from '../../../src/cli/handlers/input-events';
 import { StructuredChatService } from '../../../src/cli/handlers/structured-chat-events';
 import { CodexHarness } from '../../../src/harness/codex/codex';
 import { AnswerDeliveryUncertainError } from '../../../src/harness/decision';
-import type { HarnessStructuredChat, RegisteredHarnessSession } from '../../../src/harness/types';
+import type { HarnessInputDriver, RegisteredHarnessSession } from '../../../src/harness/types';
 import { SessionBindingStore } from '../../../src/session/session-binding-store';
 import { SessionRegistry, normalizeHarnessSession } from '../../../src/session/session-registry';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file';
@@ -190,26 +190,29 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
     // A3a review, the send path: a chat submit through handle() and the real writer. The launch
     // is replaced at the writer's final send, after admission and every guard passed, so only
     // the service's commit callback stands between the writer and turn/start.
-    const realChat = registered.structuredChat;
-    if (!realChat) throw new Error('Missing owned structured writer');
+    const realInput = registered.input;
+    if (!realInput) throw new Error('Missing owned structured writer');
     let sendsOffered = 0;
-    const atSend: HarnessStructuredChat = {
-      context: () => realChat.context(),
-      submit: (request, guard, commit) =>
-        realChat.submit(request, guard, (send) => {
-          sendsOffered++;
-          current = {
-            ...current,
-            runtime: {
-              isRunning: true,
-              childPid: registered.runtime.childPid,
-              close: async () => {},
-            },
-          };
-          return commit(send);
+    const atSend: HarnessInputDriver = {
+      ...realInput,
+      submit: (input, admission) =>
+        realInput.submit(input, {
+          current: () => admission.current(),
+          commit: (send) => {
+            sendsOffered++;
+            current = {
+              ...current,
+              runtime: {
+                isRunning: true,
+                childPid: registered.runtime.childPid,
+                close: async () => {},
+              },
+            };
+            return admission.commit(send);
+          },
         }),
     };
-    current = { ...registered, structuredChat: atSend };
+    current = { ...registered, input: atSend };
     server.onRequest('thread/read', () => ({
       thread: { id: threadId, ephemeral: false, parentThreadId: null, status: { type: 'idle' } },
     }));

@@ -315,7 +315,11 @@ export interface HarnessSession {
    * file.
    */
   readonly chat?: HarnessChat | undefined;
-  readonly structuredChat?: HarnessStructuredChat | undefined;
+  /**
+   * Set when the session takes structured chat (Codex). It only says so, and which context a sender
+   * was admitted against: the text goes through `input`.
+   */
+  readonly structuredChat?: Pick<HarnessStructuredChat, 'context'> | undefined;
   /** How the composer sends a message. Absent: the composer refuses every send as `unavailable`. */
   readonly input?: HarnessInputDriver | undefined;
   /**
