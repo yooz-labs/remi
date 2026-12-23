@@ -272,6 +272,7 @@ export function createPtySessionForSession(
       size: termSize,
       env,
       completeEnv: launch?.completeEnv ?? false,
+      hasLocalTerminal: passThrough,
     },
     {
       onRawData: (data: Uint8Array) => {

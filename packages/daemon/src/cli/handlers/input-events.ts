@@ -1613,7 +1613,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         try {
           // A delegated worker's latch is set before the keystroke can reach it (M1).
           humanInput?.noteRaw(session.sessionId);
-          await session.terminal.write(content);
+          await session.terminal.write(content, undefined, 'attach');
         } catch (err) {
           log(`[PTY] raw write failed: ${errorToString(err)}`);
           // Tell the sender (#1140 review). It used to be a log line only, so

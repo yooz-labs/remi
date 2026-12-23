@@ -541,7 +541,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
         // write() is queued (#795); the immediate synchronous state check
         // still throws here, but the actual byte write settles later, so
         // catch its rejection too.
-        void ptySession.write(text).catch((err) => {
+        void ptySession.write(text, undefined, 'local').catch((err) => {
           log(`[PTY] write failed: ${errorToString(err)}`);
         });
       } catch (err) {
@@ -720,7 +720,7 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
       try {
         // Send Ctrl+C (0x03) to the PTY. Queued (#795); catch the deferred
         // rejection too, not just the immediate synchronous state check.
-        void ptySession.write('\x03').catch(() => {
+        void ptySession.write('\x03', undefined, 'local').catch(() => {
           // PTY may have exited
         });
       } catch {
