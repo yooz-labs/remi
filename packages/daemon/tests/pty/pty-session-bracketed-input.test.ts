@@ -375,10 +375,30 @@ describe('submitBracketedInput', () => {
     expect(await settled(other)).toBe(paste('hello'));
   });
 
+  test('a commit that never stops asking gets no Enter, and frees the write queue', async () => {
+    const session = await open();
+    let asked = 0;
+    const sent = session.submitBracketedInput('hello', (phase, write) => {
+      if (phase === 'text') return always(phase, write);
+      asked += 1;
+      return 'retry';
+    });
+    const next = session.write('next');
+    expect(await Promise.race([sent, Bun.sleep(3_000)])).toBe('partial');
+    await next;
+    expect(asked).toBeGreaterThan(1);
+    expect(session.input.state).toBe('draft');
+    expect(await settled(session)).toBe(`${paste('hello')}next`);
+  });
+
   test('each Enter that sends a message is announced after it, and no other write is', async () => {
     const session = await open();
     let enters = 0;
-    const remove = session.onMessageEnter(() => enters++);
+    const texts: string[] = [];
+    const remove = session.onMessageEnter((text) => {
+      enters += 1;
+      texts.push(text);
+    });
     await session.submitInput('one');
     await session.submitBracketedInput('two', always);
     expect(enters).toBe(2);
@@ -388,7 +408,7 @@ describe('submitBracketedInput', () => {
     expect(enters).toBe(2);
     remove();
     await session.submitInput('four');
-    expect(enters).toBe(2);
+    expect([enters, texts]).toEqual([2, ['one', 'two']]);
   });
 
   test('a dialog answer leaves a draft that a person has open', async () => {

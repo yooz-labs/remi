@@ -62,6 +62,7 @@ type ParserState = 'ground' | 'escape' | 'command' | 'key' | 'value' | 'skip';
 export class AgentStateObserver {
   private last: AgentStateReport | null = null;
   private reports = 0;
+  private consumed = 0;
 
   private parser: ParserState = 'ground';
   /** An ESC arrived inside the string; the next byte says whether it ends the string. */
@@ -76,7 +77,8 @@ export class AgentStateObserver {
   constructor(
     private readonly events: {
       readonly onQuery?: () => void;
-      readonly onReport?: (report: AgentStateReport) => void;
+      /** `end` is how many bytes of the present `observe` call the report and all before it took. */
+      readonly onReport?: (report: AgentStateReport, end: number) => void;
     } = {},
   ) {}
 
@@ -101,7 +103,11 @@ export class AgentStateObserver {
   }
 
   observe(bytes: Uint8Array): void {
-    for (const byte of bytes) this.step(byte);
+    this.consumed = 0;
+    for (const byte of bytes) {
+      this.consumed += 1;
+      this.step(byte);
+    }
   }
 
   private step(byte: number): void {
@@ -225,6 +231,6 @@ export class AgentStateObserver {
     });
     this.last = report;
     this.reports += 1;
-    this.events.onReport?.(report);
+    this.events.onReport?.(report, this.consumed);
   }
 }
