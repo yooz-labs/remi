@@ -326,6 +326,28 @@ describe('submitBracketedInput', () => {
     expect(await settled(session)).toBe('/exit\r');
   });
 
+  test('submitInput waits for a submit signal for a message, not for a dialog answer', async () => {
+    for (const [target, after] of [
+      ['message', 'draft'],
+      ['dialog', 'clean'],
+    ] as const) {
+      const session = await open();
+      await session.submitInput('1', undefined, target);
+      await session.write('hello\r', undefined, 'local');
+      session.input.noteHarnessSubmit();
+      expect([target, session.input.state]).toEqual([target, after]);
+      expect(await settled(session)).toBe('1\rhello\r');
+    }
+  });
+
+  test('a dialog answer leaves a draft that a person has open', async () => {
+    const session = await open();
+    await session.write('hello', undefined, 'local');
+    await session.submitInput('1', undefined, 'dialog');
+    session.input.noteHarnessSubmit();
+    expect(session.input.state).toBe('draft');
+  });
+
   describe('with a grant held in a real IdentityStore', () => {
     for (const again of [false, true]) {
       test(`the key is revoked${again ? ' and granted again' : ''} in the submit delay`, async () => {

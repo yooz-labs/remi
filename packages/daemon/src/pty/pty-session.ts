@@ -89,6 +89,12 @@ export interface PTYSessionDependencies {
 /** Synchronous caller validity at each queued submission effect (#1488). */
 export type SubmitInputGuard = (phase: 'text' | 'enter') => boolean;
 
+/**
+ * What the Enter of `submitInput` acts on. `message` sends one, which the harness then reports.
+ * `dialog` answers a prompt on the screen, which it never reports as a message.
+ */
+export type SubmitTarget = 'message' | 'dialog';
+
 export type InputPhase = 'text' | 'enter';
 /**
  * Calls `write` once, synchronously, or does not call it. Returns whether it called it.
@@ -408,8 +414,15 @@ export class PTYSession {
    * Queued (#795) so the text-then-CR sequence always completes atomically
    * with respect to any other queued write (another submit, or a raw write)
    * for this session.
+   *
+   * With the target `dialog`, `input` does not wait for a submit signal for this Enter. Otherwise
+   * the next message's signal would be taken for it, and that message would stay a draft (U1a).
    */
-  async submitInput(text: string, guard?: SubmitInputGuard): Promise<void> {
+  async submitInput(
+    text: string,
+    guard?: SubmitInputGuard,
+    target: SubmitTarget = 'message',
+  ): Promise<void> {
     if (this.state !== 'running' || !this.process?.terminal) {
       throw new Error(`Cannot write to session in state: ${this.state}`);
     }
@@ -436,7 +449,7 @@ export class PTYSession {
       if (guard && !guard('enter')) return;
       // Send CR (Enter key) separately
       this.termWrite('\r');
-      this.input.noteEnter();
+      if (target === 'message') this.input.noteEnter();
     });
   }
 

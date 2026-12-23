@@ -1313,7 +1313,11 @@ export function createInputHandlers(deps: InputHandlerDeps) {
 
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
-      const submitted = applyAnswerCommit(() => terminal.submitInput(ptyInput), commit);
+      // It answers a prompt on the screen, which the harness never reports as a message (U1a).
+      const submitted = applyAnswerCommit(
+        () => terminal.submitInput(ptyInput, undefined, 'dialog'),
+        commit,
+      );
       if (submitted.kind === 'refused') {
         preserveQuestion = true;
         return 'stale';

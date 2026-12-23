@@ -88,7 +88,8 @@ export class WrapperInputArbitrator {
   private current = emptyBox();
   /**
    * The Enters that no submit signal has confirmed yet, oldest first: a person's, when something was
-   * typed before it, and every one that Remi wrote. Each says whether it left a person's draft open.
+   * typed before it, and every one with which Remi sent a message. Each says whether it left a
+   * person's draft open.
    */
   private pendingEnters: boolean[] = [];
   private humanBytes = 0;
@@ -152,7 +153,10 @@ export class WrapperInputArbitrator {
     for (const listener of [...this.escapeListeners]) listener(origin);
   }
 
-  /** Remi itself wrote an Enter. Whatever a person types after it belongs to the next message. */
+  /**
+   * Remi itself wrote an Enter that sends a message. Whatever a person types after it belongs to the
+   * next one. Not for an Enter that answers a dialog: no submit signal would ever confirm it.
+   */
   noteEnter(): void {
     this.pendingEnters.push(this.current.draft);
     this.current = emptyBox();
