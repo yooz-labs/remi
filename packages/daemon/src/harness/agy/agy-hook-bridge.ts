@@ -11,8 +11,11 @@
  * hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) always
  * write `{}` and exit `0` within <= 500 ms.
  *
- * `--observe` marks a side-effect call that nobody holds. It is answered at once, so it gets the
- * same short limit and fails open: a hung daemon never stops agy's tools.
+ * `--observe` marks a side-effect call that nobody holds. Its outcome never depends on Remi: whatever
+ * fails, within the same short limit, it gets the answer that a working daemon gives,
+ * `{"decision":"ask"}` with exit `0`. That adds no prompt for the three tools of this matcher
+ * (`docs/unified-composer-characterization.md`, E3). One line on stderr then names the failure from a
+ * fixed list, without any of the payload.
  */
 
 import * as fs from 'node:fs';
@@ -86,7 +89,14 @@ function readStdin(maxBytes) {
   });
 }
 
-function failSafe(isPreToolUse) {
+const cli = parseCliArgs(process.argv.slice(2));
+
+function failSafe(isPreToolUse, reason) {
+  if (cli.observe && isPreToolUse) {
+    if (reason) process.stderr.write('remi: agy observation failed: ' + reason + '\\n');
+    process.stdout.write('{"decision":"ask"}\\n');
+    process.exit(0);
+  }
   if (isPreToolUse) {
     process.exit(1);
   }
@@ -95,7 +105,7 @@ function failSafe(isPreToolUse) {
 }
 
 async function main() {
-  const { bridgeFile, event, observe } = parseCliArgs(process.argv.slice(2));
+  const { bridgeFile, event, observe } = cli;
   const rawStdin = await readStdin(MAX_STDIN_BYTES);
 
   let payload = {};
@@ -120,7 +130,7 @@ async function main() {
     (toolName === 'run_command' || toolName === 'write_file' || toolName === 'edit_file');
 
   if (!bridgeFile) {
-    failSafe(isPreToolUse);
+    failSafe(isPreToolUse, 'no bridge file');
     return;
   }
 
@@ -128,7 +138,7 @@ async function main() {
   try {
     config = JSON.parse(fs.readFileSync(bridgeFile, 'utf8'));
   } catch {
-    failSafe(isPreToolUse);
+    failSafe(isPreToolUse, 'bridge file unreadable');
     return;
   }
 
@@ -139,11 +149,12 @@ async function main() {
     typeof config.instanceId !== 'string' ||
     config.instanceId.trim().length === 0
   ) {
-    failSafe(isPreToolUse);
+    failSafe(isPreToolUse, 'bridge file invalid');
     return;
   }
 
   if (process.env.REMI_AGY_INSTANCE_ID !== config.instanceId) {
+    // Another agy in this folder. That is no failure, so there is nothing to report.
     failSafe(isPreToolUse);
     return;
   }
@@ -152,7 +163,7 @@ async function main() {
   try {
     target = new URL(config.url);
   } catch {
-    failSafe(isPreToolUse);
+    failSafe(isPreToolUse, 'bridge file invalid');
     return;
   }
 
@@ -172,12 +183,14 @@ async function main() {
     }
   }
 
-  const finishFailSafe = () => {
+  const finishFailSafe = (reason) => {
     if (done) return;
     done = true;
     clearTimers();
-    failSafe(isPreToolUse);
+    failSafe(isPreToolUse, reason);
   };
+  const connectionFailed = () => finishFailSafe('connection failed');
+  const badResponse = () => finishFailSafe('bad response');
 
   const req = http.request(
     {
@@ -201,7 +214,7 @@ async function main() {
         total += buf.length;
         if (total > MAX_RESPONSE_BYTES) {
           req.destroy();
-          finishFailSafe();
+          badResponse();
           return;
         }
         chunks.push(buf);
@@ -210,22 +223,22 @@ async function main() {
         if (done) return;
         clearTimers();
         if (res.statusCode !== 200) {
-          finishFailSafe();
+          badResponse();
           return;
         }
         let parsedResp;
         try {
           parsedResp = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         } catch {
-          finishFailSafe();
+          badResponse();
           return;
         }
         if (!parsedResp || typeof parsedResp !== 'object' || Array.isArray(parsedResp)) {
-          finishFailSafe();
+          badResponse();
           return;
         }
         if (isPreToolUse && !PRE_TOOL_DECISIONS.has(parsedResp.decision)) {
-          finishFailSafe();
+          badResponse();
           return;
         }
         done = true;
@@ -234,23 +247,23 @@ async function main() {
       });
       res.on('close', () => {
         if (!done && !res.complete) {
-          finishFailSafe();
+          connectionFailed();
         }
       });
-      res.on('aborted', finishFailSafe);
-      res.on('error', finishFailSafe);
+      res.on('aborted', connectionFailed);
+      res.on('error', connectionFailed);
     },
   );
 
   connectTimer = setTimeout(() => {
     req.destroy();
-    finishFailSafe();
+    finishFailSafe('timeout');
   }, CONNECT_TIMEOUT_MS);
   fastTimer = isHeldCandidate
     ? null
     : setTimeout(() => {
         req.destroy();
-        finishFailSafe();
+        finishFailSafe('timeout');
       }, FAST_EVENT_TIMEOUT_MS);
 
   req.on('socket', (socket) => {
@@ -271,13 +284,13 @@ async function main() {
 
   req.on('error', () => {
     clearTimers();
-    finishFailSafe();
+    connectionFailed();
   });
 
   req.end(body);
 }
 
-main().catch(() => process.exit(1));
+main().catch(() => failSafe(true, 'internal error'));
 `;
 
 /** Resolve the runtime invocation prefix so hooks work from both `bun run` and compiled `dist/remi`. */

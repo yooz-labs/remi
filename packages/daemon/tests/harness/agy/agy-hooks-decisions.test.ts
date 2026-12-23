@@ -278,7 +278,7 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       expect(askHangRes.stdout.trim()).toBe('');
       expect(askHangRes.elapsedMs).toBeLessThan(2500);
 
-      // So does a side-effect call that is only observed: nobody is going to answer it.
+      // A side-effect call that is only observed gets the answer of a working daemon instead.
       const observedHangRes = await runBridgeProcess({
         executable: process.execPath,
         scriptPath,
@@ -291,8 +291,9 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
         env: testEnv,
         observe: true,
       });
-      expect(observedHangRes.code).toBe(1);
-      expect(observedHangRes.stdout.trim()).toBe('');
+      expect(observedHangRes.code).toBe(0);
+      expect(JSON.parse(observedHangRes.stdout)).toEqual({ decision: 'ask' });
+      expect(observedHangRes.stderr).toBe('remi: agy observation failed: timeout\n');
       expect(observedHangRes.elapsedMs).toBeLessThan(2500);
     } finally {
       hangServer.close();
@@ -563,6 +564,121 @@ describe('#1881 resolveAgyHeldMatcher policy matrix', () => {
       });
     },
   );
+});
+
+describe('an observed call when Remi cannot answer (U1a)', () => {
+  const INSTANCE = 'instance-observed';
+  let directory: string;
+  let scriptPath: string;
+  let bridgeFile: string;
+  const servers: http.Server[] = [];
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-agy-observe-'));
+    scriptPath = ensureAgyHookBridgeScript(path.join(directory, 'hooks'));
+    bridgeFile = path.join(directory, 'bridge.json');
+  });
+  afterEach(() => {
+    for (const server of servers.splice(0)) {
+      server.close();
+      server.closeAllConnections?.();
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function serve(handler: http.RequestListener): Promise<number> {
+    const server = http.createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    return (server.address() as { port: number }).port;
+  }
+  const configure = (port: number) =>
+    fs.writeFileSync(
+      bridgeFile,
+      JSON.stringify({ url: `http://127.0.0.1:${port}/hook`, nonce: 'n', instanceId: INSTANCE }),
+    );
+  const run = (observe: boolean, instance = INSTANCE) =>
+    runBridgeProcess({
+      executable: process.execPath,
+      scriptPath,
+      bridgeFile,
+      event: 'PreToolUse',
+      stdinJson: {
+        hookEventName: 'PreToolUse',
+        toolCall: { id: 'one', name: 'run_command', args: { CommandLine: 'echo private-words' } },
+      },
+      env: { REMI_AGY_INSTANCE_ID: instance },
+      observe,
+    });
+
+  const failures: Array<[string, string, () => Promise<void>]> = [
+    ['the bridge file is gone', 'bridge file unreadable', async () => {}],
+    [
+      'the bridge file is damaged',
+      'bridge file invalid',
+      async () => fs.writeFileSync(bridgeFile, '{}'),
+    ],
+    [
+      'nothing listens',
+      'connection failed',
+      async () => {
+        const port = await serve(() => {});
+        await new Promise((resolve) => servers.pop()?.close(resolve));
+        configure(port);
+      },
+    ],
+    [
+      'the response is cut off',
+      'connection failed',
+      async () =>
+        configure(
+          await serve((_request, response) => {
+            response.writeHead(200, { 'content-length': '64' });
+            response.write('{"dec');
+            response.socket?.destroy();
+          }),
+        ),
+    ],
+    [
+      'the server reports an error',
+      'bad response',
+      async () =>
+        configure(
+          await serve((_request, response) => response.writeHead(500).end('private-words')),
+        ),
+    ],
+    [
+      'the response is no decision',
+      'bad response',
+      async () => configure(await serve((_request, response) => response.end('{}'))),
+    ],
+  ];
+  for (const [name, reason, arrange] of failures) {
+    test(`${name}: it is answered ask, and a held call still exits 1`, async () => {
+      await arrange();
+      const observed = await run(true);
+      expect(observed.code).toBe(0);
+      expect(JSON.parse(observed.stdout)).toEqual({ decision: 'ask' });
+      expect(observed.stderr).toBe(`remi: agy observation failed: ${reason}\n`);
+      expect(observed.elapsedMs).toBeLessThan(2500);
+
+      const held = await run(false);
+      expect([held.code, held.stdout, held.stderr]).toEqual([1, '', '']);
+    });
+  }
+
+  test('another agy in the same folder is answered ask, without a report and without a request', async () => {
+    let requests = 0;
+    configure(
+      await serve((_request, response) => {
+        requests += 1;
+        response.end('{}');
+      }),
+    );
+    const other = await run(true, 'instance-of-another-agy');
+    expect([other.code, other.stderr, requests]).toEqual([0, '', 0]);
+    expect(JSON.parse(other.stdout)).toEqual({ decision: 'ask' });
+  });
 });
 
 describe('AgyHooksBridge and AgyDecisions integration', () => {
