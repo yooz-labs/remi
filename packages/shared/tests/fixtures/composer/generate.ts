@@ -17,6 +17,7 @@ import { b64u } from '../../../src/relay/bytes.ts';
 type Fields = Record<string, unknown>;
 const positive: { name: string; raw: string; expected: Fields }[] = [];
 const negative: { name: string; raw?: string; bytes?: number[] }[] = [];
+const bindings: { name: string; left: string; right: string; same: boolean }[] = [];
 const paths: { name: string; route: string; hub: unknown; session: unknown; path: string }[] = [];
 
 const envelope = {
@@ -199,6 +200,25 @@ for (const bytes of [[0xff], [0xc0, 0xaf], [0xed, 0xa0, 0x80]])
     bytes: [...Buffer.from(raw.slice(0, cut)), ...bytes, ...Buffer.from(raw.slice(cut))],
   });
 
+// Which requests name the same conversation: byte for byte, also where two texts look alike.
+for (const [name, left, right, same] of [
+  ['one-id', ['claude', 'one'], ['claude', 'one'], true],
+  ['another-id', ['claude', 'one'], ['claude', 'two'], false],
+  ['another-harness', ['claude', 'one'], ['codex', 'one'], false],
+  ['no-id-yet', ['agy', null], ['agy', null], true],
+  ['no-id-yet-and-an-id', ['agy', null], ['agy', 'one'], false],
+  ['one-accented-id', ['opencode', 'id \u00e9'], ['opencode', 'id \u00e9'], true],
+  ['composed-and-decomposed', ['opencode', 'id \u00e9'], ['opencode', 'id e\u0301'], false],
+  ['kelvin-sign-and-letter', ['opencode', '\u212a'], ['opencode', 'K'], false],
+  ['order-of-marks', ['opencode', 'a\u0323\u0307'], ['opencode', 'a\u0307\u0323'], false],
+] as const)
+  bindings.push({
+    name,
+    left: encodeComposerFrame(bound(left[0], left[1]) as unknown as ComposerMessage),
+    right: encodeComposerFrame(bound(right[0], right[1]) as unknown as ComposerMessage),
+    same,
+  });
+
 const speaks = { protocolVersion: 1, capabilities: ['workspaces', 'unified_composer'] };
 const older = { protocolVersion: 1, capabilities: ['workspaces', 'structured_chat'] };
 const oldest = {};
@@ -224,6 +244,8 @@ for (const [name, route, hub, session, path] of [
 
 writeFileSync(
   new URL('vectors.json', import.meta.url),
-  `${JSON.stringify({ version: 1, positive, negative, paths }, null, 1)}\n`,
+  `${JSON.stringify({ version: 1, positive, negative, bindings, paths }, null, 1)}\n`,
 );
-console.log(`${positive.length} positive, ${negative.length} negative, ${paths.length} path cases`);
+console.log(
+  `${positive.length} positive, ${negative.length} negative, ${bindings.length} binding, ${paths.length} path cases`,
+);

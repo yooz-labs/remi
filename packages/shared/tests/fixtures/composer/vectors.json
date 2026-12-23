@@ -1687,6 +1687,62 @@
       ]
     }
   ],
+  "bindings": [
+    {
+      "name": "one-id",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "same": true
+    },
+    {
+      "name": "another-id",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"two\"},\"content\":\"hello\"}",
+      "same": false
+    },
+    {
+      "name": "another-harness",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"claude\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"codex\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "same": false
+    },
+    {
+      "name": "no-id-yet",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"agy\",\"harnessSessionId\":null},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"agy\",\"harnessSessionId\":null},\"content\":\"hello\"}",
+      "same": true
+    },
+    {
+      "name": "no-id-yet-and-an-id",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"agy\",\"harnessSessionId\":null},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"agy\",\"harnessSessionId\":\"one\"},\"content\":\"hello\"}",
+      "same": false
+    },
+    {
+      "name": "one-accented-id",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"id é\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"id é\"},\"content\":\"hello\"}",
+      "same": true
+    },
+    {
+      "name": "composed-and-decomposed",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"id é\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"id é\"},\"content\":\"hello\"}",
+      "same": false
+    },
+    {
+      "name": "kelvin-sign-and-letter",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"K\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"K\"},\"content\":\"hello\"}",
+      "same": false
+    },
+    {
+      "name": "order-of-marks",
+      "left": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"ạ̇\"},\"content\":\"hello\"}",
+      "right": "{\"type\":\"composer_submit_request\",\"id\":\"00112233-4455-4677-8899-aabbccddeeff\",\"timestamp\":\"2026-12-23T12:00:00.000Z\",\"sessionId\":\"00112233-4455-7677-8899-aabbccddeeff\",\"seq\":1,\"binding\":{\"harness\":\"opencode\",\"harnessSessionId\":\"ạ̇\"},\"content\":\"hello\"}",
+      "same": false
+    }
+  ],
   "paths": [
     {
       "name": "direct",

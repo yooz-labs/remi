@@ -6,6 +6,7 @@ import {
   composerPath,
   decodeComposerFrame,
   encodeComposerFrame,
+  sameComposerBinding,
 } from '../src/composer.ts';
 import { isComposerCandidate } from '../src/image-staging-ingress.ts';
 import { deserialize, serialize } from '../src/protocol.ts';
@@ -15,7 +16,7 @@ describe('the composer corpus', () => {
   test('is large enough, and no case has the name of another', () => {
     expect(vectors.positive.length).toBeGreaterThanOrEqual(20);
     expect(vectors.negative.length).toBeGreaterThanOrEqual(150);
-    for (const list of [vectors.positive, vectors.negative, vectors.paths])
+    for (const list of [vectors.positive, vectors.negative, vectors.bindings, vectors.paths])
       expect(new Set(list.map(({ name }) => name)).size).toBe(list.length);
   });
   for (const { name, raw, expected } of vectors.positive)
@@ -31,6 +32,17 @@ describe('the composer corpus', () => {
       const input = 'bytes' in vector ? Uint8Array.from(vector.bytes ?? []) : (vector.raw ?? '');
       expect(decodeComposerFrame(input)).toBeNull();
       if (typeof input === 'string') expect(deserialize(input)).toBeNull();
+    });
+  for (const { name, left, right, same } of vectors.bindings)
+    test(`${name}: ${same ? 'one binding' : 'two bindings'}`, () => {
+      const [one, other] = [left, right].map((raw) => {
+        const message = decodeComposerFrame(raw);
+        if (message?.type !== 'composer_submit_request') throw new Error('No request');
+        return message.binding;
+      });
+      if (!one || !other) throw new Error('No bindings');
+      expect(sameComposerBinding(one, other)).toBe(same);
+      expect(sameComposerBinding(other, one)).toBe(same);
     });
   for (const { name, route, hub, session, path } of vectors.paths)
     test(`the path for ${name} is ${path}`, () => {

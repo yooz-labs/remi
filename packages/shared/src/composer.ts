@@ -58,6 +58,11 @@ export interface ComposerBinding {
   readonly harnessSessionId: string | null;
 }
 
+/** Both members code unit for code unit: two spellings that only look alike are two bindings. */
+export function sameComposerBinding(a: ComposerBinding, b: ComposerBinding): boolean {
+  return a.harness === b.harness && a.harnessSessionId === b.harnessSessionId;
+}
+
 interface Envelope<T extends string> {
   readonly type: T;
   readonly id: string;

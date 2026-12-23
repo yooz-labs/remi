@@ -46,6 +46,17 @@ public struct ComposerBinding: Sendable, Equatable {
         self.harness = harness
         self.harnessSessionID = harnessSessionID
     }
+
+    /// Byte for byte, as the daemon compares them. Swift's own `==` takes two spellings of one
+    /// character for the same text, and those are two conversations.
+    public static func == (left: Self, right: Self) -> Bool {
+        guard WireGuards.same(left.harness, right.harness) else { return false }
+        switch (left.harnessSessionID, right.harnessSessionID) {
+        case (nil, nil): return true
+        case let (one?, other?): return WireGuards.same(one, other)
+        default: return false
+        }
+    }
 }
 
 public struct ComposerRequest: Sendable {

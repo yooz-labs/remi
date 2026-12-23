@@ -60,6 +60,25 @@ struct ComposerCodecTests {
         }
     }
 
+    @Test func bindingVectors() throws {
+        let vectors = try list("bindings")
+        #expect(vectors.count == 9)
+        func binding(_ raw: String) throws -> ComposerBinding {
+            guard case .request(let request) = try ComposerFrame.decode(Data(raw.utf8)) else {
+                throw WireFrameError.invalid("binding")
+            }
+            return request.binding
+        }
+        for vector in vectors {
+            let fields = try WireFields(vector, keys: ["name", "left", "right", "same"])
+            let name = try fields.string("name")
+            let (left, right) = try (binding(fields.string("left")), binding(fields.string("right")))
+            let same = try fields.raw("same") == .bool(true)
+            #expect((left == right) == same, "\(name)")
+            #expect((right == left) == same, "\(name), the other way round")
+        }
+    }
+
     @Test func pathVectors() throws {
         let vectors = try list("paths")
         #expect(vectors.count == 15)
