@@ -107,12 +107,13 @@ function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
   return {
     requestId,
     sessionId,
+    // The members keep the order in which v0.9.x clients read them.
     unavailable: () => {
-      const refusal = { id: generateId(), timestamp: now(), sessionId, requestId };
+      const envelope = { id: generateId(), timestamp: now(), sessionId, requestId };
       const code = 'unavailable' as const;
       return isUpload(operation)
-        ? { ...refusal, type: 'image_upload_refused', operation, code }
-        : { ...refusal, type: 'file_fetch_refused', operation, code };
+        ? { type: 'image_upload_refused', ...envelope, operation, code }
+        : { type: 'file_fetch_refused', ...envelope, operation, code };
     },
   };
 }
