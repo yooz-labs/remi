@@ -8,6 +8,10 @@
  * A terminal also answers the agent's queries on the same input. Focus changes, cursor reports,
  * device attributes, mode reports, mouse events and operating system command (OSC) or device
  * control string (DCS) replies are not typing, so they change nothing here.
+ *
+ * Such a reply can arrive in two reads, and its first two bytes are also what Alt and a key send.
+ * When a write ends there, the decision waits for the next one. What follows counts as a draft until
+ * it has proved to be a complete reply.
  */
 
 export type TerminalInputOrigin = 'local' | 'attach';
@@ -31,6 +35,14 @@ const CTRL = 4;
 const FUNCTIONAL_KEYS_START = 57344;
 const FUNCTIONAL_KEYS_END = 63743;
 
+/** What can follow a reply's two-byte introducer. After any other character it was Alt and a key. */
+const REPLY_START: Readonly<Record<string, RegExp>> = {
+  '[': /^[0-9<=>?IOM]/,
+  ']': /^[0-9]/,
+  P: /^[0-9!$+=>|]/,
+  _: /^G/,
+};
+
 type ParserState =
   | 'ground'
   | 'escape'
@@ -46,6 +58,10 @@ interface InputParser {
   state: ParserState;
   sequence: string;
   count: number;
+  /** The introducer that ended a write, until what follows says whether it was a reply or a key. */
+  introducer: string | null;
+  /** Bytes since that introducer. They count as typed if it was no reply. */
+  undecided: number;
   readonly decoder: TextDecoder;
 }
 
@@ -62,6 +78,8 @@ const newParser = (): InputParser => ({
   state: 'ground',
   sequence: '',
   count: 0,
+  introducer: null,
+  undecided: 0,
   decoder: new TextDecoder('utf-8', { fatal: false }),
 });
 
@@ -81,10 +99,14 @@ export class WrapperInputArbitrator {
   private readonly escapeListeners = new Set<BareEscapeListener>();
 
   get state(): DraftState {
-    return this.current.draft || this.pendingEnters.includes(true) ? 'draft' : 'clean';
+    const undecided = Object.values(this.parsers).some((parser) => parser.undecided > 0);
+    return undecided || this.current.draft || this.pendingEnters.includes(true) ? 'draft' : 'clean';
   }
 
-  /** Increases with every byte a person typed. Terminal replies do not count. */
+  /**
+   * Increases with every byte a person typed. Terminal replies do not count, and bytes that may
+   * still be one count once they have turned out not to be.
+   */
   get generation(): number {
     return this.humanBytes;
   }
@@ -105,6 +127,7 @@ export class WrapperInputArbitrator {
     const parser = this.parsers[origin];
     const text = typeof data === 'string' ? data : parser.decoder.decode(data, { stream: true });
     if (text === '') return;
+    if (parser.introducer !== null && parser.undecided === 0) this.resumeIntroducer(parser, text);
     const between = parser.state === 'ground' || parser.state === 'escape';
     const bareEscape = between && (text === ESC || isKittyEscape(text));
 
@@ -114,13 +137,15 @@ export class WrapperInputArbitrator {
     if (text === ESC && between) {
       this.human(text);
       parser.state = 'ground';
-    } else if (between && text.length === 2 && text.startsWith(ESC) && text[1] !== ESC) {
-      // Alt and a key, written alone. Reading on would take what is typed next for a reply.
+    } else if (between && /^\x1b[^\x1b[\]P_]$/.test(text)) {
+      // Alt and a key, written alone. Reading on would take what is typed next for a sequence.
       this.human(text);
       parser.state = 'ground';
       this.altKey(text.slice(1));
     } else {
       for (const character of text) this.step(parser, character);
+      if (parser.state === 'csi' && parser.sequence === '') parser.introducer = '[';
+      else if (parser.state === 'string' && parser.count === 0) parser.introducer = parser.sequence;
     }
 
     if (!bareEscape) return;
@@ -150,7 +175,36 @@ export class WrapperInputArbitrator {
     this.current.simple = false;
   }
 
+  /** The write before this one ended in an introducer: read on, or take it for Alt and a key. */
+  private resumeIntroducer(parser: InputParser, text: string): void {
+    const introducer = parser.introducer ?? '';
+    if (REPLY_START[introducer]?.test(text)) return;
+    parser.introducer = null;
+    parser.state = 'ground';
+    this.human(ESC + introducer);
+    this.altKey(introducer);
+  }
+
+  /** The sequence is over. If it was undecided and is no reply, all of it was typed. */
+  private endSequence(parser: InputParser, isReply: boolean): void {
+    parser.state = 'ground';
+    if (parser.introducer !== null && !isReply) {
+      this.humanBytes += Buffer.byteLength(ESC + parser.introducer) + parser.undecided;
+      this.markDraft();
+    }
+    parser.introducer = null;
+    parser.undecided = 0;
+  }
+
   private step(parser: InputParser, character: string): void {
+    if (parser.introducer !== null) {
+      // No reply holds a control character, except the end of a string and an old mouse coordinate.
+      if (parser.state !== 'mouse' && /^[\x00-\x06\x08-\x1a\x1c-\x1f\x7f-\x9f]$/.test(character)) {
+        this.endSequence(parser, false);
+      } else {
+        parser.undecided += Buffer.byteLength(character);
+      }
+    }
     switch (parser.state) {
       case 'ground':
         if (character === ESC) {
@@ -175,21 +229,26 @@ export class WrapperInputArbitrator {
         return;
       case 'string':
         if (character === '\x07' || character === '\x18' || character === '\x1a') {
-          parser.state = 'ground';
+          this.endSequence(parser, true);
         } else if (character === ESC) {
           parser.state = 'string-escape';
         } else {
           parser.count += 1;
           if (parser.count > MAX_STRING) {
-            parser.state = 'ground';
+            this.endSequence(parser, false);
             this.markDraft();
           }
         }
         return;
       case 'string-escape':
         if (character === '\\') {
-          parser.state = 'ground';
+          this.endSequence(parser, true);
           return;
+        }
+        if (parser.introducer !== null) {
+          // The Escape and this character begin something else, and are counted there.
+          parser.undecided -= Buffer.byteLength(ESC + character);
+          this.endSequence(parser, false);
         }
         parser.state = 'escape';
         this.step(parser, character);
@@ -201,7 +260,7 @@ export class WrapperInputArbitrator {
         return;
       case 'mouse':
         parser.count -= 1;
-        if (parser.count === 0) parser.state = 'ground';
+        if (parser.count === 0) this.endSequence(parser, true);
         return;
     }
   }
@@ -224,6 +283,7 @@ export class WrapperInputArbitrator {
       case '^':
       case 'X':
         parser.state = 'string';
+        parser.sequence = character;
         parser.count = 0;
         return;
       default:
@@ -237,27 +297,33 @@ export class WrapperInputArbitrator {
     if (character >= ' ' && character <= '?') {
       parser.sequence += character;
       if (parser.sequence.length > MAX_SEQUENCE) {
-        parser.state = 'ground';
+        this.endSequence(parser, false);
         this.editingKey();
       }
       return;
     }
-    parser.state = 'ground';
+    const parameters = parser.sequence;
     if (character < '@' || character > '~') {
       // Not a control sequence after all.
+      if (parser.introducer !== null) parser.undecided -= Buffer.byteLength(character);
+      this.endSequence(parser, false);
       this.step(parser, character);
       return;
     }
-    const parameters = parser.sequence;
     if (character === 'M' && parameters === '') {
       // The oldest mouse report: three more characters.
       parser.state = 'mouse';
       parser.count = 3;
       return;
     }
-    if (isTerminalReply(parameters, character)) return;
+    const isReply = isTerminalReply(parameters, character);
+    const isPaste = character === '~' && parameters === '200';
+    // Alt-[ and typed text can look like a key, so an undecided sequence is only a reply or a paste.
+    const undecided = parser.introducer !== null;
+    this.endSequence(parser, isReply || isPaste);
+    if (isReply || (undecided && !isPaste)) return;
     this.human(`${ESC}[${parameters}${character}`);
-    if (character === '~' && parameters === '200') {
+    if (isPaste) {
       parser.state = 'paste';
       parser.sequence = '';
       this.markDraft();

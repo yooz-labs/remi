@@ -43,10 +43,14 @@ describe('WrapperInputArbitrator', () => {
       expect(input.state).toBe('clean');
       expect(input.generation).toBe(0);
       // Also in two reads, except after a lone ESC, which is the Escape key.
-      for (let at = 3; at < reply.length; at++) {
+      for (let at = 2; at < reply.length; at++) {
         const split = typed(reply.slice(0, at), reply.slice(at));
         expect([at, split.state, split.generation]).toEqual([at, 'clean', 0]);
       }
+      // And byte by byte after the introducer, which alone could be Alt and a key.
+      const bytewise = typed(reply.slice(0, 2), ...reply.slice(2));
+      expect([bytewise.state, bytewise.generation]).toEqual(['clean', 0]);
+      expect(typed(reply.slice(0, 2), reply.slice(2), 'a', BACKSPACE).state).toBe('clean');
       // It leaves an existing draft and what is typed after it alone.
       expect(typed('a', reply).state).toBe('draft');
       expect(typed(reply, 'a').state).toBe('draft');
@@ -254,6 +258,43 @@ describe('WrapperInputArbitrator', () => {
       expect(typed(alt, 'hello').state).toBe('draft');
     }
     expect(typed('\x1b[I\x1b', 'd').state).toBe('draft');
+    // Also when what follows could begin a reply: it is a draft until it is one.
+    for (const [alt, text] of [
+      ['\x1b]', '11 apples'],
+      ['\x1bP', '1) first'],
+      ['\x1b_', 'Go'],
+      ['\x1b[', '5'],
+      ['\x1b[', '5 apples'],
+    ] as const) {
+      const input = typed(alt, ...text);
+      expect([alt, text, input.state]).toEqual([alt, text, 'draft']);
+      // Enter proves that it was typed, and all of it is counted.
+      input.observeWrite('\r', 'local');
+      expect([alt, text, input.state]).toEqual([alt, text, 'draft']);
+      expect(input.generation).toBe(alt.length + text.length + 1);
+      input.noteHarnessSubmit();
+      expect([alt, text, input.state]).toEqual([alt, text, 'clean']);
+    }
+  });
+
+  test('Alt keys alone are no draft, and do not hide the key after them', () => {
+    for (const alt of ['\x1b]', '\x1bP', '\x1b[', '\x1b_']) {
+      expect(typed(alt).state).toBe('clean');
+      expect(typed(alt, 'h', BACKSPACE).state).toBe('clean');
+      expect(typed('a', alt, '\x15').state).toBe('clean');
+      let escapes = 0;
+      const input = typed(alt);
+      input.onBareEscape(() => escapes++);
+      input.observeWrite('\x1b', 'local');
+      expect([alt, escapes, input.generation]).toEqual([alt, 1, 3]);
+    }
+  });
+
+  test('a paste whose start is split is still one paste', () => {
+    const input = typed('\x1b[', '200~a\x15b\x1b[201~');
+    expect([input.state, input.generation]).toEqual(['draft', 15]);
+    input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('clean');
   });
 
   test('a reply that never ends counts as a draft', () => {
