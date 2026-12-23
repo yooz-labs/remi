@@ -304,7 +304,7 @@ Intel Mac and Rosetta execution are outside product scope.
 | Agent attachment insertion | Separate from staged upload; signed direct Claude host/web caller under ADR0042, native independently gated; Codex unavailable until #1207 and structured-operation proof. |
 | File download/preview | Unavailable until fetch fields, portable confinement, validated private-copy semantics and inert preview gates pass. |
 | Open agent link | Unavailable until explicit selected-client forwarding/launch gates pass; no automatic open or host fetch. |
-| Relay attachment bytes | Unavailable until accepted v2 transport and real Worker/hub/client ciphertext-only controls; no APNs/HTTP-answer/legacy fallback. |
+| Relay attachment bytes | [ADR 0053](../.context/decisions/0053-unified-composer.md): the host side ships. `image_upload_*` frames cross the v2 channel to the session that the device is attached to; the hub passes their original text on and stores nothing. Tested with the source Worker, HubRelay and ChildProxy: exact digests, only ciphertext on the Worker, revocation, loss of the child, and a 10 MiB upload beside an answer and a message. No client sends them yet; a deployed Worker, a phone and a signed app are untested. No APNs, HTTP-answer or legacy fallback. |
 
 ## Implementation order and gates
 

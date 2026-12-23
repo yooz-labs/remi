@@ -1,0 +1,122 @@
+# ADR 0053: One composer contract for every harness
+
+**Status:** Accepted (owner answers Q2, Q3, Q5 and Q6, 2026-12-22 and 2026-12-23); the daemon, the shared codec and the RemiKit codec are implemented; no client sends it yet
+**Date:** 2026-12-23
+**Owner:** Yahya
+**Builds on:** ADR 0011 (verify before you describe), 0031 (held prompts), 0032 (harness seam), 0034 (relay v2), 0035 (capabilities), 0041 (image staging), 0042 (image insertion), 0043 (structured chat)
+**Evidence:** [the characterization](../../docs/unified-composer-characterization.md) of Claude Code 2.1.357, agy 1.6.3 and Codex 0.179.0
+
+## Context
+
+Each harness had its own way in.
+Claude took typed chat with no receipt, Codex took `chat_submit_request`, agy took nothing, and images went to Claude only.
+Each new harness would have needed changes in every client.
+
+## Decision
+
+### 1. One request, one result
+
+`composer_submit_request` names the session, a sequence, the harness's own conversation (`binding`), the text and up to four staged images.
+`composer_submit_result` echoes the request id and the sequence with one outcome.
+Both are decoded strictly from the original text, by `packages/shared/src/composer.ts` and by `ComposerProtocol.swift`, which run the same `vectors.json`.
+
+- **accepted**: `started`, `steered`, `queued` or `pty_submitted`, with an optional opaque turn id.
+- **refused**: nothing was written.
+- **uncertain**: something may have been written. No client may send it again by itself.
+
+`harness` is an open set and its conversation id is opaque, so a new harness needs no codec change.
+A null conversation id is valid only while the session has none.
+The codes are closed for this capability: a new code needs a new capability.
+
+**`queued` is provisional.**
+On the connection that sent it, exactly one later result with the same request id and sequence settles it.
+After the connection has closed there is no result on any connection.
+**No shipped session queues.**
+A message during Claude's reported turn is typed into that turn at once (Q6), and agy takes one only while it waits (Q5).
+The codes and rules exist, and are tested, because a client must know them before a harness queues.
+
+### 2. What a client is told
+
+- The capability `unified_composer` says "this daemon speaks the contract". Every process of this build lists it on every `hello_ack`, also where nothing takes a message. `PROTOCOL_VERSION` stays 1.
+- `composer: {input, attachments}` on a session row is a fact about the session. On a `hello_ack` it is also about that connection: both are false for a sender that section 3 refuses.
+- `attachments` is true for Claude and Codex while authentication is on and the host could open its image storage. It is false for agy.
+- Short states, such as a running turn or an open prompt, are results of a send. They never change either one.
+
+**On the relay, both ends must list the capability.**
+An older hub closes the whole channel at a message type that it does not know, and a hub that was not restarted after an upgrade is such a hub.
+A client that sees the capability only from the session keeps the older path for it.
+`composerPath` is that rule, in both languages.
+A hub never adds, removes or changes the capability or the field of a session behind it.
+
+### 3. Who may send
+
+| Daemon auth | TCP peer | Proof on this connection | Authority |
+| --- | --- | --- | --- |
+| on | any | signed device | signed Direct |
+| any | loopback | capability token and relay descriptor | relay child |
+| on | loopback | capability token only | refused, `unavailable` |
+| on | any | none | still challenged; the frame is not decoded |
+| off | loopback | none needed | local |
+| off | not loopback, or unknown | none | refused, `unavailable` |
+
+"Off" is the daemon's own setting. A connection without an authenticator is no sign of it, because a local peer with the capability token has none either.
+No header is read. **A proxy on the same host makes a remote person look local**, so `--no-auth` behind such a proxy gives every one of its users the message box.
+
+This reverses ADR 0043's rule that structured submission needs authentication.
+On a daemon without authentication every local peer can already type into the session, so refusing the safer path protected nothing.
+
+A relay descriptor keeps its own checks also on a daemon without authentication, because the person behind it is remote.
+
+### 4. How long that holds
+
+One authority is captured at admission: the device key and its grant epoch, the enrollment epoch and child socket on the relay, the connection and attachment, the session, its runtime, the binding, and the driver's context.
+It is compared again in the synchronous step of each write, at the paste and at the Enter, under the device's grant lock.
+
+- Lost before the paste: `refused`, zero bytes.
+- Lost between the paste and the Enter: `partial_input`, and no Enter. A grant that is given again in that gap has a new epoch, so it changes nothing.
+- Results are delivered in the same way. A sender whose authority is gone gets a reduced result, never a turn id.
+
+| On a closed connection | Signed Direct | Relay child | Local |
+| --- | --- | --- | --- |
+| A queued message | sent once, if it is text only and the device was attached to the end (Q2) | dropped, zero bytes | dropped, zero bytes |
+| A queued message with images | dropped | dropped | has none |
+| Its result | nobody gets one | nobody; the machine channel ends | nobody gets one |
+
+The relay child owned the sequence and the receipts, so nothing could report an outcome.
+A detach, a revocation, a new grant, a new conversation, a restart or 30 minutes ends a surviving message with zero bytes.
+A reconnect starts a new sequence. A request id that is queued or among the last 64 finished ones is refused as `conflict`, and nothing is ever replayed.
+
+### 5. One owner of a staged image
+
+`ImageStagingService` holds the only state of an artifact: available, reserved by one request, or used up.
+`image_insert_request` and the composer both reserve through it, all images of a request or none.
+Right before the write every image is checked again: owner, binding, expiry, the held file and its present path.
+Then all are used up, and then the write runs. That is final, also when the write fails.
+A refusal before the write gives them back. Waiting never extends an expiry.
+
+An image belongs to the connection that uploaded it. Another connection of the same device gets `attachment_unavailable`.
+
+### 6. Images over the relay (Q3)
+
+The frames, bounds, decoder and storage are ADR 0041's.
+The hub checks each decrypted frame with the strict decoder and passes its original text to the child, as it does for file downloads.
+It keeps no image byte.
+The child owns the state from the first frame on, so its loss ends the machine channel.
+The Worker does not change and carries only channel frames.
+One chunk is in flight per transfer. The largest image needs 320 round trips inside ADR 0041's five minutes, which is 0.9 seconds each (computed); a slower link gets `expired`.
+
+A native caller also needs the owner's `[daemon.panes].native_images`.
+`image_staging` and `image_insertion` keep their v0.9.x meaning, signed Direct and Claude only, and are never listed on the relay.
+
+### 7. What the older frames keep
+
+`user_input` and `chat_submit_request` keep their bytes, codes, timing and capability rules, and are never queued.
+`acceptsTypedChat` and `chatMode` keep their values, so an older client still sees agy as read-only.
+
+## Consequences
+
+- **What a pasted message cannot guarantee (Claude and agy).** The check and the Enter are one step in Remi, but not in the terminal program. A dialog that opens after the last byte that Remi read can take the Enter. `pty_submitted` says only that the text and its Enter were written.
+- **`shell_text`.** Text whose first visible character is `!` runs as a shell command in Claude's and agy's boxes, without a permission check. The composer refuses it there. Codex takes it as text. Typed chat from older clients is not changed.
+- **agy.** Only while it waits for a message. Some of its starts report nothing that Remi may count, and then it stays `starting` until its next `idle` report (see [the driver notes](../../docs/agent-reference/harnesses-and-codex.md)).
+- **What was measured.** Only PNG was sent to the real command-line programs, one per program. JPEG was tested up to the program's input.
+- Relay images were tested with the Worker from source. They were not tested with a deployed Worker, from a phone, or from a signed app.

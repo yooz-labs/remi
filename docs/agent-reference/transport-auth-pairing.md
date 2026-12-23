@@ -106,6 +106,13 @@ mutations share an interprocess lock and atomic restricted files; approval
 persists the grant before deleting its candidate. Physical signed iPhone and
 signed sandboxed macOS acceptance remain unverified owner hardware gates.
 
+**Who may send through the composer ([ADR 0053](../../.context/decisions/0053-unified-composer.md)).**
+A signed device, a relay child that its hub proved with the capability token and the device's enrollment, and, only while auth is off, a TCP loopback peer.
+The capability token alone lets a local tool in and sends nothing.
+Everybody else is refused, and their `hello_ack` says `composer: {input: false, attachments: false}`.
+No header is read, so a proxy on the same host makes its remote users look local to a `--no-auth` daemon.
+On the relay the hub passes `composer_submit_request` and `image_upload_*` on as the original decrypted text, and the session's own service decides.
+
 **Pairing by QR (#1275, [ADR 0037](../../.context/decisions/0037-pairing-by-qr-with-terminal-approval.md)).**
 No released app scans the code yet. Native source preserves the whole decoded v1/v2 payload from the scanner or Pairing code form through `AddMachineRequest` to `MachineStore.beginPairing` (#1574). Its memory-only coordinator tries permitted Local candidates before Tailscale, advances only after transport reachability failure, and keeps approval/store/queue retries on the same candidate. Only authenticated Hello admits the same socket and persists full-key-pinned address hints; nonce and label are sent in `auth_response`, never in the WebSocket URL, and cleared before adoption. Compatible native distribution and signed phone acceptance remain pending.
 `remi pair` (`cli/cmd-pair.ts`) shows a `remi://pair#` link as a QR and text. V1 keeps its exact single-host field order and is selected with `--qr-version 1`. V2 is the default (#1794) and has the exact `v,name,hosts,port,key,nonce,exp,proto` order, one to four hosts, the same machine key/nonce/expiry/protocol across candidates, a 2048-character link and 1527-byte decoded-JSON limit; its strict codec rejects duplicate normalized targets and loopback, unspecified and link-local candidates. Both versions are encoded and strictly decoded by `packages/shared/src/pairing.ts` against the shared vectors; protocol version stays 1.
