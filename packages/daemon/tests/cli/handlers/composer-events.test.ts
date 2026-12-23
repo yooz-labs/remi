@@ -283,6 +283,21 @@ describe('4. a grant that ends between the paste and the Enter', () => {
       );
 
   test(
+    'an accepted message is not confirmed to a sender whose grant ended',
+    async () => {
+      const { running, child, client } = await start('direct', 'claude');
+      const request = client.request('hello');
+      const result = client.submit(request);
+      await client.until(() => child.launched.bytes().endsWith('\r'), 'the Enter');
+      running.revoke();
+      await child.launched.took('hello');
+      expect(await result).toMatchObject(outcome('delivery_unknown'));
+      expect(client.results(request)).toHaveLength(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
     'a turn id never reaches a sender whose grant ended',
     async () => {
       const { running, child, client } = await start('direct', 'codex');
