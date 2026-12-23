@@ -3,7 +3,7 @@
  * new contract only where both ends speak it. The v0.9.7 side is its own source, from its release
  * commit. A shallow clone, as in CI, lacks that commit and fetches it from `origin`.
  */
-import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -46,12 +46,13 @@ const TIMEOUT = 60_000;
 const ROOT = resolve(import.meta.dir, '../..');
 const RELEASE = 'b063acf9378105e3ac6f83fd3855cfcd7d73bc4f'; // v0.9.7
 const cleanups: Array<() => unknown> = [];
+let unpacked = '';
 let legacy = '';
 
 beforeAll(() => {
-  const directory = mkdtempSync(join(tmpdir(), 'remi-097-'));
+  unpacked = mkdtempSync(join(tmpdir(), 'remi-097-'));
   // Coverage leaves out what is under a node_modules folder, and this is not our source.
-  legacy = join(directory, 'node_modules/remi-097');
+  legacy = join(unpacked, 'node_modules/remi-097');
   mkdirSync(legacy, { recursive: true });
   if (spawnSync('git', ['cat-file', '-e', `${RELEASE}^{commit}`], { cwd: ROOT }).status !== 0)
     execFileSync('git', ['fetch', '--quiet', '--no-tags', '--depth=1', 'origin', RELEASE], {
@@ -72,7 +73,9 @@ beforeAll(() => {
   const current = join(ROOT, 'packages/daemon/node_modules');
   for (const name of existsSync(current) ? readdirSync(current) : [])
     if (name !== '@remi') symlinkSync(join(current, name), join(own, name));
-  return () => rmSync(directory, { recursive: true, force: true });
+}, TIMEOUT);
+afterAll(() => {
+  if (unpacked) rmSync(unpacked, { recursive: true, force: true });
 }, TIMEOUT);
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -163,7 +166,7 @@ const plain = (text: string) =>
 const typeOf = (text: string) => (JSON.parse(text) as ProtocolMessage).type;
 
 /** What a session tells everybody at its own times. One that names a request is still an answer. */
-const BROADCASTS = ['ping', 'remi_status', 'session_update'];
+const BROADCASTS = ['ping', 'raw_pty_output', 'remi_status', 'session_update'];
 
 /**
  * What a v0.9.7 client sends, and every byte that it gets back for it: each frame that names one of
