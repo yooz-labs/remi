@@ -190,6 +190,47 @@ describe('5. a queue, which no shipped session has', () => {
     expect(it.pty.input.state).toBe('clean');
   });
 
+  test('expires before a write that the grant lock then denies, with zero bytes', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 600 });
+    const grant = await fixtures.grant();
+    const lock = `${grant.lockFile}.lock`;
+    let admitted = false;
+    const current = () => {
+      admitted = grant.admission.current();
+      return admitted;
+    };
+    const waiting = await queue('hello', { admission: { ...grant.admission, current } });
+    // The release is admitted, and then waits for the terminal while another process takes the lock.
+    it.beforeEnter(async () => {
+      await until(() => admitted, 'the release');
+      fs.writeFileSync(lock, String(process.ppid));
+      await Bun.sleep(700);
+    });
+    const holding = it.pty.submitInput('', undefined, 'dialog');
+    await it.ended();
+    await holding;
+    expect(await waiting.final).toEqual(refused('queue_expired'));
+    expect(fs.existsSync(lock)).toBe(true);
+    fs.rmSync(lock);
+    expect(await written(it)).toEqual(['\r']);
+    expect(it.pty.input.state).toBe('clean');
+  });
+
+  test('expires while the authority holds up the write, with zero bytes', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 600 });
+    const slow = open();
+    const commit = slow.commit.bind(slow);
+    slow.commit = (effect) => {
+      Bun.sleepSync(700);
+      return commit(effect);
+    };
+    const waiting = await queue('hello', { admission: slow });
+    await it.ended();
+    expect(await waiting.final).toEqual(refused('queue_expired'));
+    expect(slow.commits).toBe(1);
+    expect(await written(it)).toEqual([]);
+  });
+
   test('expires between the paste and the Enter, which is then not written', async () => {
     composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 600 });
     const waiting = await queue('hello');

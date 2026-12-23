@@ -134,8 +134,10 @@ export class SessionComposer {
     const admission: InputAdmission = {
       current: () => !cancelled() && send.admission.current(),
       commit: (effect) => {
+        // Asked first, because an authority that denies the write never runs the callback below.
+        if (cancelled()) return false;
         let ran = false;
-        // Asked at the write itself, after whatever the sender's authority had to wait for.
+        // Asked again at the write itself, after whatever the sender's authority had to wait for.
         const kept = send.admission.commit(() => {
           if (cancelled()) return;
           ran = true;
