@@ -117,7 +117,6 @@ const binding: Guard = (value) =>
 export function validComposerText(value: unknown, hasAttachments: boolean): value is string {
   return (
     typeof value === 'string' &&
-    value.length <= COMPOSER_LIMITS.textBytes &&
     utf8(value).length <= COMPOSER_LIMITS.textBytes &&
     scalar(value) &&
     !value.includes('\0') &&
