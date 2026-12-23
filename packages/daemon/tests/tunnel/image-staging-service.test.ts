@@ -45,6 +45,7 @@ import { SessionBindingStore } from '../../src/session/session-binding-store';
 import { SessionRegistry } from '../../src/session/session-registry';
 import { SessionStore } from '../../src/session/session-store';
 import { ImageInsertionCoordinator } from '../../src/tunnel/image-insertion-coordinator';
+import type { ImageInsertionLease } from '../../src/tunnel/image-insertion-lease';
 import {
   type ImageStagingRequest,
   type ImageStagingResponse,
@@ -384,6 +385,16 @@ async function stagedForInsertion(file = 'fixture.png', parent = tmpdir()) {
   return { f, result, prepare };
 }
 
+/** The staged file's path. The artifact is free for another request afterwards. */
+function peek(prepare: () => ImageInsertionLease): string {
+  const lease = prepare();
+  try {
+    return lease.referencePath();
+  } finally {
+    lease.release();
+  }
+}
+
 const noPrompt = () => promptUpFor(undefined, undefined) !== null;
 
 function insertionRequest(
@@ -426,7 +437,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
   test(`strict signed wire inserts ${file} once and replays equivalent reordered fields`, async () => {
     const { f, result: staged, prepare } = await stagedForInsertion(file);
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const ledger = f.ledger();
     const first = await wireInsertion(f, request);
     expect(first.outcome).toBe('inserted');
@@ -504,7 +515,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
 
 test('strict wire held hook refuses without input; a fresh explicit ID works after release', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const gate = new PermissionRelayGate(
     {
       sessionRegistry: f.registry,
@@ -587,7 +598,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     const coordinator = new ImageInsertionCoordinator(f.service, noPrompt);
     cleanup.push(async () => coordinator.close());
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const ledger = f.ledger();
     const [first, concurrent] = await Promise.all([
       coordinator.handle(f.owner.id, request),
@@ -621,7 +632,7 @@ test('coordinator captures caller fields and refuses request reuse after an actu
   cleanup.push(async () => coordinator.close());
   const request = insertionRequest(f, staged.artifactId);
   const original = { ...request, binding: { ...request.binding } };
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const earlier = f.pty.submitInput('EARLIER');
   const pending = coordinator.handle(f.owner.id, request);
   request.binding.harnessSessionId = generateId();
@@ -663,7 +674,7 @@ test('coordinator held-hook refusal stays correlated; only a fresh explicit ID c
   );
   cleanup.push(async () => coordinator.close());
   const request = insertionRequest(f, staged.artifactId);
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const earlier = f.pty.submitInput('EARLIER');
   const pending = coordinator.handle(f.owner.id, request);
   const hook = gate.resolvePermission({
@@ -708,7 +719,7 @@ for (const change of [
     const coordinator = new ImageInsertionCoordinator(f.service, noPrompt);
     cleanup.push(async () => coordinator.close());
     const request = insertionRequest(f, staged.artifactId);
-    const reference = prepare().referencePath();
+    const reference = peek(prepare);
     const earlier = f.pty.submitInput('EARLIER');
     const pending = coordinator.handle(f.owner.id, request);
     const observed = Promise.allSettled([earlier, pending]);
@@ -760,7 +771,7 @@ test('cached insertion results disclose nothing to a foreign socket or a revoked
 
 test('actual closed terminal after retirement records uncertain and no fresh ID can replay it', async () => {
   const { f, result: staged, prepare } = await stagedForInsertion();
-  const reference = prepare().referencePath();
+  const reference = peek(prepare);
   const process = Reflect.get(f.pty, 'process') as { terminal?: { close(): void } };
   if (!process.terminal) throw new Error('Actual fixture terminal missing');
   const terminal = process.terminal;
@@ -920,7 +931,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     const before = f.ledger();
     const names = readdirSync(join(f.home, 'image-staging/scratch'));
     const lease = prepare();
-    const competing = prepare();
+    expect(() => prepare()).toThrow(expect.objectContaining({ code: 'busy' }));
     const reference = lease.referencePath();
     expect(lease.pty).toBe(f.pty);
     expect(lease.expiresAt).toBe(result.artifactExpiresAt);
@@ -937,14 +948,7 @@ for (const file of ['fixture.png', 'fixture.jpg']) {
     await pollUntil(() => f.output() === text, 1000, 'Actual cat echoed one reference');
     expect(f.output()).not.toMatch(/[\r\n]/u);
     expect(lease.possibleWrite).toBe(true);
-    expect(competing.possibleWrite).toBe(false);
-    await expect(
-      competing.pty.insertText(text, () => {
-        competing.retire(reference, noPrompt);
-        return true;
-      }),
-    ).rejects.toThrow('Image insertion refused');
-    expect(() => prepare()).toThrow('Image insertion refused');
+    expect(() => prepare()).toThrow(expect.objectContaining({ code: 'conflict' }));
     expect(() => lease.referencePath()).toThrow('Image insertion refused');
     expect(f.output()).toBe(text);
     expect(f.ledger()).toEqual(before);
