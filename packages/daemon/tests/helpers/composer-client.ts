@@ -1,0 +1,320 @@
+/** A device of the composer fixture: the real wire on a direct socket or through the real Worker. */
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import {
+  type ComposerSubmitRequest,
+  type ComposerSubmitResult,
+  type HelloAckMessage,
+  type ImageUploadResult,
+  type ProtocolMessage,
+  type UnlockedIdentity,
+  createAuthResponse,
+  createHello,
+  createIdentity,
+  createPong,
+  deserialize,
+  fromBase64,
+  now,
+  relayV2,
+  serialize,
+  sign,
+  unlockIdentity,
+} from '@remi/shared';
+import { Socket, admit, clientUrl } from '../../../signaling/tests/e2e/endpoints.ts';
+import type { ComposerChild, ComposerFixture } from './composer-fixture.ts';
+
+const IMAGES = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
+export const PNG = readFileSync(join(IMAGES, 'fixture.png'));
+export const JPEG = readFileSync(join(IMAGES, 'fixture.jpg'));
+export const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('base64url');
+
+export const newDevice = async (): Promise<UnlockedIdentity> =>
+  unlockIdentity(await createIdentity());
+
+export class ComposerClient {
+  readonly received: ProtocolMessage[] = [];
+  /** Direct only: the frames as they came. */
+  readonly texts: string[] = [];
+  closed = false;
+  /** Null until a `hello_ack` named the session. */
+  ack: HelloAckMessage | null = null;
+  private seq = 0;
+  private binding: ComposerSubmitRequest['binding'] | undefined;
+
+  constructor(
+    readonly child: ComposerChild,
+    private readonly transmit: (text: string) => unknown,
+    private readonly end: () => unknown,
+  ) {
+    // Read once, as a client does: from its ack and not from the daemon's memory.
+    this.binding = child.binding();
+  }
+
+  take(message: ProtocolMessage): void {
+    this.received.push(message);
+    if (message.type === 'ping') void this.send(createPong(message.id));
+    if (message.type === 'hello_ack' && message.sessionId !== null) this.ack = message;
+  }
+
+  send(message: ProtocolMessage): unknown {
+    return this.raw(serialize(message));
+  }
+  raw(text: string): unknown {
+    return this.transmit(text);
+  }
+  close(): unknown {
+    return this.end();
+  }
+
+  async until<T>(find: () => T | undefined | false, what: string, ms = 8000): Promise<T> {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const found = find();
+      if (found) return found;
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await Bun.sleep(5);
+    }
+  }
+
+  request(content: string, more: Partial<ComposerSubmitRequest> = {}): ComposerSubmitRequest {
+    this.seq += 1;
+    return {
+      type: 'composer_submit_request',
+      id: randomUUID(),
+      timestamp: now(),
+      sessionId: this.child.sessionId,
+      seq: this.seq,
+      binding: this.binding ?? this.child.binding(),
+      content,
+      ...more,
+    };
+  }
+  results(request: ComposerSubmitRequest): ComposerSubmitResult[] {
+    return this.received.filter(
+      (message): message is ComposerSubmitResult =>
+        message.type === 'composer_submit_result' &&
+        message.requestId === request.id &&
+        message.seq === request.seq,
+    );
+  }
+  /** Sends the request and waits for one more result than there was. */
+  async submit(request: ComposerSubmitRequest): Promise<ComposerSubmitResult> {
+    const before = this.results(request).length;
+    await this.send(request);
+    return this.result(request, before);
+  }
+  result(request: ComposerSubmitRequest, index: number): Promise<ComposerSubmitResult> {
+    return this.until(() => this.results(request)[index], `result ${index} of ${request.content}`);
+  }
+
+  async reply(requestId: string, what: string): Promise<ProtocolMessage> {
+    return this.until(
+      () => this.received.find((each) => 'requestId' in each && each.requestId === requestId),
+      what,
+    );
+  }
+  uploadEnvelope = () => ({
+    id: randomUUID() as string,
+    timestamp: now(),
+    sessionId: this.child.sessionId,
+  });
+  begin(bytes: Uint8Array) {
+    const binding = this.child.binding();
+    return {
+      ...this.uploadEnvelope(),
+      type: 'image_upload_begin' as const,
+      binding: { harness: binding.harness, harnessSessionId: binding.harnessSessionId ?? '' },
+      mediaType: bytes[0] === 0x89 ? ('image/png' as const) : ('image/jpeg' as const),
+      byteLength: bytes.length,
+      digest: digest(bytes),
+    };
+  }
+  /** One chunk in flight, as the clients do. `each` runs after every acknowledged chunk. */
+  async upload(bytes: Uint8Array, each?: (seq: number) => unknown): Promise<ImageUploadResult> {
+    const begin = this.begin(bytes);
+    await this.send(begin);
+    const accepted = await this.reply(begin.id, 'the upload to begin');
+    if (accepted.type !== 'image_upload_accepted') throw new Error(JSON.stringify(accepted));
+    const { transferId } = accepted;
+    for (let at = 0, seq = 0; at < bytes.length; at += 32768, seq++) {
+      const chunk = {
+        ...this.uploadEnvelope(),
+        type: 'image_upload_chunk' as const,
+        transferId,
+        seq,
+        data: Buffer.from(bytes.subarray(at, at + 32768)).toString('base64url'),
+      };
+      await this.send(chunk);
+      const answer = await this.reply(chunk.id, `chunk ${seq}`);
+      if (answer.type !== 'image_upload_chunk_ack') throw new Error(JSON.stringify(answer));
+      await each?.(seq);
+    }
+    const complete = {
+      ...this.uploadEnvelope(),
+      type: 'image_upload_complete' as const,
+      transferId,
+    };
+    await this.send(complete);
+    const staged = await this.reply(complete.id, 'the staged image');
+    if (staged.type !== 'image_upload_result') throw new Error(JSON.stringify(staged));
+    return staged;
+  }
+}
+
+export interface DirectOptions {
+  readonly device?: UnlockedIdentity | undefined;
+  readonly host?: string;
+  readonly headers?: Record<string, string>;
+  readonly clientCapabilities?: readonly string[];
+  /** Do not answer the challenge, and do not wait for an ack. */
+  readonly silent?: boolean;
+}
+
+export async function connectDirect(
+  fixture: Pick<ComposerFixture, 'ca'>,
+  child: ComposerChild,
+  options: DirectOptions = {},
+): Promise<ComposerClient> {
+  const { device, headers = {}, clientCapabilities = [] } = options;
+  const url = `${fixture.ca ? 'wss' : 'ws'}://${options.host ?? '127.0.0.1'}:${child.port}/ws`;
+  const socket = new WebSocket(url, {
+    headers,
+    ...(fixture.ca && { tls: { ca: fixture.ca } }),
+  } as unknown as string[]);
+  const client = new ComposerClient(
+    child,
+    (text) => socket.send(text),
+    () => socket.close(),
+  );
+  const hello = () =>
+    client.send(
+      createHello(randomUUID(), 'fixture client', {
+        ...(clientCapabilities.length > 0 && { clientCapabilities }),
+      }),
+    );
+  socket.onclose = () => {
+    client.closed = true;
+  };
+  socket.onmessage = async (event) => {
+    client.texts.push(String(event.data));
+    const message = deserialize(String(event.data));
+    if (!message) return;
+    client.take(message);
+    if (message.type === 'auth_challenge' && device) {
+      const signature = await sign(device.privateKey, fromBase64(message.challenge));
+      client.send(createAuthResponse(device.publicKeyRaw, signature, device.fingerprint));
+    } else if (message.type === 'auth_result' && message.success) hello();
+  };
+  await client.until(() => socket.readyState === WebSocket.OPEN || client.closed, 'the socket');
+  if (options.silent) return client;
+  // A device waits for its challenge. Any other peer is let in, or is challenged and stays so.
+  if (!device) hello();
+  await client.until(() => client.ack !== null || client.closed, 'the hello_ack');
+  return client;
+}
+
+export interface RelayChannel {
+  readonly socket: Socket;
+  readonly messages: ProtocolMessage[];
+  /** Every binary frame between this device and the Worker, in both directions. */
+  readonly frames: Uint8Array[];
+  hubAck: HelloAckMessage | null;
+  ended: boolean;
+  send(message: ProtocolMessage): Promise<void>;
+  raw(bytes: string | Uint8Array): Promise<void>;
+  /** The child's own `hello_ack`, on this channel. */
+  open(child: ComposerChild): Promise<ComposerClient>;
+  close(): void;
+}
+
+export async function connectRelay(
+  fixture: ComposerFixture,
+  device: UnlockedIdentity,
+  options: { readonly clientCapabilities?: readonly string[]; readonly hello?: boolean } = {},
+): Promise<RelayChannel> {
+  if (!fixture.worker) throw new Error('The fixture has no relay');
+  const machine = new Uint8Array(Buffer.from(fixture.identity.publicKeyRaw, 'base64'));
+  const rid = await relayV2.ridOf(machine);
+  const signer = await relayV2.signerFromKey(
+    device.privateKey,
+    new Uint8Array(Buffer.from(device.publicKeyRaw, 'base64')),
+  );
+  const socket = await Socket.open(clientUrl(fixture.worker, Buffer.from(rid).toString('hex')));
+  await admit(socket, { signer, publicKey: signer.publicKey }, 'client', rid);
+  await socket.json(10_000);
+  await socket.json(10_000);
+  const start = await relayV2.clientStart(
+    { machinePublicKey: machine, device: signer, mode: 'resume', random: relayV2.systemRandom },
+    Date.now(),
+  );
+  socket.sendText(start.hello);
+  const auth = await start.onHelloAck(await socket.text(10_000), Date.now());
+  socket.sendText(auth.auth);
+  const frames: Uint8Array[] = [];
+  const channel = await auth.onReady(await socket.text(10_000), Date.now(), {
+    emit: (bytes) => {
+      frames.push(Uint8Array.from(bytes));
+      socket.sendBinary(bytes);
+    },
+    close: (code) => socket.close(code),
+  });
+  const clients = new Map<string, ComposerClient>();
+  const messages: ProtocolMessage[] = [];
+  const raw = (bytes: string | Uint8Array) =>
+    channel.send(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
+  const relay: RelayChannel = {
+    socket,
+    messages,
+    frames,
+    hubAck: null,
+    ended: false,
+    raw,
+    send: (message) => raw(serialize(message)),
+    async open(child) {
+      const client = new ComposerClient(child, raw, () => socket.close());
+      clients.set(child.sessionId, client);
+      await relay.send(
+        createHello('fixture-device', 'fixture client', {
+          resumeSessionId: child.sessionId,
+          ...(options.clientCapabilities && { clientCapabilities: options.clientCapabilities }),
+        }),
+      );
+      await client.until(() => client.ack !== null, 'the child hello_ack');
+      return client;
+    },
+    close: () => socket.close(),
+  };
+  const end = () => {
+    relay.ended = true;
+    for (const client of clients.values()) client.closed = true;
+  };
+  void socket.closed.then(end);
+  let inbound: Promise<unknown> = Promise.resolve();
+  socket.tap((bytes) => {
+    inbound = inbound
+      .then(async () => {
+        if (typeof bytes === 'string') return;
+        frames.push(Uint8Array.from(bytes));
+        const opened = await channel.receive(bytes);
+        if (!opened) return end();
+        const message = deserialize(new TextDecoder().decode(opened));
+        if (!message) return;
+        messages.push(message);
+        const { sessionId } = message as { sessionId?: string | null };
+        const client = sessionId ? clients.get(sessionId) : undefined;
+        if (client) client.take(message);
+        else if (message.type === 'hello_ack') relay.hubAck = message;
+        else if (message.type === 'ping') await relay.send(createPong(message.id));
+      })
+      .catch(end);
+  });
+  if (options.hello === false) return relay;
+  await relay.send(createHello('fixture-device', 'fixture client'));
+  const deadline = Date.now() + 10_000;
+  while (relay.hubAck === null) {
+    if (Date.now() > deadline || relay.ended) throw new Error('The hub sent no hello_ack');
+    await Bun.sleep(5);
+  }
+  return relay;
+}

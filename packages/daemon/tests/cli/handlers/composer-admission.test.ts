@@ -1,0 +1,197 @@
+/** Who the composer admits (ADR 0053, the table of admission), on real sockets. */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { networkInterfaces } from 'node:os';
+import { join } from 'node:path';
+import type { ComposerSupport } from '@remi/shared';
+import {
+  CAPABILITY_HEADER,
+  loadOrCreateCapabilityToken,
+} from '../../../src/auth/capability-token.ts';
+import {
+  RELAY_CHAT_AUTHORITY_HEADER,
+  encodeRelayChatAuthority,
+} from '../../../src/auth/relay-chat-authority.ts';
+import { SessionComposerService } from '../../../src/cli/handlers/composer-events.ts';
+import { SecurePushStore } from '../../../src/notifications/secure-push-store.ts';
+import { RelayDeviceStore } from '../../../src/remote/relay-device-store.ts';
+import { type DirectOptions, connectDirect, newDevice } from '../../helpers/composer-client.ts';
+import {
+  type ComposerFixture,
+  type ComposerFixtureOptions,
+  startComposerFixture,
+} from '../../helpers/composer-fixture.ts';
+
+const TIMEOUT = 30_000;
+let fixture: ComposerFixture | undefined;
+afterEach(async () => {
+  const running = fixture;
+  fixture = undefined;
+  await running?.stop();
+}, TIMEOUT);
+
+async function start(options: Partial<ComposerFixtureOptions> = {}) {
+  fixture = await startComposerFixture({ mode: 'direct', harnesses: ['claude'], ...options });
+  return { running: fixture, child: fixture.child('claude') };
+}
+const capability = (running: ComposerFixture) => ({
+  [CAPABILITY_HEADER]: loadOrCreateCapabilityToken(join(running.state, 'capability.key')),
+});
+
+async function expectRefused(
+  running: ComposerFixture,
+  options: DirectOptions,
+  composer: ComposerSupport = { input: false, attachments: false },
+) {
+  const child = running.child('claude');
+  const client = await connectDirect(running, child, options);
+  expect(client.ack?.capabilities).toContain('unified_composer');
+  expect(client.ack?.composer).toEqual(composer);
+  // The row says what the session takes, for whoever may send.
+  expect(child.rows()[0]?.composer?.input).toBe(true);
+  expect(await client.submit(client.request('no'))).toMatchObject({
+    outcome: 'refused',
+    code: 'unavailable',
+  });
+  expect(await child.written()).toBe('');
+}
+
+describe('with authentication on', () => {
+  test(
+    'a signed device is admitted, also over TLS',
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({
+        mode: 'direct-tls',
+        devices: [device.publicKeyRaw],
+      });
+      const client = await connectDirect(running, child, { device });
+      expect(client.ack?.composer).toEqual({ input: true, attachments: true });
+      expect(await client.submit(client.request('/model'))).toMatchObject({ outcome: 'accepted' });
+      expect(await child.written()).toEndWith('\r');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'the capability token alone lets a local peer in, and never sends',
+    async () => {
+      const { running } = await start();
+      await expectRefused(running, { headers: capability(running) });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'the capability token with a relay device sends as that device, while it is enrolled',
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({ devices: [device.publicKeyRaw] });
+      const enrolled = new RelayDeviceStore(running.state, running.trust);
+      await enrolled.add(device.publicKeyRaw, 'device');
+      const authority = new SecurePushStore(running.state, running.trust).captureAuthority(
+        device.publicKeyRaw,
+      );
+      if (!authority) throw new Error('No relay authority');
+      const headers = {
+        ...capability(running),
+        [RELAY_CHAT_AUTHORITY_HEADER]: encodeRelayChatAuthority(authority),
+      };
+      const client = await connectDirect(running, child, { headers });
+      expect(client.ack?.composer).toEqual({ input: true, attachments: true });
+      expect(await client.submit(client.request('/model'))).toMatchObject({ outcome: 'accepted' });
+      const before = await child.written();
+      enrolled.remove(device.fingerprint);
+      expect(await client.submit(client.request('no'))).toMatchObject({
+        outcome: 'refused',
+        code: 'unavailable',
+      });
+      expect(await child.written()).toBe(before);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a peer without any proof stays challenged, and its frame is not decoded',
+    async () => {
+      const { running, child } = await start();
+      const client = await connectDirect(running, child, { silent: true });
+      // A frame that the decoder would refuse closes an admitted connection.
+      await client.raw('{"type":"composer_submit_request","seq":0}');
+      await client.until(
+        () =>
+          client.received.some((each) => each.type === 'error' && each.code === 'AUTH_REQUIRED'),
+        'the refusal',
+      );
+      await client.send(client.request('no'));
+      await Bun.sleep(100);
+      expect(client.closed).toBe(false);
+      expect(client.ack).toBeNull();
+      expect(child.requests.composer).toBe(0);
+      expect(await child.written()).toBe('');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'an admitted connection is closed at a frame that the strict decoder refuses',
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({ devices: [device.publicKeyRaw] });
+      const client = await connectDirect(running, child, { device });
+      const text = JSON.stringify(client.request('no'));
+      await client.raw(text.replace('"seq":1', '"seq":1,"seq":1'));
+      await client.until(() => client.closed, 'the close');
+      expect(child.requests.composer).toBe(0);
+    },
+    TIMEOUT,
+  );
+});
+
+describe('with authentication off', () => {
+  test(
+    'a loopback peer sends, without images',
+    async () => {
+      const { running, child } = await start({ mode: 'no-auth' });
+      const client = await connectDirect(running, child);
+      expect(client.ack?.composer).toEqual({ input: true, attachments: false });
+      expect(child.rows()[0]?.composer).toEqual({ input: true, attachments: false });
+      expect(client.ack?.capabilities).not.toContain('structured_chat');
+      expect(await client.submit(client.request('/model'))).toMatchObject({ outcome: 'accepted' });
+    },
+    TIMEOUT,
+  );
+
+  const address = Object.values(networkInterfaces())
+    .flat()
+    .find((each) => each?.family === 'IPv4' && !each.internal)?.address;
+  test.skipIf(address === undefined)(
+    `a peer from this host's own network address does not${address ? '' : ' (skipped: there is none)'}`,
+    async () => {
+      const { running } = await start({ mode: 'no-auth', host: '0.0.0.0' });
+      // No header makes it local.
+      const headers = { 'X-Forwarded-For': '127.0.0.1', ...capability(running) };
+      await expectRefused(running, { ...(address && { host: address }), headers });
+    },
+    TIMEOUT,
+  );
+});
+
+test(
+  'a session without a driver is not offered, and an unknown one is not described',
+  async () => {
+    const { running, child } = await start({ mode: 'no-auth' });
+    const { launched } = child;
+    const service = new SessionComposerService({
+      authEnabled: false,
+      identityStore: running.trust,
+      sessions: launched.registry,
+      bindings: child.bindings,
+      harnessFor: (id) =>
+        id === child.sessionId ? { ...launched.registered, input: undefined } : undefined,
+      directAdapter: () => child.adapter,
+    });
+    expect(service.supportOf(child.sessionId)).toEqual({ input: false, attachments: false });
+    expect(service.supportOf(crypto.randomUUID())).toBeUndefined();
+  },
+  TIMEOUT,
+);

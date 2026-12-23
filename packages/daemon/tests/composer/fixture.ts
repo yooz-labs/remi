@@ -30,6 +30,7 @@ import type {
   InputAdmission,
   InputOutcome,
   InputRefusal,
+  RegisteredHarnessSession,
 } from '../../src/harness/types.ts';
 import { ForeignSessionEscalator, HookServer } from '../../src/hooks/index.ts';
 import { SubagentAlerter } from '../../src/permission-relay/index.ts';
@@ -95,6 +96,8 @@ export interface Launched {
   readonly name: HarnessName;
   readonly sessionId: UUID;
   readonly session: HarnessSession;
+  /** The launch as the daemon registers it. */
+  readonly registered: RegisteredHarnessSession;
   readonly pty: PTYSession;
   readonly driver: HarnessInputDriver;
   readonly registry: SessionRegistry;
@@ -116,7 +119,7 @@ export interface Launched {
   ended(): Promise<void>;
   /** Open a real prompt. */
   prompt(): Promise<void>;
-  /** Claude only: the prompt is answered in the terminal, so Claude closes its held request. */
+  /** The prompt is answered in the terminal, so the harness closes its request. */
   promptClosed(): Promise<void>;
   /**
    * Run `effect` once in the gap before the message is submitted: between the paste and its Enter,
@@ -314,6 +317,7 @@ export class Fixtures {
       sessionId,
       pty,
       driver,
+      registered: launch,
       registry,
       bindings,
       composer,
@@ -443,6 +447,7 @@ export class Fixtures {
     const turn = '019e0000-0000-7000-8000-0000000000bb';
     let active = false;
     let beforeTurn: (() => unknown) | null = null;
+    let approval = 0;
     server.createRollout(thread);
     server.onRequest('thread/read', async () => {
       const effect = beforeTurn;
@@ -477,7 +482,10 @@ export class Fixtures {
         beforeTurn = effect;
       },
       transcriptRead: () => null,
-      promptClosed: () => Promise.reject(new Error('Only for Claude')),
+      promptClosed: async () => {
+        server.resolve(thread, approval);
+        await until(() => session.input?.readiness() !== 'prompt_up', 'the approval to end');
+      },
       hook: () => Promise.reject(new Error('Codex has no hooks')),
       start: () => until(() => session.input?.context() != null, 'the thread to be attached'),
       took: async () => {
@@ -487,7 +495,7 @@ export class Fixtures {
         active = false;
       },
       prompt: async () => {
-        server.request(
+        approval = server.request(
           {
             method: 'item/commandExecution/requestApproval',
             params: { threadId: thread, turnId: turn, itemId: 'item', command: 'ls', cwd: '/' },
@@ -542,7 +550,12 @@ export class Fixtures {
       server: null,
       beforeTurn: undefined,
       transcriptRead: () => null,
-      promptClosed: () => Promise.reject(new Error('Only for Claude')),
+      promptClosed: async () => {
+        await run('PostToolUse', {
+          toolCall: { id: 'call', name: 'run_command', args: { CommandLine: 'ls' } },
+        });
+        await until(() => !session.decisions.hasOpenHookPrompt(), 'the prompt to close');
+      },
       hook: run,
       start: (print: Print) => print(report('idle')),
       took: async (lastUserInput: string, print: Print) => {
