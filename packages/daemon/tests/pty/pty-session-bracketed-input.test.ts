@@ -202,14 +202,60 @@ describe('submitBracketedInput', () => {
   });
 
   test('the bytes decide the result, not what commit says afterwards', async () => {
-    const session = await open();
+    const errors: string[] = [];
+    const session = await open({ events: { onError: (error) => errors.push(error.message) } });
     const result = await session.submitBracketedInput('hello', (phase, write) => {
       write();
-      if (phase === 'enter') throw new Error('the lock could not be released');
+      if (phase === 'enter') throw new TypeError('the lock of hello could not be released');
       return false;
     });
     expect(result).toBe('submitted');
+    // Both failures are reported, with nothing of the callback's own text.
+    expect(errors).toEqual([
+      'Bracketed input: phase=text write=written failure=return value',
+      'Bracketed input: phase=enter write=written failure=TypeError',
+    ]);
     expect(await settled(session)).toBe(`${paste('hello')}\r`);
+  });
+
+  test('a failure before the write, or in the delay, is reported without its text', async () => {
+    const errors: string[] = [];
+    const events = { onError: (error: Error) => errors.push(error.message) };
+    const session = await open({ events });
+    await session.submitBracketedInput('hello', () => {
+      throw 'hello';
+    });
+    await session.submitBracketedInput('hello', () => true);
+    // A plain refusal is no failure.
+    await session.submitBracketedInput('hello', () => false);
+    const delayed = await open({
+      events,
+      submitDelay: async () => {
+        throw new RangeError('hello');
+      },
+    });
+    expect(await delayed.submitBracketedInput('hello', always)).toBe('partial');
+    expect(errors).toEqual([
+      'Bracketed input: phase=text write=not-called failure=unknown',
+      'Bracketed input: phase=text write=not-called failure=return value',
+      'Bracketed input: phase=delay write=not-called failure=RangeError',
+    ]);
+  });
+
+  test('a reporter that fails does not change the result', async () => {
+    const session = await open({
+      events: {
+        onError: () => {
+          throw new Error('reporter');
+        },
+      },
+    });
+    expect(
+      await session.submitBracketedInput('hello', (_phase, write) => {
+        write();
+        return false;
+      }),
+    ).toBe('submitted');
   });
 
   test('a write kept for later, or called twice, writes nothing', async () => {

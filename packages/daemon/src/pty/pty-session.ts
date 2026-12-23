@@ -90,7 +90,13 @@ export interface PTYSessionDependencies {
 export type SubmitInputGuard = (phase: 'text' | 'enter') => boolean;
 
 export type InputPhase = 'text' | 'enter';
-/** Calls `write` once, synchronously, or does not call it. Returns whether it called it. */
+/**
+ * Calls `write` once, synchronously, or does not call it. Returns whether it called it.
+ *
+ * What happened to the bytes decides the `BracketedInputResult`, never this return value or an
+ * exception, so a failure after the write causes no retry. An exception, and a return value that
+ * does not match, are reported through `onError` with the phase and the outcome of the write.
+ */
 export type InputCommit = (phase: InputPhase, write: () => void) => boolean;
 /**
  * - `submitted`: the paste and its Enter were written.
@@ -114,6 +120,11 @@ const DEFAULT_COMMAND = 'claude';
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+/** What a log may say of a caller's failure. An error's own text could hold what a person typed. */
+function errorName(error: unknown): string {
+  return error instanceof Error && /^\w{1,40}$/.test(error.name) ? error.name : 'unknown';
 }
 
 /** Session state */
@@ -450,8 +461,9 @@ export class PTYSession {
         let waited = true;
         try {
           await this.submitDelay();
-        } catch {
+        } catch (error) {
           waited = false;
+          this.reportInputFailure('delay', 'not-called', errorName(error));
         }
         const enter = waited ? this.commitWrite('enter', '\r', commit) : 'not-called';
         if (enter === 'written') {
@@ -490,13 +502,24 @@ export class PTYSession {
       result = 'written';
     };
     try {
-      commit(phase, write);
-    } catch {
-      // `result` already says whether the bytes were written.
+      const called = commit(phase, write);
+      if (called === open) this.reportInputFailure(phase, result, 'return value');
+    } catch (error) {
+      this.reportInputFailure(phase, result, errorName(error));
     } finally {
       open = false;
     }
     return result;
+  }
+
+  private reportInputFailure(phase: InputPhase | 'delay', outcome: string, cause: string): void {
+    try {
+      this.handleError(
+        new Error(`Bracketed input: phase=${phase} write=${outcome} failure=${cause}`),
+      );
+    } catch {
+      // A failing reporter must not change what is said about the bytes.
+    }
   }
 
   /** Call `listener` for every OSC 7501 report. Returns the remover. */
