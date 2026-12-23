@@ -270,15 +270,18 @@ export class ChildProxy {
     if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
     return this.sendToChild(sessionId, { kind: 'message', message });
   }
-  /** Original units only; the strict child service owns syntax and all transfer effects. */
-  async sendFileDownload(sessionId: string, original: string): Promise<void> {
-    return this.sendToChild(sessionId, { kind: 'file', original });
+  /**
+   * The original decrypted text of a strict family (file download, image upload, composer). The
+   * child's own service decides about it, and from here on owns the state of this channel's sends.
+   */
+  async sendOriginal(sessionId: string, original: string): Promise<void> {
+    return this.sendToChild(sessionId, { kind: 'original', original });
   }
   private async sendToChild(
     sessionId: string,
     input:
       | { readonly kind: 'message'; readonly message: ProtocolMessage }
-      | { readonly kind: 'file'; readonly original: string },
+      | { readonly kind: 'original'; readonly original: string },
   ): Promise<void> {
     // B2 is structural only; do not allocate/attach a child for this new family.
     if (input.kind === 'message' && input.message.type.startsWith('session_terminal_'))
@@ -516,7 +519,7 @@ export class ChildProxy {
       this.retireStateOwner(sessionId, child.ws);
       throw new Error('CHILD_UNAVAILABLE');
     }
-    if (input.kind === 'file') {
+    if (input.kind === 'original') {
       // Consume before the possible raw send, including correlatable malformed/uncertain input.
       child.stateOwner = true;
       try {

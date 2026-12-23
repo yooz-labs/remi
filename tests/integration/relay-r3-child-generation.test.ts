@@ -385,7 +385,7 @@ for (const operation of [
                   digest: Buffer.alloc(32).toString('base64url'),
                 };
       const original = `  ${encodeFileDownloadFrame(request)}\n`;
-      const pending = f.proxy.sendFileDownload(f.entry.sessionId, original);
+      const pending = f.proxy.sendOriginal(f.entry.sessionId, original);
       const child = await f.requests.next(MESSAGE_WAIT_MS);
       child.reply(f.ack());
       await pending;
@@ -396,7 +396,7 @@ for (const operation of [
       const end = performance.now() + 500;
       while (!f.ownerLosses.length && performance.now() < end) await Bun.sleep(5);
       expect(f.ownerLosses).toEqual([true]);
-      await expect(f.proxy.sendFileDownload(f.entry.sessionId, original)).rejects.toThrow(
+      await expect(f.proxy.sendOriginal(f.entry.sessionId, original)).rejects.toThrow(
         'SESSION_NOT_FOUND',
       );
       expect(await f.requests.quiet(80)).toBe(true);
@@ -415,7 +415,7 @@ test('raw file send rechecks actual actor after held child hello before original
       sessionId: f.entry.sessionId,
       beginId: randomUUID(),
     });
-    const pending = f.proxy.sendFileDownload(f.entry.sessionId, original);
+    const pending = f.proxy.sendOriginal(f.entry.sessionId, original);
     void pending.catch(() => {});
     const child = await f.requests.next(MESSAGE_WAIT_MS);
     f.revoke();

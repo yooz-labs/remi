@@ -2,8 +2,7 @@
 import {
   type AgentStatus,
   type DiscoverableSession,
-  type FileDownloadIngressResult,
-  type FileFetchRefused,
+  type ImageStagingOperation,
   MESSAGE_DIRECTION,
   type MachineDescriptor,
   type Message,
@@ -24,11 +23,15 @@ import {
   createSessionListRequest,
   createSessionListResponse,
   createSessionUpdate,
+  decodeComposerFrame,
   decodeFileDownloadIngress,
+  decodeImageStagingIngress,
   deserialize,
   fromBase64,
   generateId,
+  isComposerCandidate,
   isFileDownloadCandidate,
+  isImageStagingCandidate,
   isTerminalViewCandidate,
   now,
   relayV2,
@@ -40,6 +43,7 @@ import {
   type IdentityStore,
   validatePublicKey,
 } from '../auth/identity-store.ts';
+import { composerResult } from '../harness/submission-sequence.ts';
 import { DEFAULT_PUSH_LEASE_MS } from '../notifications/push-lease.ts';
 import { sanitizePushPreferences } from '../notifications/push-preferences.ts';
 import { type SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
@@ -65,6 +69,56 @@ import { WorkerControl } from './worker-control.ts';
 
 const AUTHORITY_GRACE_WORD = new Int32Array(new SharedArrayBuffer(4));
 const AUTHORITY_GRACE_MS = 50;
+
+/** A frame whose own strict decoder admits it. The child gets its original text. */
+interface StrictIngress {
+  readonly requestId: string;
+  readonly sessionId: string;
+  /** What the device gets when the frame never left the hub. */
+  readonly unavailable: () => ProtocolMessage;
+}
+
+/** Null for every other family. `invalid` cannot be correlated, or is no request of a device. */
+function strictIngress(bytes: Uint8Array): StrictIngress | 'invalid' | null {
+  if (isComposerCandidate(bytes)) {
+    const request = decodeComposerFrame(bytes);
+    if (request?.type !== 'composer_submit_request') return 'invalid';
+    return {
+      requestId: request.id,
+      sessionId: request.sessionId,
+      unavailable: () => composerResult(request, { outcome: 'refused', code: 'unavailable' }),
+    };
+  }
+  const ingress = isFileDownloadCandidate(bytes)
+    ? decodeFileDownloadIngress(bytes)
+    : isImageStagingCandidate(bytes)
+      ? decodeImageStagingIngress(bytes)
+      : null;
+  if (ingress === null) return null;
+  if (ingress.kind === 'uncorrelatable') return 'invalid';
+  const { requestId, sessionId, operation } =
+    ingress.kind === 'request'
+      ? {
+          requestId: ingress.request.id,
+          sessionId: ingress.request.sessionId,
+          operation: ingress.request.type,
+        }
+      : ingress.correlation;
+  return {
+    requestId,
+    sessionId,
+    unavailable: () => {
+      const refusal = { id: generateId(), timestamp: now(), sessionId, requestId };
+      const code = 'unavailable' as const;
+      return isUpload(operation)
+        ? { ...refusal, type: 'image_upload_refused', operation, code }
+        : { ...refusal, type: 'file_fetch_refused', operation, code };
+    },
+  };
+}
+
+const isUpload = (operation: string): operation is ImageStagingOperation =>
+  operation.startsWith('image_upload_');
 
 type Offer = {
   id: string;
@@ -756,16 +810,16 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
             // A registry addition alone must not enable a terminal relay route (#1612, B4 pending).
             if (isTerminalViewCandidate(bytes)) throw new Error('RELAY_TERMINAL_VIEW_UNAVAILABLE');
             // Classify and decode original decrypted units before generic parse/ACK/ID tracking.
-            const file = isFileDownloadCandidate(bytes) ? decodeFileDownloadIngress(bytes) : null;
-            if (file?.kind === 'uncorrelatable') throw new Error('RELAY_INVALID_MESSAGE');
+            const strict = strictIngress(bytes);
+            if (strict === 'invalid') throw new Error('RELAY_INVALID_MESSAGE');
             const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
               bytes,
             );
             let requestId: string;
             let application: () => Promise<void>;
-            if (file) {
-              requestId = file.kind === 'request' ? file.request.id : file.correlation.requestId;
-              application = () => this.routeFileDownload(peer, file, original);
+            if (strict) {
+              requestId = strict.requestId;
+              application = () => this.routeStrict(peer, strict, original);
             } else {
               // Preserve a leading BOM so strict JSON sees the original bytes (#1201).
               const message = deserialize(original);
@@ -1095,34 +1149,18 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     peer.pushMutation = current + 1;
     return peer.pushMutation;
   }
-  private async routeFileDownload(
-    peer: Peer,
-    ingress: Exclude<FileDownloadIngressResult, { kind: 'uncorrelatable' }>,
-    original: string,
-  ): Promise<void> {
+  /** To the child of its session, as the text the device sent. The hub keeps nothing of it. */
+  private async routeStrict(peer: Peer, frame: StrictIngress, original: string): Promise<void> {
     if (!this.current(peer) || !this.enrolled(peer) || peer.scope !== 'full')
       throw new Error('RELAY_REVOKED');
-    const sessionId =
-      ingress.kind === 'request' ? ingress.request.sessionId : ingress.correlation.sessionId;
     try {
       if (!peer.proxy) throw new Error('CHILD_UNAVAILABLE');
-      await peer.proxy.sendFileDownload(sessionId, original);
+      await peer.proxy.sendOriginal(frame.sessionId, original);
     } catch {
-      // sendFileDownload consumes ownership before ws.send. A send throw retires that owner
+      // sendOriginal consumes ownership before ws.send. A send throw retires that owner
       // and synchronously cancels this peer via install's failed callback. Only a still-current
-      // peer can report a failure before the file send; a consumed uncertain send stays retired.
-      if (!this.current(peer)) return;
-      const refused: FileFetchRefused = {
-        type: 'file_fetch_refused',
-        id: generateId(),
-        timestamp: now(),
-        sessionId,
-        requestId: ingress.kind === 'request' ? ingress.request.id : ingress.correlation.requestId,
-        operation:
-          ingress.kind === 'request' ? ingress.request.type : ingress.correlation.operation,
-        code: 'unavailable',
-      };
-      this.sendRaw(peer.cid, refused);
+      // peer can report a failure before the send; a consumed uncertain send stays retired.
+      if (this.current(peer)) this.sendRaw(peer.cid, frame.unavailable());
     }
   }
   private async route(peer: Peer, message: ProtocolMessage): Promise<void> {
