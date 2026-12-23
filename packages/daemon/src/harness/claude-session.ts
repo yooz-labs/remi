@@ -484,6 +484,10 @@ export async function createClaudeSession(
             });
           },
           ...(chatAcceptance && { chatAcceptance }),
+          onSessionStart: ({ source, newStart }) =>
+            log(
+              `[Hooks] SessionStart source=${boundedEscape(source ?? 'none', 20)} newStart=${newStart} for remi=${sessionId.slice(0, 8)}`,
+            ),
         },
         {
           hookServer: launchHookServer,

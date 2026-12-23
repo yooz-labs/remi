@@ -87,8 +87,8 @@
  * before dispatch, so it would catch a SessionStart POST if one ever
  * arrived). Filed as #930; remi unregistered `SessionStart` in response (same
  * issue) rather than build a `command`-type hook to recover it -- see
- * `docs/claude-code-hook-contract.md`'s "Corpus status" section for the
- * current state. `Setup` was never registered by remi at all, so its absence
+ * `docs/claude-code-hook-contract.md`'s "Corpus status" section. U1a did
+ * build that `command` hook later, after this corpus was captured. `Setup` was never registered by remi at all, so its absence
  * needs no separate explanation.
  *
  * TEST CONTAMINATION HAZARD, discovered building this corpus: that same
@@ -225,9 +225,8 @@ const VERBATIM_PATHS = new Set<string>([
 /**
  * `trigger` and `source` are only ever sent by event types this corpus has
  * zero fixtures for today (Setup/PreCompact/PostCompact/ConfigChange/
- * DirectoryAdded/SessionStart -- none registered today; SessionStart WAS
- * registered but never dispatched before #930 unregistered it, see the
- * module doc comment). Kept in the allowlist anyway, inert on this data, so
+ * DirectoryAdded/SessionStart; of these, PostCompact and SessionStart are
+ * registered today, both since this corpus was captured). Kept in the allowlist anyway, inert on this data, so
  * a future corpus rebuild (once one of those events is registered) doesn't
  * need this script re-reviewed.
  */

@@ -279,8 +279,8 @@ describe('TranscriptBinder drive mode (#453 phase 3, commit 5)', () => {
     return result;
   }
 
-  // #930: SessionStart is no longer a registered/dispatched hook event
-  // (Claude Code hard-discards http-type hooks for it; see hook-types.ts's
+  // #930, U1a: SessionStart only reports that Claude started; its listener
+  // never drives the binder (see hook-types.ts's
   // REMI_REGISTERED_HOOK_EVENTS doc comment). Streams below lock via a
   // neutral Notification (zero downstream side effects for
   // notification_type: 'auth_success') and drive a rotation via a real

@@ -77,6 +77,8 @@
  * handleSessionStart`) was deleted outright -- `onSessionInfo` was wired to a
  * literal no-op regardless. `TranscriptBinder.preemptOnSessionStart` itself
  * is KEPT; `feedSyntheticRotation` is its only remaining caller.
+ * U1a registers the event again, as a `command` hook, and its listener here only
+ * passes the start on to `onSessionStart`: the binder still never sees it.
  *
  * The inline session-binding path this file used to also carry (pre-#453) and
  * the shadow-mode differential wiring (#453 phase 3, commit 3) were deleted in
@@ -263,6 +265,11 @@ export interface HookBridgeDeps {
    * Called for an admitted event without holding the HTTP hook response. Throw-safe here.
    */
   onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+  /**
+   * Claude reported a `SessionStart` for this session. `newStart` is false for `clear` and
+   * `compact`, which arrive in a Claude that is already running. Throw-safe here.
+   */
+  onSessionStart?: (event: { source: string | undefined; newStart: boolean }) => void;
   /**
    * Clear the `turn_failed` notice this session may have pushed (#1153): the
    * quiet dismissal sharing its collapse key, fired on the next main-agent
@@ -1356,6 +1363,22 @@ export function setupHookBridge(
     // A new prompt does NOT clear a "Claude stopped" notice (#1226): at a
     // usage limit every prompt fails too, and clearing here re-alerted the
     // phone on each retry. The next main-agent tool call or `Stop` clears it.
+  });
+
+  // ---- SessionStart (U1a) -------------------------------------------------
+  // Reports only; `binder.onHookEvent` is deliberately not called. After `/clear` the event has a
+  // new session id that the binder does not know yet, so it is taken when our main session has
+  // just ended and the hook ran under the Claude this daemon started.
+  hookServer.on('SessionStart', (input) => {
+    if (isSubagentEvent(input)) return;
+    const ownRestart = binder.isMainEnded() && input.remi_port === String(currentPort());
+    if (!binder.admits(input) && !ownRestart) return;
+    const { source } = input;
+    try {
+      deps.onSessionStart?.({ source, newStart: source !== 'clear' && source !== 'compact' });
+    } catch (err) {
+      logError(`[Hooks] SessionStart handling failed for ${sessionId}: ${errorToString(err)}`);
+    }
   });
 
   // ---- PostCompact (#1751) ------------------------------------------------

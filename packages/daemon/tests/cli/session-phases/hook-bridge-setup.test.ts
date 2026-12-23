@@ -327,6 +327,8 @@ describe('setupHookBridge', () => {
       subagentAlerts?: SubagentAlertSink;
       /** Observe-only PostCompact callback (#1751). */
       onPostCompact?: (event: { trigger: string; compactSummary?: string }) => void;
+      /** Reported Claude starts (U1a). */
+      onSessionStart?: (event: { source: string | undefined; newStart: boolean }) => void;
     } = {},
   ): { tracker: QuestionPresenceTracker; messageApi: MessageAPI; handle: HookBridgeHandle } {
     const sessionWorkingDirectory = opts.workingDirectory ?? tmpDir;
@@ -422,6 +424,7 @@ describe('setupHookBridge', () => {
         ...(opts.pushTurnFailed ? { pushTurnFailed: opts.pushTurnFailed } : {}),
         ...(opts.dismissTurnFailed ? { dismissTurnFailed: opts.dismissTurnFailed } : {}),
         ...(opts.onPostCompact ? { onPostCompact: opts.onPostCompact } : {}),
+        ...(opts.onSessionStart ? { onSessionStart: opts.onSessionStart } : {}),
         ...(opts.noticeLog
           ? {
               pushTerminalNotice: (_sid: UUID, question: Question, reason: string) =>
@@ -554,8 +557,8 @@ describe('setupHookBridge', () => {
 
   describe('UserPromptSubmit listener (#893)', () => {
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -587,8 +590,8 @@ describe('setupHookBridge', () => {
   describe('phase 4 (#453): the 4 previously-dropped events', () => {
     /** Fire a neutral Notification so the bridge locks onto `id` (admit gate then passes; #930). */
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -3639,8 +3642,8 @@ describe('setupHookBridge', () => {
   // ---------------------------------------------------------------------------
   describe('#799: subagent question purge', () => {
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -3897,8 +3900,8 @@ describe('setupHookBridge', () => {
   // ---------------------------------------------------------------------------
   describe('#889 (Q4): PermissionDenied external resolution', () => {
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -4133,8 +4136,8 @@ describe('setupHookBridge', () => {
   // ---------------------------------------------------------------------------
   describe('#889 (Q4): Elicitation / ElicitationResult (real MessageAPI, ADR 0014)', () => {
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -4624,8 +4627,8 @@ describe('setupHookBridge', () => {
   describe('#891: free-win hook field consumption', () => {
     /** Fire a neutral Notification so the bridge locks onto `id` (admit gate then passes; #930). */
     function lock(id: string): void {
-      // #930: SessionStart is no longer a registered/dispatched hook
-      // event (Claude Code discards http-type hooks for it). Notification
+      // #930, U1a: SessionStart only reports that Claude started; its
+      // listener never drives the binder. Notification
       // with a neutral type locks the binder via the same onHookEvent()
       // first-adopt path with zero downstream side effects (handleNotification
       // no-ops for anything outside permission_prompt/idle_prompt/
@@ -5370,6 +5373,77 @@ describe('setupHookBridge', () => {
       // Even a stray finish for the same id would not alert now.
       hookServer.fire('PostToolUse', { ...c, hook_event_name: 'PostToolUse', tool_response: {} });
       expect(alerts).toEqual([]);
+    });
+  });
+
+  describe('SessionStart from the command hook (U1a)', () => {
+    async function started() {
+      const server = new HookServer({ port: 0 });
+      const starts: Array<{ source: string | undefined; newStart: boolean }> = [];
+      const claudeID = generateId();
+      bindingStore.preAssign({
+        remiSessionId: SID,
+        claudeSessionId: claudeID,
+        projectPath: tmpDir,
+        port: 8765,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        exitedAt: null,
+        exitCode: null,
+      });
+      build({ realServer: server, onSessionStart: (event) => starts.push(event) });
+      server.start();
+      const post = async (id: string, event: Record<string, unknown>): Promise<void> => {
+        const response = await fetch(server.url, {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: id,
+            transcript_path: path.join(tmpDir, `${id}.jsonl`),
+            cwd: tmpDir,
+            ...event,
+          }),
+        });
+        expect(response.status).toBe(200);
+      };
+      const start = (id: string, source: string, port = '8765') =>
+        post(id, { hook_event_name: 'SessionStart', source, remi_port: port });
+      return { server, starts, claudeID, post, start };
+    }
+
+    test('passes the source on, and says that clear and compact are no new start', async () => {
+      const { server, starts, claudeID, start } = await started();
+      try {
+        for (const source of ['startup', 'resume', 'compact', 'clear']) {
+          await start(claudeID, source);
+        }
+        expect(starts).toEqual([
+          { source: 'startup', newStart: true },
+          { source: 'resume', newStart: true },
+          { source: 'compact', newStart: false },
+          { source: 'clear', newStart: false },
+        ]);
+      } finally {
+        server.stop();
+      }
+    });
+
+    test('reports a clear under its new session id, and leaves the binding alone', async () => {
+      const { server, starts, claudeID, post, start } = await started();
+      try {
+        const next = generateId();
+        // Before our session ended, an unknown id is another Claude in this folder.
+        await start(next, 'startup');
+        expect(starts).toEqual([]);
+        await post(claudeID, { hook_event_name: 'SessionEnd', reason: 'clear' });
+        // Another daemon's Claude does not count even then.
+        await start(next, 'startup', '9999');
+        expect(starts).toEqual([]);
+        await start(next, 'clear');
+        expect(starts).toEqual([{ source: 'clear', newStart: false }]);
+        expect(bindingStore.get(SID)?.claudeSessionId).toBe(claudeID);
+      } finally {
+        server.stop();
+      }
     });
   });
 
