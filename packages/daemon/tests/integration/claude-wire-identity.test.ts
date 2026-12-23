@@ -175,8 +175,11 @@ describe('a Claude daemon on the wire (#1179)', () => {
           'capabilities',
           'acceptsTypedChat',
           'chatMode',
+          'composer',
         ]),
       ).toEqual(LEGACY_HELLO_ACK);
+      // ADR 0053: a local peer of a daemon without authentication sends text, and no images.
+      expect(ack.composer).toEqual({ input: true, attachments: false });
       expect(ack.claudeSessionId).toBe(d.claudeSessionId);
       // #1881 P2: a Claude session has a chat writer, and its ack says so.
       expect(ack.acceptsTypedChat).toBe(true);
@@ -213,6 +216,7 @@ describe('a Claude daemon on the wire (#1179)', () => {
         'session_profiles',
         'profile_usage',
         'subagent_board',
+        'unified_composer',
         'chat_acceptance',
         'session_compaction',
       ]);
@@ -236,7 +240,13 @@ describe('a Claude daemon on the wire (#1179)', () => {
       );
       const entry = list?.sessions[0];
       if (!entry) throw new Error('no listed session');
-      const keys = without(entry, ['harness', 'harnessSessionId', 'acceptsTypedChat', 'chatMode']);
+      const keys = without(entry, [
+        'harness',
+        'harnessSessionId',
+        'acceptsTypedChat',
+        'chatMode',
+        'composer',
+      ]);
       expect(keys.filter((k) => !LEGACY_LISTED_OPTIONAL.includes(k))).toEqual(
         [...LEGACY_LISTED_REQUIRED].sort(),
       );
