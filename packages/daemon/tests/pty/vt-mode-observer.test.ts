@@ -36,6 +36,22 @@ describe('VtModeObserver', () => {
     });
   });
 
+  test('reads a parameter by its value, so leading zeros change nothing', () => {
+    // A paste, the zero-padded reset, and the check before Enter: the mode has to read as off.
+    expect(read('\x1b[?2004h', '\x1b[?02004l')).toEqual({
+      paste: false,
+      alternate: false,
+      generation: 2,
+    });
+    expect(read('\x1b[?0025;0002004;01049h')).toEqual({
+      paste: true,
+      alternate: true,
+      generation: 2,
+    });
+    expect(read('\x1b[?047h').alternate).toBe(true);
+    expect(read('\x1b[?2004h', '\x1b[?;20040;0l').paste).toBe(true);
+  });
+
   test('the generation counts changes, not repeats', () => {
     expect(read('\x1b[?2004h\x1b[?2004h\x1b[?2004h').generation).toBe(1);
   });

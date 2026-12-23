@@ -155,21 +155,25 @@ describe('submitBracketedInput', () => {
     expect(await session.submitBracketedInput('hello', always)).toBe('refused');
   });
 
-  test('a mode turned off between the paste and Enter gives partial and no carriage return', async () => {
-    const session: PTYSession = await open({
-      after: { bytes: paste('hello').length, run: "printf '\\033[?2004l'" },
-      submitDelay: () => until(() => !session.modes.bracketedPaste, 'the mode change'),
-    });
-    const phases: InputPhase[] = [];
-    const result = await session.submitBracketedInput('hello', (phase, write) => {
-      phases.push(phase);
-      write();
-      return true;
-    });
-    expect(result).toBe('partial');
-    expect(phases).toEqual(['text']);
-    expect(await settled(session)).toBe(paste('hello'));
-  });
+  // The second is the same reset, zero-padded.
+  test.each(['2004', '02004'])(
+    'a mode turned off between the paste and Enter gives partial and no carriage return: ?%sl',
+    async (mode) => {
+      const session: PTYSession = await open({
+        after: { bytes: paste('hello').length, run: `printf '\\033[?${mode}l'` },
+        submitDelay: () => until(() => !session.modes.bracketedPaste, 'the mode change'),
+      });
+      const phases: InputPhase[] = [];
+      const result = await session.submitBracketedInput('hello', (phase, write) => {
+        phases.push(phase);
+        write();
+        return true;
+      });
+      expect(result).toBe('partial');
+      expect(phases).toEqual(['text']);
+      expect(await settled(session)).toBe(paste('hello'));
+    },
+  );
 
   test('a program that ends between the paste and Enter gives partial', async () => {
     const session: PTYSession = await open({

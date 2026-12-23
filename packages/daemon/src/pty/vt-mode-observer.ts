@@ -99,9 +99,11 @@ export class VtModeObserver {
     // Digits and separators only: `CSI ? 2004 $ p` and the like carry an intermediate.
     if (!/^\?[0-9;]+$/.test(this.params)) return;
     const on = final === 'h';
-    for (const mode of this.params.slice(1).split(';')) {
-      if (mode === '2004') this.set('paste', on);
-      else if (mode === '1049' || mode === '1047' || mode === '47') this.set('alternate', on);
+    for (const parameter of this.params.slice(1).split(';')) {
+      // By value, as a terminal reads it: `02004` is 2004.
+      const mode = Number(parameter);
+      if (mode === 2004) this.set('paste', on);
+      else if (mode === 1049 || mode === 1047 || mode === 47) this.set('alternate', on);
     }
   }
 
