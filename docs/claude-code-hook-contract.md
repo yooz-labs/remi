@@ -426,7 +426,7 @@ Enter there answers it, while `SessionStart` runs only after trust. Claude Code 
 - It fails open: the script ends within 700 ms, always exits 0, and prints nothing, because Claude adds what a `SessionStart` hook prints to the conversation.
 - Remi recognizes its own entry by the script's name and the hook server's URL. Install, uninstall and the purge of dead daemons' entries touch only that entry, also inside a matcher that a person shares with it.
 - It only reports. The binder does not read it, and session identity still rests on the pre-assigned `--session-id`. The listener passes `source` on; `clear` and `compact` arrive in a running Claude, so they are not a new start. Today the daemon logs it, and nothing else uses it.
-- **Known conflict:** the launch check of a delegated Claude worker (`session/delegation-posture.ts`) allows only `http` hooks as Remi's own, so with this entry it refuses to start such a worker.
+- **A delegated Claude worker does not register `SessionStart`.** Its launch check (`session/delegation-posture.ts`) allows only `http` hooks as Remi's own and refuses to start a worker that has any other. So `hub-runtime.ts` passes `sessionStart: false` for a worker: it keeps the 15 `http` entries, no script is written, and an earlier `SessionStart` entry for the same hook server is removed. Any later hook still shows that the worker's Claude is running.
 
 It has no corpus fixture yet (`EVENTS_WITHOUT_FIXTURES`), because the corpus was
 captured before.

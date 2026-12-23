@@ -9,7 +9,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { HookConfigManager } from '../../src/hooks/hook-config-manager.ts';
 import { HookServer } from '../../src/hooks/hook-server.ts';
-import type { SessionStartHookInput } from '../../src/hooks/hook-types.ts';
+import {
+  REMI_REGISTERED_HOOK_EVENTS,
+  type SessionStartHookInput,
+} from '../../src/hooks/hook-types.ts';
 import {
   SESSION_START_BRIDGE_FILENAME,
   sessionStartBridgeCommand,
@@ -42,8 +45,8 @@ function start(onSessionStart: (input: SessionStartHookInput) => void = () => {}
   servers.push(server);
   return server;
 }
-const manage = (url: string) =>
-  new HookConfigManager(directory, url, { permissionRequestTimeout: 600, hooksDir });
+const manage = (url: string, opts: { sessionStart?: boolean } = {}) =>
+  new HookConfigManager(directory, url, { permissionRequestTimeout: 600, hooksDir, ...opts });
 const settings = () =>
   JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { hooks?: Record<string, Matcher[]> };
 const starts = () => (settings().hooks?.['SessionStart'] ?? []).flatMap((m) => m.hooks);
@@ -165,6 +168,34 @@ describe('registration', () => {
     write({ hooks: { SessionStart: [{ hooks: [{ type: 'http', url, timeout: 5 }] }] } });
     await manage(url).install();
     expect(starts().map((h) => h['type'])).toEqual(['command']);
+  });
+
+  test('with sessionStart: false, only the other events are registered, and no script', async () => {
+    const manager = manage(start().url, { sessionStart: false });
+    await manager.install();
+    const others = REMI_REGISTERED_HOOK_EVENTS.filter((event) => event !== 'SessionStart');
+    expect(others).toHaveLength(15);
+    expect(Object.keys(settings().hooks ?? {}).sort()).toEqual([...others].sort());
+    const types = Object.values(settings().hooks ?? {}).flatMap((matchers) =>
+      matchers.flatMap((m) => m.hooks.map((h) => h['type'])),
+    );
+    expect(new Set(types)).toEqual(new Set(['http']));
+    expect(fs.existsSync(hooksDir)).toBe(false);
+    expect(manager.isInstalled()).toBe(true);
+  });
+
+  test("with sessionStart: false, Remi's earlier entry is pruned and a person's stays", async () => {
+    const { url } = start();
+    await manage(url).install();
+    expect(own()).toHaveLength(1);
+    const mine = { type: 'command', command: 'echo hello' };
+    const document = settings();
+    document.hooks?.['SessionStart']?.push({ hooks: [mine] });
+    write(document);
+    const manager = manage(url, { sessionStart: false });
+    await manager.install();
+    expect(starts()).toEqual([mine]);
+    expect(manager.isInstalled()).toBe(true);
   });
 
   test('without a usable folder the other hooks are still installed', async () => {

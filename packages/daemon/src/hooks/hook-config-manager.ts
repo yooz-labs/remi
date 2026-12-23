@@ -16,7 +16,11 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import { errorToString } from '@remi/shared';
 import { remiHome } from '../config/remi-home.ts';
-import { HOOK_EVENT_NAMES, REMI_REGISTERED_HOOK_EVENTS } from './hook-types.ts';
+import {
+  HOOK_EVENT_NAMES,
+  REMI_REGISTERED_HOOK_EVENTS,
+  type RemiRegisteredHookEvent,
+} from './hook-types.ts';
 import {
   ensureSessionStartBridgeScript,
   sessionStartBridgeCommand,
@@ -57,21 +61,33 @@ export class HookConfigManager {
   private readonly hookUrl: string;
   private readonly permissionRequestTimeout: number;
   private readonly hooksDir: string;
+  /** The events this session registers. */
+  private readonly events: readonly RemiRegisteredHookEvent[];
   private hasWritten = false;
 
   /**
    * The caller supplies the policy registration in seconds (#1837). `hooksDir`
    * holds the `SessionStart` script; default: `<remi home>/hooks`.
+   * `sessionStart: false` leaves that one event out, and with it the only
+   * `command` entry and its script; default: true.
    */
   constructor(
     projectDir: string,
     hookServerUrl: string,
-    opts: { permissionRequestTimeout: number; hooksDir?: string },
+    opts: {
+      permissionRequestTimeout: number;
+      hooksDir?: string;
+      sessionStart?: boolean;
+    },
   ) {
     this.settingsPath = path.join(projectDir, '.claude', 'settings.local.json');
     this.hookUrl = hookServerUrl;
     this.permissionRequestTimeout = opts.permissionRequestTimeout;
     this.hooksDir = opts.hooksDir ?? path.join(remiHome(), 'hooks');
+    this.events =
+      (opts.sessionStart ?? true)
+        ? REMI_REGISTERED_HOOK_EVENTS
+        : REMI_REGISTERED_HOOK_EVENTS.filter((event) => event !== 'SessionStart');
   }
 
   /** The entry Remi registers for `event`. */
@@ -146,14 +162,16 @@ export class HookConfigManager {
 
     // Without its script the command would fail at every start; everything
     // else still works, and any later hook shows that Claude is running.
-    let sessionStart = true;
-    try {
-      ensureSessionStartBridgeScript(this.hooksDir);
-    } catch (err) {
-      sessionStart = false;
-      console.warn(
-        `Failed to write the SessionStart hook script: ${errorToString(err)}. Continuing without it.`,
-      );
+    let events = this.events;
+    if (events.includes('SessionStart')) {
+      try {
+        ensureSessionStartBridgeScript(this.hooksDir);
+      } catch (err) {
+        events = events.filter((event) => event !== 'SessionStart');
+        console.warn(
+          `Failed to write the SessionStart hook script: ${errorToString(err)}. Continuing without it.`,
+        );
+      }
     }
 
     // Register only the subset of events remi actually consumes. Registering
@@ -162,8 +180,7 @@ export class HookConfigManager {
     // failed call gates the underlying action (issue #203). The narrower
     // list keeps Claude Code's worktree creation, prompt submission, and
     // compaction unblocked when remi is slow, dead, or restarting.
-    for (const event of REMI_REGISTERED_HOOK_EVENTS) {
-      if (event === 'SessionStart' && !sessionStart) continue;
+    for (const event of events) {
       if (!settings.hooks[event]) {
         settings.hooks[event] = [];
       }
@@ -232,7 +249,7 @@ export class HookConfigManager {
     const settings = this.readSettings();
     if (!settings.hooks) return false;
 
-    return REMI_REGISTERED_HOOK_EVENTS.every((event) => {
+    return this.events.every((event) => {
       const matchers = settings.hooks?.[event];
       // Require the correct timeout too, so a stale registration (e.g. the old
       // blanket 5s PermissionRequest hook) reports as not-installed and triggers
@@ -314,6 +331,9 @@ export class HookConfigManager {
    * PreCompact entries — the new install path skips them, so they would
    * stay forever, gating Claude Code on a remi that never plans to respond).
    *
+   * The same goes for a `SessionStart` entry of ours when this session does not
+   * register that event.
+   *
    * Also removes an entry of ours whose type the event no longer takes: an
    * HTTP hook for `SessionStart`, from before #930, would never run.
    *
@@ -327,7 +347,7 @@ export class HookConfigManager {
     const settings = this.readSettings();
     if (!settings.hooks) return;
 
-    const registered = new Set<string>(REMI_REGISTERED_HOOK_EVENTS);
+    const registered = new Set<string>(this.events);
     const modified = this.removeHooksWhere(
       settings,
       (h, event) =>
