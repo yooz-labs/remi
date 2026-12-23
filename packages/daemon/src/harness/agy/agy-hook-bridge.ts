@@ -10,6 +10,9 @@
  * NEVER `{}` with exit `0` (which fails closed and denies all matched tools). Non-holding
  * hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) always
  * write `{}` and exit `0` within <= 500 ms.
+ *
+ * `--observe` marks a side-effect call that nobody holds. It is answered at once, so it gets the
+ * same short limit and fails open: a hung daemon never stops agy's tools.
  */
 
 import * as fs from 'node:fs';
@@ -37,6 +40,7 @@ const MAX_RESPONSE_BYTES = 256 * 1024;
 function parseCliArgs(argv) {
   let bridgeFile = null;
   let event = null;
+  let observe = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--bridge-file' && argv[i + 1]) {
@@ -45,9 +49,11 @@ function parseCliArgs(argv) {
     } else if (arg === '--event' && argv[i + 1]) {
       event = argv[i + 1];
       i++;
+    } else if (arg === '--observe') {
+      observe = true;
     }
   }
-  return { bridgeFile, event };
+  return { bridgeFile, event, observe };
 }
 
 function readStdin(maxBytes) {
@@ -89,7 +95,7 @@ function failSafe(isPreToolUse) {
 }
 
 async function main() {
-  const { bridgeFile, event } = parseCliArgs(process.argv.slice(2));
+  const { bridgeFile, event, observe } = parseCliArgs(process.argv.slice(2));
   const rawStdin = await readStdin(MAX_STDIN_BYTES);
 
   let payload = {};
@@ -110,6 +116,7 @@ async function main() {
     payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall.name : undefined;
   const isHeldCandidate =
     isPreToolUse &&
+    !observe &&
     (toolName === 'run_command' || toolName === 'write_file' || toolName === 'edit_file');
 
   if (!bridgeFile) {
@@ -326,6 +333,8 @@ export function buildAgyHookCommand(params: {
   readonly scriptPath: string;
   readonly bridgeFilePath: string;
   readonly event: string;
+  /** The hook only reports the call; it never waits for a decision. */
+  readonly observe?: boolean;
   readonly runtime?: { readonly envPrefix: string; readonly executable: string };
 }): string {
   const runtime = params.runtime ?? resolveAgyBridgeRuntime();
@@ -337,6 +346,7 @@ export function buildAgyHookCommand(params: {
     shellQuote(params.bridgeFilePath),
     '--event',
     shellQuote(params.event),
+    ...(params.observe ? ['--observe'] : []),
   ];
   return parts.join(' ');
 }

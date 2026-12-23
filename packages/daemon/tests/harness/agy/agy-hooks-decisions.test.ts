@@ -34,6 +34,7 @@ function runBridgeProcess(params: {
   event: string;
   stdinJson: unknown;
   env?: Record<string, string | undefined>;
+  observe?: boolean;
 }): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number }> {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -41,6 +42,7 @@ function runBridgeProcess(params: {
     if (params.bridgeFile !== undefined) {
       args.push('--bridge-file', params.bridgeFile);
     }
+    if (params.observe) args.push('--observe');
     const proc = Bun.spawn([params.executable, ...args], {
       stdin: 'pipe',
       stdout: 'pipe',
@@ -275,6 +277,23 @@ describe('agy hook bridge runtime & fail-open behavior', () => {
       expect(askHangRes.code).toBe(1);
       expect(askHangRes.stdout.trim()).toBe('');
       expect(askHangRes.elapsedMs).toBeLessThan(2500);
+
+      // So does a side-effect call that is only observed: nobody is going to answer it.
+      const observedHangRes = await runBridgeProcess({
+        executable: process.execPath,
+        scriptPath,
+        bridgeFile,
+        event: 'PreToolUse',
+        stdinJson: {
+          hookEventName: 'PreToolUse',
+          toolCall: { id: 'tc-hang-observed', name: 'run_command', args: {} },
+        },
+        env: testEnv,
+        observe: true,
+      });
+      expect(observedHangRes.code).toBe(1);
+      expect(observedHangRes.stdout.trim()).toBe('');
+      expect(observedHangRes.elapsedMs).toBeLessThan(2500);
     } finally {
       hangServer.close();
       hangServer.closeAllConnections?.();
@@ -1542,8 +1561,12 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         toolCall: { id: 'shared-ask-1', name: 'ask_question' },
       },
     });
-    expect(decisions.hasOpenHookPrompt()).toBe(false);
+    expect(decisions.hasWaitingPrompt()).toBe(false);
     expect(postToolCalls).toHaveLength(1);
+    // The calls allowed above never sent a `PostToolUse`, so agy may still show a prompt for them.
+    expect(decisions.hasOpenHookPrompt()).toBe(true);
+    decisions.handleStop();
+    expect(decisions.hasOpenHookPrompt()).toBe(false);
   });
 
   test('#1882: isSubagentCall normalizes whitespace/case and exempts explicit -r resumeConversationId with a differing rootConversationId', async () => {
@@ -1817,7 +1840,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     failBridge.uninstallSync();
   });
 
-  test('#1881: installHooksJson omits held matcher when null and scopes to run_command for accept-edits while keeping ask_question and lifecycle hooks', async () => {
+  test('#1881: installHooksJson holds nothing when null and only run_command for accept-edits, observes the rest, and keeps ask_question and lifecycle hooks', async () => {
     const omitted = setupHarness({ heldPreToolMatcher: null, instanceId: 'inst-omitted' });
     await omitted.bridge.start();
 
@@ -1828,13 +1851,16 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
         SessionStart: unknown[];
         PreInvocation: unknown[];
         PostInvocation: unknown[];
-        PreToolUse: Array<{ matcher: string }>;
+        PreToolUse: Array<{ matcher: string; hooks: Array<{ timeout: number }> }>;
         PostToolUse: Array<{ matcher: string }>;
         Stop: unknown[];
       }
     >;
     const spec1 = mustItem(doc1[omitted.bridge.hookKey], 'omitted hook spec');
-    expect(spec1.PreToolUse.map((g) => g.matcher)).toEqual(['ask_question']);
+    expect(spec1.PreToolUse.map((g) => [g.matcher, g.hooks[0]?.timeout])).toEqual([
+      ['run_command|write_file|edit_file', 5],
+      ['ask_question', 5],
+    ]);
     expect(spec1.PostToolUse.map((g) => g.matcher)).toEqual([
       'run_command|write_file|edit_file|ask_question',
     ]);
@@ -1848,8 +1874,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     };
     expect(bridgeCfg.instanceId).toBe('inst-omitted');
 
-    // Defense-in-depth: even if run_command reaches HTTP directly while heldPreToolMatcher is null,
-    // it returns ask immediately with zero held cards.
+    // An observed run_command returns ask immediately with zero held cards.
     const scriptPath = ensureAgyHookBridgeScript(hooksDir);
     const directRun = await runBridgeProcess({
       executable: process.execPath,
@@ -1867,7 +1892,7 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
     expect(omitted.presented).toHaveLength(0);
     omitted.bridge.uninstallSync();
 
-    // accept-edits installs run_command only plus ask_question, and write_file does not hold
+    // accept-edits holds run_command only, and write_file does not hold
     const acceptEdits = setupHarness({
       heldPreToolMatcher: 'run_command',
       instanceId: 'inst-accept-edits',
@@ -1878,7 +1903,11 @@ describe('AgyHooksBridge and AgyDecisions integration', () => {
       { PreToolUse: Array<{ matcher: string }> }
     >;
     const spec2 = mustItem(doc2[acceptEdits.bridge.hookKey], 'accept-edits hook spec');
-    expect(spec2.PreToolUse.map((g) => g.matcher)).toEqual(['run_command', 'ask_question']);
+    expect(spec2.PreToolUse.map((g) => g.matcher)).toEqual([
+      'run_command',
+      'write_file|edit_file',
+      'ask_question',
+    ]);
 
     const writePass = await runBridgeProcess({
       executable: process.execPath,

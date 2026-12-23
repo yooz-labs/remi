@@ -8,6 +8,11 @@
  *   notification card and immediately returns `{"decision":"allow"}` while staying tracked
  *   open in `hasOpenHookPrompt()` until `PostToolUse`, `Stop`, `noteTerminalEscape`, or
  *   `forceRelease` clears it.
+ * - A side-effect call that is not held is `observed`: answered `ask` at once, with no card, push or
+ *   status. So is a held call that the phone answered Yes, because agy 1.6.3 was seen to prompt for
+ *   it all the same. While one is open, agy's own dialog may be on screen, so `hasOpenHookPrompt()`
+ *   is true. It ends on `PostToolUse`, `Stop`, the next `PreInvocation`, a bare Escape, an OSC 7501
+ *   `idle` report or `forceRelease`, and it never expires.
  * - Nothing is ever typed into an `agy` PTY for a permission or card answer; `answerHeld`
  *   returns `'closed'` (never `'unknown'`) for closed or unrecognized card ids.
  */
@@ -85,6 +90,8 @@ export class AgyDecisions implements DecisionChannel {
   private readonly liveHolds = new Map<UUID, LiveHold>();
   private readonly terminalPrompts = new Map<string, TerminalPromptEntry>();
   private readonly terminalQuestionToKey = new Map<UUID, string>();
+  /** Calls whose dialog, if agy shows one, Remi has no card for. By tool call id. */
+  private readonly observed = new Set<string>();
   private readonly closedIds = new Set<UUID>();
   private disposed = false;
 
@@ -172,6 +179,12 @@ export class AgyDecisions implements DecisionChannel {
     });
   }
 
+  /** Record a side-effect call that Remi does not hold, and leave it to agy's own policy. */
+  observePreToolUse(input: AgyPreToolUseInput): AgyPreToolDecision {
+    if (!this.disposed) this.trackObserved(input.toolCallId);
+    return { decision: 'ask' };
+  }
+
   /**
    * Present an informational `terminalOnly` card for `ask_question` and return `allow`
    * immediately so `agy`'s interactive prompt renders at the terminal while `hasOpenHookPrompt()`
@@ -249,6 +262,7 @@ export class AgyDecisions implements DecisionChannel {
       return 'authority-refused';
     }
 
+    if (mapped.decision === 'allow') this.trackObserved(hold.toolCallId);
     this.deps.onDecisionApplied?.(mapped);
     this.syncWaitingState();
     return 'resolved';
@@ -282,11 +296,26 @@ export class AgyDecisions implements DecisionChannel {
     return this.liveHolds.size > 0;
   }
 
+  /** May a dialog of agy's be on screen? For anything that would type into the terminal. */
   hasOpenHookPrompt(): boolean {
+    return this.hasWaitingPrompt() || this.observed.size > 0;
+  }
+
+  /**
+   * Is a prompt waiting that Remi knows about? For the visible status: an observed call mostly just
+   * runs, so it is not one.
+   */
+  hasWaitingPrompt(): boolean {
     return this.liveHolds.size > 0 || this.terminalPrompts.size > 0;
   }
 
+  /** The turn moved on or ended, so no observed call can still have a dialog open. */
+  endObserved(): void {
+    this.observed.clear();
+  }
+
   noteTerminalEscape(): void {
+    this.endObserved();
     if (this.terminalPrompts.size === 0) return;
     this.dismissTerminalCards('cancelled', 'terminal');
     this.syncWaitingState();
@@ -294,6 +323,7 @@ export class AgyDecisions implements DecisionChannel {
 
   forceRelease(reason: string): { resolved: number } {
     let resolved = 0;
+    this.endObserved();
 
     for (const hold of [...this.liveHolds.values()]) {
       this.settleHold(hold, { decision: 'ask' });
@@ -309,6 +339,7 @@ export class AgyDecisions implements DecisionChannel {
 
   handlePostToolUse(toolCallId: string): void {
     if (!toolCallId) return;
+    this.observed.delete(toolCallId);
     const entry = this.terminalPrompts.get(toolCallId);
     if (entry === undefined) return;
     this.terminalPrompts.delete(toolCallId);
@@ -317,6 +348,7 @@ export class AgyDecisions implements DecisionChannel {
   }
 
   handleStop(): void {
+    this.endObserved();
     if (this.terminalPrompts.size === 0 && this.liveHolds.size === 0) return;
     for (const hold of [...this.liveHolds.values()]) {
       this.settleHold(hold, { decision: 'ask' });
@@ -332,6 +364,11 @@ export class AgyDecisions implements DecisionChannel {
     this.disposed = true;
     this.forceRelease('session disposed');
     this.closedIds.clear();
+  }
+
+  /** Without an id only the end of the turn can close it. */
+  private trackObserved(toolCallId: string): void {
+    this.observed.add(toolCallId || `observed:${generateId()}`);
   }
 
   private settleHold(hold: LiveHold, decision: AgyPreToolDecision): boolean {
@@ -453,7 +490,7 @@ export class AgyDecisions implements DecisionChannel {
 
   private syncWaitingState(): void {
     if (this.disposed) return;
-    this.deps.onPromptStateChange(this.hasOpenHookPrompt() ? 'waiting' : null);
+    this.deps.onPromptStateChange(this.hasWaitingPrompt() ? 'waiting' : null);
   }
 }
 
