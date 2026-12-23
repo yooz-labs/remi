@@ -221,7 +221,7 @@ above for what it does).
 | `TeammateIdle` | — | `teammate_name, team_name` | — | [B] was an empty event body |
 | `TaskCreated` | — | `task_id, task_subject, task_description, teammate_name, team_name` | — | [B] new type this PR |
 | `TaskCompleted` | — | `task_id, task_subject, task_description, teammate_name, team_name` | — | [B] was an empty event body |
-| `UserPromptSubmit` | Y (#893) | `prompt, session_title` | Y | [B][D] the human's typed input, direct from Claude Code. Registered by #893 as the auto-approve authority source (deleted in #1125); still registered because the turn-complete timer anchors each turn on it (`notifications/turn-timer.ts`). Listener: `hook-bridge-setup.ts` |
+| `UserPromptSubmit` | Y (#893) | `prompt, session_title` | Y | [B][D] the human's typed input, direct from Claude Code. Registered by #893 as the auto-approve authority source (deleted in #1125); still registered because the turn-complete timer anchors each turn on it (`notifications/turn-timer.ts`); since U1a it also retires the submitted draft in the PTY's `input`. Listener: `hook-bridge-setup.ts` |
 | `WorktreeCreate` | — | `name` | Y (`worktreePath` **required**) | [B] new field this PR |
 | `WorktreeRemove` | — | `worktree_path` | — | [B] new field this PR |
 

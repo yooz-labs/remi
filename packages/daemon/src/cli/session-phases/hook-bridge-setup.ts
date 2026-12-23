@@ -1338,7 +1338,8 @@ export function setupHookBridge(
   // human submits it (`notifications/turn-timer.ts`, via HookServer's
   // `onAnyEvent`). Its other consumer, the auto-approve authority summary, was
   // deleted in #1125. The listener drives the binder like every other
-  // listener and, since #1126, closes stale main prompts (below):
+  // listener, since #1126 closes stale main prompts, and since U1a retires the submitted draft in
+  // the terminal's `input` (below):
   // `HookServer.dispatch` runs it SYNCHRONOUSLY before Claude Code's blocked
   // hook response, so it must stay this cheap.
   hookServer.on('UserPromptSubmit', (input) => {
@@ -1351,6 +1352,12 @@ export function setupHookBridge(
     // answered No in the terminal after its hold was released (that fires
     // no hook at all), so its open entry cannot outlive the turn.
     autoApproveGate.cancelStale('UserPromptSubmit', { mainOnly: true });
+    // U1a: Claude took a message, so the oldest Enter that waits for this is no draft any more.
+    try {
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit();
+    } catch (err) {
+      logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
+    }
     // #1818: Claude's own report that it submitted this prompt confirms the chat message the
     // daemon typed with exactly this text, if one is waiting. A terminal-typed prompt matches
     // nothing. A failure here must never reach the hook response.

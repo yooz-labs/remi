@@ -545,6 +545,44 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
     expect(results()).toEqual([]);
   });
 
+  describe('the submitted draft (U1a)', () => {
+    const type = (text: string) => pty.write(text, undefined, 'local');
+
+    test('ends with the hook, and what was typed after Enter stays a draft', async () => {
+      await type('from the terminal');
+      await type('\r');
+      expect(pty.input.state).toBe('draft');
+      expect((await submitted('from the terminal')).status).toBe(200);
+      expect(pty.input.state).toBe('clean');
+
+      await type('one');
+      await type('\r');
+      await type('next');
+      await submitted('one');
+      expect(pty.input.state).toBe('draft');
+      await type('\x7f'.repeat(4));
+      expect(pty.input.state).toBe('clean');
+    });
+
+    test('one hook ends one of two submitted drafts', async () => {
+      await type('one\r');
+      await type('two\r');
+      await submitted('one');
+      expect(pty.input.state).toBe('draft');
+      await submitted('two');
+      expect(pty.input.state).toBe('clean');
+    });
+
+    test("does not end with a subagent's prompt or another session's", async () => {
+      await type('mine\r');
+      await submitted('mine', { agent_id: 'agent-1' });
+      await submitted('mine', {}, generateId());
+      expect(pty.input.state).toBe('draft');
+      await submitted('mine');
+      expect(pty.input.state).toBe('clean');
+    });
+  });
+
   test('the text really reached the terminal before the confirmation could arrive', async () => {
     const messageId = await send(CONN_A, 'ordering');
     // The bytes are already written (text then Enter) when onUserInput resolves.

@@ -68,10 +68,11 @@ const newParser = (): InputParser => ({
 export class WrapperInputArbitrator {
   /** What was typed since the last Enter. */
   private current = emptyBox();
-  /** A draft was there at an Enter that no submit signal has confirmed yet. */
-  private entered = false;
-  /** An Enter was written since the last submit signal, so later typing is not part of it. */
-  private enterSeen = false;
+  /**
+   * The Enters that no submit signal has confirmed yet, oldest first: a person's, when something was
+   * typed before it, and every one that Remi wrote. Each says whether it left a person's draft open.
+   */
+  private pendingEnters: boolean[] = [];
   private humanBytes = 0;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser(),
@@ -80,7 +81,7 @@ export class WrapperInputArbitrator {
   private readonly escapeListeners = new Set<BareEscapeListener>();
 
   get state(): DraftState {
-    return this.current.draft || this.entered ? 'draft' : 'clean';
+    return this.current.draft || this.pendingEnters.includes(true) ? 'draft' : 'clean';
   }
 
   /** Increases with every byte a person typed. Terminal replies do not count. */
@@ -128,14 +129,19 @@ export class WrapperInputArbitrator {
 
   /** Remi itself wrote an Enter. Whatever a person types after it belongs to the next message. */
   noteEnter(): void {
-    this.enter();
+    this.pendingEnters.push(this.current.draft);
+    this.current = emptyBox();
   }
 
-  /** The harness reported that it took a message, so the text before the last Enter is gone. */
+  /**
+   * The harness reported that it took a message. That confirms one Enter, the oldest pending one, and
+   * nothing else: a later Enter may have acted on a dialog, and text without an Enter was not sent.
+   *
+   * An Enter that the harness never reports, such as one that ran a slash command, stays pending and
+   * takes the next signal. The state then stays `draft` until Ctrl-C or Ctrl-U, never `clean` early.
+   */
   noteHarnessSubmit(): void {
-    this.entered = false;
-    if (!this.enterSeen) this.current = emptyBox();
-    this.enterSeen = false;
+    this.pendingEnters.shift();
   }
 
   /** Text that nobody typed here is waiting in the box. */
@@ -319,8 +325,7 @@ export class WrapperInputArbitrator {
       case '\x03': // Ctrl-C
       case '\x15': // Ctrl-U
         this.current = emptyBox();
-        this.entered = false;
-        this.enterSeen = false;
+        this.pendingEnters = [];
         return;
       case '\x16': // Ctrl-V pastes, also an image
       case '\x19': // Ctrl-Y puts deleted text back
@@ -354,11 +359,8 @@ export class WrapperInputArbitrator {
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
-    if (this.current.draft) {
-      this.entered = true;
-      this.current = emptyBox();
-    }
-    this.enterSeen = true;
+    // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
+    if (this.current.draft) this.noteEnter();
   }
 
   private human(raw: string): void {

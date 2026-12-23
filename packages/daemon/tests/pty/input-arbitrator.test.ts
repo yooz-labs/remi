@@ -160,8 +160,50 @@ describe('WrapperInputArbitrator', () => {
     expect(remi.state).toBe('draft');
   });
 
-  test('a submit signal with no Enter seen clears the draft', () => {
+  test('a submit signal never clears text that was not entered', () => {
     const input = typed('hello');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('draft');
+    // Nor does it when an Enter with nothing typed, which confirms a dialog, came before.
+    const after = typed('\r', 'hello');
+    after.noteHarnessSubmit();
+    expect(after.state).toBe('draft');
+  });
+
+  test('each submit signal confirms one Enter, oldest first', () => {
+    const input = typed('one\r', 'two\r');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('clean');
+
+    // Text after both Enters survives both signals.
+    const more = typed('one\r', 'two\r', 'three');
+    more.noteHarnessSubmit();
+    more.noteHarnessSubmit();
+    expect(more.state).toBe('draft');
+    more.observeWrite(BACKSPACE.repeat(5), 'local');
+    expect(more.state).toBe('clean');
+  });
+
+  test("the signal for Remi's own message does not confirm a person's later Enter", () => {
+    const input = new WrapperInputArbitrator();
+    input.noteEnter();
+    expect(input.state).toBe('clean');
+    input.observeWrite('two\r', 'local');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('clean');
+  });
+
+  test('an Enter that is never reported keeps the draft until Ctrl-U', () => {
+    const input = typed('/model\r', 'hello\r');
+    input.noteHarnessSubmit();
+    expect(input.state).toBe('draft');
+    input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('clean');
+    input.observeWrite('again\r', 'local');
     input.noteHarnessSubmit();
     expect(input.state).toBe('clean');
   });

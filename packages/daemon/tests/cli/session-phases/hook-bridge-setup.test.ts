@@ -48,6 +48,7 @@ import {
   type SubagentAlertSink,
   SubagentAlerter,
 } from '../../../src/permission-relay/subagent-alert.ts';
+import { WrapperInputArbitrator } from '../../../src/pty/input-arbitrator.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
@@ -117,6 +118,7 @@ function fakePTY(submits: string[]): PTYSession {
   return {
     id: generateId(),
     isRunning: true,
+    input: new WrapperInputArbitrator(),
     write: async (data: string) => {
       submits.push(`write:${data}`);
     },
