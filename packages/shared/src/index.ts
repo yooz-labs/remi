@@ -430,6 +430,7 @@ export {
   isBrowserLinkCandidate,
   isImageStagingCandidate,
   isImageInsertionCandidate,
+  isComposerCandidate,
   isStructuredChatCandidate,
   extractImageStagingRefusalCorrelation,
   extractImageInsertionRefusalCorrelation,
@@ -437,6 +438,7 @@ export {
   type BoundedImageInsertionRefusalCorrelation,
 } from './image-staging-ingress.ts';
 export * from './structured-chat.ts';
+export * from './composer.ts';
 // Browser-link vocabulary; service availability is scoped to the current connection.
 export * from './browser-links.ts';
 // Structural file-download vocabulary; host admission and HTTPS/WSS release gates remain required.

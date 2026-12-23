@@ -56,6 +56,8 @@ const GOLDEN_TYPES = [
   'browser_link_candidate',
   'chat_submit_request',
   'chat_submit_result',
+  'composer_submit_request',
+  'composer_submit_result',
   'image_insert_request',
   'image_insert_result',
   'image_upload_begin',
@@ -142,9 +144,9 @@ const GOLDEN_TYPES = [
 ] as const;
 
 describe('protocol registry golden equality (#895)', () => {
-  test('GOLDEN_TYPES has exactly 117 entries with no duplicates', () => {
-    expect(GOLDEN_TYPES.length).toBe(117);
-    expect(new Set(GOLDEN_TYPES).size).toBe(117);
+  test('GOLDEN_TYPES has exactly 119 entries with no duplicates', () => {
+    expect(GOLDEN_TYPES.length).toBe(119);
+    expect(new Set(GOLDEN_TYPES).size).toBe(119);
   });
 
   test('MESSAGE_DIRECTION keys are exactly the golden 117 types, no more, no fewer', () => {

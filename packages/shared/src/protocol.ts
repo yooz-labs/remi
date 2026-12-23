@@ -20,6 +20,13 @@ import {
   encodeBrowserLinkFrame,
 } from './browser-links.ts';
 import {
+  type ComposerSubmitRequest,
+  type ComposerSubmitResult,
+  type ComposerSupport,
+  decodeComposerFrame,
+  encodeComposerFrame,
+} from './composer.ts';
+import {
   type FileFetchAccepted,
   type FileFetchBegin,
   type FileFetchCancel,
@@ -41,6 +48,7 @@ import {
 } from './image-insertion.ts';
 import {
   isBrowserLinkCandidate,
+  isComposerCandidate,
   isFileDownloadCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
@@ -193,6 +201,8 @@ export interface ProtocolMessageMap {
   image_insert_request: ImageInsertRequest;
   chat_submit_request: ChatSubmitRequest;
   chat_submit_result: ChatSubmitResult;
+  composer_submit_request: ComposerSubmitRequest;
+  composer_submit_result: ComposerSubmitResult;
   image_insert_result: ImageInsertResult;
   image_upload_begin: ImageUploadBegin;
   image_upload_accepted: ImageUploadAccepted;
@@ -375,6 +385,8 @@ export const MESSAGE_DIRECTION = {
   image_insert_request: 'c2d',
   chat_submit_request: 'c2d',
   chat_submit_result: 'd2c',
+  composer_submit_request: 'c2d',
+  composer_submit_result: 'd2c',
   image_insert_result: 'd2c',
   image_upload_begin: 'c2d',
   image_upload_accepted: 'd2c',
@@ -612,6 +624,11 @@ export interface HelloAckMessage {
    * session-less ack and from an older daemon.
    */
   readonly chatMode?: SessionChatMode | undefined;
+  /**
+   * What this connection may send to the session through the composer (ADR 0053). Sent on an ack
+   * that names a session; absent on a session-less ack and from an older daemon.
+   */
+  readonly composer?: ComposerSupport | undefined;
   /**
    * The delegating parent of the ack's session, when it is a live hub-delegated worker (M2) and
    * the parent is visible to this device, as on its session-list entry. Absent otherwise.
@@ -2156,6 +2173,8 @@ export function serialize(message: ProtocolMessage): string {
     return encodeBrowserLinkFrame(message as import('./browser-links.ts').BrowserLinkMessage);
   if (message.type === 'chat_submit_request' || message.type === 'chat_submit_result')
     return encodeStructuredChatFrame(message);
+  if (message.type === 'composer_submit_request' || message.type === 'composer_submit_result')
+    return encodeComposerFrame(message);
   if (message.type === 'image_insert_request' || message.type === 'image_insert_result')
     return encodeImageInsertionFrame(message);
   if (message.type.startsWith('image_upload_'))
@@ -2172,6 +2191,7 @@ export function deserialize(data: string): ProtocolMessage | null {
   if (isFileDownloadCandidate(data)) return decodeFileDownloadFrame(data);
   if (isBrowserLinkCandidate(data)) return decodeBrowserLinkFrame(data);
   if (isStructuredChatCandidate(data)) return decodeStructuredChatFrame(data);
+  if (isComposerCandidate(data)) return decodeComposerFrame(data);
   // Stage frames never pass through the permissive legacy parser (#1170).
   if (isImageStagingCandidate(data)) return decodeImageStagingFrame(data);
   if (isImageInsertionCandidate(data)) return decodeImageInsertionFrame(data);
@@ -2669,6 +2689,8 @@ export interface CreateHelloAckOptions {
   acceptsTypedChat?: boolean | undefined;
   /** Explicit remote chat mode for the ack's session; omitted when unknown. */
   chatMode?: SessionChatMode | undefined;
+  /** See {@link HelloAckMessage.composer}; ignored on a session-less ack. */
+  composer?: ComposerSupport | undefined;
   /** The ack's session's visible delegating parent (M2); omitted when none or hidden. */
   parentSessionId?: UUID | undefined;
   /** The ack's session's `human_active` latch while it is a delegated worker (M2). */
@@ -2722,6 +2744,7 @@ export function createHelloAck(
     ...(sessionId !== null &&
       options.acceptsTypedChat !== undefined && { acceptsTypedChat: options.acceptsTypedChat }),
     ...(sessionId !== null && options.chatMode !== undefined && { chatMode: options.chatMode }),
+    ...(sessionId !== null && options.composer !== undefined && { composer: options.composer }),
     ...(sessionId !== null &&
       options.parentSessionId !== undefined && { parentSessionId: options.parentSessionId }),
     ...(sessionId !== null &&
