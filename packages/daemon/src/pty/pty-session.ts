@@ -449,7 +449,8 @@ export class PTYSession {
    * write there is no `await`.
    *
    * Text left without its Enter is never cleaned up and the Enter is never tried again. `input`
-   * then counts it as a draft, so that the next message is not appended to it.
+   * then counts it as a draft. This method does not read `input`: while `input.state` is `draft`
+   * the caller must refuse the next message, or it is appended to that text.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
     const body = text.replace(/\r\n?/g, '\n');

@@ -7,7 +7,9 @@
  * every other hook uses.
  *
  * It only reports. It prints nothing, because Claude adds what a `SessionStart` hook prints to the
- * conversation, and it always exits 0 within its own limit, so a dead daemon never delays Claude.
+ * conversation, and it always exits 0. A daemon that is gone refuses the connection at once; one
+ * that hangs can delay Claude's start until the script's own limit (`BRIDGE_LIMIT_MS`), and Claude
+ * gives the whole command, with the start of its runtime, one second.
  */
 
 import * as fs from 'node:fs';
