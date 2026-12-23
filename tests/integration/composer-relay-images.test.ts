@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import { relayV2 } from '@remi/shared';
+import { createHello, relayV2 } from '@remi/shared';
 import {
   type ComposerClient,
   JPEG,
@@ -20,6 +20,7 @@ import {
   type ComposerFixtureOptions,
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
+import { roomSeen } from '../../packages/signaling/tests/e2e/endpoints.ts';
 
 const TIMEOUT = 90_000;
 let fixture: ComposerFixture | undefined;
@@ -61,21 +62,54 @@ const submit = (client: ComposerClient, artifactId: string) =>
   client.submit(client.request('look', { attachments: [artifactId] }));
 const lost = { outcome: 'refused', code: 'attachment_unavailable' };
 
-/** Whether `frame` holds 32 bytes in a row of `secret`. */
-function holdsRun(frame: Uint8Array, secret: Uint8Array): boolean {
-  const text = Buffer.from(frame).toString('latin1');
+/** Every 32 bytes in a row of `secret`. */
+function runsOf(secret: Uint8Array): Set<string> {
   const whole = Buffer.from(secret).toString('latin1');
   const runs = new Set<string>();
   for (let at = 0; at + 32 <= whole.length; at++) runs.add(whole.slice(at, at + 32));
+  return runs;
+}
+/** Whether `frame` holds one of them. */
+function holdsRun(frame: Uint8Array, runs: ReadonlySet<string>): boolean {
+  const text = Buffer.from(frame).toString('latin1');
   for (let at = 0; at + 32 <= text.length; at++) if (runs.has(text.slice(at, at + 32))) return true;
   return false;
 }
 
+/** The frames at both ends of the Worker, once they are known to be all of them. */
+async function capture(running: ComposerFixture, client: ComposerClient) {
+  const { worker, identity } = running;
+  if (!worker) throw new Error('No Worker');
+  const rid = await relayV2.ridOf(new Uint8Array(Buffer.from(identity.publicKeyRaw, 'base64')));
+  const spell = ({ kind, bytes }: { kind: string; bytes: Uint8Array }) =>
+    `${kind} ${Buffer.from(bytes).toString('base64')}`;
+  // The control socket's heartbeat is answered before the room, and holds nothing.
+  const frames = running.workerFrames.filter(({ bytes }) => bytes.length > 4);
+  const sent = frames.filter((frame) => frame.sent);
+  // The room of the Worker keeps its own record of what it was sent.
+  let room = new Set<string>();
+  await client.until(() => sent.every((frame) => room.has(spell(frame))) || read(), 'the room');
+  function read(): false {
+    void roomSeen(worker as NonNullable<typeof worker>, Buffer.from(rid).toString('hex')).then(
+      (seen) => {
+        room = new Set(seen.map(({ kind, bytes }) => `${kind} ${bytes}`));
+      },
+    );
+    return false;
+  }
+  const everything = new Set(running.workerFrames.filter((frame) => frame.sent).map(spell));
+  expect([...room].filter((frame) => !everything.has(frame))).toEqual([]);
+  return { frames, spell };
+}
+
 for (const harness of ['claude', 'codex'] as const)
   test(
-    `one PNG and one JPEG reach ${harness} once, and the Worker carries only ciphertext`,
+    `one PNG and one JPEG reach ${harness} once, and no frame at the Worker holds a part of them`,
     async () => {
-      const { running, child, channel, client } = await connected({ harnesses: [harness] });
+      const { running, device, child, client } = await connected({
+        harnesses: [harness],
+        tapWorker: true,
+      });
       for (const image of [PNG, JPEG]) {
         const staged = await client.upload(image);
         expect(staged.digest).toBe(digest(image));
@@ -87,17 +121,47 @@ for (const harness of ['claude', 'codex'] as const)
       const sent = await files(child);
       expect(sent.map((file) => digest(readFileSync(file)))).toEqual([digest(PNG), digest(JPEG)]);
 
-      // Both directions, as the Worker got and sent them.
-      expect(channel.frames.length).toBeGreaterThan(10);
-      expect(Math.max(...channel.frames.map(({ length }) => length))).toBeLessThanOrEqual(
-        relayV2.MAX_FRAME,
-      );
+      const { frames, spell } = await capture(running, client);
+      const of = (peer: string, sent: boolean, kind: string) =>
+        frames.filter((each) => each.peer === peer && each.sent === sent && each.kind === kind);
+      // The uploads are in it: at both ends, and whatever one end sent, the other one got.
+      const uploaded = Math.ceil(((PNG.length + JPEG.length) * 4) / 3);
+      for (const [from, to] of [
+        ['device', 'hub'],
+        ['hub', 'device'],
+      ] as const) {
+        const [left, arrived] = [of(from, true, 'binary'), of(to, false, 'binary')];
+        expect(left.length).toBeGreaterThan(5);
+        const known = new Set(left.map(spell));
+        for (const frame of arrived) expect(known.has(spell(frame))).toBe(true);
+        if (from === 'device')
+          for (const side of [left, arrived])
+            expect(side.reduce((sum, { bytes }) => sum + bytes.length, 0)).toBeGreaterThan(
+              uploaded,
+            );
+      }
+      // The search finds what does cross in the clear: each end's public key, in its text frames.
+      for (const [peer, key] of [
+        ['device', device.publicKeyRaw],
+        ['hub', running.identity.publicKeyRaw],
+      ] as const) {
+        const runs = runsOf(Buffer.from(Buffer.from(key, 'base64').toString('base64url')));
+        expect(of(peer, true, 'text').some(({ bytes }) => holdsRun(bytes, runs))).toBe(true);
+      }
+      const largest = Math.max(...frames.map(({ bytes }) => bytes.length));
+      expect(largest).toBeLessThanOrEqual(relayV2.MAX_FRAME);
       for (const image of [PNG, JPEG])
         for (let at = 0; at < image.length; at += 32768) {
           const chunk = image.subarray(at, at + 32768);
-          const spelled = Buffer.from(chunk.toString('base64url'));
-          for (const secret of [chunk, spelled])
-            expect(channel.frames.some((frame) => holdsRun(frame, secret))).toBe(false);
+          for (const secret of [chunk, Buffer.from(chunk.toString('base64url'))]) {
+            const runs = runsOf(secret);
+            expect(frames.some(({ bytes }) => holdsRun(bytes, runs))).toBe(false);
+            // And it finds 32 bytes of this chunk, put into a frame that was sent.
+            const [frame] = of('device', true, 'binary').filter(({ bytes }) => bytes.length > 99);
+            const spoiled = Uint8Array.from(frame?.bytes ?? []);
+            spoiled.set(secret.subarray(-32), 50);
+            expect(holdsRun(spoiled, runs)).toBe(true);
+          }
         }
       // The hub logs none of it, and the only copies on disk are the staged ones.
       expect(running.hubLog.join('\n')).not.toContain(PNG.toString('base64url').slice(0, 32));
@@ -121,18 +185,19 @@ describe('authority that ends', () => {
       async () => {
         const it = await connected();
         const { running, client } = it;
-        await expect(
-          Promise.race([
-            client.upload(JPEG, (seq) => seq === 0 && end(running)),
-            client
-              .until(() => client.closed, 'the end')
-              .then(() => {
-                throw new Error('ended');
-              }),
-          ]),
-        ).rejects.toThrow();
+        const transferId = await client.accepted(JPEG);
+        const [first, second] = [0, 1].map((seq) => client.chunk(JPEG, transferId, seq));
+        if (!first || !second) throw new Error('No chunks');
+        await client.send(first);
+        expect(await client.reply(first.id, 'the first chunk')).toMatchObject({
+          type: 'image_upload_chunk_ack',
+          transferId,
+        });
+        end(running);
+        await client.send(second);
         await client.until(() => client.closed, 'the channel to end');
-        await expectNothingUsable(it);
+        expect(answersTo(client, second.id)).toEqual([]);
+        await expectNothingUsable(it, { transferId });
       },
       TIMEOUT,
     );
@@ -142,11 +207,13 @@ describe('authority that ends', () => {
       async () => {
         const it = await connected();
         const { running, child, client } = it;
-        const { artifactId } = await client.upload(PNG);
+        const staged = await client.upload(PNG);
         end(running);
-        await client.send(client.request('look', { attachments: [artifactId] }));
+        const request = client.request('look', { attachments: [staged.artifactId] });
+        await client.send(request);
         await client.until(() => client.closed, 'the channel to end');
-        await expectNothingUsable(it, artifactId);
+        expect(answersTo(client, request.id)).toEqual([]);
+        await expectNothingUsable(it, staged);
         expect(await child.written()).toBe('');
       },
       TIMEOUT,
@@ -157,42 +224,42 @@ describe('authority that ends', () => {
       async () => {
         const it = await connected();
         const { running, child, client } = it;
-        const { artifactId } = await client.upload(PNG);
+        const staged = await client.upload(PNG);
         child.launched.beforeEnter(() => end(running));
-        await client.send(client.request('look', { attachments: [artifactId] }));
+        const request = client.request('look', { attachments: [staged.artifactId] });
+        await client.send(request);
         await client.until(() => child.results[0], 'the outcome');
         expect(child.results[0]).toMatchObject({ outcome: 'uncertain', code: 'partial_input' });
         const bytes = await child.written();
         expect(bytes).toContain('look @"');
         expect(bytes).not.toContain('\r');
-        await expectNothingUsable(it, artifactId);
+        await client.until(() => client.closed, 'the channel to end');
+        expect(answersTo(client, request.id)).toEqual([]);
+        await expectNothingUsable(it, staged);
       },
       TIMEOUT,
     );
   }
 
-  /** Not even the same device, granted again, can use what it had uploaded. */
+  const answersTo = (client: ComposerClient, requestId: string) =>
+    client.received.filter((each) => 'requestId' in each && each.requestId === requestId);
+
+  /** Not even the same device, granted again, can go on with its transfer or use its artifact. */
   async function expectNothingUsable(
     { running, device, child }: Awaited<ReturnType<typeof start>>,
-    artifactId?: string,
+    { transferId, artifactId }: { transferId: string; artifactId?: string },
   ) {
     await running.regrant();
     const before = await child.written();
     const again = await (await connectRelay(running, device)).open(child);
-    const { transfers } = child.images as unknown as { transfers: Map<string, unknown> };
-    for (const transferId of transfers.keys()) {
-      const complete = {
-        ...again.uploadEnvelope(),
-        type: 'image_upload_complete' as const,
-        transferId,
-      };
-      await again.send(complete);
-      expect(await again.reply(complete.id, 'the refusal')).toMatchObject({
+    for (const frame of [again.chunk(JPEG, transferId, 1), again.complete(transferId)]) {
+      await again.send(frame);
+      expect(await again.reply(frame.id, 'the refusal')).toMatchObject({
         type: 'image_upload_refused',
         code: 'unavailable',
       });
     }
-    if (artifactId) expect(await submit(again, artifactId)).toMatchObject({ outcome: 'refused' });
+    if (artifactId) expect(await submit(again, artifactId)).toMatchObject(lost);
     expect(await child.written()).toBe(before);
   }
 });
@@ -202,19 +269,12 @@ test(
   async () => {
     const { running, device, child, channel, client } = await connected();
     const { artifactId } = await client.upload(PNG);
-    const begin = client.begin(JPEG);
-    await client.send(begin);
-    const accepted = await client.reply(begin.id, 'the upload to begin');
-    if (accepted.type !== 'image_upload_accepted') throw new Error('Not accepted');
+    const transferId = await client.accepted(JPEG);
     await child.command('close-child');
     await client.until(() => channel.ended, 'the machine channel to end');
 
     const again = await (await connectRelay(running, device)).open(child);
-    const complete = {
-      ...again.uploadEnvelope(),
-      type: 'image_upload_complete' as const,
-      transferId: accepted.transferId,
-    };
+    const complete = again.complete(transferId);
     await again.send(complete);
     expect(await again.reply(complete.id, 'the refusal')).toMatchObject({
       type: 'image_upload_refused',
@@ -358,6 +418,66 @@ describe('who may not upload', () => {
       },
       TIMEOUT,
     );
+});
+
+describe('the machine hello decides which caller this is', () => {
+  const native = { clientCapabilities: ['native_image_ingress'] };
+  const refusal = { type: 'image_upload_refused', code: 'unavailable' };
+  /** Refused by the hub: the session never sees the frame. */
+  async function expectRefused(child: ComposerChild, client: ComposerClient) {
+    const { uploads } = child.requests;
+    const begin = client.begin(PNG);
+    await client.send(begin);
+    expect(await client.reply(begin.id, 'the refusal')).toMatchObject(refusal);
+    expect(child.requests.uploads).toBe(uploads);
+    expect(client.closed).toBe(false);
+  }
+  /** A channel whose session was opened before the hello of the device. */
+  async function early() {
+    const { running, device, child } = await start();
+    const channel = await connectRelay(running, device, { hello: false });
+    const client = await channel.open(child);
+    const hello = async (more: Parameters<typeof createHello>[2] = {}) => {
+      const { hubAck } = channel;
+      await channel.send(createHello('fixture-device', 'fixture client', more));
+      if (!more.resumeSessionId)
+        await client.until(() => channel.hubAck !== hubAck, 'the ack of the hub');
+    };
+    return { child, client, hello };
+  }
+
+  test(
+    'no image goes ahead of it, and a session that was opened as for another caller takes none',
+    async () => {
+      const { child, client, hello } = await early();
+      // The session was told nothing about a native caller, so it would take the image.
+      expect(client.ack?.composer).toEqual({ input: true, attachments: true });
+      await expectRefused(child, client);
+      await hello(native);
+      await expectRefused(child, client);
+      expect(child.adapter.connectionCount).toBe(1);
+      expect(await client.submit(client.request('text'))).toMatchObject({ outcome: 'accepted' });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a session that was opened early takes images from a caller that is not native',
+    async () => {
+      const { child, client, hello } = await early();
+      await expectRefused(child, client);
+      await hello();
+      const { artifactId } = await client.upload(PNG);
+      expect(await submit(client, artifactId)).toMatchObject({ outcome: 'accepted' });
+      expect(child.adapter.connectionCount).toBe(1);
+      // A later hello for the session can make the caller native, and none can take that back.
+      await hello({ ...native, resumeSessionId: child.sessionId });
+      await expectRefused(child, client);
+      await hello({ clientCapabilities: [], resumeSessionId: child.sessionId });
+      await expectRefused(child, client);
+    },
+    TIMEOUT,
+  );
 });
 
 async function waitForEnd(channel: RelayChannel) {

@@ -162,18 +162,28 @@ const plain = (text: string) =>
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<time>');
 const typeOf = (text: string) => (JSON.parse(text) as ProtocolMessage).type;
 
-/** What a v0.9.7 client sends, and every byte that it gets back for it. */
+/** What a session tells everybody at its own times. One that names a request is still an answer. */
+const BROADCASTS = ['ping', 'remi_status', 'session_update'];
+
+/**
+ * What a v0.9.7 client sends, and every byte that it gets back for it: each frame that names one of
+ * its requests, and each of a type that is no broadcast, whatever it is.
+ */
 async function typedChat(it: Daemon, client: ComposerClient) {
   const from = client.texts.length;
+  const sent: string[] = [];
   const answers = () =>
     client.texts
       .slice(from)
-      .filter((text) => ['ack', 'user_input_result', 'error'].includes(typeOf(text)));
+      .map((text) => sent.reduce((all, id, at) => all.replaceAll(id, `<request ${at + 1}>`), text))
+      .filter((text) => text.includes('<request ') || !BROADCASTS.includes(typeOf(text)));
   const type = async (content: string, more = {}) => {
     const before = answers().length;
+    const id = crypto.randomUUID();
+    sent.push(id);
     await client.send({
       type: 'user_input',
-      id: crypto.randomUUID(),
+      id,
       timestamp: new Date().toISOString(),
       sessionId: it.session.sessionId,
       content,
@@ -211,7 +221,15 @@ describe('an older client of this daemon', () => {
         typedChat(before, old),
         typedChat(now, current),
       ]);
-      expect(expected.answers.length).toBeGreaterThanOrEqual(5);
+      expect(expected.answers.map(typeOf)).toEqual([
+        'ack',
+        'user_input_result',
+        'ack',
+        'ack',
+        'ack',
+        'error',
+      ]);
+      for (const answer of expected.answers) expect(answer).toMatch(/"messageId":"<request \d>"/);
       expect(actual).toEqual(expected);
       expect(current.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
 
@@ -353,21 +371,16 @@ test(
       timestamp: new Date().toISOString(),
       includeExternal: false,
     });
-    const rows = await client.until(
+    const { sessionId } = older.session;
+    const row = await client.until(
       () =>
-        channel.messages.flatMap((each) =>
-          each.type === 'session_list_response' ? each.sessions : [],
-        ),
-      'the list',
+        channel.messages
+          .flatMap((each) => (each.type === 'session_list_response' ? each.sessions : []))
+          .find((each) => each.sessionId === sessionId),
+      'the row of the older session',
     );
-    await client.until(
-      () =>
-        channel.messages.some(
-          (each) => each.type === 'session_list_response' && each.sessions.length > 0,
-        ),
-      'the older session in the list',
-    );
-    for (const row of rows) expect(row).not.toHaveProperty('composer');
+    expect(row).toMatchObject({ sessionId, acceptsTypedChat: true });
+    expect(row).not.toHaveProperty('composer');
   },
   TIMEOUT,
 );
