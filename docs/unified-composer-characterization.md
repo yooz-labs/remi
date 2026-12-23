@@ -278,15 +278,16 @@ Receipts: `claude-03-inline`, `agy-05-accept-nohook`.
 Verdict: confirmed, by the paste into a command prompt, a trust dialog and a question (claude, paste)
 Verdict: refuted, by the trust dialog, which no qualifying signal preceded (claude, enter)
 Verdict: confirmed, by the paste into a command prompt, a trust dialog and a question (agy, paste)
-Verdict: not observed, because the plan dialog never opened, and the trust dialog had no earlier signal of its own (agy, enter)
+Verdict: refuted, by the trust dialog, whose `blocked:permission` signal came only in the same read as the dialog (agy, enter)
 
 Receipts: `e8-leads.txt`, `cursor-hidden.txt`, and the folder in each line below.
 
-Neither `enter` verdict is confirmed, so this row does not support an Enter that Remi presses by itself, in either CLI.
+Both `enter` verdicts are refuted, so this row does not support an Enter that Remi presses by itself, in either CLI.
 The reasons are under "The `enter` verdicts" below.
 
 Lead time is measured to the terminal read that holds the dialog's first text.
 "Same read" means that the signal and the dialog arrived together, with the signal's bytes first.
+That is byte order only: it does not show that Remi could read the signal before the dialog could take a key.
 
 | CLI and dialog | Folder | Signals Remi could read, with lead time |
 | --- | --- | --- |
@@ -335,11 +336,11 @@ Only a cursor that is still hidden after that time separates the two cases, and 
 
 **The `enter` verdicts.**
 The rule for `enter` asks for one signal per kind of dialog, present before the dialog could take a key: a held prompt or an open hook prompt, a mode change that happens for no other reason, or a local draft that opened the picker.
-One kind without such a signal refutes the verdict, and one kind that could not be opened makes it not observed.
+One observed kind without such a signal refutes the verdict, whatever the kinds that could not be opened would have shown.
 
 - **Claude: refuted.** The trust dialog had no hook, its cursor change also happens at a normal inline startup, and OSC 7501 came after it. That `SessionStart` has not run yet is the absence of a signal, not a signal. The permission, question and plan dialogs had a `PreToolUse` 18 to 47 ms earlier, and the pickers had local typing. The trust dialog was seen only at startup, before `SessionStart`.
-- **`agy`: not observed.** The plan dialog never opened. Three more limits stand apart from that:
-  - The trust dialog had no hook. All 12 startups in a trusted folder also hid the cursor, and all 11 of those with OSC 7501 on also sent `blocked:auth`. What remains is `blocked:permission` in the same read, with no lead time. If OSC 7501 does not count as a signal under the rule, the verdict is refuted instead.
+- **`agy`: refuted.** The trust dialog had no hook. All 12 startups in a trusted folder also hid the cursor, and all 11 of those with OSC 7501 on also sent `blocked:auth`, so neither marks the dialog. What remains is `blocked:permission` in the same read as the dialog, which does not establish any readable lead time before the dialog could take a key. Three more limits stand apart from that:
+  - The plan dialog never opened and no separate mode prompt was seen, so both kinds remain **not observed**. They do not change the verdict.
   - The lead for a question came only from the `ask_question` hook. With only the three-tool matcher, the question would have had the same-read signals alone.
   - A permission prompt with no hook also had only same-read signals (`agy-05-accept-nohook`).
 
