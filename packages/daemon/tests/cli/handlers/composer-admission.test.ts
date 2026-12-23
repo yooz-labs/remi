@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import type { ComposerSupport } from '@remi/shared';
+import type { ComposerSupport, UnlockedIdentity } from '@remi/shared';
 import {
   CAPABILITY_HEADER,
   loadOrCreateCapabilityToken,
@@ -14,7 +14,12 @@ import {
 import { SessionComposerService } from '../../../src/cli/handlers/composer-events.ts';
 import { SecurePushStore } from '../../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../../src/remote/relay-device-store.ts';
-import { type DirectOptions, connectDirect, newDevice } from '../../helpers/composer-client.ts';
+import {
+  type DirectOptions,
+  JPEG,
+  connectDirect,
+  newDevice,
+} from '../../helpers/composer-client.ts';
 import {
   type ComposerFixture,
   type ComposerFixtureOptions,
@@ -55,6 +60,23 @@ async function expectRefused(
   expect(await child.written()).toBe('');
 }
 
+/** The headers of a hub's child socket for `device`, which is enrolled here. */
+async function relayHeaders(running: ComposerFixture, device: UnlockedIdentity) {
+  const enrolled = new RelayDeviceStore(running.state, running.trust);
+  await enrolled.add(device.publicKeyRaw, 'device');
+  const authority = new SecurePushStore(running.state, running.trust).captureAuthority(
+    device.publicKeyRaw,
+  );
+  if (!authority) throw new Error('No relay authority');
+  return {
+    unenroll: () => enrolled.remove(device.fingerprint),
+    headers: {
+      ...capability(running),
+      [RELAY_CHAT_AUTHORITY_HEADER]: encodeRelayChatAuthority(authority),
+    },
+  };
+}
+
 describe('with authentication on', () => {
   test(
     'a signed device is admitted, also over TLS',
@@ -86,26 +108,33 @@ describe('with authentication on', () => {
     async () => {
       const device = await newDevice();
       const { running, child } = await start({ devices: [device.publicKeyRaw] });
-      const enrolled = new RelayDeviceStore(running.state, running.trust);
-      await enrolled.add(device.publicKeyRaw, 'device');
-      const authority = new SecurePushStore(running.state, running.trust).captureAuthority(
-        device.publicKeyRaw,
-      );
-      if (!authority) throw new Error('No relay authority');
-      const headers = {
-        ...capability(running),
-        [RELAY_CHAT_AUTHORITY_HEADER]: encodeRelayChatAuthority(authority),
-      };
+      const { headers, unenroll } = await relayHeaders(running, device);
       const client = await connectDirect(running, child, { headers });
       expect(client.ack?.composer).toEqual({ input: true, attachments: true });
       expect(await client.submit(client.request('/model'))).toMatchObject({ outcome: 'accepted' });
       const before = await child.written();
-      enrolled.remove(device.fingerprint);
+      unenroll();
       expect(await client.submit(client.request('no'))).toMatchObject({
         outcome: 'refused',
         code: 'unavailable',
       });
       expect(await child.written()).toBe(before);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'the enrollment of a relay device is checked again at each chunk of its upload',
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({ devices: [device.publicKeyRaw] });
+      const { headers, unenroll } = await relayHeaders(running, device);
+      const client = await connectDirect(running, child, { headers });
+      // The hub ends its channel by itself. This socket has no hub, so only the session can refuse.
+      await expect(client.upload(JPEG, (seq) => seq === 0 && unenroll())).rejects.toThrow(
+        'image_upload_refused',
+      );
+      expect(client.closed).toBe(false);
     },
     TIMEOUT,
   );
@@ -157,6 +186,23 @@ describe('with authentication off', () => {
       expect(child.rows()[0]?.composer).toEqual({ input: true, attachments: false });
       expect(client.ack?.capabilities).not.toContain('structured_chat');
       expect(await client.submit(client.request('/model'))).toMatchObject({ outcome: 'accepted' });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a relay device keeps its own checks, although its socket is local',
+    async () => {
+      const device = await newDevice();
+      const { running, child } = await start({ mode: 'no-auth', devices: [device.publicKeyRaw] });
+      const { headers, unenroll } = await relayHeaders(running, device);
+      const client = await connectDirect(running, child, { headers });
+      unenroll();
+      expect(await client.submit(client.request('no'))).toMatchObject({
+        outcome: 'refused',
+        code: 'unavailable',
+      });
+      expect(await child.written()).toBe('');
     },
     TIMEOUT,
   );
