@@ -49,7 +49,10 @@ const cleanups: Array<() => unknown> = [];
 let legacy = '';
 
 beforeAll(() => {
-  legacy = mkdtempSync(join(tmpdir(), 'remi-097-'));
+  const directory = mkdtempSync(join(tmpdir(), 'remi-097-'));
+  // Coverage leaves out what is under a node_modules folder, and this is not our source.
+  legacy = join(directory, 'node_modules/remi-097');
+  mkdirSync(legacy, { recursive: true });
   if (spawnSync('git', ['cat-file', '-e', `${RELEASE}^{commit}`], { cwd: ROOT }).status !== 0)
     execFileSync('git', ['fetch', '--quiet', '--no-tags', '--depth=1', 'origin', RELEASE], {
       cwd: ROOT,
@@ -69,7 +72,7 @@ beforeAll(() => {
   const current = join(ROOT, 'packages/daemon/node_modules');
   for (const name of existsSync(current) ? readdirSync(current) : [])
     if (name !== '@remi') symlinkSync(join(current, name), join(own, name));
-  return () => rmSync(legacy, { recursive: true, force: true });
+  return () => rmSync(directory, { recursive: true, force: true });
 }, TIMEOUT);
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
