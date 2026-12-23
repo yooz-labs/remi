@@ -23,6 +23,7 @@ import type {
   DecisionChannel,
   HarnessInputDriver,
   InputAdmission,
+  InputAttachments,
   InputOutcome,
   InputReadiness,
   InputRefusal,
@@ -64,6 +65,8 @@ export interface ManagedPtyOptions {
    * Until it answers the box counts as a draft. Left out for a program that does not do this.
    */
   readonly putBack?: () => Promise<boolean>;
+  /** How this program's message names an image file. Left out for a program that takes none. */
+  readonly imageReference?: (path: string) => string;
 }
 
 /** One submit that waits for the program to report its text. */
@@ -76,6 +79,7 @@ interface Confirmation {
 export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   readonly tier = 'managed_pty';
   readonly steers = false;
+  readonly takesImages: boolean;
 
   private state: Turn = 'idle';
   /** The program reported `working` or `blocked` since the last turn ended or was claimed. */
@@ -102,6 +106,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
 
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
+    this.takesImages = options.imageReference !== undefined;
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
@@ -199,13 +204,23 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   }
 
   async submit(
-    input: { readonly id: string; readonly text: string; readonly idleOnly?: boolean },
+    input: {
+      readonly id: string;
+      readonly text: string;
+      readonly idleOnly?: boolean;
+      readonly attachments?: InputAttachments;
+    },
     admission: InputAdmission,
   ): Promise<InputOutcome> {
-    const { text } = input;
+    const { attachments: images } = input;
+    const { imageReference } = this.options;
     const idleOnly = input.idleOnly === true;
-    if (text.trim() === '') return refused('malformed');
-    if (SHELL_COMMAND.test(text)) return refused('shell_text');
+    if (images !== undefined && imageReference === undefined) return refused('unsupported');
+    if (images === undefined && input.text.trim() === '') return refused('malformed');
+    if (SHELL_COMMAND.test(input.text)) return refused('shell_text');
+    const references =
+      imageReference === undefined ? [] : (images?.paths.map(imageReference) ?? []);
+    const text = input.text + references.join('');
     const context = this.context();
     if (context === null || !admission.current()) return refused('unavailable');
 
@@ -237,6 +252,9 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
         kept = admission.commit(() => {
           ran = true;
           send.refusal = this.refusalAt(phase, context, idleOnly);
+          if (send.refusal === null && phase === 'text' && images?.retire() === false) {
+            send.refusal = 'attachment_unavailable';
+          }
           if (send.refusal !== null) return;
           if (phase === 'text') {
             send.joined = this.state === 'running';

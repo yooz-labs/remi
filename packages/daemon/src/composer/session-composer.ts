@@ -13,6 +13,7 @@ import type {
   HarnessInputDriver,
   HarnessSession,
   InputAdmission,
+  InputAttachments,
   InputOutcome,
   InputRefusal,
 } from '../harness/types.ts';
@@ -33,6 +34,8 @@ export interface ComposerSend {
    */
   readonly conversationId?: string;
   readonly admission: InputAdmission;
+  /** Staged images, reserved for this send. The caller releases them after a refusal. */
+  readonly attachments?: InputAttachments;
   /** Refuse an id that is waiting or among the last finished ones, as a replay. */
   readonly refuseKnownId?: boolean;
 }
@@ -97,6 +100,7 @@ export class SessionComposer {
   private async dispatch(send: ComposerSend): Promise<InputOutcome | QueuedSend> {
     const { driver } = this;
     if (driver === undefined) return refused('unavailable');
+    if (send.attachments !== undefined && !driver.takesImages) return refused('unsupported');
     // A steering driver takes no second send while one is on its way, and its clients know that answer.
     if (driver.steers && this.running !== null) return refused('busy');
     return this.exclusive(async () => {
@@ -154,6 +158,7 @@ export class SessionComposer {
           text: send.text,
           ...(send.conversationId !== undefined && { conversationId: send.conversationId }),
           ...(idleOnly && { idleOnly }),
+          ...(send.attachments !== undefined && { attachments: send.attachments }),
         },
         admission,
       );
