@@ -18,6 +18,7 @@
 
 import { createError, createHelloAck, createReplayBatch } from '@remi/shared';
 import type {
+  ComposerSupport,
   CreateHelloAckOptions,
   HarnessId,
   MachineDescriptor,
@@ -70,6 +71,8 @@ export interface ConnectionHandlerDeps {
    * `acceptsTypedChat`. Undefined omits the field.
    */
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
+  /** What this connection may send through the composer (`SessionComposerService.supportFor`). */
+  composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
   /**
    * M2: a hosted delegated worker's Board fields, named on every ack for that session, as on its
    * session-list entry. Undefined for every other session.
@@ -109,6 +112,11 @@ export interface ConnectionHandlerDeps {
    */
   onPeerConnect?: ((connectionId: UUID, metadata: AdapterMetadata) => void) | undefined;
   onPeerDisconnect?: ((connectionId: UUID) => void) | undefined;
+  /**
+   * A connection closed and is still attached. A queued composer send outlives only a connection that
+   * was attached to the end, and the detach below takes that fact away.
+   */
+  onConnectionClosing?: ((connectionId: UUID) => void) | undefined;
   /** Any connection closed (#1254): the daemon marks the device behind it as
    *  seen now, so its push lease counts from the moment it left. */
   onConnectionClosed?: ((connectionId: UUID) => void) | undefined;
@@ -127,6 +135,7 @@ export function createConnectionHello(
     | 'remiVersion'
     | 'acceptsTypedChat'
     | 'chatMode'
+    | 'composer'
     | 'subagentBoard'
   >,
   connectionId: UUID,
@@ -149,6 +158,7 @@ export function createConnectionHello(
     ...options,
     acceptsTypedChat,
     chatMode,
+    composer: sessionId === null ? undefined : deps.composer?.(connectionId, sessionId),
     daemonVersion: deps.remiVersion,
     harnesses: machine?.harnesses ?? deps.harnesses(),
     capabilities: selectedCapabilities,
@@ -312,6 +322,7 @@ export function createConnectionHandlers(deps: ConnectionHandlerDeps) {
       // token as bad, or the push lease runs out (#1254). `onConnectionClosed`
       // below marks the device seen now, so the lease counts from this close.
 
+      deps.onConnectionClosing?.(connectionId);
       sessionRegistry.detachConnection(connectionId);
       untrackConnection(connectionId);
       onConnectionRemoved();

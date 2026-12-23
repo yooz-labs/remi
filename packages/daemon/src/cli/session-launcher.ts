@@ -37,6 +37,7 @@ import { BrowserLinkSessionHost } from '../tunnel/browser-link-session-host.ts';
 import { FileDownloadSessionHost, launchDownloadRoots } from '../tunnel/file-download-session-host';
 import type { FileDownloadSessionHost as FileDownloadSessionHostType } from '../tunnel/file-download-session-host.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
+import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
 import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
@@ -427,6 +428,7 @@ interface CreateReadinessPublisherDeps {
   readonly terminalViewEnabled: boolean;
   readonly terminalViewService: { current?: TerminalViewService };
   readonly endpoints: {
+    readonly composerService: SessionComposerService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHostType | undefined;
   };
@@ -573,6 +575,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             harnesses: () => harnessRegistry.available(),
             acceptsTypedChat: sessionAcceptsChat,
             chatMode: sessionChatModeFor,
+            composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
             subagentBoard: subagentBoardFor,
           },
           id,

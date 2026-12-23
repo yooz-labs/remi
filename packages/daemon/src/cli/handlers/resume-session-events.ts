@@ -45,6 +45,7 @@ import {
   escapeUnsafeText,
 } from '@remi/shared';
 import type {
+  ComposerSupport,
   HarnessId,
   MachineDescriptor,
   ProtocolMessage,
@@ -165,6 +166,7 @@ export interface ResumeSessionHandlerDeps {
   capabilitiesForConnection?: (id: UUID) => readonly string[];
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
+  composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
   currentOwnedSession?: () => CurrentOwnedSession | null;
   profileForSession?: (id: UUID) => SessionProfileRef | undefined;
   sessionRegistry: SessionRegistry;
@@ -476,6 +478,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
               chatMode: deps.chatMode?.(targetSessionId as UUID),
+              composer: deps.composer?.(connectionId, targetSessionId as UUID),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();
@@ -584,6 +587,7 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
               capabilities: selectedCapabilities,
               acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
               chatMode: deps.chatMode?.(newSessionId),
+              composer: deps.composer?.(connectionId, newSessionId),
               attachState: result.attachState,
               binding: (() => {
                 const current = deps.currentOwnedSession?.();

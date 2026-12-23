@@ -47,6 +47,7 @@ import type { ImageStagingService } from '../tunnel/image-staging-service.ts';
 import { WorkspaceCache } from '../workspace/describe.ts';
 import type { ParsedArgs } from './arg-parser.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
+import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import {
   broadcastWorkspaceChange,
@@ -215,6 +216,7 @@ interface CreateSessionRegistriesDeps {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
     readonly fileDownloadSessionHost: FileDownloadSessionHost | undefined;
+    readonly composerService: SessionComposerService | undefined;
     readonly imageStagingService: ImageStagingService | undefined;
   };
   readonly delegation: { readonly delegatedSession: DelegatedSession | null };
@@ -287,6 +289,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
     limitWait: deps.currentProfileLimitWait,
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
+    composer: (id: UUID) => deps.endpoints.composerService?.supportOf(id),
     subagentBoard: deps.subagentBoardFor,
     withholdTranscriptPaths: selectedProfile !== undefined,
     currentPort: () => deps.network.PORT,
@@ -359,6 +362,8 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,
                               chatMode: sessionChatModeFor,
+                              composer: (connId, sid) =>
+                                deps.endpoints.composerService?.supportFor(connId, sid),
                               subagentBoard: deps.subagentBoardFor,
                             },
                             connId,

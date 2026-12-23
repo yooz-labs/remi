@@ -226,6 +226,11 @@ export class RelayMachineChannel {
           'raw_pty_output',
           'terminal_resize',
           'chat_submit_request',
+          'composer_submit_request',
+          'image_upload_begin',
+          'image_upload_chunk',
+          'image_upload_complete',
+          'image_upload_cancel',
         ].includes(message.type)
       ) {
         throw new Error('Unsupported relay application message.');

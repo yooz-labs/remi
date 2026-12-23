@@ -45,6 +45,7 @@ export interface SessionHandlerDeps {
   acceptsTypedChat?: SessionListDeps['acceptsTypedChat'];
   /** Explicit remote chat mode for a listed session, set on its entry. */
   chatMode?: SessionListDeps['chatMode'];
+  composer?: SessionListDeps['composer'];
   /** A hosted delegated worker's Board fields (M2), set on its entry. */
   subagentBoard?: SessionListDeps['subagentBoard'];
   /** The live ports a device may be told about (`visibleLivePorts` in `session-list-entries.ts`). */
@@ -165,6 +166,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
           limitWait: deps.limitWait,
           acceptsTypedChat: deps.acceptsTypedChat,
           chatMode: deps.chatMode,
+          composer: deps.composer,
           subagentBoard: deps.subagentBoard,
           withholdTranscriptPaths: deps.withholdTranscriptPaths === true,
         },
