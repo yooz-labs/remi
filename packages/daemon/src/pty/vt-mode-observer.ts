@@ -1,8 +1,8 @@
 /**
  * Tracks the terminal modes an agent's TUI has set, from its output bytes.
  *
- * Only bracketed paste (DEC private mode 2004) and the alternate screen (1049, 1047 and 47) are
- * kept. Bracketed paste says that the program takes a paste. It never says that Enter is safe:
+ * Only bracketed paste (DEC private mode 2004), the alternate screen (1049, 1047 and 47) and the
+ * cursor's visibility (25) are kept. Bracketed paste says that the program takes a paste. It never says that Enter is safe:
  * Claude and agy leave it on while a dialog is open (`docs/unified-composer-characterization.md`,
  * E2 and E6).
  *
@@ -21,6 +21,7 @@ type ParserState = 'ground' | 'escape' | 'escape-intermediate' | 'csi';
 export class VtModeObserver {
   private paste = false;
   private alternate = false;
+  private cursor = true;
   private changes = 0;
 
   private state: ParserState = 'ground';
@@ -37,7 +38,15 @@ export class VtModeObserver {
     return this.alternate;
   }
 
-  /** Increases each time one of the two modes changes its value. */
+  /**
+   * The cursor is shown (`CSI ? 25 h`), as it is until the program hides it. agy hides it while a
+   * dialog is drawn; Claude also hides it for a moment at every redraw (E8).
+   */
+  get cursorVisible(): boolean {
+    return this.cursor;
+  }
+
+  /** Increases each time bracketed paste or the alternate screen changes. The cursor is left out. */
   get generation(): number {
     return this.changes;
   }
@@ -93,6 +102,7 @@ export class VtModeObserver {
       // A soft reset. It does not leave the alternate screen. Paste counts as off until the
       // program asks for it again, so an uncertain mode refuses a paste instead of allowing one.
       this.set('paste', false);
+      this.cursor = true;
       return;
     }
     if (final !== 'h' && final !== 'l') return;
@@ -102,7 +112,8 @@ export class VtModeObserver {
     for (const parameter of this.params.slice(1).split(';')) {
       // By value, as a terminal reads it: `02004` is 2004.
       const mode = Number(parameter);
-      if (mode === 2004) this.set('paste', on);
+      if (mode === 25) this.cursor = on;
+      else if (mode === 2004) this.set('paste', on);
       else if (mode === 1049 || mode === 1047 || mode === 47) this.set('alternate', on);
     }
   }
@@ -110,6 +121,7 @@ export class VtModeObserver {
   private fullReset(): void {
     this.set('paste', false);
     this.set('alternate', false);
+    this.cursor = true;
   }
 
   private set(mode: 'paste' | 'alternate', on: boolean): void {

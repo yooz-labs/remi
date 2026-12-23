@@ -18,8 +18,8 @@ import type { StoredSession } from '../../session/session-store.ts';
  * what is typed at the terminal and raw input (an attach client's keystrokes, the
  * Escape button, `/interrupt`), which the client marks `raw` and the daemon cannot
  * tell from a script.
- * Structured remote input instead uses CodexTextWriter through HarnessSession.structuredChat;
- * its RPC never types into this PTY and the direct host supplies the final grant commit (#1207).
+ * Structured remote input instead uses CodexTextWriter through HarnessSession.input, which the
+ * session's composer calls; its RPC never types into this PTY and the direct host supplies the final grant commit (#1207).
  *
  * When a headless Codex dies at startup (a flag error, exit 2) the first and last 1 KB of what it
  * printed go to the log once, redacted and escaped (`startup-output.ts`, the log's one exception
@@ -100,6 +100,7 @@ import { localAttachCommand } from './attach-hint.ts';
 import { resolveCodexWorkingDirectory, validateCodexArgs } from './codex-args.ts';
 import { createCodexChat } from './codex-chat.ts';
 import { CodexDecisions, type CodexDecisionsDeps } from './codex-decisions.ts';
+import { createCodexInput } from './codex-input.ts';
 import { UntrustedSocketError, resolveCodexSocketPath } from './codex-socket.ts';
 import { CodexTextWriter } from './codex-text-writer.ts';
 import { createCodexTurns } from './codex-turns.ts';
@@ -741,16 +742,14 @@ export function createCodexSession(
     !disposed && client.state === 'ready' && trackedId && tracker.role(trackedId) === 'main'
       ? { threadId: trackedId, epoch: chatEpoch }
       : null;
-  const textWriter = new CodexTextWriter({
-    client,
-    current: chatContext,
-    blocked: () => decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true,
-  });
+  const chatBlocked = () =>
+    decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true;
+  const textWriter = new CodexTextWriter({ client, current: chatContext, blocked: chatBlocked });
   // M1: a delegated worker's agent input starts turns only; the human path keeps `textWriter`.
   const agentWriter = new CodexTextWriter({
     client: startOnlyClient(client),
     current: chatContext,
-    blocked: () => decisions.blocksStructuredChat() || link.asyncQuestions?.hasMainHold() === true,
+    blocked: chatBlocked,
   });
   const questionWriter = new CodexTextWriter({
     client,
@@ -834,15 +833,8 @@ export function createCodexSession(
     decisions: decisionChannel,
     chat,
     ...(usage && { usage: { billing: usage.billing, read: usage.read } }),
-    structuredChat: {
-      context: () => chatContext()?.epoch ?? null,
-      submit: (request, guard, commit) =>
-        textWriter.send(
-          { id: request.id, threadId: request.binding.harnessSessionId, text: request.content },
-          guard,
-          commit,
-        ),
-    },
+    structuredChat: { context: () => chatContext()?.epoch ?? null },
+    input: createCodexInput({ writer: textWriter, current: chatContext, blocked: chatBlocked }),
     agentChat: {
       context: () => chatContext()?.epoch ?? null,
       submit: (request, guard, commit) =>

@@ -1,5 +1,5 @@
 /**
- * #1207 RPC writer used by CodexSession.structuredChat on admitted chat routes.
+ * #1207 RPC writer behind CodexSession.input, on admitted chat routes.
  *
  * StructuredChatService owns device/session authority, sequencing and correlated
  * delivery, including the original grant lock around this writer's commit callback.

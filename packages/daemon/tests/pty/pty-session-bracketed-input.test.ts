@@ -340,6 +340,110 @@ describe('submitBracketedInput', () => {
     }
   });
 
+  test('text of submitInput whose Enter was refused is a draft, unless it went to a dialog', async () => {
+    for (const [target, after] of [
+      ['message', 'draft'],
+      ['dialog', 'clean'],
+    ] as const) {
+      const session = await open();
+      await session.submitInput('hello', (phase) => phase === 'text', target);
+      expect([target, session.input.state]).toEqual([target, after]);
+      // Refused before the text, there is nothing in the box.
+      const other = await open();
+      await other.submitInput('hello', () => false, target);
+      expect(other.input.state).toBe('clean');
+    }
+  });
+
+  test('an Enter whose commit asks to be tried again is written once, or never', async () => {
+    const session = await open();
+    let asked = 0;
+    expect(
+      await session.submitBracketedInput('hello', (phase, write) => {
+        if (phase === 'enter' && ++asked < 3) return 'retry';
+        return always(phase, write);
+      }),
+    ).toBe('submitted');
+    expect([asked, await settled(session)]).toEqual([3, `${paste('hello')}\r`]);
+    fs.writeFileSync(file, '');
+    const other = await open();
+    const result = await other.submitBracketedInput('hello', (phase, write) => {
+      if (phase === 'enter') return ++asked < 6 ? 'retry' : false;
+      return always(phase, write);
+    });
+    expect([result, other.input.state]).toEqual(['partial', 'draft']);
+    expect(await settled(other)).toBe(paste('hello'));
+  });
+
+  test('a commit that never stops asking gets no Enter, and frees the write queue', async () => {
+    const session = await open();
+    let asked = 0;
+    const sent = session.submitBracketedInput('hello', (phase, write) => {
+      if (phase === 'text') return always(phase, write);
+      asked += 1;
+      return 'retry';
+    });
+    const next = session.write('next');
+    expect(await Promise.race([sent, Bun.sleep(3_000)])).toBe('partial');
+    await next;
+    expect(asked).toBeGreaterThan(1);
+    expect(session.input.state).toBe('draft');
+    expect(await settled(session)).toBe(`${paste('hello')}next`);
+  });
+
+  test('each Enter that sends a message is announced after it, and no other write is', async () => {
+    const session = await open();
+    let enters = 0;
+    const texts: string[] = [];
+    const remove = session.onMessageEnter((text) => {
+      enters += 1;
+      texts.push(text);
+    });
+    await session.submitInput('one');
+    await session.submitBracketedInput('two', always);
+    expect(enters).toBe(2);
+    await session.submitInput('1', undefined, 'dialog');
+    await session.submitInput('three', (phase) => phase === 'text');
+    await session.write('typed\r', undefined, 'local');
+    expect(enters).toBe(2);
+    remove();
+    await session.submitInput('four');
+    expect([enters, texts]).toEqual([2, ['one', 'two']]);
+  });
+
+  test('an Enter says whether the box was known to be empty before its message', async () => {
+    const session = await open();
+    const seen: Array<[string, boolean]> = [];
+    session.onMessageEnter((text, alone) => seen.push([text, alone]));
+    await session.submitInput('one');
+    await session.submitBracketedInput('two', always);
+    await session.write('mine', undefined, 'local');
+    await session.submitInput('three');
+    // The person's draft went along, and no signal has said that it was taken.
+    await session.submitInput('four');
+    await session.write('\x15', undefined, 'local');
+    await session.submitInput('five');
+    // Something was found to be in the box while the text was on its way.
+    const pause = Reflect.get(session, 'submitDelay');
+    Reflect.set(session, 'submitDelay', async () => session.input.markDraft());
+    await session.submitInput('six');
+    Reflect.set(session, 'submitDelay', pause);
+    // An earlier message is reported only after the text went in, so the box was not known then.
+    await session.write('\x15mine\r', undefined, 'local');
+    Reflect.set(session, 'submitDelay', async () => session.input.noteHarnessSubmit());
+    await session.submitInput('seven');
+    Reflect.set(session, 'submitDelay', pause);
+    expect(seen).toEqual([
+      ['one', true],
+      ['two', true],
+      ['three', false],
+      ['four', false],
+      ['five', true],
+      ['six', false],
+      ['seven', false],
+    ]);
+  });
+
   test('a dialog answer leaves a draft that a person has open', async () => {
     const session = await open();
     await session.write('hello', undefined, 'local');

@@ -102,8 +102,12 @@ export type InputPhase = 'text' | 'enter';
  * What happened to the bytes decides the `BracketedInputResult`, never this return value or an
  * exception, so a failure after the write causes no retry. An exception, and a return value that
  * does not match, are reported through `onError` with the phase and the outcome of the write.
+ *
+ * For the Enter it may return `retry` instead of calling `write`, to be asked again shortly. Other
+ * writes wait meanwhile, so the caller must stop returning it after a short time. After
+ * `ENTER_RETRY_LIMIT_MS` the session stops asking, and the Enter is not written.
  */
-export type InputCommit = (phase: InputPhase, write: () => void) => boolean;
+export type InputCommit = (phase: InputPhase, write: () => void) => boolean | 'retry';
 /**
  * - `submitted`: the paste and its Enter were written.
  * - `refused`: nothing was written.
@@ -112,8 +116,18 @@ export type InputCommit = (phase: InputPhase, write: () => void) => boolean;
  */
 export type BracketedInputResult = 'submitted' | 'refused' | 'partial' | 'unknown';
 
+/** See `PTYSession.onMessageEnter`. */
+export type MessageEnterListener = (text: string, alone: boolean) => void;
+
 /** NUL, ESC, every other C0 control except tab and newline, DEL, and the C1 controls. */
 const UNSAFE_IN_PASTE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
+
+/** How soon an Enter whose `commit` returned `retry` is asked for again. */
+const ENTER_RETRY_MS = 10;
+/** How long it is asked for again at most, so that no caller holds the write queue for good. */
+const ENTER_RETRY_LIMIT_MS = 1_000;
+
+const NO_OUTPUT = new Uint8Array();
 
 /** Default terminal size */
 const DEFAULT_SIZE: TerminalSize = {
@@ -168,9 +182,16 @@ export class PTYSession {
   /** The state the program reports about itself (OSC 7501). */
   readonly agentState = new AgentStateObserver({
     onQuery: () => this.answerAgentStateQuery(),
-    onReport: (report) => this.publishAgentState(report),
+    onReport: (report, end) => {
+      this.observeModes(end);
+      this.publishAgentState(report);
+    },
   });
+  /** The output that `modes` has not read to its end, and how far it has. */
+  private modesInput: Uint8Array = NO_OUTPUT;
+  private modesRead = 0;
   private readonly agentStateListeners = new Set<(report: AgentStateReport) => void>();
+  private readonly messageEnterListeners = new Set<MessageEnterListener>();
 
   constructor(
     config: PTYSessionConfig = {},
@@ -377,6 +398,8 @@ export class PTYSession {
    * runs at the serialized write, after earlier input has settled. A true result
    * confirms the terminal write only; it does not establish harness consumption.
    * The caller owns authorization, prompt checks and possible-write retirement.
+   *
+   * The text waits in the agent's message box for an Enter, so `input` counts it as a draft.
    */
   insertText(text: string, guard: () => boolean): Promise<boolean> {
     // Control bytes could submit or operate a dialog, rather than insert text.
@@ -391,6 +414,8 @@ export class PTYSession {
         throw new Error(`Cannot write to session in state: ${this.state}`);
       }
       if (!guard()) return false;
+      // Before the write, because a write that fails may have left a part of the text.
+      this.input.markDraft();
       this.termWrite(text);
       return true;
     });
@@ -417,6 +442,7 @@ export class PTYSession {
    *
    * With the target `dialog`, `input` does not wait for a submit signal for this Enter. Otherwise
    * the next message's signal would be taken for it, and that message would stay a draft (U1a).
+   * A message whose text was written and whose Enter was not leaves `input` a draft.
    */
   async submitInput(
     text: string,
@@ -436,20 +462,28 @@ export class PTYSession {
 
       // The caller's attachment/binding/prompt can change while queued (#1488).
       if (guard && !guard('text')) return;
+      const wasEmpty = this.input.state === 'clean';
       // Write the text first
       this.termWrite(text);
+      let entered = false;
+      try {
+        // Small delay to let Claude Code process the text
+        await this.submitDelay();
 
-      // Small delay to let Claude Code process the text
-      await this.submitDelay();
-
-      if (this.state !== 'running' || !this.process?.terminal) {
-        throw new Error(`Cannot write to session in state: ${this.state}`);
+        if (this.state !== 'running' || !this.process?.terminal) {
+          throw new Error(`Cannot write to session in state: ${this.state}`);
+        }
+        // A prompt can also appear during the text-to-Enter delay (#1488).
+        if (guard && !guard('enter')) return;
+        // Send CR (Enter key) separately
+        this.termWrite('\r');
+        entered = true;
+      } finally {
+        if (target === 'message') {
+          if (entered) this.noteMessageEnter(text, wasEmpty);
+          else this.input.markDraft();
+        }
       }
-      // A prompt can also appear during the text-to-Enter delay (#1488).
-      if (guard && !guard('enter')) return;
-      // Send CR (Enter key) separately
-      this.termWrite('\r');
-      if (target === 'message') this.input.noteEnter();
     });
   }
 
@@ -461,14 +495,19 @@ export class PTYSession {
    * process can revoke that between the answer and the write. Between the checks, `commit` and the
    * write there is no `await`.
    *
-   * Text left without its Enter is never cleaned up and the Enter is never tried again. `input`
-   * then counts it as a draft. This method does not read `input`: while `input.state` is `draft`
-   * the caller must refuse the next message, or it is appended to that text.
+   * When `commit` returns `retry` for the Enter, nothing was written yet, and it is called again
+   * every `ENTER_RETRY_MS` for at most `ENTER_RETRY_LIMIT_MS`. An Enter that was written, or whose
+   * write failed, is never written again.
+   *
+   * Text left without its Enter is never cleaned up. `input` then counts it as a draft. This method
+   * does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
+   * or it is appended to that text.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
     const body = text.replace(/\r\n?/g, '\n');
     if (UNSAFE_IN_PASTE.test(body)) return 'refused';
     return this.enqueueWrite(async () => {
+      const wasEmpty = this.input.state === 'clean';
       const paste = this.commitWrite('text', `\x1b[200~${body}\x1b[201~`, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
@@ -479,9 +518,15 @@ export class PTYSession {
           waited = false;
           this.reportInputFailure('delay', 'not-called', errorName(error));
         }
-        const enter = waited ? this.commitWrite('enter', '\r', commit) : 'not-called';
+        let enter = waited ? this.commitWrite('enter', '\r', commit) : 'not-called';
+        const giveUpAt = performance.now() + ENTER_RETRY_LIMIT_MS;
+        while (enter === 'retry') {
+          await Bun.sleep(ENTER_RETRY_MS);
+          if (performance.now() >= giveUpAt) break;
+          enter = this.commitWrite('enter', '\r', commit);
+        }
         if (enter === 'written') {
-          this.input.noteEnter();
+          this.noteMessageEnter(text, wasEmpty);
           return 'submitted';
         }
         if (enter === 'failed') {
@@ -502,7 +547,7 @@ export class PTYSession {
     phase: InputPhase,
     data: string,
     commit: InputCommit,
-  ): 'written' | 'failed' | 'not-called' {
+  ): 'written' | 'failed' | 'not-called' | 'retry' {
     if (this.state !== 'running' || !this.process?.terminal || !this.modes.bracketedPaste) {
       return 'not-called';
     }
@@ -517,7 +562,8 @@ export class PTYSession {
     };
     try {
       const called = commit(phase, write);
-      if (called === open) this.reportInputFailure(phase, result, 'return value');
+      if (called === 'retry' && phase === 'enter' && open) return 'retry';
+      if ((called === true) === open) this.reportInputFailure(phase, result, 'return value');
     } catch (error) {
       this.reportInputFailure(phase, result, errorName(error));
     } finally {
@@ -542,6 +588,35 @@ export class PTYSession {
     return () => {
       this.agentStateListeners.delete(listener);
     };
+  }
+
+  /**
+   * Call `listener` after each Enter with which Remi sent a message, on every path: `submitInput`
+   * with the target `message`, and `submitBracketedInput`. It gets the message, which it must not
+   * keep, and `alone`: whether the box was known to be empty before that text, so that the Enter
+   * sent the text and nothing else. Returns the remover.
+   */
+  onMessageEnter(listener: MessageEnterListener): () => void {
+    this.messageEnterListeners.add(listener);
+    return () => {
+      this.messageEnterListeners.delete(listener);
+    };
+  }
+
+  private noteMessageEnter(text: string, wasEmpty: boolean): void {
+    // Read again: what an Escape put back may have been found while the text was on its way.
+    const alone = wasEmpty && this.input.state === 'clean';
+    this.input.noteEnter();
+    for (const listener of [...this.messageEnterListeners]) {
+      this.isolate(() => listener(text, alone));
+    }
+  }
+
+  /** Let `modes` read the present output up to `end`. */
+  private observeModes(end: number): void {
+    if (end <= this.modesRead) return;
+    this.modes.observe(this.modesInput.subarray(this.modesRead, end));
+    this.modesRead = end;
   }
 
   private publishAgentState(report: AgentStateReport): void {
@@ -704,8 +779,6 @@ export class PTYSession {
     // (no-op unless REMI_PTY_CAPTURE is set), before any decode/processing.
     ptyCapture.out(data);
     this.observeRead((observer) => observer.output(data));
-    // `observeFromLaunch` has one observer, which terminal capture uses, so these read here.
-    this.modes.observe(data);
     // Emit raw bytes first for direct terminal pass-through (no decode/encode).
     // Isolate so a throw here does not prevent text processing from running.
     try {
@@ -713,9 +786,15 @@ export class PTYSession {
     } catch (err) {
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
-    // After the pass-through, which can find out that the local terminal is gone: a query in this
-    // chunk is then Remi's to answer.
+    // `observeFromLaunch` has one observer, which terminal capture uses, so these read here. After
+    // the pass-through, which can find out that the local terminal is gone: a query in this chunk is
+    // then Remi's to answer. A report's listeners see the modes as they were at the report, also
+    // when this chunk changes them after it.
+    this.modesInput = data;
+    this.modesRead = 0;
     this.agentState.observe(data);
+    this.observeModes(data.length);
+    this.modesInput = NO_OUTPUT;
     // Then decode for text processing (stream: true handles split UTF-8)
     const text = this.textDecoder.decode(data, { stream: true });
     if (text.length > 0) {

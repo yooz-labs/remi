@@ -27,6 +27,22 @@ describe('VtModeObserver', () => {
     }
   });
 
+  test('follows the cursor without counting it as a mode change', () => {
+    const cursor = (...chunks: string[]) => {
+      const observer = new VtModeObserver();
+      for (const chunk of chunks) observer.observe(bytes(chunk));
+      return [observer.cursorVisible, observer.generation];
+    };
+    expect(cursor()).toEqual([true, 0]);
+    expect(cursor('\x1b[?25l')).toEqual([false, 0]);
+    expect(cursor('\x1b[?2', '5l', '\x1b[?25h')).toEqual([true, 0]);
+    expect(cursor('\x1b[?25;2004l')).toEqual([false, 0]);
+    for (const reset of ['\x1bc', '\x1b[!p']) expect(cursor('\x1b[?25l', reset)[0]).toBe(true);
+    for (const other of ['\x1b[25l', '\x1b[?250l', '\x1b[?25$p']) {
+      expect(cursor(other)).toEqual([true, 0]);
+    }
+  });
+
   test('reads several modes from one sequence', () => {
     expect(read('\x1b[?25;2004;1049h')).toEqual({ paste: true, alternate: true, generation: 2 });
     expect(read('\x1b[?2004;1049h\x1b[?1004;2004;1049l')).toEqual({
