@@ -116,6 +116,9 @@ export type InputCommit = (phase: InputPhase, write: () => void) => boolean | 'r
  */
 export type BracketedInputResult = 'submitted' | 'refused' | 'partial' | 'unknown';
 
+/** See `PTYSession.onMessageEnter`. */
+export type MessageEnterListener = (text: string, alone: boolean) => void;
+
 /** NUL, ESC, every other C0 control except tab and newline, DEL, and the C1 controls. */
 const UNSAFE_IN_PASTE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
 
@@ -188,7 +191,7 @@ export class PTYSession {
   private modesInput: Uint8Array = NO_OUTPUT;
   private modesRead = 0;
   private readonly agentStateListeners = new Set<(report: AgentStateReport) => void>();
-  private readonly messageEnterListeners = new Set<(text: string) => void>();
+  private readonly messageEnterListeners = new Set<MessageEnterListener>();
 
   constructor(
     config: PTYSessionConfig = {},
@@ -459,6 +462,7 @@ export class PTYSession {
 
       // The caller's attachment/binding/prompt can change while queued (#1488).
       if (guard && !guard('text')) return;
+      const wasEmpty = this.input.state === 'clean';
       // Write the text first
       this.termWrite(text);
       let entered = false;
@@ -476,7 +480,7 @@ export class PTYSession {
         entered = true;
       } finally {
         if (target === 'message') {
-          if (entered) this.noteMessageEnter(text);
+          if (entered) this.noteMessageEnter(text, wasEmpty);
           else this.input.markDraft();
         }
       }
@@ -503,6 +507,7 @@ export class PTYSession {
     const body = text.replace(/\r\n?/g, '\n');
     if (UNSAFE_IN_PASTE.test(body)) return 'refused';
     return this.enqueueWrite(async () => {
+      const wasEmpty = this.input.state === 'clean';
       const paste = this.commitWrite('text', `\x1b[200~${body}\x1b[201~`, commit);
       if (paste === 'not-called') return 'refused';
       if (paste === 'written') {
@@ -521,7 +526,7 @@ export class PTYSession {
           enter = this.commitWrite('enter', '\r', commit);
         }
         if (enter === 'written') {
-          this.noteMessageEnter(text);
+          this.noteMessageEnter(text, wasEmpty);
           return 'submitted';
         }
         if (enter === 'failed') {
@@ -588,18 +593,23 @@ export class PTYSession {
   /**
    * Call `listener` after each Enter with which Remi sent a message, on every path: `submitInput`
    * with the target `message`, and `submitBracketedInput`. It gets the message, which it must not
-   * keep. Returns the remover.
+   * keep, and `alone`: whether the box was known to be empty before that text, so that the Enter
+   * sent the text and nothing else. Returns the remover.
    */
-  onMessageEnter(listener: (text: string) => void): () => void {
+  onMessageEnter(listener: MessageEnterListener): () => void {
     this.messageEnterListeners.add(listener);
     return () => {
       this.messageEnterListeners.delete(listener);
     };
   }
 
-  private noteMessageEnter(text: string): void {
+  private noteMessageEnter(text: string, wasEmpty: boolean): void {
+    // Read again: what an Escape put back may have been found while the text was on its way.
+    const alone = wasEmpty && this.input.state === 'clean';
     this.input.noteEnter();
-    for (const listener of [...this.messageEnterListeners]) this.isolate(() => listener(text));
+    for (const listener of [...this.messageEnterListeners]) {
+      this.isolate(() => listener(text, alone));
+    }
   }
 
   /** Let `modes` read the present output up to `end`. */

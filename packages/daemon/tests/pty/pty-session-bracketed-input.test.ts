@@ -411,6 +411,39 @@ describe('submitBracketedInput', () => {
     expect([enters, texts]).toEqual([2, ['one', 'two']]);
   });
 
+  test('an Enter says whether the box was known to be empty before its message', async () => {
+    const session = await open();
+    const seen: Array<[string, boolean]> = [];
+    session.onMessageEnter((text, alone) => seen.push([text, alone]));
+    await session.submitInput('one');
+    await session.submitBracketedInput('two', always);
+    await session.write('mine', undefined, 'local');
+    await session.submitInput('three');
+    // The person's draft went along, and no signal has said that it was taken.
+    await session.submitInput('four');
+    await session.write('\x15', undefined, 'local');
+    await session.submitInput('five');
+    // Something was found to be in the box while the text was on its way.
+    const pause = Reflect.get(session, 'submitDelay');
+    Reflect.set(session, 'submitDelay', async () => session.input.markDraft());
+    await session.submitInput('six');
+    Reflect.set(session, 'submitDelay', pause);
+    // An earlier message is reported only after the text went in, so the box was not known then.
+    await session.write('\x15mine\r', undefined, 'local');
+    Reflect.set(session, 'submitDelay', async () => session.input.noteHarnessSubmit());
+    await session.submitInput('seven');
+    Reflect.set(session, 'submitDelay', pause);
+    expect(seen).toEqual([
+      ['one', true],
+      ['two', true],
+      ['three', false],
+      ['four', false],
+      ['five', true],
+      ['six', false],
+      ['seven', false],
+    ]);
+  });
+
   test('a dialog answer leaves a draft that a person has open', async () => {
     const session = await open();
     await session.write('hello', undefined, 'local');

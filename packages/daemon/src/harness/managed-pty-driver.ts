@@ -84,7 +84,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   private reported = false;
   /** The program reported the current turn's message. A command that starts no turn never is. */
   private confirmed = false;
-  /** The current claim's Enter sent a command (`isCommand`). */
+  /** The current claim's Enter sent a command (`isCommand`) and nothing else. */
   private command = false;
   /** Enters that Remi pressed and the program has not reported. */
   private unreported = 0;
@@ -103,7 +103,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
     this.removers = [
-      pty.onMessageEnter((text) => this.messageEntered(text)),
+      pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
       pty.onAgentState(({ state }) => {
         this.reported = true;
@@ -331,10 +331,13 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   }
 
   /** Remi pressed Enter for a message, through this driver or on a path that does not know it. */
-  private messageEntered(text: string): void {
+  private messageEntered(text: string, alone: boolean): void {
+    // An older path writes whatever is in the box. A draft with a command after it is a message, and
+    // so may be one while it is not known whether a message is back. The claim ends that check.
+    const command = alone && this.putBackCheck === null && this.options.isCommand?.(text) === true;
     this.unreported += 1;
     if (this.state === 'idle' || this.state === 'interrupted') this.claim();
-    if (this.state === 'claimed') this.command = this.options.isCommand?.(text) === true;
+    if (this.state === 'claimed') this.command = command;
   }
 
   private awaitReport(text: string): Confirmation {

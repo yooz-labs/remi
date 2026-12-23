@@ -310,6 +310,31 @@ describe('claude: its own cases', () => {
       await it.type('\x1b');
       expect(it.pty.input.state).toBe('draft');
     });
+
+    test('a command that an older client appended to a draft is a message', async () => {
+      await it.type('mine');
+      await it.legacy('/model');
+      await it.type('\x1b');
+      await until(() => it.driver.turn?.() === 'interrupted', 'two seconds of silence', 3_000);
+      expect(await it.send('next')).toEqual(refused('tui_busy'));
+      expect(await written(it)).toEqual(['mine/model\r\x1b']);
+      await it.type('\x15');
+      expect(it.driver.readiness()).toBe('ready');
+    });
+
+    test('a command typed while a message may be back in the box is a message', async () => {
+      fs.writeFileSync(transcript(), '');
+      await it.took('from the terminal');
+      await it.print(report('working'));
+      await it.type('\x1b');
+      await it.print(report('idle'));
+      expect(it.driver.readiness()).toBe('tui_busy'); // Not known yet, and no draft so far.
+      expect(it.pty.input.state).toBe('clean');
+      await it.legacy('/model');
+      await it.type('\x1b');
+      expect(it.pty.input.state).toBe('draft');
+      expect(await it.send('next')).toEqual(refused('tui_busy'));
+    });
   });
 
   test('a picker that a command opened is released by an Escape, not taken for a draft', async () => {
