@@ -127,10 +127,10 @@ because a hook nobody needed a decision from is still gating the action
 (#203). This is why `HOOK_EVENT_NAMES` (31, type-complete as of this PR) and
 `REMI_REGISTERED_HOOK_EVENTS` (11 when this document landed; 14 after #889
 added `PermissionDenied`, `Elicitation`, `ElicitationResult`; 15 after #893
-added `UserPromptSubmit`; **14 again since #930 unregistered `SessionStart`**
-— Claude Code hard-discards `http`-type hooks for it before dispatch, so
-remi's registration never gated anything and never even reached the wire;
-see "Corpus status" below) are and must stay two different lists.
+added `UserPromptSubmit`; 14 again after #930 unregistered `SessionStart`,
+whose `http` hooks Claude Code discards; 15 with `PostCompact` (#1751); and
+**16 since U1a registered `SessionStart` again, as a `command` hook**; see
+"Corpus status" below) are and must stay two different lists.
 
 ### Axis 2: semantic power — varies from zero to full override, per event
 
@@ -211,7 +211,7 @@ above for what it does).
 | `InstructionsLoaded` | — | `file_path, memory_type, load_reason, globs?, trigger_file_path?, parent_file_path?` | — | [B] was typed `source: string`, which **does not exist** in the binary at all |
 | `MessageDisplay` | — | `turn_id, message_id, index, final?, delta?` | Y (`displayContent`, can replace on-screen text) | [B] new type this PR |
 | `Notification` | Y | `message, title?, notification_type` (8-value enum, widened this PR — see below) | Y (context only) | [B][D] |
-| `SessionStart` | **N (#930)** | `source?, model?, agent_type?, session_title?` | Y | [B][D] `model` was wrongly required; docs explicitly say "not guaranteed to be present." `agent_type`/`session_title` were untyped. **[B] http-discarded**: Claude Code hard-discards `http`-type hook registrations for `SessionStart`/`Setup` before dispatch — confirmed by binary extraction against 2.1.220, independently corroborated by 5,000+ captured events with zero `SessionStart` records. remi registered it from #886 onward but unregistered it in #930 once this was confirmed; see "Corpus status" below for the full writeup |
+| `SessionStart` | **Y (U1a), as a `command` hook** | `source?, model?, agent_type?, session_title?` | Y | [B][D] `model` was wrongly required; docs explicitly say "not guaranteed to be present." `agent_type`/`session_title` were untyped. **[B] http-discarded**: Claude Code hard-discards `http`-type hook registrations for `SessionStart`/`Setup` before dispatch — confirmed by binary extraction against 2.1.220, independently corroborated by 5,000+ captured events with zero `SessionStart` records. remi registered it over `http` from #886, unregistered it in #930 once this was confirmed, and registers a `command` hook for it since U1a; see "Corpus status" below for the full writeup |
 | `Setup` | — | `trigger` | Y (context only) | [B] new type this PR |
 | `SubagentStart` | Y | `agent_type` | Y (context only) | [B] matches pre-existing type |
 | `SessionEnd` | Y | `reason` | — | [B] matches pre-existing type |
@@ -392,7 +392,7 @@ is not evidence about that event. Fixtures for `UserPromptSubmit` (#893),
 `MessageDisplay` (#892) and the task/teammate events cannot exist until their
 registrations land — the drift test grows WITH the epic; it does not precede it.
 
-`SessionStart` was a special case worth recording even after the fix: it was
+`SessionStart` is a special case: until #930 it was
 registered from #886 onward and had zero captures across 5,000+ real events,
 because Claude Code **hard-discards `http`-type registrations for
 `SessionStart`/`Setup`** before dispatch (#930, verified against 2.1.220 by
@@ -412,10 +412,24 @@ rare path). Session identity never depended on it — the pre-assigned
 `feedSyntheticRotation` no-hooks mirror (#452/#453) were already the
 designed signal — so `SessionStart` simply dropped out of
 `REMI_REGISTERED_HOOK_EVENTS` and, with it, out of `contract-spec.ts`'s
-`EVENT_SPECS`/`EVENTS_WITHOUT_FIXTURES`: its absence from the corpus needs no
-special case anymore, the same as any other never-registered event. It
-remains in `HOOK_EVENT_NAMES` (Claude Code still defines the event; remi
-just declines to pay for a registration it discards).
+`EVENT_SPECS`/`EVENTS_WITHOUT_FIXTURES`.
+
+**U1a reversed that decision, and `SessionStart` is registered again as a
+`command` hook.** What #930 rejected was a cost without a need: an earlier
+signal on a rare path that had another one. Since then a need appeared that
+nothing else covers. To type a message safely, remi must know that Claude is
+past its folder-trust dialog. That dialog also turns bracketed paste on, and an
+Enter there answers it, while `SessionStart` runs only after trust. Claude Code 2.1.357 ran the `command` hook on every observed start and an
+`http` hook next to it never (`docs/unified-composer-characterization.md`, E5).
+
+- `HookConfigManager` writes one `command` entry with a timeout of one second. It runs `<remi home>/hooks/claude-session-start-bridge-v1.mjs`, which posts its input to the hook server and adds `remi_port`, the `REMI_PORT` of the Claude that ran it.
+- It fails open: the script ends within 700 ms, always exits 0, and prints nothing, because Claude adds what a `SessionStart` hook prints to the conversation.
+- Remi recognizes its own entry by the script's name and the hook server's URL. Install, uninstall and the purge of dead daemons' entries touch only that entry, also inside a matcher that a person shares with it.
+- It only reports. The binder does not read it, and session identity still rests on the pre-assigned `--session-id`. The listener passes `source` on; `clear` and `compact` arrive in a running Claude, so they are not a new start. Today the daemon logs it, and nothing else uses it.
+- **Known conflict:** the launch check of a delegated Claude worker (`session/delegation-posture.ts`) allows only `http` hooks as Remi's own, so with this entry it refuses to start such a worker.
+
+It has no corpus fixture yet (`EVENTS_WITHOUT_FIXTURES`), because the corpus was
+captured before.
 
 `PermissionDenied` / `Elicitation` / `ElicitationResult` (registered in #926)
 have no captures yet because each needs a precondition that has not occurred.
