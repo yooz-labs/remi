@@ -297,6 +297,58 @@ describe('WrapperInputArbitrator', () => {
     expect(input.state).toBe('clean');
   });
 
+  describe('a key split right after ESC [', () => {
+    /** The rest of the sequence in one read, and byte by byte. */
+    const rests = (rest: string) => [[rest], [...rest]];
+
+    test('a kitty Enter is still an Enter, which the submit signal confirms', () => {
+      for (const enter of ['13u', '13;1u', '13;1:1u', '57414u']) {
+        for (const rest of rests(enter)) {
+          const input = typed('draft\x1b[', ...rest);
+          expect([rest, input.state]).toEqual([rest, 'draft']);
+          expect(input.generation).toBe('draft\x1b['.length + enter.length);
+          input.noteHarnessSubmit();
+          expect([rest, input.state]).toEqual([rest, 'clean']);
+        }
+      }
+      // What is typed after it is the next message.
+      const next = typed('draft\x1b[', '13u', 'x');
+      next.noteHarnessSubmit();
+      expect(next.state).toBe('draft');
+      // Shift-Enter is a new line, not an Enter.
+      const shift = typed('draft\x1b[', '13;2u');
+      shift.noteHarnessSubmit();
+      expect(shift.state).toBe('draft');
+    });
+
+    test('Ctrl-U and Ctrl-C still clear the draft', () => {
+      for (const clear of ['117;5u', '117:85;5u', '117;133u', '99;5u', '27;5;117~']) {
+        for (const rest of rests(clear)) {
+          expect([rest, typed('draft\x1b[', ...rest).state]).toEqual([rest, 'clean']);
+        }
+      }
+      expect(typed('draft\x1b[', '117;5:3u').state).toBe('draft');
+    });
+
+    test('a key that types nothing is no draft', () => {
+      for (const key of ['27u', '13u', '13;1:3u', '57441;2u', '1;5D', '3;5~']) {
+        for (const rest of rests(key)) {
+          expect([rest, typed('\x1b[', ...rest).state]).toEqual([rest, 'clean']);
+        }
+      }
+      expect(typed('a\x1b[', '127u').state).toBe('clean');
+    });
+
+    test('what may be Alt-[ and typed text stays a draft', () => {
+      for (const text of ['5u', '50u', '5D', '1;2;3]', '10;k']) {
+        for (const rest of rests(text)) {
+          const input = typed('\x1b[', ...rest, BACKSPACE);
+          expect([rest, input.state]).toEqual([rest, 'draft']);
+        }
+      }
+    });
+  });
+
   test('a reply that never ends counts as a draft', () => {
     expect(typed('\x1b]52;c;', 'A'.repeat(65 * 1024)).state).toBe('draft');
   });

@@ -11,7 +11,7 @@
  *
  * Such a reply can arrive in two reads, and its first two bytes are also what Alt and a key send.
  * When a write ends there, the decision waits for the next one. What follows counts as a draft until
- * it has proved to be a complete reply.
+ * it has proved to be a complete reply, or a key that cannot be typed text.
  */
 
 export type TerminalInputOrigin = 'local' | 'attach';
@@ -318,10 +318,11 @@ export class WrapperInputArbitrator {
     }
     const isReply = isTerminalReply(parameters, character);
     const isPaste = character === '~' && parameters === '200';
-    // Alt-[ and typed text can look like a key, so an undecided sequence is only a reply or a paste.
-    const undecided = parser.introducer !== null;
-    this.endSequence(parser, isReply || isPaste);
-    if (isReply || (undecided && !isPaste)) return;
+    // Alt-[ and typed text can look like a key, so an undecided sequence must be an unmistakable one.
+    const isTyped =
+      parser.introducer !== null && !isReply && !isPaste && !isCertainKey(parameters, character);
+    this.endSequence(parser, !isTyped);
+    if (isReply || isTyped) return;
     this.human(`${ESC}[${parameters}${character}`);
     if (isPaste) {
       parser.state = 'paste';
@@ -366,8 +367,7 @@ export class WrapperInputArbitrator {
       this.key(String.fromCharCode(code - 96));
       return;
     }
-    const functional = code >= FUNCTIONAL_KEYS_START && code <= FUNCTIONAL_KEYS_END;
-    if ((modifiers & ~SHIFT) === 0 && isPrintable(code) && !functional) {
+    if ((modifiers & ~SHIFT) === 0 && isPrintable(code) && !isFunctionalKey(code)) {
       this.key(String.fromCodePoint(code));
       return;
     }
@@ -452,6 +452,21 @@ function associatedText(field: string): string[] {
     .map(Number)
     .filter(isPrintable)
     .map((code) => String.fromCodePoint(code));
+}
+
+/**
+ * Whether a control sequence that was split after `ESC [` is a key for certain. A person can also
+ * press Alt-[ and type `5u`, so a key needs a modifier field, or a code that types no character.
+ */
+function isCertainKey(parameters: string, final: string): boolean {
+  if (/^\d[\d:]*;[\d:;]*$/.test(parameters)) return /^[A-HPQSu~]$/.test(final);
+  if (final !== 'u' || !/^\d+$/.test(parameters)) return false;
+  const code = Number(parameters);
+  return [9, 13, 27, 127].includes(code) || isFunctionalKey(code);
+}
+
+function isFunctionalKey(code: number): boolean {
+  return code >= FUNCTIONAL_KEYS_START && code <= FUNCTIONAL_KEYS_END;
 }
 
 function isTerminalReply(parameters: string, final: string): boolean {
