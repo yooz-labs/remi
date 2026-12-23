@@ -1,0 +1,378 @@
+/**
+ * Says whether the agent's message box may hold text that nobody has sent yet.
+ *
+ * It reads the raw bytes a person types, at the local terminal or through an attached one, and
+ * keeps no text: only that there is a draft, and how many characters were typed while the draft is
+ * nothing but simple typing. When it is unsure it says `draft`, and no timeout ever clears one.
+ *
+ * A terminal also answers the agent's queries on the same input. Focus changes, cursor reports,
+ * device attributes, mode reports, mouse events and operating system command (OSC) or device
+ * control string (DCS) replies are not typing, so they change nothing here.
+ */
+
+export type TerminalInputOrigin = 'local' | 'attach';
+export type DraftState = 'clean' | 'draft';
+export type BareEscapeListener = (origin: TerminalInputOrigin) => void;
+
+const ESC = '\x1b';
+const PASTE_END = '\x1b[201~';
+const MAX_SEQUENCE = 256;
+/** A reply this long has lost its end. What follows may be typing, so it counts as a draft. */
+const MAX_STRING = 64 * 1024;
+
+/** One Backspace deletes one of these. An emoji or a combining mark may differ, so it is left out. */
+const SIMPLE_CHARACTER = /^[\x20-\x7e]$|^\p{L}$|^\p{N}$/u;
+
+/** Kitty keyboard protocol modifiers, without Caps Lock (64) and Num Lock (128). */
+const LOCK_MODIFIERS = 64 | 128;
+const SHIFT = 1;
+const CTRL = 4;
+/** The protocol's private range: keypad, media and modifier keys. */
+const FUNCTIONAL_KEYS = 57344;
+
+type ParserState =
+  | 'ground'
+  | 'escape'
+  | 'csi'
+  | 'ss3'
+  | 'string'
+  | 'string-escape'
+  | 'paste'
+  | 'mouse';
+
+/** One per origin: a sequence split across two writes of one terminal is never mixed with another. */
+interface InputParser {
+  state: ParserState;
+  sequence: string;
+  count: number;
+  readonly decoder: TextDecoder;
+}
+
+interface Box {
+  draft: boolean;
+  /** Only simple characters were typed, so as many Backspaces empty the box. */
+  simple: boolean;
+  characters: number;
+}
+
+const emptyBox = (): Box => ({ draft: false, simple: true, characters: 0 });
+
+const newParser = (): InputParser => ({
+  state: 'ground',
+  sequence: '',
+  count: 0,
+  decoder: new TextDecoder('utf-8', { fatal: false }),
+});
+
+export class WrapperInputArbitrator {
+  /** What was typed since the last Enter. */
+  private current = emptyBox();
+  /** A draft was there at an Enter that no submit signal has confirmed yet. */
+  private entered = false;
+  /** An Enter was written since the last submit signal, so later typing is not part of it. */
+  private enterSeen = false;
+  private humanBytes = 0;
+  private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
+    local: newParser(),
+    attach: newParser(),
+  };
+  private readonly escapeListeners = new Set<BareEscapeListener>();
+
+  get state(): DraftState {
+    return this.current.draft || this.entered ? 'draft' : 'clean';
+  }
+
+  /** Increases with every byte a person typed. Terminal replies do not count. */
+  get generation(): number {
+    return this.humanBytes;
+  }
+
+  /**
+   * Report every write that is exactly one Escape key press, as `ESC` or in its kitty form
+   * (`CSI 27 u`). An arrow key and any other longer sequence is not one. Returns the remover.
+   */
+  onBareEscape(listener: BareEscapeListener): () => void {
+    this.escapeListeners.add(listener);
+    return () => {
+      this.escapeListeners.delete(listener);
+    };
+  }
+
+  /** One raw write that reached the terminal. */
+  observeWrite(data: string | Uint8Array, origin: TerminalInputOrigin): void {
+    const parser = this.parsers[origin];
+    const text = typeof data === 'string' ? data : parser.decoder.decode(data, { stream: true });
+    if (text === '') return;
+    const between = parser.state === 'ground' || parser.state === 'escape';
+    const bareEscape = between && (text === ESC || isKittyEscape(text));
+
+    // An earlier write ended in an Escape. Unless this one continues a sequence, that was the key.
+    if (parser.state === 'escape' && !/^[[O\]P_^X]/.test(text)) parser.state = 'ground';
+
+    if (text === ESC && between) {
+      this.human(text);
+      parser.state = 'ground';
+    } else if (between && text.length === 2 && text.startsWith(ESC) && text[1] !== ESC) {
+      // Alt and a key, written alone. Reading on would take what is typed next for a reply.
+      this.human(text);
+      parser.state = 'ground';
+      this.altKey(text.slice(1));
+    } else {
+      for (const character of text) this.step(parser, character);
+    }
+
+    if (!bareEscape) return;
+    for (const listener of [...this.escapeListeners]) listener(origin);
+  }
+
+  /** Remi itself wrote an Enter. Whatever a person types after it belongs to the next message. */
+  noteEnter(): void {
+    this.enter();
+  }
+
+  /** The harness reported that it took a message, so the text before the last Enter is gone. */
+  noteHarnessSubmit(): void {
+    this.entered = false;
+    if (!this.enterSeen) this.current = emptyBox();
+    this.enterSeen = false;
+  }
+
+  /** Text that nobody typed here is waiting in the box. */
+  markDraft(): void {
+    this.current.draft = true;
+    this.current.simple = false;
+  }
+
+  private step(parser: InputParser, character: string): void {
+    switch (parser.state) {
+      case 'ground':
+        if (character === ESC) {
+          parser.state = 'escape';
+          return;
+        }
+        this.human(character);
+        this.key(character);
+        return;
+      case 'escape':
+        this.escapeSequence(parser, character);
+        return;
+      case 'csi':
+        this.controlSequence(parser, character);
+        return;
+      case 'ss3':
+        parser.state = 'ground';
+        this.human(`${ESC}O${character}`);
+        if (character === 'M') this.enter();
+        else if (/^[j-y]$/.test(character)) this.markDraft();
+        else this.editingKey();
+        return;
+      case 'string':
+        if (character === '\x07' || character === '\x18' || character === '\x1a') {
+          parser.state = 'ground';
+        } else if (character === ESC) {
+          parser.state = 'string-escape';
+        } else {
+          parser.count += 1;
+          if (parser.count > MAX_STRING) {
+            parser.state = 'ground';
+            this.markDraft();
+          }
+        }
+        return;
+      case 'string-escape':
+        if (character === '\\') {
+          parser.state = 'ground';
+          return;
+        }
+        parser.state = 'escape';
+        this.step(parser, character);
+        return;
+      case 'paste':
+        this.human(character);
+        parser.sequence = (parser.sequence + character).slice(-PASTE_END.length);
+        if (parser.sequence === PASTE_END) parser.state = 'ground';
+        return;
+      case 'mouse':
+        parser.count -= 1;
+        if (parser.count === 0) parser.state = 'ground';
+        return;
+    }
+  }
+
+  private escapeSequence(parser: InputParser, character: string): void {
+    switch (character) {
+      case ESC:
+        this.human(ESC);
+        return;
+      case '[':
+        parser.state = 'csi';
+        parser.sequence = '';
+        return;
+      case 'O':
+        parser.state = 'ss3';
+        return;
+      case ']':
+      case 'P':
+      case '_':
+      case '^':
+      case 'X':
+        parser.state = 'string';
+        parser.count = 0;
+        return;
+      default:
+        parser.state = 'ground';
+        this.human(ESC + character);
+        this.altKey(character);
+    }
+  }
+
+  private controlSequence(parser: InputParser, character: string): void {
+    if (character >= ' ' && character <= '?') {
+      parser.sequence += character;
+      if (parser.sequence.length > MAX_SEQUENCE) {
+        parser.state = 'ground';
+        this.editingKey();
+      }
+      return;
+    }
+    parser.state = 'ground';
+    if (character < '@' || character > '~') {
+      // Not a control sequence after all.
+      this.step(parser, character);
+      return;
+    }
+    const parameters = parser.sequence;
+    if (character === 'M' && parameters === '') {
+      // The oldest mouse report: three more characters.
+      parser.state = 'mouse';
+      parser.count = 3;
+      return;
+    }
+    if (isTerminalReply(parameters, character)) return;
+    this.human(`${ESC}[${parameters}${character}`);
+    if (character === '~' && parameters === '200') {
+      parser.state = 'paste';
+      parser.sequence = '';
+      this.markDraft();
+      return;
+    }
+    if (character === 'u') {
+      const [key = '', modifiers = ''] = parameters.split(';');
+      const [modifier = '', event = ''] = modifiers.split(':');
+      if (event === '3') return; // A key release.
+      this.codedKey(Number(key.split(':')[0]), Number(modifier || '1'));
+      return;
+    }
+    // xterm's form of the same: CSI 27 ; modifiers ; key ~
+    const xterm = character === '~' ? /^27;(\d+);(\d+)$/.exec(parameters) : null;
+    if (xterm) this.codedKey(Number(xterm[2]), Number(xterm[1]));
+    else this.editingKey();
+  }
+
+  /** A key sent as its code point and modifiers (kitty keyboard protocol). */
+  private codedKey(code: number, encodedModifiers: number): void {
+    const modifiers = (encodedModifiers - 1) & ~LOCK_MODIFIERS;
+    if (code === 27 && modifiers === 0) return;
+    if (code === 13 || code === 57414 /* keypad Enter */) {
+      if (modifiers === 0) this.enter();
+      else this.markDraft(); // A new line in the box.
+      return;
+    }
+    if (code === 9 && modifiers === 0) {
+      this.markDraft();
+      return;
+    }
+    if (code === 127 && (modifiers & ~SHIFT) === 0) {
+      this.backspace();
+      return;
+    }
+    if (modifiers === CTRL && code >= 97 && code <= 122) {
+      this.key(String.fromCharCode(code - 96));
+      return;
+    }
+    if ((modifiers & ~SHIFT) === 0 && code >= 32 && code < FUNCTIONAL_KEYS && code !== 127) {
+      this.key(String.fromCodePoint(code));
+      return;
+    }
+    if (code >= 57399 && code <= 57416)
+      this.markDraft(); // Keypad digits and signs.
+    else this.editingKey();
+  }
+
+  private key(character: string): void {
+    switch (character) {
+      case '\r':
+        this.enter();
+        return;
+      case '\n':
+      case '\t':
+        this.markDraft();
+        return;
+      case '\x7f':
+        this.backspace();
+        return;
+      case '\x03': // Ctrl-C
+      case '\x15': // Ctrl-U
+        this.current = emptyBox();
+        this.entered = false;
+        this.enterSeen = false;
+        return;
+      case '\x16': // Ctrl-V pastes, also an image
+      case '\x19': // Ctrl-Y puts deleted text back
+        this.markDraft();
+        return;
+    }
+    if (character < ' ' || (character >= '\x80' && character <= '\x9f')) {
+      this.editingKey();
+      return;
+    }
+    this.current.draft = true;
+    this.current.characters += 1;
+    if (!SIMPLE_CHARACTER.test(character)) this.current.simple = false;
+  }
+
+  private altKey(character: string): void {
+    if (character === '\r' || character === '\n') this.markDraft();
+    else this.editingKey();
+  }
+
+  /** Moves the cursor or changes the draft in a way that is not counted. Alone, it is no draft. */
+  private editingKey(): void {
+    if (this.current.draft) this.current.simple = false;
+  }
+
+  private backspace(): void {
+    if (!this.current.draft || !this.current.simple) return;
+    this.current.characters -= 1;
+    if (this.current.characters === 0) this.current = emptyBox();
+  }
+
+  /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
+  private enter(): void {
+    if (this.current.draft) {
+      this.entered = true;
+      this.current = emptyBox();
+    }
+    this.enterSeen = true;
+  }
+
+  private human(raw: string): void {
+    this.humanBytes += Buffer.byteLength(raw);
+  }
+}
+
+/** `CSI 27 u`, with or without a plain press event, whatever Caps Lock and Num Lock say. */
+function isKittyEscape(text: string): boolean {
+  const match = /^\x1b\[27(?:;(\d+)(?::1)?)?u$/.exec(text);
+  return match !== null && ((Number(match[1] ?? '1') - 1) & ~LOCK_MODIFIERS) === 0;
+}
+
+function isTerminalReply(parameters: string, final: string): boolean {
+  // `CSI ?`, `CSI >`, `CSI =` and `CSI <` introduce replies and mouse reports, never a key.
+  if (/^[<=>?]/.test(parameters)) return true;
+  // Focus in and out; the same letters with parameters are not sent as keys here.
+  if (final === 'I' || final === 'O') return true;
+  // Cursor position, device attributes, status, mode, window and terminal parameter reports, and
+  // a mouse report in the urxvt form.
+  return 'RcnytxMm'.includes(final);
+}
