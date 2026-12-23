@@ -1,10 +1,10 @@
 /**
  * v0.9.7 and this build together (ADR 0053): older clients read the same bytes, and a client takes the
  * new contract only where both ends speak it. The v0.9.7 side is its own source, from its release
- * commit, so this needs a clone that has it.
+ * commit. A shallow clone, as in CI, lacks that commit and fetches it from `origin`.
  */
 import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -50,6 +50,11 @@ let legacy = '';
 
 beforeAll(() => {
   legacy = mkdtempSync(join(tmpdir(), 'remi-097-'));
+  if (spawnSync('git', ['cat-file', '-e', `${RELEASE}^{commit}`], { cwd: ROOT }).status !== 0)
+    execFileSync('git', ['fetch', '--quiet', '--no-tags', '--depth=1', 'origin', RELEASE], {
+      cwd: ROOT,
+      timeout: 45_000,
+    });
   const archive = execFileSync(
     'git',
     ['archive', RELEASE, 'package.json', 'packages/daemon', 'packages/shared'],
