@@ -236,7 +236,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
 
   const publishStatus = (): void => {
     if (disposed) return;
-    const next = promptStatusOverride ?? (decisions.hasOpenHookPrompt() ? 'waiting' : baseStatus);
+    const next = promptStatusOverride ?? (decisions.hasWaitingPrompt() ? 'waiting' : baseStatus);
     if (next === reportedStatus) return;
     reportedStatus = next;
     try {
@@ -368,12 +368,15 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     decisions,
     onAnyHook: noteHookObserved,
     onSessionStart: () => {
-      if (!decisions.hasOpenHookPrompt()) {
+      if (!decisions.hasWaitingPrompt()) {
         baseStatus = 'idle';
       }
       publishStatus();
     },
-    onPreInvocation: () => {
+    onPreInvocation: (payload) => {
+      // agy fires this before every model call. Only the first one of a turn (number 0, seen on
+      // 1.6.3) means that it took a message; a later one says nothing about a new draft.
+      if (payload.invocationNum === 0 || turnStartedAtMs === null) pty.input.noteHarnessSubmit();
       if (turnStartedAtMs === null) {
         turnStartedAtMs = Date.now();
       }
@@ -508,6 +511,13 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       },
     },
   );
+
+  // agy fires no hook when Escape ends a turn; these two are what remains
+  // (`docs/unified-composer-characterization.md`, E7).
+  pty.input.onBareEscape(() => decisions.endObserved());
+  pty.onAgentState((report) => {
+    if (report.state === 'idle') decisions.endObserved();
+  });
 
   const dispose = (): void => {
     if (disposed) return;

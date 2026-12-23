@@ -1954,6 +1954,9 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
             {
               permissionRequestTimeout: permissionHoldPolicy(false, remiConfig.prompts)
                 .permissionRequestTimeoutSec,
+              // A delegated worker keeps `http` hooks only: its launch check
+              // (`delegation-posture.ts`) refuses every `command` hook, and stays that strict.
+              sessionStart: delegatedLaunch?.role !== 'child',
             },
           );
           await deps.hooks.hookConfigManager.install();

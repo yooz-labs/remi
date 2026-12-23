@@ -7,7 +7,8 @@
  *   `0600` `<REMI_DIR>/hooks/agy-bridge-<sessionId>.json` (never in `childEnv`).
  * - Always manages `<cwd>/.agents/hooks.json` directly (`--settings` rejects hooks in `agy`)
  *   under an atomic lock, with explicit timeouts, exact `PreToolUse` matchers
- *   (`run_command|write_file|edit_file` held; `ask_question` immediate `allow` + `terminalOnly`),
+ *   (`run_command|write_file|edit_file` always, held or observed; `ask_question` immediate `allow`
+ *   + `terminalOnly`),
  *   dead-PID cleanup, and clean file/directory removal on `dispose()` / `uninstallSync()`.
  * - Deduplicates `PreToolUse` / `PostToolUse` by a composite key (normalized `conversationId`,
  *   subagent-vs-main role, tool name, and `toolCall.id`) and `Stop` per turn+execution
@@ -33,7 +34,13 @@ import {
 export const HELD_PRE_TOOL_MATCHER = 'run_command|write_file|edit_file';
 const ASK_QUESTION_MATCHER = 'ask_question';
 const POST_TOOL_MATCHER = 'run_command|write_file|edit_file|ask_question';
-const HELD_PRE_TOOL_NAMES: ReadonlySet<string> = new Set(HELD_PRE_TOOL_MATCHER.split('|'));
+/**
+ * The tools Remi installs a side-effect matcher for in every session, held or not. Never add one:
+ * agy treats `ask` as neutral only for these. For `ask_question` it added a prompt, or left a
+ * question waiting that was never drawn (`docs/unified-composer-characterization.md`, E3).
+ */
+const SIDE_EFFECT_TOOLS: readonly string[] = HELD_PRE_TOOL_MATCHER.split('|');
+const HELD_PRE_TOOL_NAMES: ReadonlySet<string> = new Set(SIDE_EFFECT_TOOLS);
 
 export type AgyPermissionCardsSetting = 'auto' | 'always' | 'never';
 
@@ -51,11 +58,10 @@ export interface ResolvedAgyHeldMatcher {
 }
 
 /**
- * Resolve which `PreToolUse` side-effect tools Remi installs a held matcher for (#1881).
+ * Resolve which `PreToolUse` side-effect tools Remi holds for the phone (#1881).
  *
- * Omitting the held matcher lets `agy` run its native permission policy untouched instead of
- * spamming phone cards in auto / skip-permissions mode, while `ask_question` and lifecycle
- * hooks remain installed.
+ * A tool that is not held is observed: the hook answers `ask` at once, which leaves `agy`'s native
+ * permission policy untouched instead of spamming phone cards in auto / skip-permissions mode.
  */
 export function resolveAgyHeldMatcher(input: ResolveAgyHeldMatcherInput): ResolvedAgyHeldMatcher {
   if (input.permissionCards === 'never') {
@@ -178,8 +184,8 @@ export interface AgyHooksBridgeDeps {
   /** Per-session `REMI_AGY_INSTANCE_ID` written to the bridge file for shared-workspace isolation (#1881). */
   readonly instanceId?: string;
   /**
-   * Side-effect `PreToolUse` matcher installed in `.agents/hooks.json` (#1881).
-   * `undefined` defaults to `HELD_PRE_TOOL_MATCHER`; `null` omits the held matcher.
+   * The side-effect tools to hold for the phone (#1881). `undefined` defaults to
+   * `HELD_PRE_TOOL_MATCHER`; `null` holds none. The others are observed.
    */
   readonly heldPreToolMatcher?: string | null;
   readonly resumeConversationId?: string | null;
@@ -409,11 +415,12 @@ export class AgyHooksBridge {
           throw new AgyUnscopedBridgeConflictError(unscopedKeys);
         }
 
-        const cmd = (event: string): string =>
+        const cmd = (event: string, observe = false): string =>
           buildAgyHookCommand({
             scriptPath,
             bridgeFilePath: this.bridgeFilePath,
             event,
+            observe,
             ...(this.deps.runtime !== undefined ? { runtime: this.deps.runtime } : {}),
           });
 
@@ -423,6 +430,13 @@ export class AgyHooksBridge {
           preToolUseGroups.push({
             matcher: this.heldPreToolMatcher,
             hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: heldTimeout }],
+          });
+        }
+        const observedTools = SIDE_EFFECT_TOOLS.filter((tool) => !this.heldPreToolNames.has(tool));
+        if (observedTools.length > 0) {
+          preToolUseGroups.push({
+            matcher: observedTools.join('|'),
+            hooks: [{ type: 'command', command: cmd('PreToolUse', true), timeout: 5 }],
           });
         }
         preToolUseGroups.push({
@@ -743,6 +757,7 @@ export class AgyHooksBridge {
 
     if (event === 'PreInvocation') {
       this.turnSeq += 1;
+      this.deps.decisions.endObserved();
       this.safeNotify(() => this.deps.onPreInvocation(payload));
       writeJson(res, 200, {});
       return;
@@ -860,7 +875,17 @@ export class AgyHooksBridge {
     }
 
     if (!this.heldPreToolNames.has(toolName)) {
-      return { decision: 'ask' };
+      if (!HELD_PRE_TOOL_NAMES.has(toolName)) return { decision: 'ask' };
+      const decision = this.deps.decisions.observePreToolUse({
+        toolCallId: toolCallId ?? '',
+        toolName,
+        args,
+      });
+      // A second delivery of the same call must not reopen it after its `PostToolUse`.
+      if (cacheKey !== null) {
+        rememberMapBounded(this.completedPreToolUse, cacheKey, decision, DEDUP_MEMORY_MAX);
+      }
+      return decision;
     }
 
     let abortHold: (() => void) | undefined;

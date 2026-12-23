@@ -1313,7 +1313,11 @@ export function createInputHandlers(deps: InputHandlerDeps) {
 
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
-      const submitted = applyAnswerCommit(() => terminal.submitInput(ptyInput), commit);
+      // It answers a prompt on the screen, which the harness never reports as a message (U1a).
+      const submitted = applyAnswerCommit(
+        () => terminal.submitInput(ptyInput, undefined, 'dialog'),
+        commit,
+      );
       if (submitted.kind === 'refused') {
         preserveQuestion = true;
         return 'stale';
@@ -1613,7 +1617,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         try {
           // A delegated worker's latch is set before the keystroke can reach it (M1).
           humanInput?.noteRaw(session.sessionId);
-          await session.terminal.write(content);
+          await session.terminal.write(content, undefined, 'attach');
         } catch (err) {
           log(`[PTY] raw write failed: ${errorToString(err)}`);
           // Tell the sender (#1140 review). It used to be a log line only, so

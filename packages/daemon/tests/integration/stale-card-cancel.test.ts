@@ -93,8 +93,26 @@ async function pipeline(submitDelay?: () => Promise<void>) {
     await until(() => output.includes('__boundary__'));
     return output;
   };
-  return { registry, sid, tracker, pty, question, cancel, drain, resolutions, frames };
+  const answer = (value: string) => handlers.onAnswer(cid, sid, question.id, value);
+  return { registry, sid, tracker, pty, question, answer, cancel, drain, resolutions, frames };
 }
+
+test('a typed dialog answer does not take the submit signal of the next message', async () => {
+  const p = await pipeline();
+  const option = p.question.options[0];
+  if (!option) throw new Error('Captured Claude dialog has no option');
+  await p.answer(option.value);
+  expect(p.resolutions).toEqual([p.question.id]);
+  expect(p.pty.input.state).toBe('clean');
+
+  // Then a person sends a message at the terminal, and Claude reports that one only.
+  await p.pty.write('hello', undefined, 'local');
+  await p.pty.write('\r', undefined, 'local');
+  expect(p.pty.input.state).toBe('draft');
+  p.pty.input.noteHarnessSubmit();
+  expect(p.pty.input.state).toBe('clean');
+  expect(await p.drain()).toBe(`${option.value}\rhello\r__boundary__`);
+});
 
 test('a still-visible captured Claude prompt takes one Cancel Esc', async () => {
   const p = await pipeline();

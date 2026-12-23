@@ -150,6 +150,9 @@ export interface SessionStartHookInput extends HookCommonInput {
    *  session_id through flows that emit other source values (or omit the
    *  field entirely), and restart detection downstream is source-agnostic. */
   source?: string;
+  /** Not Claude Code's: the `REMI_PORT` the hook's process inherited from the
+   *  Claude that ran it, added by Remi's bridge script (`session-start-bridge.ts`). */
+  remi_port?: string;
   /** code.claude.com/docs/en/hooks: "Only SessionStart hooks can receive a
    *  model field, and it is not guaranteed to be present" — was typed
    *  required here; corrected to optional (#886). */
@@ -702,8 +705,8 @@ export type HookEventName = (typeof HOOK_EVENT_NAMES)[number];
  * heavier (a model call, a file read, a network hop) must move off the
  * listener before its event is added to this list.
  *
- * #930 REMOVES one: `SessionStart` was part of "the original 6" (see the
- * Q4 comment above) but is deliberately NOT registered as of this issue.
+ * #930 removed one, `SessionStart`, and U1a brought it back in another form
+ * (last paragraph). It was part of "the original 6" (see the Q4 comment above).
  * Binary extraction against the installed Claude Code 2.1.220 found exactly
  * one `hook.type==="http"` filter site, gated on
  * `r==="SessionStart"||r==="Setup"`, sitting in the generic matched-hooks
@@ -720,13 +723,18 @@ export type HookEventName = (typeof HOOK_EVENT_NAMES)[number];
  * at spawn, ADR 0001), and the one live behavior riding the dead listener
  * (the restart pre-empt, `TranscriptBinder.preemptOnSessionStart`) already
  * has a designed no-hooks mirror in `feedSyntheticRotation` (#452/#453) that
- * remains the sole caller going forward. `SessionStart` stays in
- * `HOOK_EVENT_NAMES` above (Claude Code still defines the event; remi just
- * declines to pay for a registration it discards) -- see
- * `docs/claude-code-hook-contract.md` for the full contract-reference
- * writeup.
+ * remains the sole caller going forward.
+ *
+ * `SessionStart` is registered again (U1a), as a `command` hook, which Claude
+ * Code 2.1.357 ran on every start (`docs/unified-composer-characterization.md`,
+ * E5). What changed is the need: a message box that takes a paste does not show
+ * that Claude is ready, because the folder-trust dialog takes one too, and
+ * `SessionStart` runs only after trust. It only reports; the binder still does
+ * not read it. `HookConfigManager` writes the command (`session-start-bridge.ts`)
+ * and an HTTP hook for every other event. See `docs/claude-code-hook-contract.md`.
  */
 export const REMI_REGISTERED_HOOK_EVENTS = [
+  'SessionStart',
   'PreToolUse',
   'PostToolUse',
   'Notification',

@@ -10,7 +10,7 @@
  * drift test silently stop checking the changed field, not fail loudly —
  * so treat any such edit as also touching this file.
  *
- * SCOPE: only the 15 events in `REMI_REGISTERED_HOOK_EVENTS` are spec'd
+ * SCOPE: only the 16 events in `REMI_REGISTERED_HOOK_EVENTS` are spec'd
  * below. Every other one of the 31 names in `HOOK_EVENT_NAMES` is
  * structurally uncapturable in `~/.remi/hook-diag.jsonl` — Claude Code only
  * POSTs a hook Claude Code has a configured URL for, and remi registers
@@ -23,13 +23,10 @@
  * it); it does not precede the epic, and its silence about an unregistered
  * or not-yet-captured event is not evidence about that event's shape.
  *
- * `SessionStart` was one of the 15 spec'd events until #930: registered but
- * Claude Code hard-discards `http`-type hooks for it before dispatch, so it
- * had (and could only ever have had) zero fixtures — see
- * `docs/claude-code-hook-contract.md`'s "Corpus status" section. #930
- * unregistered it, so it dropped out of this spec the same way any
- * never-registered event is absent: no entry, no special case, nothing left
- * to assert.
+ * `SessionStart` was spec'd until #930 unregistered it (Claude Code discards
+ * `http`-type hooks for it before dispatch), and is spec'd again since U1a
+ * registered it as a `command` hook — see `docs/claude-code-hook-contract.md`'s
+ * "Corpus status" section.
  */
 
 import type { RemiRegisteredHookEvent } from '../../../src/hooks/hook-types.ts';
@@ -162,6 +159,10 @@ export const EVENT_SPECS: Record<RemiRegisteredHookEvent, EventSpec> = {
     required: ['prompt', 'session_title'],
     optional: [],
   },
+  SessionStart: {
+    required: [],
+    optional: ['source', 'model', 'agent_type', 'session_title', 'remi_port'],
+  },
   PostCompact: {
     // Binary-derived (#886) and registered for the first time in #1751.
     required: ['trigger'],
@@ -175,14 +176,8 @@ export const EVENT_SPECS: Record<RemiRegisteredHookEvent, EventSpec> = {
  * absence is EXPECTED (and stay useful if that ever changes) rather than
  * silently never iterating them.
  *
- * `SessionStart` used to have an entry here (registered, zero fixtures,
- * because the installed Claude Code 2.1.220 binary discards `http`-type hook
- * registrations for `SessionStart`/`Setup` before dispatch — confirmed
- * directly against the binary, #930). #930 unregistered it instead of
- * special-casing its absence, so it no longer has an `EVENT_SPECS` entry at
- * all and needs no entry here either — same treatment as any other
- * never-registered event. See `docs/claude-code-hook-contract.md`'s "Corpus
- * status" section and `build-hook-corpus.ts`'s header for the investigation.
+ * `SessionStart` is back since U1a registered it as a `command` hook. The `http`
+ * registration it had before #930 never ran, so no capture of it exists.
  */
 export const EVENTS_WITHOUT_FIXTURES: Partial<Record<RemiRegisteredHookEvent, string>> = {
   PermissionDenied: 'registered by #926, after most of this corpus was captured.',
@@ -196,6 +191,10 @@ export const EVENTS_WITHOUT_FIXTURES: Partial<Record<RemiRegisteredHookEvent, st
     'is binary-derived only (#886); do not read its presence as evidence the ' +
     'shape was capture-verified. A future corpus rebuild on a session run ' +
     'after this PR merges is what would close that gap.',
+  SessionStart:
+    'registered as a command hook by U1a, after this corpus was captured. U0 saw ' +
+    '`session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `hook_event_name`, `source` and ' +
+    '`model` from Claude Code 2.1.357, plus `prompt_id` for source `compact`.',
   PostCompact:
     'registered by #1751 for session compaction completion; binary-derived (#886) ' +
     'and not yet present in the pre-#1751 hook corpus.',
