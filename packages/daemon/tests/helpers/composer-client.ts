@@ -108,10 +108,11 @@ export class ComposerClient {
     return this.until(() => this.results(request)[index], `result ${index} of ${request.content}`);
   }
 
-  async reply(requestId: string, what: string): Promise<ProtocolMessage> {
+  async reply(requestId: string, what: string, ms?: number): Promise<ProtocolMessage> {
     return this.until(
       () => this.received.find((each) => 'requestId' in each && each.requestId === requestId),
       what,
+      ms,
     );
   }
   uploadEnvelope = () => ({
@@ -156,7 +157,8 @@ export class ComposerClient {
       transferId,
     };
     await this.send(complete);
-    const staged = await this.reply(complete.id, 'the staged image');
+    // The largest image is read back in 320 steps, and then decoded.
+    const staged = await this.reply(complete.id, 'the staged image', 30_000);
     if (staged.type !== 'image_upload_result') throw new Error(JSON.stringify(staged));
     return staged;
   }
