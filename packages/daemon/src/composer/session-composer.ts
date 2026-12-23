@@ -1,0 +1,184 @@
+/**
+ * Decides whether and when one session's message goes to its harness (ADR 0032).
+ *
+ * It knows no harness and no sender. The driver says how a message is written and what holds it back,
+ * and the caller's `InputAdmission` says who may send. One send runs at a time.
+ *
+ * Text that is typed on an older path (`user_input`, `/compact`, a delegated worker's inbox) does not
+ * come through here and is never delayed by it. The terminal's own write queue keeps it out of a
+ * composer send, and the driver counts its Enter as a turn that has begun.
+ */
+
+import type {
+  HarnessInputDriver,
+  HarnessSession,
+  InputAdmission,
+  InputOutcome,
+  InputRefusal,
+} from '../harness/types.ts';
+import { type QueuedSend, TurnQueue } from './turn-queue.ts';
+
+/** Finished sends whose request id is still known. */
+const SETTLED_IDS = 64;
+
+export interface ComposerSend {
+  /** The sender's request id. */
+  readonly id: string;
+  readonly text: string;
+  /** The driver's context that the sender was admitted against. */
+  readonly context: object;
+  readonly admission: InputAdmission;
+  /** Refuse an id that is waiting or among the last finished ones, as a replay. */
+  readonly refuseKnownId?: boolean;
+}
+
+export interface SessionComposerOptions {
+  /** Let a send during a turn wait for its end. No shipped session does (D8). */
+  readonly queueWhenBusy?: boolean;
+  /** The session is a delegated worker whose inbox owns the order, so nothing queues here. */
+  readonly hasInbox?: () => boolean;
+  /** Test seam: how long a message may wait. */
+  readonly queueLifetimeMs?: number;
+}
+
+export class SessionComposer {
+  /** The last send, while it runs. */
+  private running: Promise<void> | null = null;
+  private readonly queue: TurnQueue<ComposerSend>;
+  private readonly openIds = new Set<string>();
+  private readonly settledIds: string[] = [];
+
+  constructor(
+    private readonly driver: HarnessInputDriver | undefined,
+    private readonly options: SessionComposerOptions = {},
+  ) {
+    this.queue = new TurnQueue({
+      lost: (send) => this.contextRefusal(send),
+      idle: () =>
+        this.running === null &&
+        this.driver?.turn?.() === 'idle' &&
+        this.driver.readiness() === 'ready',
+      release: (send, cancelled) => this.exclusive(() => this.write(send, true, cancelled)),
+      ...(options.queueLifetimeMs !== undefined && { lifetimeMs: options.queueLifetimeMs }),
+    });
+  }
+
+  /** The driver's present context, null while the session takes no message. */
+  context(): object | null {
+    return this.driver?.context() ?? null;
+  }
+
+  async send(request: ComposerSend): Promise<InputOutcome | QueuedSend> {
+    // Captured before any wait, so a later change of the caller's object changes nothing.
+    const send = { ...request };
+    if (
+      send.refuseKnownId === true &&
+      (this.openIds.has(send.id) || this.settledIds.includes(send.id))
+    ) {
+      return refused('conflict');
+    }
+    this.openIds.add(send.id);
+    let result: InputOutcome | QueuedSend = refused('unavailable');
+    try {
+      result = await this.dispatch(send);
+    } finally {
+      if (result.outcome === 'queued') void result.final.then(() => this.settled(send.id));
+      else this.settled(send.id);
+    }
+    return result;
+  }
+
+  private async dispatch(send: ComposerSend): Promise<InputOutcome | QueuedSend> {
+    const { driver } = this;
+    if (driver === undefined) return refused('unavailable');
+    // Codex refuses a second send at once, and its clients know that answer.
+    if (driver.steers && this.running !== null) return refused('busy');
+    return this.exclusive(async () => {
+      const lost = this.contextRefusal(send);
+      if (lost !== null) return refused(lost);
+      const readiness = driver.readiness();
+      if (readiness !== 'ready' && readiness !== 'busy') return refused(readiness);
+      if (this.mayQueue(driver) && (this.queue.size > 0 || driver.turn?.() === 'running')) {
+        return this.queue.add(send, Buffer.byteLength(send.text)) ?? refused('queue_full');
+      }
+      return readiness === 'busy' ? refused('busy') : this.write(send, false, () => false);
+    });
+  }
+
+  private mayQueue(driver: HarnessInputDriver): boolean {
+    return (
+      this.options.queueWhenBusy === true && !driver.steers && this.options.hasInbox?.() !== true
+    );
+  }
+
+  private contextRefusal(send: ComposerSend): InputRefusal | null {
+    const context = this.context();
+    if (context === null) return 'unavailable';
+    return context === send.context ? null : 'binding_changed';
+  }
+
+  private async write(
+    send: ComposerSend,
+    idleOnly: boolean,
+    cancelled: () => boolean,
+  ): Promise<InputOutcome> {
+    const { driver } = this;
+    if (driver === undefined) return refused('unavailable');
+    let committed = false;
+    const admission: InputAdmission = {
+      current: () => !cancelled() && send.admission.current(),
+      commit: (effect) => {
+        if (cancelled()) return false;
+        return send.admission.commit(() => {
+          committed = true;
+          effect();
+        });
+      },
+    };
+    try {
+      return await driver.submit(
+        { id: send.id, text: send.text, ...(idleOnly && { idleOnly }) },
+        admission,
+      );
+    } catch {
+      return committed
+        ? { outcome: 'uncertain', code: 'delivery_unknown' }
+        : refused('unavailable');
+    }
+  }
+
+  /** Run `effect` after the send before it. Without one it starts at once, in the same step. */
+  private async exclusive<T>(effect: () => Promise<T>): Promise<T> {
+    while (this.running !== null) await this.running;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.running = promise;
+    try {
+      return await effect();
+    } finally {
+      this.running = null;
+      resolve();
+    }
+  }
+
+  private settled(id: string): void {
+    this.openIds.delete(id);
+    this.settledIds.push(id);
+    if (this.settledIds.length > SETTLED_IDS) this.settledIds.shift();
+  }
+}
+
+const composers = new WeakMap<HarnessInputDriver, SessionComposer>();
+
+/** The one composer of a launched session. It never queues. */
+export function composerOf(session: Pick<HarnessSession, 'input'>): SessionComposer {
+  const { input } = session;
+  if (input === undefined) return new SessionComposer(undefined);
+  let composer = composers.get(input);
+  if (composer === undefined) {
+    composer = new SessionComposer(input);
+    composers.set(input, composer);
+  }
+  return composer;
+}
+
+const refused = (code: InputRefusal): InputOutcome => ({ outcome: 'refused', code });

@@ -147,6 +147,84 @@ export interface HarnessStructuredChat {
   ): Promise<ChatSubmitOutcome>;
 }
 
+/**
+ * Whether a session takes a message now. `busy` is a turn that a message may not join, `prompt_up` a
+ * question that waits for an answer, and `tui_busy` text that a person left in the message box.
+ */
+export type InputReadiness =
+  | 'ready'
+  | 'starting'
+  | 'busy'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'unavailable';
+
+/** The sender's authority, held by the caller. A driver never learns who the sender is. */
+export interface InputAdmission {
+  /** A cheap early exit. It never authorizes an effect. */
+  current(): boolean;
+  /**
+   * Runs `effect` synchronously while the sender's original authority is held, or does not run it.
+   * Returns whether it ran.
+   */
+  commit(effect: () => void): boolean;
+}
+
+/** Why nothing was written. */
+export type InputRefusal =
+  | 'malformed'
+  | 'unavailable'
+  | 'starting'
+  | 'binding_changed'
+  | 'prompt_up'
+  | 'tui_busy'
+  | 'busy'
+  | 'queue_full'
+  | 'queue_expired'
+  | 'conflict'
+  | 'shell_text';
+
+/**
+ * `pty_submitted`: the text and its Enter were written, and no signal said which turn took them.
+ * `partial_input`: the text was written and its Enter was not.
+ */
+export type InputOutcome =
+  | {
+      readonly outcome: 'accepted';
+      readonly delivery: 'started' | 'steered' | 'pty_submitted';
+      readonly turnId?: string;
+    }
+  | { readonly outcome: 'refused'; readonly code: InputRefusal }
+  | { readonly outcome: 'uncertain'; readonly code: 'delivery_unknown' | 'partial_input' };
+
+/**
+ * How a message reaches one harness. `SessionComposer` is its only caller. Every effect (a paste, an
+ * Enter, a request) runs inside `admission.commit`; a yes from `current()` alone writes nothing.
+ */
+export interface HarnessInputDriver {
+  readonly tier: 'structured' | 'managed_pty';
+  /** True when a send during a turn joins that turn and the harness says so (Codex). */
+  readonly steers: boolean;
+  /** Replaced on runtime, link or main-conversation change; null while unavailable. */
+  context(): object | null;
+  readiness(): InputReadiness;
+  /**
+   * What is known of the turn, for a driver that does not steer. `idle` rests on a positive signal.
+   * `interrupted` is only the guess that an Escape ended the turn: enough for a person's Send, never
+   * for a queued one.
+   */
+  turn?(): 'idle' | 'running' | 'interrupted';
+  submit(
+    input: {
+      readonly id: string;
+      readonly text: string;
+      /** Write only while `turn()` is `idle`, so that the text never joins a running turn. */
+      readonly idleOnly?: boolean;
+    },
+    admission: InputAdmission,
+  ): Promise<InputOutcome>;
+}
+
 /** Sanitized usage travels across the harness seam; identity never leaves the host. */
 export type CodexUsageBilling = 'subscription' | 'api_key' | 'unreported';
 export interface CodexUsageSink {
@@ -238,6 +316,8 @@ export interface HarnessSession {
    */
   readonly chat?: HarnessChat | undefined;
   readonly structuredChat?: HarnessStructuredChat | undefined;
+  /** How the composer sends a message. Absent: the composer refuses every send as `unavailable`. */
+  readonly input?: HarnessInputDriver | undefined;
   /**
    * A delegated worker's agent input (M1): like `structuredChat`, but it only ever starts a turn
    * on an idle thread and refuses `busy` while one runs, never steering it.

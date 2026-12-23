@@ -1,0 +1,408 @@
+/**
+ * Sends a message to an agent's real terminal program: one bracketed paste, then one Enter.
+ *
+ * It knows no harness. An adapter tells it when the program is up, what the program reports about its
+ * turns, and what else must hold at a write. The screen's text is never read here.
+ *
+ * Both writes check everything again in the synchronous step that writes, inside the sender's
+ * `commit`. That step cannot be atomic with the program: a dialog that opens between the last byte
+ * Remi read and the Enter is not seen (`docs/unified-composer-characterization.md`, "What this does
+ * not show").
+ *
+ * What a turn is:
+ * - `idle`: a positive signal ended the last turn, or none has begun.
+ * - `claimed`: Remi pressed Enter and the program has not reported the message yet.
+ * - `running`: the program reported it.
+ * - `stopping`: an Escape reached the terminal during a turn. Nothing has said what it did.
+ * - `interrupted`: two seconds later still nothing did. A person's Send is allowed again.
+ */
+
+import { promptUpFor } from '../cli/handlers/prompt-up.ts';
+import type { InputPhase, PTYSession } from '../pty/index.ts';
+import type {
+  DecisionChannel,
+  HarnessInputDriver,
+  InputAdmission,
+  InputOutcome,
+  InputReadiness,
+  InputRefusal,
+} from './types.ts';
+
+/** How long a submit waits for the program to report the message. */
+const CONFIRM_MS = 2_000;
+/** How long after an Escape silence counts as "the turn is over", for a person's Send only. */
+const ESCAPE_MS = 2_000;
+/** Another process can hold the grant's lock for a moment, which is no revocation. */
+const ENTER_COMMIT_MS = 250;
+
+/** With this as its first visible character, a message is a shell command to Claude and agy (E6). */
+const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
+
+type Turn = 'idle' | 'claimed' | 'running' | 'stopping' | 'interrupted';
+
+export interface ManagedPtyOptions {
+  readonly pty: PTYSession;
+  /** Read through `promptUpFor`, the signal that chat and Stop read (ADR 0031). */
+  readonly decisions: DecisionChannel;
+  /** The program is past its startup and trust dialogs. Bracketed paste alone never says so. */
+  readonly started: () => boolean;
+  /** The program's id of its main conversation, null while it has none. May throw. */
+  readonly conversation: () => string | null;
+  /** What this program needs besides the common conditions, at each of the two writes. */
+  readonly blocked?: (phase: InputPhase) => Exclude<InputReadiness, 'ready'> | null;
+  /** A message may be typed into a running turn that the program itself reported. */
+  readonly joinsRunningTurn?: boolean;
+  /** Whether `reported` is `sent`, as the program reports what it took. Default: equal. */
+  readonly sameText?: (sent: string, reported: string) => boolean;
+  /**
+   * After an Escape during a reported turn: whether the program put its message back into the box.
+   * Until it answers the box counts as a draft. Left out for a program that does not do this.
+   */
+  readonly putBack?: () => Promise<boolean>;
+}
+
+/** One submit that waits for the program to report its text. */
+interface Confirmation {
+  readonly text: string;
+  readonly confirmed: Promise<boolean>;
+  readonly settle: (confirmed: boolean) => void;
+}
+
+export class ManagedPtyWrapperDriver implements HarnessInputDriver {
+  readonly tier = 'managed_pty';
+  readonly steers = false;
+
+  private state: Turn = 'idle';
+  /** The program reported `working` or `blocked` since the last turn ended or was claimed. */
+  private active = false;
+  /** Any state was reported since the last claim. */
+  private reported = false;
+  private claimedAt = 0;
+  /** The program reported the current turn's message. A command that starts no turn never is. */
+  private confirmed = false;
+  /** Enters that Remi pressed and the program has not reported. */
+  private unreported = 0;
+  /** The last claim ended without a report, and its Enter was retired with it. */
+  private retired = false;
+  private confirmation: Confirmation | null = null;
+  private escapeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Set while it is not known whether a message is back in the box. */
+  private putBackCheck: object | null = null;
+
+  private epoch: object = {};
+  private conversation: string | null = null;
+  private closed = false;
+  private readonly removers: Array<() => void>;
+
+  constructor(private readonly options: ManagedPtyOptions) {
+    const { pty } = options;
+    this.removers = [
+      pty.onMessageEnter(() => this.messageEntered()),
+      pty.input.onBareEscape(() => this.escaped()),
+      pty.onAgentState(({ state }) => {
+        this.reported = true;
+        if (state === 'working' || state === 'blocked') {
+          this.active = true;
+          if (state === 'working' && this.state === 'stopping') this.continued();
+        } else if (state === 'idle') {
+          if (this.active && this.state !== 'idle') this.idleReported();
+          this.active = false;
+        }
+      }),
+    ];
+  }
+
+  // --- What the adapter reports -----------------------------------------------------------------
+
+  /** The program took a message, from Remi or from a person: a turn runs. */
+  turnStarted(text: string | undefined): void {
+    this.settleEscape();
+    this.unreported = Math.max(0, this.unreported - 1);
+    this.state = 'running';
+    this.confirmed = true;
+    const waiting = this.confirmation;
+    if (waiting === null || text === undefined) return;
+    if ((this.options.sameText ?? ((a, b) => a === b))(waiting.text, text)) waiting.settle(true);
+  }
+
+  /** A message that joined the turn was taken without a turn of its own. */
+  messageJoined(): void {
+    if (this.unreported === 0) return;
+    this.unreported -= 1;
+    this.options.pty.input.noteHarnessSubmit();
+  }
+
+  /** The program did something in its turn, so an Escape before it did not end the turn. */
+  turnContinued(): void {
+    if (this.state === 'stopping' || this.state === 'interrupted') this.continued();
+  }
+
+  turnEnded(): void {
+    this.settleEscape();
+    this.state = 'idle';
+    this.active = false;
+  }
+
+  /** A command that starts no turn has finished, such as `/compact`. */
+  commandEnded(): void {
+    if (this.state === 'running') return; // The program did it by itself, during a turn.
+    this.retireEnter();
+    this.turnEnded();
+  }
+
+  /** The program replaced its conversation, such as with `/clear`. */
+  conversationReplaced(): void {
+    this.retireEnter();
+    this.unreported = 0;
+    this.turnEnded();
+    this.epoch = {};
+  }
+
+  dispose(): void {
+    this.closed = true;
+    this.settleEscape();
+    this.confirmation?.settle(false);
+    for (const remove of this.removers) remove();
+  }
+
+  // --- HarnessInputDriver -----------------------------------------------------------------------
+
+  context(): object | null {
+    if (this.closed || !this.options.pty.isRunning) return null;
+    let conversation: string | null;
+    try {
+      conversation = this.options.conversation();
+    } catch {
+      return null;
+    }
+    if (conversation !== this.conversation) {
+      // Learning the first id is no change of conversation.
+      if (this.conversation !== null) this.epoch = {};
+      this.conversation = conversation;
+    }
+    return this.epoch;
+  }
+
+  readiness(): InputReadiness {
+    if (this.context() === null) return 'unavailable';
+    return this.condition('text') ?? (this.takesText(false) ? 'ready' : 'busy');
+  }
+
+  turn(): 'idle' | 'running' | 'interrupted' {
+    return this.state === 'idle' || this.state === 'interrupted' ? this.state : 'running';
+  }
+
+  async submit(
+    input: { readonly id: string; readonly text: string; readonly idleOnly?: boolean },
+    admission: InputAdmission,
+  ): Promise<InputOutcome> {
+    const { text } = input;
+    const idleOnly = input.idleOnly === true;
+    if (text.trim() === '') return refused('malformed');
+    if (SHELL_COMMAND.test(text)) return refused('shell_text');
+    const context = this.context();
+    if (context === null || !admission.current()) return refused('unavailable');
+
+    const send: {
+      refusal: InputRefusal | null;
+      asked: boolean;
+      /** `commit` threw, or denied a write that it had made. Its word is worth nothing any more. */
+      broken: boolean;
+      joined: boolean;
+      waiting: Confirmation | null;
+      enterDeadline: number;
+    } = {
+      refusal: null,
+      asked: false,
+      broken: false,
+      joined: false,
+      waiting: null,
+      enterDeadline: 0,
+    };
+
+    const result = await this.options.pty.submitBracketedInput(text, (phase, write) => {
+      if (send.broken) return false;
+      send.asked = true;
+      let ran = false;
+      let wrote = false;
+      let kept = false;
+      try {
+        kept = admission.commit(() => {
+          ran = true;
+          send.refusal = this.refusalAt(phase, context, idleOnly);
+          if (send.refusal !== null) return;
+          if (phase === 'text') {
+            send.joined = this.state === 'running';
+            if (!send.joined) {
+              this.claim();
+              send.waiting = this.awaitReport(text);
+            }
+          }
+          wrote = true;
+          write();
+        });
+      } catch (error) {
+        send.broken = true;
+        throw error;
+      }
+      if (ran) {
+        send.broken = wrote && !kept;
+        return wrote;
+      }
+      if (phase === 'text') return false;
+      if (send.enterDeadline === 0) send.enterDeadline = performance.now() + ENTER_COMMIT_MS;
+      return performance.now() < send.enterDeadline ? 'retry' : false;
+    });
+
+    try {
+      switch (result) {
+        case 'refused':
+          if (send.refusal !== null) return refused(send.refusal);
+          // Never asked, although the terminal takes a paste: the text holds a control character.
+          return refused(send.asked || !this.takesPaste() ? 'unavailable' : 'malformed');
+        case 'partial':
+          // The text is a draft now (`pty.input`), so the claim is not what holds the next send back.
+          if (!send.joined && this.state === 'claimed') this.turnEnded();
+          return { outcome: 'uncertain', code: 'partial_input' };
+        case 'unknown':
+          return { outcome: 'uncertain', code: 'delivery_unknown' };
+        case 'submitted':
+          break;
+      }
+      if (send.broken) return { outcome: 'uncertain', code: 'delivery_unknown' };
+      const started = send.waiting !== null && (await send.waiting.confirmed);
+      return { outcome: 'accepted', delivery: started ? 'started' : 'pty_submitted' };
+    } finally {
+      send.waiting?.settle(false);
+    }
+  }
+
+  // --- Conditions -------------------------------------------------------------------------------
+
+  /** The conditions that both writes share. */
+  private condition(phase: InputPhase): Exclude<InputReadiness, 'ready'> | null {
+    const { pty, decisions } = this.options;
+    if (this.closed || !pty.isRunning) return 'unavailable';
+    if (!this.options.started()) return 'starting';
+    if (!this.takesPaste()) return 'unavailable';
+    if (promptUpFor(decisions, decisions.screen) !== null) return 'prompt_up';
+    if (pty.agentState.state === 'blocked') return 'prompt_up';
+    if (this.putBackCheck !== null || pty.input.state === 'draft') return 'tui_busy';
+    return this.options.blocked?.(phase) ?? null;
+  }
+
+  private takesText(idleOnly: boolean): boolean {
+    if (this.state === 'idle') return true;
+    if (idleOnly) return false;
+    if (this.state === 'interrupted') return true;
+    return this.state === 'running' && this.options.joinsRunningTurn === true;
+  }
+
+  private refusalAt(phase: InputPhase, context: object, idleOnly: boolean): InputRefusal | null {
+    const current = this.context();
+    if (current === null) return 'unavailable';
+    if (current !== context) return 'binding_changed';
+    const blocked = this.condition(phase);
+    if (blocked !== null) return blocked;
+    return phase === 'text' && !this.takesText(idleOnly) ? 'busy' : null;
+  }
+
+  private takesPaste(): boolean {
+    return this.options.pty.isRunning && this.options.pty.modes.bracketedPaste;
+  }
+
+  // --- The turn ---------------------------------------------------------------------------------
+
+  private claim(): void {
+    this.settleEscape();
+    this.state = 'claimed';
+    this.confirmed = false;
+    this.claimedAt = performance.now();
+    this.active = false;
+    this.reported = false;
+    this.retired = false;
+  }
+
+  /** Remi pressed Enter for a message, through this driver or on a path that does not know it. */
+  private messageEntered(): void {
+    this.unreported += 1;
+    if (this.state === 'idle' || this.state === 'interrupted') this.claim();
+  }
+
+  private awaitReport(text: string): Confirmation {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const settle = (confirmed: boolean): void => {
+      clearTimeout(timer);
+      if (this.confirmation === waiting) this.confirmation = null;
+      resolve(confirmed);
+    };
+    const timer = setTimeout(() => settle(false), CONFIRM_MS);
+    const waiting: Confirmation = { text, confirmed: promise, settle };
+    this.confirmation = waiting;
+    return waiting;
+  }
+
+  private idleReported(): void {
+    // A claim that ends like this was a command: a message is reported before its turn ends.
+    if (!this.confirmed && this.unreported > 0) {
+      this.retireEnter();
+      this.retired = true;
+    }
+    this.unreported = 0;
+    // An Escape's own check goes on: `idle` says that the turn ended, not what is in the box.
+    clearTimeout(this.escapeTimer);
+    this.state = 'idle';
+  }
+
+  /** The Enter of a command waits for a report that never comes. Retire it once. */
+  private retireEnter(): void {
+    if (!this.retired) this.options.pty.input.noteHarnessSubmit();
+    this.retired = false;
+    this.unreported = Math.max(0, this.unreported - 1);
+  }
+
+  private continued(): void {
+    this.settleEscape();
+    this.state = 'running';
+  }
+
+  private settleEscape(): void {
+    clearTimeout(this.escapeTimer);
+    this.putBackCheck = null;
+  }
+
+  private escaped(): void {
+    if (this.state === 'idle' || this.closed) return;
+    // An old claim that was never reported was a command, so no message of it can come back.
+    const command = !this.confirmed && performance.now() - this.claimedAt > CONFIRM_MS;
+    this.settleEscape();
+    this.state = 'stopping';
+    this.escapeTimer = setTimeout(() => {
+      const silent = !this.options.pty.agentState.hasReported || (command && !this.reported);
+      if (this.state === 'stopping' && silent) this.state = 'interrupted';
+    }, ESCAPE_MS);
+    this.escapeTimer.unref?.();
+    if (!command) this.checkPutBack();
+  }
+
+  private checkPutBack(): void {
+    const { pty, putBack } = this.options;
+    if (putBack === undefined) return;
+    // A message that the program has not reported may still wait in its queue, and come back.
+    if (this.unreported > 0) {
+      pty.input.markDraft();
+      return;
+    }
+    const check = {};
+    this.putBackCheck = check;
+    void putBack()
+      .catch(() => true)
+      .then((back) => {
+        if (this.putBackCheck !== check) return;
+        this.putBackCheck = null;
+        if (back) pty.input.markDraft();
+      });
+  }
+}
+
+const refused = (code: InputRefusal): InputOutcome => ({ outcome: 'refused', code });
