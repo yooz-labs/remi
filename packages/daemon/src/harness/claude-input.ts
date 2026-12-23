@@ -16,6 +16,12 @@ import type { DecisionChannel, HarnessInputDriver } from './types.ts';
 const PUT_BACK_MS = 1_000;
 const PUT_BACK_POLL_MS = 50;
 
+/**
+ * The commands that Claude was seen to run without a `UserPromptSubmit`. Any other text that starts
+ * with `/` may be a prompt, such as a skill, so it is guarded like a message.
+ */
+const COMMAND = /^\/(?:clear|compact|model)(?:\s|$)/;
+
 export interface ClaudeInputDeps {
   readonly pty: PTYSession;
   readonly decisions: DecisionChannel;
@@ -48,6 +54,7 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     // The owner's choice: a message sent while Claude works is typed at once, as before.
     joinsRunningTurn: true,
     sameText: isReportedAs,
+    isCommand: (text) => COMMAND.test(text),
     // Claude puts a message back into its box when Escape comes before any of the answer (E7).
     putBack: async () => !(await answerBegan(message)),
   });

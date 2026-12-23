@@ -27,6 +27,11 @@ export interface ComposerSend {
   readonly text: string;
   /** The driver's context that the sender was admitted against. */
   readonly context: object;
+  /**
+   * The harness's id of the conversation that the sender was admitted for. It reaches the driver as
+   * it is, and a driver that addresses a conversation by id refuses one that is absent or not its own.
+   */
+  readonly conversationId?: string;
   readonly admission: InputAdmission;
   /** Refuse an id that is waiting or among the last finished ones, as a replay. */
   readonly refuseKnownId?: boolean;
@@ -45,7 +50,8 @@ export class SessionComposer {
   /** The last send, while it runs. */
   private running: Promise<void> | null = null;
   private readonly queue: TurnQueue<ComposerSend>;
-  private readonly openIds = new Set<string>();
+  /** How many sends hold each id now. Only a caller with `refuseKnownId` never shares one. */
+  private readonly openIds = new Map<string, number>();
   private readonly settledIds: string[] = [];
 
   constructor(
@@ -77,7 +83,7 @@ export class SessionComposer {
     ) {
       return refused('conflict');
     }
-    this.openIds.add(send.id);
+    this.openIds.set(send.id, (this.openIds.get(send.id) ?? 0) + 1);
     let result: InputOutcome | QueuedSend = refused('unavailable');
     try {
       result = await this.dispatch(send);
@@ -91,7 +97,7 @@ export class SessionComposer {
   private async dispatch(send: ComposerSend): Promise<InputOutcome | QueuedSend> {
     const { driver } = this;
     if (driver === undefined) return refused('unavailable');
-    // Codex refuses a second send at once, and its clients know that answer.
+    // A steering driver takes no second send while one is on its way, and its clients know that answer.
     if (driver.steers && this.running !== null) return refused('busy');
     return this.exclusive(async () => {
       const lost = this.contextRefusal(send);
@@ -128,16 +134,25 @@ export class SessionComposer {
     const admission: InputAdmission = {
       current: () => !cancelled() && send.admission.current(),
       commit: (effect) => {
-        if (cancelled()) return false;
-        return send.admission.commit(() => {
+        let ran = false;
+        // Asked at the write itself, after whatever the sender's authority had to wait for.
+        const kept = send.admission.commit(() => {
+          if (cancelled()) return;
+          ran = true;
           committed = true;
           effect();
         });
+        return kept && ran;
       },
     };
     try {
       return await driver.submit(
-        { id: send.id, text: send.text, ...(idleOnly && { idleOnly }) },
+        {
+          id: send.id,
+          text: send.text,
+          ...(send.conversationId !== undefined && { conversationId: send.conversationId }),
+          ...(idleOnly && { idleOnly }),
+        },
         admission,
       );
     } catch {
@@ -161,7 +176,9 @@ export class SessionComposer {
   }
 
   private settled(id: string): void {
-    this.openIds.delete(id);
+    const others = (this.openIds.get(id) ?? 1) - 1;
+    if (others > 0) this.openIds.set(id, others);
+    else this.openIds.delete(id);
     this.settledIds.push(id);
     if (this.settledIds.length > SETTLED_IDS) this.settledIds.shift();
   }

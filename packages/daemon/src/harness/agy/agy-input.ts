@@ -18,12 +18,13 @@ export function createAgyInput(
 ): ManagedPtyWrapperDriver {
   const { pty } = options;
   let idleReported = false;
+  // Both are read at the report itself: leaving the alternate screen later proves nothing about it.
   pty.onAgentState((report) => {
-    if (report.state === 'idle') idleReported = true;
+    if (report.state === 'idle' && !pty.modes.alternateScreen) idleReported = true;
   });
   return new ManagedPtyWrapperDriver({
     ...options,
-    // The trust dialog is drawn on the alternate screen, before the first `idle` (E2).
+    // The trust dialog is drawn on the alternate screen (E2), where an `idle` does not count.
     started: () => idleReported && !pty.modes.alternateScreen,
     blocked: (phase) => {
       if (!pty.modes.cursorVisible) return 'prompt_up';

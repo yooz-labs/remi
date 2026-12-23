@@ -159,12 +159,13 @@ describe('claude: its own cases', () => {
     });
     await it.type('mine\r');
     expect(it.pty.input.state).toBe('draft');
-    await Bun.sleep(300); // The watcher has read the empty file, so the next line is a live one.
+    // The daemon has read the empty file, so the next line is a live one.
+    await until(() => it.transcriptRead() === 0, 'the transcript to be read');
     fs.appendFileSync(transcript(), `${line}\n`);
-    await Bun.sleep(1_200);
+    await until(() => it.transcriptRead() === 1, 'the queued message to be read');
     await it.took('mine');
     expect(it.pty.input.state).toBe('clean');
-  });
+  }, 15_000);
 
   describe('11. an Escape during a turn', () => {
     beforeEach(async () => {
@@ -266,6 +267,51 @@ describe('claude: its own cases', () => {
     });
   });
 
+  describe('an Escape before Claude reported the message', () => {
+    beforeEach(() => it.start());
+
+    for (const [what, goesOn] of [
+      ['a tool', () => it.hook('PreToolUse', { tool_name: 'Read', tool_input: {} })],
+      ['a working report', () => it.print(report('working'))],
+    ] as const) {
+      test(`${what} after it does not let another message join the turn`, async () => {
+        expect(await it.send('/model')).toEqual(accepted('pty_submitted'));
+        await it.type('\x1b');
+        await goesOn();
+        expect(it.pty.input.state).toBe('clean'); // So nothing but the turn holds the next one back.
+        expect(it.driver.turn?.()).toBe('running');
+        expect(await it.send('more')).toEqual(refused('busy'));
+        expect(await written(it)).toEqual([`${paste('/model')}\r\x1b`]);
+        // Claude's own report of a message is what opens the turn.
+        await it.took('hello');
+        expect(await it.send('more')).toEqual(accepted('pty_submitted'));
+      });
+    }
+
+    // A skill is a prompt too, and a path is no command.
+    for (const text of ['hello', '/review this', '/model/file is wrong']) {
+      test(`"${text}" may be back in the box, however long ago it was sent`, async () => {
+        expect(await it.send(text)).toEqual(accepted('pty_submitted'));
+        await Bun.sleep(50); // More than two seconds after the Enter.
+        await it.type('\x1b');
+        expect(it.pty.input.state).toBe('draft');
+        expect(await it.send('next')).toEqual(refused('tui_busy'));
+        await Bun.sleep(2_100);
+        expect(await it.send('next')).toEqual(refused('tui_busy'));
+        await it.type('\x15');
+        expect(it.driver.readiness()).toBe('ready');
+        expect(await written(it)).toEqual([`${paste(text)}\r\x1b\x15`]);
+      }, 10_000);
+    }
+
+    test('a command does not hide a message that still waits', async () => {
+      await it.legacy('hello');
+      await it.legacy('/model');
+      await it.type('\x1b');
+      expect(it.pty.input.state).toBe('draft');
+    });
+  });
+
   test('a picker that a command opened is released by an Escape, not taken for a draft', async () => {
     await it.start();
     await it.print(report('idle'));
@@ -275,6 +321,17 @@ describe('claude: its own cases', () => {
     expect(it.driver.readiness()).toBe('busy');
     await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 2_500);
     expect(it.pty.input.state).toBe('clean');
+  });
+
+  test('the Enter of a command that an Escape ended is not left waiting', async () => {
+    await it.start();
+    await it.legacy('/model');
+    await it.type('\x1b');
+    await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 2_500);
+    await it.legacy('/model');
+    await it.type('\x1b');
+    expect(it.pty.input.state).toBe('clean');
+    await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 2_500);
   });
 });
 

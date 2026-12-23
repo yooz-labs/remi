@@ -38,7 +38,7 @@ import { SessionBindingStore } from '../../src/session/session-binding-store.ts'
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { SessionRegistry, normalizeHarnessSession } from '../../src/session/session-registry.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
-import { TranscriptDiscovery } from '../../src/transcript/index.ts';
+import { TranscriptDiscovery, type TranscriptWatcher } from '../../src/transcript/index.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
 
 export type HarnessName = 'claude' | 'codex' | 'agy';
@@ -49,6 +49,9 @@ export const uncertain = (code: 'delivery_unknown' | 'partial_input'): InputOutc
   code,
 });
 export const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+/** What Codex is sent for one message, as `written` shows it. */
+export const turn = (method: 'turn/start' | 'turn/steer', text: string) =>
+  `${method} ${JSON.stringify([{ type: 'text', text }])}`;
 export const report = (state: string) => `\x1b]7501;state=${state}\x1b\\`;
 const PASTE_ON = '\x1b[?2004h';
 
@@ -112,19 +115,27 @@ export interface Launched {
   ended(): Promise<void>;
   /** Open a real prompt. */
   prompt(): Promise<void>;
-  /** Run `effect` between the paste and its Enter, once. */
+  /** Claude only: the prompt is answered in the terminal, so Claude closes its held request. */
+  promptClosed(): Promise<void>;
+  /**
+   * Run `effect` once in the gap before the message is submitted: between the paste and its Enter,
+   * or for Codex, which takes both in one request, in the read of the thread before that request.
+   * What it throws is lost, so assert nothing in it.
+   */
   beforeEnter(effect: () => unknown): void;
   /** A person types into the session's own terminal. */
   type(text: string): Promise<void>;
   send(
     text: string,
     admission?: InputAdmission,
-    more?: { id?: string; refuseKnownId?: boolean },
+    more?: { id?: string; refuseKnownId?: boolean; conversationId?: string },
   ): ReturnType<SessionComposer['send']>;
   /** A composer of its own over the same driver, for an option that no shipped session has. */
   composerWith(options: SessionComposerOptions): SessionComposer;
   /** Claude only: one hook of this session, over HTTP. */
   hook(event: string, fields?: Record<string, unknown>): Promise<void>;
+  /** Claude only: how many entries of the transcript the daemon has read, null until it reads live. */
+  transcriptRead(): number | null;
   /** An older client's `user_input` with `raw: false`, through the real handler. */
   legacy(text: string): Promise<void>;
   /** What the older client was sent back. */
@@ -162,20 +173,24 @@ export class Fixtures {
     const store = new IdentityStore(path.join(this.root, `identity-${this.count++}`));
     const identity = await createIdentity();
     await store.addAuthorizedKey(identity.publicKey, 'phone');
-    const granted = store.captureAuthorizationEpoch(identity.publicKey);
-    const commit = (effect: () => void): boolean => {
-      try {
-        return store.withAuthorizationEpochNonblocking(identity.publicKey, (epoch) => {
-          if (epoch === null || epoch !== granted) return false;
-          effect();
-          return true;
-        });
-      } catch {
-        return false;
-      }
+    const admissionFor = (granted: string | null): InputAdmission => {
+      const commit = (effect: () => void): boolean => {
+        try {
+          return store.withAuthorizationEpochNonblocking(identity.publicKey, (epoch) => {
+            if (epoch === null || epoch !== granted) return false;
+            effect();
+            return true;
+          });
+        } catch {
+          return false;
+        }
+      };
+      return { current: () => commit(() => {}), commit };
     };
     return {
-      admission: { current: () => commit(() => {}), commit } satisfies InputAdmission,
+      admission: admissionFor(store.captureAuthorizationEpoch(identity.publicKey)),
+      /** A new admission, against the grant that the device has now. */
+      admitAgain: () => admissionFor(store.captureAuthorizationEpoch(identity.publicKey)),
       lockFile: path.join(this.root, `identity-${this.count - 1}`, 'authorized_keys.json'),
       revoke: () => store.removeAuthorizedKey(identity.fingerprint),
       grantAgain: () => store.addAuthorizedKey(identity.publicKey, 'phone'),
@@ -309,6 +324,10 @@ export class Fixtures {
       took: (text) => parts.took(text, print),
       ended: () => parts.ended(print),
       beforeEnter: (effect) => {
+        if (parts.beforeTurn !== undefined) {
+          parts.beforeTurn(effect);
+          return;
+        }
         // The pause between the text and its Enter is the session's own seam for tests.
         const pause = Reflect.get(pty, 'submitDelay');
         Reflect.set(pty, 'submitDelay', async () => {
@@ -322,6 +341,9 @@ export class Fixtures {
           id: more.id ?? generateId(),
           text,
           context: driver.context() ?? {},
+          // As the services do: the id in the binding, which is not read from the harness.
+          conversationId:
+            more.conversationId ?? bindings.getIdentity(sessionId)?.harnessSessionId ?? '',
           admission,
           ...(more.refuseKnownId !== undefined && { refuseKnownId: more.refuseKnownId }),
         }),
@@ -338,13 +360,14 @@ export class Fixtures {
     this.cleanups.push(() => server.stop());
     const discovery = new TranscriptDiscovery({ projectsDir: path.join(directory, 'projects') });
     const timers = new Map<UUID, ReturnType<typeof setInterval>>();
+    const watchers = new Map<UUID, TranscriptWatcher>();
     this.cleanups.push(() => {
       for (const timer of timers.values()) clearInterval(timer);
     });
     const session = await new ClaudeHarness(discovery, {
       ...common,
       transcriptDiscovery: discovery,
-      transcriptWatchers: new Map(),
+      transcriptWatchers: watchers,
       transcriptFallbackTimers: timers,
       subagentViews: new SubagentViewRegistry(),
       foreignSessionEscalator: new ForeignSessionEscalator({
@@ -365,9 +388,14 @@ export class Fixtures {
     }).createSession(context);
     const claudeId = common.bindingStore.get(context.sessionId)?.claudeSessionId;
     const transcript = path.join(directory, 'transcript.jsonl');
-    const post = (event: string, fields: Record<string, unknown> = {}) =>
+    const post = (
+      event: string,
+      fields: Record<string, unknown> = {},
+      signal: AbortSignal | null = null,
+    ) =>
       fetch(server.url, {
         method: 'POST',
+        signal,
         body: JSON.stringify({
           hook_event_name: event,
           session_id: claudeId,
@@ -380,19 +408,29 @@ export class Fixtures {
     const hook = async (event: string, fields?: Record<string, unknown>) => {
       await (await post(event, fields)).text();
     };
+    let held = new AbortController();
     return {
       session,
       server: null,
+      beforeTurn: undefined,
+      transcriptRead: () => {
+        const watcher = watchers.get(context.sessionId);
+        return watcher?.isTailing ? watcher.entryCount : null;
+      },
       hook,
       start: () => hook('SessionStart', { source: 'startup' }),
       took: (prompt: string) => hook('UserPromptSubmit', { prompt }),
       ended: () => hook('Stop', { stop_hook_active: false }),
       prompt: async () => {
         // Held until the session ends, as Claude holds it.
-        void post('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } }).catch(
-          () => {},
-        );
+        held = new AbortController();
+        const fields = { tool_name: 'Bash', tool_input: { command: 'ls' } };
+        void post('PermissionRequest', fields, held.signal).catch(() => {});
         await until(() => session.decisions.hasMainHold(), 'the prompt to be held');
+      },
+      promptClosed: async () => {
+        held.abort();
+        await until(() => !session.decisions.hasMainHold(), 'the prompt to close');
       },
     };
   }
@@ -403,15 +441,21 @@ export class Fixtures {
     const thread = '019e0000-0000-7000-8000-0000000000aa';
     const turn = '019e0000-0000-7000-8000-0000000000bb';
     let active = false;
+    let beforeTurn: (() => unknown) | null = null;
     server.createRollout(thread);
-    server.onRequest('thread/read', () => ({
-      thread: {
-        id: thread,
-        ephemeral: false,
-        parentThreadId: null,
-        status: active ? { type: 'active', activeFlags: [] } : { type: 'idle' },
-      },
-    }));
+    server.onRequest('thread/read', async () => {
+      const effect = beforeTurn;
+      beforeTurn = null;
+      await effect?.();
+      return {
+        thread: {
+          id: thread,
+          ephemeral: false,
+          parentThreadId: null,
+          status: active ? { type: 'active', activeFlags: [] } : { type: 'idle' },
+        },
+      };
+    });
     server.onRequest('thread/turns/list', () => ({
       data: active ? [{ id: turn, status: 'inProgress' }] : [],
     }));
@@ -428,6 +472,11 @@ export class Fixtures {
     return {
       session,
       server,
+      beforeTurn: (effect: () => unknown) => {
+        beforeTurn = effect;
+      },
+      transcriptRead: () => null,
+      promptClosed: () => Promise.reject(new Error('Only for Claude')),
       hook: () => Promise.reject(new Error('Codex has no hooks')),
       start: () => until(() => session.input?.context() != null, 'the thread to be attached'),
       took: async () => {
@@ -490,6 +539,9 @@ export class Fixtures {
     return {
       session,
       server: null,
+      beforeTurn: undefined,
+      transcriptRead: () => null,
+      promptClosed: () => Promise.reject(new Error('Only for Claude')),
       hook: run,
       start: (print: Print) => print(report('idle')),
       took: async (lastUserInput: string, print: Print) => {

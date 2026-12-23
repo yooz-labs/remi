@@ -18,12 +18,13 @@ export function createCodexInput(deps: CodexInputDeps): HarnessInputDriver {
       if (deps.current() === null) return 'unavailable';
       return deps.blocked() ? 'prompt_up' : 'ready';
     },
-    submit: async ({ id, text }, admission) => {
-      const context = deps.current();
-      if (context === null) return { outcome: 'refused', code: 'unavailable' };
+    submit: async ({ id, text, conversationId }, admission) => {
+      // The sender's own thread, so that the writer refuses it when it is not the live one. The live
+      // one is never put in its place.
+      if (conversationId === undefined) return { outcome: 'refused', code: 'unavailable' };
       return outcomeOf(
         await deps.writer.send(
-          { id, threadId: context.threadId, text },
+          { id, threadId: conversationId, text },
           () => admission.current(),
           (send) => admission.commit(send),
         ),

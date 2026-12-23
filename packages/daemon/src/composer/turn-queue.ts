@@ -41,6 +41,7 @@ export interface TurnQueueDeps<T> {
   readonly lost: (item: T) => InputRefusal | null;
   /** The turn is over on a positive signal, and nothing holds a message back. */
   readonly idle: () => boolean;
+  /** `cancelled` is asked again at each write, and says yes from the end of the lifetime on. */
   readonly release: (item: T, cancelled: () => boolean) => Promise<InputOutcome>;
   readonly lifetimeMs?: number;
 }
@@ -98,7 +99,11 @@ export class TurnQueue<T> {
 
   private async release(entry: Entry<T>): Promise<void> {
     entry.releasing = true;
-    const outcome = await this.deps.release(entry.item, () => entry.cancelled !== null);
+    const outcome = await this.deps.release(entry.item, () => {
+      // The release can wait for the terminal past the end of the message's lifetime.
+      if (performance.now() >= entry.expiresAt) entry.cancelled ??= 'queue_expired';
+      return entry.cancelled !== null;
+    });
     entry.releasing = false;
     if (outcome.outcome !== 'refused') this.finish(entry, outcome);
     else if (entry.cancelled !== null) {

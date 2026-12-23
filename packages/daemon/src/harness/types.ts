@@ -218,6 +218,8 @@ export interface HarnessInputDriver {
     input: {
       readonly id: string;
       readonly text: string;
+      /** The conversation that the sender was admitted for. See `ComposerSend.conversationId`. */
+      readonly conversationId?: string;
       /** Write only while `turn()` is `idle`, so that the text never joins a running turn. */
       readonly idleOnly?: boolean;
     },

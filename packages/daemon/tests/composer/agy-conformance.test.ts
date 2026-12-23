@@ -41,9 +41,21 @@ describe('agy: a message only while it waits for one', () => {
     expect(await it.send('hello')).toEqual(refused('starting'));
     await it.print(report('idle'));
     expect(await it.send('hello')).toEqual(refused('starting'));
-    await it.print('\x1b[?1049l');
-    expect(await it.send('hello')).toEqual(refused('prompt_up')); // The cursor is still hidden.
+    // Leaving the alternate screen does not make the report before it count.
+    await it.print('\x1b[?1049l\x1b[?25h');
+    expect(await it.send('hello')).toEqual(refused('starting'));
+    expect(await written(it)).toEqual([]);
+    await it.print(`\x1b[?25l${report('idle')}`);
+    expect(await it.send('hello')).toEqual(refused('prompt_up')); // The cursor is hidden.
     await it.print('\x1b[?25h');
+    expect(it.driver.readiness()).toBe('ready');
+    expect(await written(it)).toEqual([]);
+  });
+
+  test('the order inside one read decides whether the idle report counts', async () => {
+    await it.print(`\x1b[?1049h${report('idle')}\x1b[?1049l`);
+    expect(await it.send('hello')).toEqual(refused('starting'));
+    await it.print(`\x1b[?1049h\x1b[?1049l${report('idle')}`);
     expect(it.driver.readiness()).toBe('ready');
     expect(await written(it)).toEqual([]);
   });

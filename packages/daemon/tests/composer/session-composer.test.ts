@@ -13,7 +13,16 @@ import type { InputAdmission } from '../../src/harness/types.ts';
 import { ClaudeInboxWriter } from '../../src/mcp/delegated-session.ts';
 import { SessionInbox } from '../../src/session/session-inbox.ts';
 import { written } from './conformance.ts';
-import { Fixtures, type Launched, open, paste, refused, uncertain, until } from './fixture.ts';
+import {
+  Fixtures,
+  type Launched,
+  open,
+  paste,
+  refused,
+  report,
+  uncertain,
+  until,
+} from './fixture.ts';
 
 let fixtures: Fixtures;
 let it: Launched;
@@ -78,7 +87,7 @@ describe('5. a queue, which no shipped session has', () => {
     expect(await first.final).toMatchObject({ outcome: 'accepted' });
   });
 
-  test('a draft and a prompt delay it', async () => {
+  test('a draft delays it', async () => {
     const waiting = await queue('hello');
     await it.type('mine');
     await it.ended();
@@ -88,9 +97,22 @@ describe('5. a queue, which no shipped session has', () => {
     await until(() => enters() === 1, 'the message');
     await it.took('hello');
     expect(await waiting.final).toMatchObject({ outcome: 'accepted' });
+  });
+
+  test('a prompt that opens while it waits delays it, also after the turn', async () => {
+    const waiting = await queue('hello');
     await it.prompt();
-    const next = await queue('next').catch((error: Error) => error.message);
-    expect(next).toContain('prompt_up');
+    // Not `Stop`, which would end the prompt as well.
+    await it.print(report('working') + report('idle'));
+    expect(it.driver.turn?.()).toBe('idle');
+    expect(it.driver.readiness()).toBe('prompt_up');
+    await Bun.sleep(300);
+    expect(await written(it)).toEqual([]);
+    await it.promptClosed();
+    await until(() => enters() === 1, 'the message');
+    await it.took('hello');
+    expect(await waiting.final).toEqual({ outcome: 'accepted', delivery: 'started' });
+    expect(await written(it)).toEqual([`${paste('hello')}\r`]);
   });
 
   test('a cancelled one is never written', async () => {
@@ -155,6 +177,29 @@ describe('5. a queue, which no shipped session has', () => {
     expect(QUEUE_LIMITS.lifetimeMs).toBe(30 * 60_000);
   });
 
+  test('expires while its release waits for the terminal, with zero bytes', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 600 });
+    const waiting = await queue('hello');
+    // Another write holds the terminal until the message has expired. It is no message itself.
+    it.beforeEnter(() => Bun.sleep(900));
+    const holding = it.pty.submitInput('', undefined, 'dialog');
+    await it.ended();
+    await holding;
+    expect(await waiting.final).toEqual(refused('queue_expired'));
+    expect(await written(it)).toEqual(['\r']);
+    expect(it.pty.input.state).toBe('clean');
+  });
+
+  test('expires between the paste and the Enter, which is then not written', async () => {
+    composer = it.composerWith({ queueWhenBusy: true, queueLifetimeMs: 600 });
+    const waiting = await queue('hello');
+    it.beforeEnter(() => Bun.sleep(900));
+    await it.ended();
+    expect(await waiting.final).toEqual(uncertain('partial_input'));
+    expect(await written(it)).toEqual([paste('hello')]);
+    expect(it.pty.input.state).toBe('draft');
+  });
+
   test('holds 8 messages and 64 KiB', async () => {
     const all = [];
     for (let i = 0; i < 8; i++) all.push(await queue(`message ${i}`));
@@ -175,6 +220,30 @@ describe('5. a queue, which no shipped session has', () => {
     await waiting.final;
     expect(await send('hello', { id })).toEqual(refused('conflict'));
     expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+  });
+
+  test('9. an id that two sends share is known until both have ended', async () => {
+    const id = generateId();
+    const context = it.driver.context() ?? {};
+    // A caller that does not refuse a known id, as `chat_submit_request`.
+    const share = async (text: string) => {
+      const sent = await composer.send({ id, text, context, admission: open() });
+      if (sent.outcome !== 'queued') throw new Error('Not queued');
+      return sent;
+    };
+    const first = await share('first');
+    const second = await share('second');
+    first.cancel('unavailable');
+    await first.final;
+    for (let i = 0; i < 65; i++) {
+      const other = await queue(`other ${i}`);
+      other.cancel('unavailable');
+      await other.final;
+    }
+    expect(await send('replay', { id })).toEqual(refused('conflict'));
+    second.cancel('unavailable');
+    await second.final;
+    expect(await send('replay', { id })).toEqual(refused('conflict'));
   });
 
   test('11. two seconds of silence after an Escape release no queued message', async () => {
@@ -229,6 +298,20 @@ test('the last 64 finished ids are known', async () => {
   const again = (id = '') => it.send('hello', open(), { id, refuseKnownId: true });
   expect(await again(ids[1])).toEqual(refused('conflict'));
   expect(await again(ids[0])).toEqual(refused('tui_busy'));
+});
+
+test('an image that an older client inserted is a draft, with the bytes it always had', async () => {
+  const reference = ' @"/private/some directory/image" ';
+  expect(await it.pty.insertText(reference, () => false)).toBe(false);
+  expect(it.pty.input.state).toBe('clean');
+  expect(await it.pty.insertText(reference, () => true)).toBe(true);
+  expect(await it.send('hello')).toEqual(refused('tui_busy'));
+  expect(await written(it)).toEqual([reference]);
+  // The person's own message takes it along, and the box is empty again.
+  await it.legacy('look');
+  await it.took(`${reference}look`);
+  await it.ended();
+  expect(it.driver.readiness()).toBe('ready');
 });
 
 describe('an older client beside the composer', () => {

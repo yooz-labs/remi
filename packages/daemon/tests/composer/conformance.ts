@@ -10,18 +10,22 @@ import {
   open,
   paste,
   refused,
+  turn,
   uncertain,
   until,
 } from './fixture.ts';
 
-/** What reached the harness: terminal bytes for a managed one, turn requests for Codex. */
+/** What reached the harness: terminal bytes for a managed one, turn requests with their input for Codex. */
 export async function written(of: Launched): Promise<string[]> {
   const bytes = await of.settled();
   if (of.server === null) return bytes === '' ? [] : [bytes];
   expect(bytes).toBe('');
   return of.server.received
     .filter(({ frame }) => /^turn\/(start|steer)$/.test(String(frame['method'])))
-    .map(({ frame }) => String(frame['method']));
+    .map(({ frame }) => {
+      const { input } = frame['params'] as { input: unknown };
+      return `${String(frame['method'])} ${JSON.stringify(input)}`;
+    });
 }
 
 export function conformance(name: HarnessName): void {
@@ -44,7 +48,9 @@ export function conformance(name: HarnessName): void {
         await it.took('one\ntwo');
       }
       expect(await sent).toMatchObject({ outcome: 'accepted', delivery: 'started' });
-      expect(await written(it)).toEqual(managed ? [`${paste('one\ntwo')}\r`] : ['turn/start']);
+      expect(await written(it)).toEqual([
+        managed ? `${paste('one\ntwo')}\r` : turn('turn/start', 'one\ntwo'),
+      ]);
     });
 
     test('1a. a prompt that opened before the text', async () => {
@@ -56,24 +62,12 @@ export function conformance(name: HarnessName): void {
 
     test('1b. a prompt that opens between the text and its Enter', async () => {
       await it.start();
+      it.beforeEnter(() => it.prompt());
       if (managed) {
-        it.beforeEnter(() => it.prompt());
         expect(await it.send('hello')).toEqual(uncertain('partial_input'));
         expect(await written(it)).toEqual([paste('hello')]);
         expect(it.pty.input.state).toBe('draft');
       } else {
-        // Codex takes text and submit in one request. The gap is the read of the thread before it.
-        it.server?.onRequest('thread/read', async () => {
-          await it.prompt();
-          return {
-            thread: {
-              id: it.bindings.getIdentity(it.sessionId)?.harnessSessionId,
-              ephemeral: false,
-              parentThreadId: null,
-              status: { type: 'idle' },
-            },
-          };
-        });
         expect(await it.send('hello')).toEqual(refused('prompt_up'));
         expect(await written(it)).toEqual([]);
       }
@@ -118,7 +112,10 @@ export function conformance(name: HarnessName): void {
     } else {
       test('10. Codex takes text that starts with ! as text', async () => {
         await it.start();
-        expect(await it.send('!ls')).toMatchObject({ outcome: 'accepted' });
+        for (const text of ['!ls', ' !ls']) {
+          expect(await it.send(text)).toMatchObject({ outcome: 'accepted' });
+        }
+        expect(await written(it)).toEqual([turn('turn/start', '!ls'), turn('turn/start', ' !ls')]);
       });
     }
 
@@ -135,10 +132,15 @@ export function conformance(name: HarnessName): void {
         uncertain(managed ? 'partial_input' : 'delivery_unknown'),
       );
       const once = await written(it);
-      expect(once).toEqual(managed ? [paste('first')] : ['turn/start']);
-      if (!managed) return;
-      expect(await it.send('second')).toEqual(refused('tui_busy'));
-      expect(await written(it)).toEqual(once);
+      expect(once).toEqual([managed ? paste('first') : turn('turn/start', 'first')]);
+      if (managed) {
+        expect(await it.send('second')).toEqual(refused('tui_busy'));
+        expect(await written(it)).toEqual(once);
+      } else {
+        // No text is left in a box, so the next message goes out, and the first one not again.
+        expect(await it.send('second')).toMatchObject({ outcome: 'accepted' });
+        expect(await written(it)).toEqual([...once, turn('turn/start', 'second')]);
+      }
     });
 
     if (managed) {
@@ -164,28 +166,52 @@ export function conformance(name: HarnessName): void {
       test(`8. the grant is revoked${again ? ' and given again' : ''} in the gap`, async () => {
         await it.start();
         const grant = await fixtures.grant();
-        const change = async () => {
-          expect(grant.revoke()).toBe(true);
+        // The gap's own failure is lost, so what it did is recorded there and asserted here.
+        const change = { revoked: false, finished: false };
+        it.beforeEnter(async () => {
+          change.revoked = grant.revoke();
           if (again) await grant.grantAgain();
+          change.finished = true;
+        });
+        // `current` never authorizes a write. It always holds here, so only `commit` can refuse.
+        const commits: boolean[] = [];
+        const original: InputAdmission = {
+          current: () => true,
+          commit: (effect) => {
+            const ran = grant.admission.commit(effect);
+            commits.push(ran);
+            return ran;
+          },
         };
+        const sent = await it.send('hello', original);
+        expect(change).toEqual({ revoked: true, finished: true });
+        const before = await written(it);
         if (managed) {
-          it.beforeEnter(change);
-          expect(await it.send('hello', grant.admission)).toEqual(uncertain('partial_input'));
-          expect(await written(it)).toEqual([paste('hello')]);
+          expect(sent).toEqual(uncertain('partial_input'));
+          expect(before).toEqual([paste('hello')]);
+          expect(commits[0]).toBe(true);
+          expect(commits.slice(1)).not.toContain(true);
+          expect(commits.length).toBeGreaterThan(1);
           expect(await it.send('next')).toEqual(refused('tui_busy'));
+          await it.type('\x15');
         } else {
-          let reads = 0;
-          const admission: InputAdmission = {
-            current: () => grant.admission.current(),
-            commit: (effect) => {
-              reads += 1;
-              grant.revoke();
-              return grant.admission.commit(effect);
-            },
-          };
-          expect(await it.send('hello', admission)).toEqual(refused('unavailable'));
-          expect(reads).toBe(1);
-          expect(await written(it)).toEqual([]);
+          expect(sent).toEqual(refused('unavailable'));
+          expect(before).toEqual([]);
+          expect(commits).toEqual([false]);
+        }
+
+        // The device's present grant decides about a new admission, and never revives the old one.
+        expect(await it.send('old', grant.admission)).toEqual(refused('unavailable'));
+        const fresh = await it.send('new', grant.admitAgain());
+        const cleared = managed ? `${paste('hello')}\x15` : '';
+        if (again) {
+          expect(fresh).toMatchObject({ outcome: 'accepted' });
+          expect(await written(it)).toEqual([
+            managed ? `${cleared}${paste('new')}\r` : turn('turn/start', 'new'),
+          ]);
+        } else {
+          expect(fresh).toEqual(refused('unavailable'));
+          expect(await written(it)).toEqual(managed ? [cleared] : []);
         }
       });
     }
@@ -242,6 +268,35 @@ export function conformance(name: HarnessName): void {
     });
 
     if (managed) {
+      test('a report between the paste and the Enter is of another message', async () => {
+        await it.start();
+        it.beforeEnter(() => it.took('hello'));
+        // The same text, but this message's own Enter is not written yet, and no report follows it.
+        expect(await it.send('hello')).toEqual({ outcome: 'accepted', delivery: 'pty_submitted' });
+        expect(await written(it)).toEqual([`${paste('hello')}\r`]);
+      });
+
+      test('an Enter that could be written only after the retry deadline is not written', async () => {
+        await it.start();
+        let commits = 0;
+        const late: InputAdmission = {
+          current: () => true,
+          commit: (effect) => {
+            commits += 1;
+            if (commits === 2) {
+              // Denied once. The next try then wakes long after the 250 ms, and would be allowed.
+              setTimeout(() => Bun.sleepSync(400), 0);
+              return false;
+            }
+            effect();
+            return true;
+          },
+        };
+        expect(await it.send('hello', late)).toEqual(uncertain('partial_input'));
+        expect(commits).toBe(2);
+        expect(await written(it)).toEqual([paste('hello')]);
+      });
+
       test('a grant lock that is busy for a moment does not lose the Enter', async () => {
         await it.start();
         const grant = await fixtures.grant();

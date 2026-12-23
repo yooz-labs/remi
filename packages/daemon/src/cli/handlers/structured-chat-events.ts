@@ -312,6 +312,7 @@ export class StructuredChatService {
           id: value.id,
           text: value.content,
           context: authority.runtime,
+          conversationId: authority.threadId,
           admission: {
             current: () => this.own(authority, () => {}),
             commit: (send) => this.own(authority, send),

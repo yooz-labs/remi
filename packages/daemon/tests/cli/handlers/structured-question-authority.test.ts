@@ -235,6 +235,28 @@ test('an async-answer commit owns the current signed grant, attachment, binding 
     expect(delivered.map((result) => result.outcome)).toEqual(['refused']);
     current = registered;
 
+    // The stored binding and the request name one thread, and the live session has another. The
+    // thread that was admitted decides, so nothing is sent to the live one.
+    const otherThread = generateId();
+    bindings.updateHarnessIdentity(sessionId, 'codex', otherThread);
+    const requestsBefore = server.received.length;
+    await service.handle(
+      id,
+      {
+        type: 'chat_submit_request',
+        id: generateId(),
+        timestamp: new Date().toISOString(),
+        sessionId,
+        seq: 2,
+        binding: { harness: 'codex', harnessSessionId: otherThread },
+        content: 'for another thread',
+      },
+      (result) => delivered.push(result),
+    );
+    expect(delivered[1]).toMatchObject({ outcome: 'refused', code: 'binding_changed' });
+    expect(server.received.length).toBe(requestsBefore);
+    bindings.updateHarnessIdentity(sessionId, 'codex', threadId);
+
     const revoked = service.decisionCommit(id, sessionId);
     trust.removeAuthorizedKey(device.fingerprint);
     await trust.addAuthorizedKey(device.publicKey, 'new grant');

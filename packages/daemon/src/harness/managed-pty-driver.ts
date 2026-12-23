@@ -35,7 +35,7 @@ const ESCAPE_MS = 2_000;
 /** Another process can hold the grant's lock for a moment, which is no revocation. */
 const ENTER_COMMIT_MS = 250;
 
-/** With this as its first visible character, a message is a shell command to Claude and agy (E6). */
+/** With this as its first visible character, a message can run as a shell command (E6). */
 const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
 
 type Turn = 'idle' | 'claimed' | 'running' | 'stopping' | 'interrupted';
@@ -52,6 +52,11 @@ export interface ManagedPtyOptions {
   readonly blocked?: (phase: InputPhase) => Exclude<InputReadiness, 'ready'> | null;
   /** A message may be typed into a running turn that the program itself reported. */
   readonly joinsRunningTurn?: boolean;
+  /**
+   * Whether `text` is a command that the program runs by itself: it starts no turn, is never
+   * reported as a message and never comes back into the box. Default: never.
+   */
+  readonly isCommand?: (text: string) => boolean;
   /** Whether `reported` is `sent`, as the program reports what it took. Default: equal. */
   readonly sameText?: (sent: string, reported: string) => boolean;
   /**
@@ -77,9 +82,10 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   private active = false;
   /** Any state was reported since the last claim. */
   private reported = false;
-  private claimedAt = 0;
   /** The program reported the current turn's message. A command that starts no turn never is. */
   private confirmed = false;
+  /** The current claim's Enter sent a command (`isCommand`). */
+  private command = false;
   /** Enters that Remi pressed and the program has not reported. */
   private unreported = 0;
   /** The last claim ended without a report, and its Enter was retired with it. */
@@ -97,7 +103,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
   constructor(private readonly options: ManagedPtyOptions) {
     const { pty } = options;
     this.removers = [
-      pty.onMessageEnter(() => this.messageEntered()),
+      pty.onMessageEnter((text) => this.messageEntered(text)),
       pty.input.onBareEscape(() => this.escaped()),
       pty.onAgentState(({ state }) => {
         this.reported = true;
@@ -223,6 +229,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     const result = await this.options.pty.submitBracketedInput(text, (phase, write) => {
       if (send.broken) return false;
       send.asked = true;
+      if (send.enterDeadline !== 0 && performance.now() >= send.enterDeadline) return false;
       let ran = false;
       let wrote = false;
       let kept = false;
@@ -233,10 +240,10 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
           if (send.refusal !== null) return;
           if (phase === 'text') {
             send.joined = this.state === 'running';
-            if (!send.joined) {
-              this.claim();
-              send.waiting = this.awaitReport(text);
-            }
+            if (!send.joined) this.claim();
+          } else if (!send.joined) {
+            // Not before: a report that comes earlier is of another message with the same text.
+            send.waiting = this.awaitReport(text);
           }
           wrote = true;
           write();
@@ -295,7 +302,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (this.state === 'idle') return true;
     if (idleOnly) return false;
     if (this.state === 'interrupted') return true;
-    return this.state === 'running' && this.options.joinsRunningTurn === true;
+    return this.state === 'running' && this.confirmed && this.options.joinsRunningTurn === true;
   }
 
   private refusalAt(phase: InputPhase, context: object, idleOnly: boolean): InputRefusal | null {
@@ -317,16 +324,17 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     this.settleEscape();
     this.state = 'claimed';
     this.confirmed = false;
-    this.claimedAt = performance.now();
+    this.command = false;
     this.active = false;
     this.reported = false;
     this.retired = false;
   }
 
   /** Remi pressed Enter for a message, through this driver or on a path that does not know it. */
-  private messageEntered(): void {
+  private messageEntered(text: string): void {
     this.unreported += 1;
     if (this.state === 'idle' || this.state === 'interrupted') this.claim();
+    if (this.state === 'claimed') this.command = this.options.isCommand?.(text) === true;
   }
 
   private awaitReport(text: string): Confirmation {
@@ -361,9 +369,10 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     this.unreported = Math.max(0, this.unreported - 1);
   }
 
+  /** The turn goes on as what it was: work alone does not say that the message was taken. */
   private continued(): void {
     this.settleEscape();
-    this.state = 'running';
+    this.state = this.confirmed ? 'running' : 'claimed';
   }
 
   private settleEscape(): void {
@@ -373,13 +382,21 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
 
   private escaped(): void {
     if (this.state === 'idle' || this.closed) return;
-    // An old claim that was never reported was a command, so no message of it can come back.
-    const command = !this.confirmed && performance.now() - this.claimedAt > CONFIRM_MS;
+    // Nothing can come back into the box when all that was sent is a command. That no report came is
+    // no proof of one: a message that waits, or whose report was lost, looks the same.
+    const command = this.command && !this.confirmed && this.unreported <= 1;
     this.settleEscape();
     this.state = 'stopping';
     this.escapeTimer = setTimeout(() => {
-      const silent = !this.options.pty.agentState.hasReported || (command && !this.reported);
-      if (this.state === 'stopping' && silent) this.state = 'interrupted';
+      // A claim since which the program reported nothing at all began no turn that could go on.
+      const silent =
+        !this.options.pty.agentState.hasReported || (!this.confirmed && !this.reported);
+      if (this.state !== 'stopping' || !silent) return;
+      this.state = 'interrupted';
+      if (command) {
+        this.retireEnter();
+        this.retired = true;
+      }
     }, ESCAPE_MS);
     this.escapeTimer.unref?.();
     if (!command) this.checkPutBack();
