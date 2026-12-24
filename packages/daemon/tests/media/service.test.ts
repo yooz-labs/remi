@@ -376,6 +376,21 @@ describe('fetching', () => {
   );
 
   test(
+    'an entry that now holds another image is gone',
+    async () => {
+      const { client, ref, child, history } = await connected([big()]);
+      const last = history.entries.at(-1) as { message: { content: Array<{ content: unknown }> } };
+      const [result] = last.message.content;
+      if (!result) throw new Error('No step');
+      result.content = [imageBlock(pngOf(png(100, 100, 100_001)))];
+      writeFileSync(fileOf(child), history.text);
+      // The same entry in the same place, and its line is longer.
+      expect(await client.beginMedia(ref)).toEqual(refusal('gone'));
+    },
+    TIMEOUT,
+  );
+
+  test(
     'a session that is hidden from devices gives none',
     async () => {
       const { client, ref, child } = await connected([big()]);

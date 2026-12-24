@@ -284,6 +284,20 @@ files with zero failures, including held-No responsiveness during an active
 conformance, physical-device UI, empty-file support or larger payloads. Keep
 #1170 open for those scopes.
 
+### Images of the chat history (2026-12-24)
+
+[ADR 0054](../.context/decisions/0054-images-of-the-chat-history.md) adds a third use of the pull: the images that a session's own history holds.
+It takes the chunk size, the frame limit, the encodings, the refusal of a transfer without its owner and the lifetimes from the file download, and differs in four points:
+
+- It reads no project file and takes no path. A `ref` names an entry of the history and an image in it.
+- It writes nothing. The bytes stay in the memory of the session process, at most 64 MiB, so there is no reservation, journal or cleanup, and no completion message.
+- It is offered to a client that asks with `chat_media`, on the relay, on signed `wss://` and on the same computer, and never on plain `ws://` from another one.
+- On the relay it has its own lane behind every other message, and one transfer for each channel.
+
+The client checks the length and the SHA-256, and decodes the image itself.
+The source suite runs a 10 MiB image through the source Worker with a held "No" and a message sent beside it (`tests/integration/chat-media-relay.test.ts`).
+It does not establish deployed Worker, signed app or physical device behavior.
+
 ## Spike plan and Xcode handoff
 
 No helper or decoder dependency is selected by this proposal.
