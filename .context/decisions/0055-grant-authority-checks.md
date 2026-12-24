@@ -119,8 +119,8 @@ After a busy check, the readiness publisher retries off the main loop for up to 
 It recomputes readiness and sends a scoped hello inside the lock without replaying history or pending questions.
 A refusal caused by a busy grant lock can send a generic `busy` immediately after a read-only authority check.
 Other admitted file-download and image-upload refusals can wait off the main loop for up to one second.
-Delivery rechecks the attachment and the grant that asked, and sends nothing to another one.
-A caller whose transfer belongs to an earlier grant or attachment, or whose service has closed, hears `unavailable`.
+Delivery rechecks the owner. An upload caller that is no longer the owner, or whose service has closed, hears `unavailable` on the connection that asked, and never a reason.
+A download refusal goes only to the attachment and the grant that asked, and says `unavailable` when the transfer belongs to an earlier one.
 A still-attached upload caller whose grant was revoked gets `unavailable`.
 Malformed upload refusals decide their code at delivery, and download invalidation joins terminal refusal work before releasing roots.
 Browser link receiver contention uses its existing `capacity` response without consuming the request sequence.

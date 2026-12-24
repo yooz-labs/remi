@@ -865,12 +865,11 @@ export class ImageStagingService {
       return;
     }
     const id = authority.connection.id;
-    const stillAttached = () =>
-      this.host.sessionRegistry.getAttachmentToken(id) === authority.attachment &&
-      this.direct(id) === authority.connection;
+    // The connection that asked hears `unavailable` when it is no longer the owner, never a reason.
+    const connected = () => this.direct(id) === authority.connection;
     const busy = () => {
       try {
-        if (!stillAttached()) return;
+        if (!connected()) return;
         let code: ImageStagingRefusalCode = 'busy';
         try {
           this.look(authority, false);
@@ -889,7 +888,7 @@ export class ImageStagingService {
     try {
       await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
         entered = true;
-        if (!stillAttached()) return;
+        if (!connected()) return;
         try {
           // A device that lost its grant or enrollment hears `unavailable`, and nothing more.
           this.assertOwner(authority, epoch, false);

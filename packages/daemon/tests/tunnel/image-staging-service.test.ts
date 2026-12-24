@@ -887,21 +887,16 @@ test('actual duplicate attach preserves a live token but reattach ends the origi
   expect(f.registry.getAttachmentToken(f.owner.id)).toBeUndefined();
   expect(f.registry.attachConnection(f.sessionId, f.owner.id).success).toBe(true);
   expect(f.registry.getAttachmentToken(f.owner.id)).not.toBe(token);
-  const responses: ImageStagingResponse[] = [];
-  await f.service.handle(
-    f.owner.id,
-    {
-      type: 'image_upload_chunk',
-      id: generateId(),
-      timestamp: new Date().toISOString(),
-      sessionId: f.sessionId,
-      transferId: accepted.transferId,
-      seq: 0,
-      data: bytes.subarray(0, 32768).toString('base64url'),
-    },
-    (response) => responses.push(response),
-  );
-  expect(responses).toEqual([]);
+  const refused = await invoke(f.service, f.owner.id, {
+    type: 'image_upload_chunk',
+    id: generateId(),
+    timestamp: new Date().toISOString(),
+    sessionId: f.sessionId,
+    transferId: accepted.transferId,
+    seq: 0,
+    data: bytes.subarray(0, 32768).toString('base64url'),
+  });
+  expect(refused.type === 'image_upload_refused' && refused.code).toBe('unavailable');
   await f.service.maintain();
   expect(f.ledger()[0]?.state).toBe('settled');
   expect(f.ledger()[0]?.charge).toBe(0);
@@ -1319,17 +1314,16 @@ test('closing during completion joins the same retirement and cannot publish a s
   const f = await fixture();
   const { bytes, accepted } = await start(f, 'fixture.jpg');
   await chunks(f, accepted.transferId, bytes);
-  const responses: ImageStagingResponse[] = [];
-  const completion = f.service.handle(
+  const completion = invoke(
+    f.service,
     f.owner.id,
     operation(f, accepted.transferId, 'image_upload_complete'),
-    (response) => responses.push(response),
   );
   const closing = f.service.close();
   expect(f.service.close()).toBe(closing);
   expect(await closing).toBe(true);
-  await completion;
-  expect(responses).toEqual([]);
+  const result = await completion;
+  expect(result.type === 'image_upload_refused' && result.code).toBe('unavailable');
   expect(f.ledger().filter((row) => row.state !== 'settled')).toHaveLength(0);
 });
 
@@ -1653,7 +1647,6 @@ for (const event of ['busy', 'reattach', 'close', 'retire'] as const) {
     else if (event === 'retire') {
       await pollUntil(() => responses.length > 0, 1000, 'deferred malformed refusal');
       expect(responses).toMatchObject([{ code: 'unavailable' }]);
-    } else if (event === 'close') expect(responses).toMatchObject([{ code: 'unavailable' }]);
-    else expect(responses).toEqual([]);
+    } else expect(responses).toMatchObject([{ code: 'unavailable' }]);
   }, 10_000);
 }
