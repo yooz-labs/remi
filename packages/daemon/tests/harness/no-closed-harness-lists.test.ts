@@ -2,10 +2,9 @@
  * Neutral daemon code learns which harnesses exist from `HARNESS_LAUNCH`, never from a list of its
  * own (card U3c). `helpers/harness-lists.ts` names the forms it finds and the ones it cannot.
  *
- * Every place outside `harness/` that names a harness id is listed here with its function and how
- * often it does so, and the lists must match the source exactly: a new comparison fails as
- * unexpected and a removed one as stale. The reason says what the place does for the harnesses it
- * names, which is also what a new harness does not get there.
+ * The scan checks the exact counts of listed matches outside `harness/` and the named feature
+ * files. A new match fails as unexpected and a removed one as stale. The two member tables each
+ * count as one match, with no fixed member count.
  */
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -511,11 +510,22 @@ describe('the detector', () => {
     ['a switch', "switch (id) { case 'codex': break; }", ["case 'codex'"]],
     ['a union', "type Id = 'claude' | 'agy';", ["'claude' | 'agy'"]],
     ['a list', "const all = ['claude', 'codex'];", ['[claude, codex]']],
+    [
+      'a named list of one',
+      "const only = ['codex'] as const; only.some(x => x === id);",
+      ['[codex]'],
+    ],
     ['an object lookup', 'const run = { claude: a, codex: b }[id];', ['{ claude, codex }']],
+    ['an object lookup with one key', 'const action = { codex: run }[id];', ['{ codex }']],
     ['quoted and computed keys', "const m = { 'codex': a, ['agy']: b };", ["{ codex, ['agy'] }"]],
     ['shorthand and method keys', 'const m = { claude, codex() {} };', ['{ claude, codex }']],
     ['a Map', "const m = new Map([['claude', 1], ['codex', 2]]);", ['new Map[claude, codex]']],
     ['a Map of one', "const m = new Map([['codex', 2]]);", ['new Map[codex]']],
+    [
+      'a Map from a named list of one',
+      "const entries = [['codex', 2]] as const; const m = new Map(entries);",
+      ['[codex]'],
+    ],
     ['a Set of one', "if (new Set(['codex']).has(id)) run();", ['new Set[codex]']],
     ['a typed Set', "const s = new Set<string>(['codex'] as const);", ['new Set[codex]']],
     ['a list of one, asked', "if (['codex'].includes(id)) run();", ['[codex]']],

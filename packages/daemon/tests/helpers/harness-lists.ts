@@ -3,9 +3,10 @@
  * takes (`no-closed-harness-lists.test.ts`). It parses the text and reads syntax only.
  *
  * Found: a comparison or `case` with an id; a union type of two or more ids; an array or object
- * literal naming two or more; a `new Set`, a `new Map` or a method call on an array literal
- * (`['codex'].includes(id)`) naming even one; and a constant whose value is an id. Parentheses,
- * `as`, `satisfies`, `!` and constants of the same file are seen through.
+ * literal naming two or more; an array literal used as a receiver, an indexed object literal, or
+ * an array passed to `new Set` or `new Map` naming even one; a named array of ids or map entries;
+ * and a constant whose value is an id. Parentheses, `as`, `satisfies`, `!` and constants of the
+ * same file are seen through.
  *
  * Not found: an id that reaches the comparison through a `let`, a parameter, an object member or
  * an import (the constant itself is still found in the file that declares it), and an id that is
@@ -110,7 +111,10 @@ export function harnessLists(file: string, source: string): HarnessListMatch[] {
     if (isIdConstant(node)) return text();
     if (ts.isObjectLiteralExpression(node)) {
       const keys = node.properties.map(keyOf).filter((key) => key !== undefined);
-      return keys.length >= 2 ? `{ ${keys.join(', ')} }` : undefined;
+      const outer = outermost(node);
+      const indexed =
+        ts.isElementAccessExpression(outer.parent) && outer.parent.expression === outer;
+      return keys.length >= (indexed ? 1 : 2) ? `{ ${keys.join(', ')} }` : undefined;
     }
     if (ts.isNewExpression(node) && ['Set', 'Map'].includes(node.expression.getText(parsed)))
       return listText(`new ${node.expression.getText(parsed)}`, node.arguments?.[0], 1);
@@ -122,7 +126,12 @@ export function harnessLists(file: string, source: string): HarnessListMatch[] {
         (ts.isPropertyAccessExpression(outer.parent) ||
           ts.isElementAccessExpression(outer.parent)) &&
         outer.parent.expression === outer;
-      return listText('', node, receiver ? 1 : 2);
+      const named =
+        ts.isVariableDeclaration(outer.parent) &&
+        ts.isIdentifier(outer.parent.name) &&
+        outer.parent.initializer === outer &&
+        node.elements.every(listed);
+      return listText('', node, receiver || named ? 1 : 2);
     }
     return undefined;
   }

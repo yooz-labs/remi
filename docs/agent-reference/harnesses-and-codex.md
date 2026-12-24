@@ -199,4 +199,9 @@ Some existing tests pin today's three harnesses, or say that `opencode` has no a
 - **Status bar.** `startWrapperRuntime` (`cli/wrapper-runtime.ts`) reserves the bottom terminal row for Remi's status bar for Claude and Antigravity only. Add the harness if its terminal program redraws correctly with one row less.
 - **Dispose on exit.** `registerExitCleanup` (`cli/hub-runtime.ts`) disposes the sessions when the process exits for Antigravity only, because its adapter must remove the hooks it wrote into the workspace. Add the harness if its adapter leaves something behind that only `dispose` removes.
 
-**Features that name their harnesses** are not part of launching. A new harness goes without them until each is extended: profiles and usage, delegated workers, staged images, structured chat, compaction, browser links, file download and the terminal view. `no-closed-harness-lists.test.ts` lists every such place outside `harness/` with its reason, and fails when one is added or removed. A help page of its own (`harnessHelp` in `cli/help.ts`) is optional.
+**Features that name their harnesses** include profiles and usage, delegated workers, staged images, structured chat, compaction, browser links, file download and the terminal view. Extend each feature when the new harness supports it. A help page of its own (`harnessHelp` in `cli/help.ts`) is optional.
+
+`no-closed-harness-lists.test.ts` checks TypeScript under `packages/daemon/src/` for equality comparisons, switch cases and constants naming an id, unions of two or more ids, and array or object literals naming two or more ids.
+It also catches single entries in named arrays of ids or map entries, array literals used as receivers or passed to `new Set` or `new Map`, and object literals indexed directly.
+The guard checks exact counts for the entries in `allowed` and counts `harnessEntries` and `harnessHelp` as one match each regardless of their member counts.
+The exact-count scan skips `harness/` and the individual profile and delegation paths named in `featureFiles`, which have a separate check that each still names a harness.
