@@ -864,6 +864,10 @@ describe('every result code', () => {
 
 describe('a late refusal of a message with a reply and an image', () => {
   /** Queued, so that the draft can change before the refusal. `refuse` ends its lifetime. */
+  const expireQueue = (child: ReturnType<ComposerFixture['child']>) => {
+    for (const entry of Reflect.get(Reflect.get(child.composer, 'queue'), 'entries'))
+      Reflect.set(entry, 'expiresAt', 0);
+  };
   const queued = async (
     options: ComposerFixtureOptions = { mode: 'direct', harnesses: ['opencode'] },
   ) => {
@@ -879,11 +883,7 @@ describe('a late refusal of a message with a reply and an image', () => {
     expect(app.send('older')).toBe(true);
     await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
     expect(draftOf(app)).toEqual(EMPTY);
-    const refuse = () => {
-      for (const entry of Reflect.get(Reflect.get(child.composer, 'queue'), 'entries'))
-        Reflect.set(entry, 'expiresAt', 0);
-    };
-    return { fixture, app, child, refuse };
+    return { fixture, app, child, refuse: () => expireQueue(child) };
   };
   const quoted = (content: string) => ({ id: crypto.randomUUID(), content }) as unknown as UIMessage;
   type Draft = { text: string; reply: string | null; images: string[] };
@@ -984,6 +984,59 @@ describe('a late refusal of a message with a reply and an image', () => {
   /** What another tab does: it saves a draft for this session, and this tab hears nothing of it. */
   const elsewhere = (app: AppClient) =>
     localStorage.setItem(draftKeyOf(app.now().session.activeSessionId ?? ''), 'from another tab');
+
+  test(
+    'stays on its row when another tab saved a newer draft before this tab sent its older one',
+    async () => {
+      const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
+      const child = fixture.child('opencode');
+      app.direct(child.port);
+      await app.open(child.sessionId);
+      await app.ready();
+      await child.command('busy');
+      const box = await app.box();
+      await box.type('older');
+      elsewhere(app);
+      expect(box.text).toBe('older');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && box.text === '', 'the hand-off');
+      await Bun.sleep(50); // Longer than the box takes to save itself.
+      expect(app.draft).toBe('from another tab');
+      expireQueue(child);
+      await app.until(() => outcomeOf(app) === 'refused' || app.refusal, 'the refusal');
+      await Bun.sleep(50);
+      expect(app.draft).toBe('from another tab');
+      expect(box.text).toBe('');
+      expect(app.rows).toMatchObject([{ state: 'failed', unsent: { text: 'older' } }]);
+      // Asked for it, the person sees what is in the way first.
+      putBack(app);
+      await app.until(() => box.text === 'from another tab', 'the newer draft');
+      expect(app.rows).toHaveLength(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'leaves no saved draft behind, and comes back into it, when no other tab touched it',
+    async () => {
+      const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
+      const child = fixture.child('opencode');
+      app.direct(child.port);
+      await app.open(child.sessionId);
+      await app.ready();
+      await child.command('busy');
+      const box = await app.box();
+      await box.type(' older ');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && app.draft === '', 'the hand-off');
+      expireQueue(child);
+      await app.until(() => box.text === 'older' && app.draft === 'older', 'the message');
+      expect(app.rows).toEqual([]);
+      // Emptied by the person, the box takes the saved text with it, as before.
+      await box.type('');
+    },
+    TIMEOUT,
+  );
 
   test(
     'stays on its row when another tab saved a draft, and the box is not on screen',

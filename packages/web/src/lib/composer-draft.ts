@@ -68,6 +68,18 @@ export function writeDraft(key: string, text: string): boolean {
   }
 }
 
+/**
+ * A Send took `sent` out of the box, so it goes from the storage too. A draft that another tab saved
+ * since stays: this tab never showed it, and nobody sent it.
+ */
+export function clearSentDraft(key: string, sent: string): void {
+  try {
+    if (localStorage.getItem(key) === sent) localStorage.removeItem(key);
+  } catch {
+    // Storage may be disabled (private mode).
+  }
+}
+
 const revisions = new Map<string, number>();
 
 /**
