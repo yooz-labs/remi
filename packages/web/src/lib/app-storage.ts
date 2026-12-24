@@ -77,6 +77,7 @@ export function loadSettings(): AppSettings {
         ...DEFAULT_SETTINGS,
         ...parsed,
         theme: parseThemeSetting(parsed?.theme) ?? DEFAULT_SETTINGS.theme,
+        imagesInChat: parsed?.imagesInChat === 'line' ? 'line' : DEFAULT_SETTINGS.imagesInChat,
       };
     }
   } catch (err) {

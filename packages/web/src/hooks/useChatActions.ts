@@ -153,6 +153,7 @@ export function useChatActions({
     | 'submitComposer'
     | 'routeComposerImages'
     | 'composerImages'
+    | 'forgetSentImages'
   >;
   session: Pick<
     ReturnType<typeof useSessionState>,
@@ -196,6 +197,7 @@ export function useChatActions({
     submitComposer,
     routeComposerImages,
     composerImages,
+    forgetSentImages,
   } = manager;
   const {
     messages,
@@ -243,6 +245,22 @@ export function useChatActions({
     if (selectedImageConnectionId && selectedImageSessionId)
       routeComposerImages(selectedImageConnectionId, selectedImageSessionId);
   }, [selectedImageConnectionId, selectedImageSessionId, routeComposerImages]);
+  // The previews of a message go with its row, and those of a session with the session. Only what was
+  // here before can go: a message takes its images before its row is drawn.
+  const imageRowsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const here = new Set<string>();
+    for (const rows of [messages, ...resyncSurvivorsRef.current.values()])
+      for (const { id, imageCount } of rows) if (imageCount) here.add(id);
+    for (const id of imageRowsRef.current) if (!here.has(id)) forgetSentImages({ requestId: id });
+    imageRowsRef.current = here;
+  }, [messages, forgetSentImages]);
+  const sessionIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const here = new Set<string>(sessions.map(({ id }) => id));
+    for (const id of sessionIdsRef.current) if (!here.has(id)) forgetSentImages({ sessionId: id });
+    sessionIdsRef.current = here;
+  }, [sessions, forgetSentImages]);
   const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
   // All pending prompts for the active session (main + any subagents), oldest
   // first; rendered as a stack of cards (#437).

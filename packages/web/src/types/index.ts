@@ -437,6 +437,8 @@ export interface AppSettings {
   readonly sound: boolean;
   readonly autoReconnect: boolean;
   readonly showTimestamps: boolean;
+  /** The images in the chat: small previews, or one line that opens them. */
+  readonly imagesInChat: 'previews' | 'line';
 }
 
 /** @deprecated Unused v1 code-room configuration (#1202). */
@@ -463,4 +465,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sound: true,
   autoReconnect: true,
   showTimestamps: true,
+  imagesInChat: 'previews',
 };

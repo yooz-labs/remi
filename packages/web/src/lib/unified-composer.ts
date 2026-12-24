@@ -8,6 +8,7 @@
 
 import { draftKeyOf, touchDraft } from '@/lib/composer-draft';
 import { type ImageUploadContext, ImageUploadController } from '@/lib/image-upload';
+import type { SentImages } from '@/lib/sent-images';
 import { harnessName } from '@/lib/session-display';
 import type { ConnectionId } from '@/types';
 import {
@@ -225,6 +226,8 @@ export interface ComposerImagesHost {
   context(connectionId: ConnectionId, sessionId: string): ImageUploadContext | null;
   send(connectionId: ConnectionId, request: ImageStagingRequest): boolean;
   changed(): void;
+  /** Keeps a preview of what was staged, for the message that takes it. */
+  readonly previews?: SentImages;
 }
 
 interface Chip {
@@ -319,6 +322,7 @@ export class ComposerImages {
             () => this.expire(chip),
             Math.max(0, Date.parse(artifactExpiresAt) - Date.now()),
           );
+          this.host.previews?.stage(id, connectionId, sessionId, file);
           this.show(chip, { phase: 'staged', progress: 1 });
         },
       },
@@ -372,7 +376,7 @@ export class ComposerImages {
   }
 
   /** Every image of the draft, off the draft, for one message. Null while one of them is not staged. */
-  take(connectionId: ConnectionId, sessionId: string): TakenImages | null {
+  take(connectionId: ConnectionId, sessionId: string, requestId: string): TakenImages | null {
     this.route(connectionId, sessionId);
     this.sync();
     const chips = this.chips.get(sessionId) ?? [];
@@ -380,13 +384,17 @@ export class ComposerImages {
     if (chips.some(({ view }) => view.phase !== 'staged') || !artifactIds.every((id) => id !== null))
       return null;
     this.put(sessionId, []);
+    const ids = chips.map(({ id }) => id);
+    this.host.previews?.take(requestId, ids);
     if (chips.length > 0) this.host.changed();
     return {
       artifactIds,
       giveBack: (gone) => {
         if (chips.length === 0) return;
         this.put(sessionId, chips);
-        for (const chip of chips) if (gone || !this.owned(chip)) this.expire(chip);
+        this.host.previews?.giveBack(ids);
+        for (const chip of chips)
+          if (gone || !usable(chip) || !this.owned(chip)) this.expire(chip);
         this.host.changed();
       },
     };
@@ -419,6 +427,8 @@ export class ComposerImages {
     if (chip.expiry) clearTimeout(chip.expiry);
     chip.expiry = null;
     chip.artifactId = null;
+    // One that a message took stays with the message.
+    this.host.previews?.discard(chip.id);
   }
   private show(chip: Chip, more: Partial<ComposerImage>): void {
     chip.view = { ...chip.view, ...more };
