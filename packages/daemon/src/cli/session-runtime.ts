@@ -342,20 +342,11 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                       {
                         ...sessionListBroadcastDeps(),
                         currentOwnedSession: deps.currentOwnedSession,
-                        withFileDownloadAvailability: async (id, publish) => {
-                          const service = deps.endpoints.fileDownloadSessionHost?.service;
-                          if (service) await service.withAvailability(id, publish);
-                          else publish(false);
-                        },
-                        buildHelloAck: (connId, sid, current, fileDownload) =>
+                        buildHelloAck: (connId, sid, current) =>
                           createConnectionHello(
                             {
                               machine: machineDescriptor,
-                              capabilitiesForConnection: (id) =>
-                                capabilitiesForConnection(
-                                  id,
-                                  fileDownload === undefined ? undefined : { fileDownload },
-                                ),
+                              capabilitiesForConnection,
                               harnesses: () => deps.harnessRegistry.available(),
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,

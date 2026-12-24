@@ -78,7 +78,7 @@ An effect writes, reserves, invokes, or sends inside the callback.
 | `SecurePushStore` | `checkAuthority` and the `isCurrentAuthorityInsideLock` predicate. `SecurePushTransport.guard` uses `withCurrentSubscription` to check eligibility, but that wrapper can normalize the store. | `captureAuthority` can migrate and activate. `register`, `unregister`, `renew`, `subscriptionState`, `listCurrent` and `withCurrentSubscription` can write registration, lease or normalization state. `withCurrentSubscription` also wraps the final send in `SecurePushTransport` and `LocalPushForwardService` and the native answer ledger's claim and commit. |
 | `withLegacyPushEligibility` | `spawnRemiDaemon` asks whether to keep the legacy push secret in the child's environment. | The helper can activate the latch. `PushClient` invokes the legacy network request inside it. |
 | `HubRelay` | `readAuthority`, via `SecurePushStore.checkAuthority`, is used by READY checks including the emitter. Notification enrollment and revoke also compare grant captures. | The terminal lane's `enqueueTerminal` path acquires the original grant to assign an ordered send counter. Pairing and revoke call the store writers above. |
-| `StructuredChatEvents` and `session-launcher` | Chat capture and capability checks can migrate a legacy grant. Chat `own` with empty callback and adapter `current` only recheck. Readiness captures an original grant and recomputes sibling capabilities at publication. | Chat `decisionCommit` protects answers, and `own` protects the driver send and result. The scoped hello is built and published inside the original grant lock. |
+| `StructuredChatEvents` and `session-launcher` | Chat capture and capability checks can migrate a legacy grant. Chat `own` with empty callback and adapter `current` only recheck. Readiness captures an original grant and recomputes sibling capabilities at publication. | Chat `decisionCommit` protects answers, and `own` protects the driver send and result. The deferred readiness hello is built and published inside the original grant lock. |
 | `SessionComposerService` and `SubagentControlService` | Composer and subagent capture compare the original connection and session and can migrate the grant. | Composer `locked` also protects submission and delivery. Subagent `own` protects inbox control and result delivery. |
 | `TerminalViewService.grant` | `isAvailable` (with legacy migration) and `maintain` check authority. | `handle` admits or updates views and can send replies. Scheduling borrows the view and delivers a frame. |
 | Browser link session host and service | Session startup checks before and after the await, with migration on the initial capture. `isAvailable` can also migrate. | `withGrant` guards receiver reservation, changes and replies. `guard` protects selected URL delivery, results and ended notices. |
@@ -106,7 +106,11 @@ During an orderly shutdown, already numbered data can drain only while its captu
 If a numbered frame cannot leave because authority was revoked or did not recover within two seconds, the channel uses the failure close.
 An authenticated BYE cannot skip that counter.
 If no numbered data must be suppressed, the hub sends an authenticated BYE.
-File-download roots are opened and the capability is advertised inside the captured grant's lock.
+The initial attach, resume reply and binding announcement complete synchronously.
+The file-download capability check opens and closes its directory roots inside one nonwaiting grant-lock attempt.
+A busy or failed check omits the capability from the immediate hello.
+After a busy check, the readiness publisher retries off the main loop for up to one second for the original connection and attachment.
+It recomputes readiness and sends a scoped hello inside the lock without replaying history or pending questions.
 An admitted file-download or image-upload refusal acquires the original grant off the main loop with a one-second limit.
 On a lock timeout, a read-only check can authorize a generic `busy` reply.
 Browser link receiver contention uses its existing `capacity` response without consuming the request sequence.

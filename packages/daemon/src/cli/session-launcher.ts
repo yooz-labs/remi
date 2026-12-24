@@ -37,6 +37,7 @@ import type { TerminalViewService } from '../terminal/view-service.ts';
 import type { TranscriptWatcher } from '../transcript/transcript-watcher.ts';
 import type { BrowserLinkService } from '../tunnel/browser-link-service.ts';
 import { BrowserLinkSessionHost } from '../tunnel/browser-link-session-host.ts';
+import type { FileDownloadReadinessTarget } from '../tunnel/file-download-service.ts';
 import { FileDownloadSessionHost, launchDownloadRoots } from '../tunnel/file-download-session-host';
 import type { FileDownloadSessionHost as FileDownloadSessionHostType } from '../tunnel/file-download-session-host.ts';
 import type { CurrentOwnedSession } from './current-session.ts';
@@ -54,7 +55,10 @@ interface CreateSessionHostsDeps {
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
   readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
-  readonly publishDownloadReadiness: (sessionId: string) => void;
+  readonly publishDownloadReadiness: (
+    sessionId: string,
+    target?: FileDownloadReadinessTarget,
+  ) => void;
   readonly publishSessionReadiness: (
     sessionId: string,
     feature: 'terminal_view' | 'file_download' | 'browser_links',
@@ -119,7 +123,7 @@ export function createSessionHosts(deps: CreateSessionHostsDeps) {
         env: process.env,
         configuredProfiles: currentProfiles,
       }),
-      onReady: (id) => deps.publishDownloadReadiness(id),
+      onReady: (id, target) => deps.publishDownloadReadiness(id, target),
     });
   }
 }
@@ -478,13 +482,15 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
       publishSessionReadiness(sessionId, 'terminal_view');
     });
   }
-  function publishDownloadReadiness(sessionId: UUID): void {
-    publishSessionReadiness(sessionId, 'file_download');
+  const pendingDownloadReadiness = new Map<object, { context: object; grant: string }>();
+  function publishDownloadReadiness(sessionId: UUID, target?: FileDownloadReadinessTarget): void {
+    publishSessionReadiness(sessionId, 'file_download', target);
   }
   /** Refresh only an attached original actor with current service-specific readiness. */
   function publishSessionReadiness(
     sessionId: UUID,
     feature: 'file_download' | 'browser_links' | 'terminal_view',
+    target?: FileDownloadReadinessTarget,
   ): void {
     const owner =
       feature === 'browser_links'
@@ -496,7 +502,8 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
     const session = sessionRegistry.getSession(sessionId);
     const adapter = registry.getAdapter('websocket');
     if (!owner || !context || !session || !(adapter instanceof WebSocketAdapter)) return;
-    for (const id of session.attachedConnections) {
+    const targets = target ? [target.connectionId] : session.attachedConnections;
+    for (const id of targets) {
       try {
         const connection = adapter.getDirectConnection(id);
         const key = connection ? connectionDeviceKey(connection) : null;
@@ -513,7 +520,12 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         const actor = connectionDeviceIdentity(connection, grant);
         const original = actor && grant ? { ...actor, grant } : null;
         const current = currentOwnedSession();
-        if (!original || current?.sessionId !== sessionId) continue;
+        if (
+          !original ||
+          (target && original.grant !== target.grant) ||
+          current?.sessionId !== sessionId
+        )
+          continue;
         const sendReadiness = (epoch: string | null) => {
           const identity = bindingStore.getIdentity(sessionId);
           const actor = connectionDeviceIdentityInsideLock(
@@ -575,16 +587,36 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             pendingPush.sent.add(id);
           }
         };
-        let entered = false;
-        try {
-          deps.relayTrust.withAuthorizationEpochNonblocking(key, (epoch) => {
-            entered = true;
-            sendReadiness(epoch);
-          });
-        } catch (error) {
-          if (!entered && error instanceof InterprocessFileLockError && error.retryable)
-            void deps.relayTrust.withAuthorizationEpochAsync(key, sendReadiness).catch(() => {});
-        }
+        const acquireAndSend = async () => {
+          let entered = false;
+          try {
+            deps.relayTrust.withAuthorizationEpochNonblocking(key, (epoch) => {
+              entered = true;
+              sendReadiness(epoch);
+            });
+          } catch (error) {
+            if (!entered && error instanceof InterprocessFileLockError && error.retryable)
+              await deps.relayTrust.withAuthorizationEpochAsync(key, sendReadiness);
+          }
+        };
+        if (feature === 'file_download') {
+          const pending = pendingDownloadReadiness.get(attachment);
+          if (pending?.context === context && pending.grant === original.grant) continue;
+          const publication = { context, grant: original.grant };
+          pendingDownloadReadiness.set(attachment, publication);
+          const publish = () => {
+            void acquireAndSend()
+              .catch(() => {})
+              .finally(() => {
+                if (pendingDownloadReadiness.get(attachment) === publication)
+                  pendingDownloadReadiness.delete(attachment);
+              });
+          };
+          // Capture now, while the initial hello is being built. Publish after the attach reply,
+          // even if the writer releases the lock before the next acquisition attempt.
+          if (target) queueMicrotask(publish);
+          else publish();
+        } else void acquireAndSend().catch(() => {});
       } catch {
         // Best-effort metadata only; failure grants no capability and sends no stale snapshot.
       }

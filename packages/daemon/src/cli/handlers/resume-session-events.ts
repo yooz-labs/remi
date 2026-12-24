@@ -164,8 +164,7 @@ export interface ResumeSessionHandlerDeps {
    * test gives another list to see it reach each ack.
    */
   capabilities?: readonly string[];
-  capabilitiesForConnection?: (id: UUID, fileDownload?: boolean) => readonly string[];
-  withFileDownloadAvailability?: (id: UUID, publish: (available: boolean) => void) => Promise<void>;
+  capabilitiesForConnection?: (id: UUID) => readonly string[];
   acceptsTypedChat?: ((sessionId: UUID) => boolean | undefined) | undefined;
   chatMode?: ((sessionId: UUID) => SessionChatMode | undefined) | undefined;
   composer?: ((connectionId: UUID, sessionId: UUID) => ComposerSupport | undefined) | undefined;
@@ -460,48 +459,37 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
       if (existingSession) {
         const result = sessionRegistry.attachConnection(targetSessionId as UUID, connectionId);
         if (result.success) {
-          let published = false;
-          const publish = (fileDownload?: boolean) => {
-            const selectedCapabilities =
-              deps.capabilitiesForConnection?.(connectionId, fileDownload) ?? capabilities;
-            const descriptor = deps.machine?.();
-            const machine = descriptor
-              ? { ...descriptor, capabilities: selectedCapabilities }
-              : undefined;
-            send(
-              connectionId,
-              createResumeSessionResponse(true, requestId, targetSessionId as UUID),
-            );
-            send(
-              connectionId,
-              createHelloAck('1.0.0', targetSessionId as UUID, {
-                profile: deps.profileForSession?.(targetSessionId as UUID),
-                resumeInfo: {
-                  isResume: true,
-                  replayCount: result.replayMessages.length,
-                  nextBulletId: result.nextBulletId,
-                },
-                harnesses: machine?.harnesses ?? harnesses(),
-                capabilities: selectedCapabilities,
-                acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
-                chatMode: deps.chatMode?.(targetSessionId as UUID),
-                composer: deps.composer?.(connectionId, targetSessionId as UUID),
-                attachState: result.attachState,
-                binding: (() => {
-                  const current = deps.currentOwnedSession?.();
-                  return current?.sessionId === targetSessionId
-                    ? { identity: current.identity, transcriptPath: current.transcriptPath }
-                    : undefined;
-                })(),
-                machine,
-              }),
-            );
-            published = true;
-          };
-          if (deps.withFileDownloadAvailability)
-            await deps.withFileDownloadAvailability(connectionId, publish);
-          else publish();
-          if (!published) return;
+          const selectedCapabilities =
+            deps.capabilitiesForConnection?.(connectionId) ?? capabilities;
+          const descriptor = deps.machine?.();
+          const machine = descriptor
+            ? { ...descriptor, capabilities: selectedCapabilities }
+            : undefined;
+          send(connectionId, createResumeSessionResponse(true, requestId, targetSessionId as UUID));
+          send(
+            connectionId,
+            createHelloAck('1.0.0', targetSessionId as UUID, {
+              profile: deps.profileForSession?.(targetSessionId as UUID),
+              resumeInfo: {
+                isResume: true,
+                replayCount: result.replayMessages.length,
+                nextBulletId: result.nextBulletId,
+              },
+              harnesses: machine?.harnesses ?? harnesses(),
+              capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(targetSessionId as UUID),
+              chatMode: deps.chatMode?.(targetSessionId as UUID),
+              composer: deps.composer?.(connectionId, targetSessionId as UUID),
+              attachState: result.attachState,
+              binding: (() => {
+                const current = deps.currentOwnedSession?.();
+                return current?.sessionId === targetSessionId
+                  ? { identity: current.identity, transcriptPath: current.transcriptPath }
+                  : undefined;
+              })(),
+              machine,
+            }),
+          );
           if (result.replayMessages.length > 0) {
             send(
               connectionId,
@@ -583,42 +571,34 @@ export function createResumeSessionHandlers(deps: ResumeSessionHandlerDeps) {
         const result = sessionRegistry.attachConnection(newSessionId, connectionId);
 
         if (result.success) {
-          let published = false;
-          const publish = (fileDownload?: boolean) => {
-            const selectedCapabilities =
-              deps.capabilitiesForConnection?.(connectionId, fileDownload) ?? capabilities;
-            const descriptor = deps.machine?.();
-            const machine = descriptor
-              ? { ...descriptor, capabilities: selectedCapabilities }
-              : undefined;
-            send(connectionId, createResumeSessionResponse(true, requestId, newSessionId));
-            send(
-              connectionId,
-              createHelloAck('1.0.0', newSessionId, {
-                // Creation writes a new record, so its ack is a separate read phase.
-                profile: deps.profileForSession?.(newSessionId),
-                resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },
-                harnesses: machine?.harnesses ?? harnesses(),
-                capabilities: selectedCapabilities,
-                acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
-                chatMode: deps.chatMode?.(newSessionId),
-                composer: deps.composer?.(connectionId, newSessionId),
-                attachState: result.attachState,
-                binding: (() => {
-                  const current = deps.currentOwnedSession?.();
-                  return current?.sessionId === newSessionId
-                    ? { identity: current.identity, transcriptPath: current.transcriptPath }
-                    : undefined;
-                })(),
-                machine,
-              }),
-            );
-            published = true;
-          };
-          if (deps.withFileDownloadAvailability)
-            await deps.withFileDownloadAvailability(connectionId, publish);
-          else publish();
-          if (!published) return;
+          const selectedCapabilities =
+            deps.capabilitiesForConnection?.(connectionId) ?? capabilities;
+          const descriptor = deps.machine?.();
+          const machine = descriptor
+            ? { ...descriptor, capabilities: selectedCapabilities }
+            : undefined;
+          send(connectionId, createResumeSessionResponse(true, requestId, newSessionId));
+          send(
+            connectionId,
+            createHelloAck('1.0.0', newSessionId, {
+              // Creation writes a new record, so its ack is a separate read phase.
+              profile: deps.profileForSession?.(newSessionId),
+              resumeInfo: { isResume: false, replayCount: 0, nextBulletId: 1 },
+              harnesses: machine?.harnesses ?? harnesses(),
+              capabilities: selectedCapabilities,
+              acceptsTypedChat: deps.acceptsTypedChat?.(newSessionId),
+              chatMode: deps.chatMode?.(newSessionId),
+              composer: deps.composer?.(connectionId, newSessionId),
+              attachState: result.attachState,
+              binding: (() => {
+                const current = deps.currentOwnedSession?.();
+                return current?.sessionId === newSessionId
+                  ? { identity: current.identity, transcriptPath: current.transcriptPath }
+                  : undefined;
+              })(),
+              machine,
+            }),
+          );
           log(`Session ${newSessionId} created via resume (claude: ${claudeSessionId})`);
         } else {
           sessionRegistry.closeSession(newSessionId, 'forced');

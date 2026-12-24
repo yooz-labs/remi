@@ -48,6 +48,10 @@ export interface FileDownloadHostContext {
   readonly runtime: object;
   readonly protectedRootPaths: readonly string[];
 }
+export interface FileDownloadReadinessTarget {
+  readonly connectionId: UUID;
+  readonly grant: string;
+}
 export interface FileDownloadServiceHost {
   readonly home: string;
   readonly identityStore: IdentityStore;
@@ -55,6 +59,7 @@ export interface FileDownloadServiceHost {
   readonly bindings: SessionBindingStore;
   readonly directAdapter: () => WebSocketAdapter | undefined;
   readonly contextFor: (sessionId: UUID) => FileDownloadHostContext | null;
+  readonly onAvailabilityBusy?: (sessionId: UUID, target: FileDownloadReadinessTarget) => void;
   readonly relayAuthority?: SecurePushStore;
 }
 interface Actor extends ConnectionDeviceIdentity {
@@ -347,13 +352,6 @@ export class FileDownloadService {
       throw error;
     }
   }
-  private availabilityAuthority(connectionId: UUID): Authority {
-    return this.capture(
-      connectionId,
-      this.host.sessions.getSessionForConnection(connectionId)?.sessionId ?? '',
-      false,
-    );
-  }
   private rootsAvailable(authority: Authority): boolean {
     let roots: DirectoryRoot[];
     try {
@@ -371,58 +369,29 @@ export class FileDownloadService {
     return !this.poisoned;
   }
   isAvailable(connectionId: UUID, heldEpoch?: string | null): boolean {
+    const sessionId = this.host.sessions.getSessionForConnection(connectionId)?.sessionId;
+    if (!sessionId) return false;
+    let authority: Authority | undefined;
     try {
-      const authority = this.availabilityAuthority(connectionId);
+      const captured = this.capture(connectionId, sessionId, false);
+      authority = captured;
       return this.current(
-        authority,
-        () => this.rootsAvailable(authority),
+        captured,
+        () => this.rootsAvailable(captured),
         true,
         false,
         heldEpoch === undefined ? undefined : { epoch: heldEpoch },
       );
-    } catch {
-      return false;
-    }
-  }
-  /** The attached hello advertises file download only within the original grant's transaction. */
-  async withAvailability(connectionId: UUID, publish: (available: boolean) => void): Promise<void> {
-    const connection = this.direct(connectionId);
-    const attachment = this.host.sessions.getAttachmentToken(connectionId);
-    const stillAttached = () =>
-      this.direct(connectionId) === connection &&
-      this.host.sessions.getAttachmentToken(connectionId) === attachment;
-    let authority: Authority;
-    try {
-      authority = this.availabilityAuthority(connectionId);
-    } catch {
-      if (stillAttached()) publish(false);
-      return;
-    }
-    let entered = false;
-    try {
-      await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
-        entered = true;
-        this.current(
-          authority,
-          () => publish(this.isAvailable(connectionId, epoch)),
-          false,
-          false,
-          { epoch },
-        );
-      });
     } catch (error) {
       if (
-        !entered &&
-        error instanceof InterprocessFileLockError &&
-        error.retryable &&
-        stillAttached()
+        authority &&
+        heldEpoch === undefined &&
+        error instanceof DownloadFault &&
+        error.code === 'busy'
       ) {
-        try {
-          this.current(authority, () => publish(false), false, true);
-        } catch (failure) {
-          if (!(failure instanceof DownloadFault)) throw failure;
-        }
-      } else if (!(error instanceof DownloadFault)) throw error;
+        this.host.onAvailabilityBusy?.(sessionId, { connectionId, grant: authority.epoch });
+      }
+      return false;
     }
   }
   private beginMap(connection: Connection, session: UUID): Map<string, DownloadRecord> | undefined {

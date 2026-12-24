@@ -209,13 +209,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
     machine: machineDescriptor,
     beforeAttach: waitForBrowserStartup,
     hubMode: serveMode,
-    capabilitiesForConnection: (id, fileDownload) =>
-      capabilitiesForConnection(id, fileDownload === undefined ? undefined : { fileDownload }),
-    withFileDownloadAvailability: async (id, publish) => {
-      const service = deps.endpoints.fileDownloadSessionHost?.service;
-      if (service) await service.withAvailability(id, publish);
-      else publish(false);
-    },
+    capabilitiesForConnection,
     sessionRegistry,
     currentOwnedSession,
     harnessId,
@@ -453,7 +447,10 @@ export function createInputSupport(deps: CreateInputSupportDeps) {
     // Both sides must agree: this daemon lists the capability for the connection, and the client's
     // own hello asked for it. A hub's older child proxy sends no such list, so it never gets one.
     canReceive: (id) => {
-      if (!capabilitiesForConnection(id).includes(CHAT_ACCEPTANCE_CAPABILITY)) return false;
+      if (
+        !capabilitiesForConnection(id, { fileDownload: false }).includes(CHAT_ACCEPTANCE_CAPABILITY)
+      )
+        return false;
       const adapter = registry.getAdapter('websocket');
       if (!(adapter instanceof WebSocketAdapter)) return false;
       return (
@@ -661,10 +658,7 @@ interface CreateResumeHandlersDeps {
   ) => 'pty_guarded' | 'structured' | 'read_only' | undefined;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
-  readonly endpoints: {
-    readonly composerService: SessionComposerService | undefined;
-    readonly fileDownloadSessionHost?: FileDownloadSessionHostType | undefined;
-  };
+  readonly endpoints: { readonly composerService: SessionComposerService | undefined };
   readonly transcriptDiscovery: TranscriptDiscovery;
 }
 
@@ -710,13 +704,7 @@ export function createResumeHandlers(deps: CreateResumeHandlersDeps) {
       sessionProfileOwner(input, sidecar, profiles).owner === 'hidden',
     machine: machineDescriptor,
     currentOwnedSession,
-    capabilitiesForConnection: (id, fileDownload) =>
-      capabilitiesForConnection(id, fileDownload === undefined ? undefined : { fileDownload }),
-    withFileDownloadAvailability: async (id, publish) => {
-      const service = deps.endpoints.fileDownloadSessionHost?.service;
-      if (service) await service.withAvailability(id, publish);
-      else publish(false);
-    },
+    capabilitiesForConnection,
     acceptsTypedChat: sessionAcceptsChat,
     chatMode: sessionChatModeFor,
     composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
