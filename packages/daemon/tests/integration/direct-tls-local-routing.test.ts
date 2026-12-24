@@ -37,7 +37,7 @@ import { reserveRange } from '../session/port-test-helpers.ts';
 
 const CLI = new URL('../../src/cli.ts', import.meta.url).pathname;
 type Fixture = ReturnType<typeof directTlsFixture>;
-type Process = { proc: Bun.Subprocess; log: { text: string } };
+type Process = { proc: Bun.Subprocess; log: { text: string }; drained: Promise<void> };
 const fixtures: Fixture[] = [];
 const processes: Process[] = [];
 const rawServers: ReturnType<typeof Bun.serve>[] = [];
@@ -55,10 +55,17 @@ async function poll(check: () => boolean, label: string, timeout = 15000) {
 async function capture(stream: ReadableStream<Uint8Array>, log: { text: string }) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  while (true) {
-    const chunk = await reader.read();
-    if (chunk.done) return;
-    log.text += decoder.decode(chunk.value);
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        log.text += decoder.decode();
+        return;
+      }
+      log.text += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 function spawn(
@@ -89,11 +96,12 @@ function spawn(
         stdout: 'pipe',
         stderr: 'pipe',
       });
+  const drains: Promise<void>[] = [];
   if (!tty) {
-    if (proc.stdout && typeof proc.stdout !== 'number') void capture(proc.stdout, log);
-    if (proc.stderr && typeof proc.stderr !== 'number') void capture(proc.stderr, log);
+    if (proc.stdout && typeof proc.stdout !== 'number') drains.push(capture(proc.stdout, log));
+    if (proc.stderr && typeof proc.stderr !== 'number') drains.push(capture(proc.stderr, log));
   }
-  const result = { proc, log };
+  const result = { proc, log, drained: Promise.all(drains).then(() => undefined) };
   processes.push(result);
   return result;
 }
@@ -112,12 +120,26 @@ function fixture() {
   return f;
 }
 async function exited(p: Process, timeout = 15000) {
+  const deadline = Date.now() + timeout;
   await poll(
     () => p.proc.exitCode !== null || p.proc.signalCode !== null,
     'owned CLI exit',
     timeout,
   );
-  return p.proc.exited;
+  const code = await p.proc.exited;
+  const remaining = Math.max(0, deadline - Date.now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      p.drained,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Timeout: owned CLI output drain')), remaining);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  return code;
 }
 function live(f: Fixture) {
   return new SessionRegistryFile(join(f.home, 'live-sessions')).listLive();
@@ -657,7 +679,7 @@ async function barrier(f: Fixture, wrapper: boolean, exhaust = false, tls = true
     stdout: 'pipe',
     stderr: 'pipe',
   });
-  processes.push({ proc: writer, log: { text: '' } });
+  processes.push({ proc: writer, log: { text: '' }, drained: Promise.resolve() });
   const selectedDirectory = join(f.work, 'selected-directory');
   fs.mkdirSync(selectedDirectory);
   const gracefulReady = wrapper ? join(f.directory, 'wrapper-signal-ready') : null;
