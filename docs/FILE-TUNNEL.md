@@ -298,6 +298,8 @@ Intel Mac and Rosetta execution are outside product scope.
 | Bounded image decode | Compare explicitly declared decoder candidates and their license/distribution requirements. Miniflare's transitive `sharp` is not a daemon runtime implementation. Before choosing, prove full PNG/JPEG decode, dimension/pixel admission before excessive allocation, finite CPU/memory/deadline/concurrency budgets, cancellation and malformed/truncated/decompression cases on all three supported compiled targets. Decoder work must not stall a real held approval. Failure leaves staging unavailable. |
 | Claude insertion and lifetime | Record the installed version; use owned scratch paths including spaces and quoting cases. Measure actual bytes/no Enter and no reference write for held, terminal, observed-menu and queued-prompt controls. Trace when image contents are consumed and whether session exit/resume still needs the file. Prove one effect with lost-receipt, revoke/regrant and changed-binding controls. Unproven quoting, prompt protection or reference lifetime leaves insertion unavailable. |
 
+The first four rows below describe the state at the preparation of 2026-10-09 and are kept as history. The last row is current: images now go out with a message through the composer of ADR 0053, to Claude Code and, as `localImage` items, to Codex.
+
 | Xcode operation | Availability after this docs-only preparation |
 |---|---|
 | Picker/upload progress | No runnable capability yet. X5 may consume frozen staging frames only after handler, production caller and TypeScript/Swift conformance gates pass. |

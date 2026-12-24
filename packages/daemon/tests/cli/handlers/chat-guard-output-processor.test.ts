@@ -121,10 +121,10 @@ describe('chat guard driven by the real OutputProcessor (#1140)', () => {
       expect(errors[0]?.code).toBe(PROMPT_WAITING_ERROR_CODE);
     });
 
-    test("Claude's model switch dialog refuses, so an Enter cannot confirm it", async () => {
+    test("Claude's model switch dialog refuses an older client's chat and raises promptUp", async () => {
       screen(SWITCH_MODEL_DIALOG);
       expect(observedValues()).toEqual(['1', '2']);
-      // The managed driver of the composer reads the same signal before its paste and its Enter.
+      // The composer's driver reads the same signal; composer/conformance.ts covers that it does.
       expect(promptUpFor(undefined, tracker)).toBe('menu');
 
       await handlers.onUserInput(CID, sessionId, 'now add the test', false);

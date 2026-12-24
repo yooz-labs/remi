@@ -74,7 +74,7 @@ contracts. `cli.ts` builds `SecurePushService` and `NativeAnswerLedger`; questio
 turn and harness-denied notifications call the secure sender, and
 `SecurePushTransport` seals the content before `/v2/push/<rid>`. The web app wires
 `SecurePushSubscriptions`. Swift background and Watch answers (#1242/#1201),
-deployed Worker, signed hardware acceptance and the R7 gate remain unfinished.
+signed hardware acceptance and the R7 gate remain unfinished. The Worker itself is deployed (below), and secure push through it to a signed device is not verified.
 Legacy plaintext `/push` is a separate path; the semantic channel does not protect it.
 
 **The Worker in this repository is v2 (R2, #1197); the owner deployed it on 2026-10-20 ([receipt](../relay-production-2026-10-20.md)).** Later source changes to it are not deployed until the owner does so again.
