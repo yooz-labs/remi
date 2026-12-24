@@ -1,0 +1,250 @@
+/**
+ * Your own image in your message as a person sees it, in headless Chromium: the real app against the
+ * composer fixture, and the real chat in every state, one PNG each in `$REMI_BROWSER_ARTIFACTS`.
+ * Every image is drawn by the test. Run with `REMI_BROWSER_TESTS=1`.
+ */
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Page } from '@playwright/test';
+import { createIdentity } from '@remi/shared';
+import { startComposerFixture } from '../../../daemon/tests/helpers/composer-fixture.ts';
+import { type AppBrowser, messageBox, startAppBrowser } from '../helpers/app-browser';
+
+const enabled = process.env['REMI_BROWSER_TESTS'] === '1';
+const browserTest = enabled ? test : test.skip;
+let directory: string;
+let artifacts: string;
+let browser: AppBrowser;
+
+beforeAll(async () => {
+  if (!enabled) return;
+  directory = mkdtempSync(join(tmpdir(), 'remi-sent-images-'));
+  artifacts = process.env['REMI_BROWSER_ARTIFACTS'] ?? join(directory, 'artifacts');
+  mkdirSync(artifacts, { recursive: true });
+  browser = await startAppBrowser(directory);
+}, 120_000);
+afterAll(async () => {
+  if (!enabled) return;
+  await browser?.close();
+  rmSync(directory, { recursive: true, force: true });
+}, 60_000);
+
+const focusName = (page: Page) =>
+  page.evaluate(() => {
+    const { activeElement: active } = document;
+    return active?.getAttribute('aria-label') ?? active?.querySelector('img')?.alt ?? active?.textContent;
+  });
+const settle = async (page: Page) => {
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(600);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    ),
+  ).toBeLessThanOrEqual(0);
+};
+
+for (const width of [390, 1280])
+  for (const theme of ['light', 'dark'])
+    browserTest(
+      `every state at ${width} in ${theme}`,
+      async () => {
+        const { page, close } = await browser.page({ width, height: width === 390 ? 844 : 800 });
+        const shoot = async (name: string) => {
+          await settle(page);
+          await page.screenshot({ path: join(artifacts, `${name}-${width}-${theme}.png`) });
+        };
+        const open = async (state: string) => {
+          await page.goto(
+            `${browser.origin}/tests/browser/sent-images-harness.html?state=${state}&theme=${theme}`,
+          );
+          await page.locator('html[data-staged]').waitFor();
+          await page.locator('[data-sent-image=waiting]').first().waitFor({ state: 'detached' });
+        };
+        for (const state of ['one', 'three', 'nine', 'sending', 'refused']) {
+          await open(state);
+          const row = page.getByRole('group', { name: /in your message/ }).first();
+          await row.getByRole('button').first().waitFor();
+          await shoot(state);
+          const boxes = await row.getByRole('button').evaluateAll((all) =>
+            all.map((each) => {
+              const { top, width: w, height } = each.getBoundingClientRect();
+              return { top, width: w, height };
+            }),
+          );
+          const single = state !== 'three' && state !== 'nine';
+          for (const box of boxes) {
+            expect(box.height).toBeLessThanOrEqual(single ? 112 : 68);
+            expect(box.width).toBeLessThanOrEqual(200);
+          }
+          expect(new Set(boxes.map(({ top }) => top)).size).toBe(1);
+          // Whole and in its own shape.
+          for (const cut of await row.locator('img').evaluateAll((all) =>
+            all.map((each) => {
+              const image = each as HTMLImageElement;
+              return getComputedStyle(image).objectFit === 'contain' && image.naturalWidth <= 640;
+            }),
+          ))
+            expect(cut).toBe(true);
+        }
+        await open('nine');
+        await page.getByRole('button', { name: /^Show \d more images$/ }).click();
+        await page.getByRole('dialog').waitFor();
+        await shoot('dialog');
+        await open('failed');
+        await page.getByText('1 image', { exact: true }).first().waitFor();
+        expect(await page.locator('img').count()).toBe(0);
+        await shoot('failed');
+        await open('line');
+        await page.getByRole('button', { name: '1 image' }).first().waitFor();
+        expect(await page.locator('img').count()).toBe(0);
+        await shoot('line');
+        await close();
+        expect(browser.errors).toEqual([]);
+      },
+      240_000,
+    );
+
+browserTest(
+  'the keyboard opens, moves and closes the dialog, and the focus returns to the preview',
+  async () => {
+    const { page, close } = await browser.page({ width: 390, height: 844 });
+    await page.goto(`${browser.origin}/tests/browser/sent-images-harness.html?state=three`);
+    const second = page.getByRole('button', { name: 'Your image, 2 of 3' });
+    await second.locator('img').waitFor();
+    await second.focus();
+    await page.keyboard.press('Enter');
+    const dialog = (name: string) => page.getByRole('dialog', { name });
+    await dialog('Your image, 2 of 3').waitFor();
+    expect(await focusName(page)).toBe('Close image');
+    for (const [key, place] of [
+      ['ArrowRight', 3],
+      ['ArrowRight', 3],
+      ['ArrowLeft', 2],
+      ['ArrowLeft', 1],
+      ['ArrowLeft', 1],
+    ] as const) {
+      await page.keyboard.press(key);
+      await dialog(`Your image, ${place} of 3`).waitFor();
+    }
+    // At the end the button stays, and so does the keyboard.
+    await page.getByRole('button', { name: 'Next image' }).click();
+    await page.getByRole('button', { name: 'Next image' }).click();
+    await page.keyboard.press('ArrowLeft');
+    await dialog('Your image, 2 of 3').waitFor();
+    // The chat behind the dialog cannot be reached.
+    for (let presses = 0; presses < 6; presses++) {
+      await page.keyboard.press('Tab');
+      expect(
+        await page.evaluate(
+          () =>
+            document.activeElement === document.body ||
+            document.activeElement?.closest('dialog') !== null,
+        ),
+      ).toBe(true);
+    }
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'detached' });
+    expect(await focusName(page)).toBe('Your image, 2 of 3');
+    await close();
+    expect(browser.errors).toEqual([]);
+  },
+  120_000,
+);
+
+browserTest(
+  'the app shows a sent image at once, as one line when a person chose that, and stores nothing of it',
+  async () => {
+    const identity = await createIdentity();
+    const fixture = await startComposerFixture({
+      mode: 'direct',
+      harnesses: ['codex'],
+      devices: [identity.publicKey],
+    });
+    try {
+      const child = fixture.child('codex');
+      const viewport = { width: 390, height: 844 };
+      const { page, close } = await browser.open({ identity, port: child.port, viewport });
+      const box = messageBox(page);
+      const openSession = async () => {
+        await page.getByText('work', { exact: true }).first().click();
+        await box.text.and(page.locator(':enabled')).waitFor();
+      };
+      await openSession();
+      const picture = Buffer.from(
+        await page.evaluate(() => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 1500;
+          canvas.height = 750;
+          const context = canvas.getContext('2d') as CanvasRenderingContext2D;
+          context.fillStyle = '#3366aa';
+          context.fillRect(0, 0, 1500, 750);
+          return canvas.toDataURL('image/png').split(',')[1] ?? '';
+        }),
+        'base64',
+      );
+      await box.text.fill('What is this?');
+      await box.addImage('drawing.png', picture);
+      await box.send.click();
+      const image = page.getByRole('img', { name: 'Your image', exact: true });
+      await image.waitFor();
+      expect(
+        await image.evaluate((each) => {
+          const { naturalWidth, naturalHeight, clientWidth, clientHeight } = each as HTMLImageElement;
+          return [naturalWidth, naturalHeight, clientWidth <= 200, clientHeight <= 112];
+        }),
+      ).toEqual([640, 320, true, true]);
+      await page.getByText('Accepted by Codex').waitFor();
+      expect(await image.count()).toBe(1);
+
+      const stored = await page.evaluate(async () => ({
+        local: JSON.stringify({ ...localStorage }),
+        session: JSON.stringify({ ...sessionStorage }),
+        databases: (await indexedDB.databases()).map(({ name }) => name),
+        caches: await caches.keys(),
+      }));
+      for (const part of ['blob:', 'data:image', 'drawing.png', picture.toString('base64').slice(0, 40)])
+        expect(stored.local + stored.session).not.toContain(part);
+      expect([stored.databases, stored.caches]).toEqual([[], []]);
+
+      const choose = async (label: string) => {
+        await page.getByRole('button', { name: /back/i }).first().click();
+        await page.getByRole('button', { name: /settings/i }).first().click();
+        const choice = page.getByRole('button', { name: label });
+        await choice.click();
+        expect(await choice.getAttribute('aria-pressed')).toBe('true');
+        await page
+          .getByRole('heading', { name: 'Images in chat' })
+          .scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(artifacts, 'setting-390.png') });
+        await page.getByRole('button', { name: 'Close settings' }).click();
+      };
+      await choose('One line');
+      await openSession();
+      const line = page.getByRole('button', { name: '1 image' });
+      await line.waitFor();
+      expect(await image.count()).toBe(0);
+      await line.click();
+      await page.getByRole('dialog', { name: 'Your image' }).locator('img').waitFor();
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog').waitFor({ state: 'detached' });
+      expect(await focusName(page)).toBe('1 image');
+
+      await page.reload();
+      expect(await page.evaluate(() => localStorage.getItem('remi-settings'))).toContain(
+        '"imagesInChat":"line"',
+      );
+      await page.getByRole('button', { name: /settings/i }).first().click();
+      expect(
+        await page.getByRole('button', { name: 'One line' }).getAttribute('aria-pressed'),
+      ).toBe('true');
+      await close();
+      expect(browser.errors).toEqual([]);
+    } finally {
+      await fixture.stop();
+    }
+  },
+  180_000,
+);
