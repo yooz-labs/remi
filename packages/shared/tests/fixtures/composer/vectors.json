@@ -1888,7 +1888,7 @@
         "capabilities": ["workspaces", "structured_chat"]
       },
       "session": null,
-      "path": "legacy"
+      "path": "wait"
     },
     {
       "name": "relay-no-hub-ack-older-child",
@@ -1898,7 +1898,7 @@
         "protocolVersion": 1,
         "capabilities": ["workspaces", "structured_chat"]
       },
-      "path": "legacy"
+      "path": "wait"
     }
   ]
 }

@@ -54,9 +54,17 @@ import Testing
             try ImageRecoveryFingerprint.make(secret: secret, machineKey: key, sessionID: session.uppercased(),
                 binding: binding, imageDigest: digest)
         }
-        #expect(throws: (any Error).self) {
-            try ImageRecoveryFingerprint.make(secret: secret, machineKey: key, sessionID: session,
-                binding: AttachedBinding(harness: .codex, harnessSessionId: "owned-thread"), imageDigest: digest)
+    }
+
+    @Test func theHarnessIsPartOfTheScope() throws {
+        let harnesses = [AttachedHarness.claude, .codex, .agy]
+        for one in harnesses {
+            let record = try ImageRecoveryFingerprint.make(secret: secret, machineKey: key, sessionID: session,
+                binding: AttachedBinding(harness: one, harnessSessionId: "owned-thread"), imageDigest: digest)
+            for other in harnesses {
+                #expect(record.matchesScope(secret: secret, machineKey: key, sessionID: session,
+                    binding: AttachedBinding(harness: other, harnessSessionId: "owned-thread")) == (one == other))
+            }
         }
     }
 

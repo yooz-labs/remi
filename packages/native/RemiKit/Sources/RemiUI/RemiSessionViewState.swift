@@ -1,23 +1,20 @@
 import Foundation
 
 /// What a person has set up on a session screen that is not the session's own data: the
-/// unsent draft, the conversation they pushed into (a subagent) and where they were
-/// reading. It lives above the compact/regular layout switch, because the two layouts
+/// conversation they pushed into (a subagent) and where they were reading. The unsent draft is
+/// `MachineStore.drafts`. It lives above the compact/regular layout switch, because the two layouts
 /// build their content in different containers and a rebuilt screen would otherwise
 /// start blank.
 public struct RemiSessionViewState: Equatable, Sendable {
-    public var draft = ""
     public var selectedViewID = ""
     public var visibleEntryID: String?
     public var followsLatest = true
 
     public init(
-        draft: String = "",
         selectedViewID: String = "",
         visibleEntryID: String? = nil,
         followsLatest: Bool = true
     ) {
-        self.draft = draft
         self.selectedViewID = selectedViewID
         self.visibleEntryID = visibleEntryID
         self.followsLatest = followsLatest
@@ -25,8 +22,8 @@ public struct RemiSessionViewState: Equatable, Sendable {
 }
 
 /// Per-session screen state, keyed by machine and session so the same session id on two
-/// machines never shares a draft. Entries are small and are never pruned on a session list
-/// change: a machine that drops for a moment must not cost a person their draft.
+/// machines is kept apart. Entries are small and are never pruned on a session list change: a
+/// machine that drops for a moment must not cost a person their place.
 public struct RemiSessionViewStateStore: Equatable, Sendable {
     private var states: [RemiSessionKey: RemiSessionViewState] = [:]
 

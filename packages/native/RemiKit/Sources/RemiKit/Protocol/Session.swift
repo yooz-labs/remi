@@ -149,18 +149,6 @@ public struct DiscoverableSession: Codable, Sendable, Equatable, Identifiable {
         acceptsTypedChat ?? Self.legacyHarnessHasChatWriter(harness)
     }
 
-    /// Compatibility check for legacy typed chat. Codex readiness requires a verified structured attachment.
-    public static func supportsNativeChat(harness: String?, hasWriter: Bool = true) -> Bool {
-        hasWriter && harness?.lowercased() != "codex"
-    }
-
-    /// The fallback for a daemon that omits `acceptsTypedChat`.
-    public static func legacyHarnessHasChatWriter(_ harness: String?) -> Bool {
-        switch harness?.lowercased() {
-        case nil, "claude", "codex": true
-        default: false
-        }
-    }
 }
 
 /// `{ "type": "session_list_response", ... }`: the sessions a machine has.

@@ -513,7 +513,7 @@ struct PaneConnectionDecodeTests {
                 GenericFrame(type: "session_terminal_open", id: uuid, timestamp: Self.sampleStamp, sessionId: relaySessionID),
                 origin: relayOrigin) {
             case .notInvoked: break
-            case .handedOff, .uncertain: Issue.record("Relay sendOnce must refuse terminal frames")
+            case .handedOff, .deviceKeyUnproven, .uncertain: Issue.record("Relay sendOnce must refuse terminal frames")
             }
 
             // Verify ordinary messages still flow and collect zero unqualified writes on servers.

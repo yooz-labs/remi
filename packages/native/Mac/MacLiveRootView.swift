@@ -250,26 +250,17 @@ struct MacLiveRootView: View {
                                     cancel: true
                                 )
                             },
-                            onSend: { content in
-                                let binding = store.machine(withIdentifier: session.machineID)?.sessions
-                                    .first { $0.sessionId == session.id }?.claudeSessionId
-                                return await store.sendChat(
-                                    machineID: session.machineID,
-                                    sessionId: session.id,
-                                    content: content,
-                                    claudeSessionId: binding
-                                )
-                            },
+                            onSend: { await send($0, to: session) },
                             onDismissOutgoing: { id in
                                 store.dismissOutgoing(presentationID: id)
                             },
                             onResume: session.canResume ? { resume(session) } : nil,
                             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
-                            initialDraft: liveDrafts.draft(for: session.key),
-                            onDraftChange: { draftChanged($0, for: session.key) },
+                            draft: draft(of: session),
+                            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
                             panes: sessionPanes(for: session),
-                            imageAttachment: session.structuredChat == nil ? sessionImageAttachment(for: session) : nil,
-                            onStructuredChatReconnect: { store.reconnectStructuredChat(machineID: session.machineID, sessionID: session.id) },
+                            imageAttachment: session.structuredChat == nil || session.imageHoldsText ? sessionImageAttachment(for: session) : nil,
+                            onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
                             onSubagentControl: { requestSubagentControl(session, $0) }
                         )
                         .task(id: session.key) {
@@ -279,8 +270,8 @@ struct MacLiveRootView: View {
                             machineID: session.machineID,
                             sessionID: session.id
                         ))
-                        .task(id: session.structuredChatTransportID) {
-                            store.prepareStructuredChat(machineID: session.machineID, sessionID: session.id)
+                        .task(id: session.composerTransportID) {
+                            store.prepareComposer(machineID: session.machineID, sessionID: session.id)
                         }
                         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: session.id)) {
                             store.ensureTranscript(machineID: session.machineID, sessionId: session.id)
@@ -320,6 +311,7 @@ struct MacLiveRootView: View {
             mainContent
         }
         .focusedSceneValue(\.macWorkspace, workspaceActions)
+        .background { RemiDraftObserver(store.drafts, onChange: scheduleDraftFlush) }
         .task {
             // Secure (WSS) profiles live in their own file, read before any of them is dialed
             // and never written through the legacy store (#1641).
@@ -380,7 +372,7 @@ struct MacLiveRootView: View {
             store.warmActiveTranscripts()
             reconcileNavigation()
             validateColumnLayout()
-            pruneDrafts()
+            restoreDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -629,7 +621,7 @@ struct MacLiveRootView: View {
         )
     }
 
-    /// Machine- and session-qualified direct Claude image attachment bridge (#1313, #1641).
+    /// Machine- and session-qualified image attachment bridge (#1313, #1641).
     private func sessionImageAttachment(for session: RemiSessionSummary) -> MacSessionImageAttachment {
         let machineID = session.machineID
         let sessionID = session.id
@@ -759,9 +751,14 @@ struct MacLiveRootView: View {
             onSubmit: { submitFromInbox(machineID: $0, sessionID: $1, questionID: $2, selections: $3) },
             onCancel: { cancelFromInbox(machineID: $0, sessionID: $1, questionID: $2) },
             onOpen: openFromBoard,
-            onSend: sendFromBoard,
-            onPrepareStructuredChat: { store.prepareStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
-            onReconnectStructuredChat: { store.reconnectStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
+            onSend: { await send($1, to: $0) },
+            onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
+            onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            draft: draft(of:),
+            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
+            onRemoveImage: { session in
+                Task { await store.removeImageFromDraft(machineID: session.machineID, sessionID: session.id) }
+            },
             onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")
@@ -788,15 +785,10 @@ struct MacLiveRootView: View {
         preferredCompactColumn = .detail
     }
 
-    private func sendFromBoard(_ session: RemiSessionSummary, _ content: String) async -> Bool {
+    private func send(_ intent: SessionSendIntent, to session: RemiSessionSummary) async -> Bool {
         let binding = store.machine(withIdentifier: session.machineID)?.sessions
             .first { $0.sessionId == session.id }?.claudeSessionId
-        return await store.sendChat(
-            machineID: session.machineID,
-            sessionId: session.id,
-            content: content,
-            claudeSessionId: binding
-        )
+        return await store.send(intent, claudeSessionId: binding)
     }
 
     private var boardRow: some View {
@@ -1159,22 +1151,21 @@ struct MacLiveRootView: View {
         )
     }
 
-    /// The drafts as typed. They live in memory, exact; scene storage only mirrors them, after a
+    /// The draft of a session, one object for its Board tile and its conversation in every window
+    /// (`MachineStore.drafts`). They live in memory, exact; scene storage only mirrors them, after a
     /// short pause, so typing does not rewrite the stored state on every keystroke and a
     /// re-created conversation never reads back a shorter copy of what is on screen.
-    private var liveDrafts: RemiSessionDrafts {
-        if !draftBox.isLoaded {
-            draftBox.drafts = RemiSessionDrafts(storageValue: draftsStorage)
-            draftBox.isLoaded = true
-        }
-        return draftBox.drafts
+    private func draft(of session: RemiSessionSummary) -> SessionDraft {
+        store.drafts[store.sessionKey(machineID: session.machineID, sessionID: session.id)]
     }
 
-    private func draftChanged(_ text: String, for key: RemiSessionKey) {
-        let updated = liveDrafts.setting(text, for: key)
-        guard updated != draftBox.drafts else { return }
-        draftBox.drafts = updated
-        scheduleDraftFlush()
+    private func restoreDrafts() {
+        guard !draftBox.isLoaded else { return }
+        draftBox.isLoaded = true
+        draftBox.drafts = RemiSessionDrafts(storageValue: draftsStorage)
+        for (key, text) in draftBox.drafts.all {
+            store.drafts.restore(text, for: MachineSessionKey(machineID: key.machineID, sessionID: key.sessionID))
+        }
     }
 
     private func scheduleDraftFlush() {
@@ -1188,22 +1179,12 @@ struct MacLiveRootView: View {
 
     private func flushDrafts() {
         draftFlush?.cancel()
+        // Before the first restore the stored drafts are the only copy.
+        guard draftBox.isLoaded else { return }
+        draftBox.drafts = draftBox.drafts.mirroring(Dictionary(uniqueKeysWithValues: store.drafts.texts.map {
+            (RemiSessionKey(machineID: $0.key.machineID, sessionID: $0.key.sessionID), $0.value)
+        }))
         draftsStorage = draftBox.drafts.storageValue
-    }
-
-    /// Drops drafts of sessions that ended or machines that were removed. Only a connected
-    /// machine with a loaded list counts as knowing its sessions.
-    private func pruneDrafts() {
-        let pruned = liveDrafts.pruned(
-            savedMachineIDs: Set(store.machines.map(\.id)),
-            loadedMachineIDs: Set(store.machines.filter {
-                $0.hasLoadedSessions && $0.status == .connected
-            }.map(\.id)),
-            sessionKeys: Set(allSessions.map(\.key))
-        )
-        guard pruned != draftBox.drafts else { return }
-        draftBox.drafts = pruned
-        flushDrafts()
     }
 
     /// Reopens the columns the way this window left them, then checks they still make sense.
@@ -1244,13 +1225,14 @@ struct MacLiveRootView: View {
         machine.sessions.filter { $0.source == "daemon" || $0.canResume == true }.map { session in
             let questionCount = machine.questions.count { $0.sessionId == session.sessionId }
             let harness = store.nativeChatHarness(machineID: machine.id, session: session)
+            let box = store.composerPresentation(machineID: machine.id, session: session)
             return RemiSessionSummary(
                 id: session.sessionId,
                 machineID: machine.id,
                 machineIdentityID: session.machineId ?? machine.machineDescriptor?.id,
                 machineName: machine.displayName,
                 name: session.name ?? URL(fileURLWithPath: session.projectPath).lastPathComponent,
-                harness: harness ?? "claude",
+                harness: harness ?? LegacyComposer.unnamedHarness,
                 project: URL(fileURLWithPath: session.projectPath).lastPathComponent,
                 projectPath: session.projectPath,
                 lastActivity: session.lastActivity,
@@ -1277,9 +1259,11 @@ struct MacLiveRootView: View {
                     profileBadge: RemiSessionProfileBadge(evidence: store.sessionProfileEvidence(
                         machineID: machine.id, sessionID: session.sessionId)),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
+                    composer: box,
                     chatMode: session.chatMode,
-                    structuredChat: store.structuredChatComposerState(machineID: machine.id, session: session),
-                    structuredChatTransportID: store.structuredChatTransportID(machineID: machine.id, sessionID: session.sessionId),
+                    structuredChat: box == nil ? store.structuredChatComposerState(machineID: machine.id, session: session) : nil,
+                    composerTransportID: store.composerTransportID(machineID: machine.id, sessionID: session.sessionId),
+                    imageHoldsText: store.imageAttachment(machineID: machine.id, sessionID: session.sessionId).holdsText,
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )
@@ -1402,7 +1386,7 @@ struct MacLiveRootView: View {
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            RemiTranscriptEntry(outgoing: $0)
+            RemiTranscriptEntry(outgoing: $0, putBack: store.putBackState(of: $0))
         }
     }
 
