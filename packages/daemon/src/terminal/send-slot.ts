@@ -4,8 +4,14 @@ import {
   TERMINAL_VIEW_LIMITS,
   type TerminalViewMessage,
   type TerminalViewRequest,
+  createPing,
+  createPong,
   encodeTerminalViewFrame,
+  serialize,
 } from '@remi/shared';
+import { RELAY_TERMINAL_RECEIPT_TIMESTAMP } from './ingress.ts';
+
+export const RELAY_TERMINAL_RECEIPT_MS = 15000;
 
 export interface NativeTerminalTransport {
   readonly readyState: number;
@@ -29,11 +35,14 @@ export class TerminalSendSlot {
   private sending = false;
   private receipt: Buffer | null = null;
   private receiptConfirmed = false;
+  private relayReceipt: string | null = null;
+  private receiptTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Trusted listener provenance, never a client claim. TLS plaintext zero is not disposal (#1646). */
   constructor(
     private readonly transport: NativeTerminalTransport,
-    private readonly completion: 'plain-ws' | 'tls-receipt',
+    private readonly completion: 'plain-ws' | 'tls-receipt' | 'relay-receipt',
+    private readonly expired?: () => void,
   ) {}
 
   get busy(): boolean {
@@ -42,11 +51,10 @@ export class TerminalSendSlot {
 
   /** Content-free job only. The caller's synchronous original-grant guard must enclose deliver. */
   schedule(operation: (deliver: Deliver) => undefined): boolean {
-    if (
-      (this.completion !== 'plain-ws' && this.completion !== 'tls-receipt') ||
-      (this.completion === 'tls-receipt' && typeof this.transport.ping !== 'function')
-    )
-      return false;
+    // Fail closed: a completion that this slot cannot prove never schedules.
+    const pings = this.completion === 'tls-receipt' || this.completion === 'relay-receipt';
+    if (!pings && this.completion !== 'plain-ws') return false;
+    if (pings && typeof this.transport.ping !== 'function') return false;
     if (this.retired || this.busy) return false;
     this.operationPending = true;
     // Native message callbacks are automatically corked. Construct/send in a later turn.
@@ -90,7 +98,7 @@ export class TerminalSendSlot {
         return 'unavailable';
       }
       text = encodeTerminalViewFrame(frame.message);
-      if (this.completion === 'tls-receipt') {
+      if (this.completion !== 'plain-ws') {
         // A 16-byte server ping adds two framing bytes. Keep both frames inside
         // the existing native capacity rather than adding a second content slot.
         if (Buffer.byteLength(text) > TERMINAL_VIEW_LIMITS.frameBytes - 18) {
@@ -106,6 +114,14 @@ export class TerminalSendSlot {
     this.frame = frame;
     this.receipt = receipt;
     this.receiptConfirmed = false;
+    if (this.completion === 'relay-receipt') {
+      this.receiptTimer = setTimeout(() => {
+        this.retire(true);
+        this.quarantineFrame();
+        this.expired?.();
+      }, RELAY_TERMINAL_RECEIPT_MS);
+      this.receiptTimer.unref();
+    }
     let status: unknown;
     this.sending = true;
     try {
@@ -171,7 +187,38 @@ export class TerminalSendSlot {
       return;
     }
     if (this.receipt && !this.receiptConfirmed) return;
+    if (
+      this.completion === 'relay-receipt' &&
+      this.frame.message.type === 'session_terminal_snapshot'
+    ) {
+      if (this.relayReceipt === null) {
+        // The proxy recognizes this private application ping only after the matching frame.
+        // It independently challenges the enrolled device after the encrypted snapshot.
+        const id = this.frame.message.id;
+        try {
+          const status = this.transport.send(
+            serialize({ ...createPing(), id, timestamp: RELAY_TERMINAL_RECEIPT_TIMESTAMP }),
+          );
+          if (typeof status !== 'number' || (status <= 0 && status !== -1)) {
+            this.nativeClosed();
+            this.expired?.();
+            return;
+          }
+          this.relayReceipt = id;
+        } catch {
+          this.nativeClosed();
+          this.expired?.();
+        }
+      }
+      return;
+    }
     this.releaseFrame();
+  }
+
+  relayPong(id: string): boolean {
+    if (this.relayReceipt !== id) return false;
+    this.releaseFrame();
+    return true;
   }
 
   /** Only the actual native pong callback: no domain ACK, timer or logical disconnect. */
@@ -194,24 +241,51 @@ export class TerminalSendSlot {
     this.frame = null;
     this.receipt = null;
     this.receiptConfirmed = false;
+    this.relayReceipt = null;
+    clearTimeout(this.receiptTimer);
+    this.receiptTimer = undefined;
     frame?.release();
   }
 
   /** Closed wrappers can still flush bytes. Drop JS content and keep the fixed charge. */
   nativeClosed(): void {
     this.retire();
+    this.quarantineFrame();
+  }
+
+  private quarantineFrame(): void {
     const frame = this.frame;
     this.frame = null;
     this.receipt = null;
     this.receiptConfirmed = false;
+    this.relayReceipt = null;
+    clearTimeout(this.receiptTimer);
+    this.receiptTimer = undefined;
     frame?.quarantine();
   }
 
   /** Cancels unsent work. Pending native data keeps its slot until drain or quarantine. */
-  retire(): void {
+  retire(expired = false): void {
     this.retired = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.operationPending = false;
+    if (
+      this.completion === 'relay-receipt' &&
+      this.frame?.message.type === 'session_terminal_snapshot'
+    ) {
+      const id = this.frame.message.id;
+      this.quarantineFrame();
+      // Private cancellation. An ID equal to its own correlation marks expiry.
+      // This travels from child to hub and cannot serve as an end-device proof.
+      try {
+        if (this.transport.readyState === WebSocket.OPEN) {
+          const cancel = createPong(id);
+          this.transport.send(serialize(expired ? { ...cancel, id } : cancel));
+        }
+      } catch {
+        // Any submitted snapshot remains charged after an uncertain close.
+      }
+    }
   }
 }

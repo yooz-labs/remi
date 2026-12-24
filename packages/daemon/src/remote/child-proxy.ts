@@ -9,12 +9,15 @@ import {
   type NativeAnswerMessage,
   type ProtocolMessage,
   type SessionListResponseMessage,
+  type TerminalViewRequest,
   createHello,
   createPong,
   createSessionListRequest,
+  decodeTerminalViewFrame,
   deserialize,
   hasUniqueRootType,
   hubSupport,
+  isTerminalViewCandidate,
   relayV2,
   sanitizeClientCapabilities,
   serialize,
@@ -27,6 +30,11 @@ import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
+import {
+  RELAY_TERMINAL_RECEIPT_HEADER,
+  RELAY_TERMINAL_RECEIPT_TIMESTAMP,
+} from '../terminal/ingress.ts';
+import type { TerminalViewResponse } from '../terminal/relay-view.ts';
 
 /** At most this many distinct (child, type) pairs are ever logged per proxy. */
 const MAX_LOGGED_UNKNOWN_TYPES = 32;
@@ -45,6 +53,19 @@ function supportsChatAcceptance(hello: HelloAckMessage): boolean {
 interface ChildList {
   response: SessionListResponseMessage;
   socket: WebSocket;
+}
+
+interface TerminalRelay {
+  frame(
+    socket: WebSocket,
+    message: TerminalViewResponse,
+    original: string,
+    current: () => boolean,
+    confirm: () => void,
+  ): void;
+  nativeReceipt(socket: WebSocket, id: string): void;
+  childCancelled(socket: WebSocket, id: string, expired: boolean): void;
+  forgetSession(sessionId: string): void;
 }
 
 /**
@@ -273,7 +294,31 @@ export class ChildProxy {
     private readonly relayAuthority?: SecurePushAuthority,
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
+    private readonly terminal?: TerminalRelay,
   ) {}
+
+  /** A terminal request never opens a child or takes ownership of a chat sequence. */
+  sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
+    const live = this.registry.listLive().find((entry) => entry.sessionId === request.sessionId);
+    const child = this.children.get(request.sessionId);
+    if (
+      !this.terminal ||
+      !this.relayAuthority ||
+      this.closed ||
+      !this.authorized() ||
+      !live ||
+      !child?.helloDelivered ||
+      child.generation !== incarnation(live) ||
+      child.ws.readyState !== WebSocket.OPEN ||
+      child.ws.bufferedAmount !== 0 ||
+      !child.hello ||
+      child.hello.attachState !== 'attached' ||
+      !hubSupport(child.hello, ['terminal_view']).supported
+    )
+      return null;
+    child.ws.send(original);
+    return child.ws;
+  }
   async send(sessionId: string, message: ProtocolMessage): Promise<void> {
     // The peer's own list is untrusted input: bound it before it is stored, as the child will.
     if (message.type === 'hello') this.setClientCapabilities(message.clientCapabilities);
@@ -323,6 +368,7 @@ export class ChildProxy {
     let child = this.children.get(sessionId);
     if (child && child.generation !== generation) {
       if (this.retireStateOwner(sessionId, child.ws)) throw new Error('CHILD_OWNER_RETIRED');
+      this.terminal?.forgetSession(sessionId);
       child.ws.close();
       this.children.delete(sessionId);
       if (child.advertisedChatAcceptance) this.listChanged?.();
@@ -340,6 +386,8 @@ export class ChildProxy {
         options.headers[RELAY_CHAT_AUTHORITY_HEADER] = encodeRelayChatAuthority(
           this.relayAuthority,
         );
+      if (this.terminal && this.relayAuthority)
+        options.headers[RELAY_TERMINAL_RECEIPT_HEADER] = '1';
       const ws = new WebSocket(target.url, options as never);
       let verified = false;
       const ready = new Promise<void>((resolve, reject) => {
@@ -376,7 +424,34 @@ export class ChildProxy {
             ws.close();
             return;
           }
-          const incoming = typeof event.data === 'string' ? deserialize(event.data) : null;
+          const original: unknown = event.data;
+          if (typeof original === 'string' && isTerminalViewCandidate(original)) {
+            const current = this.children.get(sessionId);
+            if (!verified || !current?.helloDelivered || !this.terminal || !this.relayAuthority)
+              return;
+            const message = decodeTerminalViewFrame(original);
+            if (!message || !('requestId' in message) || message.sessionId !== sessionId) return;
+            const receiptId = message.id;
+            const hello = current.hello;
+            const canSend = () =>
+              !this.closed &&
+              this.children.get(sessionId) === current &&
+              ws.readyState === WebSocket.OPEN &&
+              !!matches() &&
+              current.hello?.harnessSessionId === hello?.harnessSessionId &&
+              current.hello?.harness === hello?.harness &&
+              current.hello?.attachState === 'attached' &&
+              hubSupport(current.hello, ['terminal_view']).supported;
+            this.terminal.frame(ws, message, original, canSend, () => {
+              try {
+                ws.send(serialize(createPong(receiptId)));
+              } catch {
+                // Uncertain proof stays charged at the child until its terminal timeout.
+              }
+            });
+            return;
+          }
+          const incoming = typeof original === 'string' ? deserialize(original) : null;
           // A verified child may speak a newer protocol: one whose single root `type` is not in this
           // build's registry cannot be a frame of any family this proxy tracks state for (those
           // are registered), so it is dropped with one line instead of closing the child (#1818).
@@ -446,6 +521,10 @@ export class ChildProxy {
             return;
           }
           if (incoming.type === 'ping') {
+            if (incoming.timestamp === RELAY_TERMINAL_RECEIPT_TIMESTAMP) {
+              this.terminal?.nativeReceipt(ws, incoming.id);
+              return;
+            }
             // The hub is this child's peer. A sessionless remote Pong would
             // reach the machine Connection, not this verified socket (#1202).
             try {
@@ -456,6 +535,20 @@ export class ChildProxy {
               ws.close();
             }
             return;
+          }
+          if (incoming.type === 'pong') {
+            this.terminal?.childCancelled(ws, incoming.pingId, incoming.id === incoming.pingId);
+            return;
+          }
+          if (incoming.type === 'detach_session_ack' && incoming.success) {
+            this.terminal?.forgetSession(sessionId);
+            const child = this.children.get(sessionId);
+            if (child?.hello) {
+              child.hello = {
+                ...child.hello,
+                capabilities: child.hello.capabilities?.filter((name) => name !== 'terminal_view'),
+              };
+            }
           }
           if (incoming.type === 'session_list_response') {
             const list = this.lists.get(incoming.requestId);
@@ -505,6 +598,7 @@ export class ChildProxy {
           const current = this.children.get(sessionId);
           if (current?.ws === ws) {
             this.children.delete(sessionId);
+            this.terminal?.forgetSession(sessionId);
             if (current.advertisedChatAcceptance) this.listChanged?.();
           }
           this.refuseAnswers(sessionId, ws);

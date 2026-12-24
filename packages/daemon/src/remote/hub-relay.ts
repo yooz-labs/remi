@@ -26,9 +26,11 @@ import {
   decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageStagingIngress,
+  decodeTerminalViewFrame,
   deserialize,
   fromBase64,
   generateId,
+  hubSupport,
   isComposerCandidate,
   isFileDownloadCandidate,
   isImageStagingCandidate,
@@ -61,6 +63,7 @@ import type { SessionRegistryFile } from '../session/session-registry-file.ts';
 import type { SessionStore } from '../session/session-store.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import { normalizeSecureRegistration } from '../storage/secure-push-subscriptions.ts';
+import { RelayTerminalView, relayTerminalRefusal } from '../terminal/relay-view.ts';
 import { ChildProxy } from './child-proxy.ts';
 import { NotificationDeviceStore } from './notification-device-store.ts';
 import { RelayDeviceStore } from './relay-device-store.ts';
@@ -187,6 +190,9 @@ type Peer = {
   channel?: relayV2.Channel;
   connection?: Connection;
   proxy?: ChildProxy;
+  terminal?: RelayTerminalView;
+  terminalAdvertised?: boolean;
+  terminalControlPending?: boolean;
   key?: string;
   pushAuthority?: SecurePushAuthority;
   scope?: 'full' | 'notification';
@@ -812,8 +818,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
               )
                 throw new Error('NOTIFICATION_SCOPE');
             }
-            // A registry addition alone must not enable a terminal relay route (#1612, B4 pending).
-            if (isTerminalViewCandidate(bytes)) throw new Error('RELAY_TERMINAL_VIEW_UNAVAILABLE');
+            if (isTerminalViewCandidate(bytes)) {
+              this.routeTerminal(peer, bytes);
+              return;
+            }
             // Classify and decode original decrypted units before generic parse/ACK/ID tracking.
             const strict = strictIngress(bytes);
             if (strict === 'invalid') throw new Error('RELAY_INVALID_MESSAGE');
@@ -890,6 +898,19 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     return peer.ending;
   }
   private install(peer: Peer): void {
+    const terminal = new RelayTerminalView(
+      () =>
+        !peer.pendingSends &&
+        !peer.pendingFrames &&
+        !peer.pendingApplications &&
+        !peer.sendNotice &&
+        peer.ws.bufferedAmount === 0,
+      (original, childCurrent) => this.enqueueTerminal(peer, original, childCurrent),
+      (request, code) => {
+        this.sendTerminalControl(peer, serialize(relayTerminalRefusal(request, code)));
+      },
+    );
+    peer.terminal = terminal;
     peer.proxy = new ChildProxy(
       this.cfg.registry,
       peer.key as string,
@@ -904,6 +925,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           void this.closePeer(peer, true);
           return;
         }
+        terminal.forgetSession(sessionId);
         this.sendRaw(
           peer.cid,
           createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
@@ -919,6 +941,16 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         this.refreshSessionList(peer);
       },
       this.cfg.dir,
+      {
+        frame: (socket, message, original, current, confirm) => {
+          if (!peer.terminalAdvertised || !current()) return;
+          if (terminal.frame(socket, message, original, current, confirm))
+            this.sendTerminalControl(peer, original);
+        },
+        nativeReceipt: (socket, id) => terminal.nativeReceipt(socket, id),
+        childCancelled: (socket, id, expired) => terminal.childCancelled(socket, id, expired),
+        forgetSession: (sessionId) => terminal.forgetSession(sessionId),
+      },
     );
     // This scope intentionally has no application Hello. Its restricted RPCs
     // do not need Connection's general dispatch or its pre-Hello deadline.
@@ -1170,6 +1202,78 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (this.current(peer)) this.sendRaw(peer.cid, frame.unavailable());
     }
   }
+
+  private routeTerminal(peer: Peer, bytes: Uint8Array): void {
+    const request = decodeTerminalViewFrame(bytes);
+    if (
+      !request ||
+      'requestId' in request ||
+      !peer.terminalAdvertised ||
+      !peer.terminal ||
+      !peer.proxy ||
+      !this.current(peer)
+    )
+      return;
+    const refuse = (code: 'busy' | 'unavailable') =>
+      this.sendTerminalControl(peer, serialize(relayTerminalRefusal(request, code)));
+    if (peer.terminal.unavailable && request.type !== 'session_terminal_close') {
+      refuse('unavailable');
+      return;
+    }
+    if (request.type === 'session_terminal_read' && peer.terminal.busy) {
+      refuse('busy');
+      return;
+    }
+    try {
+      // The strict decoder has already checked the original UTF-8 before any conversion.
+      const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      const socket = peer.proxy.sendTerminal(request, original);
+      if (!socket) refuse('unavailable');
+      else if (request.type === 'session_terminal_read') peer.terminal.begin(request, socket);
+    } catch {
+      refuse('unavailable');
+    }
+  }
+
+  private sendTerminalControl(peer: Peer, original: string): void {
+    // A terminal-only refusal or control reply cannot exhaust the shared queue.
+    if (peer.terminalControlPending || peer.pendingSends >= relayV2.MAX_PENDING_SENDS - 1) return;
+    peer.terminalControlPending = true;
+    void this.enqueueTerminal(peer, original)
+      .catch(() => {})
+      .finally(() => {
+        peer.terminalControlPending = false;
+      });
+  }
+
+  private async enqueueTerminal(
+    peer: Peer,
+    original: string,
+    childCurrent?: () => boolean,
+  ): Promise<void> {
+    const authority = peer.pushAuthority;
+    if (
+      !authority ||
+      !peer.channel ||
+      !peer.terminalAdvertised ||
+      peer.scope !== 'full' ||
+      peer.pendingSends >= relayV2.MAX_PENDING_SENDS ||
+      !this.current(peer)
+    )
+      throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+    // The ordering commit is Channel.send's counter assignment. The ordinary emitter
+    // independently rechecks the channel's authority after asynchronous encryption.
+    return this.cfg.trust.withAuthorizationEpochNonblocking(authority.publicKey, (epoch) => {
+      if (
+        !this.subscriptions.isCurrentAuthorityInsideLock(authority, epoch) ||
+        !this.enrolled(peer) ||
+        (childCurrent && !childCurrent())
+      )
+        throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+      return this.enqueue(peer, new TextEncoder().encode(original));
+    });
+  }
+
   private async route(peer: Peer, message: ProtocolMessage): Promise<void> {
     if (!this.current(peer) || !this.enrolled(peer)) throw new Error('RELAY_REVOKED');
     if (message.type === 'native_answer') {
@@ -1276,6 +1380,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (message.type === 'pong') return;
       throw new Error('NOTIFICATION_SCOPE');
     }
+    // Heartbeats are machine-scoped even when a legacy decoder preserves extra fields.
+    // A device pong must never reach the child's private receipt handler directly.
+    if (message.type === 'ping' || message.type === 'pong') {
+      if (message.type === 'pong' && peer.terminal?.pong(message.pingId)) return;
+      peer.connection?.handleMessage(serialize(message));
+      return;
+    }
+    if (message.type === 'detach_session') peer.terminal?.forgetSession(message.sessionId);
     if (message.type === 'session_list_request') {
       if (peer.listing) {
         this.sendRaw(
@@ -1413,6 +1525,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     clearTimeout(peer.timer);
     peer.step1?.abort();
     peer.step2?.abort();
+    peer.terminal?.clear();
     peer.proxy?.close();
     for (const [id, resolve] of peer.hubLists) resolve(createSessionListResponse([], id));
     peer.hubLists.clear();
@@ -1623,10 +1736,12 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       ),
     );
   }
-  private enqueue(peer: Peer, bytes: Uint8Array): void {
+  private enqueue(peer: Peer, bytes: Uint8Array): Promise<void> {
+    const channel = peer.channel;
+    if (!channel) return Promise.resolve();
     peer.pendingSends++;
-    void peer.channel
-      ?.send(bytes)
+    const sending = channel.send(bytes);
+    void sending
       .catch(() => {
         this.log('Relay semantic send failed; delivery uncertain');
       })
@@ -1634,6 +1749,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         peer.pendingSends--;
         this.flushNotice(peer);
       });
+    return sending;
   }
   sendRaw(id: string, message: ProtocolMessage, aggregated = false): boolean {
     const peer = this.peers.get(id);
@@ -1675,6 +1791,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return this.refuseSemantic(peer, message, 'PAYLOAD_TOO_LARGE');
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS)
       return this.refuseSemantic(peer, message, 'SEND_QUEUE_FULL');
+    if (message.type === 'hello_ack' && message.sessionId === null && peer.scope === 'full')
+      peer.terminalAdvertised = hubSupport(message, ['terminal_view_relay']).supported;
     this.enqueue(peer, bytes);
     return true;
   }

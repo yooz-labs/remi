@@ -1,4 +1,4 @@
-/** Signed direct WSS only (#1643); conditional capability via startup gate (#1641); no relay, input or replay. */
+/** Read-only views on signed direct WSS and verified Relay children. */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
   TerminalViewBinding,
@@ -13,6 +13,7 @@ import {
   connectionDeviceKey,
 } from '../auth/relay-chat-authority.ts';
 import type { SessionRuntime, TerminalHandle } from '../harness/types.ts';
+import type { SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { Connection } from '../server/connection.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
@@ -23,10 +24,12 @@ import type {
   TerminalCaptureView,
 } from './capture-host.ts';
 import type { TerminalCorrelation, TerminalIngress } from './ingress.ts';
+import { TerminalReservationError } from './reservations.ts';
 import { TerminalSendSlot } from './send-slot.ts';
 
 export interface TerminalViewServiceHost {
   readonly identityStore: IdentityStore;
+  readonly relayAuthority?: SecurePushStore;
   readonly sessions: SessionRegistry;
   readonly bindings: SessionBindingStore;
   readonly capture: TerminalCaptureHost;
@@ -40,6 +43,7 @@ interface Authority {
   readonly publicKey: string;
   readonly fingerprint: string;
   readonly epoch: string;
+  readonly proxy: SecurePushAuthority | null;
   readonly session: ManagedSession;
   /** The launch the view was opened against (A3a), compared by reference. */
   readonly sessionRuntime: SessionRuntime;
@@ -73,6 +77,7 @@ const sameActor = (a: Authority, b: Authority) =>
   a.publicKey === b.publicKey &&
   a.fingerprint === b.fingerprint &&
   a.epoch === b.epoch &&
+  a.proxy === b.proxy &&
   a.session === b.session &&
   a.sessionRuntime === b.sessionRuntime &&
   a.terminal === b.terminal &&
@@ -139,7 +144,11 @@ export class TerminalViewService {
     // Narrowed first (A3a): a session without a terminal has no capture to resolve, so neither
     // the capture context nor the producer runtime is read for it.
     if (!session || session.sessionId !== sessionId || session.terminal === undefined) return null;
-    const identity = connectionDeviceIdentityInsideLock(connection, epoch);
+    const identity = connectionDeviceIdentityInsideLock(
+      connection,
+      epoch,
+      this.host.relayAuthority,
+    );
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
     const runtime = this.host.runtimeFor(sessionId);
     const context = this.host.capture.contextFor(sessionId);
@@ -148,9 +157,10 @@ export class TerminalViewService {
       !this.isEnabled ||
       !epoch ||
       !identity ||
-      identity.proxy ||
       !connection.isConnected ||
-      connection.connectionListenerTransport !== 'public-tls' ||
+      (identity.proxy
+        ? !connection.terminalRelayChild
+        : connection.connectionListenerTransport !== 'public-tls') ||
       this.direct(connection.id) !== connection ||
       !session.runtime.isRunning ||
       !attachment ||
@@ -215,7 +225,9 @@ export class TerminalViewService {
     const record: Record = {
       authority,
       view,
-      slot: new TerminalSendSlot(transport, 'tls-receipt'),
+      slot: new TerminalSendSlot(transport, authority.proxy ? 'relay-receipt' : 'tls-receipt', () =>
+        this.retire(record),
+      ),
       unsubscribe: () => {},
       viewId: '',
       // Admission already owns a control record while its first native job is queued.
@@ -237,6 +249,9 @@ export class TerminalViewService {
         record.slot.nativePong(data);
         this.wake(record.authority.context);
       },
+      relayPong: (id) => {
+        if (record.slot.relayPong(id)) record.lastRead = performance.now();
+      },
       closed: () => {
         record.slot.nativeClosed();
         this.retire(record);
@@ -250,6 +265,23 @@ export class TerminalViewService {
     record.unsubscribe = unsubscribe;
     this.records.set(authority.connection, record);
     return record;
+  }
+
+  /** A refused open has no model or response backlog to borrow. */
+  private refuseRelayOpen(
+    connection: Connection,
+    request: TerminalCorrelation,
+    code: TerminalViewRefusalCode,
+  ): void {
+    if (request.operation !== 'session_terminal_open' || !connection.terminalRelayChild) return;
+    const transport = connection.terminalTransport();
+    if (transport?.getBufferedAmount() === 0)
+      connection.send({
+        ...envelope(request),
+        type: 'session_terminal_refused',
+        operation: request.operation,
+        code,
+      });
   }
 
   handle(connectionId: string, ingress: TerminalIngress): void {
@@ -273,13 +305,24 @@ export class TerminalViewService {
           const authority = this.actor(connection, request.sessionId, epoch);
           if (!authority) {
             if (record) this.retire(record);
+            if (
+              connectionDeviceIdentityInsideLock(connection, epoch, this.host.relayAuthority)?.proxy
+            )
+              this.refuseRelayOpen(connection, request, 'unavailable');
             return;
           }
           if (record && (record.state === 'retired' || !sameActor(record.authority, authority))) {
             this.retire(record);
             return; // Never attach old ownership to a fresh grant/runtime/attachment.
           }
-          if (!record) record = this.admit(authority) ?? undefined;
+          if (!record) {
+            try {
+              record = this.admit(authority) ?? undefined;
+            } catch (error) {
+              if (!(error instanceof TerminalReservationError)) throw error;
+              if (authority.proxy) this.refuseRelayOpen(connection, request, error.code);
+            }
+          }
           if (!record) return;
           if (
             ingress.kind === 'request' &&
@@ -343,6 +386,10 @@ export class TerminalViewService {
   }
 
   private schedule(owned: Record, ingress: TerminalIngress): void {
+    if (this.relayReadWaiting(owned, ingress)) {
+      this.hold(owned, ingress);
+      return;
+    }
     // Only bounded request metadata survives until this first scheduling attempt.
     owned.slot.schedule((deliver) => {
       let grantEntered = false;
@@ -352,6 +399,10 @@ export class TerminalViewService {
           const fault = this.current(owned, currentEpoch);
           if (owned.state === 'retired' || fault === 'unavailable') {
             this.retire(owned);
+            return;
+          }
+          if (this.relayReadWaiting(owned, ingress)) {
+            this.hold(owned, ingress);
             return;
           }
           const frame = owned.view.borrow();
@@ -405,12 +456,24 @@ export class TerminalViewService {
       record.state === 'retired' ||
       record.slot.busy ||
       !record.intent ||
+      this.relayReadWaiting(record, record.intent) ||
       this.modelBorrowed(record)
     )
       return;
     const intent = record.intent;
     record.intent = null;
     this.schedule(record, intent);
+  }
+
+  private relayReadWaiting(record: Record, ingress: TerminalIngress): boolean {
+    return (
+      record.authority.proxy !== null &&
+      record.state === 'open' &&
+      ingress.kind === 'request' &&
+      ingress.request.type === 'session_terminal_read' &&
+      ingress.request.viewId === record.viewId &&
+      performance.now() - record.lastRead < 1000
+    );
   }
 
   private response(
@@ -474,7 +537,7 @@ export class TerminalViewService {
       this.receipt(record, 'closed');
       return { ...header, type: 'session_terminal_closed', viewId: record.viewId };
     }
-    if (time - record.lastRead < 500) return refuse('busy');
+    if (!record.authority.proxy && time - record.lastRead < 500) return refuse('busy');
     record.lastRead = time;
     if (message.afterRevision !== null && message.afterRevision > revision)
       return refuse('malformed');

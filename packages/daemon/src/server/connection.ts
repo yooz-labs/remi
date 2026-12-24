@@ -111,6 +111,7 @@ export type ConnectionState = 'connecting' | 'authenticating' | 'connected' | 'd
 export interface NativeSocketObserver {
   drain(): void;
   pong(data: Uint8Array): void;
+  relayPong?(pingId: string): void;
   closed(): void;
   retire(): void;
 }
@@ -253,6 +254,7 @@ export class Connection {
     peerAddress?: string | null,
     relayChatAuthority?: SecurePushAuthority,
     private readonly listenerTransport: ConnectionListenerTransport = 'public-plain',
+    private readonly relayTerminalReceipts = false,
   ) {
     this.id = id ?? generateId();
     this.ws = ws;
@@ -622,11 +624,12 @@ export class Connection {
         register_device_token: (m) => this.handleRegisterDeviceToken(m),
         unregister_device_token: (m) => this.handleUnregisterDeviceToken(m),
         ping: (m) => this.handlePing(m),
-        pong: () => {
+        pong: (m) => {
           // Explicit protocol-level liveness reply. Redundant with the
           // any-message reset above (kept as documentation of intent and a
           // second line of defense if that reset is ever narrowed).
           this.missedPongs = 0;
+          this.nativeObserver?.relayPong?.(m.pingId);
         },
         // Client acknowledging our message - just track (no-op). #899's trap:
         // `ack` is tagged 'both' (not 'c2d') precisely because this case is
@@ -710,7 +713,7 @@ export class Connection {
     const ping = ws.ping;
     if (
       !this.isConnected ||
-      this.connectionListenerTransport !== 'public-tls' ||
+      (this.connectionListenerTransport !== 'public-tls' && !this.terminalRelayChild) ||
       !buffered ||
       !ping
     )
@@ -723,6 +726,11 @@ export class Connection {
       send: (text) => ws.send(text),
       ping: (nonce) => ping.call(ws, nonce),
     };
+  }
+
+  /** The upgrade proved the local capability and the hub opted into the receipt ABI. */
+  get terminalRelayChild(): boolean {
+    return this.structuredChatProxyAuthority !== null && this.relayTerminalReceipts;
   }
 
   observeNativeSocket(observer: NativeSocketObserver): (() => void) | null {
