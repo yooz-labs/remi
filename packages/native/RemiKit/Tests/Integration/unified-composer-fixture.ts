@@ -2,11 +2,13 @@
  * The daemon's own composer fixture (`packages/daemon/tests/helpers/composer-fixture.ts`) for Swift:
  * the real service, sessions, hub and Worker, with one JSON line for each command.
  *
- * `bun unified-composer-fixture.ts MODE DEVICE_PUBLIC_KEY [native-images] [old-hub] [old-sessions]`
+ * `bun unified-composer-fixture.ts MODE DEVICE_PUBLIC_KEY [native-images] [old-hub] [old-sessions]
+ * [held-acks]`
  *
  * `old-hub` and `old-sessions` leave the composer out of what the hub or the sessions say in their
  * `hello_ack`, as v0.9.7 does. Nothing else about them changes, so a composer or image frame that
- * the app sends all the same is counted.
+ * the app sends all the same is counted. With `held-acks` no session says its `hello_ack` before
+ * `release-acks`. Nothing is made up here: a held message is the daemon's own, only later.
  */
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -53,10 +55,59 @@ if (fixture.ca) writeFileSync(join(fixture.state, 'ca.pem'), fixture.ca);
 
 /** What each session last said to each connection, so that it can say it again with a change. */
 const acks = new Map<ComposerHarness, Map<UUID, HelloAckMessage>>();
+/** Messages of one type that a session has ready and does not send yet. */
+const held = new Map<string, (() => void)[]>();
+const heldKey = (harness: ComposerHarness, type: string) => `${harness} ${type}`;
+function release(harness: ComposerHarness, type: string): void {
+  const waiting = held.get(heldKey(harness, type)) ?? [];
+  held.delete(heldKey(harness, type));
+  for (const send of waiting) send();
+}
+
+/** Every frame that arrived at a session, and at the relay hub: a message whole, others by type. */
+const frames = new Map<ComposerHarness | 'hub', unknown[]>([['hub', []]]);
+const WHOLE = new Set(['user_input', 'chat_submit_request', 'composer_submit_request']);
+function record(at: ComposerHarness | 'hub', frame: string | Uint8Array): void {
+  const text = typeof frame === 'string' ? frame : new TextDecoder().decode(frame);
+  const { type, ...rest } = JSON.parse(text) as { type: string };
+  frames.get(at)?.push({ type, ...(WHOLE.has(type) && rest) });
+}
+if (fixture.relay) {
+  const hub = fixture.relay as unknown as {
+    route(peer: unknown, message: ProtocolMessage): Promise<void>;
+    routeStrict(peer: unknown, frame: unknown, original: string): Promise<void>;
+  };
+  const [route, routeStrict] = [hub.route.bind(hub), hub.routeStrict.bind(hub)];
+  hub.route = (peer, message) => {
+    record('hub', JSON.stringify(message));
+    return route(peer, message);
+  };
+  hub.routeStrict = (peer, frame, original) => {
+    record('hub', original);
+    return routeStrict(peer, frame, original);
+  };
+}
+
 for (const child of fixture.children) {
+  frames.set(child.harness, []);
+  const server = Reflect.get(child.adapter, 'server') as {
+    handleMessage(ws: unknown, message: string | Buffer): void;
+  };
+  const handle = server.handleMessage.bind(server);
+  server.handleMessage = (ws, message) => {
+    record(child.harness, message);
+    handle(ws, message);
+  };
+  if (flags.includes('held-acks')) held.set(heldKey(child.harness, 'hello_ack'), []);
   const said = new Map<UUID, HelloAckMessage>();
   acks.set(child.harness, said);
-  const send = child.adapter.sendRaw.bind(child.adapter);
+  const write = child.adapter.sendRaw.bind(child.adapter);
+  const send = (id: UUID, message: ProtocolMessage) => {
+    const waiting = held.get(heldKey(child.harness, message.type));
+    if (!waiting) return write(id, message);
+    waiting.push(() => write(id, message));
+    return true;
+  };
   child.adapter.sendRaw = (id: UUID, message: ProtocolMessage) => {
     if (message.type !== 'hello_ack') return send(id, message);
     let ack = message;
@@ -94,6 +145,13 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
     case 'release':
     case 'close-child':
       return child.command(command);
+    case 'hold-results':
+      held.set(heldKey(child.harness, 'composer_submit_result'), []);
+      return;
+    case 'release-results':
+      return release(child.harness, 'composer_submit_result');
+    case 'release-acks':
+      return release(child.harness, 'hello_ack');
     case 'draft':
       return child.launched.type('unsent');
     case 'no-input':
@@ -125,6 +183,8 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       const turns = child.turns();
       return { ...count(child), bytes, turns, connections: child.adapter.connectionCount };
     }
+    case 'frames':
+      return { session: frames.get(child.harness), hub: frames.get('hub') };
     default:
       throw new Error(`Unknown command ${command}`);
   }
