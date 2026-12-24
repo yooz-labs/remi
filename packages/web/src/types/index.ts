@@ -127,8 +127,6 @@ export interface ConnectionState {
   readonly structuredChatRelayChildren?: readonly StructuredChatChildRoute[];
   /** Every session an ack of this socket named, and the way its messages go (ADR 0053). */
   readonly composerRoutes?: readonly import('@/lib/composer-routes').ComposerRoute[];
-  /** The path of a session that no ack of this socket named. */
-  readonly composerUnnamedPath?: import('@remi/shared').ComposerPath;
   /** The session whose composer message waits for its first result on this connection. */
   readonly composerPending?: string | null;
   /** An outcome left this socket unusable for another composer message. */

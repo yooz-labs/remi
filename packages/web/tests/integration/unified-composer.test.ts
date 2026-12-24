@@ -470,17 +470,20 @@ const plain = (text: string) =>
     .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<time>');
 
 describe('the path rule', () => {
-  for (const { name, route, hub, session, path } of vectors.paths)
-    test(`${name} is ${path}`, () => {
+  for (const { name, route, hub, session, path } of vectors.paths) {
+    // The shared rule lets one older end decide alone. This client also waits for the other one.
+    const own = session && (hub || route === 'direct') ? path : 'wait';
+    test(`${name} is ${path}${own === path ? '' : ', and waits here'}`, () => {
       const routes = new ComposerRoutes(route as Route);
       const ack = (value: object, sessionId: string | null) =>
         ({ ...value, sessionId }) as unknown as HelloAckMessage;
       const binding = { harness: 'claude', harnessSessionId: null };
       if (session) routes.hello(ack(session, 'one'), binding);
       if (hub) routes.hello(ack(hub, null), binding);
-      expect(routes.path('one')).toBe(path as 'wait');
+      expect(routes.path('one')).toBe(own as 'wait');
       expect(composerPath(route as Route, hub, session)).toBe(path as 'wait');
     });
+  }
 
   test('is decided once for a socket, and again on the next one', () => {
     const routes = new ComposerRoutes('direct');
@@ -809,6 +812,103 @@ describe('on relay, both ends have to speak the composer', () => {
     },
     TIMEOUT,
   );
+});
+
+describe('on relay, nothing goes out until the session and the hub have both said hello', () => {
+  /** Holds one of the two acks back until `release`: the hub's own, or the session's. */
+  function lateHub(late: 'hub' | 'session') {
+    let held: (() => void) | null = null;
+    let open = false;
+    class LateHub extends HubRelay {
+      override sendRaw(...args: Parameters<HubRelay['sendRaw']>): ReturnType<HubRelay['sendRaw']> {
+        const [, message] = args;
+        if (
+          !open &&
+          message.type === 'hello_ack' &&
+          (message.sessionId === null) === (late === 'hub')
+        ) {
+          held = () => void super.sendRaw(...args);
+          return true;
+        }
+        return super.sendRaw(...args);
+      }
+    }
+    return {
+      relay: LateHub,
+      release: () => {
+        open = true;
+        held?.();
+      },
+    };
+  }
+  const HUBS: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['an older hub', DAEMON_CAPABILITIES.filter((name) => name !== 'unified_composer')],
+    ['a new hub', DAEMON_CAPABILITIES],
+  ];
+  /** Press Send and add an image, and see that no frame of any kind left this device. */
+  const nothingLeaves = async (
+    app: AppClient,
+    fixture: ComposerFixture,
+    child: { families: () => string[] },
+  ) => {
+    const sent = () => fixture.workerFrames.filter((each) => each.peer === 'device' && each.sent);
+    // The requests of opening the session are not what this counts.
+    let before = -1;
+    while (before !== sent().length) {
+      before = sent().length;
+      await Bun.sleep(QUIET);
+    }
+    expect(app.readiness).toMatchObject({ path: 'wait', status: 'connecting' });
+    expect(app.send('too early')).toBe(false);
+    await app.add('image', PNG);
+    await Bun.sleep(QUIET);
+    expect(app.images).toEqual([]);
+    expect(app.draft).toBe('too early');
+    expect(sent()).toHaveLength(before);
+    expect(child.families()).toEqual([]);
+  };
+
+  for (const [name, capabilities] of HUBS)
+    for (const first of ['hub', 'session'] as const)
+      test(
+        `${name}, and the ack of the ${first} comes first`,
+        async () => {
+          const late = lateHub(first === 'hub' ? 'session' : 'hub');
+          const { fixture, app } = await start({
+            mode: 'relay',
+            harnesses: ['agy'],
+            tapWorker: true,
+            hub: { relay: late.relay, capabilities },
+          });
+          const older = await scripted({
+            harness: 'claude',
+            ack: V097,
+            state: fixture.state,
+            behindHub: true,
+          });
+          await open(app, fixture, older);
+          if (first === 'session')
+            await app.until(
+              () => app.connections[0]?.composerRoutes?.[0]?.attachState === 'attached',
+              'the ack of the session',
+            );
+          else
+            await app.until(
+              () => app.connections[0]?.capabilities !== undefined,
+              'the ack of the hub',
+            );
+          await nothingLeaves(app, fixture, older);
+          // Both have said hello now. This session is one of v0.9.7, and it gets the older frame.
+          late.release();
+          await app.ready();
+          expect(app.readiness?.path).toBeUndefined();
+          expect(older.received).toEqual([]);
+          expect(app.send('hello')).toBe(true);
+          await app.until(() => older.received.length > 0, 'the typed message');
+          expect(older.received).toEqual([{ family: 'user_input', value: 'hello' }]);
+        },
+        TIMEOUT,
+      );
 });
 
 test('a transcript without a live daemon is read-only, and waits for no ack', () => {

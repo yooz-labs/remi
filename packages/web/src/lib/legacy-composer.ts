@@ -425,7 +425,6 @@ export type ComposerConnection = CodexComposerConnection &
     ConnectionState,
     | 'chatMode'
     | 'composerRoutes'
-    | 'composerUnnamedPath'
     | 'composerPending'
     | 'composerNeedsReconnect'
   >;

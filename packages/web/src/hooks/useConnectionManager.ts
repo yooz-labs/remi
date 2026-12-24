@@ -594,7 +594,6 @@ function toConnectionState(mc: ManagedConnection): ConnectionState {
     imageUploadSessionId: mc.imageUploadSessionId,
     imageUploadEnabled: mc.imageUploadController?.canUpload ?? false,
     composerRoutes: mc.composerRoutes.all,
-    composerUnnamedPath: mc.composerRoutes.unnamed,
     composerPending: mc.composer?.pendingSession ?? null,
     composerNeedsReconnect: mc.composer?.needsReconnect ?? false,
     structuredChatNeedsReconnect: mc.structuredChatController?.needsReconnect ?? false,

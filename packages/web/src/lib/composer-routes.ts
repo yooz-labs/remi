@@ -17,7 +17,7 @@ import {
 /** What the session's own daemon said about it on this socket. */
 export interface ComposerRoute {
   readonly sessionId: string;
-  /** `wait` until the acks decide it. Then it stays for the life of the socket. */
+  /** `wait` until every ack that decides it is here. Then it stays for the life of the socket. */
   readonly path: ComposerPath;
   /** The `composer` field of the latest ack. Null: it had none, or not one this build can read. */
   readonly composer: ComposerSupport | null;
@@ -25,14 +25,12 @@ export interface ComposerRoute {
   readonly binding: ComposerBinding;
 }
 
-/** The path of one session. One that no ack named waits, unless the hub is an older one. */
+/** The path of one session. One that no ack named waits. */
 export function composerPathOf(
-  connection: Pick<ConnectionState, 'composerRoutes' | 'composerUnnamedPath'> | null | undefined,
+  connection: Pick<ConnectionState, 'composerRoutes'> | null | undefined,
   sessionId: string,
 ): ComposerPath {
-  return (
-    composerRouteOf(connection, sessionId)?.path ?? connection?.composerUnnamedPath ?? 'wait'
-  );
+  return composerRouteOf(connection, sessionId)?.path ?? 'wait';
 }
 
 export function composerRouteOf(
@@ -74,13 +72,8 @@ export class ComposerRoutes {
     return this.entries.get(sessionId)?.route ?? null;
   }
 
-  /** The path of a session that no ack named. An older hub decides it alone. */
-  get unnamed(): ComposerPath {
-    return composerPath(this.mode, this.hub, null);
-  }
-
   path(sessionId: string): ComposerPath {
-    return this.get(sessionId)?.path ?? this.unnamed;
+    return this.get(sessionId)?.path ?? 'wait';
   }
 
   hello(message: HelloAckMessage, binding: ComposerBinding): void {
@@ -125,10 +118,13 @@ export class ComposerRoutes {
     this.entries.clear();
   }
 
+  /**
+   * `composerPath` can answer `legacy` from one older end alone. This waits for the other end too:
+   * until the session has said hello, nothing shows that this channel reaches it.
+   */
   private decided(ack: HubSupportAck, route: ComposerRoute): ComposerRoute {
-    return route.path === 'wait'
-      ? { ...route, path: composerPath(this.mode, this.hub, ack) }
-      : route;
+    if (route.path !== 'wait' || (this.mode === 'relay' && !this.hub)) return route;
+    return { ...route, path: composerPath(this.mode, this.hub, ack) };
   }
   private change(sessionId: string, more: Partial<ComposerRoute>): void {
     const entry = this.entries.get(sessionId);
