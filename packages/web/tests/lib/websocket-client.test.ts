@@ -310,6 +310,32 @@ describe('WebSocketClient reconnectWithUrl', () => {
  * needed — WebSocketClient only touches the global WebSocket API, which Bun
  * implements natively, same pattern as the reconnect tests above).
  */
+describe('WebSocketClient forceReconnect', () => {
+  test('a disconnect during its pause is final, and no socket opens after it', async () => {
+    let opened = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, own) {
+        return own.upgrade(req) ? undefined : new Response('no upgrade', { status: 400 });
+      },
+      websocket: { open: () => void (opened += 1), message() {} },
+    });
+    const client = new WebSocketClient({ url: `ws://127.0.0.1:${server.port}` });
+    try {
+      client.connect();
+      while (opened === 0) await wait(5);
+      client.forceReconnect();
+      client.disconnect();
+      await wait(1000);
+      expect(opened).toBe(1);
+      expect(client.connectionStatus).toBe('disconnected');
+    } finally {
+      client.disconnect();
+      await server.stop(true);
+    }
+  });
+});
+
 describe('WebSocketClient ping/pong liveness (#662 review)', () => {
   test('replies with pong when the server sends a protocol ping', async () => {
     const received: ProtocolMessage[] = [];

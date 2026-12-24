@@ -316,8 +316,11 @@ export class WebSocketClient {
     }
     this.imageStagingGeneration = null;
     this.setStatus('reconnecting');
-    // Small delay for the new network interface to stabilize
-    setTimeout(() => this.connect(), 500);
+    // Small delay for the new network interface to stabilize. A disconnect meanwhile cancels it.
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, 500);
   }
 
   /** Rebind to a (re-resolved) URL and reconnect immediately, resetting the
