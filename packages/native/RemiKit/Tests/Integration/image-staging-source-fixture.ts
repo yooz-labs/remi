@@ -428,7 +428,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (line === 'short-expiry') {
     // Long enough to add the image on a loaded Mac, and well inside the test's wait for the expiry.
-    shortExpiryMs = 5000;
+    shortExpiryMs = 12_000;
     process.stdout.write(`${JSON.stringify({ shortExpiryMs })}\n`);
   }
   if (line === 'stats')

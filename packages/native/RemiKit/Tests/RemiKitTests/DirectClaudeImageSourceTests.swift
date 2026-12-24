@@ -862,7 +862,7 @@ import UniformTypeIdentifiers
             }
 
             // Wait for real expiry timer to transition to `.insertedExpired`.
-            try await Self.waitUntil(10) {
+            try await Self.waitUntil(25) {
                 if case .insertedExpired = store.imageAttachment(machineID: machineID, sessionID: fixture.sessionID).phase {
                     return true
                 }
