@@ -7,6 +7,7 @@
 import { useStoredDraft } from '@/hooks/useStoredDraft';
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
 import { touchDraft } from '@/lib/composer-draft';
+import type { ComposerClearOutcome } from '@remi/shared';
 import { COMPUTER_DRAFT, type ClearComputerDraft, clearOutcomeText } from '@/lib/unified-composer';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
@@ -29,6 +30,7 @@ interface InputAreaProps {
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
   readonly clearComputerDraft?: ClearComputerDraft | undefined;
+  readonly onCloseClearNotice?: (() => void) | undefined;
   /** Whether the box holds any text, also only a space. */
   readonly onEmptyChange?: (empty: boolean) => void;
   /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
@@ -71,13 +73,17 @@ function QuickResponse({
   label,
   onClick,
   variant = 'default',
+  buttonRef,
 }: {
   readonly label: string;
   readonly onClick: () => void;
   readonly variant?: 'default' | 'primary' | 'danger';
+  readonly buttonRef?: RefObject<HTMLButtonElement | null> | undefined;
 }) {
   return (
     <button
+      type="button"
+      ref={buttonRef}
       onClick={onClick}
       className={clsx(
         'rounded-full px-4 py-2 text-sm font-medium transition-colors',
@@ -94,10 +100,60 @@ function QuickResponse({
   );
 }
 
+type ClearNoticeState =
+  | { readonly phase: 'offer' | 'confirm' | 'waiting' | 'closed' }
+  | { readonly phase: 'finished'; readonly outcome: ComposerClearOutcome };
+
+export function ClearDraftNotice({
+  state,
+  keepRef,
+  onOffer,
+  onConfirm,
+  onKeep,
+  onClose,
+}: {
+  readonly state: ClearNoticeState;
+  readonly keepRef?: RefObject<HTMLButtonElement | null> | undefined;
+  readonly onOffer: () => void;
+  readonly onConfirm: () => void;
+  readonly onKeep: () => void;
+  readonly onClose: () => void;
+}) {
+  if (state.phase === 'closed') return null;
+  const outcome = state.phase === 'finished' ? state.outcome : undefined;
+  if (outcome?.outcome === 'cleared') return null;
+  const retry =
+    state.phase === 'offer' ||
+    outcome?.outcome === 'uncertain' ||
+    (outcome?.outcome === 'refused' &&
+      ['busy', 'prompt_up', 'too_soon'].includes(outcome.code));
+  const message = outcome ? clearOutcomeText(outcome) :
+    state.phase === 'confirm' ? 'Text typed at the computer will be lost.' :
+    state.phase === 'waiting' ? 'Clearing the message box at the computer.' : COMPUTER_DRAFT;
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs text-[var(--color-text)]">
+      <p role="status" className="mr-auto">{message}</p>
+      {state.phase === 'confirm' ? (
+        <>
+          <QuickResponse label="Clear" onClick={onConfirm} variant="danger" />
+          <QuickResponse label="Keep" buttonRef={keepRef} onClick={onKeep} />
+        </>
+      ) : state.phase !== 'waiting' && (
+        <>
+          {retry && <QuickResponse label="Clear it..." onClick={onOffer} />}
+          <QuickResponse label="Close" onClick={onClose} />
+        </>
+      )}
+    </div>
+  );
+}
+
 export function InputArea({
   onSend,
   onDraftChange,
   clearComputerDraft,
+  onCloseClearNotice,
   onEmptyChange,
   hasImageDraft = false,
   sendBlocked: otherSendBlocked = false,
@@ -124,27 +180,46 @@ export function InputArea({
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressedRef = useRef(false);
   const [stopDialogOpen, setStopDialogOpen] = useState(false);
-  const [clearNotice, setClearNotice] = useState<{
-    readonly action: ClearComputerDraft;
-    readonly phase: 'confirm' | 'waiting' | 'finished';
-    readonly message?: string | null;
-  }>();
+  const keepRef = useRef<HTMLButtonElement>(null);
+  const clearInFlight = useRef(false);
+  const [clearNotice, setClearNotice] = useState<
+    ClearNoticeState & { readonly action: ClearComputerDraft }
+  >();
   const notice = clearNotice?.action === clearComputerDraft ? clearNotice : undefined;
   const sendBlocked = otherSendBlocked || notice?.phase === 'waiting';
+  useEffect(() => {
+    if (notice?.phase === 'confirm') keepRef.current?.focus();
+  }, [notice?.phase]);
+
+  const closeClear = () => {
+    if (!clearComputerDraft) return;
+    setClearNotice({ action: clearComputerDraft, phase: 'closed' });
+    onCloseClearNotice?.();
+    textareaRef.current?.focus();
+  };
+
+  const keepDraft = () => {
+    setClearNotice(undefined);
+    textareaRef.current?.focus();
+  };
 
   const confirmClear = async () => {
-    if (!clearComputerDraft || notice?.phase !== 'confirm') return;
+    if (!clearComputerDraft || notice?.phase !== 'confirm' || clearInFlight.current) return;
     const action = clearComputerDraft;
+    clearInFlight.current = true;
     setClearNotice({ action, phase: 'waiting' });
-    let message: string | null;
+    let outcome: Awaited<ReturnType<ClearComputerDraft>>;
     try {
-      message = clearOutcomeText(await action());
+      outcome = await action();
     } catch {
-      message = clearOutcomeText({ outcome: 'uncertain' });
+      outcome = { outcome: 'uncertain' };
+    } finally {
+      clearInFlight.current = false;
     }
-    setClearNotice((current) =>
-      current?.action === action ? { action, phase: 'finished', message } : current,
-    );
+    setClearNotice((current) => current?.action === action
+      ? { action, phase: 'finished', outcome }
+      : current);
+    textareaRef.current?.focus();
   };
 
   const empty = value === '';
@@ -294,6 +369,13 @@ export function InputArea({
   return (
     <div
       ref={containerRef}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && notice?.phase === 'confirm') {
+          event.preventDefault();
+          event.stopPropagation();
+          keepDraft();
+        }
+      }}
       className={clsx(
         'relative border-t border-[var(--color-border)] bg-[var(--color-surface)]',
         'safe-area-bottom',
@@ -357,26 +439,15 @@ export function InputArea({
         </div>
       )}
 
-      {clearComputerDraft && (notice?.phase !== 'finished' || notice.message) && (
-        <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs text-[var(--color-text)]">
-          <p role="status" className="mr-auto">
-            {notice?.phase === 'confirm'
-              ? 'Text typed at the computer will be lost.'
-              : notice?.phase === 'waiting'
-                ? 'Clearing the message box at the computer.'
-                : notice?.message ?? COMPUTER_DRAFT}
-          </p>
-          {notice?.phase === 'confirm' ? (
-            <>
-              <QuickResponse label="Clear" onClick={() => void confirmClear()} variant="danger" />
-              <QuickResponse label="Keep" onClick={() => setClearNotice(undefined)} />
-            </>
-          ) : notice?.phase !== 'waiting' && (
-            <QuickResponse label="Clear it..." onClick={() =>
-              setClearNotice({ action: clearComputerDraft, phase: 'confirm' })
-            } />
-          )}
-        </div>
+      {clearComputerDraft && (
+        <ClearDraftNotice
+          state={notice ?? { phase: 'offer' }}
+          keepRef={keepRef}
+          onOffer={() => setClearNotice({ action: clearComputerDraft, phase: 'confirm' })}
+          onConfirm={() => void confirmClear()}
+          onKeep={keepDraft}
+          onClose={closeClear}
+        />
       )}
       {/* Input row */}
       <div className="flex items-end gap-2 p-3">

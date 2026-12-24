@@ -241,7 +241,11 @@ describe('an older client of this daemon', () => {
       ]);
       for (const answer of expected.answers) expect(answer).toMatch(/"messageId":"<request \d>"/);
       expect(actual).toEqual(expected);
-      expect(current.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
+      expect(
+        current.received.some(
+          ({ type }) => type === 'composer_submit_result' || type === 'composer_clear_result',
+        ),
+      ).toBe(false);
 
       // Its decoder ignores the new field and name, and decides as before.
       const shared: Shared = await import(join(legacy, 'packages/shared/src/index.ts'));
@@ -257,9 +261,12 @@ describe('an older client of this daemon', () => {
         plain(old.texts.find((each) => typeOf(each) === 'hello_ack') ?? ''),
       );
       expect(composer).toEqual({ input: true, attachments: true });
-      expect(capabilities.filter((name: string) => name !== 'unified_composer')).toEqual(
-        previous.capabilities,
-      );
+      expect(capabilities).toContain('composer_clear');
+      expect(
+        capabilities.filter(
+          (name: string) => !['unified_composer', 'composer_clear'].includes(name),
+        ),
+      ).toEqual(previous.capabilities);
       expect(Object.keys(rest).sort()).toEqual(
         Object.keys(previous)
           .filter((key) => key !== 'capabilities')

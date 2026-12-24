@@ -397,16 +397,18 @@ function createComposer(
   mc: ManagedConnection,
   alive: () => boolean,
   send: ConstructorParameters<typeof UnifiedComposerController>[0]['send'],
+  sendClear: NonNullable<ConstructorParameters<typeof UnifiedComposerController>[0]['sendClear']>,
 ): UnifiedComposerController {
   return new UnifiedComposerController({
     send: (request) => alive() && send(request),
-    sendClear: (request) => alive() && mc.client.send(request),
+    sendClear: (request) => alive() && sendClear(request),
     target: (sessionId) => {
       const route = mc.composerRoutes.get(sessionId);
       const generation = liveGeneration(mc);
+      const attachment = route?.clear ? mc.composerRoutes.attachment(sessionId) : undefined;
       return alive() && generation && mc.status === 'connected' && route?.path === 'unified' &&
         route.attachState === 'attached' && route.composer?.input
-        ? { generation, binding: route.binding, ...(route.clear && { clearAttachment: route }) } : null;
+        ? { generation, binding: route.binding, ...(attachment && { clearAttachment: attachment }) } : null;
     },
   });
 }
@@ -1526,6 +1528,7 @@ export function useConnectionManager(
         mc,
         () => connectionsMapRef.current.get(connectionId) === mc,
         (request) => client.sendComposer(request),
+        (request) => client.sendComposerClear(request),
       );
       mc.imageUploadController = new ImageUploadController(
         {
@@ -1718,7 +1721,7 @@ export function useConnectionManager(
         return {generation,sessionId,threadId};
       },
     });
-    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request));
+    mc.composer = createComposer(mc, alive, (request) => mc.client.send(request), (request) => mc.client.send(request));
     mc.relayBrowserLinks = new RelayBrowserLinks({
       context: () => {
         const generation = mc.client.structuredChatGeneration;

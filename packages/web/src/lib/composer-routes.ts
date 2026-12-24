@@ -56,6 +56,7 @@ function supportOf(value: unknown): ComposerSupport | null {
 const MAX_ROUTES = 64;
 
 interface RouteEntry {
+  readonly attachment?: object;
   readonly ack: HubSupportAck;
   readonly route: ComposerRoute;
   /** The session ended, or this connection lost or left it. The next hello of it changes that. */
@@ -96,6 +97,11 @@ export class ComposerRoutes {
     return this.entries.get(sessionId)?.route ?? null;
   }
 
+  attachment(sessionId: string): object | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry?.left ? undefined : entry?.attachment;
+  }
+
   path(sessionId: string): ComposerPath {
     return this.get(sessionId)?.path ?? 'wait';
   }
@@ -117,6 +123,7 @@ export class ComposerRoutes {
       return;
     }
     const previous = this.get(sessionId);
+    const attachment = message.attachState === 'attached' ? this.attachment(sessionId) ?? {} : undefined;
     if (!previous) this.makeRoom(owner);
     const route: ComposerRoute = {
       sessionId,
@@ -126,7 +133,7 @@ export class ComposerRoutes {
       binding,
     };
     this.entries.delete(sessionId); // To the end: opened last.
-    this.entries.set(sessionId, { ack, route: this.decided(ack, route) });
+    this.entries.set(sessionId, { ack, route: this.decided(ack, route), ...(attachment && { attachment }) });
   }
 
   private makeRoom(owner: RouteOwner | undefined): void {

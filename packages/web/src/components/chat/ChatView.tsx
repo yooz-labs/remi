@@ -425,6 +425,7 @@ export function ChatView({
           <InputArea
             onSend={onSend}
             clearComputerDraft={clearComputerDraft}
+            onCloseClearNotice={onDismissSendRefusal}
             onDraftChange={onDraftChange}
             onEmptyChange={setBoxEmpty}
             hasImageDraft={

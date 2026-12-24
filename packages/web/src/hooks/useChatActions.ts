@@ -662,6 +662,8 @@ export function useChatActions({
           return;
         }
         patch({ ...failed, unsent }, true);
+        if (outcome.code === 'tui_busy' && clear)
+          setSendRefusal({ sessionId, message: COMPUTER_DRAFT, kind: 'local', clear });
       };
       const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
       if (!handoff.started) {

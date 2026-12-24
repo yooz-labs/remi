@@ -69,10 +69,23 @@ describe('clearing the computer draft', () => {
       await app.ready();
       await child.launched.print(report('idle'));
       await child.launched.type('computer draft');
+      await Bun.sleep(1_000);
       expect(app.send('browser draft')).toBe(true);
       const clear = await app.until(() => app.now().state.sendRefusal?.clear, 'the clear action');
       expect(app.refusal).toBe(COMPUTER_DRAFT);
       expect(app.draft).toBe('browser draft');
+      const beforeRefresh = app.connections[0]?.composerRoutes?.find((route) => route.sessionId === child.sessionId);
+      const [connection] = child.adapter.directConnections();
+      if (!beforeRefresh || !connection) throw new Error('No attached route');
+      child.adapter.sendRaw(connection.id, createHelloAck('1.0.0', child.sessionId, {
+        attachState: 'attached',
+        binding: { identity: child.binding(), transcriptPath: null },
+        capabilities: ['unified_composer', COMPOSER_CLEAR_CAPABILITY],
+        composer: { input: true, attachments: true },
+      }));
+      await app.until(() => app.connections[0]?.composerRoutes?.some(
+        (route) => route.sessionId === child.sessionId && route !== beforeRefresh,
+      ), 'a refreshed hello');
       expect(await clear()).toMatchObject({ outcome: 'cleared' });
       expect(await child.written()).toBe('computer draft\x03');
       expect(app.draft).toBe('browser draft');
@@ -83,6 +96,30 @@ describe('clearing the computer draft', () => {
       await app.until(() => outcomeOf(app) === 'accepted', 'the browser message to be accepted');
     }, TIMEOUT);
   }
+
+  test('still offers Clear when the user edited the browser draft before the refusal', async () => {
+    let admitted = false;
+    let allow: () => void = () => {};
+    const boundary = new Promise<void>((resolve) => { allow = resolve; });
+    const { fixture, app } = await start({
+      mode: 'direct', harnesses: ['claude'],
+      beforeClear: () => { admitted = true; return boundary; },
+    });
+    const child = fixture.child('claude');
+    try {
+      await open(app, fixture, child);
+      await app.ready();
+      await child.launched.type('computer draft');
+      expect(app.send('first text')).toBe(true);
+      await app.until(() => admitted, 'the submitted message at the write lane');
+      app.type('new browser draft');
+    } finally {
+      allow();
+    }
+    await app.until(() => app.now().state.sendRefusal?.clear, 'Clear for the refused message');
+    expect(app.draft).toBe('new browser draft');
+    expect(app.rows).toMatchObject([{ state: 'failed', unsent: { text: 'first text' } }]);
+  }, TIMEOUT);
 
   test('both relay ends must offer the clear capability independently of Send', () => {
     const older = ['unified_composer'];

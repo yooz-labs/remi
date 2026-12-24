@@ -19,10 +19,13 @@ browserTest('clear and keep a computer draft in light and dark', async () => {
       const identity = await createIdentity();
       for (const width of [390, 1280]) {
         for (const colorScheme of ['light', 'dark'] as const) {
+          const release = Promise.withResolvers<void>();
+          let holdClear = false;
           const fixture = await startComposerFixture({
             mode: 'direct',
             harnesses: ['claude'],
             devices: [identity.publicKey],
+            beforeClear: () => holdClear ? release.promise : Promise.resolve(),
           });
           try {
             const child = fixture.child('claude');
@@ -38,6 +41,7 @@ browserTest('clear and keep a computer draft in light and dark', async () => {
               await box.text.and(page.locator(':enabled')).waitFor();
               await child.launched.print(report('idle'));
               await child.launched.type('synthetic draft at the terminal');
+              await Bun.sleep(1_000);
               await box.text.fill('Message from the browser');
               await box.send.click();
               await page.getByText('There is unsent text at the computer.').waitFor();
@@ -55,21 +59,40 @@ browserTest('clear and keep a computer draft in light and dark', async () => {
               await open.click();
               await page.getByText('Text typed at the computer will be lost.').waitFor();
               await picture('confirm');
-              await page.getByRole('button', { name: 'Keep', exact: true }).click();
+              const keep = page.getByRole('button', { name: 'Keep', exact: true });
+              expect(await keep.evaluate((button) => button === document.activeElement)).toBe(true);
+              await keep.press('Escape');
+              expect(await box.text.evaluate((field) => field === document.activeElement)).toBe(true);
               expect(await child.written()).toBe('synthetic draft at the terminal');
               await open.click();
-              await page.getByRole('button', { name: 'Clear', exact: true }).click();
-              await page.getByText('Clearing the message box at the computer.').waitFor({ state: 'hidden' });
+              holdClear = true;
+              const confirm = page.getByRole('button', { name: 'Clear', exact: true });
+              await confirm.evaluate((node) => {
+                const button = node as HTMLButtonElement;
+                button.click();
+                button.click();
+              });
+              const waiting = page.getByText('Clearing the message box at the computer.');
+              await waiting.waitFor();
+              await box.text.fill('Edited while clearing');
+              expect(await waiting.isVisible()).toBe(true);
+              expect(await box.send.getAttribute('aria-disabled')).toBe('true');
+              holdClear = false;
+              release.resolve();
+              await waiting.waitFor({ state: 'hidden' });
+              await open.waitFor({ state: 'hidden' });
               expect(await child.written()).toBe('synthetic draft at the terminal\x03');
-              expect(await box.text.inputValue()).toBe('Message from the browser');
+              expect(await box.text.inputValue()).toBe('Edited while clearing');
+              expect(await box.text.evaluate((field) => field === document.activeElement)).toBe(true);
               expect(child.requests.composer).toBe(1);
               await box.send.click();
               await until(() => child.launched.bytes().endsWith('\r'), 'the browser Send');
-              await child.launched.took('Message from the browser');
+              await child.launched.took('Edited while clearing');
             } finally {
               await app.close();
             }
           } finally {
+            release.resolve();
             await fixture.stop();
           }
         }
