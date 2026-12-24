@@ -582,6 +582,54 @@ test(
 );
 
 test(
+  'a message that failed on the older path does not replace the draft of another tab',
+  async () => {
+    const device = await newDevice();
+    const daemon = await scripted({ harness: 'claude', ack: V097, device });
+    const app = await client(device);
+    app.direct(daemon.port);
+    await app.open(daemon.sessionId);
+    await app.ready();
+    app.send('hello');
+    await app.until(() => daemon.received.length > 0, 'the typed message');
+    app.now().manager.disconnect(app.connections[0]?.connectionId as ConnectionId);
+    await app.until(() => app.connections.length === 0, 'the connection to end');
+    daemon.push(COMPOSER);
+    app.direct(daemon.port);
+    await app.ready();
+    expect(app.readiness?.path).toBe('unified');
+    const retry = () => {
+      const [row] = app.rows;
+      if (!row) throw new Error('No row');
+      app.now().chat.handleRetryMessage(row);
+    };
+    // The box on screen is empty, and another tab saved a draft for the same session.
+    let shown = '';
+    const key = draftKeyOf(daemon.sessionId);
+    cleanups.push(
+      registerDraftBox(key, {
+        read: () => shown,
+        write: (text) => {
+          shown = text;
+        },
+      }),
+    );
+    localStorage.setItem(key, 'from another tab');
+    retry();
+    await Bun.sleep(50);
+    expect(shown).toBe('');
+    expect(app.draft).toBe('from another tab');
+    expect(app.rows).toHaveLength(1);
+    localStorage.removeItem(key);
+    retry();
+    await app.until(() => app.rows.length === 0, 'the row to go back to the box');
+    expect(shown).toBe('hello');
+    expect(daemon.families()).toEqual(['user_input']);
+  },
+  TIMEOUT,
+);
+
+test(
   'an image on the draft holds the text back on the older path, until a person removes it',
   async () => {
     const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
