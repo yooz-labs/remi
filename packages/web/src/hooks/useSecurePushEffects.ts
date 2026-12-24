@@ -9,6 +9,7 @@ import {
   LOCALSTORAGE_SETTINGS_KEY,
   applyTheme,
   loadSettings,
+  saveSettingsChange,
 } from '@/lib/app-storage';
 import { probeAuthInfo } from '@/lib/auth-probe';
 import type { ClientSigningIdentity, NativeSigningIdentity } from '@/lib/client-signer';
@@ -55,6 +56,18 @@ export function usePushState() {
   // used only by handleDisconnect's unregister_device_token wait; see the
   // 'ack' case in handleMessage for the resolving side.
   const ackWaitersRef = useRef<AckWaiters>(new Map());
+
+  // A setting that was changed in another tab holds here too. That tab told its daemons.
+  useEffect(() => {
+    const changedElsewhere = (event: StorageEvent) => {
+      if (event.key !== LOCALSTORAGE_SETTINGS_KEY && event.key !== null) return;
+      const next = loadSettings();
+      pushPrefsRef.current = pushPreferencesFromSettings(next);
+      setSettings(next);
+    };
+    window.addEventListener('storage', changedElsewhere);
+    return () => window.removeEventListener('storage', changedElsewhere);
+  }, []);
 
   return {
     settings,
@@ -129,8 +142,6 @@ export function useSettingsAppearance({
     );
 
     setSoundEnabled(settings.sound);
-
-    localStorage.setItem(LOCALSTORAGE_SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
 
   // Follow OS theme changes while the user has picked 'system' (#778): the
@@ -531,7 +542,8 @@ export function useSecurePushEffects({
   }, [connectedIds, cmSendMessage]);
 
   const handleSettingsChange = useCallback(
-    (newSettings: AppSettings) => {
+    (chosen: Partial<AppSettings>) => {
+      const newSettings = saveSettingsChange(settings, chosen);
       setSettings(newSettings);
 
       // Push a notification-preference change to every connected daemon (#968).
@@ -568,7 +580,7 @@ export function useSecurePushEffects({
         }
       }
     },
-    [connectedIds, cmSendMessage],
+    [connectedIds, cmSendMessage, settings],
   );
 
   // Secure relay push (#1200): this device subscribes on each natively paired

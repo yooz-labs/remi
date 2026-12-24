@@ -387,6 +387,7 @@ export function InputArea({
         <div className="relative flex-1">
           <textarea
             ref={textareaRef}
+            data-message-box
             value={value}
             onChange={handleChange}
             onKeyDown={handleKeyDown}

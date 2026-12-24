@@ -53,6 +53,15 @@ export async function startAppBrowser(directory: string) {
       close,
       /** Errors that no code of the app caught. */
       errors,
+      origin: `http://127.0.0.1:${address.port}`,
+      /** An empty page in a profile of its own. */
+      async page(viewport: { readonly width: number; readonly height: number }) {
+        const context = await browser.newContext({ viewport });
+        const page = await context.newPage();
+        page.setDefaultTimeout(30_000);
+        page.on('pageerror', (error) => errors.push(error.message));
+        return { page, close: () => context.close() };
+      },
       /** The app with one saved daemon, in a profile of its own. */
       async open(options: {
         readonly identity: RemiIdentity;

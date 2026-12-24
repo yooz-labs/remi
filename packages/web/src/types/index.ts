@@ -187,6 +187,16 @@ export interface UIMessage {
   readonly inputMayBePartial?: boolean;
   /** Images that went out with this message through the composer. */
   readonly imageCount?: number;
+  /**
+   * This waited for its history entry together with another message with the same text, and one of
+   * them had images. Which entry is whose is not known, so its entry shows no image and no count.
+   */
+  readonly entryInDoubt?: boolean;
+  /**
+   * The time of the newest history entry that the session showed when this was sent, on the host's
+   * clock. An entry that is not later is older than this message.
+   */
+  readonly sentAfter?: Timestamp;
   /** Structured submission is distinct from a transport receipt or model completion. */
   readonly chatSubmission?: {
     readonly outcome: 'pending' | 'queued' | 'accepted' | 'refused' | 'uncertain';
@@ -437,6 +447,8 @@ export interface AppSettings {
   readonly sound: boolean;
   readonly autoReconnect: boolean;
   readonly showTimestamps: boolean;
+  /** The images in the chat: small previews, or one line that opens them. */
+  readonly imagesInChat: 'previews' | 'line';
 }
 
 /** @deprecated Unused v1 code-room configuration (#1202). */
@@ -463,4 +475,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sound: true,
   autoReconnect: true,
   showTimestamps: true,
+  imagesInChat: 'previews',
 };

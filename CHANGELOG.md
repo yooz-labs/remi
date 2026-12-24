@@ -8,6 +8,7 @@ All notable changes to Remi are documented here.
   The client can fetch each one over the encrypted relay, over a signed `wss://` connection, or on the same computer, in small chunks that wait behind every answer, approval and message.
   They come only from the session's own history, never from a path, and are never in a push notification or a log.
   No app asks for them yet, and an older app sees no change ([ADR 0054](.context/decisions/0054-images-of-the-chat-history.md)).
+- **Your own images in your messages (web):** A message that you sent with images shows small previews of them, and a click opens one large. The browser makes the previews and keeps at most 64 MB of them in memory, never in its storage, so they show until you reload the page, and only in the browser that sent them. A new setting for each browser, "Images in chat", chooses "Small previews" (the default) or "One line".
 - **A busy computer is not an unreadable image (`#1993`):** The host said "could not read this image" for a valid image whenever its check did not finish.
   Now only an image that the decoder refuses is called unreadable; after a check that ran out of time, did not start or broke, the person is asked to choose the same image again.
   The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
