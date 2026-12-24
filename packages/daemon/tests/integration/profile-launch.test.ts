@@ -16,6 +16,7 @@ import {
 } from '../../src/profiles/profile-env.ts';
 import { SessionStore } from '../../src/session/session-store.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 import {
   CLI_TS,
@@ -1113,7 +1114,7 @@ async function startFrameDaemon(configured: boolean) {
   // A repository makes the first workspace read change the cached answer, which is what
   // makes the daemon push an unsolicited session list (WorkspaceCache.onChange).
   const init = Bun.spawnSync(['git', 'init', '--quiet', f.work], {
-    env: { PATH: '/usr/bin:/bin:/opt/homebrew/bin', HOME: f.home },
+    env: { ...NO_AGENT_STATE, PATH: '/usr/bin:/bin:/opt/homebrew/bin', HOME: f.home },
   });
   expect(init.exitCode).toBe(0);
   const started = await spawnDaemon(
@@ -1152,7 +1153,7 @@ for (const configured of [true, false]) {
       const flip = Bun.spawnSync(
         ['git', '-C', f.work, 'symbolic-ref', 'HEAD', 'refs/heads/flipped'],
         {
-          env: { PATH: '/usr/bin:/bin:/opt/homebrew/bin', HOME: f.home },
+          env: { ...NO_AGENT_STATE, PATH: '/usr/bin:/bin:/opt/homebrew/bin', HOME: f.home },
         },
       );
       expect(flip.exitCode).toBe(0);

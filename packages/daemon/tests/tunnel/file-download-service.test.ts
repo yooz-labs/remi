@@ -22,6 +22,7 @@ import {
   downloadFixture,
   until,
 } from '../helpers/file-download-service-fixture';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const fixtures: DownloadFixture[] = [];
 async function fixture(options: Parameters<typeof downloadFixture>[0] = {}) {
@@ -88,7 +89,12 @@ test('original grant never retries a nested retryable lock error after its effec
       '2600',
     ],
     {
-      env: { HOME: nested, TMPDIR: process.env['TMPDIR'] ?? '/tmp', PATH: '/usr/bin:/bin' },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: nested,
+        TMPDIR: process.env['TMPDIR'] ?? '/tmp',
+        PATH: '/usr/bin:/bin',
+      },
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'pipe',
@@ -664,6 +670,7 @@ test('actual uncertain preparation poisons admission and keeps debt until owned 
   const child = Bun.spawn([process.execPath, '--no-env-file', script, '--cleanup-fault', receipt], {
     cwd: directory,
     env: {
+      ...NO_AGENT_STATE,
       HOME: directory,
       TMPDIR: process.env['TMPDIR'] ?? '/tmp',
       PATH: '/opt/homebrew/bin:/usr/bin:/bin',

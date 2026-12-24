@@ -16,6 +16,7 @@ import {
   parseHostInput,
   resolveDaemonPort,
 } from '../../src/lib/port-discovery';
+import { NO_AGENT_STATE } from '../../../daemon/tests/helpers/no-agent-state.ts';
 
 /** `Bun.serve()`'s `.port` is typed `number | undefined` (a unix-socket
  *  server has none). Every server bound in this file passes a numeric TCP
@@ -161,7 +162,7 @@ describe('secure discovery never selects a plaintext responder', () => {
 
   test('real HTTPS discovery retains CA and hostname validation in isolated processes', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'remi-discovery-tls-'));
-    const environment: Record<string, string> = {
+    const environment: Record<string, string> = { ...NO_AGENT_STATE,
       HOME: directory,
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       TMPDIR: tmpdir(),

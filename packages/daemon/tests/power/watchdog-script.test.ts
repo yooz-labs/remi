@@ -61,6 +61,7 @@ import {
   watchdogStatePath,
 } from '../../src/power/watchdog-script.ts';
 import { childEnv } from '../helpers/child-env.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const FIXTURES = join(import.meta.dir, 'fixtures', 'watchdog');
 const LEASE_MODULE = join(import.meta.dir, '..', '..', 'src', 'power', 'level2-lease.ts');
@@ -836,7 +837,13 @@ if (process.platform !== 'darwin') {
           setInterval(() => {}, 1000);
         `;
         const hub = spawn(process.execPath, ['-e', code], {
-          env: { TZ: 'Asia/Tokyo', HOME: h.root, PATH: '/usr/bin:/bin', LEASE_HOME: h.remiHome },
+          env: {
+            ...NO_AGENT_STATE,
+            TZ: 'Asia/Tokyo',
+            HOME: h.root,
+            PATH: '/usr/bin:/bin',
+            LEASE_HOME: h.remiHome,
+          },
           stdio: ['ignore', 'pipe', 'inherit'],
         });
         children.push(hub);

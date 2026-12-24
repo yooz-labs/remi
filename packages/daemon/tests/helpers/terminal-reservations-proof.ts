@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withInterprocessFileLockNonblocking } from '../../src/storage/interprocess-file-lock.ts';
 import { TerminalReservationError, TerminalReservations } from '../../src/terminal/reservations.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { publishReadyFile } from './publish-ready-file.ts';
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -100,7 +101,7 @@ export async function runTerminalReservationProof(command: readonly string[]): P
   const children = new Set<Bun.Subprocess<'ignore', 'pipe', 'pipe'>>();
   const spawn = (args: readonly string[]) => {
     const child = Bun.spawn([...command, '--terminal-reservation-child', ...args], {
-      env: { HOME: args[1], TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
+      env: { ...NO_AGENT_STATE, HOME: args[1], TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
@@ -331,7 +332,7 @@ export async function runCrashedTerminalLockProof(command: readonly string[]): P
   const state = TerminalReservations.open(home);
   const prefix = join(home, 'holder');
   const child = Bun.spawn([...command, '--terminal-reservation-child', 'lock', home, prefix], {
-    env: { HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
+    env: { ...NO_AGENT_STATE, HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',

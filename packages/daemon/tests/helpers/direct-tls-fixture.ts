@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 
 export function directTlsFixture() {
   const directory = fs.mkdtempSync(join(tmpdir(), 'remi-b2-'));
@@ -92,6 +93,7 @@ export function directTlsFixture() {
       key: fs.readFileSync(join(certs, 'server.key'), 'utf8'),
     },
     env: {
+      ...NO_AGENT_STATE,
       HOME: userHome,
       REMI_HOME: home,
       TMPDIR: tmpdir(),

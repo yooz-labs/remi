@@ -18,6 +18,7 @@ import { CAPABILITY_HEADER } from '../../../daemon/src/auth/capability-token';
 import { reserveRange } from '../../../daemon/tests/session/port-test-helpers';
 import { Mailbox } from '../../../signaling/tests/e2e/endpoints';
 import { type TestWorker, startWorker } from '../../../signaling/tests/e2e/harness';
+import { NO_AGENT_STATE } from '../../../daemon/tests/helpers/no-agent-state.ts';
 const homes: string[] = [];
 const processes: ReturnType<typeof Bun.spawn>[] = [];
 const workers: TestWorker[] = [];
@@ -161,7 +162,7 @@ function home() {
 function spawn(dir: string, args: string[]) {
   const proc = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: dir,
-    env: {
+    env: { ...NO_AGENT_STATE,
       HOME: dir,
       REMI_HOME: join(dir, 'state'),
       PATH: `${join(dir, 'bin')}:/usr/bin:/bin`,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { resolve } from 'node:path';
+import { NO_AGENT_STATE } from '../no-agent-state.ts';
 
 export type ChildReceipt = {
   pid: number;
@@ -24,7 +25,13 @@ export async function settlementProcess(
   contention?: (pid: number) => Promise<void>,
 ): Promise<string> {
   const proc = Bun.spawn([process.execPath, '--no-env-file', entry, ...args], {
-    env: { HOME: os.homedir(), PATH: '/usr/bin:/bin', LANG: 'C', TMPDIR: os.tmpdir() },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: os.homedir(),
+      PATH: '/usr/bin:/bin',
+      LANG: 'C',
+      TMPDIR: os.tmpdir(),
+    },
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',

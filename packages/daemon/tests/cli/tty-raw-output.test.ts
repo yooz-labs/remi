@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createTtyRawOutput, parseOpostEnabled } from '../../src/cli/tty-raw-output.ts';
 import { childEnv } from '../helpers/child-env.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const TTY_RAW_OUTPUT_MODULE = path.resolve(import.meta.dir, '../../src/cli/tty-raw-output.ts');
 const CLI_PATH = path.resolve(import.meta.dir, '../../src/cli.ts');
@@ -358,6 +359,7 @@ exit 0
     const { exitCode, output } = await runInPty(['/bin/sh', '-c', shellCmd], {
       cwd: workDir,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: remiHome,
         REMI_PORT: String(port),
@@ -412,6 +414,7 @@ exec /bin/cat
     const { exitCode, output } = await runInPty(['/bin/sh', '-c', shellCmd], {
       cwd: workDir,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: remiHome,
         REMI_PORT: String(port),

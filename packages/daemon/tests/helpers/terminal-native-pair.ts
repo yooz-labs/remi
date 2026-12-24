@@ -7,6 +7,7 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TerminalSendSlot } from '../../src/terminal/send-slot.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { constrainOwnedTerminalSender, runRawTerminalNetworkPeer } from './terminal-raw-peer.ts';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -230,6 +231,7 @@ export async function createNativeTerminalPair(stable = false) {
       stdout: 'pipe',
       stderr: 'pipe',
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         PATH: process.env['PATH'] ?? '/usr/bin:/bin',
         LANG: 'en_US.UTF-8',
