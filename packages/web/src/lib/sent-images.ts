@@ -10,8 +10,11 @@ import type { ConnectionId } from '@/types';
 
 /** The long side of a preview in pixels. A smaller image keeps its size. */
 const PREVIEW_SIDE = 640;
-/** Everything that is held here, in bytes. The oldest goes first. */
-export const PREVIEW_BUDGET = 64 * 1024 * 1024;
+/**
+ * The files that wait here and the previews that were made, in bytes. The oldest goes first. What the
+ * browser itself needs while it decodes an image is not ours to count, and it is not in this.
+ */
+export const KEPT_BYTES = 64 * 1024 * 1024;
 
 /** One image of a message, in the order in which it was sent. */
 export interface SentImage {
@@ -48,14 +51,14 @@ export class SentImages {
   eager = true;
 
   private readonly changed: () => void;
-  private readonly budget: number;
+  private readonly most: number;
   private readonly entries = new Map<string, Entry>();
-  /** One at a time: a decoded image can be much larger than its file. */
+  /** One at a time: a decoded image is much larger than its file. */
   private work: Promise<void> = Promise.resolve();
 
-  constructor(changed: () => void, budget = PREVIEW_BUDGET) {
+  constructor(changed: () => void, most = KEPT_BYTES) {
     this.changed = changed;
-    this.budget = budget;
+    this.most = most;
   }
 
   /** The images of every message that has some here, by request ID. */
@@ -141,7 +144,7 @@ export class SentImages {
   private async makeNow(id: string): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry?.source) return;
-    const preview = await makePreview(entry.source).catch(() => null);
+    const preview = await makePreview(entry).catch(() => null);
     // It can have left while it was decoded.
     if (this.entries.get(id) !== entry || entry.view.phase !== 'waiting') return;
     if (preview) {
@@ -163,7 +166,7 @@ export class SentImages {
     let held = 0;
     for (const { bytes } of this.entries.values()) held += bytes;
     for (const entry of this.entries.values()) {
-      if (held <= this.budget) return;
+      if (held <= this.most) return;
       held -= entry.bytes;
       this.lose(entry);
     }
@@ -192,24 +195,61 @@ export class SentImages {
 }
 
 /**
- * Decode, make smaller, and encode again. For a moment this needs the pixels of the full image, which
- * no budget counts. Rejects when this browser cannot read the image.
+ * Decode to the size of a preview, and encode again. The file is read from `held` each time, and no
+ * variable here has it, so an image that is given up lets go of it at once. Rejects then, and when
+ * this browser cannot read the image.
  */
-async function makePreview(file: File): Promise<Preview> {
-  const bitmap = await createImageBitmap(file);
+async function makePreview(held: { readonly source: File | null }): Promise<Preview> {
+  const file = () => {
+    if (!held.source) throw new Error('Given up');
+    return held.source;
+  };
+  const { type } = file();
+  const { width, height } = await imageSize(file);
+  const bitmap = await createImageBitmap(file(), {
+    ...(Math.max(width, height) > PREVIEW_SIDE &&
+      (width >= height ? { resizeWidth: PREVIEW_SIDE } : { resizeHeight: PREVIEW_SIDE })),
+    resizeQuality: 'high',
+  });
+  const canvas = document.createElement('canvas');
   try {
+    file();
+    // Small already, but for a photo that lies on its side and a browser that ignores the size.
     const scale = Math.min(1, PREVIEW_SIDE / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));
     canvas.height = Math.max(1, Math.round(bitmap.height * scale));
     const context = canvas.getContext('2d');
     if (!context) throw new Error('No canvas');
     context.imageSmoothingQuality = 'high';
     context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, file.type, 0.85));
-    if (!blob) throw new Error('No preview');
-    return { blob, width: canvas.width, height: canvas.height };
   } finally {
     bitmap.close();
+  }
+  const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, type, 0.85));
+  if (!blob) throw new Error('No preview');
+  return { blob, width: canvas.width, height: canvas.height };
+}
+
+/** The size in the header of a PNG or JPEG file, before anything is decoded. */
+async function imageSize(
+  file: () => Blob,
+): Promise<{ readonly width: number; readonly height: number }> {
+  // A read past the end of the file is short, and the reads below throw then.
+  const at = async (offset: number, length: number) =>
+    new DataView(await file().slice(offset, offset + length).arrayBuffer());
+  const start = await at(0, 24);
+  if (start.getUint32(0) === 0x89504e47)
+    return { width: start.getUint32(16), height: start.getUint32(20) };
+  if (start.getUint16(0) !== 0xffd8) throw new Error('Neither PNG nor JPEG');
+  // From one JPEG segment to the next, up to the one that says how large the picture is.
+  let offset = 2;
+  for (;;) {
+    const segment = await at(offset, 9);
+    const marker = segment.getUint16(0);
+    if (marker < 0xffc0) throw new Error('Not a JPEG segment');
+    if (marker <= 0xffcf && ![0xffc4, 0xffc8, 0xffcc].includes(marker))
+      return { width: segment.getUint16(7), height: segment.getUint16(5) };
+    // Fill bytes may stand before a marker.
+    offset += marker === 0xffff ? 1 : 2 + segment.getUint16(2);
   }
 }
