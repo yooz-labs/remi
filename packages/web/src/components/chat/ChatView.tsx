@@ -33,6 +33,7 @@ import { ComposerImageChips, ComposerImagePicker, type ComposerImagesProps } fro
 import { ImageUpload } from './ImageUpload';
 import { InputArea } from './InputArea';
 import { MessageList } from './MessageList';
+import type { SentImagesProps } from './MessageImages';
 import { type AuqSelection, QuestionCard } from './QuestionCard';
 import type { ImageUploadState } from './ImageUpload';
 
@@ -128,6 +129,8 @@ interface ChatViewProps {
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
+  /** The images that this page sent, and how the chat shows them. */
+  readonly sentImages?: SentImagesProps | undefined;
   /** The images of the draft. On the older path only those that it has already. */
   readonly composerImages?: ComposerImagesProps | undefined;
   /** The older insertion flow, for a daemon without the composer. */
@@ -185,6 +188,7 @@ export function ChatView({
   showTimestamps = true,
   imageUpload,
   composerImages,
+  sentImages,
   browserLinks,
   fileDownload,
   className,
@@ -338,6 +342,7 @@ export function ChatView({
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}
+        sentImages={sentImages}
       />
 
       {/* Subagent views are read-only monitoring (their id is an agentId, not a
