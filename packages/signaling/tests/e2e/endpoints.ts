@@ -95,6 +95,8 @@ export class Socket {
   readonly closed: Promise<{ code: number; reason: string }>;
   isClosed = false;
   private readonly end: (close: { code: number; reason: string }) => void;
+  /** Ends the connection once the Worker's Close is here; see `constructor`. */
+  private readonly answered: ReturnType<typeof setInterval>;
 
   private constructor(readonly ws: WebSocket) {
     ws.binaryType = 'arraybuffer';
@@ -107,7 +109,15 @@ export class Socket {
     this.closed = new Promise((resolve) => {
       resolveClosed = resolve;
     });
+    // After a close from its alarm, workerd keeps the connection for 10 s, and since Bun 1.4.4 the
+    // close event waits for its end. A test wants the Worker's Close, which has set CLOSING;
+    // ending the connection then reports that Close's own code and reason.
+    this.answered = setInterval(() => {
+      if (ws.readyState === WebSocket.CLOSING) this.terminate();
+    }, 20);
+    this.answered.unref();
     this.end = (close) => {
+      clearInterval(this.answered);
       this.isClosed = true;
       resolveClosed(close);
     };
@@ -169,10 +179,15 @@ export class Socket {
    */
   close(code = 1000, reason = ''): void {
     if (this.isClosed) return;
+    clearInterval(this.answered);
     this.ws.close(code, reason);
     queueMicrotask(() => this.end({ code, reason }));
-    const ws = this.ws as unknown as { terminate(): void };
-    setTimeout(() => ws.terminate(), 1000).unref();
+    setTimeout(() => this.terminate(), 1000).unref();
+  }
+
+  /** Bun's own method; the Worker types of this package do not have it. */
+  private terminate(): void {
+    (this.ws as unknown as { terminate(): void }).terminate();
   }
 }
 
