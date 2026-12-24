@@ -181,6 +181,8 @@ export class ImageStagingService {
   private readonly hub: string;
   private readonly decoder: ImageDecoder;
   private decodeTail: Promise<void> = Promise.resolve();
+  /** From the arrival of a completion to its answer. */
+  private readonly checkLimitMs = MAX_DECODE_MS;
   private timer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
   private closing: Promise<boolean> | undefined;
@@ -644,7 +646,9 @@ export class ImageStagingService {
       ].includes(valid.type)
     )
       throw new Error('Invalid image staging request');
+    const arrived = performance.now();
     let record: Transfer | undefined;
+    let checking = false;
     try {
       if (this.closed) return fault('unavailable');
       if (request.type === 'image_upload_begin') {
@@ -725,7 +729,11 @@ export class ImageStagingService {
         if (this.partialLifetimeEnded(current) && current.state !== 'staged')
           return fault('unavailable');
         if (current.state === 'staged') return fault('conflict');
-        if (current.state !== 'cancelled') await this.retire(current, 'cancelled');
+        if (current.state !== 'cancelled') {
+          if (!(await this.retireSoon(current, 'cancelled'))) return fault('cleanup_failed');
+          // The completion or `maintain` may have settled it first, under its own name.
+          current.state = 'cancelled';
+        }
         this.owner(current, () =>
           this.store.withRetainedJournalReceipt(current.lease, () =>
             deliver({
@@ -779,7 +787,8 @@ export class ImageStagingService {
       if (current.state !== 'receiving') return fault('unavailable');
       if (current.received !== current.begin.byteLength) return fault('sequence');
       current.state = 'checking';
-      const completion = this.complete(current, request, deliver);
+      checking = true;
+      const completion = this.complete(current, request, arrived, deliver);
       current.work = completion;
       this.completions.add(completion);
       try {
@@ -791,7 +800,10 @@ export class ImageStagingService {
     } catch (error) {
       let code: ImageStagingRefusalCode =
         record?.retired && request.type === 'image_upload_complete'
-          ? 'unavailable'
+          ? // Its time ran out during the check. Whether this client may still know is asked below.
+            checking && record.state !== 'cancelled' && this.expired(record)
+            ? 'expired'
+            : 'unavailable'
           : error instanceof StagingFault
             ? error.code
             : error instanceof Error && 'code' in error && error.code === 'busy'
@@ -800,7 +812,8 @@ export class ImageStagingService {
       if (
         record &&
         (code === 'binding_changed' || !['staged', 'cancelled'].includes(record.state)) &&
-        !['busy', 'conflict'].includes(code)
+        // `cleanup_failed`: a cancellation has tried it already, and `maintain` goes on.
+        !['busy', 'conflict', 'cleanup_failed'].includes(code)
       ) {
         if (!(await this.retireSoon(record, code === 'expired' ? 'expired' : 'cleanup_failed')))
           if (code !== 'unavailable') code = 'cleanup_failed';
@@ -845,9 +858,53 @@ export class ImageStagingService {
   private async complete(
     record: Transfer,
     request: ImageUploadComplete,
+    arrived: number,
     deliver: Delivery,
   ): Promise<void> {
-    const started = performance.now();
+    const deadline = arrived + this.checkLimitMs;
+    // The answer waits for neither the time that is up nor a worker that is still being ended.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let abort = () => {};
+    const over = new Promise<never>((_, reject) => {
+      abort = () => reject(new DecoderProcessError('cancelled'));
+      timer = setTimeout(
+        () => reject(new DecoderProcessError('expired')),
+        Math.max(0, deadline - performance.now()),
+      );
+    });
+    record.abort.signal.addEventListener('abort', abort, { once: true });
+    try {
+      await Promise.race([this.check(record, deadline), over]);
+    } catch (error) {
+      if (!(error instanceof DecoderProcessError)) throw error;
+      if (error.code !== 'cancelled')
+        logError(
+          `Image check ended: ${error.code} after ${Math.round(performance.now() - arrived)} ms`,
+        );
+      return fault(this.expired(record) ? 'expired' : decoderRefusals[error.code]);
+    } finally {
+      clearTimeout(timer);
+      record.abort.signal.removeEventListener('abort', abort);
+    }
+    this.act(record, () => {
+      const { reader } = record;
+      if (record.state !== 'checking' || !reader) return fault('unavailable');
+      reader.retainStaged();
+      const now = performance.now();
+      record.artifact = {
+        id: this.token(),
+        expiresAt: new Date(Date.now() + stagedLifetime).toISOString(),
+        until: now + stagedLifetime,
+        use: 'available',
+      };
+      record.state = 'staged';
+      // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
+      deliver(this.result(record, request));
+    });
+  }
+
+  /** Read back, digest, admission, the queue and the decode. A retired record goes no further. */
+  private async check(record: Transfer, deadline: number): Promise<void> {
     this.act(record, () => {
       record.writer.close();
       record.writerClosed = true;
@@ -873,44 +930,20 @@ export class ImageStagingService {
     }
     // Admission bounds the waiting work. One owned decoder runs at a time;
     // every queued operation rechecks authority and the original deadline.
-    // The wait for the others counts too: the client's own wait began with its request.
-    const decoded = this.decodeTail.then(async () => {
-      const pending = this.act(record, () =>
+    // The next one starts when the worker before it is gone, whatever its upload was told.
+    const decoded = this.decodeTail.then(() =>
+      this.act(record, () =>
         this.decoder.decode(bytes, record.begin.mediaType, {
           signal: record.abort.signal,
-          milliseconds: started + MAX_DECODE_MS - performance.now(),
+          milliseconds: deadline - performance.now(),
         }),
-      );
-      try {
-        await pending;
-      } catch (error) {
-        const kind = error instanceof DecoderProcessError ? error.code : 'failed';
-        if (kind !== 'cancelled')
-          logError(
-            `Image check ended: ${kind} after ${Math.round(performance.now() - started)} ms`,
-          );
-        return fault(this.expired(record) ? 'expired' : decoderRefusals[kind]);
-      }
-    });
+      ),
+    );
     this.decodeTail = decoded.then(
       () => {},
       () => {},
     );
     await decoded;
-    this.act(record, () => {
-      if (record.state !== 'checking') return fault('unavailable');
-      reader.retainStaged();
-      const now = performance.now();
-      record.artifact = {
-        id: this.token(),
-        expiresAt: new Date(Date.now() + stagedLifetime).toISOString(),
-        until: now + stagedLifetime,
-        use: 'available',
-      };
-      record.state = 'staged';
-      // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
-      deliver(this.result(record, request));
-    });
   }
 
   /**
@@ -920,8 +953,9 @@ export class ImageStagingService {
    */
   private async retireSoon(
     record: Transfer,
-    state: 'expired' | 'cleanup_failed',
+    state: 'cancelled' | 'expired' | 'cleanup_failed',
   ): Promise<boolean> {
+    if (record.retired && !this.debt.has(record)) return true;
     for (let attempt = 0; ; attempt++) {
       try {
         await this.retire(record, state);
@@ -1062,6 +1096,8 @@ export class ImageStagingService {
       if (record.work) await Promise.allSettled([record.work]);
     }
     await Promise.allSettled(this.completions);
+    // An answered upload can still have a worker, which runs in `workerCwd`.
+    await this.decodeTail;
     if (this.debt.size) return false;
     this.storage.close();
     fs.rmdirSync(this.workerCwd);

@@ -47,6 +47,7 @@ export class DecoderProcess {
   constructor(
     private readonly command: readonly string[],
     private readonly cwd?: string,
+    private readonly maxMilliseconds = MAX_DECODE_MS,
   ) {}
 
   async decode(
@@ -56,8 +57,8 @@ export class DecoderProcess {
   ): Promise<DecodedPixels> {
     if (this.busy) throw new DecoderProcessError('busy');
     if (options.signal?.aborted) throw new DecoderProcessError('cancelled');
-    const milliseconds = options.milliseconds ?? MAX_DECODE_MS;
-    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > MAX_DECODE_MS)
+    const milliseconds = options.milliseconds ?? this.maxMilliseconds;
+    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > this.maxMilliseconds)
       throw new DecoderProcessError('expired');
     let admitted: ReturnType<typeof admitImage>;
     try {
@@ -180,8 +181,8 @@ export class DecoderProcess {
   ): Promise<void> {
     if (this.busy) throw new DecoderProcessError('busy');
     if (options.signal.aborted) throw new DecoderProcessError('cancelled');
-    const milliseconds = options.milliseconds ?? MAX_DECODE_MS;
-    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > MAX_DECODE_MS)
+    const milliseconds = options.milliseconds ?? this.maxMilliseconds;
+    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > this.maxMilliseconds)
       throw new DecoderProcessError('expired');
     let admitted: ReturnType<typeof admitImage>;
     try {
