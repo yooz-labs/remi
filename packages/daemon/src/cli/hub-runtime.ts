@@ -1015,6 +1015,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
   }
   terminalViewService.current = new TerminalViewService({
     identityStore: relayTrust,
+    relayAuthority: relayChildAuthority,
     sessions: sessionRegistry,
     bindings: bindingStore,
     capture: terminalCaptureHost,
@@ -1023,7 +1024,7 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
     },
     runtimeFor: (id) => harnessSessions.get(id),
-    enabled: () => terminalViewEnabled,
+    enabled: () => terminalViewEnabled && authEnabled,
   });
   const wsAdapter = new WebSocketAdapter(
     websocketConfigFor(deps.network.PORT),
