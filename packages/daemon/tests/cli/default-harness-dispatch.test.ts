@@ -1,7 +1,7 @@
 /** Real Remi subprocess early dispatch only; no Claude/Codex invocation or LLM acceptance. */
 import { expect, test } from 'bun:test';
 import * as fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 const cli = path.resolve(import.meta.dir, '../../src/cli.ts');
@@ -49,7 +49,7 @@ async function run(
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
       ]);
-      return { code, text: stdout + stderr, stdout, stderr };
+      return { code, text: stdout + stderr, stdout, stderr, home };
     } finally {
       clearTimeout(timer);
     }
@@ -75,7 +75,7 @@ const recentCases = [
     args: ['--', '--bogus'],
     recent: true,
     code: 2,
-    stdout: expect.stringMatching(/^\n {4}1 {2}\S+ {2}\(.+\)\n\n$/),
+    stdout: null,
     stderr: `Select directory [1]: ${BOGUS}`,
   },
 ];
@@ -83,7 +83,7 @@ for (const { args, recent, ...expected } of recentCases) {
   const command = ['codex', '--recent', '--daemon', ...args];
   test(`remi ${command.join(' ')}, ${recent ? 'one' : 'no'} recent directory`, async () => {
     const now = new Date().toISOString();
-    const { code, stdout, stderr } = await run(
+    const { code, stdout, stderr, home } = await run(
       command,
       '',
       (home) => {
@@ -105,7 +105,15 @@ for (const { args, recent, ...expected } of recentCases) {
       },
       '\n',
     );
-    expect({ code, stdout, stderr }).toEqual(expected);
+    expect({ code, stderr }).toEqual({ code: expected.code, stderr: expected.stderr });
+    if (expected.stdout === null) {
+      const displayPath = home.startsWith(homedir()) ? `~${home.slice(homedir().length)}` : home;
+      const prefix = `\n    1  ${displayPath}  `;
+      expect(stdout.slice(0, prefix.length)).toBe(prefix);
+      expect(stdout.slice(prefix.length)).toMatch(/^\(.+\)\n\n$/);
+    } else {
+      expect(stdout).toBe(expected.stdout);
+    }
   });
 }
 
