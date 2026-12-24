@@ -69,6 +69,8 @@ The items marked #1233 are the owner's decisions; the rest were set with the sca
 - **Profile status (#1789, ADR 0051 A2 to A4).** `MachineStore+ProfileStatus.swift` asks a hub that lists `profile_status` for the sign-in of its profiles, for a check, for a profile's settings and for a guide's commands. No screen uses it yet.
   - Read `ProfileStatusHarness.signIn`, not the raw names: an expectation, login or source that the app does not know is unknown.
   - One check per machine and profile runs at a time. The wire does not say "too soon"; `ProfileCheckResult.isEarlierResult` is read from check times that did not change.
+  - A result callback may change the store, also remove the machine. Every store function that can end a profile request starts with `holdProfileReports()` and a `defer` that releases it, so callers hear a result only after the change; never call a caller back directly.
+  - An answer after the 130 seconds that a screen waits still updates the known rows while its connection lives.
   - `lastKnownProfileStatus` is for display. The lists outlive the app only after an app calls `restoreProfileStatus(from: .shared)` once at its start, which neither app does yet, and only for a machine that proved its key. Settings stay in memory, and guides go to the caller only.
   - Show the machine's text through `HubText.oneLine`, and copy a command only from `ProfileGuideStep.copyText`. The app runs no command.
 - **The decision object (#1235, ADR 0038):** a card is the `question` message.
