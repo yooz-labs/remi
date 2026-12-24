@@ -1,0 +1,105 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import Testing
+
+/// A SwiftUI view in a window that is never on a screen, read and pressed through its accessibility
+/// elements, as an assistive app would. So a test sees what the production view shows, not a copy of
+/// the rule behind it.
+@MainActor final class RenderedView {
+    struct Element {
+        let role: String
+        /// The label of a control, or the text of a line.
+        let text: String
+        let frame: CGRect
+        let isEnabled: Bool
+        fileprivate let node: NSObject
+    }
+
+    let size: CGSize
+    private let host: NSView
+    private let window: NSWindow
+
+    init(_ view: some View, size: CGSize) {
+        self.size = size
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        // SwiftUI builds its elements only once somebody asks for them.
+        NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true, with: "AXEnhancedUserInterface")
+        host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
+            .background(Color.white).environment(\.colorScheme, .light))
+        host.frame = CGRect(origin: .zero, size: size)
+        window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(CGPoint(x: -12000, y: -12000))
+        window.contentView = host
+    }
+
+    func close() {
+        #expect(!window.isVisible)
+        window.contentView = nil
+    }
+
+    func settle() async throws {
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+    }
+
+    private static func value(_ node: NSObject, _ name: String) -> Any? {
+        node.responds(to: NSSelectorFromString(name)) ? node.value(forKey: name) : nil
+    }
+
+    var elements: [Element] {
+        func collect(_ node: NSObject) -> [Element] {
+            let label = Self.value(node, "accessibilityLabel") as? String ?? ""
+            let own = Element(
+                role: Self.value(node, "accessibilityRole") as? String ?? "",
+                text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
+                frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
+                isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
+            let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
+            return [own] + children.compactMap { $0 as? NSObject }.flatMap(collect)
+        }
+        return collect(host)
+    }
+
+    func shows(_ text: String) -> Bool { elements.contains { $0.text.contains(text) } }
+
+    func element(_ text: String, role: NSAccessibility.Role = .button) -> Element? {
+        elements.first { $0.text == text && $0.role == role.rawValue }
+    }
+
+    /// Presses a control. A missing or disabled one fails the test.
+    func press(_ label: String) async throws {
+        try await settle()
+        let button = try #require(element(label), "No \(label) in \(elements.map(\.text).filter { !$0.isEmpty })")
+        try #require(button.isEnabled, "\(label) is off")
+        _ = button.node.perform(NSSelectorFromString("accessibilityPerformPress"))
+        try await settle()
+    }
+
+    /// The picture, for a person and for the pixel checks.
+    func bitmap() throws -> NSBitmapImageRep {
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return bitmap
+    }
+
+    /// How many of the sampled points of `frame` (an element's, in screen coordinates) are dark.
+    func darkSamples(_ bitmap: NSBitmapImageRep, in frame: CGRect) -> Int {
+        let scale = CGFloat(bitmap.pixelsWide) / size.width
+        let local = window.convertFromScreen(frame)
+        let left = Int(max(0, local.minX) * scale), right = Int(min(size.width, local.maxX) * scale)
+        let top = Int(max(0, size.height - local.maxY) * scale), bottom = Int(min(size.height, size.height - local.minY) * scale)
+        var count = 0
+        for y in stride(from: top, to: bottom, by: 2) {
+            for x in stride(from: left, to: right, by: 2) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.5 else { continue }
+                if min(color.redComponent, color.greenComponent, color.blueComponent) < 0.7 { count += 1 }
+            }
+        }
+        return count
+    }
+}
+#endif

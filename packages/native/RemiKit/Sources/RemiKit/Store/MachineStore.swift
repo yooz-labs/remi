@@ -143,6 +143,8 @@ public final class MachineStore {
     /// Why sending waits for an explicit reconnect, after an outcome that is not known.
     var composerBlocks: [MachineEndpoint: (lifetime: UUID, reason: ComposerBlock)] = [:]
     var composerReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
+    /// What each session's message box holds, for every view of the session.
+    public let drafts = SessionDrafts()
     /// What the message box of a session says after a send that did not go out.
     var composerNotices: [MachineSessionKey: ComposerNotice] = [:]
     @ObservationIgnored var composerTimeout: Duration = .seconds(15)

@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 @testable import RemiUI
 
 #if os(macOS) && DEBUG
+import AppKit
+
 /// The production store against the daemon's own composer service, over real sockets: plain and signed
 /// WSS direct connections, a daemon without authentication, and the encrypted relay with its Worker.
 ///
@@ -15,13 +17,13 @@ import UniformTypeIdentifiers
 /// that queues. Every test body takes the harness as a value and never asks which one it is.
 @MainActor @Suite(.serialized)
 struct UnifiedComposerSourceTests {
-    private enum Failure: Error { case deadline(String), command(String) }
-    nonisolated private static let relayRuns = ProcessInfo.processInfo.environment["REMI_DELIVERY_RELAY_TESTS"] == "1"
+    enum Failure: Error { case deadline(String), command(String) }
+    nonisolated static let relayRuns = ProcessInfo.processInfo.environment["REMI_DELIVERY_RELAY_TESTS"] == "1"
 
     // MARK: - Fixture
 
     /// A store with its own folders, keychain stand-in and trust, so that nothing of this Mac is read.
-    @MainActor private final class Client {
+    @MainActor final class Client {
         let store: MachineStore
         private let directory: URL
         private var session: URLSession?
@@ -62,9 +64,10 @@ struct UnifiedComposerSourceTests {
         }
     }
 
-    @MainActor private struct Fixture {
+    @MainActor struct Fixture {
         let process: OwnedFixtureProcess
         let store: MachineStore
+        let identity: ClientIdentity
         let sessions: [String: String]
         var machineID: String { store.machines.first?.id ?? "" }
 
@@ -83,19 +86,22 @@ struct UnifiedComposerSourceTests {
             store.outgoingMessages(machineID: machineID, sessionID: id(harness))
         }
 
-        /// As the session screen and the Board do: through the send controller, with a draft of its own.
+        func key(_ harness: String) -> MachineSessionKey { store.sessionKey(machineID: machineID, sessionID: id(harness)) }
+        /// The session's own draft, which every view of it edits.
+        func draft(_ harness: String) -> SessionDraft { store.drafts[key(harness)] }
+
+        /// Types the text and sends it as the message bar does.
         func send(_ text: String, to harness: String) async -> Bool {
-            var draft = text
-            let controller = RemiSessionSendController()
+            let draft = draft(harness), controller = RemiSessionSendController()
+            draft.text = text
             let started = controller.submit(
-                state: .liveMain(promptWaiting: false), currentDraft: { draft }, clearDraft: { draft = "" },
+                state: .liveMain(promptWaiting: false), draft: draft,
                 hasConfirmedImageDraft: box(harness)?.image == .ready, preserveText: true
-            ) { await store.sendChat(machineID: machineID, sessionId: id(harness), content: $0) }
+            ) { await store.sendChat(machineID: machineID, sessionId: id(harness), content: $0, claudeSessionId: row(harness)?.claudeSessionId) }
             guard started else { return false }
             await controller.waitForInFlightSubmission()
             // A refused text is still in the field, and a taken one is not.
-            #expect(draft == (controller.sendFailed ? text : ""))
-            #expect(RemiBoardTileStateRules.draft(text, afterSending: text, taken: !controller.sendFailed) == draft)
+            #expect(draft.text == (controller.sendFailed ? text : ""))
             return !controller.sendFailed
         }
 
@@ -113,23 +119,51 @@ struct UnifiedComposerSourceTests {
             return ["composer", "structured", "typed", "uploads", "inserts"].reduce(into: [:]) { $0[$1] = stats[$1] as? Int }
         }
 
+        /// One message as it arrived, without what differs in every run, in one spelling.
+        struct Arrived: Equatable, CustomStringConvertible {
+            let description: String
+            let type: String
+            let content: String
+            let attachments: [String]
+
+            @MainActor init(_ frame: [String: Any]) throws {
+                var frame = frame
+                #expect(UUID(uuidString: frame["id"] as? String ?? "") != nil)
+                #expect((frame["timestamp"] as? String).flatMap { MachineStore.parseISO8601($0) } != nil)
+                frame["id"] = "id"
+                frame["timestamp"] = "now"
+                type = frame["type"] as? String ?? ""
+                content = frame["content"] as? String ?? ""
+                attachments = frame["attachments"] as? [String] ?? []
+                description = String(decoding: try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys), as: UTF8.self)
+            }
+
+            static func == (left: Self, right: Self) -> Bool { left.description == right.description }
+        }
+
+        /// The messages that arrived at the session or the relay hub, whole, and the types of all else.
+        func arrived(at place: String = "session", _ harness: String) async throws -> (messages: [Arrived], others: Set<String>) {
+            let frames = try #require(try await run(harness, "frames")[place] as? [[String: Any]])
+            return (try frames.filter { $0.count > 1 }.map(Arrived.init),
+                    Set(frames.filter { $0.count == 1 }.compactMap { $0["type"] as? String }))
+        }
+
         func stage(_ image: Data, _ type: UTType, on harness: String) async {
             await store.stageImage(machineID: machineID, sessionID: id(harness), data: image, sourceContentType: type)
         }
     }
 
-    private func until(_ label: String, seconds: Int = 20, state: () -> Any? = { nil }, _ ready: () -> Bool) async throws {
+    func until(_ label: String, seconds: Int = 20, state: () -> Any? = { nil }, _ ready: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         guard ready() else { throw Failure.deadline("\(label) \(state().map { "\($0)" } ?? "")") }
     }
 
     /// Starts the fixture and connects one store. `early` runs before the store has heard anything.
-    private func exercise(_ mode: String, _ flags: [String] = [], early: ((Fixture) async -> Void)? = nil,
+    func exercise(_ mode: String, _ flags: [String] = [], identity: ClientIdentity = ClientIdentity(), early: ((Fixture) async -> Void)? = nil,
                           _ body: (Fixture) async throws -> Void) async throws {
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Integration/unified-composer-fixture.ts")
-        let identity = ClientIdentity()
         let own = try OwnedRecoveryFixture.prepareDirectory()
         let log = own.appendingPathComponent("composer-\(mode).log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
@@ -145,7 +179,7 @@ struct UnifiedComposerSourceTests {
             let sessions = try #require(ready["sessions"] as? [String: [String: Any]])
             #expect(!sessions.values.contains { $0["port"] as? Int == 18765 })
             let client = try Client(identity: identity, caPath: ready["caPath"] as? String)
-            let fixture = Fixture(process: process, store: client.store,
+            let fixture = Fixture(process: process, store: client.store, identity: identity,
                                   sessions: sessions.compactMapValues { $0["sessionId"] as? String })
             do {
                 let store = client.store
@@ -185,7 +219,7 @@ struct UnifiedComposerSourceTests {
         }
     }
 
-    private func ready(_ fixture: Fixture, _ harness: String) async throws {
+    func ready(_ fixture: Fixture, _ harness: String) async throws {
         try await until("the message box of \(harness)") { fixture.box(harness)?.state == .ready }
     }
 
@@ -216,7 +250,7 @@ struct UnifiedComposerSourceTests {
 
     // MARK: - A turn that runs
 
-    private func refused(_ code: ComposerRefusal, _ text: String, _ fixture: Fixture, _ harness: String) async {
+    func refused(_ code: ComposerRefusal, _ text: String, _ fixture: Fixture, _ harness: String) async {
         let before = fixture.rows(harness).count
         #expect(await !fixture.send(text, to: harness), "\(harness) \(code)")
         #expect(fixture.box(harness)?.notice == .refused(code), "\(harness)")
@@ -230,7 +264,7 @@ struct UnifiedComposerSourceTests {
             try await ready(fixture, "claude")
             try await fixture.run("claude", "busy")
             #expect(await fixture.send("into the running turn", to: "claude"))
-            #expect(fixture.rows("claude").last?.delivery.isAccepted == true)
+            #expect(fixture.rows("claude").last?.delivery == .composer(.accepted(.ptySubmitted, turnID: nil)))
             // The message above is a turn that nothing has confirmed yet, and agy takes none in a turn.
             try await ready(fixture, "agy")
             try await fixture.run("agy", "busy")
@@ -271,9 +305,10 @@ struct UnifiedComposerSourceTests {
         try await fixture.run(harness, "busy")
         #expect(await fixture.send("waits too long", to: harness))
         try await fixture.run(harness, "expire")
-        try await until("the queued message to expire") {
-            fixture.rows(harness).last?.delivery == .composer(.refused(.queueExpired))
-        }
+        // Nobody touched the box since, so the text is back in it and no row repeats it.
+        try await until("the queued message to expire") { fixture.draft(harness).text == "waits too long" }
+        #expect(fixture.box(harness)?.notice == .refused(.queueExpired))
+        #expect(!fixture.rows(harness).contains { $0.content == "waits too long" })
 
         #expect(await fixture.send("lost in the queue", to: harness))
         #expect(fixture.rows(harness).last?.delivery == .composer(.accepted(.queued, turnID: nil)))
@@ -309,7 +344,8 @@ struct UnifiedComposerSourceTests {
 
     // MARK: - Which way in
 
-    /// What v0.9.7 did with each session, against a daemon or hub that does not know the composer.
+    /// What v0.9.7 did with each session, against a daemon or hub that does not know the composer: its
+    /// own frames, whole, and no others.
     private func sendsTheOlderWay(_ fixture: Fixture) async throws {
         for (harness, family) in [("claude", "typed"), ("opencode", "typed"), ("codex", "structured")] {
             try await until("the older box of \(harness)") {
@@ -317,6 +353,7 @@ struct UnifiedComposerSourceTests {
                     fixture.store.composerReadiness(machineID: fixture.machineID, session: $0).isReady
                 } == true && fixture.box(harness) == nil
             }
+            let row = try #require(fixture.row(harness))
             #expect(await fixture.send("as v0.9.7", to: harness), "\(harness)")
             var frames = try await fixture.frames(harness)
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -324,8 +361,22 @@ struct UnifiedComposerSourceTests {
                 try await Task.sleep(for: .milliseconds(30))
                 frames = try await fixture.frames(harness)
             }
-            #expect(frames[family] == 1, "\(harness)")
-            #expect(frames["composer"] == 0, "\(harness)")
+            #expect(frames == ["composer": 0, "structured": family == "structured" ? 1 : 0, "typed": family == "typed" ? 1 : 0,
+                               "uploads": 0, "inserts": 0], "\(harness)")
+            var expected: [String: Any] = ["id": UUID().uuidString, "timestamp": WireTimestamp.string(),
+                                           "sessionId": fixture.id(harness), "content": "as v0.9.7"]
+            if family == "typed" {
+                expected["type"] = "user_input"
+                expected["claudeSessionId"] = row.claudeSessionId
+            } else {
+                expected["type"] = "chat_submit_request"
+                expected["seq"] = 1
+                expected["binding"] = ["harness": "codex", "harnessSessionId": try #require(row.harnessSessionId)]
+            }
+            let arrived = try await fixture.arrived(harness)
+            #expect(arrived.messages == [try Fixture.Arrived(expected)], "\(harness)")
+            #expect(arrived.others.isSubset(of: ["auth_response", "hello", "ping", "pong", "session_list_request", "transcript_load_request"]),
+                    "\(harness): \(arrived.others)")
         }
         #expect(await !fixture.send("still read-only", to: "agy"))
         #expect(try await fixture.frames("agy").values.allSatisfy { $0 == 0 })
@@ -333,6 +384,51 @@ struct UnifiedComposerSourceTests {
 
     @Test func anOlderDaemonIsReachedAsBefore() async throws {
         try await exercise("direct", ["old-sessions"]) { try await sendsTheOlderWay($0) }
+    }
+
+    /// The session is on the list and its own `hello_ack` is still on its way: nothing may go out yet,
+    /// whatever the hub's age says.
+    private func waitsForTheSession(_ fixture: Fixture, composer: Bool) async throws {
+        try await until("the box of a listed session") { fixture.box("claude")?.state == .connecting }
+        for harness in ["claude", "codex", "opencode"] {
+            #expect(fixture.box(harness)?.sentence == ComposerCopy.connecting, "\(harness)")
+            #expect(await !fixture.send("too early", to: harness))
+            await fixture.stage(try Self.image("fixture.png"), .png, on: harness)
+            #expect(fixture.box(harness)?.image != .ready)
+            await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness))
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        for harness in ["claude", "codex", "opencode"] {
+            for place in ["session", "hub"] {
+                let arrived = try await fixture.arrived(at: place, harness)
+                #expect(arrived.messages.isEmpty, "\(harness) at the \(place)")
+                #expect(!arrived.others.contains { $0.hasPrefix("image_") }, "\(harness) at the \(place)")
+            }
+        }
+        for harness in ["claude", "codex", "opencode"] {
+            try await fixture.run(harness, "release-acks")
+            try await until("the chosen way of \(harness)") {
+                fixture.row(harness).map { fixture.store.nativeChatAvailable(machineID: fixture.machineID, session: $0) } == true
+            }
+            #expect((fixture.box(harness) != nil) == composer, "\(harness)")
+            #expect(await fixture.send("now", to: harness), "\(harness)")
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        for (harness, older) in [("claude", "user_input"), ("codex", "chat_submit_request"), ("opencode", "user_input")] {
+            let types = try await fixture.arrived(harness).messages.map(\.type)
+            #expect(types == [composer ? "composer_submit_request" : older], "\(harness)")
+        }
+    }
+
+    @Test(arguments: [true, false]) func nothingGoesOutBeforeTheSessionSaidHow(_ composer: Bool) async throws {
+        try await exercise("direct", ["held-acks"] + (composer ? [] : ["old-sessions"])) { try await waitsForTheSession($0, composer: composer) }
+    }
+
+    @Test(.enabled(if: relayRuns, "Runs the private Worker and the real encrypted route"), arguments: [true, false])
+    func nothingGoesOutBeforeTheSessionSaidHowOnTheRelay(_ composer: Bool) async throws {
+        try await exercise("relay", ["held-acks", "native-images"] + (composer ? [] : ["old-hub"])) {
+            try await waitsForTheSession($0, composer: composer)
+        }
     }
 
     @Test func theChosenWayHoldsUntilTheSocketCloses() async throws {
@@ -385,7 +481,7 @@ struct UnifiedComposerSourceTests {
 
     // MARK: - Images
 
-    private static func image(_ name: String) throws -> Data {
+    static func image(_ name: String) throws -> Data {
         try Data(contentsOf: FixtureConformanceTests.fixtures.deletingLastPathComponent().appendingPathComponent("image-staging/\(name)"))
     }
 
@@ -406,7 +502,7 @@ struct UnifiedComposerSourceTests {
     }
 
     /// How many image files the harness was given.
-    private func imagesTaken(_ fixture: Fixture, _ harness: String) async throws -> Int {
+    func imagesTaken(_ fixture: Fixture, _ harness: String) async throws -> Int {
         let stats = try await fixture.run(harness, "stats")
         let typed = (stats["bytes"] as? String ?? "").components(separatedBy: " @\"").count - 1
         let turns = stats["turns"] as? [[String: Any]] ?? []
@@ -418,7 +514,7 @@ struct UnifiedComposerSourceTests {
             try await ready(fixture, harness)
             #expect(fixture.box(harness)?.takesImages == true, "\(harness)")
             await fixture.stage(try Self.image(name), type, on: harness)
-            #expect(fixture.box(harness)?.image == .ready, "\(harness): \(fixture.store.imageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness)))")
+            try #require(fixture.box(harness)?.image == .ready, "The image of \(harness) is not ready: \(fixture.image(harness))")
             #expect(try await imagesTaken(fixture, harness) == 0)
 
             // A refusal gives the image back, and the same tap takes both along later.
@@ -436,6 +532,11 @@ struct UnifiedComposerSourceTests {
             var frames = try await fixture.frames(harness)
             #expect(frames.removeValue(forKey: "uploads") ?? 0 > 0)
             #expect(frames == ["composer": 2, "structured": 0, "typed": 0, "inserts": 0], "\(harness)")
+            // One request names the text and the image: the refused one, and then the same again.
+            let requests = try await fixture.arrived(harness).messages
+            #expect(requests.map(\.content) == ["look at this", "look at this"], "\(harness)")
+            let named = requests.map(\.attachments)
+            #expect(named.count == 2 && named[0].count == 1 && named[0] == named[1], "\(harness)")
         }
         try await ready(fixture, "agy")
         #expect(fixture.box("agy")?.takesImages == false)
@@ -466,12 +567,24 @@ struct UnifiedComposerSourceTests {
         }
     }
 
-    @Test func theOwnersSettingKeepsThePickerAway() async throws {
-        try await exercise("direct-tls") { fixture in
-            for harness in ["claude", "codex", "agy", "opencode"] {
-                try await ready(fixture, harness)
-                #expect(fixture.box(harness)?.takesImages == false, "\(harness)")
-            }
+    /// The control itself, on the views that people use. With the setting on it is there.
+    private func showsPicker(_ fixture: Fixture, _ harness: String, on: Bool) async throws {
+        try await ready(fixture, harness)
+        for surface in LiveSurface.Kind.allCases {
+            let view = LiveSurface.render(fixture, harness, surface)
+            defer { view.close() }
+            try await view.settle()
+            let pickers = view.elements.filter { $0.text.localizedCaseInsensitiveContains("attach") }.map(\.text)
+            #expect(pickers.count == (on ? 1 : 0), "\(harness) on \(surface): \(pickers)")
+            // The box itself is there, so an absent picker says something.
+            #expect(view.elements.contains { $0.role == NSAccessibility.Role.textField.rawValue || $0.role == NSAccessibility.Role.textArea.rawValue })
+        }
+    }
+
+    @Test(arguments: [true, false]) func theOwnersSettingDecidesAboutThePicker(_ on: Bool) async throws {
+        try await exercise("direct-tls", on ? ["native-images"] : []) { fixture in
+            for harness in ["claude", "codex", "opencode"] { try await showsPicker(fixture, harness, on: on) }
+            try await showsPicker(fixture, "agy", on: false)
         }
     }
 
@@ -481,7 +594,7 @@ struct UnifiedComposerSourceTests {
     func theRelayCarriesTextAndLosesNothingSilently() async throws {
         try await exercise("relay") { fixture in
             try await sendsText(fixture)
-            #expect(fixture.box("claude")?.takesImages == false, "native_images is off")
+            for harness in ["claude", "codex", "agy", "opencode"] { try await showsPicker(fixture, harness, on: false) }
             try await queues(fixture)
         }
     }
@@ -499,7 +612,16 @@ struct UnifiedComposerSourceTests {
             for capability in [HubCapability.terminalView, .fileDownload] {
                 #expect(fixture.store.paneTransportPolicy.reason(viaRelay: true, needs: capability) == PaneTransportPolicy.relayBlockedReason)
             }
+            try await showsPicker(fixture, "claude", on: true)
             #expect(fixture.store.openTerminal(machineID: fixture.machineID, sessionID: fixture.id("claude")) != .started)
+            #expect(fixture.store.beginFileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude"), path: "README.md") != .started)
+            #expect(fixture.store.fileDownload(machineID: fixture.machineID, sessionID: fixture.id("claude")) == nil)
+            try await Task.sleep(for: .milliseconds(300))
+            for place in ["hub", "session"] {
+                let types = try await fixture.arrived(at: place, "claude").others
+                #expect(!types.contains { $0.hasPrefix("file_fetch_") || $0.hasPrefix("session_terminal_") }, "\(types)")
+            }
+            #expect(fixture.box("claude")?.state == .ready, "A refused frame would have ended the channel")
 
             // The channel ends during an upload, and then with a staged chip.
             let large = try Self.largeImage()
@@ -511,9 +633,9 @@ struct UnifiedComposerSourceTests {
                 let upload = Task { await fixture.stage(image, .png, on: "codex") }
                 if staged {
                     await upload.value
-                    #expect(fixture.box("codex")?.image == .ready)
+                    try #require(fixture.box("codex")?.image == .ready, "\(fixture.image("codex"))")
                 } else {
-                    try await until("the upload") { if case .uploading(1..., _) = fixture.box("codex")?.image { true } else { false } }
+                    try await until("the upload", state: { fixture.image("codex") }) { if case .uploading(1..., _) = fixture.box("codex")?.image { true } else { false } }
                 }
                 try await fixture.run("codex", "close-child")
                 await upload.value

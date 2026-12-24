@@ -5,9 +5,11 @@ import Testing
 @testable import RemiKit
 @testable import RemiUI
 
-/// Draws the message box in every state on the session screen at iPhone width, in the Mac detail and on
-/// a Board tile, into PNG files in `REMI_COMPOSER_RENDER_DIR`. No window is ever on a screen, and all
-/// text is synthetic.
+/// Draws the message box in every state into PNG files in `REMI_COMPOSER_RENDER_DIR`, and checks what
+/// it says and offers. There are two production views: the bar that the iPhone session screen and the
+/// Mac detail share, at both widths, and the Board tile. All of it runs on macOS, so the phone pictures
+/// show the shared bar at iPhone width and not the iPhone screen around it or iOS controls. No window
+/// is ever on a screen, and all text is synthetic.
 @MainActor @Suite(.serialized)
 struct UnifiedComposerRenderTests {
     struct Scene: Sendable, CustomTestStringConvertible {
@@ -15,6 +17,14 @@ struct UnifiedComposerRenderTests {
         let box: ComposerPresentation
         var draft = "Please also cover the empty list"
         var row: RemiOutgoingState?
+        /// The line under the field, if any.
+        var line: String?
+        /// What the chip says, if there is one.
+        var chip: String?
+        /// Whether Send is on for the draft of this scene.
+        var sends = false
+        /// Offered on the row or beside the line, if anything.
+        var action: String?
         var testDescription: String { name }
     }
 
@@ -22,19 +32,27 @@ struct UnifiedComposerRenderTests {
         ComposerPresentation(state: .ready, notice: notice, takesImages: true, image: image)
     }
 
+    nonisolated private static func reconnect(_ line: String) -> ComposerPresentation {
+        ComposerPresentation(state: .needsReconnect(line))
+    }
+
     nonisolated static let scenes = [
-        Scene(name: "ready", box: ready()),
-        Scene(name: "connecting", box: ComposerPresentation(state: .connecting)),
+        Scene(name: "ready", box: ready(), sends: true),
+        Scene(name: "connecting", box: ComposerPresentation(state: .connecting), line: "Connecting"),
         Scene(name: "queued", box: ready(), draft: "", row: .composerAccepted(.queued)),
-        Scene(name: "busy", box: ready(.refused(.busy))),
-        Scene(name: "prompt-up", box: ready(.refused(.promptUp))),
-        Scene(name: "tui-busy", box: ready(.refused(.tuiBusy))),
-        Scene(name: "uncertain", box: ComposerPresentation(state: .needsReconnect(ComposerCopy.sentence(.partialInput))),
-              draft: "", row: .composerUncertain(.partialInput)),
-        Scene(name: "lost-while-queued", box: ComposerPresentation(state: .needsReconnect(ComposerCopy.lostWhileQueued)),
-              draft: "", row: .composerLostWhileQueued),
-        Scene(name: "image", box: ready(image: .ready)),
-        Scene(name: "image-expired", box: ready(image: .expired)),
+        Scene(name: "busy", box: ready(.refused(.busy)), line: ComposerCopy.sentence(.busy), sends: true),
+        Scene(name: "prompt-up", box: ready(.refused(.promptUp)), line: ComposerCopy.sentence(.promptUp), sends: true),
+        Scene(name: "tui-busy", box: ready(.refused(.tuiBusy)), line: ComposerCopy.sentence(.tuiBusy), sends: true),
+        Scene(name: "uncertain", box: reconnect(ComposerCopy.sentence(.partialInput)), draft: "",
+              row: .composerUncertain(.partialInput), line: ComposerCopy.sentence(.partialInput), action: "Reconnect"),
+        Scene(name: "lost-while-queued", box: reconnect(ComposerCopy.lostWhileQueued), draft: "",
+              row: .composerLostWhileQueued, line: ComposerCopy.lostWhileQueued, action: "Reconnect"),
+        Scene(name: "image", box: ready(image: .ready), chip: "Image attached", sends: true),
+        Scene(name: "image-expired", box: ready(image: .expired), chip: ComposerCopy.imageExpired),
+        Scene(name: "refused-newer-draft", box: ready(.refused(.busy)), draft: "A newer draft",
+              row: .composerUnsent(.busy, canPutBack: false), line: ComposerCopy.sentence(.busy), sends: true),
+        Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.busy, canPutBack: true),
+              action: RemiPutBackControl.title),
     ]
 
     enum Surface: String, CaseIterable, Sendable {
@@ -50,22 +68,24 @@ struct UnifiedComposerRenderTests {
 
     private struct Conversation: View {
         let scene: Scene
-        @State private var draft: String
+        @State private var draft: SessionDraft
 
         init(_ scene: Scene) {
             self.scene = scene
-            _draft = State(initialValue: scene.draft)
+            _draft = State(initialValue: SessionDraft(scene.draft))
         }
 
         var body: some View {
             VStack(alignment: .leading, spacing: 16) {
-                ForEach(UnifiedComposerRenderTests.entries(of: scene)) { RemiTranscriptEntryView(entry: $0, onDismissOutgoing: { _ in }) }
+                ForEach(UnifiedComposerRenderTests.entries(of: scene)) {
+                    RemiTranscriptEntryView(entry: $0, onDismissOutgoing: { _ in }, onPutBackOutgoing: { _ in })
+                }
                 Spacer(minLength: 0)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             RemiSessionInteractionBar(
-                draft: $draft, state: .liveMain(promptWaiting: false), composer: scene.box, onReconnect: {},
+                draft: draft, state: .liveMain(promptWaiting: false), composer: scene.box, onReconnect: {},
                 imageAttachment: RemiImageAttachmentActions(
                     state: ImageAttachmentState(phase: scene.box.image == .none ? .idle : .expired(message: "")),
                     onChooseFile: {}, onClearStatus: { _ in }),
@@ -76,12 +96,12 @@ struct UnifiedComposerRenderTests {
 
     private struct Tile: View {
         let scene: Scene
-        @State private var draft: String
+        @State private var draft: SessionDraft
         @FocusState private var focus: String?
 
         init(_ scene: Scene) {
             self.scene = scene
-            _draft = State(initialValue: scene.draft)
+            _draft = State(initialValue: SessionDraft(scene.draft))
         }
 
         var body: some View {
@@ -89,9 +109,9 @@ struct UnifiedComposerRenderTests {
                 session: RemiSessionSummary(
                     id: "render", machineName: "Studio", name: "Empty list", harness: "opencode", project: "example",
                     status: .idle, isLive: true, acceptsTypedChat: scene.box.state == .ready, composer: scene.box),
-                tileKey: "render", size: .regular, isPinned: false, entries: UnifiedComposerRenderTests.entries(of: scene), draft: $draft,
+                tileKey: "render", size: .regular, isPinned: false, entries: UnifiedComposerRenderTests.entries(of: scene), draft: draft,
                 focus: $focus, onOpen: {}, onSend: { _ in true }, onTogglePin: {},
-                extras: RemiBoardTileExtras(onReconnectComposer: {}))
+                extras: RemiBoardTileExtras(onReconnectComposer: {}, onPutBackOutgoing: { _ in }))
             .padding(12)
         }
     }
@@ -102,41 +122,34 @@ struct UnifiedComposerRenderTests {
     }
 
     @Test(arguments: scenes) func everyStateIsDrawnOnEverySurface(_ scene: Scene) async throws {
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.prohibited)
         for surface in Surface.allCases {
-            let view = surface == .board ? AnyView(Tile(scene)) : AnyView(Conversation(scene))
-            let size = surface.size
-            let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
-                .background(Color.white).environment(\.colorScheme, .light))
-            host.frame = NSRect(origin: .zero, size: size)
-            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
-            window.contentView = host
-            defer { window.contentView = nil }
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(120))
-            host.layoutSubtreeIfNeeded()
-            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            #expect(darkSamples(bitmap) > 40, "\(scene.name) on \(surface.rawValue) is blank")
-            #expect(!window.isVisible)
+            let name = "\(scene.name) on \(surface.rawValue)"
+            let view = RenderedView(surface == .board ? AnyView(Tile(scene)) : AnyView(Conversation(scene)), size: surface.size)
+            defer { view.close() }
+            try await view.settle()
+            let bitmap = try view.bitmap()
             if let directory = ProcessInfo.processInfo.environment["REMI_COMPOSER_RENDER_DIR"] {
                 let png = try #require(bitmap.representation(using: .png, properties: [:]))
                 try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("\(scene.name)-\(surface.rawValue).png"))
             }
-        }
-    }
-
-    private func darkSamples(_ bitmap: NSBitmapImageRep) -> Int {
-        var count = 0
-        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 4) {
-            for x in stride(from: 0, to: bitmap.pixelsWide, by: 4) {
-                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.5 else { continue }
-                if min(color.redComponent, color.greenComponent, color.blueComponent) < 0.7 { count += 1 }
+            // The box itself: its field with the draft, and one Send that is on when it can be used.
+            let field = try #require(view.elements.first { $0.role == NSAccessibility.Role.textField.rawValue
+                || $0.role == NSAccessibility.Role.textArea.rawValue }, "\(name) has no message field")
+            #expect(field.text == scene.draft || scene.draft.isEmpty, "\(name)")
+            let send = view.element(surface == .board ? "Send" : "Send message") ?? view.element("Send image draft")
+            // Without a draft the bar offers its jump button there.
+            if surface == .board || !scene.draft.isEmpty {
+                #expect(try #require(send, "\(name) has no Send").isEnabled == scene.sends, "\(name)")
             }
+            for text in [scene.line, scene.chip, scene.action].compactMap({ $0 }) {
+                let drawn = view.elements.filter { $0.text == text }
+                #expect(!drawn.isEmpty, "\(name) does not show \(text): \(view.elements.map(\.text))")
+                #expect(drawn.contains { view.darkSamples(bitmap, in: $0.frame) > 20 }, "\(text) is blank in \(name)")
+            }
+            #expect(view.shows(RemiPutBackControl.title) == (scene.action == RemiPutBackControl.title), "\(name)")
+            #expect(view.shows("Remove image") == (scene.chip != nil && surface != .board), "\(name)")
+            if !scene.draft.isEmpty { #expect(view.darkSamples(bitmap, in: field.frame) > 20, "The draft is blank in \(name)") }
         }
-        return count
     }
 }
 #endif

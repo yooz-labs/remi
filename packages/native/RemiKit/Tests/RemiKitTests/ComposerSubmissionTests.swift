@@ -7,6 +7,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 #endif
+@testable import RemiKit
 @testable import RemiUI
 
 @Suite struct ComposerSubmissionTests {
@@ -356,16 +357,14 @@ import UniformTypeIdentifiers
     @MainActor
     @Test func sendControllerGuardsInFlightDoubleSendAndClearsOnlyExactSubmittedRevision() async {
         let controller = RemiSessionSendController()
-        var draft = "first message"
-        controller.observeDraft(draft)
+        let draft = SessionDraft("first message")
 
         var sentPayloads: [String] = []
         var resumeFirstSend: CheckedContinuation<Bool, Never>?
 
         let started = controller.submit(
             state: .liveMain(promptWaiting: false),
-            currentDraft: { draft },
-            clearDraft: { draft = "" },
+            draft: draft,
             hasConfirmedImageDraft: false
         ) { content in
             sentPayloads.append(content)
@@ -380,8 +379,7 @@ import UniformTypeIdentifiers
         // controller refuses a second concurrent send while the first is in flight.
         let duplicate = controller.submit(
             state: .liveMain(promptWaiting: false),
-            currentDraft: { draft },
-            clearDraft: { draft = "" },
+            draft: draft,
             hasConfirmedImageDraft: false
         ) { content in
             sentPayloads.append(content)
@@ -394,20 +392,18 @@ import UniformTypeIdentifiers
         #expect(sentPayloads == ["first message"])
 
         // User edits the draft while the first send is in flight: completion must NOT wipe newer edits.
-        draft = "newer follow-up"
-        controller.observeDraft(draft)
+        draft.text = "newer follow-up"
         resumeFirstSend?.resume(returning: true)
         await controller.waitForInFlightSubmission()
 
         #expect(!controller.isSending)
         #expect(!controller.sendFailed)
-        #expect(draft == "newer follow-up")
+        #expect(draft.text == "newer follow-up")
 
         // When draft stays on the exact submitted revision, completion clears it cleanly.
         let secondStarted = controller.submit(
             state: .liveMain(promptWaiting: false),
-            currentDraft: { draft },
-            clearDraft: { draft = "" },
+            draft: draft,
             hasConfirmedImageDraft: false
         ) { content in
             sentPayloads.append(content)
@@ -421,19 +417,17 @@ import UniformTypeIdentifiers
         #expect(sentPayloads == ["first message", "newer follow-up"])
 
         // Failed send preserves draft and surfaces failure state.
-        draft = "retry me"
-        controller.observeDraft(draft)
+        draft.text = "retry me"
         _ = controller.submit(
             state: .liveMain(promptWaiting: false),
-            currentDraft: { draft },
-            clearDraft: { draft = "" },
+            draft: draft,
             hasConfirmedImageDraft: false
         ) { _ in false }
         await controller.waitForInFlightSubmission()
 
         #expect(controller.sendFailed)
         #expect(controller.sendFailureCount == 1)
-        #expect(draft == "retry me")
+        #expect(draft.text == "retry me")
     }
 
     @Test func macComposerAndInteractionBarWireProductionPasteAndSendController() throws {

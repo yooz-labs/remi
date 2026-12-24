@@ -19,7 +19,8 @@ struct MacSessionDetail: View {
     let onDismissOutgoing: (String) -> Void
     let onResume: (() -> Void)?
     let onTerminate: () -> Void
-    let onDraftChange: (String) -> Void
+    private let sessionDraft: SessionDraft?
+    let onPutBackOutgoing: (String) -> Void
     let panes: MacSessionPanes
     let imageAttachment: MacSessionImageAttachment?
     /// Reconnects structured chat for this session.
@@ -27,7 +28,8 @@ struct MacSessionDetail: View {
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
-    @State private var draft: String
+    /// Only where no session store gives one, as in a preview.
+    @State private var ownDraft = SessionDraft()
     @State private var selectedViewID = ""
     @State private var sessionCoordinator = RemiMacPaneSessionCoordinator(viewerRegistry: .shared)
     @State private var sendController = RemiSessionSendController()
@@ -68,8 +70,8 @@ struct MacSessionDetail: View {
         onDismissOutgoing: @escaping (String) -> Void = { _ in },
         onResume: (() -> Void)? = nil,
         onTerminate: @escaping () -> Void = {},
-        initialDraft: String = "",
-        onDraftChange: @escaping (String) -> Void = { _ in },
+        draft: SessionDraft? = nil,
+        onPutBackOutgoing: @escaping (String) -> Void = { _ in },
         panes: MacSessionPanes = .chatOnly,
         imageAttachment: MacSessionImageAttachment? = nil,
         onComposerReconnect: (() -> Void)? = nil,
@@ -77,8 +79,8 @@ struct MacSessionDetail: View {
     ) {
         self.onComposerReconnect = onComposerReconnect
         self.onSubagentControl = onSubagentControl
-        _draft = State(initialValue: initialDraft)
-        self.onDraftChange = onDraftChange
+        sessionDraft = draft
+        self.onPutBackOutgoing = onPutBackOutgoing
         self.panes = panes
         self.imageAttachment = imageAttachment
         self.session = session
@@ -100,6 +102,8 @@ struct MacSessionDetail: View {
         self.onResume = onResume
         self.onTerminate = onTerminate
     }
+
+    private var draft: SessionDraft { sessionDraft ?? ownDraft }
 
     /// A delegated worker's badge and Take over control, and a parent's worker update (M2).
     @ViewBuilder private var subagentHeader: some View {
@@ -152,15 +156,8 @@ struct MacSessionDetail: View {
         .onChange(of: panes.availability) { _, _ in
             synchronizeSessionCoordinator()
         }
-        .onAppear {
-            sendController.observeDraft(draft)
-        }
         .onDisappear {
             leaveCurrentSession()
-        }
-        .onChange(of: draft) { _, text in
-            sendController.observeDraft(text)
-            onDraftChange(text)
         }
         .onChange(of: selectedViewID) { oldValue, newValue in
             focusedQuestionID = nil
@@ -312,6 +309,7 @@ struct MacSessionDetail: View {
                             RemiTranscriptEntryView(
                                 entry: entry,
                                 onDismissOutgoing: onDismissOutgoing,
+                                onPutBackOutgoing: onPutBackOutgoing,
                                 isSearchMatch: matchingEntryIDs.contains(entry.id),
                                 isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
                             )
@@ -385,7 +383,7 @@ struct MacSessionDetail: View {
             }
         }
         .remiSessionInteractionBar(
-            draft: $draft,
+            draft: draft,
             state: interactionState,
             terminalAvailable: panes.availability.terminal.isAvailable,
             composer: session.composer,

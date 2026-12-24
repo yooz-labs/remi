@@ -66,6 +66,8 @@ public enum ComposerImage: Sendable, Equatable {
     case none
     case uploading(sentBytes: Int, totalBytes: Int?)
     case ready
+    /// On its way with a message, so it can neither be removed nor go out again.
+    case sending
     case expired
     case failed(String)
 
@@ -74,7 +76,8 @@ public enum ComposerImage: Sendable, Equatable {
         self = switch state.phase {
         // A message that was sent, or waits in the harness, has taken its image along.
         case .idle, .cancelled, .sendRequested, .inserted, .inserting, .insertedExpired, .sendUncertain: .none
-        case .preparing, .checking, .cancelling, .sendSubmitting: .uploading(sentBytes: 0, totalBytes: nil)
+        case .preparing, .checking, .cancelling: .uploading(sentBytes: 0, totalBytes: nil)
+        case .sendSubmitting: .sending
         case .uploading(let sent, let total): .uploading(sentBytes: sent, totalBytes: total)
         case .staged: .ready
         case .expired: .expired

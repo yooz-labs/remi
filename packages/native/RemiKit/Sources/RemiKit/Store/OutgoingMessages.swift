@@ -38,6 +38,13 @@ public struct OutgoingMessageGroup: Identifiable, Sendable {
     public let remainingSessionCapacity: Int
 }
 
+/// A refused message as it was written, kept on its row because the draft was changed in the meantime.
+/// Only a person puts it back, into an empty draft. The image is held by the attachment runtime.
+public struct UnsentMessage: Sendable, Equatable {
+    public let text: String
+    public let hasImage: Bool
+}
+
 /// An explicit message intent. Transport handoff never proves agent acceptance.
 public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public enum Delivery: Sendable, Equatable {
@@ -90,6 +97,8 @@ public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public let arrivalAtSend: Int
     /// An image went out with the text, which the transcript then shows inside a longer entry.
     public let hasImage: Bool
+    /// Set with a refusal that could not go back into the draft by itself.
+    public internal(set) var unsent: UnsentMessage?
 
     /// An opaque UI identity, including the immutable group. Never parsed as routing authority.
     public var presentationID: String {
@@ -187,6 +196,13 @@ public struct OutgoingMessages: Sendable, Equatable {
         case .result(let outcome): .composer(outcome)
         case .lostWhileQueued: .composerLostWhileQueued
         }
+    }
+
+    /// Keeps the whole refused message on its row. False when a person has dismissed that row.
+    mutating func keepUnsent(id: String, origin: OutgoingOrigin, _ message: UnsentMessage) -> Bool {
+        guard let index = index(id: id, origin: origin), case .composer(.refused) = items[index].delivery else { return false }
+        items[index].unsent = message
+        return true
     }
 
     /// Drops accepted messages the caller decided the transcript shows. Display reconciliation only:

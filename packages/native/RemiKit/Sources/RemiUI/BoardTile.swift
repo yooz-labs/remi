@@ -84,6 +84,8 @@ public struct RemiBoardTileExtras {
     public var onSubagentControl: ((SubagentControlAction) -> Void)?
     public var onPrepareComposer: (() -> Void)?
     public var onReconnectComposer: (() -> Void)?
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    public var onPutBackOutgoing: ((String) -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -95,11 +97,13 @@ public struct RemiBoardTileExtras {
         imageAvailability: RemiBoardTileImageAvailability? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
         onPrepareComposer: (() -> Void)? = nil,
-        onReconnectComposer: (() -> Void)? = nil
+        onReconnectComposer: (() -> Void)? = nil,
+        onPutBackOutgoing: ((String) -> Void)? = nil
     ) {
         self.onSubagentControl = onSubagentControl
         self.onPrepareComposer = onPrepareComposer
         self.onReconnectComposer = onReconnectComposer
+        self.onPutBackOutgoing = onPutBackOutgoing
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -127,7 +131,8 @@ public struct RemiBoardTile<Question: View>: View {
     private let pendingMessageCount: Int
     /// The session's conversation so far; the tile shows the latest entries.
     private let entries: [RemiTranscriptEntry]
-    @Binding private var draft: String
+    /// The session's own draft, which its conversation screen shows too.
+    private let draft: SessionDraft
     private let focus: FocusState<String?>.Binding
     private let onOpen: () -> Void
     private let onSend: (String) async -> Bool
@@ -168,7 +173,7 @@ public struct RemiBoardTile<Question: View>: View {
         isPinned: Bool,
         pendingMessageCount: Int = 0,
         entries: [RemiTranscriptEntry] = [],
-        draft: Binding<String>,
+        draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
         onSend: @escaping (String) async -> Bool,
@@ -185,7 +190,7 @@ public struct RemiBoardTile<Question: View>: View {
         self.isPinned = isPinned
         self.pendingMessageCount = pendingMessageCount
         self.entries = entries
-        _draft = draft
+        self.draft = draft
         self.focus = focus
         self.onOpen = onOpen
         self.onSend = onSend
@@ -220,7 +225,7 @@ public struct RemiBoardTile<Question: View>: View {
     }
     private var canSend: Bool {
         RemiBoardTileStateRules.canSend(
-            draft: draft, isLive: session.isLive, state: sendState,
+            draft: draft.text, isLive: session.isLive, state: sendState,
             acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil,
             composer: session.composer
         )
@@ -384,7 +389,9 @@ public struct RemiBoardTile<Question: View>: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
-                    ForEach(shown) { entry in FeedLine(entry: entry.escapedForDisplay) }
+                    ForEach(shown) { entry in
+                        FeedLine(entry: entry.escapedForDisplay, onPutBack: extras.onPutBackOutgoing)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -543,7 +550,7 @@ public struct RemiBoardTile<Question: View>: View {
                     onOpenSession: onOpen
                 )
             }
-            TextField(session.isLive ? "Message" : "Finished", text: $draft, axis: .vertical)
+            TextField(session.isLive ? "Message" : "Finished", text: draft.binding, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...4)
                 .focused(focus, equals: tileKey)
@@ -752,12 +759,12 @@ public struct RemiBoardTile<Question: View>: View {
 
     private func send() {
         guard canSend else { return }
-        let text = draft
+        let text = draft.text, submitted = draft.revision
         sendState = RemiBoardTileSendState(isSending: true, sendFailed: sendState.sendFailed)
         Task {
             let sent = await onSend(text)
             sendState = sent ? RemiBoardTileSendState() : RemiBoardTileSendState(sendFailed: true)
-            draft = RemiBoardTileStateRules.draft(draft, afterSending: text, taken: sent)
+            if sent { draft.clear(ifUntouchedSince: submitted) }
         }
     }
 }
@@ -805,7 +812,7 @@ public extension RemiBoardTile where Question == EmptyView {
         isPinned: Bool,
         pendingMessageCount: Int = 0,
         entries: [RemiTranscriptEntry] = [],
-        draft: Binding<String>,
+        draft: SessionDraft,
         focus: FocusState<String?>.Binding,
         onOpen: @escaping () -> Void,
         onSend: @escaping (String) async -> Bool,
@@ -826,6 +833,7 @@ public extension RemiBoardTile where Question == EmptyView {
 /// One line of the conversation on a tile: quieter than the full conversation view.
 private struct FeedLine: View {
     let entry: RemiTranscriptEntry
+    var onPutBack: ((String) -> Void)?
 
     var body: some View {
         switch entry {
@@ -837,22 +845,13 @@ private struct FeedLine: View {
                 .padding(.vertical, RemiTheme.Spacing.xxs)
                 .background(RemiTheme.Color.attentionWash, in: .rect(cornerRadius: RemiTheme.Radius.compact))
                 .frame(maxWidth: .infinity, alignment: .trailing)
-        case .pending(_, let text, let state):
+        case .pending(let id, let text, let state):
             VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
-                Text(text).font(.callout).lineLimit(3)
-                if state.isStructured {
-                    Text(state.title).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, RemiTheme.Spacing.xs)
-            .padding(.vertical, RemiTheme.Spacing.xxs)
-            .overlay {
-                RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
-                    .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: state.confirmsAcceptance ? [] : [4, 3]))
+                pending(text, state)
+                RemiPutBackControl(state: state, onPutBack: onPutBack.map { putBack in { putBack(id) } })
+                    .controlSize(.small)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint(state.isStructured ? state.guidance : "")
         case .agent(_, let text):
             Text(text)
                 .font(.callout)
@@ -892,6 +891,25 @@ private struct FeedLine: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private extension FeedLine {
+    func pending(_ text: String, _ state: RemiOutgoingState) -> some View {
+        VStack(alignment: .trailing, spacing: RemiTheme.Spacing.xxs) {
+            Text(text).font(.callout).lineLimit(3)
+            if state.isStructured {
+                Text(state.title).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, RemiTheme.Spacing.xs)
+        .padding(.vertical, RemiTheme.Spacing.xxs)
+        .overlay {
+            RoundedRectangle(cornerRadius: RemiTheme.Radius.compact)
+                .stroke(RemiTheme.Color.attention.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: state.confirmsAcceptance ? [] : [4, 3]))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(state.isStructured ? state.guidance : "")
     }
 }
 

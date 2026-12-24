@@ -403,6 +403,7 @@ extension MachineStore {
         }
         imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
         composerNotices = composerNotices.filter { !keyMachineIDs.contains($0.key.machineID) }
+        drafts.forget { keyMachineIDs.contains($0.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }

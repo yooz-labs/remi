@@ -265,8 +265,8 @@ struct MacLiveRootView: View {
                             },
                             onResume: session.canResume ? { resume(session) } : nil,
                             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
-                            initialDraft: liveDrafts.draft(for: session.key),
-                            onDraftChange: { draftChanged($0, for: session.key) },
+                            draft: draft(of: session),
+                            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
                             panes: sessionPanes(for: session),
                             imageAttachment: session.structuredChat == nil ? sessionImageAttachment(for: session) : nil,
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
@@ -320,6 +320,7 @@ struct MacLiveRootView: View {
             mainContent
         }
         .focusedSceneValue(\.macWorkspace, workspaceActions)
+        .background { RemiDraftObserver(store.drafts, onChange: scheduleDraftFlush) }
         .task {
             // Secure (WSS) profiles live in their own file, read before any of them is dialed
             // and never written through the legacy store (#1641).
@@ -338,6 +339,7 @@ struct MacLiveRootView: View {
             else { return }
             graceTick += 1
             reconcileNavigation()
+            pruneDrafts()
         }
         .onChange(of: connectedMachineIDs, initial: true) { _, ids in
             let now = Date()
@@ -762,6 +764,8 @@ struct MacLiveRootView: View {
             onSend: sendFromBoard,
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            draft: draft(of:),
+            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             onSubagentControl: requestSubagentControl
         )
         .navigationTitle("Board")
@@ -1159,22 +1163,21 @@ struct MacLiveRootView: View {
         )
     }
 
-    /// The drafts as typed. They live in memory, exact; scene storage only mirrors them, after a
+    /// The draft of a session, one object for its Board tile and its conversation in every window
+    /// (`MachineStore.drafts`). They live in memory, exact; scene storage only mirrors them, after a
     /// short pause, so typing does not rewrite the stored state on every keystroke and a
     /// re-created conversation never reads back a shorter copy of what is on screen.
-    private var liveDrafts: RemiSessionDrafts {
-        if !draftBox.isLoaded {
-            draftBox.drafts = RemiSessionDrafts(storageValue: draftsStorage)
-            draftBox.isLoaded = true
-        }
-        return draftBox.drafts
+    private func draft(of session: RemiSessionSummary) -> SessionDraft {
+        store.drafts[store.sessionKey(machineID: session.machineID, sessionID: session.id)]
     }
 
-    private func draftChanged(_ text: String, for key: RemiSessionKey) {
-        let updated = liveDrafts.setting(text, for: key)
-        guard updated != draftBox.drafts else { return }
-        draftBox.drafts = updated
-        scheduleDraftFlush()
+    private func restoreDrafts() {
+        guard !draftBox.isLoaded else { return }
+        draftBox.isLoaded = true
+        draftBox.drafts = RemiSessionDrafts(storageValue: draftsStorage)
+        for (key, text) in draftBox.drafts.all {
+            store.drafts.restore(text, for: MachineSessionKey(machineID: key.machineID, sessionID: key.sessionID))
+        }
     }
 
     private func scheduleDraftFlush() {
@@ -1188,22 +1191,26 @@ struct MacLiveRootView: View {
 
     private func flushDrafts() {
         draftFlush?.cancel()
+        // Before the first restore the stored drafts are the only copy.
+        guard draftBox.isLoaded else { return }
+        draftBox.drafts = draftBox.drafts.mirroring(Dictionary(uniqueKeysWithValues: store.drafts.texts.map {
+            (RemiSessionKey(machineID: $0.key.machineID, sessionID: $0.key.sessionID), $0.value)
+        }))
         draftsStorage = draftBox.drafts.storageValue
     }
 
-    /// Drops drafts of sessions that ended or machines that were removed. Only a connected
-    /// machine with a loaded list counts as knowing its sessions.
+    /// Drops drafts of sessions that ended or machines that were removed. Only a machine whose list
+    /// has settled counts as knowing its sessions.
     private func pruneDrafts() {
-        let pruned = liveDrafts.pruned(
+        restoreDrafts()
+        let pruned = draftBox.drafts.pruned(
             savedMachineIDs: Set(store.machines.map(\.id)),
-            loadedMachineIDs: Set(store.machines.filter {
-                $0.hasLoadedSessions && $0.status == .connected
-            }.map(\.id)),
+            loadedMachineIDs: settledMachineIDs,
             sessionKeys: Set(allSessions.map(\.key))
         )
-        guard pruned != draftBox.drafts else { return }
-        draftBox.drafts = pruned
-        flushDrafts()
+        for (key, _) in draftBox.drafts.all where pruned.draft(for: key).isEmpty {
+            store.drafts[MachineSessionKey(machineID: key.machineID, sessionID: key.sessionID)].text = ""
+        }
     }
 
     /// Reopens the columns the way this window left them, then checks they still make sense.
@@ -1404,7 +1411,7 @@ struct MacLiveRootView: View {
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            RemiTranscriptEntry(outgoing: $0)
+            RemiTranscriptEntry(outgoing: $0, canPutBack: store.canPutBack($0))
         }
     }
 

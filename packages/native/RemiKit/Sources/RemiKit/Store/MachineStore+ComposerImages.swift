@@ -27,6 +27,8 @@ struct RelayImageAdmission: Sendable, Equatable {
 struct ClaimedComposerImage {
     fileprivate let runtime: SessionImageAttachmentRuntime
     fileprivate let recordID: UUID
+    /// The chip as it was before the send.
+    fileprivate let staged: ImageAttachmentState
     let artifactID: String
 }
 
@@ -93,7 +95,7 @@ extension MachineStore {
     func claimComposerImage(for key: MachineSessionKey) async -> ComposerImageClaim {
         switch ComposerImage(imageAttachments[key] ?? .idle) {
         case .none: return .none
-        case .uploading: return .refused(.imageNotReady)
+        case .uploading, .sending: return .refused(.imageNotReady)
         case .expired: return .refused(.imageExpired)
         case .failed: return .refused(.imageFailed)
         case .ready: break
@@ -112,43 +114,100 @@ extension MachineStore {
         }
         runtime.sendClaimed = true
         imageAttachments[key] = state.with(phase: .sendSubmitting(expiry: expiry))
-        return .claimed(ClaimedComposerImage(runtime: runtime, recordID: recordID, artifactID: artifact))
+        return .claimed(ClaimedComposerImage(runtime: runtime, recordID: recordID, staged: state, artifactID: artifact))
     }
 
-    /// Runs once for every outcome of the message, and so twice when it was queued first.
-    func settleComposerImage(_ image: ClaimedComposerImage?, _ settlement: UnifiedComposerController.Settlement) {
-        guard let image else { return }
+    /// The message was taken, or nobody can say. This runs twice when it was queued first.
+    func settleSentComposerImage(_ image: ClaimedComposerImage, _ settlement: UnifiedComposerController.Settlement) {
         let key = image.runtime.key
         let journal = try? imageStorageHandle?.activeOwner().journal
         switch settlement {
         case .result(.accepted(.queued, _)):
-            guard imageAttachmentRuntimes[key] === image.runtime, let state = imageAttachments[key],
-                  let expiry = state.expiresAt else { return }
-            imageAttachments[key] = state.with(phase: .sendRequested(expiry: expiry))
+            guard imageAttachmentRuntimes[key] === image.runtime, let expiry = image.staged.expiresAt else { return }
+            imageAttachments[key] = image.staged.with(phase: .sendRequested(expiry: expiry))
         case .result(.accepted):
             try? journal?.confirmInsertion(image.recordID)
             finishComposerImage(image)
-        case .result(.refused(let code)):
-            // Refused means unwritten, and then the host has given the image back.
-            do {
-                try journal?.recordInsertionRefusal(image.recordID)
-                guard code != .attachmentUnavailable, imageAttachmentRuntimes[key] === image.runtime, journal != nil,
-                      let state = imageAttachments[key], let expiry = state.expiresAt, holds(image.runtime.admission)
-                else { throw ImageRecoveryLedger.Failure.invalidTransition }
-                try journal?.reofferStaged(image.recordID)
-                image.runtime.sendClaimed = false
-                imageAttachments[key] = state.with(phase: .staged(expiry: expiry))
-            } catch {
-                image.runtime.sendClaimed = false
-                guard imageAttachmentRuntimes[key] === image.runtime, let state = imageAttachments[key] else { return }
-                imageAttachments[key] = state.with(phase: .staged(expiry: state.expiresAt ?? ""))
-                retireImageAttachments(where: { $0 == key })
-            }
         case .result(.uncertain), .lostWhileQueued:
             try? journal?.markInsertionUncertain(image.recordID)
             imageStorageHandle?.acknowledgedUncertainInsertionIDs.insert(image.recordID)
             finishComposerImage(image)
+        case .result(.refused): break
         }
+    }
+
+    /// Refused means unwritten, and then the host has given the image back. True when the image can go
+    /// out again, on the connection that holds it.
+    private func recoverComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal) -> Bool {
+        image.runtime.sendClaimed = false
+        guard let journal = try? imageStorageHandle?.activeOwner().journal,
+              (try? journal.recordInsertionRefusal(image.recordID)) != nil,
+              code != .attachmentUnavailable, imageAttachmentRuntimes[image.runtime.key] === image.runtime,
+              holds(image.runtime.admission),
+              let expiry = image.staged.expiresAt.flatMap(WireTimestamp.date(from:)), expiry > Date()
+        else { return false }
+        return (try? journal.reofferStaged(image.recordID)) != nil
+    }
+
+    /// Back onto the draft that it was sent from, or an expired chip in its place.
+    func returnComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal) {
+        if recoverComposerImage(image, code) { offerComposerImage(image.staged, of: image.runtime) } else {
+            dropComposerImage(image)
+            showExpiredComposerImage(for: image.runtime.key)
+        }
+    }
+
+    /// The draft is a newer one. The image leaves it and waits with its message, on the row. Without a
+    /// row nothing keeps it.
+    func setAsideComposerImage(_ image: ClaimedComposerImage, _ code: ComposerRefusal, for messageID: String?) {
+        guard recoverComposerImage(image, code), let messageID else { return dropComposerImage(image) }
+        imageAttachments[image.runtime.key] = .idle
+        image.runtime.setAside = (messageID, image.staged)
+        if let expiry = image.staged.expiresAt {
+            scheduleExpiryTimer(for: image.runtime.key, runtime: image.runtime, expiresAt: expiry)
+        }
+    }
+
+    /// Onto the draft again, or an expired chip once the connection that staged it is gone.
+    func putBackSetAsideComposerImage(of messageID: String, for key: MachineSessionKey) {
+        drafts[key].touch()
+        guard let runtime = imageAttachmentRuntimes[key], let kept = runtime.setAside, kept.messageID == messageID,
+              holds(runtime.admission) else { return showExpiredComposerImage(for: key) }
+        offerComposerImage(kept.state, of: runtime)
+    }
+
+    /// The row that kept it is gone.
+    func dropSetAsideComposerImage(of messageID: String) {
+        guard imageAttachmentRuntimes.values.contains(where: { $0.setAside?.messageID == messageID }) else { return }
+        Task { await releaseSetAsideComposerImages { $0 == messageID } }
+    }
+
+    /// The app holds one staged image at a time, so a new selection anywhere takes the place of one that
+    /// waits on a row. That row then puts back an expired chip.
+    func releaseSetAsideComposerImages(where gone: (String) -> Bool = { _ in true }) async {
+        for (key, runtime) in imageAttachmentRuntimes {
+            guard let messageID = runtime.setAside?.messageID, gone(messageID),
+                  imageAttachmentRuntimes[key] === runtime else { continue }
+            await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
+        }
+    }
+
+    private func offerComposerImage(_ staged: ImageAttachmentState, of runtime: SessionImageAttachmentRuntime) {
+        runtime.setAside = nil
+        imageAttachments[runtime.key] = staged
+        if let expiry = staged.expiresAt { scheduleExpiryTimer(for: runtime.key, runtime: runtime, expiresAt: expiry) }
+    }
+
+    private func showExpiredComposerImage(for key: MachineSessionKey) {
+        imageAttachments[key] = ImageAttachmentState(phase: .expired(message: ComposerCopy.imageExpired))
+    }
+
+    /// Retires what is left of an image that cannot go out again. The draft shows nothing of it.
+    private func dropComposerImage(_ image: ClaimedComposerImage) {
+        let key = image.runtime.key
+        guard imageAttachmentRuntimes[key] === image.runtime else { return }
+        imageAttachments[key] = .idle
+        retireImageAttachments(where: { $0 == key })
     }
 
     /// The image went along with its message, whose row now says what is known. The chip goes once the

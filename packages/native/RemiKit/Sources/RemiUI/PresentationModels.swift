@@ -346,6 +346,9 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
     case composerPending
     case composerAccepted(ComposerDelivery)
     case composerRefused(ComposerRefusal)
+    /// Refused after the draft had changed, so this row keeps the message. `canPutBack` while the
+    /// message box is empty.
+    case composerUnsent(ComposerRefusal, canPutBack: Bool)
     case composerUncertain(ComposerUncertainty)
     case composerLostWhileQueued
 
@@ -353,7 +356,8 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         [.sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain, .codexPending,
          .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown),
          .composerPending, .composerAccepted(.started), .composerAccepted(.steered), .composerAccepted(.ptySubmitted),
-         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUncertain(.partialInput),
+         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUnsent(.busy, canPutBack: true),
+         .composerUnsent(.busy, canPutBack: false), .composerUncertain(.partialInput),
          .composerLostWhileQueued]
     }
 
@@ -395,8 +399,18 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         }
     }
 
-    public init(message: OutgoingMessage) {
+    public init(message: OutgoingMessage, canPutBack: Bool = false) {
+        if message.unsent != nil, case .composer(.refused(let code)) = message.delivery {
+            self = .composerUnsent(code, canPutBack: canPutBack)
+            return
+        }
         self.init(delivery: message.delivery, awaitsAcceptance: message.awaitsAcceptance)
+    }
+
+    /// What the person can do with a message that this row keeps. Nil when it keeps none.
+    var canPutBack: Bool? {
+        if case .composerUnsent(_, let canPutBack) = self { return canPutBack }
+        return nil
     }
 
     public var title: String {
@@ -416,7 +430,7 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .composerAccepted(.steered): "Added to the running turn"
         case .composerAccepted(.ptySubmitted): "Typed into the terminal"
         case .composerAccepted(.queued): "Queued"
-        case .composerRefused: "Message not delivered"
+        case .composerRefused, .composerUnsent: "Message not delivered"
         case .composerUncertain, .composerLostWhileQueued: "Delivery uncertain"
         }
     }
@@ -444,7 +458,7 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .composerAccepted(.steered): "The agent takes this message into the turn that is running."
         case .composerAccepted(.ptySubmitted): "The text and its Enter were typed. The agent has not confirmed them yet."
         case .composerAccepted(.queued): ComposerCopy.queued
-        case .composerRefused(let code): ComposerCopy.sentence(code)
+        case .composerRefused(let code), .composerUnsent(let code, _): ComposerCopy.sentence(code)
         case .composerUncertain(let code): ComposerCopy.sentence(code)
         case .composerLostWhileQueued: ComposerCopy.lostWhileQueued
         }
@@ -454,14 +468,16 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
 extension RemiTranscriptEntry {
     /// A message you sent, as the conversation draws it. One that the agent confirmed is an ordinary
     /// sent bubble (#1818, ADR 0053); every other state is pending, with what is known about it.
-    public init(outgoing message: OutgoingMessage) {
+    /// `canPutBack` is `MachineStore.canPutBack`: a row may offer its refused message back.
+    public init(outgoing message: OutgoingMessage, canPutBack: Bool = false) {
         let confirmed = switch message.delivery {
         case .accepted, .composer(.accepted(.started, _)), .composer(.accepted(.steered, _)): true
         default: false
         }
         self = confirmed
             ? .user(id: message.presentationID, text: message.content)
-            : .pending(id: message.presentationID, text: message.content, state: RemiOutgoingState(message: message))
+            : .pending(id: message.presentationID, text: message.content,
+                       state: RemiOutgoingState(message: message, canPutBack: canPutBack))
     }
 }
 

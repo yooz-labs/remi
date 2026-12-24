@@ -55,6 +55,7 @@ struct RemiComposerImageChip: View {
         case .uploading(let sent, let total?): "Uploading image (\(sent * 100 / max(total, 1))%)"
         case .uploading: "Preparing image"
         case .ready: "Image attached"
+        case .sending: "Sending image"
         case .expired: ComposerCopy.imageExpired
         case .failed(let message): message
         }
@@ -65,7 +66,7 @@ struct RemiComposerImageChip: View {
             HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
                 icon
                 Text(text).fixedSize(horizontal: false, vertical: true)
-                if let onRemove {
+                if let onRemove, image != .sending {
                     Button("Remove image", systemImage: "xmark", action: onRemove)
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
@@ -88,7 +89,7 @@ struct RemiComposerImageChip: View {
 
     @ViewBuilder private var icon: some View {
         switch image {
-        case .uploading: ProgressView().controlSize(.mini).accessibilityHidden(true)
+        case .uploading, .sending: ProgressView().controlSize(.mini).accessibilityHidden(true)
         case .expired, .failed:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(RemiTheme.Color.attention)

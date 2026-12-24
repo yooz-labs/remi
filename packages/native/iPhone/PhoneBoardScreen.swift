@@ -49,6 +49,10 @@ struct PhoneBoardScreen: View {
     var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the card's session.
     var onReconnectComposer: ((RemiSessionSummary) -> Void)? = nil
+    /// The session's own draft, shared with its conversation screen.
+    var draft: ((RemiSessionSummary) -> SessionDraft)? = nil
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    var onPutBackOutgoing: ((String) -> Void)? = nil
     /// Take over or hand back a delegated worker's card (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -60,7 +64,8 @@ struct PhoneBoardScreen: View {
     @State private var cardResizeDrags: [String: CardResizeDrag] = [:]
     @State private var boardLoaded = false
     @State private var interactions: [String: Date] = [:]
-    @State private var drafts: [String: String] = [:]
+    /// Only where no session store gives them, as in a preview.
+    @State private var ownDrafts = SessionDrafts()
     /// Per-card send feedback, kept outside the replaceable one-column and multi-column tile trees.
     @State private var tileSendStates: [String: RemiBoardTileSendState] = [:]
     @State private var shownOrder: [String] = []
@@ -154,7 +159,7 @@ struct PhoneBoardScreen: View {
     }
 
     /// Forgets pins, sizes and spans of sessions a settled machine no longer lists, plus stale resize
-    /// drags, drafts, send states, and interactions. Finished sessions still count as live so their pins remain.
+    /// drags, send states, and interactions. Finished sessions still count as live so their pins remain.
     /// Saves only when persisted Board state was removed.
     private func pruneBoard() {
         let live = Set(sessions.map(RemiBoardOrder.key(for:)))
@@ -165,7 +170,6 @@ struct PhoneBoardScreen: View {
         if board.prune(live: live, connectedMachines: settled) { saveBoard() }
         cardResizeDrags = cardResizeDrags.filter { live.contains($0.key) }
         tileSendStates = RemiBoardOrder.keeping(tileSendStates, live: live, settledMachines: settled)
-        drafts = RemiBoardOrder.keeping(drafts, live: live, settledMachines: settled)
         interactions = RemiBoardOrder.keeping(interactions, live: live, settledMachines: settled)
     }
 
@@ -338,10 +342,15 @@ struct PhoneBoardScreen: View {
         Set(filtered.filter { $0.hasComposer && displayedSize(for: $0).showsComposer }.map(RemiBoardOrder.key(for:)))
     }
 
+    private func sessionDraft(_ session: RemiSessionSummary) -> SessionDraft {
+        draft?(session) ?? ownDrafts[MachineSessionKey(machineID: session.machineID, sessionID: session.id)]
+    }
+
     private func arranged(now: Date) -> [RemiSessionSummary] {
         let keys = composerKeys
+        let drafted = Set(filtered.filter { !sessionDraft($0).isEmpty }.map(RemiBoardOrder.key(for:)))
         let writing = RemiBoardOrder.isWriting(
-            hasFocus: focus.map { keys.contains($0) } ?? false, drafts: drafts, composerKeys: keys
+            hasFocus: focus.map { keys.contains($0) } ?? false, drafted: drafted, composerKeys: keys
         )
         let held = writing ? RemiBoardOrder.held(from: shownOrder) : [:]
         return RemiBoardOrder.arrange(filtered, state: board, interactions: interactions, held: held, now: now)
@@ -363,7 +372,7 @@ struct PhoneBoardScreen: View {
             size: size,
             isPinned: board.isPinned(key),
             entries: entries,
-            draft: Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 }),
+            draft: sessionDraft(session),
             focus: $focus,
             onOpen: { onOpen(session) },
             onSend: { text in
@@ -404,7 +413,8 @@ struct PhoneBoardScreen: View {
                 cornerResize: cornerResize(for: session, key: key, presentation: presentation),
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
                 onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
-                onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } }
+                onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } },
+                onPutBackOutgoing: onPutBackOutgoing
             ),
             sendState: sendStateBinding(for: key)
         )

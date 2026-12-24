@@ -41,12 +41,6 @@ public enum RemiBoardTileStateRules {
             && (structuredChat ? !draft.isEmpty : !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    /// The tile's text once a send has ended. Only a taken message leaves it, and text typed in the
-    /// meantime is not the sent one.
-    static func draft(_ current: String, afterSending sent: String, taken: Bool) -> String {
-        taken && current.utf8.elementsEqual(sent.utf8) ? "" : current
-    }
-
     /// Chooses screen-owned state when supplied, preserving a tile's local state otherwise.
     /// - Parameters:
     ///   - external: Optional state owned by a containing screen.

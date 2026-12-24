@@ -336,6 +336,7 @@ extension MachineStore {
     public func dismissOutgoing(groupID: OutgoingGroupID, messageID: String) {
         outgoingByGroup[groupID]?.dismiss(id: messageID)
         retireOutgoingGroupIfEmpty(groupID)
+        dropSetAsideComposerImage(of: messageID)
     }
 
     /// How far a transcript entry's own clock may precede the app's when it is matched to a message

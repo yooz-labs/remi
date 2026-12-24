@@ -218,6 +218,10 @@ extension MachineStore {
     /// One explicit send. It returns with the first result, so a refused message never leaves the draft.
     func sendComposer(_ content: String, key: MachineSessionKey) async -> Bool {
         composerNotices[key] = nil
+        let draft = drafts[key]
+        // What the draft is compared with when the answer comes. A draft that is not the sent text is
+        // already a newer one.
+        let submitted = draft.text.utf8.elementsEqual(content.utf8) ? draft.revision : nil
         let image: ClaimedComposerImage?
         switch await claimComposerImage(for: key) {
         case .none: image = nil
@@ -228,14 +232,13 @@ extension MachineStore {
         }
         return await withCheckedContinuation { continuation in
             var first: CheckedContinuation<Bool, Never>? = continuation
-            let notice = startComposerSend(content, image: image, key: key) { [weak self] settlement in
-                self?.settleComposerImage(image, settlement)
+            let notice = startComposerSend(content, submitted: submitted, image: image, key: key) { settlement in
                 let taken = if case .result(.refused) = settlement { false } else { true }
                 first?.resume(returning: taken)
                 first = nil
             }
             guard let notice else { return }
-            settleComposerImage(image, .result(.refused(.unavailable)))
+            if let image { returnComposerImage(image, .unavailable) }
             composerNotices[key] = notice
             first?.resume(returning: false)
             first = nil
@@ -245,7 +248,7 @@ extension MachineStore {
     /// Everything from the checks to the handoff happens in one step on the main actor. A returned
     /// notice means that nothing was started and `settled` never runs.
     private func startComposerSend(
-        _ content: String, image: ClaimedComposerImage?, key: MachineSessionKey,
+        _ content: String, submitted: UInt64?, image: ClaimedComposerImage?, key: MachineSessionKey,
         settled: @escaping @MainActor (UnifiedComposerController.Settlement) -> Void
     ) -> ComposerNotice? {
         guard let machine = machine(withIdentifier: key.machineID),
@@ -257,8 +260,11 @@ extension MachineStore {
         let scope = ensureOutgoingScope(for: machine)
         let group = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
         let origin = OutgoingOrigin(endpoint: endpoint, connection: route.connection, socket: socket)
+        let draft = drafts[key]
         var requestID = ""
-        var waited = false
+        /// The draft as this message left it: still holding the text, or emptied once it was taken.
+        var left = submitted
+        var taken = false
         return controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
                                  binding: binding, timeout: composerTimeout) { request in
             requestID = request.header.id
@@ -270,21 +276,55 @@ extension MachineStore {
             guard let self else { return }
             defer { settled(settlement) }
             self.outgoingByGroup[group]?.settleComposer(id: requestID, origin: origin, settlement: settlement)
-            switch settlement {
-            case .result(.refused(let code)) where !waited:
-                // The draft still holds the text, so no row repeats it.
-                self.dismissOutgoing(groupID: group, messageID: requestID)
-                self.composerNotices[key] = .refused(code)
-                // The list names the conversation of now, for the next explicit send.
-                if code == .bindingChanged { self.requestSessions(from: endpoint) }
-            case .result(.accepted) where !settlement.isQueued:
-                self.reconcileAcceptedOutgoing(for: key)
-                // The first message of a session may have given it its conversation.
-                if binding.harnessSessionID == nil { self.requestSessions(from: endpoint) }
-            default: break
+            guard case .result(.refused(let code)) = settlement else {
+                if !taken, let revision = left, draft.clear(ifUntouchedSince: revision) { left = draft.revision }
+                taken = true
+                if let image { self.settleSentComposerImage(image, settlement) }
+                if case .result(.accepted) = settlement, !settlement.isQueued {
+                    self.reconcileAcceptedOutgoing(for: key)
+                    // The first message of a session may have given it its conversation.
+                    if binding.harnessSessionID == nil { self.requestSessions(from: endpoint) }
+                }
+                return
             }
-            waited = settlement.isQueued
+            // Nothing was written. The message goes back as a whole, and only into the draft that it
+            // left. A draft that anyone touched since stays as it is, and the row keeps the message.
+            if draft.revision == left {
+                draft.text = content
+                if let image { self.returnComposerImage(image, code) }
+                self.dismissOutgoing(groupID: group, messageID: requestID)
+            } else {
+                let kept = self.outgoingByGroup[group]?.keepUnsent(
+                    id: requestID, origin: origin, UnsentMessage(text: content, hasImage: image != nil)) == true
+                if let image { self.setAsideComposerImage(image, code, for: kept ? requestID : nil) }
+            }
+            self.composerNotices[key] = .refused(code)
+            // The list names the conversation of now, for the next explicit send.
+            if code == .bindingChanged { self.requestSessions(from: endpoint) }
         }
+    }
+
+    // MARK: A refused message that could not go back by itself
+
+    /// Whether a person can put this refused message back: the message box of its session is there and
+    /// holds neither text nor an image.
+    public func canPutBack(_ message: OutgoingMessage) -> Bool {
+        guard message.unsent != nil, let group = message.groupID, let key = outgoingLabels[group]?.key,
+              machine(withIdentifier: key.machineID)?.sessions.contains(where: {
+                  $0.sessionId == key.sessionID && $0.source == "daemon"
+              }) == true else { return false }
+        return drafts[key].isEmpty && ComposerImage(imageAttachments[key] ?? .idle) == .none
+    }
+
+    /// The person's own step: the text and the image together, into an empty draft. Nothing is sent.
+    public func putBackOutgoing(presentationID: String) {
+        guard let (group, message) = outgoingByGroup.lazy.compactMap({ group, messages in
+            messages.items.first { $0.presentationID == presentationID }.map { (group, $0) }
+        }).first, canPutBack(message), let unsent = message.unsent, let key = outgoingLabels[group]?.key else { return }
+        drafts[key].text = unsent.text
+        if unsent.hasImage { putBackSetAsideComposerImage(of: message.id, for: key) }
+        composerNotices[key] = nil
+        dismissOutgoing(groupID: group, messageID: message.id)
     }
 }
 

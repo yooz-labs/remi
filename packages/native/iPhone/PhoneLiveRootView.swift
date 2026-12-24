@@ -38,7 +38,7 @@ struct PhoneLiveRootView: View {
     @State private var answerFeedbackTrigger = 0
     @State private var notificationRouter = PhoneNotificationRouter.shared
     @State private var shell = PhoneShellState()
-    /// Above the compact/regular switch, so a rebuilt session screen gets its draft,
+    /// Above the compact/regular switch, so a rebuilt session screen gets its
     /// pushed conversation and reading position back. A reference type: scroll position
     /// writes must not re-render this view.
     @State private var sessionViewStates = RemiSessionViewStateHolder()
@@ -478,6 +478,8 @@ struct PhoneLiveRootView: View {
             onDismissNotice: dismissNotice,
             onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
             onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
+            draft: draft(of:),
+            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             onSubagentControl: requestSubagentControl
         )
     }
@@ -920,7 +922,7 @@ struct PhoneLiveRootView: View {
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            RemiTranscriptEntry(outgoing: $0)
+            RemiTranscriptEntry(outgoing: $0, canPutBack: store.canPutBack($0))
         }
     }
 
@@ -1097,6 +1099,11 @@ struct PhoneLiveRootView: View {
         }
     }
 
+    /// One draft for the session's card and its screen (`MachineStore.drafts`).
+    private func draft(of session: RemiSessionSummary) -> SessionDraft {
+        store.drafts[store.sessionKey(machineID: session.machineID, sessionID: session.id)]
+    }
+
     private func sessionScreen(_ session: RemiSessionSummary, route: PhoneSessionRoute) -> some View {
         let focus = shell.focusQuestionID(for: route)
         let viewsKey = store.sessionKey(machineID: session.machineID, sessionID: session.id)
@@ -1128,6 +1135,8 @@ struct PhoneLiveRootView: View {
             onTerminate: { store.terminateSession(machineID: session.machineID, sessionId: session.id) },
             onClose: { shell.select(.board) },
             focusQuestionRequest: focus,
+            draft: draft(of: session),
+            onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
             restoredState: sessionViewStates.state(for: session.key),
             onViewStateChange: { state in sessionViewStates.update(session.key) { $0 = state } },
             panes: panes(for: session),

@@ -21,7 +21,10 @@ struct SessionScreen: View {
     let onTerminate: () -> Void
     let onClose: () -> Void
     let focusQuestionRequest: String?
-    /// Reports the draft, pushed conversation and reading position, so the shell can hand
+    /// Puts a refused message that its row keeps back into the empty message box, by its entry id.
+    let onPutBackOutgoing: (String) -> Void
+    private let sessionDraft: SessionDraft?
+    /// Reports the pushed conversation and reading position, so the shell can hand
     /// them back if it rebuilds this screen (a switch between compact and regular width).
     let onViewStateChange: (RemiSessionViewState) -> Void
     /// The terminal and files panes a machine offers (#1639); chat only by default.
@@ -37,7 +40,8 @@ struct SessionScreen: View {
     @State private var presentingPhotoPicker = false
     @State private var presentingFilePicker = false
     @State private var localImagePickerError: String?
-    @State private var draft: String
+    /// Only where no session store gives one, as in a preview.
+    @State private var ownDraft = SessionDraft()
     @State private var selectedViewID: String
     @State private var composerDismissRequest = 0
     @State private var focusState: PhoneQuestionFocusState
@@ -75,6 +79,8 @@ struct SessionScreen: View {
         onTerminate: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {},
         focusQuestionRequest: String? = nil,
+        draft: SessionDraft? = nil,
+        onPutBackOutgoing: @escaping (String) -> Void = { _ in },
         restoredState: RemiSessionViewState = RemiSessionViewState(),
         onViewStateChange: @escaping (RemiSessionViewState) -> Void = { _ in },
         panes: SessionPanes = .chatOnly,
@@ -96,7 +102,8 @@ struct SessionScreen: View {
         self.isLoadingTranscript = isLoadingTranscript
         // A conversation the route names (a notification) wins over the one left open.
         _selectedViewID = State(initialValue: initialConversationID ?? restoredState.selectedViewID)
-        _draft = State(initialValue: restoredState.draft)
+        sessionDraft = draft
+        self.onPutBackOutgoing = onPutBackOutgoing
         // A saved position inside a tool run that starts collapsed points at its group.
         let openViewID = initialConversationID ?? restoredState.selectedViewID
         _visibleEntryID = State(initialValue: RemiTranscriptGrouping.restoredRowID(
@@ -132,9 +139,10 @@ struct SessionScreen: View {
         }
     }
 
+    private var draft: SessionDraft { sessionDraft ?? ownDraft }
+
     private var viewState: RemiSessionViewState {
         RemiSessionViewState(
-            draft: draft,
             selectedViewID: selectedViewID,
             visibleEntryID: visibleEntryID,
             followsLatest: followsLatest
@@ -258,6 +266,7 @@ struct SessionScreen: View {
                                 RemiTranscriptEntryView(
                                     entry: entry,
                                     onDismissOutgoing: onDismissOutgoing,
+                                    onPutBackOutgoing: onPutBackOutgoing,
                                     isSearchMatch: matchingEntryIDs.contains(entry.id),
                                     isSelectedSearchMatch: reviewState.selectedEntryID == entry.id
                                 )
@@ -343,7 +352,7 @@ struct SessionScreen: View {
 
         }
         .remiSessionInteractionBar(
-            draft: $draft,
+            draft: draft,
             state: interactionState,
             terminalAvailable: panes.availability.terminal.isAvailable,
             composer: session.composer,

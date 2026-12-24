@@ -50,6 +50,22 @@ public struct RemiSessionDrafts: Equatable, Sendable {
         entries.first { $0.machineID == key.machineID && $0.sessionID == key.sessionID }?.text ?? ""
     }
 
+    /// These drafts brought up to what `texts` holds: the changed ones become the most recent, and one
+    /// that is not there any more goes.
+    public func mirroring(_ texts: [RemiSessionKey: String]) -> Self {
+        var copy = self
+        copy.entries.removeAll { texts[RemiSessionKey(machineID: $0.machineID, sessionID: $0.sessionID)] == nil }
+        for key in texts.keys.sorted(by: { ($0.machineID, $0.sessionID) < ($1.machineID, $1.sessionID) }) {
+            copy = copy.setting(texts[key] ?? "", for: key)
+        }
+        return copy
+    }
+
+    /// Every stored draft.
+    public var all: [(key: RemiSessionKey, text: String)] {
+        entries.map { (RemiSessionKey(machineID: $0.machineID, sessionID: $0.sessionID), $0.text) }
+    }
+
     /// These drafts with `text` stored for `key`. An empty `text` removes the draft; a changed
     /// one becomes the most recent. Unchanged text returns the drafts as they were.
     public func setting(_ text: String, for key: RemiSessionKey) -> Self {

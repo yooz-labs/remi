@@ -583,6 +583,8 @@ final class SessionImageAttachmentRuntime {
     var task: Task<Void, Never>?
     var expiryTask: Task<Void, Never>?
     var sendClaimed = false
+    /// The refused message whose row keeps this image, and its chip, while the draft is a newer one.
+    var setAside: (messageID: String, state: ImageAttachmentState)?
     var sendMessageID: String?
     var sendOrigin: OutgoingOrigin?
     var sendPermit: ImageEffectTicket?
@@ -828,6 +830,8 @@ extension MachineStore {
         // Claim the picker token once while keeping it registered through the cleanup await
         // so background/lock, disconnect, or rebind retires it before upload can begin.
         active.claimed = true
+        drafts[key].touch()
+        await releaseSetAsideComposerImages()
         await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
 
         // Require the exact same uncancelled token after cleanup, revalidate route and admission,
@@ -1230,8 +1234,9 @@ extension MachineStore {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let runtime = imageAttachmentRuntimes[key],
               let current = imageAttachments[key],
-              current.isInFlight
+              current.isInFlight, !runtime.sendClaimed || !runtime.goesWithMessage
         else { return }
+        drafts[key].touch()
 
         if case .preparing = current.phase {
             runtime.task?.cancel()
@@ -1295,6 +1300,7 @@ extension MachineStore {
         if current.requiresClearConfirmation && !confirmedPossibleReference {
             return
         }
+        drafts[key].touch()
         await cleanupSettledRuntime(for: key, confirmClearPossibleReference: confirmedPossibleReference)
         imageAttachments[key] = .idle
     }
@@ -1948,7 +1954,7 @@ extension MachineStore {
         !runtime.goesWithMessage || imageAttachmentRuntimes[runtime.key] === runtime
     }
 
-    private func scheduleExpiryTimer(
+    func scheduleExpiryTimer(
         for key: MachineSessionKey,
         runtime: SessionImageAttachmentRuntime,
         expiresAt: String
