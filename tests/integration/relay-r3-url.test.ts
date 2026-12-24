@@ -13,6 +13,7 @@ import { join, resolve } from 'node:path';
 import { relayV2 } from '@remi/shared';
 import { DEFAULT_CONFIG } from '../../packages/daemon/src/config/config.ts';
 import { relaySecurePushAudience } from '../../packages/daemon/src/remote/relay-url.ts';
+import { NO_AGENT_STATE } from '../../packages/daemon/tests/helpers/no-agent-state.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 import { Socket } from '../../packages/signaling/tests/e2e/endpoints.ts';
 import { startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
@@ -102,6 +103,7 @@ test.each(['/connect', '/connect/'])(
       {
         cwd: dir,
         env: {
+          ...NO_AGENT_STATE,
           HOME: dir,
           REMI_HOME: join(dir, 'state'),
           PATH: `${join(dir, 'bin')}:/usr/bin:/bin`,

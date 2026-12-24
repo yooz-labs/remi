@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CAPABILITY_HEADER } from '../../packages/daemon/src/auth/capability-token.ts';
 import { ORDERLY_CLOSE_GRACE_MS } from '../../packages/daemon/src/remote/hub-relay.ts';
+import { NO_AGENT_STATE } from '../../packages/daemon/tests/helpers/no-agent-state.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
 import { type TestWorker, startWorker } from '../../packages/signaling/tests/e2e/harness.ts';
 import { MESSAGE_WAIT_MS, admitWithWait } from './relay-r3-fixture.ts';
@@ -45,6 +46,7 @@ function spawn(dir: string, args: string[]) {
   const proc = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: dir,
     env: {
+      ...NO_AGENT_STATE,
       HOME: dir,
       REMI_HOME: join(dir, 'state'),
       PATH: `${join(dir, 'bin')}:/usr/bin:/bin`,

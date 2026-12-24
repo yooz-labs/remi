@@ -16,6 +16,7 @@ import {
 import type { ProtocolMessage, UnlockedIdentity } from '@remi/shared';
 import { CAPABILITY_HEADER, readCapabilityToken } from '../src/auth/capability-token.ts';
 import { IdentityStore } from '../src/auth/identity-store.ts';
+import { NO_AGENT_STATE } from './helpers/no-agent-state.ts';
 import { reserveRange } from './session/port-test-helpers.ts';
 
 const CLI = path.resolve(import.meta.dir, '../src/cli.ts');
@@ -41,6 +42,7 @@ function directory() {
 }
 function env(dir: string) {
   return {
+    ...NO_AGENT_STATE,
     HOME: dir,
     REMI_HOME: path.join(dir, '.remi'),
     PATH: `${path.join(dir, 'bin')}:/usr/bin:/bin`,

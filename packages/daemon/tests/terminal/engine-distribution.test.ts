@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { Terminal } from '@xterm/headless';
 import { headlessPackageRoot } from '../../../../scripts/terminal-engine/source';
 import { BoundedScreen } from '../../src/terminal/screen';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 test('installed and published engines preserve actual colored buffer behavior', async () => {
   const module = await import(
@@ -117,6 +118,7 @@ test('the installed derived engine reproduces from pinned source and patch', asy
     {
       cwd: root,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: join(home, 'state'),
         TMPDIR: home,

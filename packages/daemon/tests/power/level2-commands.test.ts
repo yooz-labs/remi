@@ -34,6 +34,7 @@ import {
   watchdogScriptPath,
 } from '../../src/power/level2-commands.ts';
 import { buildWatchdogScript, defaultRevertArgv } from '../../src/power/watchdog-script.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
 const SRC = join(import.meta.dir, '..', '..', 'src');
 
@@ -441,13 +442,13 @@ describe('the printed setup', () => {
     expect(staged).toBe('"${D:?}/boot.plist"');
     const empty = spawnSync('/bin/sh', ['-c', `D=; printf '%s' ${staged}`], {
       encoding: 'utf8',
-      env: {},
+      env: childEnv(),
     });
     expect(empty.status).not.toBe(0);
     expect(empty.stdout).toBe('');
     const set = spawnSync('/bin/sh', ['-c', `D=/private/tmp/stage; printf '%s' ${staged}`], {
       encoding: 'utf8',
-      env: {},
+      env: childEnv(),
     });
     expect({ status: set.status, stdout: set.stdout }).toEqual({
       status: 0,

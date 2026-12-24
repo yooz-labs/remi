@@ -19,6 +19,7 @@ import {
 } from '../../src/terminal/capture-host.ts';
 import { TerminalReservationError, TerminalReservations } from '../../src/terminal/reservations.ts';
 import { type TerminalSendOutcome, TerminalSendSlot } from '../../src/terminal/send-slot.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 
 export const OWNERSHIP_GROUPS = [
   'context view quotas across independent owners',
@@ -308,7 +309,13 @@ export async function runTerminalOwnershipOwner(
       stdout: 'pipe',
       stderr: 'pipe',
       cwd: home,
-      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', LANG: 'en_US.UTF-8', TMPDIR: tmpdir() },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: home,
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        LANG: 'en_US.UTF-8',
+        TMPDIR: tmpdir(),
+      },
     });
     const remoteErrors = new Response(remote.stderr).text();
     const remoteOutput = new Response(remote.stdout).text();
@@ -421,6 +428,8 @@ export async function runTerminalOwnershipOwner(
         stderr: 'pipe',
         cwd: home,
         env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),
@@ -773,6 +782,8 @@ export async function runTerminalOwnershipProof(command: readonly string[]) {
         stderr: 'pipe',
         cwd: home,
         env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),

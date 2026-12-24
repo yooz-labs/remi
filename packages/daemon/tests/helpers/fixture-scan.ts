@@ -17,11 +17,12 @@
  * - everything else must be a plain token, never a sentence, a path or a URL.
  * Then every string and key meets a list of patterns that must not appear anywhere.
  *
- * It holds no real personal string. The current user, home directory and host name are read from
- * the running process, so committed source never names them.
+ * It holds no real personal string. The current user, the account's home directory and the host name are read
+ * from the machine, so committed source never names them.
  */
-import { homedir, hostname, userInfo } from 'node:os';
+import { hostname, userInfo } from 'node:os';
 import { basename } from 'node:path';
+import { readAccountHome } from './test-process.ts';
 
 export interface LeakFinding {
   rule: string;
@@ -240,7 +241,8 @@ function readIdentity(): ScanIdentity {
   };
   return {
     username: read(() => userInfo().username),
-    homeName: read(() => basename(homedir())),
+    // The test process has a throwaway home (#1998); the name to look for is the account's.
+    homeName: read(() => basename(readAccountHome())),
     host: read(() => hostname().split('.')[0]),
   };
 }

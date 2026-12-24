@@ -18,6 +18,7 @@ import {
   pinnedLaunch,
   ptySessionLaunch,
 } from '../src/session/session-registry.ts';
+import { childEnv } from './helpers/child-env.ts';
 import { headlessLaunch } from './helpers/headless-launch.ts';
 
 function createMockPTY(): PTYSession {
@@ -1185,7 +1186,7 @@ describe('SessionRegistry runtime and terminal (A3a)', () => {
   const ptys: PTYSession[] = [];
 
   function catPTY(command = '/bin/cat'): PTYSession {
-    const pty = new PTYSession({ command, args: [], env: { PATH: '/usr/bin:/bin' } }, {});
+    const pty = new PTYSession({ command, args: [], env: childEnv() }, {});
     ptys.push(pty);
     return pty;
   }

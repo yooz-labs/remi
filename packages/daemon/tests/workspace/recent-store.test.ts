@@ -8,6 +8,7 @@ import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts'
 import { withInterprocessFileLockAsync } from '../../src/storage/interprocess-file-lock.ts';
 import { RecentRepositoryStore } from '../../src/workspace/recent-store.ts';
 import { recentRepositories } from '../../src/workspace/recent.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 function git(cwd: string, ...args: string[]): void {
   const result = spawnSync('git', ['-c', 'user.email=t@e.com', '-c', 'user.name=T', ...args], {
@@ -158,7 +159,7 @@ describe('RecentRepositoryStore (#1284)', () => {
     const code = `import { RecentRepositoryStore } from ${JSON.stringify(module)}; await new RecentRepositoryStore(process.argv[1]).remember(process.argv[2], process.argv[2]);`;
     const children = repos.map((repository) =>
       Bun.spawn([process.execPath, '--eval', code, file, repository], {
-        env: { PATH: process.env['PATH'] ?? '', HOME: root },
+        env: { ...NO_AGENT_STATE, PATH: process.env['PATH'] ?? '', HOME: root },
         stdout: 'pipe',
         stderr: 'pipe',
       }),
