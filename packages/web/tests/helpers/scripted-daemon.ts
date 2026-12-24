@@ -8,6 +8,7 @@ import {
   type ComposerSubmitOutcome,
   type HelloAckMessage,
   type HarnessId,
+  type ProtocolMessage,
   type UUID,
   type UnlockedIdentity,
   createHelloAck,
@@ -151,6 +152,10 @@ export async function startScriptedDaemon(options: ScriptedDaemonOptions) {
     push(ack: Partial<HelloAckMessage>) {
       last = ack;
       for (const id of connections) adapter.sendRaw(id, ackOf(ack));
+    },
+    /** Any other message to whoever is connected. */
+    send(message: ProtocolMessage) {
+      for (const id of connections) adapter.sendRaw(id, message);
     },
     async stop() {
       if (options.behindHub) live.unregister(sessionId);

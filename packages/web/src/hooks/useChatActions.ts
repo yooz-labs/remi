@@ -169,7 +169,7 @@ export function useChatActions({
   >;
   protocol: Pick<
     ReturnType<typeof useProtocolRefs>,
-    'connectionModeRef' | 'loadedTranscriptsRef' | 'connectionsRef'
+    'connectionModeRef' | 'loadedTranscriptsRef' | 'connectionsRef' | 'resyncSurvivorsRef'
   >;
   chat: Pick<
     ReturnType<typeof useChatState>,
@@ -209,7 +209,7 @@ export function useChatActions({
     sessionsRef,
     setMessages,
   } = session;
-  const { connectionModeRef, loadedTranscriptsRef, connectionsRef } = protocol;
+  const { connectionModeRef, loadedTranscriptsRef, connectionsRef, resyncSurvivorsRef } = protocol;
   const {
     lastAnsweredIdRef,
     setSendRefusal,
@@ -504,8 +504,15 @@ export function useChatActions({
       const reply = replyContextsRef.current.get(sessionId);
       const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
       const id = generateId();
-      const patch = (more: Partial<UIMessage>) =>
-        setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...more } : m)));
+      /** Change or drop the row, also while it is put aside for another conversation to load (#687). */
+      const settle = (change: (row: UIMessage) => readonly UIMessage[]) => {
+        const apply = (rows: readonly UIMessage[]) =>
+          rows.flatMap((m) => (m.id === id ? change(m) : [m]));
+        setMessages(apply);
+        const aside = resyncSurvivorsRef.current.get(sessionId);
+        if (aside) resyncSurvivorsRef.current.set(sessionId, apply(aside));
+      };
+      const patch = (more: Partial<UIMessage>) => settle((row) => [{ ...row, ...more }]);
       const key = draftKeyOf(sessionId);
       let revision = -1;
       const report: Parameters<typeof submitComposer>[4] = (outcome: ComposerOutcome, images) => {
@@ -533,7 +540,7 @@ export function useChatActions({
           imagesGone: outcome.code === 'attachment_unavailable',
         };
         if (draftRevision(key) === revision && putBack(sessionId, unsent)) {
-          setMessages((prev) => prev.filter((m) => m.id !== id));
+          settle(() => []);
           setSendRefusal({
             sessionId,
             message: label,

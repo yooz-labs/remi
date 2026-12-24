@@ -19,7 +19,7 @@ import {
   createIdentity,
   relayV2,
 } from '@remi/shared';
-import { createUserInput } from '@remi/shared/protocol.ts';
+import { createSessionRotated, createUserInput } from '@remi/shared/protocol.ts';
 import { DAEMON_CAPABILITIES } from '../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../daemon/src/remote/hub-relay.ts';
 import { JPEG, PNG, newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
@@ -732,13 +732,14 @@ describe('a late refusal of a message with a reply and an image', () => {
     return { fixture, app, child, refuse };
   };
   const quoted = (content: string) => ({ id: crypto.randomUUID(), content }) as unknown as UIMessage;
-  const draftOf = (app: AppClient) => ({
+  type Draft = { text: string; reply: string | null; images: string[] };
+  const draftOf = (app: AppClient): Draft => ({
     text: app.draft,
     reply: app.now().chat.sessionReplyContext?.content ?? null,
     images: app.images.map(({ filename, phase }) => `${filename} ${phase}`),
   });
-  const EMPTY = { text: '', reply: null, images: [] as string[] };
-  const OLDER = { text: 'older', reply: 'the older quote', images: ['older.png staged'] };
+  const EMPTY: Draft = { text: '', reply: null, images: [] };
+  const OLDER: Draft = { text: 'older', reply: 'the older quote', images: ['older.png staged'] };
   const putBack = (app: AppClient) => {
     const [row] = app.rows;
     if (!row) throw new Error('No row');
@@ -768,7 +769,7 @@ describe('a late refusal of a message with a reply and an image', () => {
   );
 
   const TOUCHES: ReadonlyArray<
-    readonly [string, (app: AppClient) => unknown, Partial<typeof EMPTY>]
+    readonly [string, (app: AppClient) => unknown, Partial<Draft>]
   > = [
     ['a typed line break', (app) => app.type('\n'), { text: '\n' }],
     [
@@ -850,6 +851,45 @@ describe('a late refusal of a message with a reply and an image', () => {
     },
     TIMEOUT,
   );
+});
+
+describe('a refusal while the session changes its conversation', () => {
+  // The rows of the session are off the list then, until the new transcript had time to load.
+  for (const newer of ['', 'newer'])
+    test(
+      newer ? 'is on the row when the row is back' : 'leaves no row behind that still sends',
+      async () => {
+        const device = await newDevice();
+        const daemon = await scripted({
+          harness: 'claude',
+          ack: COMPOSER,
+          device,
+          answer: () => null,
+        });
+        const app = await client(device);
+        app.direct(daemon.port);
+        await app.open(daemon.sessionId);
+        await app.ready();
+        app.send('older');
+        await app.until(() => daemon.received.length > 0, 'the message');
+        if (newer) app.type(newer);
+        daemon.send(createSessionRotated(daemon.sessionId, crypto.randomUUID() as UUID, undefined));
+        await app.until(() => app.rows.length === 0, 'the rows to be put aside');
+        daemon.reply({ outcome: 'refused', code: 'binding_changed' });
+        await app.until(() => app.readiness?.status === 'ready', 'the refusal');
+        // Twice the pause after which the rows come back without a transcript.
+        await Bun.sleep(3000);
+        expect(app.draft).toBe(newer || 'older');
+        expect(app.rows).toMatchObject(
+          newer
+            ? [{ content: 'older', state: 'failed', chatSubmission: { outcome: 'refused' } }]
+            : [],
+        );
+        expect(app.rows).toHaveLength(newer ? 1 : 0);
+        expect(daemon.families()).toEqual(['composer_submit_request']);
+      },
+      TIMEOUT,
+    );
 });
 
 async function reconnected(app: AppClient): Promise<void> {
