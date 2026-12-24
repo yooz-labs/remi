@@ -345,7 +345,8 @@ test(
     app.now().state.setReplyContexts(
       new Map([[child.sessionId, { messageId: child.sessionId, content: 'quoted' }]]),
     );
-    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    // A tap comes after React's effects, one of which gives the reply to Send.
+    await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     await refusedAs(
       'two',
       'There is unsent text in the terminal. Send or clear it there first. Your message was not sent.',
@@ -973,7 +974,8 @@ describe('a late refusal of a message with a reply and an image', () => {
     await child.command('busy');
     await app.add('older.png', PNG);
     app.now().chat.handleReply(quoted('the older quote'));
-    await app.until(() => app.now().chat.sessionReplyContext !== null, 'the reply');
+    // A tap comes after React's effects, one of which gives the reply to Send.
+    await app.until(() => app.now().state.replyContextsRef.current.size > 0, 'the reply');
     expect(app.send('older')).toBe(true);
     await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
     expect(draftOf(app)).toEqual(EMPTY);
