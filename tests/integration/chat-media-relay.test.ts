@@ -645,6 +645,40 @@ describe('a permission that cannot be read for a moment', () => {
     );
 
   test(
+    'a chunk that waits in the hub meanwhile is sent afterwards',
+    async () => {
+      const { running, client, refusals } = await open();
+      const [frame] = await client.history();
+      const { transferId } = await client.acceptedMedia(frame?.items[0]?.ref ?? '');
+      const peer = peerOf(running);
+      for (const [seq, name] of ['authorized_keys.json', 'relay_devices.json'].entries()) {
+        await client.until(() => !peer.media.waiting, 'the lane to be empty');
+        // As if an answer were on its way to the session.
+        peer.pendingApplications += 1;
+        const reading = client.readMedia(transferId, seq);
+        await client.until(() => peer.media.waiting, 'the chunk to wait');
+        const file = join(running.state, name);
+        const kept = readFileSync(file);
+        const from = running.hubLog.length;
+        writeFileSync(file, '{');
+        peer.pendingApplications -= 1;
+        try {
+          await client.until(
+            () => running.hubLog.slice(from).includes(UNREADABLE),
+            'the hub to see it',
+            1500,
+          );
+        } finally {
+          writeFileSync(file, kept);
+        }
+        expect(await reading).toEqual(chunk());
+      }
+      expect(refusals()).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     'after two seconds of it the channel ends, and a new one goes on',
     async () => {
       const { running, device, child, client, refusals } = await open();
@@ -699,9 +733,14 @@ describe('a permission that cannot be read for a moment', () => {
   test(
     'a request neither overtakes a message that waits for its session nor waits behind it',
     async () => {
-      const { running, child, client } = await open();
+      const { running, channel, child, client } = await open();
       const [frame] = await client.history();
       const { ref } = frame?.items[0] as ChatMediaItem;
+      // The ping behind the last frame is the end of what the lane has.
+      await client.until(
+        () => JSON.parse(channel.texts.at(-1) ?? '{}').type === 'ping',
+        'the end of the load',
+      );
       const list = () => client.ask({ type: 'chat_media_list_request', before: ref });
       // A message that has no authority yet holds its place in the queue of its session.
       const tails = Reflect.get(peerOf(running).proxy, 'sendTails') as Map<string, Promise<void>>;
@@ -718,6 +757,8 @@ describe('a permission that cannot be read for a moment', () => {
       expect(await early).toEqual(refusal('busy'));
       expect(await client.result(request, 0)).toMatchObject({ outcome: 'accepted' });
       expect(await client.retry(list)).toMatchObject({ type: 'chat_media_items' });
+      await child.launched.took(request.content);
+      await child.command('idle');
 
       // A message that is on its way, with a result that takes long, holds nothing up.
       const result = Promise.withResolvers<void>();
@@ -725,7 +766,8 @@ describe('a permission that cannot be read for a moment', () => {
       const slow = client.request('slow');
       void client.send(slow);
       await client.until(() => child.requests.composer === composed + 2, 'the session to have it');
-      expect(await list()).toMatchObject({ type: 'chat_media_items' });
+      // A retry, because the second frame of the list before may still be here.
+      expect(await client.retry(list)).toMatchObject({ type: 'chat_media_items' });
       expect(client.results(slow)).toEqual([]);
       result.resolve();
       expect(await client.result(slow, 0)).toMatchObject({ outcome: 'accepted' });
