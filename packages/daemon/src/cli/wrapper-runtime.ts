@@ -447,6 +447,11 @@ export async function startWrapperRuntime(deps: StartWrapperRuntimeDeps) {
       dirPath: liveSessionsRegistry.dirPath,
       collect: collectLiveSessionsUpdate,
       broadcast: (message) => registry.broadcast(message),
+      hasClients: () => registry.totalConnections > 0,
+      // Reading the registry removes the files of dead siblings, also without a client.
+      onDirChange: () => {
+        liveSessionsRegistry.listLive();
+      },
       logError,
     });
   }

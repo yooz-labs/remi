@@ -59,6 +59,7 @@ async function fixture(registerBeforeArm = false) {
   const errors: string[] = [];
   let collects = 0;
   const close = startLiveSessionsWatcher({
+    hasClients: () => true,
     dirPath: dir,
     debounceMs: 200,
     collect: () => {
