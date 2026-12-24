@@ -1653,6 +1653,7 @@ for (const event of ['busy', 'reattach', 'close', 'retire'] as const) {
     else if (event === 'retire') {
       await pollUntil(() => responses.length > 0, 1000, 'deferred malformed refusal');
       expect(responses).toMatchObject([{ code: 'unavailable' }]);
-    } else expect(responses).toEqual([]);
+    } else if (event === 'close') expect(responses).toMatchObject([{ code: 'unavailable' }]);
+    else expect(responses).toEqual([]);
   }, 10_000);
 }

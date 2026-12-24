@@ -467,11 +467,13 @@ export class FileDownloadService {
         this.host.relayAuthority,
       );
     try {
-      const original = authority ?? this.actor(connection, request.sessionId, readEpoch(), true);
+      // Who asks now. The transfer may belong to a grant, an attachment or a program that has ended.
+      const asker = this.actor(connection, request.sessionId, readEpoch(), true);
+      const owns = !authority || sameActor(authority, asker);
       const reply = (epoch: string | null, code: FileDownloadRefusalCode, look = false) => {
-        // A deferred refusal carries the original attachment and grant, even without a record.
+        // The answer waited: it goes only to the attachment and the grant that asked.
         const current = this.actor(connection, request.sessionId, epoch, look);
-        if (sameActor(original, current)) send(code);
+        if (sameActor(asker, current)) send(owns ? code : 'unavailable');
       };
       if (code === 'grant_busy') {
         reply(readEpoch(), 'busy', true);

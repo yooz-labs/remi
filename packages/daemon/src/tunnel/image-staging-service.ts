@@ -859,14 +859,13 @@ export class ImageStagingService {
     deliver: Delivery,
     options: { lockBusy?: boolean; malformedTransfer?: Transfer | undefined } = {},
   ): Promise<void> {
-    if (this.closed) return;
-    if (!authority) {
+    // A caller that waits hears that the service ended.
+    if (!authority || this.closed) {
       deliver({ ...response, code: 'unavailable' });
       return;
     }
     const id = authority.connection.id;
     const stillAttached = () =>
-      !this.closed &&
       this.host.sessionRegistry.getAttachmentToken(id) === authority.attachment &&
       this.direct(id) === authority.connection;
     const busy = () => {

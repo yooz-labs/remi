@@ -992,7 +992,7 @@ test('malformed download work with a busy grant replies while the writer still o
   }
 }, 10_000);
 
-test('a malformed request for a known download retains the original grant after regrant', async () => {
+test('a malformed request for a download of an earlier grant hears unavailable', async () => {
   const f = await fixture();
   f.write('sample.bin', 'owned');
   const owner = await f.client();
@@ -1008,10 +1008,10 @@ test('a malformed request for a known download retains the original grant after 
   revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
   await f.base.trust.addAuthorizedKey(f.base.identity.publicKeyRaw, 'replacement grant');
   f.service.refuseMalformed(owner.id, correlation);
-  await Bun.sleep(50);
-  expect(owner.frames.some((frame) => 'requestId' in frame && frame.requestId === read.id)).toBe(
-    false,
-  );
+  const answers = () =>
+    owner.frames.filter((frame) => 'requestId' in frame && frame.requestId === read.id);
+  await until(() => answers().length > 0, 'the refusal');
+  expect(answers()).toMatchObject([{ type: 'file_fetch_refused', code: 'unavailable' }]);
 }, 10_000);
 
 test('session invalidation joins a terminal download refusal before releasing its roots', async () => {
