@@ -701,7 +701,18 @@ export async function createClaudeSession(
                 guardRefusal = { code: check.code, reason: check.reason };
                 return false;
               }
-              if (phase === 'text') enteredTextPhase = true;
+              if (phase === 'text') {
+                // The command would be sent as a message, behind what Remi left in the box.
+                if (ptySession.input.unsentKind !== null) {
+                  guardRefusal = {
+                    code: 'rejected',
+                    reason:
+                      'An unsent message or image is in the terminal. Send or clear it first.',
+                  };
+                  return false;
+                }
+                enteredTextPhase = true;
+              }
               return true;
             });
           } catch {

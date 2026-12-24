@@ -2,8 +2,13 @@
  * Says whether the agent's message box may hold text that nobody has sent yet.
  *
  * It reads the raw bytes a person types, at the local terminal or through an attached one, and
- * keeps no text: only that there is a draft, and how many characters were typed while the draft is
- * nothing but simple typing. When it is unsure it says `draft`, and no timeout ever clears one.
+ * keeps none of that text: only that there is a draft, and how many characters were typed while the
+ * draft is nothing but simple typing. When it is unsure it says `draft`, and no timeout ever clears
+ * one.
+ *
+ * Text that Remi itself wrote and did not send (`noteUnsent`) is kept, in memory only, because the
+ * agent's own report of that text is the one proof that it left the box. `state` can turn `clean`
+ * without that proof, by a Ctrl-C or by a command's end, so a Stop reads `mayHoldText`.
  *
  * A terminal also answers the agent's queries on the same input. Focus changes, cursor reports,
  * device attributes, mode reports, mouse events and operating system command (OSC) or device
@@ -72,6 +77,23 @@ interface Box {
   characters: number;
 }
 
+/** Text that Remi wrote into the box without an Enter that certainly followed. */
+interface UnsentText {
+  readonly text: string;
+  /** `insertion` waits there on purpose, such as an image, for the message that takes it along. */
+  readonly kind: 'message' | 'insertion';
+}
+
+/** An Enter that no submit signal has confirmed yet. */
+interface PendingEnter {
+  /** Whether it left a person's draft open. */
+  readonly draft: boolean;
+  /** What Remi had left in the box before it. */
+  readonly unsent: readonly UnsentText[];
+  /** Remi's own message of this Enter, kept only when `unsent` needs it as proof. */
+  readonly message: string;
+}
+
 const emptyBox = (): Box => ({ draft: false, simple: true, characters: 0 });
 
 const newParser = (): InputParser => ({
@@ -88,10 +110,12 @@ export class WrapperInputArbitrator {
   private current = emptyBox();
   /**
    * The Enters that no submit signal has confirmed yet, oldest first: a person's, when something was
-   * typed before it, and every one with which Remi sent a message. Each says whether it left a
-   * person's draft open.
+   * typed before it, and every one with which Remi sent a message.
    */
-  private pendingEnters: boolean[] = [];
+  private pendingEnters: PendingEnter[] = [];
+  private unsent: readonly UnsentText[] = [];
+  /** A message may be coming back into the box; the driver is finding out. */
+  private mayComeBack = false;
   private humanBytes = 0;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser(),
@@ -101,7 +125,25 @@ export class WrapperInputArbitrator {
 
   get state(): DraftState {
     const undecided = Object.values(this.parsers).some((parser) => parser.undecided > 0);
-    return undecided || this.current.draft || this.pendingEnters.includes(true) ? 'draft' : 'clean';
+    const open = this.current.draft || this.pendingEnters.some((enter) => enter.draft);
+    return undecided || open ? 'draft' : 'clean';
+  }
+
+  /**
+   * Whether an Enter now could send anything that is in the box. For a Stop, which can close the
+   * session without typing: it needs proof that the box is empty, not only `clean`.
+   */
+  get mayHoldText(): boolean {
+    return this.state === 'draft' || this.unsent.length > 0 || this.mayComeBack;
+  }
+
+  /**
+   * What Remi left in the box, for the other writers of a text and an Enter. Null also when a person
+   * cleared the box since, as far as `state` can tell: otherwise they could never write again.
+   */
+  get unsentKind(): UnsentText['kind'] | null {
+    if (this.unsent.length === 0 || this.state === 'clean') return null;
+    return this.unsent.some((each) => each.kind === 'message') ? 'message' : 'insertion';
   }
 
   /**
@@ -157,8 +199,13 @@ export class WrapperInputArbitrator {
    * Remi itself wrote an Enter that sends a message. Whatever a person types after it belongs to the
    * next one. Not for an Enter that answers a dialog: no submit signal would ever confirm it.
    */
-  noteEnter(): void {
-    this.pendingEnters.push(this.current.draft);
+  noteEnter(message = ''): void {
+    const { unsent } = this;
+    this.pendingEnters.push({
+      draft: this.current.draft,
+      unsent,
+      message: unsent.length > 0 ? message : '',
+    });
     this.current = emptyBox();
   }
 
@@ -168,9 +215,29 @@ export class WrapperInputArbitrator {
    *
    * An Enter that the harness never reports, such as one that ran a slash command, stays pending and
    * takes the next signal. The state then stays `draft` until Ctrl-C or Ctrl-U, never `clean` early.
+   *
+   * `reported` is the message as the harness gives it. An Enter sends all of the box, so what Remi
+   * had left there before this Enter is gone if the report is proved to be of this Enter: it holds
+   * that text, or the message that Remi sent with the Enter. Without a text nothing is proved.
    */
-  noteHarnessSubmit(): void {
-    this.pendingEnters.shift();
+  noteHarnessSubmit(reported?: string): void {
+    const enter = this.pendingEnters.shift();
+    if (enter === undefined || reported === undefined || enter.unsent.length === 0) return;
+    const texts = [enter.message, ...enter.unsent.map((each) => each.text)].map(comparable);
+    const seen = comparable(reported);
+    if (!texts.some((text) => text !== '' && seen.includes(text))) return;
+    this.unsent = this.unsent.filter((each) => !enter.unsent.includes(each));
+  }
+
+  /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayHoldText`. */
+  noteUnsent(text: string, kind: UnsentText['kind']): void {
+    this.unsent = [...this.unsent, { text, kind }];
+    this.markDraft();
+  }
+
+  /** While it is not known whether the agent puts a sent message back into its box. */
+  setMayComeBack(open: boolean): void {
+    this.mayComeBack = open;
   }
 
   /** Text that nobody typed here is waiting in the box. */
@@ -436,6 +503,11 @@ export class WrapperInputArbitrator {
   private human(raw: string): void {
     this.humanBytes += Buffer.byteLength(raw);
   }
+}
+
+/** Harnesses change tabs and line ends in what they report, so white space is not compared. */
+function comparable(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
 }
 
 /** `CSI 27 u`, with or without a plain press event, whatever Caps Lock and Num Lock say. */

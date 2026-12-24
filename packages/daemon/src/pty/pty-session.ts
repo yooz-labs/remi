@@ -415,7 +415,7 @@ export class PTYSession {
       }
       if (!guard()) return false;
       // Before the write, because a write that fails may have left a part of the text.
-      this.input.markDraft();
+      this.input.noteUnsent(text, 'insertion');
       this.termWrite(text);
       return true;
     });
@@ -442,7 +442,7 @@ export class PTYSession {
    *
    * With the target `dialog`, `input` does not wait for a submit signal for this Enter. Otherwise
    * the next message's signal would be taken for it, and that message would stay a draft (U1a).
-   * A message whose text was written and whose Enter was not leaves `input` a draft.
+   * A message whose text was written and whose Enter was not is noted there as unsent.
    */
   async submitInput(
     text: string,
@@ -463,10 +463,10 @@ export class PTYSession {
       // The caller's attachment/binding/prompt can change while queued (#1488).
       if (guard && !guard('text')) return;
       const wasEmpty = this.input.state === 'clean';
-      // Write the text first
-      this.termWrite(text);
       let entered = false;
       try {
+        // Write the text first. A write that fails may have left a part of it.
+        this.termWrite(text);
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -481,7 +481,7 @@ export class PTYSession {
       } finally {
         if (target === 'message') {
           if (entered) this.noteMessageEnter(text, wasEmpty);
-          else this.input.markDraft();
+          else this.input.noteUnsent(text, 'message');
         }
       }
     });
@@ -499,8 +499,8 @@ export class PTYSession {
    * every `ENTER_RETRY_MS` for at most `ENTER_RETRY_LIMIT_MS`. An Enter that was written, or whose
    * write failed, is never written again.
    *
-   * Text left without its Enter is never cleaned up. `input` then counts it as a draft. This method
-   * does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
+   * Text left without an Enter that certainly followed is never cleaned up. `input` then notes it as
+   * unsent, which is also a draft. This method does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
    * or it is appended to that text.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
@@ -530,11 +530,12 @@ export class PTYSession {
           return 'submitted';
         }
         if (enter === 'failed') {
-          this.input.markDraft();
+          // The Enter may have arrived. Only a report of a later Enter would say so.
+          this.input.noteUnsent(text, 'message');
           return 'unknown';
         }
       }
-      this.input.markDraft();
+      this.input.noteUnsent(text, 'message');
       return 'partial';
     });
   }
@@ -606,7 +607,7 @@ export class PTYSession {
   private noteMessageEnter(text: string, wasEmpty: boolean): void {
     // Read again: what an Escape put back may have been found while the text was on its way.
     const alone = wasEmpty && this.input.state === 'clean';
-    this.input.noteEnter();
+    this.input.noteEnter(text);
     for (const listener of [...this.messageEnterListeners]) {
       this.isolate(() => listener(text, alone));
     }

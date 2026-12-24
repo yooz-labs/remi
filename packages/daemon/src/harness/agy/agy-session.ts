@@ -379,7 +379,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       // agy fires this before every model call. Only the first one of a turn (number 0, seen on
       // 1.6.3) means that it took a message; a later one says nothing about a new draft.
       if (payload.invocationNum === 0 || turnStartedAtMs === null) {
-        pty.input.noteHarnessSubmit();
+        pty.input.noteHarnessSubmit(payload.lastUserInput);
         input.turnStarted(payload.lastUserInput);
       } else {
         input.turnContinued();

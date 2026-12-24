@@ -398,7 +398,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
 
   private settleEscape(): void {
     clearTimeout(this.escapeTimer);
-    this.putBackCheck = null;
+    this.setPutBackCheck(null);
   }
 
   private escaped(): void {
@@ -423,6 +423,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (!command) this.checkPutBack();
   }
 
+  /** The terminal's `input` knows of the check too, because a Stop reads only that. */
+  private setPutBackCheck(check: object | null): void {
+    this.putBackCheck = check;
+    this.options.pty.input.setMayComeBack(check !== null);
+  }
+
   private checkPutBack(): void {
     const { pty, putBack } = this.options;
     if (putBack === undefined) return;
@@ -432,12 +438,12 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       return;
     }
     const check = {};
-    this.putBackCheck = check;
+    this.setPutBackCheck(check);
     void putBack()
       .catch(() => true)
       .then((back) => {
         if (this.putBackCheck !== check) return;
-        this.putBackCheck = null;
+        this.setPutBackCheck(null);
         if (back) pty.input.markDraft();
       });
   }

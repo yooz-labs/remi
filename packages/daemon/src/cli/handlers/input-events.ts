@@ -319,6 +319,9 @@ const PROMPT_UP_MESSAGE: Readonly<Record<PromptUp, string>> = {
 const CHAT_NOT_ACCEPTED_MESSAGE =
   'This session does not take typed messages from the app yet; type in the terminal.';
 
+const UNSENT_TEXT_MESSAGE =
+  'An earlier message is still in the terminal and was not sent. Send or clear it there first.';
+
 /** The `input_refused` trace record's reason, by source. */
 const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
   held: 'chat-into-held-prompt',
@@ -457,7 +460,8 @@ interface ScreenRefusal {
     | 'free-text-into-menu'
     | 'free-text-on-held-card'
     | 'terminal-only'
-    | 'selections-not-held';
+    | 'selections-not-held'
+    | 'unsent-text';
   /** `SessionRegistry.removeQuestion` signal for the refused card. */
   readonly removalReason: string;
   /** STALE_ANSWER message to the client. */
@@ -510,6 +514,14 @@ const SCREEN_REFUSALS = {
     message:
       'This prompt cannot take a structured answer from the phone; answer it in the terminal',
     logLine: () => 'a structured answer for a card no held hook stands behind',
+  },
+  // ADR 0053: the option's digit alone can close the dialog, and the Enter after it then sends what
+  // Remi left in the message box under it.
+  unsentText: {
+    reason: 'unsent-text',
+    removalReason: 'user_answer:unsent_text',
+    message: 'An unsent message is in the terminal; answer this prompt in the terminal',
+    logLine: () => 'an answer while unsent text is in the message box',
   },
 } as const satisfies Record<string, ScreenRefusal>;
 
@@ -1310,12 +1322,25 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const screenOptions = observedPromptOptions?.(session.sessionId) ?? null;
       const refusal = screenRefusal(active, answer, ptyInput, screenOptions);
       if (refusal !== null) return refuseSubmit(refusal, ptyInput, screenOptions);
+      if (terminal.input.unsentKind !== null) {
+        return refuseSubmit(SCREEN_REFUSALS.unsentText, ptyInput, screenOptions);
+      }
 
       // Only enqueue is synchronous under the final authorization check;
       // waiting for the queued text/Enter runs after its lock has released.
       // It answers a prompt on the screen, which the harness never reports as a message (U1a).
+      let leftText = false;
       const submitted = applyAnswerCommit(
-        () => terminal.submitInput(ptyInput, undefined, 'dialog'),
+        () =>
+          terminal.submitInput(
+            ptyInput,
+            (phase) => {
+              // Again at the write: a Send that was queued before this answer can leave its text.
+              if (phase === 'text') leftText = terminal.input.unsentKind !== null;
+              return !leftText;
+            },
+            'dialog',
+          ),
         commit,
       );
       if (submitted.kind === 'refused') {
@@ -1330,6 +1355,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         }
       }
       await submitted.value;
+      if (leftText) return refuseSubmit(SCREEN_REFUSALS.unsentText, ptyInput, screenOptions);
 
       // #752: the answer applied (PTY submit succeeded) — recorded directly
       // after application, so a throwing submit is never recorded (its
@@ -1518,6 +1544,11 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         const currentPrompt = promptUp?.(session.sessionId) ?? null;
         if (currentPrompt !== null) {
           return refuse(PROMPT_WAITING_ERROR_CODE, PROMPT_UP_MESSAGE[currentPrompt]);
+        }
+        // Text of an earlier message would be sent with this one, perhaps for another person. An
+        // inserted image is not that: it waits for this message.
+        if (phase === 'text' && terminal.input.unsentKind === 'message') {
+          return refuse('INPUT_NOT_DELIVERED', UNSENT_TEXT_MESSAGE);
         }
         // From this synchronous boundary onward, a failed write may have typed text.
         inputMayBePartial = true;
