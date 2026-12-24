@@ -93,8 +93,18 @@ export class TranscriptDiscovery {
    * Excludes sessions already managed by the daemon (by session ID).
    */
   discoverSessions(excludeSessionIds: Set<string> = new Set()): DiscoverableSession[] {
+    return this.discoverProfiledSessions(excludeSessionIds).map(({ session }) => session);
+  }
+
+  /**
+   * `discoverSessions`, each with the profile whose root won its ID, all from one scan. Asking
+   * `profileOfTranscript` per session instead walks every project directory again each time.
+   */
+  discoverProfiledSessions(
+    excludeSessionIds: Set<string> = new Set(),
+  ): { readonly session: DiscoverableSession; readonly profile: string | undefined }[] {
     const files = this.findTranscriptFiles();
-    const sessions: DiscoverableSession[] = [];
+    const sessions: { session: DiscoverableSession; profile: string | undefined }[] = [];
 
     for (const file of files) {
       if (excludeSessionIds.has(file.sessionId)) {
@@ -103,7 +113,7 @@ export class TranscriptDiscovery {
 
       const session = this.fileToDiscoverableSession(file);
       if (session) {
-        sessions.push(session);
+        sessions.push({ session, profile: file.profile });
       }
 
       if (sessions.length >= this.config.maxResults) {
@@ -192,9 +202,15 @@ export class TranscriptDiscovery {
     const winners: TranscriptFileInfo[] = [];
     const earlierIds = new Set<string>();
     const rootCounts = new Map<string, number>();
+    const scanned = new Set<string>();
     for (const root of roots) {
       const idsInRoot = new Set<string>();
       try {
+        // Profiles may link to one projects directory. The first root wins every ID in it, so
+        // reading it again could add nothing.
+        const real = fs.realpathSync(root.projectsDir);
+        if (scanned.has(real)) continue;
+        scanned.add(real);
         for (const dirName of fs.readdirSync(root.projectsDir)) {
           const dirPath = path.join(root.projectsDir, dirName);
           try {

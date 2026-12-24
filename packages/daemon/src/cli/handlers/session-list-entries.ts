@@ -54,7 +54,10 @@ export interface SessionListDeps {
    */
   readonly transcriptDiscovery: {
     discoverSessions(excludeSessionIds: Set<string>): DiscoverableSession[];
-    profileOfTranscript?(id: string): string | undefined;
+    /** The same sessions, each with the profile whose root won it, from one scan of the disk. */
+    discoverProfiledSessions?(
+      excludeSessionIds: Set<string>,
+    ): { readonly session: DiscoverableSession; readonly profile: string | undefined }[];
   };
   /** How a listed Claude session's transcript path is derived. */
   readonly harness: Pick<Harness, 'transcriptPath'>;
@@ -319,9 +322,13 @@ export function buildSessionList(deps: SessionListDeps, includeExternal: boolean
       );
     }
   }
-  const external = transcriptDiscovery.discoverSessions(managedIds).flatMap((entry) => {
-    const id = transcriptDiscovery.profileOfTranscript?.(entry.sessionId);
-    const owner = sessionProfileOwner({ transcriptProfile: id }, sidecar, profiles);
+  const discovered =
+    transcriptDiscovery.discoverProfiledSessions?.(managedIds) ??
+    transcriptDiscovery
+      .discoverSessions(managedIds)
+      .map((session) => ({ session, profile: undefined }));
+  const external = discovered.flatMap(({ session: entry, profile: transcriptProfile }) => {
+    const owner = sessionProfileOwner({ transcriptProfile }, sidecar, profiles);
     if (owner.owner === 'hidden') return [];
     const configured =
       owner.owner === 'profile' && 'entries' in profiles ? profiles.entries[owner.id] : undefined;
