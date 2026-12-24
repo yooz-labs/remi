@@ -360,6 +360,10 @@ export function ChatView({
               )}
             </div>
           )}
+          {browserLinks && <BrowserLinks {...browserLinks} />}
+          {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
+          {imageUpload && takesImageDraft(session) && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
+          {/* Beside the box that they are about. */}
           <ComposerStatus
             key={JSON.stringify([session.connectionId, session.id, activeReadiness?.status])}
             readiness={activeReadiness}
@@ -396,10 +400,7 @@ export function ChatView({
               )}
             </div>
           )}
-          {browserLinks && <BrowserLinks {...browserLinks} />}
-          {fileDownload && <FileDownload key={`file-download:${session.connectionId}:${session.id}`} {...fileDownload} />}
           {composerImages && <ComposerImageChips images={composerImages.images} onRemove={composerImages.onRemove} />}
-          {imageUpload && takesImageDraft(session) && <ImageUpload key={`${session.connectionId}:${session.id}`} {...imageUpload} />}
           <InputArea
             onSend={onSend}
             onDraftChange={onDraftChange}

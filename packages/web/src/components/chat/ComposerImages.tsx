@@ -61,7 +61,7 @@ export function ComposerImageChips({
   return (
     <ul
       aria-label="Images on this draft"
-      className="flex flex-wrap gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3 pt-3"
+      className="flex flex-wrap gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2"
     >
       {images.map((image) => {
         const lost = image.phase === 'failed' || image.phase === 'expired';

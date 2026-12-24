@@ -173,6 +173,12 @@ export class UnifiedComposerController {
     }
   }
 
+  /** The device's key was replaced. The open socket speaks for the old one, so it sends no more. */
+  retire(): void {
+    this.disconnect();
+    this.blocked = true;
+  }
+
   dispose(): void {
     this.disconnect();
     this.disposed = true;

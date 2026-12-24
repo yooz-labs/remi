@@ -347,12 +347,18 @@ function legacyImageUpload(mc: ManagedConnection): ImageUploadContext | null {
   return legacyImageContext(context) ? context : null;
 }
 
+/** The device's key was replaced: a socket that proved the old one sends nothing more. */
+function retireComposer(mc: ManagedConnection): void {
+  if (mc.mode === 'relay' || mc.serverFingerprint !== null) mc.composer?.retire();
+}
+
 /** Where an image for the composer could be uploaded now. The route is not a condition. */
 function composerImageUpload(mc: ManagedConnection | undefined, sessionId: string): ImageUploadContext | null {
   const route = mc?.composerRoutes.get(sessionId);
   const generation = mc && liveGeneration(mc);
   if (!mc || !generation || mc.status !== 'connected' || route?.path !== 'unified' ||
-    route.attachState !== 'attached' || !route.composer?.attachments || !route.binding.harnessSessionId) return null;
+    route.attachState !== 'attached' || !route.composer?.attachments || !route.binding.harnessSessionId ||
+    mc.composer?.needsReconnect) return null;
   return {
     transport: mc.mode,
     connection: mc,
@@ -668,7 +674,7 @@ export function useConnectionManager(
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
         mc.browserStopSaturatedSession = undefined;
-        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.composer?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
       }
     }
     if (unlockedIdentity) {
@@ -680,7 +686,7 @@ export function useConnectionManager(
           mc.imageUploadAuthenticated = false;
           mc.browserStopRequests?.clear();
           mc.browserStopSaturatedSession = undefined;
-          mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.composer?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+          mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
           mc.approval.reset();
           mc.authAttempt = null;
           mc.pendingChallenge = null;
@@ -699,7 +705,7 @@ export function useConnectionManager(
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
         mc.browserStopSaturatedSession = undefined;
-        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.composer?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
         mc.approval.reset();
         mc.authAttempt = null;
         if (usesNativeIdentity() || mc.mode === 'relay') invalidateIdentityConnection(mc);
@@ -2063,7 +2069,7 @@ export function useConnectionManager(
         for (const mc of connectionsMapRef.current.values()) {
           mc.approval.reset();
           mc.authAttempt = null;
-          mc.composer?.disconnect();
+          retireComposer(mc);
           if (mc.mode === 'relay') invalidateIdentityConnection(mc);
         }
       }
