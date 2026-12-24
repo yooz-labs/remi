@@ -1,4 +1,4 @@
-/** Real source relay refuses the unqualified B2 family; NOT terminal transport availability. */
+/** Terminal rides only the negotiated child route and stays out of generic Relay sends. */
 import { expect, test } from 'bun:test';
 import { type SessionTerminalSnapshot, type TerminalViewRequest, serialize } from '@remi/shared';
 import type { ChildProxy } from '../../packages/daemon/src/remote/child-proxy.ts';
@@ -7,7 +7,7 @@ import vectors from '../../packages/shared/tests/fixtures/terminal-view/vectors.
 import { resumed } from './relay-r3-fixture.ts';
 
 for (const suffix of ['open', 'read', 'close']) {
-  test(`B2 ${suffix} cannot allocate a child or cross the actual encrypted relay`, async () => {
+  test(`unadvertised ${suffix} cannot allocate a relay child`, async () => {
     const running = await resumed();
     try {
       const frame = vectors.positive.find((v) => v.expected.type === `session_terminal_${suffix}`)
@@ -29,9 +29,8 @@ for (const suffix of ['open', 'read', 'close']) {
       await expect(proxy.send(frame.sessionId, frame)).rejects.toThrow('TERMINAL_VIEW_UNAVAILABLE');
       expect(reads).toBe(0);
       await running.channel.send(new TextEncoder().encode(serialize(frame)));
-      const until = Date.now() + 2000;
-      while (!running.socket.isClosed && Date.now() < until) await Bun.sleep(10);
-      expect(running.socket.isClosed).toBe(true);
+      expect(await running.socket.quiet(150)).toBe(true);
+      expect(running.socket.isClosed).toBe(false);
       expect(reads).toBe(0);
     } finally {
       await running.cleanup();

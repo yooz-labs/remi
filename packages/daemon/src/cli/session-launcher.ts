@@ -441,7 +441,6 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
     bindingStore,
     capabilitiesForConnection,
     currentOwnedSession,
-    daemonTls,
     harnessRegistry,
     machineDescriptor,
     pendingCodexBindingPush,
@@ -472,7 +471,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
 
   const pendingTerminalReadiness = new Set<UUID>();
   function scheduleTerminalReadiness(sessionId: UUID): void {
-    if (!terminalViewEnabled || serveMode || !daemonTls || !authEnabled) return;
+    if (!terminalViewEnabled || serveMode || !authEnabled) return;
     if (pendingTerminalReadiness.has(sessionId)) return;
     pendingTerminalReadiness.add(sessionId);
     queueMicrotask(() => {
@@ -538,13 +537,8 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         const key = connection ? connectionDeviceKey(connection) : null;
         const attachment = sessionRegistry.getAttachmentToken(id);
         const transportAllowed =
-          feature === 'terminal_view'
-            ? connection?.connectionListenerTransport === 'public-tls' &&
-              !connection.structuredChatProxyAuthority
-            : Boolean(
-                connection?.structuredChatProxyAuthority ||
-                  connection?.connectionListenerTransport === 'public-tls',
-              );
+          connection?.structuredChatProxyAuthority ||
+          connection?.connectionListenerTransport === 'public-tls';
         if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
         const original = withReadinessGrant(
           key,

@@ -30,7 +30,7 @@ export class TerminalSendSlot {
   private receipt: Buffer | null = null;
   private receiptConfirmed = false;
 
-  /** Trusted listener provenance, never a client claim. TLS plaintext zero is not disposal (#1646). */
+  /** Trusted listener provenance, never a client claim. Ordered native pong and drain prove disposal. */
   constructor(
     private readonly transport: NativeTerminalTransport,
     private readonly completion: 'plain-ws' | 'tls-receipt',
@@ -42,11 +42,10 @@ export class TerminalSendSlot {
 
   /** Content-free job only. The caller's synchronous original-grant guard must enclose deliver. */
   schedule(operation: (deliver: Deliver) => undefined): boolean {
-    if (
-      (this.completion !== 'plain-ws' && this.completion !== 'tls-receipt') ||
-      (this.completion === 'tls-receipt' && typeof this.transport.ping !== 'function')
-    )
-      return false;
+    // Fail closed: a completion that this slot cannot prove never schedules.
+    const pings = this.completion === 'tls-receipt';
+    if (!pings && this.completion !== 'plain-ws') return false;
+    if (pings && typeof this.transport.ping !== 'function') return false;
     if (this.retired || this.busy) return false;
     this.operationPending = true;
     // Native message callbacks are automatically corked. Construct/send in a later turn.
@@ -90,7 +89,7 @@ export class TerminalSendSlot {
         return 'unavailable';
       }
       text = encodeTerminalViewFrame(frame.message);
-      if (this.completion === 'tls-receipt') {
+      if (this.completion !== 'plain-ws') {
         // A 16-byte server ping adds two framing bytes. Keep both frames inside
         // the existing native capacity rather than adding a second content slot.
         if (Buffer.byteLength(text) > TERMINAL_VIEW_LIMITS.frameBytes - 18) {
@@ -200,6 +199,10 @@ export class TerminalSendSlot {
   /** Closed wrappers can still flush bytes. Drop JS content and keep the fixed charge. */
   nativeClosed(): void {
     this.retire();
+    this.quarantineFrame();
+  }
+
+  private quarantineFrame(): void {
     const frame = this.frame;
     this.frame = null;
     this.receipt = null;
