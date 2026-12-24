@@ -690,6 +690,41 @@ describe('every result code', () => {
     TIMEOUT,
   );
 
+  test(
+    'no answer at all ends as unknown after its own wait, and it was sent exactly once',
+    async () => {
+      const { daemon, app } = await answered(() => null);
+      const sent = () =>
+        daemon.received.map(({ value }) => (value as { content: string }).content);
+      app.send('silence');
+      await app.until(() => daemon.received.length > 0, 'the message');
+      expect(app.readiness).toMatchObject({ status: 'submitting', forCurrentSession: true });
+      // The daemon got it and says nothing. Only this client's own 15 seconds end the wait.
+      await app.until(() => outcomeOf(app) === 'uncertain', 'the wait to end', 25_000);
+      expect(app.rows).toMatchObject([
+        {
+          content: 'silence',
+          state: 'failed',
+          chatSubmission: {
+            label: composerOutcomeText({ outcome: 'uncertain', code: 'delivery_unknown' }),
+          },
+        },
+      ]);
+      await app.until(() => app.readiness?.status === 'needs_reconnect', 'the reconnect state');
+      expect(app.draft).toBe('');
+      expect(app.send('more')).toBe(false);
+      await reconnected(app);
+      await Bun.sleep(QUIET);
+      expect(sent()).toEqual(['silence']);
+      expect(outcomeOf(app)).toBe('uncertain');
+      // From here on it is the person who sends.
+      expect(app.send('more')).toBe(true);
+      await app.until(() => daemon.received.length > 1, 'the next message');
+      expect(sent()).toEqual(['silence', 'more']);
+    },
+    TIMEOUT,
+  );
+
   test('has its own sentence, and so has every delivery', () => {
     const accepted = COMPOSER_DELIVERIES.map((delivery) =>
       composerOutcomeText({ outcome: 'accepted', delivery }, 'opencode'),
