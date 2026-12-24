@@ -27,7 +27,13 @@ export interface IncomingMessage {
 
 export type DedupResult =
   | { readonly action: 'add' }
-  | { readonly action: 'replace'; readonly replaceIndex: number; readonly preserveId?: string }
+  | {
+      readonly action: 'replace';
+      readonly replaceIndex: number;
+      readonly preserveId?: string;
+      /** Every row that the entry can be, when nobody can know which one it is. */
+      readonly inDoubt?: ReadonlySet<number>;
+    }
   | { readonly action: 'skip' };
 
 /**
@@ -49,21 +55,32 @@ export function deduplicateMessage(
     // duplicate (optimistic or PTY) with matching sessionId+sender+content
     // and no entryUuid yet. Partial input remains independent: identical
     // transcript text cannot prove that its stopped line was submitted (#1488).
-    const dupIdx = existingMessages.findIndex(
-      (m) =>
-        !m.inputMayBePartial &&
-        m.chatSubmission?.outcome !== 'refused' &&
-        !m.entryUuid &&
-        m.source !== 'transcript' &&
-        m.sessionId === incoming.sessionId &&
-        m.sender === incoming.sender &&
-        m.content === incoming.content,
+    const matches = existingMessages.flatMap((m, index) =>
+      !m.inputMayBePartial &&
+      m.chatSubmission?.outcome !== 'refused' &&
+      !m.entryUuid &&
+      m.source !== 'transcript' &&
+      m.sessionId === incoming.sessionId &&
+      m.sender === incoming.sender &&
+      m.content === incoming.content
+        ? [{ m, index }]
+        : [],
     );
-    if (dupIdx >= 0) {
+    const [first] = matches;
+    if (first) {
+      // The order of sending decides, unless one of them may never have landed, or may land late.
+      const inDoubt =
+        matches.some(({ m }) => m.entryInDoubt) ||
+        (matches.length > 1 &&
+          matches.some(
+            ({ m }) =>
+              m.chatSubmission?.outcome === 'uncertain' || m.chatSubmission?.outcome === 'queued',
+          ));
       return {
         action: 'replace',
-        replaceIndex: dupIdx,
-        preserveId: existingMessages[dupIdx].id,
+        replaceIndex: first.index,
+        preserveId: first.m.id,
+        ...(inDoubt && { inDoubt: new Set(matches.map(({ index }) => index)) }),
       };
     }
     return { action: 'add' };

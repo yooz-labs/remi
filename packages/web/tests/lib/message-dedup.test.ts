@@ -266,6 +266,46 @@ describe('deduplicateMessage', () => {
   });
 });
 
+describe('an entry that more than one sent message can be', () => {
+  const sent = (id: string, outcome: 'accepted' | 'uncertain' | 'queued' | 'pending') =>
+    makeUIMessage({
+      id: id as UIMessage['id'],
+      sender: 'user',
+      source: 'optimistic',
+      chatSubmission: { outcome, label: '' },
+    });
+  const entry: IncomingMessage = {
+    sessionId: 'session-1',
+    sender: 'user',
+    content: 'Hello world',
+    entryUuid: 'entry-1',
+    source: 'transcript',
+  };
+  const doubtOf = (...rows: UIMessage[]) => {
+    const result = deduplicateMessage(rows, entry);
+    if (result.action !== 'replace') throw new Error('Nothing was replaced');
+    expect(result.replaceIndex).toBe(0);
+    return result.inDoubt && [...result.inDoubt];
+  };
+
+  test('is in doubt when the outcome of one is open, in either order', () => {
+    expect(doubtOf(sent('a', 'uncertain'), sent('b', 'accepted'))).toEqual([0, 1]);
+    expect(doubtOf(sent('a', 'accepted'), sent('b', 'uncertain'))).toEqual([0, 1]);
+    // The host sends a queued one later, and can take another before it.
+    expect(doubtOf(sent('a', 'queued'), sent('b', 'accepted'))).toEqual([0, 1]);
+  });
+
+  test('follows the order of sending when all of them were taken', () => {
+    expect(doubtOf(sent('a', 'accepted'), sent('b', 'accepted'))).toBeUndefined();
+    expect(doubtOf(sent('a', 'accepted'), sent('b', 'pending'))).toBeUndefined();
+    expect(doubtOf(sent('a', 'uncertain'))).toBeUndefined();
+  });
+
+  test('stays in doubt for the rows that are left', () => {
+    expect(doubtOf({ ...sent('b', 'accepted'), entryInDoubt: true })).toEqual([0]);
+  });
+});
+
 describe('a transcript entry that replaces a message with images', () => {
   const sent = makeUIMessage({
     sender: 'user',
