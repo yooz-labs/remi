@@ -208,6 +208,7 @@ private struct QuestionOptions: View {
 private struct QuestionOptionButton: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
     let option: RemiQuestionOption
     let action: () -> Void
 
@@ -239,7 +240,7 @@ private struct QuestionOptionButton: View {
         )
         .overlay {
             RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
-                .stroke(RemiTheme.Color.hairline, lineWidth: 1)
+                .stroke(RemiTheme.Color.answerEdge(contrast), lineWidth: 1)
                 .allowsHitTesting(false)
         }
         .foregroundStyle(isFilled ? RemiTheme.Color.attentionInk : .primary)
@@ -294,21 +295,15 @@ private struct QuestionSteps: View {
                     Text(step.text).font(.subheadline.weight(.semibold))
                     if step.allowsMultipleSelection { Text("Select all that apply").font(.caption).foregroundStyle(.secondary) }
                     ForEach(step.options) { option in
-                        let selection = selectionBinding(step: step, optionID: option.id)
-                        Toggle(isOn: selection) {
-                            VStack(alignment: .leading) {
-                                // A chosen button is a wash of the tint, on which the tint itself is
-                                // too faint for text. `.secondary` alone would be a shade of the tint.
+                        Toggle(isOn: selectionBinding(step: step, optionID: option.id)) {
+                            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                                 Text(option.label).font(.body.weight(.semibold))
-                                    .foregroundStyle(selection.wrappedValue ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.tint))
                                 if let detail = option.detail {
-                                    Text(detail).font(.caption)
-                                        .foregroundStyle(selection.wrappedValue ? Color.primary : .secondary)
+                                    Text(detail).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }
-                        .toggleStyle(.button)
-                        .tint(RemiTheme.Color.accentText)
+                        .toggleStyle(QuestionChoiceStyle())
                     }
                     if step.allowsFreeText {
                         TextField(
@@ -402,6 +397,44 @@ private struct QuestionSteps: View {
                 optionIDs: Array(selections[step.id, default: []]).sorted(),
                 text: text.isEmpty ? nil : text
             )
+        }
+    }
+}
+
+/// A choice of a form, the same on every device: a filled shape with an edge, and when chosen a wash
+/// of the accent, a stronger edge and a check mark.
+struct QuestionChoiceStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View { Choice(configuration: configuration) }
+
+    private struct Choice: View {
+        @Environment(\.colorSchemeContrast) private var contrast
+        let configuration: Configuration
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+            Button { configuration.isOn.toggle() } label: {
+                HStack(spacing: RemiTheme.Spacing.xs) {
+                    configuration.label
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    // Always there, so that choosing does not move the words.
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(RemiTheme.Color.accentText)
+                        .opacity(configuration.isOn ? 1 : 0)
+                }
+                .padding(.horizontal, RemiTheme.Spacing.s)
+                .padding(.vertical, RemiTheme.Spacing.xs)
+                .frame(maxWidth: .infinity, minHeight: RemiTheme.Size.minimumTapTarget)
+                .background(configuration.isOn ? RemiTheme.Color.accentWash : RemiTheme.Color.elevatedSurface, in: shape)
+                .overlay {
+                    shape.strokeBorder(configuration.isOn ? RemiTheme.Color.accentText : RemiTheme.Color.answerEdge(contrast),
+                                       lineWidth: configuration.isOn ? 1.5 : 1)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            // VoiceOver meets the system's own toggle, with its value and action.
+            .accessibilityRepresentation { Toggle(configuration).toggleStyle(.button) }
         }
     }
 }

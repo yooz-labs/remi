@@ -32,8 +32,22 @@ public enum RemiTheme {
         /// working mark. The apps' accent color assets hold the same pair.
         public static let accentText = adaptive(light: rgb(0x3E7018), dark: rgb(0x9ECC73))
         /// The fill of a prominent button. The system writes its label in white, which cannot be read
-        /// on the dark value of `accentText`.
-        public static let accentFill = adaptive(light: rgb(0x3E7018), dark: rgb(0x467D1C))
+        /// on the dark value of `accentText`. It belongs on the page color: on `surface` over the dark
+        /// gray page of the Mac no fill has 3 to 1 around it and 4.5 to 1 under white.
+        public static let accentFill = adaptive(light: rgb(0x3E7018), dark: rgb(0x4A841D))
+        /// A chosen answer of a form, under text in the primary color and an `accentText` check mark.
+        public static let accentWash = accentText.opacity(0.16)
+        /// The outline of a Board tile that needs the person. Lime is faint on a light page, and that is
+        /// the approved look: the tile's dot, "Waiting for you" and the question say the same. With
+        /// Increase Contrast it is the darker green in light.
+        public static func attentionOutline(_ contrast: ColorSchemeContrast) -> SwiftUI.Color {
+            contrast == .increased ? strongOutline : attention
+        }
+        private static let strongOutline = adaptive(light: rgb(0x3E7018), dark: rgb(0xC9EB4A))
+        /// The edge of an answer that is not chosen; a real line with Increase Contrast.
+        public static func answerEdge(_ contrast: ColorSchemeContrast) -> SwiftUI.Color {
+            contrast == .increased ? SwiftUI.Color.primary.opacity(0.7) : hairline
+        }
         /// A warning mark. Marks only; the sentence beside it keeps the text color.
         public static let caution = adaptive(light: rgb(0xB05400), dark: rgb(0xFF9E33))
         /// A failure mark or message, and destructive words.
