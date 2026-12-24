@@ -384,10 +384,35 @@ function leftovers(h: Harness): string[] {
   );
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
- * Runs the script and checks what every run must do: exit 0, print nothing on
- * stderr, ask the fakes for nothing but their one read, and (unless the test
- * expects some) leave no work directory or claimed lease behind.
+ * Removes only the bash job-control notice printed when `start_timer`'s
+ * subshell is killed with SIGTERM before it sets its trap (issue #2009).
+ * Any other stderr output (different path, signal, body, or extra text) is
+ * returned untouched so `runScript` still fails on it.
+ */
+const TIMER_TERM_NOTICE_BODY = [
+  '\\( trap \'kill "\\$st_sleep" 2>/dev/null; exit 0\' TERM; sleep "\\$2" & st_sleep=\\$!; wait "\\$st_sleep"; : > "\\$1"; if \\[ -n "\\$3" \\]; then',
+  '    sleep "\\$4" & st_sleep=\\$!; wait "\\$st_sleep"; : > "\\$3";',
+  'fi \\) < /dev/null > /dev/null 2>&1',
+].join('\\n');
+
+function unexpectedStderr(stderr: string, scriptPath: string): string {
+  const notice = new RegExp(
+    `^${escapeRegExp(scriptPath)}: line \\d+: +\\d+ Terminated: 15 +${TIMER_TERM_NOTICE_BODY}\\n`,
+    'gm',
+  );
+  return stderr.replace(notice, '');
+}
+
+/**
+ * Runs the script and checks what every run must do: exit 0, print nothing
+ * unexpected on stderr, ask the fakes for nothing but their one read, and
+ * (unless the test expects some) leave no work directory or claimed lease
+ * behind.
  */
 function runScript(
   h: Harness,
@@ -395,7 +420,7 @@ function runScript(
 ): Run {
   const run = runRaw(h, options.env);
   expect(run.status).toBe(0);
-  expect(run.stderr).toBe('');
+  expect(unexpectedStderr(run.stderr, h.scriptPath)).toBe('');
   expect(h.unexpectedCalls()).toBe('');
   if (!options.allowLeftovers) expect(leftovers(h)).toEqual([]);
   return run;
@@ -546,6 +571,34 @@ describe('the generated script takes every number as an option', () => {
     ]) {
       expect(given).toContain(line);
     }
+  });
+  test('stderr check strips only the full timer SIGTERM notice for this script', () => {
+    const scriptPath = '/private/tmp/remi-watchdog-test/watchdog.sh';
+    const notice = (path: string, line: number, pid: string, signal = 'Terminated: 15') =>
+      [
+        `${path}: line ${line}: ${pid} ${signal}          ( trap 'kill "$st_sleep" 2>/dev/null; exit 0' TERM; sleep "$2" & st_sleep=$!; wait "$st_sleep"; : > "$1"; if [ -n "$3" ]; then`,
+        '    sleep "$4" & st_sleep=$!; wait "$st_sleep"; : > "$3";',
+        'fi ) < /dev/null > /dev/null 2>&1',
+        '',
+      ].join('\n');
+
+    expect(unexpectedStderr(notice(scriptPath, 149, '87868'), scriptPath)).toBe('');
+    expect(
+      unexpectedStderr(
+        notice(scriptPath, 149, ' 1313') + notice(scriptPath, 585, '89416'),
+        scriptPath,
+      ),
+    ).toBe('');
+    expect(
+      unexpectedStderr(`${notice(scriptPath, 149, '87868')}unexpected line\n`, scriptPath),
+    ).toBe('unexpected line\n');
+    const otherPath = notice('/private/tmp/other/watchdog.sh', 149, '87868');
+    expect(unexpectedStderr(otherPath, scriptPath)).toBe(otherPath);
+    const otherSignal = notice(scriptPath, 149, '87868', 'Killed: 9');
+    expect(unexpectedStderr(otherSignal, scriptPath)).toBe(otherSignal);
+    const trailingText = `${notice(scriptPath, 149, '87868').slice(0, -1)} extra\n`;
+    expect(unexpectedStderr(trailingText, scriptPath)).toBe(trailingText);
+    expect(unexpectedStderr('boom\n', scriptPath)).toBe('boom\n');
   });
 });
 
