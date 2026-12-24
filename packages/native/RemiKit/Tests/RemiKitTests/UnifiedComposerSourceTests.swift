@@ -74,6 +74,7 @@ struct UnifiedComposerSourceTests {
             store.machines.first?.sessions.first { $0.sessionId == id(harness) }
         }
 
+        func image(_ harness: String) -> ImageAttachmentState { store.imageAttachment(machineID: machineID, sessionID: id(harness)) }
         func box(_ harness: String) -> ComposerPresentation? {
             row(harness).flatMap { store.composerPresentation(machineID: machineID, session: $0) }
         }
@@ -117,10 +118,10 @@ struct UnifiedComposerSourceTests {
         }
     }
 
-    private func until(_ label: String, seconds: Int = 20, _ ready: () -> Bool) async throws {
+    private func until(_ label: String, seconds: Int = 20, state: () -> Any? = { nil }, _ ready: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        guard ready() else { throw Failure.deadline(label) }
+        guard ready() else { throw Failure.deadline("\(label) \(state().map { "\($0)" } ?? "")") }
     }
 
     /// Starts the fixture and connects one store. `early` runs before the store has heard anything.
@@ -456,7 +457,7 @@ struct UnifiedComposerSourceTests {
             // The conversation goes on elsewhere: the chip belongs to the connection that ends here.
             try await fixture.run("claude", "close-child")
             await upload.value
-            try await until("the expired chip") { fixture.box("claude")?.image == .expired }
+            try await until("the expired chip", state: { fixture.image("claude") }) { fixture.box("claude")?.image == .expired }
             #expect(await !fixture.store.sendChat(machineID: fixture.machineID, sessionId: fixture.id("claude"), content: "alone"))
             try await ready(fixture, "claude")
             #expect(fixture.box("claude")?.image == .expired)
@@ -516,7 +517,7 @@ struct UnifiedComposerSourceTests {
                 }
                 try await fixture.run("codex", "close-child")
                 await upload.value
-                try await until("the expired chip") { fixture.box("codex")?.image == .expired }
+                try await until("the expired chip", state: { fixture.image("codex") }) { fixture.box("codex")?.image == .expired }
                 let lost = try await fixture.frames("codex")
                 #expect(lost["composer"] == before["composer"])
                 if fixture.box("codex")?.needsReconnect == true {

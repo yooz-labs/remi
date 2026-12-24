@@ -1862,6 +1862,7 @@ extension MachineStore {
                 try? imageStorageHandle?.activeOwner().snapshots.abandon(id: recordID, confirmed: true)
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
+            guard ownsChip(runtime) else { return }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: Self.uploadRefusalMessage(for: code), canRetry: !unconfirmed),
                 mediaType: mediaType,
@@ -1884,6 +1885,7 @@ extension MachineStore {
                 try? imageStorageHandle?.activeOwner().snapshots.abandon(id: recordID, confirmed: true)
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
+            guard ownsChip(runtime) else { return }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .expired(message: "The image upload expired. Choose the image again to retry."),
                 mediaType: mediaType,
@@ -1895,6 +1897,7 @@ extension MachineStore {
                 try? imageStorageHandle?.activeOwner().snapshots.abandon(id: recordID, confirmed: true)
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
+            guard ownsChip(runtime) else { return }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .cancelled,
                 mediaType: mediaType,
@@ -1906,6 +1909,7 @@ extension MachineStore {
                 try? imageStorageHandle?.activeOwner().snapshots.abandon(id: recordID, confirmed: true)
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
+            guard ownsChip(runtime) else { return }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: "Could not start the image upload. Choose the image again to retry.", canRetry: true),
                 mediaType: mediaType,
@@ -1917,6 +1921,12 @@ extension MachineStore {
                 try? imageStorageHandle?.activeOwner().snapshots.abandon(id: recordID, confirmed: true)
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
+            guard ownsChip(runtime) else { return }
+            if runtime.goesWithMessage {
+                // Nothing of it is in a draft, and no message took it along: only a new upload helps.
+                expireComposerImage(for: key)
+                return
+            }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .uncertain(
                     message: "The host did not confirm the upload. Check the session before retrying.",
@@ -1930,6 +1940,12 @@ extension MachineStore {
         default:
             break
         }
+    }
+
+    /// False once the connection of an image that goes with a message has retired it, which can happen
+    /// while its last upload state is applied. The chip then says so, or belongs to a newer image.
+    private func ownsChip(_ runtime: SessionImageAttachmentRuntime) -> Bool {
+        !runtime.goesWithMessage || imageAttachmentRuntimes[runtime.key] === runtime
     }
 
     private func scheduleExpiryTimer(
