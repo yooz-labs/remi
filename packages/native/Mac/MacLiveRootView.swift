@@ -1859,12 +1859,7 @@ private struct MacWorkspaceGroupLabel: View {
             Spacer(minLength: RemiTheme.Spacing.xs)
 
             if let questionCount = summary.questionCount {
-                Label("\(questionCount)", systemImage: "questionmark.bubble.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(RemiTheme.Color.attentionInk)
-                    .padding(.horizontal, RemiTheme.Spacing.xs)
-                    .padding(.vertical, RemiTheme.Spacing.xxxs)
-                    .background(RemiTheme.Color.attention, in: Capsule())
+                RemiQuestionCountBadge(count: questionCount)
             } else {
                 // A single session needs no count; the folder path is in the tooltip and the
                 // conversation header.
@@ -1976,12 +1971,7 @@ private struct MacCompactSessionRow: View {
                     Spacer(minLength: RemiTheme.Spacing.xs)
 
                     if session.openQuestionCount > 0 {
-                        Label("\(session.openQuestionCount)", systemImage: "questionmark.bubble.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(RemiTheme.Color.attentionInk)
-                            .padding(.horizontal, RemiTheme.Spacing.xs)
-                            .padding(.vertical, RemiTheme.Spacing.xxxs)
-                            .background(RemiTheme.Color.attention, in: Capsule())
+                        RemiQuestionCountBadge(count: session.openQuestionCount)
                     }
                 }
                 .foregroundStyle(.secondary)

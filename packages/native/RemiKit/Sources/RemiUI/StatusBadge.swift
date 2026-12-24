@@ -73,3 +73,19 @@ public struct RemiStatusDot: View {
         }
     }
 }
+
+/// How many questions wait, in a row of sessions.
+public struct RemiQuestionCountBadge: View {
+    private let count: Int
+
+    public init(count: Int) { self.count = count }
+
+    public var body: some View {
+        Label("\(count)", systemImage: "questionmark.bubble.fill")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(RemiTheme.Color.attentionInk)
+            .padding(.horizontal, RemiTheme.Spacing.xs)
+            .padding(.vertical, RemiTheme.Spacing.xxxs)
+            .background(RemiTheme.Color.attention, in: Capsule())
+    }
+}
