@@ -276,12 +276,20 @@ export class WrapperInputArbitrator {
     this.unsent = this.unsent.filter((each) => each.number > enter.after);
   }
 
+  /**
+   * An event of the agent proves that no prompt is up any more. Digits that were pressed alone while
+   * one was, with nothing typed since, chose its options, so they are no draft.
+   */
+  notePromptOver(): void {
+    const box = this.current;
+    if (box.digits > 0 && isDigits(box) && this.unsent.length === 0) this.current = emptyBox();
+  }
+
   private takeEnter(reported: string | undefined): PendingEnter | undefined {
     const enters = this.pendingEnters;
     // Digits alone answered the prompt, or were a message of their own. Only then were they reported.
     const first = enters.findIndex(
-      ({ unsure }) =>
-        unsure === null || unsure.text?.length !== unsure.digits || isReportOf(unsure, reported),
+      ({ unsure }) => unsure === null || !isDigits(unsure) || isReportOf(unsure, reported),
     );
     const oldest = enters[first];
     if (oldest === undefined) return undefined;
@@ -552,9 +560,10 @@ export class WrapperInputArbitrator {
     box.characters += 1;
     if (!SIMPLE_CHARACTER.test(character)) box.simple = false;
     if (box.text === null) return;
-    // Such a digit chooses an option. If the prompt was gone already, it is typing as any other.
-    if (alone && this.toPrompt && /^\d$/.test(character) && box.digits === box.text.length)
-      box.digits += 1;
+    // Such a digit chooses an option. If the prompt was gone already, it is typing as any other. After
+    // a message that only waits for its report, it more likely was.
+    const sent = this.pendingEnters.some(({ unsure }) => unsure !== null && !isDigits(unsure));
+    if (alone && this.toPrompt && !sent && /^\d$/.test(character) && isDigits(box)) box.digits += 1;
     box.text = box.text.length < MAX_TEXT ? box.text + character : null;
   }
 
@@ -607,6 +616,9 @@ export class WrapperInputArbitrator {
 function comparable(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
 }
+
+/** Nothing but digits that a prompt may have taken, or nothing at all. */
+const isDigits = ({ text, digits }: Box): boolean => text !== null && text.length === digits;
 
 /** Whether `reported` is all that was typed, perhaps without the digits that a prompt took. */
 function isReportOf({ text, digits }: Box, reported: string | undefined): boolean {

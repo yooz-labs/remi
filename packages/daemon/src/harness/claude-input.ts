@@ -9,8 +9,21 @@ import * as fs from 'node:fs';
 
 import type { HookInput } from '../hooks/index.ts';
 import type { PTYSession } from '../pty/index.ts';
-import { ManagedPtyWrapperDriver } from './managed-pty-driver.ts';
+import { ManagedPtyWrapperDriver, isPromptUp } from './managed-pty-driver.ts';
 import type { DecisionChannel, HarnessInputDriver } from './types.ts';
+
+/**
+ * After one of these no prompt of the main agent is up that the gate does not still count. The gate
+ * has handled it already, and a prompt beside it, such as of a parallel call, keeps the signal up.
+ */
+const ENDS_PROMPT = new Set([
+  'UserPromptSubmit',
+  'PostToolUse',
+  'PostToolUseFailure',
+  'PermissionDenied',
+  'Stop',
+  'StopFailure',
+]);
 
 /** How long after an Escape the transcript may still show that the answer had begun. */
 const PUT_BACK_MS = 1_000;
@@ -66,6 +79,8 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     noteHook: (input) => {
       started = true;
       if (typeof input.agent_id === 'string' && input.agent_id !== '') return;
+      if (ENDS_PROMPT.has(input.hook_event_name) && !isPromptUp(deps.decisions))
+        deps.pty.input.notePromptOver();
       switch (input.hook_event_name) {
         case 'UserPromptSubmit':
           message = markMessage(input.transcript_path);

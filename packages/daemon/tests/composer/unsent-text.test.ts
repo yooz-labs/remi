@@ -236,6 +236,102 @@ describe('a person says No in the terminal, sends a message there and leaves', (
   });
 });
 
+describe('a person answers a prompt with a number key and leaves', () => {
+  const CALL = { tool_name: 'Bash', tool_input: { command: 'ls' } };
+  const RAN = { ...CALL, tool_response: {} };
+  /** As Claude does: the call's own id says later which prompt was answered. */
+  const ask = async (tool_use_id = 'one') => {
+    await it.hook('PreToolUse', { ...CALL, tool_use_id });
+    await it.prompt();
+  };
+  const ran = (tool_use_id = 'one') => it.hook('PostToolUse', { ...RAN, tool_use_id });
+  const phoneSends = async () => {
+    const sent = it.send('from the phone');
+    await until(() => it.bytes().endsWith(`${paste('from the phone')}\r`), 'the message');
+    await it.took('from the phone');
+    expect(await sent).toMatchObject({ outcome: 'accepted' });
+  };
+
+  for (const held of [true, false])
+    for (const [name, over] of [
+      ['the tool ran', () => ran()],
+      [
+        'the tool failed',
+        () => it.hook('PostToolUseFailure', { ...CALL, tool_use_id: 'one', error: 'x' }),
+      ],
+      ['the turn ended', () => it.ended()],
+    ] as const)
+      test(`the phone can send once ${name}, ${held ? 'held' : 'released'}`, async () => {
+        await it.took('from the terminal');
+        await ask();
+        if (!held) it.session.decisions.forceRelease('test');
+        await it.type('1');
+        expect(it.pty.input.state).toBe('draft');
+        await over();
+        expect(it.pty.input).toMatchObject({ state: 'clean', mayHoldText: false });
+        await it.ended();
+        await phoneSends();
+      });
+
+  test('also after two prompts, each answered with one', async () => {
+    await it.took('from the terminal');
+    for (const key of ['1', '2']) {
+      await ask(key);
+      await it.type(key);
+      await ran(key);
+      expect(it.pty.input.state).toBe('clean');
+    }
+    // Also when nothing came between them.
+    await ask('3');
+    await it.type('1');
+    await ask('4');
+    await it.type('1');
+    await ran('3');
+    expect(it.pty.input.state).toBe('draft');
+    await ran('4');
+    await it.ended();
+    await phoneSends();
+  });
+
+  test('not when the prompt only stops being held, nor while another one is up', async () => {
+    await it.took('from the terminal');
+    await ask();
+    await it.type('1');
+    await it.promptClosed();
+    expect(it.pty.input.state).toBe('draft');
+    await ask();
+    await it.hook('PostToolUse', { ...RAN, tool_name: 'Read', tool_input: { file_path: '/a' } });
+    expect(it.driver.readiness()).toBe('prompt_up');
+    expect(it.pty.input.state).toBe('draft');
+  });
+
+  for (const [name, before, during] of [
+    ['a letter was typed after it', '', ['1', 'a']],
+    ['it was pressed in the box, with no prompt up', '1', []],
+    ['it follows text in the box', 'a', ['1']],
+  ] as const)
+    test(`not when ${name}`, async () => {
+      await it.took('from the terminal');
+      if (before !== '') await it.type(before);
+      await ask();
+      for (const key of during) await it.type(key);
+      await ran();
+      await it.ended();
+      expect(it.driver.readiness()).toBe('tui_busy');
+      expect(await it.send('from the phone')).toEqual(refused('tui_busy'));
+    });
+
+  test('not while Remi left a text in the box', async () => {
+    await leave('delete it');
+    await ask();
+    await it.type('1');
+    await ran();
+    await it.ended();
+    expect(await it.send('from the phone')).toEqual(refused('tui_busy'));
+    expect(it.pty.input).toMatchObject({ unsentKind: 'message', mayHoldText: true });
+  });
+});
+
 describe('ordinary chat after a recovery that proves nothing', () => {
   // Stop still closes without typing then. The session was to end anyway.
   test('an edited text that was sent, once a person clears the box', async () => {

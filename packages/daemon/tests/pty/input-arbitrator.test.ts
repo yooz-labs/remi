@@ -554,6 +554,27 @@ describe('WrapperInputArbitrator', () => {
     });
   });
 
+  test('the end of a prompt drops only digits that were pressed alone during it', () => {
+    for (const [keys, state] of [
+      [['1'], 'clean'],
+      [['1', '2'], 'clean'],
+      [['1', 'a'], 'draft'],
+      [['1', 'a', BACKSPACE], 'clean'],
+      [['12'], 'draft'],
+      [['1', '\r'], 'draft'],
+      // The message went out, and the digit begins the next one.
+      [[...'fix it', '\r', '1'], 'draft'],
+    ] as const) {
+      const input = new WrapperInputArbitrator(() => true);
+      for (const key of keys) input.observeWrite(key, 'local');
+      input.notePromptOver();
+      expect([keys, input.state]).toEqual([keys, state]);
+    }
+    const box = typed('1');
+    box.notePromptOver();
+    expect(box.state).toBe('draft');
+  });
+
   test('what Remi left stays a draft when an Enter is confirmed without its text', () => {
     const input = new WrapperInputArbitrator(noPrompt);
     input.noteUnsent('left', 'message');
