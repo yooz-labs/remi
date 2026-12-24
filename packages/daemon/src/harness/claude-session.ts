@@ -81,6 +81,7 @@ import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
 import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
 import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
+import { isPromptUp } from './managed-pty-driver.ts';
 import type {
   CompactionGuardResult,
   CompactionOutcome,
@@ -570,6 +571,7 @@ export async function createClaudeSession(
         // reset) -- ask the bar to repaint immediately instead of leaving row
         // N unprotected until the next tick or the heartbeat.
         observeLocalPtyOutput,
+        promptUp: () => isPromptUp(decisions),
         ...(ctx.onLocalWriteDetach !== undefined && {
           onLocalWriteDetach: ctx.onLocalWriteDetach,
         }),

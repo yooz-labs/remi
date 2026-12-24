@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
 
+/** Most of these are about typing into the message box, with no prompt over it. */
+const noPrompt = () => false;
+
 function typed(...writes: string[]): WrapperInputArbitrator {
-  const input = new WrapperInputArbitrator();
+  const input = new WrapperInputArbitrator(noPrompt);
   for (const write of writes) input.observeWrite(write, 'local');
   return input;
 }
@@ -34,7 +37,7 @@ const REPLIES: Record<string, string> = {
 
 describe('WrapperInputArbitrator', () => {
   test('is clean until something is typed', () => {
-    expect(new WrapperInputArbitrator().state).toBe('clean');
+    expect(new WrapperInputArbitrator(noPrompt).state).toBe('clean');
   });
 
   for (const [name, reply] of Object.entries(REPLIES)) {
@@ -157,7 +160,7 @@ describe('WrapperInputArbitrator', () => {
     expect(input.state).toBe('clean');
 
     // The same when Remi wrote the Enter.
-    const remi = new WrapperInputArbitrator();
+    const remi = new WrapperInputArbitrator(noPrompt);
     remi.noteEnter();
     remi.observeWrite('x', 'attach');
     remi.noteHarnessSubmit();
@@ -191,7 +194,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test("the signal for Remi's own message does not confirm a person's later Enter", () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     input.noteEnter();
     expect(input.state).toBe('clean');
     input.observeWrite('two\r', 'local');
@@ -213,7 +216,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('markDraft stands for text nobody typed, and Ctrl-U clears it', () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     input.markDraft();
     expect(input.state).toBe('draft');
     expect(input.generation).toBe(0);
@@ -234,7 +237,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('bytes and text are read alike, also a character split across two writes', () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     const bytes = new TextEncoder().encode('é');
     input.observeWrite(bytes.slice(0, 1), 'attach');
     input.observeWrite(bytes.slice(1), 'attach');
@@ -244,7 +247,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('the two origins do not share an unfinished sequence', () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     input.observeWrite('\x1b]11;rgb:', 'local');
     input.observeWrite('a', 'attach');
     expect(input.state).toBe('draft');
@@ -355,7 +358,7 @@ describe('WrapperInputArbitrator', () => {
 
   describe('bare Escape', () => {
     const escapes = (...writes: string[]) => {
-      const input = new WrapperInputArbitrator();
+      const input = new WrapperInputArbitrator(noPrompt);
       const seen: string[] = [];
       input.onBareEscape((origin) => seen.push(origin));
       for (const write of writes) input.observeWrite(write, 'attach');
@@ -396,5 +399,77 @@ describe('WrapperInputArbitrator', () => {
       input.observeWrite('\x1b', 'local');
       expect(seen).toBe(1);
     });
+  });
+
+  describe('a key that went to a prompt', () => {
+    const CLEARING = {
+      'Ctrl-C': '\x03',
+      'Ctrl-U': '\x15',
+      'Ctrl-U, kitty form': '\x1b[117;5u',
+      Backspace: BACKSPACE,
+    };
+    const UP: Record<string, (() => boolean) | undefined> = {
+      'is up': () => true,
+      'is not known': undefined,
+      'cannot be read': () => {
+        throw new Error('no signal');
+      },
+    };
+    for (const [when, promptUp] of Object.entries(UP))
+      test(`clears nothing while a prompt ${when}`, () => {
+        for (const [name, key] of Object.entries(CLEARING)) {
+          const input = new WrapperInputArbitrator(promptUp);
+          input.observeWrite('a', 'local');
+          input.observeWrite(key, 'local');
+          expect([name, input.state]).toEqual([name, 'draft']);
+          const left = new WrapperInputArbitrator(promptUp);
+          left.noteUnsent('left', 'message');
+          left.observeWrite(key, 'local');
+          expect([name, left.state, left.unsentKind]).toEqual([name, 'draft', 'message']);
+        }
+      });
+
+    test('is told by the prompt at that key, not before or after it', () => {
+      let up = true;
+      const input = new WrapperInputArbitrator(() => up);
+      input.noteUnsent('left', 'message');
+      input.observeWrite('\x15', 'local');
+      up = false;
+      expect(input.unsentKind).toBe('message');
+      input.observeWrite('\x15', 'local');
+      up = true;
+      expect([input.state, input.unsentKind, input.mayHoldText]).toEqual(['clean', null, true]);
+    });
+
+    test('is no Enter that a report can confirm, whoever pressed it', () => {
+      for (const enter of [
+        (input: WrapperInputArbitrator) => input.observeWrite('\r', 'local'),
+        (input: WrapperInputArbitrator) => input.noteEnter('left'),
+      ]) {
+        let up = true;
+        const input = new WrapperInputArbitrator(() => up);
+        input.noteUnsent('left', 'message');
+        enter(input);
+        up = false;
+        input.noteHarnessSubmit('left');
+        expect([input.state, input.unsentKind]).toEqual(['draft', 'message']);
+        // The next one, in the box, is.
+        input.observeWrite('x', 'local');
+        input.observeWrite('\r', 'local');
+        input.noteHarnessSubmit('leftx');
+        expect([input.state, input.unsentKind, input.mayHoldText]).toEqual(['clean', null, false]);
+      }
+    });
+  });
+
+  test('what Remi left stays a draft when an Enter is confirmed without its text', () => {
+    const input = new WrapperInputArbitrator(noPrompt);
+    input.noteUnsent('left', 'message');
+    input.observeWrite('\r', 'local');
+    input.noteHarnessSubmit(); // As at the end of a command.
+    expect([input.state, input.unsentKind]).toEqual(['draft', 'message']);
+    // A person clears the box. Chat goes on, and only a Stop still wants the proof.
+    input.observeWrite('\x15', 'local');
+    expect([input.state, input.unsentKind, input.mayHoldText]).toEqual(['clean', null, true]);
   });
 });

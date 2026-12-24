@@ -7,8 +7,12 @@
  * one.
  *
  * Text that Remi itself wrote and did not send (`noteUnsent`) is kept, in memory only, because the
- * agent's own report of that text is the one proof that it left the box. `state` can turn `clean`
- * without that proof, by a Ctrl-C or by a command's end, so a Stop reads `mayHoldText`.
+ * agent's own report of that text is the one proof that it left the box. It is a draft until then, or
+ * until a person clears the box. For a Stop only the proof counts (`mayHoldText`).
+ *
+ * A key that a person pressed while a prompt was up went to that prompt. It can make a draft here, and
+ * never ends one: no Ctrl-C, Ctrl-U or Backspace clears anything then, and no Enter is one that a
+ * later report could confirm. Where nobody can say whether a prompt is up, one counts as up.
  *
  * A terminal also answers the agent's queries on the same input. Focus changes, cursor reports,
  * device attributes, mode reports, mouse events and operating system command (OSC) or device
@@ -79,18 +83,22 @@ interface Box {
 
 /** Text that Remi wrote into the box without an Enter that certainly followed. */
 interface UnsentText {
+  /** Counts up, from 1. */
+  readonly number: number;
   readonly text: string;
   /** `insertion` waits there on purpose, such as an image, for the message that takes it along. */
   readonly kind: 'message' | 'insertion';
+  /** A person pressed Ctrl-C or Ctrl-U in the box since. That may have left a part of it. */
+  readonly cleared: boolean;
 }
 
 /** An Enter that no submit signal has confirmed yet. */
 interface PendingEnter {
   /** Whether it left a person's draft open. */
   readonly draft: boolean;
-  /** What Remi had left in the box before it. */
-  readonly unsent: readonly UnsentText[];
-  /** Remi's own message of this Enter, kept only when `unsent` needs it as proof. */
+  /** The last of Remi's texts that were in the box before it, by number; 0 for none. */
+  readonly after: number;
+  /** Remi's own message of this Enter, kept only when a text before it needs it as proof. */
   readonly message: string;
 }
 
@@ -114,6 +122,9 @@ export class WrapperInputArbitrator {
    */
   private pendingEnters: PendingEnter[] = [];
   private unsent: readonly UnsentText[] = [];
+  private lastUnsent = 0;
+  /** Whether a prompt was up when the write that is being read reached the terminal. */
+  private toPrompt = true;
   /** A message may be coming back into the box; the driver is finding out. */
   private mayComeBack = false;
   private humanBytes = 0;
@@ -123,10 +134,13 @@ export class WrapperInputArbitrator {
   };
   private readonly escapeListeners = new Set<BareEscapeListener>();
 
+  /** `promptUp` is the signal that chat and Stop read. Left out, nobody knows, so one counts as up. */
+  constructor(private readonly promptUp: () => boolean = () => true) {}
+
   get state(): DraftState {
     const undecided = Object.values(this.parsers).some((parser) => parser.undecided > 0);
     const open = this.current.draft || this.pendingEnters.some((enter) => enter.draft);
-    return undecided || open ? 'draft' : 'clean';
+    return undecided || open || this.unsentKind !== null ? 'draft' : 'clean';
   }
 
   /**
@@ -139,11 +153,12 @@ export class WrapperInputArbitrator {
 
   /**
    * What Remi left in the box, for the other writers of a text and an Enter. Null also when a person
-   * cleared the box since, as far as `state` can tell: otherwise they could never write again.
+   * cleared the box since: otherwise they could not write again without proof.
    */
   get unsentKind(): UnsentText['kind'] | null {
-    if (this.unsent.length === 0 || this.state === 'clean') return null;
-    return this.unsent.some((each) => each.kind === 'message') ? 'message' : 'insertion';
+    const left = this.unsent.filter((each) => !each.cleared);
+    if (left.length === 0) return null;
+    return left.some((each) => each.kind === 'message') ? 'message' : 'insertion';
   }
 
   /**
@@ -167,6 +182,7 @@ export class WrapperInputArbitrator {
 
   /** One raw write that reached the terminal. */
   observeWrite(data: string | Uint8Array, origin: TerminalInputOrigin): void {
+    this.toPrompt = this.isPromptUp();
     const parser = this.parsers[origin];
     const text = typeof data === 'string' ? data : parser.decoder.decode(data, { stream: true });
     if (text === '') return;
@@ -200,13 +216,22 @@ export class WrapperInputArbitrator {
    * next one. Not for an Enter that answers a dialog: no submit signal would ever confirm it.
    */
   noteEnter(message = ''): void {
-    const { unsent } = this;
+    // An Enter that went to a prompt sent nothing of what was in the box.
+    const after = this.unsent.length > 0 && !this.isPromptUp() ? this.lastUnsent : 0;
     this.pendingEnters.push({
       draft: this.current.draft,
-      unsent,
-      message: unsent.length > 0 ? message : '',
+      after,
+      message: after > 0 ? message : '',
     });
     this.current = emptyBox();
+  }
+
+  private isPromptUp(): boolean {
+    try {
+      return this.promptUp();
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -222,16 +247,18 @@ export class WrapperInputArbitrator {
    */
   noteHarnessSubmit(reported?: string): void {
     const enter = this.pendingEnters.shift();
-    if (enter === undefined || reported === undefined || enter.unsent.length === 0) return;
-    const texts = [enter.message, ...enter.unsent.map((each) => each.text)].map(comparable);
+    if (enter === undefined || reported === undefined || enter.after === 0) return;
+    const before = this.unsent.filter((each) => each.number <= enter.after);
+    const texts = [enter.message, ...before.map((each) => each.text)].map(comparable);
     const seen = comparable(reported);
     if (!texts.some((text) => text !== '' && seen.includes(text))) return;
-    this.unsent = this.unsent.filter((each) => !enter.unsent.includes(each));
+    this.unsent = this.unsent.filter((each) => each.number > enter.after);
   }
 
   /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayHoldText`. */
   noteUnsent(text: string, kind: UnsentText['kind']): void {
-    this.unsent = [...this.unsent, { text, kind }];
+    this.lastUnsent += 1;
+    this.unsent = [...this.unsent, { number: this.lastUnsent, text, kind, cleared: false }];
     this.markDraft();
   }
 
@@ -461,6 +488,8 @@ export class WrapperInputArbitrator {
         return;
       case '\x03': // Ctrl-C
       case '\x15': // Ctrl-U
+        if (this.toPrompt) return;
+        this.unsent = this.unsent.map((each) => ({ ...each, cleared: true }));
         this.current = emptyBox();
         this.pendingEnters = [];
         return;
@@ -489,7 +518,7 @@ export class WrapperInputArbitrator {
   }
 
   private backspace(): void {
-    if (!this.current.draft || !this.current.simple) return;
+    if (this.toPrompt || !this.current.draft || !this.current.simple) return;
     this.current.characters -= 1;
     if (this.current.characters === 0) this.current = emptyBox();
   }
@@ -497,7 +526,7 @@ export class WrapperInputArbitrator {
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
     // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
-    if (this.current.draft) this.noteEnter();
+    if (this.current.draft && !this.toPrompt) this.noteEnter();
   }
 
   private human(raw: string): void {

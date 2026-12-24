@@ -73,7 +73,13 @@ async function open(
   const script = `stty raw -echo; printf '${on}${options.startup ?? ''}READY'; ${then}`;
   let output = '';
   const session = new PTYSession(
-    { command: '/bin/sh', args: ['-c', script], env: { FILE: file }, ...options.config },
+    {
+      command: '/bin/sh',
+      args: ['-c', script],
+      env: { FILE: file },
+      promptUp: () => false,
+      ...options.config,
+    },
     {
       ...options.events,
       onData: (data) => {

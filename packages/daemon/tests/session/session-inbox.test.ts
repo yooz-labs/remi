@@ -68,8 +68,15 @@ async function claudeRig(
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-inbox-'));
   const out = path.join(dir, 'stdin.log');
   const holder: { rig?: ClaudeRig } = {};
+  const state = { hookOpen: false, promptUp: null as unknown, binding: 'claude-session-1' };
   const pty = new PTYSession(
-    { command: '/bin/sh', args: ['-c', RECORDER], env: { OUT: out }, cwd: dir },
+    {
+      command: '/bin/sh',
+      args: ['-c', RECORDER],
+      env: { OUT: out },
+      cwd: dir,
+      promptUp: () => state.hookOpen || state.promptUp !== null,
+    },
     {},
     {
       submitDelay: async () => {
@@ -80,7 +87,6 @@ async function claudeRig(
   );
   await pty.start();
   await sleep(150); // let the shell reach `read`
-  const state = { hookOpen: false, promptUp: null as unknown, binding: 'claude-session-1' };
   const decisions: DecisionChannel = {
     answerValidity: () => ({ kind: 'closed' }) as ReturnType<DecisionChannel['answerValidity']>,
     answerHeld: () => 'unknown' as never,
@@ -261,9 +267,33 @@ describe('Claude worker through the guarded PTY path', () => {
     // Only the owner's hand-back clears the fence; readiness is then observed afresh.
     expect(await rig.inbox.handBack()).toEqual({ outcome: 'accepted' });
     rig.writer.noteStatus('idle');
+    // It does not empty the message box, so the message waits as it does behind a prompt.
+    const waits = { outcome: 'refused', code: 'prompt_up' } as const;
+    expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(waits);
+    // A key that went to a prompt does not empty it either.
+    rig.state.hookOpen = true;
+    await rig.pty.write('\x15', undefined, 'local');
+    rig.state.hookOpen = false;
+    expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(waits);
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+    // The person clears it at the terminal, and the same request goes.
+    await rig.pty.write('\x15', undefined, 'local');
     expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(accepted());
     await until(() => rig.lines().length === 1, 'the line after hand-back');
-    expect(rig.lines()).toEqual(['halfafter']);
+    expect(rig.lines()).toEqual(['after']);
+  });
+
+  test('text that a person left without its Enter holds a message that was already queued', async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    // Not through the inbox, so that only the terminal itself knows of it.
+    const left = rig.pty.submitInput('from the app', (phase) => phase === 'text');
+    const queued = rig.inbox.sendAgent('q', 'parent', 'after');
+    await left;
+    expect(await queued).toEqual({ outcome: 'refused', code: 'prompt_up' });
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
   });
 
   test('a status between the text and its Enter refuses the Enter and fences agent input', async () => {

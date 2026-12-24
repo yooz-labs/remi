@@ -33,6 +33,7 @@ import {
   type StoredSession,
 } from '../../session/session-store.ts';
 import { shellQuote } from '../../session/shell-quote.ts';
+import { isPromptUp } from '../managed-pty-driver.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
@@ -496,6 +497,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      promptUp: () => isPromptUp(decisions),
       ...(deps.observeLocalPtyOutput !== undefined && {
         observeLocalPtyOutput: deps.observeLocalPtyOutput,
       }),

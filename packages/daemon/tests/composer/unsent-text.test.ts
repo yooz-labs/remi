@@ -147,6 +147,79 @@ describe('what shows that the text is gone', () => {
   });
 });
 
+describe('a key that went to a prompt', () => {
+  test('gives no writer the box back, and a later one in the box does', async () => {
+    await leave('delete it');
+    await it.prompt();
+    await it.type('\x15');
+    await it.type('\x03');
+    await it.promptClosed();
+    const left = `${paste('delete it')}\x15\x03`;
+    expect(await it.send('next')).toEqual(refused('tui_busy'));
+    await it.legacy('next');
+    expect(it.replies).toMatchObject([{ type: 'error', code: 'INPUT_NOT_DELIVERED' }]);
+    expect(await it.session.compact?.({}, () => ({ ok: true }))).toMatchObject({
+      outcome: 'refused',
+      code: 'rejected',
+    });
+    expect(await it.settled()).toBe(left);
+    await it.type('\x15');
+    await it.legacy('next');
+    expect(await it.settled()).toBe(`${left}\x15next\r`);
+  });
+
+  test('is no Enter that sent the text, although a report then holds the same words', async () => {
+    await leave('delete it');
+    await it.prompt();
+    await it.type('\r');
+    // It ends the prompt too, as in production.
+    await it.took('delete it');
+    await it.promptClosed();
+    expect(it.pty.input.mayHoldText).toBe(true);
+    expect(await it.send('next')).toEqual(refused('tui_busy'));
+    it.replies.length = 0;
+    it.stop();
+    await closedWith(`${paste('delete it')}\r`);
+  });
+});
+
+describe('ordinary chat after a recovery that proves nothing', () => {
+  // Stop still closes without typing then. The session was to end anyway.
+  test('an edited text that was sent, once a person clears the box', async () => {
+    await leave('delete it');
+    await it.type(' not');
+    await it.type('\r');
+    await it.took('something else');
+    await it.ended();
+    expect(await it.send('next')).toEqual(refused('tui_busy'));
+    await it.type('\x15');
+    const sent = it.send('next');
+    await until(() => it.bytes().endsWith(`${paste('next')}\r`), 'the message');
+    await it.took('next');
+    expect(await sent).toMatchObject({ outcome: 'accepted' });
+  });
+
+  test('an Enter that arrived although its write failed, once a person clears the box', async () => {
+    const terminal = Reflect.get(Reflect.get(it.pty, 'process'), 'terminal');
+    const write = terminal.write.bind(terminal);
+    it.beforeEnter(() => {
+      terminal.write = (data: string) => {
+        write(data);
+        throw new Error('after the write');
+      };
+    });
+    expect(await it.send('hello')).toEqual(uncertain('delivery_unknown'));
+    terminal.write = write;
+    await it.took('hello');
+    await it.ended();
+    expect(await it.send('next')).toEqual(refused('tui_busy'));
+    await it.type('\x03');
+    await it.legacy('next');
+    expect(await it.settled()).toBe(`${paste('hello')}\r\x03next\r`);
+    expect(it.replies).toEqual([]);
+  });
+});
+
 describe('the other writers of a text and an Enter', () => {
   test("an older client's message is refused, and takes an inserted image along", async () => {
     await leave('delete it');

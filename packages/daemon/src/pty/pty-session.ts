@@ -79,6 +79,12 @@ export interface PTYSessionConfig {
    * the output that holds it was passed on, because a terminal can detach. Default: always true.
    */
   readonly hasLocalTerminal?: () => boolean;
+
+  /**
+   * Whether a prompt is up in the program, by the signal that chat and Stop read. It decides whether a
+   * person's key reached the message box (`input`). Left out, a prompt counts as up.
+   */
+  readonly promptUp?: () => boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -165,7 +171,7 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
-  private readonly config: Required<PTYSessionConfig>;
+  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp'>>;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
 
@@ -178,7 +184,7 @@ export class PTYSession {
   /** The terminal modes the program has set, read from its output. */
   readonly modes = new VtModeObserver();
   /** What a person typed into this terminal and has not sent. */
-  readonly input = new WrapperInputArbitrator();
+  readonly input: WrapperInputArbitrator;
   /** The state the program reports about itself (OSC 7501). */
   readonly agentState = new AgentStateObserver({
     onQuery: () => this.answerAgentStateQuery(),
@@ -200,6 +206,7 @@ export class PTYSession {
   ) {
     this.id = generateId();
     this.createdAt = now();
+    this.input = new WrapperInputArbitrator(config.promptUp);
     this.events = events;
     this.submitDelay =
       dependencies.submitDelay ?? (() => new Promise((resolve) => setTimeout(resolve, 50)));

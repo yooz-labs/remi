@@ -108,6 +108,8 @@ export interface PtySessionSetupDeps {
    * early (#1885).
    */
   onLocalWriteDetach?: () => void;
+  /** Whether a prompt is up in the program (`PTYSessionConfig.promptUp`). */
+  promptUp?: () => boolean;
 }
 
 export interface PtySessionSetupArgs {
@@ -240,6 +242,7 @@ export function createPtySessionForSession(
     exitProcess = (code: number) => process.exit(code),
     observeLocalPtyOutput,
     onLocalWriteDetach,
+    promptUp,
   } = deps;
   const { sessionId, workingDirectory, extraArgs, passThrough, reservedRows = 0, launch } = args;
 
@@ -277,6 +280,7 @@ export function createPtySessionForSession(
       env,
       completeEnv: launch?.completeEnv ?? false,
       hasLocalTerminal: () => localTerminalFd() !== null,
+      ...(promptUp !== undefined && { promptUp }),
     },
     {
       onRawData: (data: Uint8Array) => {

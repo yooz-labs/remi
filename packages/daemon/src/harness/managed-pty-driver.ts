@@ -39,6 +39,10 @@ const ENTER_COMMIT_MS = 250;
 /** With this as its first visible character, a message can run as a shell command (E6). */
 const SHELL_COMMAND = /^[\s\p{Cf}]*!/u;
 
+/** The signal that chat and Stop read, for the driver and for the terminal's own `input`. */
+export const isPromptUp = (decisions: DecisionChannel): boolean =>
+  promptUpFor(decisions, decisions.screen) !== null;
+
 type Turn = 'idle' | 'claimed' | 'running' | 'stopping' | 'interrupted';
 
 export interface ManagedPtyOptions {
@@ -310,7 +314,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (this.closed || !pty.isRunning) return 'unavailable';
     if (!this.options.started()) return 'starting';
     if (!this.takesPaste()) return 'unavailable';
-    if (promptUpFor(decisions, decisions.screen) !== null) return 'prompt_up';
+    if (isPromptUp(decisions)) return 'prompt_up';
     if (pty.agentState.state === 'blocked') return 'prompt_up';
     if (this.putBackCheck !== null || pty.input.state === 'draft') return 'tui_busy';
     return this.options.blocked?.(phase) ?? null;
