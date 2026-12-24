@@ -17,6 +17,8 @@ struct UnifiedComposerRenderTests {
         let box: ComposerPresentation
         var draft = "Please also cover the empty list"
         var row: RemiOutgoingState?
+        /// The session is reached the older way, and its draft has an image that expired.
+        var olderPath = false
         /// The line under the field, if any.
         var line: String?
         /// What the chip says, if there is one.
@@ -49,6 +51,7 @@ struct UnifiedComposerRenderTests {
               row: .composerLostWhileQueued, line: ComposerCopy.lostWhileQueued, action: "Reconnect"),
         Scene(name: "image", box: ready(image: .ready), chip: "Image attached", sends: true),
         Scene(name: "image-expired", box: ready(image: .expired), chip: ComposerCopy.imageExpired),
+        Scene(name: "older-path-image", box: ready(), olderPath: true, line: ComposerCopy.removeImage, chip: ComposerCopy.imageExpired),
         Scene(name: "refused-newer-draft", box: ready(.refused(.busy)), draft: "A newer draft",
               row: .composerUnsent(.busy, .draftInTheWay), line: ComposerCopy.sentence(.busy), sends: true),
         Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.busy, .offered),
@@ -85,9 +88,9 @@ struct UnifiedComposerRenderTests {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             RemiSessionInteractionBar(
-                draft: draft, state: .liveMain(promptWaiting: false), composer: scene.box, onReconnect: {},
+                draft: draft, state: .liveMain(promptWaiting: false), composer: scene.olderPath ? nil : scene.box, onReconnect: {},
                 imageAttachment: RemiImageAttachmentActions(
-                    state: ImageAttachmentState(phase: scene.box.image == .none ? .idle : .expired(message: "")),
+                    state: ImageAttachmentState(phase: scene.chip == nil ? .idle : .expired(message: ""), holdsText: scene.olderPath),
                     onChooseFile: {}, onClearStatus: { _ in }),
                 onSend: { _ in true }, onInterrupt: nil)
             .environment(\.remiOpaqueSurfaces, true)
@@ -108,7 +111,8 @@ struct UnifiedComposerRenderTests {
             RemiBoardTile<EmptyView>(
                 session: RemiSessionSummary(
                     id: "render", machineName: "Studio", name: "Empty list", harness: "opencode", project: "example",
-                    status: .idle, isLive: true, acceptsTypedChat: scene.box.state == .ready, composer: scene.box),
+                    status: .idle, isLive: true, acceptsTypedChat: scene.box.state == .ready,
+                    composer: scene.olderPath ? nil : scene.box, imageHoldsText: scene.olderPath),
                 tileKey: "render", size: .regular, isPinned: false, entries: UnifiedComposerRenderTests.entries(of: scene), draft: draft,
                 focus: $focus, onOpen: {}, onSend: { _ in true }, onTogglePin: {},
                 extras: RemiBoardTileExtras(onReconnectComposer: {}, onPutBackOutgoing: { _ in }))
