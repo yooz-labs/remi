@@ -55,6 +55,7 @@ import {
   type TakenImages,
   UnifiedComposerController,
 } from '@/lib/unified-composer';
+import { type SentImage, SentImages } from '@/lib/sent-images';
 import { STRUCTURED_CHAT_CAPABILITY } from '@remi/shared';
 import type { ConnectionId, ConnectionState, ConnectionStatus } from '@/types';
 import { type ClientSigningIdentity, signClient } from '@/lib/client-signer';
@@ -421,6 +422,8 @@ export interface UseConnectionManagerOptions {
   clientVersion?: string;
   /** Whether to automatically reconnect on connection drop (default: true) */
   autoReconnect?: boolean;
+  /** Whether the chat shows previews of sent images without a tap (default: true) */
+  imagePreviews?: boolean;
 }
 
 /** Hook return value */
@@ -471,6 +474,14 @@ export interface UseConnectionManagerReturn {
   removeComposerImage: (sessionId: UUID, imageId: string) => void;
   /** The session is reached over this connection now: images from another one expire. */
   routeComposerImages: (connectionId: ConnectionId, sessionId: UUID) => void;
+  /** Previews of the images that this page sent, by the request ID of their message. */
+  sentImages: ReadonlyMap<string, readonly SentImage[]>;
+  /** Make the previews of one message, when that waited for a person. */
+  loadSentImages: (requestId: string) => void;
+  /** A message, or a session with all of them, is gone from this page. */
+  forgetSentImages: (
+    gone: { readonly requestId: string } | { readonly sessionId: string },
+  ) => void;
   /**
    * Send the text and every image of the draft in one request, on the unified path only. `report`
    * gets each outcome, and the images that went out with it.
@@ -637,6 +648,7 @@ export function useConnectionManager(
     clientId = 'remi-web',
     clientVersion = '0.0.1',
     autoReconnect = true,
+    imagePreviews = true,
   } = options;
 
   const connectionsMapRef = useRef<Map<ConnectionId, ManagedConnection>>(new Map());
@@ -644,6 +656,23 @@ export function useConnectionManager(
   const [composerImages, setComposerImages] = useState<ReadonlyMap<string, readonly ComposerImage[]>>(
     new Map(),
   );
+  const [sentImages, setSentImages] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
+  const previewsRef = useRef<SentImages | null>(null);
+  previewsRef.current ??= new SentImages(() => setSentImages(previewsRef.current?.all ?? new Map()));
+  const previews = previewsRef.current;
+  /** The sessions that a person asked to stop, by request. */
+  const stopsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    previews.eager = imagePreviews;
+  }, [previews, imagePreviews]);
+  // The identity was removed, here or in another tab.
+  useEffect(() => {
+    const signedOut = (event: Event) => {
+      if ((event as CustomEvent<string | null>).detail === null) previews.clear();
+    };
+    window.addEventListener('remi:identity-changed', signedOut);
+    return () => window.removeEventListener('remi:identity-changed', signedOut);
+  }, [previews]);
   const imagesRef = useRef<ComposerImages | null>(null);
   imagesRef.current ??= new ComposerImages({
     context: (connectionId, sessionId) =>
@@ -655,6 +684,7 @@ export function useConnectionManager(
         ? mc.client.sendImageStaging(request) : mc.client.send(request);
     },
     changed: () => setComposerImages(imagesRef.current?.all ?? new Map()),
+    previews,
   });
   const images = imagesRef.current;
   const onMessageRef = useRef(onMessage);
@@ -689,6 +719,7 @@ export function useConnectionManager(
   useEffect(() => {
     if (usesNativeIdentity() && !unlockedIdentity) {
       identityRef.current = null;
+      previews.clear();
       for (const mc of connectionsMapRef.current.values()) {
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
@@ -1102,6 +1133,11 @@ export function useConnectionManager(
           syncState();
         }
 
+        if (message.type === 'kill_session_response') {
+          const stopped = stopsRef.current.get(message.requestId);
+          stopsRef.current.delete(message.requestId);
+          if (message.success && stopped) previews.forgetSession(stopped);
+        }
         const browserStop = message.type === 'kill_session_response'
           ? mc.browserStopRequests?.get(message.requestId) : undefined;
         if (message.type === 'kill_session_response') mc.browserStopRequests?.delete(message.requestId);
@@ -1797,9 +1833,10 @@ export function useConnectionManager(
       connectionsMapRef.current.delete(connectionId);
       // Free the stagger slot (#685) so a later connection can reuse it.
       usedStaggerSlotsRef.current.delete(mc.staggerSlot);
+      previews.forgetConnection(connectionId);
       syncState();
     },
-    [syncState],
+    [previews, syncState],
   );
 
   // Disconnect all
@@ -1812,8 +1849,9 @@ export function useConnectionManager(
     }
     connectionsMapRef.current.clear();
     usedStaggerSlotsRef.current.clear();
+    previews.clear();
     syncState();
-  }, [syncState]);
+  }, [previews, syncState]);
 
   const sendToConnection = useCallback(
     (connectionId: ConnectionId, message: ProtocolMessage): boolean => {
@@ -1844,6 +1882,8 @@ export function useConnectionManager(
           pending.set(message.id, { sessionId: message.sessionId, attachment: mc.browserAttachment });
         }
       }
+      if (sent && message.type === 'kill_session_request')
+        stopsRef.current.set(message.id, message.sessionId);
       if (
         sent &&
         message.type === 'kill_session_request' &&
@@ -1990,7 +2030,7 @@ export function useConnectionManager(
         code: 'unavailable',
         message: 'message' in readiness ? readiness.message : 'Not connected.',
       };
-    const taken = images.take(connectionId, session.id);
+    const taken = images.take(connectionId, session.id, id);
     if (!taken)
       return {
         started: false,
@@ -2098,6 +2138,7 @@ export function useConnectionManager(
         mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
       }
       if (identityRef.current?.publicKeyRaw !== identity.publicKeyRaw) {
+        if (identityRef.current) previews.clear();
         for (const mc of connectionsMapRef.current.values()) {
           mc.approval.reset();
           mc.authAttempt = null;
@@ -2176,6 +2217,15 @@ export function useConnectionManager(
   const routeComposerImages = useCallback(
     (connectionId: ConnectionId, sessionId: UUID) => images.route(connectionId, sessionId),
     [images],
+  );
+
+  const loadSentImages = useCallback((requestId: string) => previews.load(requestId), [previews]);
+  const forgetSentImages = useCallback(
+    (gone: { readonly requestId: string } | { readonly sessionId: string }) =>
+      'requestId' in gone
+        ? previews.forgetMessage(gone.requestId)
+        : previews.forgetSession(gone.sessionId),
+    [previews],
   );
 
   const takeImageDraftForSend = useCallback(
@@ -2293,8 +2343,9 @@ export function useConnectionManager(
       connectionsMapRef.current.clear();
       usedStaggerSlotsRef.current.clear();
       images.dispose();
+      previews.clear();
     };
-  }, [images]);
+  }, [images, previews]);
 
   return {
     connections: connectionsState,
@@ -2375,6 +2426,9 @@ export function useConnectionManager(
     addComposerImage: (id, sessionId, file) => images.add(id, sessionId, file),
     removeComposerImage: (sessionId, imageId) => images.remove(sessionId, imageId),
     routeComposerImages,
+    sentImages,
+    loadSentImages,
+    forgetSentImages,
     submitComposer,
     requestBulletExpand,
     requestSessionList,

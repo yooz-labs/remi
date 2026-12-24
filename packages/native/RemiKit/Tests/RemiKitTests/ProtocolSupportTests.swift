@@ -20,11 +20,11 @@ struct ProtocolSupportTests {
             HubCapability.allCases.map(\.rawValue)
                 == [
                     "workspaces", "image_staging", "image_insertion", "structured_chat", "chat_acceptance",
-                    "browser_links", "file_download", "notifications", "session_profiles", "terminal_view",
-                    "subagent_board", "unified_composer",
+                    "browser_links", "file_download", "notifications", "session_profiles", "profile_status",
+                    "terminal_view", "subagent_board", "unified_composer",
                 ])
         #expect(HubCapability.terminalView.isAdvertisedByDaemons == true)
-        #expect(HubCapability.allCases.filter(\.isAdvertisedByDaemons).count == 12)
+        #expect(HubCapability.allCases.filter(\.isAdvertisedByDaemons).count == 13)
     }
 
     @Test func capabilityTextMatchesTheSharedRegistry() throws {
