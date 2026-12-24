@@ -4,6 +4,11 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Bun 1.5.0 (#1273):** Remi is built and tested with Bun 1.5.0 instead of 1.4.2.
+  On an Apple Silicon Mac a hub at rest used about 60% less processor time (22 ms instead of 56 ms per minute), and a hub with eight sessions at rest about 28% less.
+  The program is about twice as large (143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64), and a process uses about 10 MB more memory at rest.
+  The hub now ends a relay connection itself when the Worker does not answer its close; with the new Bun it would otherwise have reconnected 20 seconds later.
+
 ## [0.9.8] - 2026-12-23
 
 - **High CPU use in every remi process (`#1988`):** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process with a sibling session build one, also with no client connected. The list now takes one walk, and a status change builds none while nobody is connected.

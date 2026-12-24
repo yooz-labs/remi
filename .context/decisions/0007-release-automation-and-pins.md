@@ -48,6 +48,33 @@ acceptance. The preparation's Mac full suite passed; local Linux qualification
 remains open after three mDNS discovery failures in an internal-network fixture.
 Fresh hosted results and owner hardware evidence belong to the migration PR.
 
+## Amendment: Bun 1.5.0 (2026-12-24)
+
+The hosted checks, the release, the relay soak identity, both Dockerfiles and the Bun types moved to 1.5.0 together.
+`native-app.yml` no longer sets up Bun at all (37500c3d), so it has no pin.
+Two opt-in native fixtures still refuse any runtime but 1.3.11: `local-discovery-fixture.ts` and `recovery-probe-peer.ts` stop with `pinned Bun required`.
+Their tests advertise Bonjour services on the real network, so nobody has run them on 1.5.0 yet; `pairing-source-fixture.ts` moved, because its hub starts, answers and stops on 1.5.0.
+
+What changed for remi, found by the hosted checks and the relay tests:
+
+- **A WebSocket client's `close` event waits for the peer's Close frame, since 1.4.4.**
+  The relay Worker answers none, so the event came 20 s late with code 1006, and a hub that had given up its Worker control reconnected that much later.
+  A child that never answered stayed listed for 34 s more.
+  The hub now ends such connections itself (`packages/daemon/src/remote/unanswered-close.ts`).
+  1.4.5 behaves the same, so it was no way around this.
+- **A Worker close from its alarm ends the TCP connection 10 s later, and the event waits for that too.**
+  It reaches only sockets that were never admitted, where the hub has its own deadline; only test clients needed a change.
+- **A TLS send that leaves nothing buffered no longer reports a `drain`.**
+  Sends that report backpressure still do, on macOS and Linux. The terminal view releases a TLS frame on its receipt, not on the drain.
+- **The program is about twice as large**: 143 MB instead of 65 MB on macOS arm64, 164 MB instead of 85 MB on Linux x64.
+  The experimental `--trim` option gives 75 MB and 92 MB; it is not used, and has only been checked with `--version`.
+
+The decoder worker keeps its JIT off (#1417).
+On macOS 27.3 the compiled worker started 250 of 250 times with the JIT on, with 1.5.0 and with 1.4.2, so the trap seen on macOS 27.0.1 did not come back; changing the setting is a separate decision (#1993).
+
+A mixed state is normal during an update, because session daemons outlive the hub: a 1.4.2 hub with 1.5.0 sessions and the reverse passed the same program check on macOS arm64 and in Linux arm64 and x64 containers.
+The deployed Worker and a physical phone were not part of this qualification.
+
 ## Alternatives considered
 
 - **`npm install -g npm@latest` in the publish job:** what broke v0.6.19

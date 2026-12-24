@@ -6,7 +6,7 @@ import { createFixtureLifecycle } from './owned-fixture-lifecycle.ts';
 const own = fs.realpathSync(process.cwd());
 if (!basename(own).startsWith('remi-swift-pairing-') || fs.readdirSync(own).length !== 0)
   throw new Error('owned empty launch directory required');
-if (Bun.version !== '1.3.11') throw new Error('pinned Bun required');
+if (Bun.version !== '1.5.0') throw new Error('pinned Bun required');
 const lifecycle = createFixtureLifecycle();
 const state = join(own, 'state');
 process.env['REMI_HOME'] = state;
