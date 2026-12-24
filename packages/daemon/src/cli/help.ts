@@ -493,11 +493,13 @@ export function formatCommandHelp(
   table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
 ): string {
   const row = harnessSubcommand(command, table);
-  if (!row && !(command in commandHelp)) {
+  if (!row && !Object.hasOwn(commandHelp, command)) {
     return `No help available for '${command}'. Run 'remi --help' for all commands.`;
   }
+  const custom =
+    row && Object.hasOwn(harnessHelp, row.subcommand) ? harnessHelp[row.subcommand] : undefined;
   const lines = row
-    ? (harnessHelp[row.subcommand] ?? harnessPage(row))
+    ? (custom ?? harnessPage(row))
     : commandHelp[command as keyof typeof commandHelp];
   return ['', bold(`remi ${command}`), '', ...lines, ''].join('\n');
 }
