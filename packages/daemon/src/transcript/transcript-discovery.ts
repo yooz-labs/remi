@@ -93,8 +93,18 @@ export class TranscriptDiscovery {
    * Excludes sessions already managed by the daemon (by session ID).
    */
   discoverSessions(excludeSessionIds: Set<string> = new Set()): DiscoverableSession[] {
+    return this.discoverProfiledSessions(excludeSessionIds).map(({ session }) => session);
+  }
+
+  /**
+   * `discoverSessions`, each with the profile whose root won its ID, all from one scan. Asking
+   * `profileOfTranscript` per session instead walks every project directory again each time.
+   */
+  discoverProfiledSessions(
+    excludeSessionIds: Set<string> = new Set(),
+  ): { readonly session: DiscoverableSession; readonly profile: string | undefined }[] {
     const files = this.findTranscriptFiles();
-    const sessions: DiscoverableSession[] = [];
+    const sessions: { session: DiscoverableSession; profile: string | undefined }[] = [];
 
     for (const file of files) {
       if (excludeSessionIds.has(file.sessionId)) {
@@ -103,7 +113,7 @@ export class TranscriptDiscovery {
 
       const session = this.fileToDiscoverableSession(file);
       if (session) {
-        sessions.push(session);
+        sessions.push({ session, profile: file.profile });
       }
 
       if (sessions.length >= this.config.maxResults) {

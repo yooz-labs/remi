@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **High CPU use in every remi process:** Since 0.9.1, building a session list walked every folder in `~/.claude/projects` again for each transcript that it listed, and each session's status change made every remi process with a sibling session build one, also with no client connected. The list now takes one walk, and a status change builds none while nobody is connected.
+
 ## [0.9.7] - 2026-12-22
 
 - **Remote profile listing and `remi new recent` alias (`#1956`):** Added `remi profile ls --host <host> [--port <port>]` to query configured profiles from a remote Remi hub over the authenticated WebSocket connection, and added `remi new recent` as a positional alias for `remi new --recent`.
