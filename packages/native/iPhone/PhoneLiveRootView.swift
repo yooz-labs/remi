@@ -165,7 +165,10 @@ struct PhoneLiveRootView: View {
         }
         // Secure (WSS) profiles live in their own file, read before any of them is dialed and
         // never written through the legacy store (#1641).
-        .task { store.reconcileSecureProfiles(from: .shared) }
+        .task {
+            store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
+        }
         // Retries a failed read (for example before first unlock) and any unsaved change.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -652,14 +655,24 @@ struct PhoneLiveRootView: View {
                 notificationStates: store.pairedNotificationStates,
                 onRevokeNotifications: relayNotifications.revoke,
                 profiles: PhoneMachineProfilesEntry(
+                    count: { state in store.lastKnownProfileStatus(machineID: state.id)?.profiles.count },
                     note: { state in
                         if case .incapable(let message) = store.accountProfileSupport(machineID: state.id) { return message }
                         return nil
                     },
-                    content: { state in AnyView(RemiMachineProfilesView(store: store, machineID: state.id)) }
+                    content: { state in
+                        AnyView(
+                            RemiProfileManagerView(
+                                store: store,
+                                machineID: state.id,
+                                sessionCountsByProfile: sessionCountsByProfile(for: state),
+                                style: .adaptive
+                            )
+                        )
+                    }
                 )
             )
-            .presentationSizing(.form)
+            .presentationSizing(.page)
         }
     }
 
@@ -684,6 +697,16 @@ struct PhoneLiveRootView: View {
 
     private var availableSessionMachines: [MachineState] {
         store.machines.filter { $0.status == .connected }
+    }
+
+    private func sessionCountsByProfile(for machine: MachineState) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for session in machine.sessions where session.source == "daemon" || session.canResume == true {
+            let evidence = store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
+            let profileID = evidence.profile?.id ?? AccountProfileID.builtInDefault
+            counts[profileID, default: 0] += 1
+        }
+        return counts
     }
 
     /// The notice the Board, the Inbox and a session screen show, one at a time, in the order `dismissNotice` clears them.

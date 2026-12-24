@@ -13,6 +13,7 @@ struct MacLiveRootView: View {
     @SceneStorage("remi.mac.column-layout") private var columnLayoutStorage = ""
     @SceneStorage("remi.mac.drafts") private var draftsStorage = ""
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openSettings) private var openSettings
     @State private var draftBox = MacDraftBox()
     @State private var draftFlush: Task<Void, Never>?
     @State private var showingInbox = false
@@ -70,6 +71,10 @@ struct MacLiveRootView: View {
                 )
                     .tag(RemiMacSidebarSelection.machine(machine.id))
                     .contextMenu {
+                        Button("Profiles and Usage…", systemImage: "person.crop.rectangle.stack") {
+                            openProfiles(for: machine.id)
+                        }
+                        Divider()
                         PairedNotificationControls(state: store.pairedNotificationState(for: machine.endpoint),
                             busy: relayNotifications.enabling, connected: machine.status == .connected,
                             enable: { relayNotifications.enable(on: machine.endpoint) },
@@ -316,6 +321,7 @@ struct MacLiveRootView: View {
             // Secure (WSS) profiles live in their own file, read before any of them is dialed
             // and never written through the legacy store (#1641).
             store.reconcileSecureProfiles(from: .shared)
+            store.restoreProfileStatus(from: .shared)
             restoreColumnLayout()
             reconcileNavigation()
             await notificationPermission.refresh()
@@ -1060,7 +1066,8 @@ struct MacLiveRootView: View {
             needsYouSessionCount: allSessions.count { $0.status == .needsYou },
             sessionListCount: showingInbox ? 0 : visibleSessions.count,
             reconnect: RemiMacCommandAvailability.Reconnect.resolve(recovery: selectedRecovery),
-            showsInbox: showingInbox || showingBoard
+            showsInbox: showingInbox || showingBoard,
+            hasSelectedMachine: selectedMachine != nil && !showingInbox
         )
     }
 
@@ -1081,6 +1088,9 @@ struct MacLiveRootView: View {
             previousNeedsYou: { jumpToNeedsYou(offset: -1) },
             moveMachine: { moveMachineSelection(offset: $0) },
             reconnect: reconnectSelectedMachine,
+            showProfiles: {
+                if let machine = selectedMachine { openProfiles(for: machine.id) }
+            },
             canCreateSession: !sessionCreationMachines.isEmpty,
             newSession: { presentNewSession() },
             addMachine: { showingAddMachine = true },
@@ -1119,6 +1129,11 @@ struct MacLiveRootView: View {
         case .connection: store.retryConnection(for: machine.endpoint)
         case .approval: store.retryApproval(for: machine.endpoint)
         }
+    }
+
+    private func openProfiles(for machineID: String) {
+        MacProfilesNavigation.shared.openProfiles(machineID: machineID)
+        openSettings()
     }
 
     private func moveMachineSelection(offset: Int) {

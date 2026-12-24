@@ -1040,7 +1040,7 @@ public struct RemiProfileManagerView: View {
     }
 
     private var usesSideBySide: Bool {
-        style == .adaptive && paneWidth >= 680
+        style == .adaptive && paneWidth >= 600
     }
 
     public var body: some View {

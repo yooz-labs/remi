@@ -1,7 +1,20 @@
 import AppKit
+import Observation
 import RemiKit
 import RemiUI
 import SwiftUI
+
+/// Routes "Profiles and Usage…" and "Show Profiles and Usage" into Preferences -> Machines (#1789).
+@MainActor
+@Observable
+final class MacProfilesNavigation {
+    static let shared = MacProfilesNavigation()
+    var requestedMachineID: String?
+
+    func openProfiles(machineID: String) {
+        requestedMachineID = machineID
+    }
+}
 
 struct MacPreferencesView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -16,6 +29,7 @@ struct MacPreferencesView: View {
     @State private var copiedValue: CopiedValue?
     @State private var notificationPermission = MacNotificationPermission.shared
     @State private var relayNotifications: NativeRelayNotifications
+    @State private var profilesNavigation = MacProfilesNavigation.shared
     @State private var selectedMachineID: String?
     @State private var machineToForget: MachineState?
     @State private var machineToRename: MachineState?
@@ -79,6 +93,13 @@ struct MacPreferencesView: View {
             tab = .machines
             selectedMachineID = thisMacID
             machineToForget = machine
+        }
+        .onChange(of: profilesNavigation.requestedMachineID, initial: true) { _, id in
+            guard let id else { return }
+            profilesNavigation.requestedMachineID = nil
+            guard store.machine(withIdentifier: id) != nil else { return }
+            tab = .machines
+            selectedMachineID = id
         }
         .alert("Rename machine", isPresented: renamePresentation) {
             TextField("Machine name", text: $proposedName)
@@ -283,8 +304,13 @@ struct MacPreferencesView: View {
                 recoveryCard(machine)
 
                 PreferencesCard(title: "Profiles", systemImage: "person.crop.rectangle.stack") {
-                    RemiMachineProfilesView(store: store, machineID: machine.id)
-                        .id(machine.id)
+                    RemiProfileManagerView(
+                        store: store,
+                        machineID: machine.id,
+                        sessionCountsByProfile: sessionCountsByProfile(for: machine),
+                        style: .compactCard
+                    )
+                    .id(machine.id)
                 }
 
                 ViewThatFits(in: .horizontal) {
@@ -472,6 +498,16 @@ struct MacPreferencesView: View {
         if selectedMachineID != thisMacID && selectedMachine == nil {
             selectedMachineID = thisMacID
         }
+    }
+
+    private func sessionCountsByProfile(for machine: MachineState) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for session in machine.sessions where session.source == "daemon" || session.canResume == true {
+            let evidence = store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
+            let profileID = evidence.profile?.id ?? AccountProfileID.builtInDefault
+            counts[profileID, default: 0] += 1
+        }
+        return counts
     }
 
     private func beginRename(_ machine: MachineState) {
