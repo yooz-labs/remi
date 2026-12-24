@@ -114,15 +114,15 @@ struct NoHarnessBranchingTests {
         #expect(other.exported == ["Ids.first", "Ids.second"])
     }
 
-    // MARK: Probes, added to a file that has none
+    // MARK: Probes
 
     private static let clean = "RemiKit/Sources/RemiKit/Store/MachineStore+ChatAndSessions.swift"
 
-    private static func added(_ code: String) throws -> [HarnessBranchScan.Finding] {
-        let text = try #require(sources[clean])
-        #expect(scan.findings(in: text).isEmpty)
-        // Below a last function, so that no name of the file reaches it.
-        return scan.findings(in: text + "\n" + HarnessBranchScan.code(code))
+    @Test func aDecisionAddedToTheStoreIsFound() throws {
+        let text = try #require(Self.sources[Self.clean])
+        #expect(Self.scan.findings(in: text).isEmpty)
+        let added = HarnessBranchScan.code(#"if session.harness == "new-agent" { return false }"#)
+        #expect(Self.scan.findings(in: text + "\n" + added).count == 1)
     }
 
     @Test(arguments: [
@@ -172,8 +172,8 @@ struct NoHarnessBranchingTests {
         #"if let kind = session.harness, kind == "new-agent" { return }"#,
         #"func how(_ kind: AttachedHarness) -> Bool { kind == .future }"#,
         #"Text("Agent \(session.harness == "new-agent" ? "yes" : "no")")"#,
-    ]) func aDecisionIsFound(_ code: String) throws {
-        #expect(try Self.added(code).count == 1, "\(code)")
+    ]) func aDecisionIsFound(_ code: String) {
+        #expect(Self.scan.findings(in: HarnessBranchScan.code(code)).count == 1, "\(code)")
     }
 
     @Test(arguments: [
@@ -191,7 +191,7 @@ struct NoHarnessBranchingTests {
         "if session.harness.localizedCaseInsensitiveContains(query) { return }",
         "let parts = [session.name, session.harness]",
         #"let text = "Ask codex or Claude about it""#,
-    ]) func anythingElseIsNot(_ code: String) throws {
-        #expect(try Self.added(code) == [], "\(code)")
+    ]) func anythingElseIsNot(_ code: String) {
+        #expect(Self.scan.findings(in: HarnessBranchScan.code(code)) == [], "\(code)")
     }
 }

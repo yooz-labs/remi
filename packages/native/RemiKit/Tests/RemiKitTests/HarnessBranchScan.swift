@@ -39,7 +39,7 @@ struct HarnessBranchScan {
             Self.known, #"(?<![\w\])])\.(?:claude|codex|agy|opencode)\b"#, #"\bAttachedHarness\.(?!init\b|self\b|Type\b)\w+"#,
             // `harness == "x"`, either way round, also behind `??`, and as a pattern.
             "\(harness)\\s*(?:==|!=|~=)\\s*\\(?\(text)", "\(text)\\)?\\s*(?:==|!=|~=)\\s*\\(?\(whole)",
-            "\\bcase\\s+\(text)\\s*=\\s*\(whole)",
+            "\\bcase\\s+\(text)\\??\\s*=\\s*\(whole)",
             "\\bswitch\\s+\\(?\(whole)",
             // `names.contains(harness)`, `table[harness]`, `harness.hasPrefix("x")`, `same(harness, "x")`.
             "\\.(?:contains|firstIndex|lastIndex|index)\\(\\s*(?:of:\\s*)?\(whole)\\s*\\)",
