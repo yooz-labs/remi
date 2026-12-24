@@ -253,6 +253,8 @@ extension MachineStore {
     }
 
     @discardableResult public func removeMachine(_ endpoint: MachineEndpoint) -> Bool {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         recoveryCoordinator?.invalidate()
         defer {
             invalidateLocalConfigIfStale()

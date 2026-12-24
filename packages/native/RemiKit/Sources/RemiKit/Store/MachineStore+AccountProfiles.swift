@@ -126,6 +126,13 @@ public final class AccountProfileReplyGate<Outcome: Sendable> {
     }
 }
 
+/// Callers of profile requests run app code that may change the store, also remove the machine. So a
+/// result found in the middle of a store change waits here until that change is complete.
+struct ProfileReports {
+    var depth = 0
+    var waiting: [@MainActor () -> Void] = []
+}
+
 struct PendingAccountProfileLookup {
     let route: AccountProfileRoute
     let onResult: @MainActor (AccountProfileLookupOutcome) -> Void
@@ -303,10 +310,26 @@ extension MachineStore {
         }
     }
 
+    /// Starts a store change that may end profile requests. Pair it with `releaseProfileReports`, and hold
+    /// before anything else in the function, so that its own `defer` blocks run first.
+    func holdProfileReports() { profileReports.depth += 1 }
+
+    /// Ends the change. The outermost one reports, in order.
+    func releaseProfileReports() {
+        profileReports.depth -= 1
+        while profileReports.depth == 0, !profileReports.waiting.isEmpty { profileReports.waiting.removeFirst()() }
+    }
+
+    func reportProfile(_ report: @escaping @MainActor () -> Void) {
+        holdProfileReports()
+        profileReports.waiting.append(report)
+        releaseProfileReports()
+    }
+
     private func finishProfileLookup(_ requestID: String, _ outcome: AccountProfileLookupOutcome) {
         guard let pending = pendingProfileLookups.removeValue(forKey: requestID) else { return }
         pending.timeout?.cancel()
-        pending.onResult(outcome)
+        reportProfile { pending.onResult(outcome) }
     }
 
     private func finishProfileCreate(_ requestID: String, _ outcome: AccountProfileCreateOutcome) {
@@ -320,7 +343,7 @@ extension MachineStore {
             }
             uncertainProfileCreateMachines.insert(pending.route.machineID)
         }
-        pending.onResult(outcome)
+        reportProfile { pending.onResult(outcome) }
     }
 
     private func isCurrentProfileRoute(_ route: AccountProfileRoute) -> Bool {

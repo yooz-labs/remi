@@ -237,11 +237,15 @@ public final class MachineStore {
     /// person has not checked yet. Kept here, not in a sheet, so a reopened sheet starts blocked;
     /// cleared by the acknowledgment, a new admission, or removing the machine.
     public internal(set) var uncertainProfileCreateMachines: Set<String> = []
+    /// Results of profile requests that wait until the store has finished its own change (#1789).
+    @ObservationIgnored var profileReports = ProfileReports()
     /// Sign-in status, settings and the requests under way (#1789).
     var profileStatus = ProfileStatusState()
     /// Where the last-known lists are kept between runs; nil keeps them in memory only.
     @ObservationIgnored var profileStatusCache: ProfileStatusCache?
-    /// The machine may run each harness's own check first, for up to `check_timeout_seconds` (at most 120).
+    /// How long a screen waits. The machine may run each harness's own check first, for up to
+    /// `check_timeout_seconds` (at most 120), and again when the profile changes meanwhile, so an answer
+    /// can still come later and then updates the known rows.
     @ObservationIgnored var profileStatusTimeout: Duration = .seconds(130)
     /// Settings and guides are answered without a check.
     @ObservationIgnored var profileSettingsTimeout: Duration = .seconds(15)
@@ -671,6 +675,8 @@ public final class MachineStore {
 
 
     func receive(_ state: RemiConnectionState, from endpoint: MachineEndpoint, generation: UUID) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let index = machineIndex(containing: parent)
         else { return }
@@ -811,6 +817,8 @@ public final class MachineStore {
     }
 
     func receive(_ event: RemiInboundEvent, from endpoint: MachineEndpoint, generation: UUID, callbackEpoch: UUID? = nil) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard connectionGenerations[endpoint] == generation, let parent = parentByConnection[endpoint],
               let initialIndex = machineIndex(containing: parent)
         else { return }

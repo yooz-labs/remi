@@ -310,6 +310,8 @@ extension MachineStore {
 
     @discardableResult
     private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         selectLocalHubConfig(nil)
         let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
