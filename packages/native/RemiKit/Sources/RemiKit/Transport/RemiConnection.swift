@@ -756,7 +756,9 @@ public actor RemiConnection {
         let expiresAt: Date
     }
 
-    enum ChatSendResult: Sendable { case handedOff, notInvoked, uncertain }
+    /// `notInvoked` and `deviceKeyUnproven` both prove that nothing was written.
+    enum ChatSendResult: Sendable { case handedOff, notInvoked, deviceKeyUnproven, uncertain }
+    private struct DeviceKeyUnproven: Error {}
     private final class ChatAttempt {
         let origin: UUID
         let imageSendPermit: ImageSendPermit?
@@ -836,7 +838,7 @@ public actor RemiConnection {
             try await ownedChatSendReturn?()
             #endif
             return .handedOff
-        } catch {
+        } catch is DeviceKeyUnproven { return .deviceKeyUnproven } catch {
             if let permit = imageSendPermit {
                 return (attempt.invoked || permit.ticket.retire() == .effectPossible) ? .uncertain : .notInvoked
             }
@@ -873,17 +875,17 @@ public actor RemiConnection {
         do {
             try await deliver(Data(submission.frame.utf8), validateBeforeSend: nil, chatAttempt: attempt)
             return .handedOff
-        } catch { return attempt.invoked ? .uncertain : .notInvoked }
+        } catch is DeviceKeyUnproven { return .deviceKeyUnproven } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
-    func sendStructuredChat(_ submission: StructuredChatController.Submission, generation: UUID) async -> Bool {
+    func sendStructuredChat(_ submission: StructuredChatController.Submission, generation: UUID) async -> ChatSendResult {
         let request = submission.request
         let attempt = ChatAttempt(origin: generation, structuredSession: request.header.sessionId,
                                   structuredThread: request.threadID, structuredPermit: submission.permit)
         do {
             try await deliver(Data(submission.frame.utf8), validateBeforeSend: nil, chatAttempt: attempt)
-            return true
-        } catch { return false }
+            return .handedOff
+        } catch is DeviceKeyUnproven { return .deviceKeyUnproven } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
     /// Validates and builds the structured attachment for a Relay child `hello_ack`.
@@ -941,6 +943,12 @@ public actor RemiConnection {
         publishComposerAttachment(sessionID, nil)
     }
 
+    /// The same read of the stored key that comes before every signature. The app never replaces that key
+    /// while it runs; if it is another one all the same, no message goes out under this one.
+    private func validateDeviceKey() throws {
+        do { try identity.validateForSigning() } catch { throw DeviceKeyUnproven() }
+    }
+
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
         guard let attempt else { return }
         guard applicationAdmitted else { throw RelayFailure.closed }
@@ -948,15 +956,14 @@ public actor RemiConnection {
             let session = composer.request.header.sessionId
             guard boardSocketID == attempt.origin, composerPaths?.path(for: session) == .unified,
                   composerAttachments[session]?.sendBinding == composer.request.binding else { throw RelayFailure.closed }
-            // The same read of the stored key that comes before every signature. The app never replaces
-            // that key while it runs; if it is another one all the same, nothing goes out under this one.
-            try identity.validateForSigning()
+            try validateDeviceKey()
             guard composer.permit.claim() else { throw RelayFailure.closed }
             return
         }
         // Older input can enter the socket only after the required acknowledgments chose that path.
-        if let session = attempt.olderMessageSession, composerPaths?.path(for: session) != .legacy {
-            throw RelayFailure.closed
+        if let session = attempt.olderMessageSession {
+            guard composerPaths?.path(for: session) == .legacy else { throw RelayFailure.closed }
+            try validateDeviceKey()
         }
         if let session = attempt.structuredSession {
             guard structuredChatGeneration == attempt.origin else { throw RelayFailure.closed }

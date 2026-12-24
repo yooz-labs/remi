@@ -156,7 +156,8 @@ final class UnifiedComposerController {
             switch await send(submission) {
             case .handedOff: break
             case .uncertain: self?.settle(header.id, .result(.uncertain(.deliveryUnknown)))
-            case .notInvoked: self?.neverSent(header.id)
+            case .notInvoked: self?.neverSent(header.id, .result(.refused(.unavailable)))
+            case .deviceKeyUnproven: self?.neverSent(header.id, .deviceKeyUnproven)
             }
         }
         return nil
@@ -184,12 +185,12 @@ final class UnifiedComposerController {
     }
 
     /// The connection proved that no byte of the request was written, so its sequence is free again.
-    private func neverSent(_ id: String) {
+    private func neverSent(_ id: String, _ settlement: Settlement) {
         guard let pending, pending.id == id else { return }
         if watermarks[pending.sessionID] == pending.sequence {
             watermarks[pending.sessionID] = pending.sequence > 1 ? pending.sequence - 1 : nil
         }
-        settle(id, .result(.refused(.unavailable)))
+        settle(id, settlement)
     }
 
     private func settle(_ id: String, _ settlement: Settlement) {

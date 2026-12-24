@@ -216,7 +216,7 @@ private struct GenericImageFrame: Encodable, Sendable {
             switch await client.sendChat(chat, origin: chatOrigin) {
             case .handedOff:
                 break
-            case .notInvoked:
+            case .notInvoked, .deviceKeyUnproven:
                 Issue.record("Ordinary user_input must not be refused as an image")
             case .uncertain:
                 Issue.record("Ordinary user_input should be handed off to the peer")

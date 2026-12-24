@@ -214,6 +214,13 @@ public struct OutgoingMessages: Sendable, Equatable {
         }
     }
 
+    /// The same for a message of the older structured path, which left the draft when it was handed over.
+    mutating func refuseStructured(id: String, origin: OutgoingOrigin, _ notice: ComposerNotice) {
+        guard let index = index(id: id, origin: origin), items[index].delivery == .structuredPending else { return }
+        items[index].delivery = .notSent(notice)
+        items[index].unsent = UnsentMessage(text: items[index].content, image: .none)
+    }
+
     /// Keeps the whole refused message on its row. False when a person has dismissed that row.
     mutating func keepUnsent(id: String, origin: OutgoingOrigin, _ message: UnsentMessage) -> Bool {
         guard let index = index(id: id, origin: origin) else { return false }

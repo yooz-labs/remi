@@ -1483,7 +1483,7 @@ extension MachineStore {
                 transformations: state.transformations,
                 requiresClearConfirmation: true
             )
-        case .notInvoked:
+        case .notInvoked, .deviceKeyUnproven:
             // Only restore the unclaimed `.inserted` state when non-invocation is proven AND the
             // original route, binding, admission and expiry still hold.
             guard permitRetirement == .noEffect else {

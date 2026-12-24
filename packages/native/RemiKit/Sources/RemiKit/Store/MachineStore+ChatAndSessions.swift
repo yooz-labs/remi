@@ -239,6 +239,10 @@ extension MachineStore {
             dismissOutgoing(groupID: groupID, messageID: messageID)
             setTransientOperationError("Message was not handed to the connection. Your draft is still here.")
             return false
+        case .deviceKeyUnproven:
+            dismissOutgoing(groupID: groupID, messageID: messageID)
+            latestOperationError = ComposerNotice.deviceKeyUnproven.sentence
+            return false
         }
         return true
     }

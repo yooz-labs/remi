@@ -318,8 +318,12 @@ extension MachineStore {
             requestID = request.header.id
             return trackOutgoing(key: key, id: request.header.id, content: request.content, origin: origin,
                                  scope: scope, relayAwaitsAcceptance: false, delivery: .structuredPending)
-        } send: { submission in
-            await connection.sendStructuredChat(submission, generation: socket)
+        } send: { [weak self] submission in
+            let result = await connection.sendStructuredChat(submission, generation: socket)
+            if result == .deviceKeyUnproven {
+                await self?.refuseStructuredChat(submission.request.header.id, in: groupID, origin: origin, .deviceKeyUnproven)
+            }
+            return result
         } settled: { [weak self] outcome in
             guard let requestID else { return }
             self?.outgoingByGroup[groupID]?.settleStructured(id: requestID, origin: origin, outcome: outcome)
@@ -336,6 +340,12 @@ extension MachineStore {
             return false
         }
         return true
+    }
+
+    /// Nothing was written. The row says why and keeps the message, which has left the draft.
+    private func refuseStructuredChat(_ id: String, in group: OutgoingGroupID, origin: OutgoingOrigin, _ notice: ComposerNotice) {
+        outgoingByGroup[group]?.refuseStructured(id: id, origin: origin, notice)
+        latestOperationError = notice.sentence
     }
 
     /// The v0.9.7 way in: `user_input` or `chat_submit_request`, by the harness. Never called for a
