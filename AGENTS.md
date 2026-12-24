@@ -191,7 +191,7 @@ Do NOT recommend `tailscale serve` as the workaround: it is a same-host reverse 
 Recommend an SSH tunnel, or an explicit `bind` plus `--auth`.
 Authentication is on for every bind (`auth.enabled = "auto"`, #873), unless explicitly disabled with `--no-auth` or `auth.enabled = false`: an unknown key is never trusted automatically, it becomes a pending candidate that the person approves at the daemon machine (`remi keys`, `remi authorize <exact-fingerprint> --label <name>`).
 `remi pair` shows a QR link and approves the phone's fingerprint in the terminal (#1275, ADR 0037); no released app scans it yet.
-The Worker in this repository is v2 (R2) and is not deployed; the legacy `POST /push` stays on by default until the R7 gate.
+The Worker in this repository is v2 (R2); the owner deployed it on 2026-10-20 ([receipt](docs/relay-production-2026-10-20.md)), and later source changes to it are not deployed until the owner does so again. The legacy `POST /push` stays on by default until the R7 gate.
 **There is no WebRTC** (#543); descriptions of peer-to-peer DTLS or TURN do not describe this source.
 
 Read [docs/agent-reference/transport-auth-pairing.md](docs/agent-reference/transport-auth-pairing.md) before changing bind, TLS, the relay, authentication, pairing or key provisioning.
