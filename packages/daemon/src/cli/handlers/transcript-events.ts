@@ -219,6 +219,30 @@ export function createHistoryLocator(
   };
 }
 
+/**
+ * Whether a history load of a session reads `filePath` now. It throws when a store could not be
+ * read and no file was found without it: that says nothing about the history.
+ */
+export function createHistoryReader(
+  deps: HistoryLocatorDeps,
+): (sessionId: string, filePath: string | undefined) => boolean {
+  let isUnread = false;
+  // Its lines name sessions and files, and this one is asked for every chunk of an image.
+  const locate = createHistoryLocator(
+    deps,
+    () => {},
+    () => {
+      isUnread = true;
+    },
+  );
+  return (sessionId, filePath) => {
+    isUnread = false;
+    const located = locate(sessionId);
+    if (located === null && isUnread) throw new Error('The history could not be located');
+    return typeof located === 'object' && located !== null && located.filePath === filePath;
+  };
+}
+
 export function createTranscriptHandlers(deps: TranscriptHandlerDeps) {
   const { harness, currentOwnedSession, chatFor, openTranscriptFile, send } = deps;
   const locate = createHistoryLocator(deps);

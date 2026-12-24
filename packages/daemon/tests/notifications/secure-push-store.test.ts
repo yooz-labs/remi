@@ -10,6 +10,7 @@ import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
 import { normalizeSecureRegistration } from '../../src/storage/secure-push-subscriptions.ts';
 import { readSecurePushSubscriptions as readBaseSubscriptions } from '../fixtures/base-secure-subscriptions.ts';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 
 let directory: string;
 let trust: IdentityStore;
@@ -139,16 +140,18 @@ test('secure subscription: durable grant revoke purges recipients and same-key r
   });
   const snapshot = subscriptions.listCurrent()[0];
   if (!snapshot) throw new Error('missing durable subscription');
-  expect(trust.removeAuthorizedKey(identity.fingerprint)).toBe(true);
+  let effects = 0;
+  expect(subscriptions.withCurrentSubscription(snapshot, () => ++effects)).toBe(1);
+  revokeGrantInProcess(trust, identity.fingerprint);
+  expect(subscriptions.withCurrentSubscription(snapshot, () => ++effects)).toBeNull();
   expect(state().file.subscriptions).toHaveLength(0);
   await trust.addAuthorizedKey(identity.publicKey, 'synthetic new grant');
   expect(await subscriptions.register(authority, registration)).toEqual({
     success: false,
     error: 'NOT_AUTHORIZED',
   });
-  let effects = 0;
   expect(subscriptions.withCurrentSubscription(snapshot, () => ++effects)).toBeNull();
-  expect(effects).toBe(0);
+  expect(effects).toBe(1);
 });
 
 test('secure subscription: a new real pairing invalidates captured enrollment and old send authority', async () => {

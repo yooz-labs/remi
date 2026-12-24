@@ -57,7 +57,6 @@ import {
   sessionHasChatWriter,
 } from './handlers/session-list-entries.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
-import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
 import { log, logError } from './logger.ts';
 import { causeOfSessionClose } from './question-resolution.ts';
 import type { QuestionResolver } from './question-resolution.ts';
@@ -155,9 +154,7 @@ interface CreateSessionRegistriesDeps {
   readonly awakeWiring: AwakeWiring;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly cliOrphanTimeout: number | undefined;
   readonly closeSecurePushRuntime: (
@@ -208,11 +205,6 @@ interface CreateSessionRegistriesDeps {
   readonly transcriptDiscovery: TranscriptDiscoveryType;
   readonly transcriptWatchers: Map<string, TranscriptWatcherType>;
   readonly visibleLivePorts: () => number[];
-  readonly withReadinessGrant: <T>(
-    key: string,
-    operation: (epoch: string | null) => T,
-    migrate?: boolean,
-  ) => T;
   readonly endpoints: {
     readonly browserLinkService: BrowserLinkService | undefined;
     readonly browserSessionHost: BrowserLinkSessionHost | undefined;
@@ -356,10 +348,7 @@ export function createSessionRegistries(deps: CreateSessionRegistriesDeps) {
                           createConnectionHello(
                             {
                               machine: machineDescriptor,
-                              capabilitiesForConnection: (connectionId) =>
-                                capabilitiesForConnection(connectionId, {
-                                  structuredChatAcquire: deps.withReadinessGrant,
-                                }),
+                              capabilitiesForConnection,
                               harnesses: () => deps.harnessRegistry.available(),
                               remiVersion: REMI_VERSION,
                               acceptsTypedChat: sessionAcceptsChat,

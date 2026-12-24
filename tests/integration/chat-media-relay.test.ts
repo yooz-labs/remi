@@ -54,6 +54,7 @@ import {
   type ComposerFixtureOptions,
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
+import { grantLockProcess } from '../../packages/daemon/tests/helpers/grant-lock-process.ts';
 import { noProfilesRelayPolicy } from '../../packages/daemon/tests/helpers/no-profiles-policy.ts';
 import { tapWorker } from '../../packages/daemon/tests/helpers/worker-tap.ts';
 import { reserveRange } from '../../packages/daemon/tests/session/port-test-helpers.ts';
@@ -200,6 +201,7 @@ test(
 interface Held {
   pendingApplications: number;
   readonly media: { readonly waiting: boolean };
+  readonly proxy: object;
 }
 function peerOf(running: ComposerFixture): Held {
   const peers = Reflect.get(running.relay as HubRelay, 'peers') as Map<string, Held>;
@@ -547,6 +549,186 @@ describe('a transfer that loses what it had', () => {
       peer.pendingApplications -= 1;
       expect(await waiting).toEqual(refusal('unavailable'));
       expect(client.closed).toBe(false);
+    },
+    TIMEOUT,
+  );
+});
+
+/** ADR 0055: that a permission could not be read says nothing about it. */
+describe('a permission that cannot be read for a moment', () => {
+  const UNREADABLE = 'Relay authority store unreadable; waiting for a fresh read';
+  async function open() {
+    const history = new History();
+    for (let at = 0; at < 4; at++) history.step(Array(20).fill(pngOf(png(9, 9, 70_000))));
+    const it = await connected(history);
+    const refusals = () =>
+      it.client.media.flatMap((each) => (each.type === 'chat_media_refused' ? [each.code] : []));
+    /** One of each thing that a client does.. */
+    const everything = async (fault: () => Promise<() => Promise<void>>) => {
+      const under = async <T>(action: () => Promise<T>): Promise<T> => {
+        const end = await fault();
+        const done = action();
+        await end();
+        return done;
+      };
+      const loaded = await under(() => it.client.history());
+      expect(loaded.map(({ items }) => items.length)).toEqual([32, 32]);
+      const oldest = loaded.at(-1)?.items[0]?.ref ?? '';
+      const listed = await under(() =>
+        it.client.retry(() => it.client.ask({ type: 'chat_media_list_request', before: oldest })),
+      );
+      expect(listed).toMatchObject({ type: 'chat_media_items', final: true, more: false });
+      const { transferId, byteLength } = await under(() => it.client.acceptedMedia(oldest));
+      const last = Math.ceil(byteLength / 32768) - 1;
+      for (let seq = 0; seq <= last; seq++) {
+        const read = () => it.client.retry(() => it.client.readMedia(transferId, seq));
+        expect(await (seq === 1 ? under(read) : read())).toEqual(chunk());
+      }
+      expect(it.channel.ended).toBe(false);
+      expect(refusals().filter((code) => code !== 'busy')).toEqual([]);
+      expect(await it.client.submit(it.client.request('and chat goes on'))).toMatchObject({
+        outcome: 'accepted',
+      });
+    };
+    return { ...it, refusals, everything };
+  }
+
+  for (const [what, ms] of [
+    ['a short lock', 0],
+    // The permission can still be read, so this is no unknown one.
+    ['a lock of more than two seconds', 2500],
+  ] as const)
+    test(
+      `${what} changes nothing for a load, a list and a transfer`,
+      async () => {
+        const { running, client, everything } = await open();
+        const holder = await grantLockProcess(running.state);
+        cleanups.push(holder.close);
+        const { media } = peerOf(running);
+        await everything(async () => {
+          await holder.lock();
+          const from = performance.now();
+          return async () => {
+            await client.until(() => media.waiting, 'an answer to wait for the lock');
+            await client.until(() => performance.now() - from >= ms, 'the end of the lock');
+            await holder.release();
+          };
+        });
+      },
+      TIMEOUT,
+    );
+
+  for (const name of ['authorized_keys.json', 'relay_devices.json'])
+    test(
+      `an unreadable ${name} of less than two seconds changes nothing either`,
+      async () => {
+        const { running, client, everything } = await open();
+        const file = join(running.state, name);
+        await everything(async () => {
+          const kept = readFileSync(file);
+          const from = running.hubLog.length;
+          writeFileSync(file, '{');
+          return async () => {
+            try {
+              await client.until(
+                () => running.hubLog.slice(from).includes(UNREADABLE),
+                'the hub to see it',
+                1500,
+              );
+            } finally {
+              writeFileSync(file, kept);
+            }
+          };
+        });
+      },
+      TIMEOUT,
+    );
+
+  test(
+    'after two seconds of it the channel ends, and a new one goes on',
+    async () => {
+      const { running, device, child, client, refusals } = await open();
+      const [frame] = await client.history();
+      const { ref } = frame?.items[0] as ChatMediaItem;
+      const { transferId } = await client.acceptedMedia(ref);
+      const file = join(running.state, 'authorized_keys.json');
+      const kept = readFileSync(file);
+      writeFileSync(file, '{');
+      try {
+        void client.readMedia(transferId, 0).catch(() => {});
+        await client.until(() => client.closed, 'the channel to end');
+      } finally {
+        writeFileSync(file, kept);
+      }
+      expect(running.hubLog).toContain(
+        'Relay authority store unreadable for two seconds; closing channel',
+      );
+      expect(refusals()).toEqual([]);
+      expect(client.media.some(({ type }) => type === 'chat_media_fetch_chunk')).toBe(false);
+      const again = await (await connectRelay(running, device, ASKS)).open(child);
+      expect(await again.retry(() => again.beginMedia(ref))).toEqual(accepted());
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a permission that is taken away meanwhile ends the channel at once',
+    async () => {
+      const { running, client, refusals } = await open();
+      const [frame] = await client.history();
+      const { transferId } = await client.acceptedMedia(frame?.items[0]?.ref ?? '');
+      const file = join(running.state, 'authorized_keys.json');
+      const kept = readFileSync(file);
+      const from = running.hubLog.length;
+      writeFileSync(file, '{');
+      void client.readMedia(transferId, 0).catch(() => {});
+      await client.until(
+        () => running.hubLog.slice(from).includes(UNREADABLE),
+        'the hub to see it',
+      );
+      writeFileSync(file, kept);
+      running.revoke();
+      await client.until(() => client.closed, 'the channel to end');
+      expect(running.hubLog.slice(from).join()).not.toContain('for two seconds');
+      expect(refusals()).toEqual([]);
+      expect(client.media.filter(({ type }) => type === 'chat_media_fetch_chunk')).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a request neither overtakes a message that waits for its session nor waits behind it',
+    async () => {
+      const { running, child, client } = await open();
+      const [frame] = await client.history();
+      const { ref } = frame?.items[0] as ChatMediaItem;
+      const list = () => client.ask({ type: 'chat_media_list_request', before: ref });
+      // A message that has no authority yet holds its place in the queue of its session.
+      const tails = Reflect.get(peerOf(running).proxy, 'sendTails') as Map<string, Promise<void>>;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      tails.set(child.sessionId, promise);
+      const request = client.request('waits');
+      const composed = child.requests.composer;
+      void client.send(request);
+      const early = list();
+      // Its answer is here at once. It leaves behind the message, as everything of this lane does.
+      await client.until(() => peerOf(running).media.waiting, 'the answer in the lane');
+      expect(child.requests.composer).toBe(composed);
+      resolve();
+      expect(await early).toEqual(refusal('busy'));
+      expect(await client.result(request, 0)).toMatchObject({ outcome: 'accepted' });
+      expect(await client.retry(list)).toMatchObject({ type: 'chat_media_items' });
+
+      // A message that is on its way, with a result that takes long, holds nothing up.
+      const result = Promise.withResolvers<void>();
+      child.launched.beforeEnter(() => result.promise);
+      const slow = client.request('slow');
+      void client.send(slow);
+      await client.until(() => child.requests.composer === composed + 2, 'the session to have it');
+      expect(await list()).toMatchObject({ type: 'chat_media_items' });
+      expect(client.results(slow)).toEqual([]);
+      result.resolve();
+      expect(await client.result(slow, 0)).toMatchObject({ outcome: 'accepted' });
     },
     TIMEOUT,
   );

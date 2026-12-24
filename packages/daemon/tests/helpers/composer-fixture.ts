@@ -50,7 +50,7 @@ import {
 } from '../../src/cli/handlers/session-list-entries.ts';
 import { StructuredChatService } from '../../src/cli/handlers/structured-chat-events.ts';
 import {
-  createHistoryLocator,
+  createHistoryReader,
   createTranscriptHandlers,
 } from '../../src/cli/handlers/transcript-events.ts';
 import { createConnectionWiring } from '../../src/cli/session-endpoints.ts';
@@ -134,7 +134,7 @@ interface Machine {
 function portOf(adapter: WebSocketAdapter): number {
   const { port } = (adapter as unknown as { server: { port: number } }).server;
   // 18765 is the owner's own hub.
-  if (!port || port === 18765) throw new Error('Invalid fixture port');
+  if (!port || (port >= 18765 && port <= 18785)) throw new Error('Invalid fixture port');
   return port;
 }
 
@@ -303,11 +303,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     subagentViews: new SubagentViewRegistry(),
   };
   if (options.chatMedia && sources) {
-    const locate = createHistoryLocator(
-      sources,
-      () => {},
-      () => {},
-    );
+    const readsHistory = createHistoryReader(sources);
     media = new ChatMediaService({
       authEnabled,
       identityStore: trust,
@@ -315,10 +311,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       sessions: registry,
       bindings,
       directAdapter: adapterOf,
-      reads: (id, { filePath }) => {
-        const located = locate(id);
-        return typeof located === 'object' && located !== null && located.filePath === filePath;
-      },
+      reads: (id, { filePath }) => readsHistory(id, filePath),
       log: (line) => void mediaLog.push(line),
     });
   }
@@ -492,6 +485,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     port,
     launched,
     service,
+    structured,
     images,
     adapter,
     bindings,

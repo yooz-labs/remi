@@ -19,7 +19,6 @@ import {
 import type { HarnessMedia } from '../../src/harness/types.ts';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
-import { withInterprocessFileLockNonblocking } from '../../src/storage/interprocess-file-lock.ts';
 import {
   History,
   type HistoryImage,
@@ -41,6 +40,7 @@ import {
   type ComposerFixtureOptions,
   startComposerFixture,
 } from '../helpers/composer-fixture.ts';
+import { grantLockProcess } from '../helpers/grant-lock-process.ts';
 
 const TIMEOUT = 30_000;
 const ASKS = [CHAT_MEDIA_CAPABILITY];
@@ -840,48 +840,62 @@ describe('authority that ends between two chunks', () => {
   );
 
   test(
-    'a busy grant lock only delays: the transfer goes on',
+    'a busy grant lock only delays: the transfer goes on, and a list needs no lock',
     async () => {
       const { client, ref, running, next } = await reading();
-      const lock = join(running.state, 'authorized_keys.json');
-      const held = Promise.withResolvers<void>();
       // Another process: the daemon's own calls are synchronous and never meet each other.
-      const holder = Bun.spawn(
-        [
-          process.execPath,
-          '-e',
-          `import { withInterprocessFileLockNonblocking as hold } from ${JSON.stringify(
-            join(import.meta.dir, '../../src/storage/interprocess-file-lock.ts'),
-          )};
-        hold(${JSON.stringify(lock)}, () => {
-          process.stdout.write('held');
-          require('node:fs').readSync(0, Buffer.alloc(1));
-        });`,
-        ],
-        { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
-      );
+      const holder = await grantLockProcess(running.state);
       try {
-        void holder.stdout
-          .getReader()
-          .read()
-          .then(() => held.resolve());
-        await held.promise;
-        expect(() => withInterprocessFileLockNonblocking(lock, () => {})).toThrow();
-        expect(await next()).toEqual(refusal('busy'));
-        expect(await client.beginMedia(ref)).toEqual(refusal('busy'));
-        expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toEqual(
-          refusal('busy'),
-        );
-        // And what the session lists does not depend on it.
-        expect(running.child('claude').media?.isAvailable(client.ack?.id ?? '')).toBe(false);
-        const [connection] = running.child('claude').adapter.directConnections();
-        expect(running.child('claude').media?.isAvailable(connection?.id ?? '')).toBe(true);
+        await holder.lock();
+        try {
+          expect(await next()).toEqual(refusal('busy'));
+          expect(await client.beginMedia(ref)).toEqual(refusal('busy'));
+          expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toMatchObject({
+            type: 'chat_media_items',
+            final: true,
+          });
+          // And what the session lists does not depend on it.
+          const [connection] = running.child('claude').adapter.directConnections();
+          expect(running.child('claude').media?.isAvailable(connection?.id ?? '')).toBe(true);
+        } finally {
+          await holder.release();
+        }
       } finally {
-        holder.stdin.write('x');
-        holder.stdin.end();
-        await holder.exited;
+        await holder.close();
       }
       expect(await client.retry(next)).toEqual(chunk());
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'who waits for the acceptance hears that the session or the service has ended',
+    async () => {
+      const { client, child, ref } = await connected([big()]);
+      let held = holdReads(child);
+      let begun = client.beginMedia(ref);
+      await client.until(() => held.reads === 1, 'the read');
+      await client.send(createDetachSession(child.sessionId));
+      await client.until(() => {
+        const [connection] = child.adapter.directConnections();
+        return !child.launched.registry.getAttachmentToken(connection?.id ?? '');
+      }, 'the detach');
+      held.go();
+      expect(await begun).toEqual(refusal('unavailable'));
+
+      const [connection] = child.adapter.directConnections();
+      child.launched.registry.attachConnection(child.sessionId, connection?.id ?? '');
+      await client.history();
+      held = holdReads(child);
+      begun = client.beginMedia(ref);
+      await client.until(() => held.reads === 1, 'the read');
+      child.media?.close();
+      held.go();
+      expect(await begun).toEqual(refusal('unavailable'));
+      // Also for whoever asks after that.
+      expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toEqual(
+        refusal('unavailable'),
+      );
     },
     TIMEOUT,
   );
@@ -1020,6 +1034,34 @@ describe('routes', () => {
       await enrolled.add(device.publicKeyRaw, 'device');
       expect(await client.readMedia(transferId, 0)).toEqual(refusal('unavailable'));
       expect(await client.beginMedia(ref)).toEqual(refusal('unavailable'));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a store that a hub could not read is busy, and takes nothing away',
+    async () => {
+      const { running, device, child } = await start({ mode: 'direct' }, withImage());
+      const enrolled = new RelayDeviceStore(running.state, running.trust);
+      const headers = await relayHeaders(running, device, enrolled);
+      const client = await connectDirect(running, child, { headers, clientCapabilities: ASKS });
+      const ref = (await client.history())[0]?.items[0]?.ref ?? '';
+      const { transferId } = await client.acceptedMedia(ref);
+      for (const [seq, name] of ['authorized_keys.json', 'relay_devices.json'].entries()) {
+        const file = join(running.state, name);
+        const kept = readFileSync(file);
+        writeFileSync(file, '{');
+        try {
+          expect(await client.readMedia(transferId, seq)).toEqual(refusal('busy'));
+          expect(await client.beginMedia(ref)).toEqual(refusal('busy'));
+          expect(await client.ask({ type: 'chat_media_list_request', before: ref })).toEqual(
+            refusal('busy'),
+          );
+        } finally {
+          writeFileSync(file, kept);
+        }
+        expect(await client.readMedia(transferId, seq)).toEqual(chunk());
+      }
     },
     TIMEOUT,
   );

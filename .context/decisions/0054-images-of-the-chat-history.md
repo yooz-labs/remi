@@ -97,7 +97,9 @@ A proxy on the same host makes a remote person look local, as ADR 0053 says.
 
 Device grant, attachment, runtime and binding, and on the relay the enrollment, are compared at `begin`, at the acceptance and at each chunk, in the same step as the send and under the device's grant lock.
 A grant that was taken and given again is another grant.
-A lock that another process holds for a moment is `busy`, never `unavailable`, and it never hides the capability (#1999).
+A lock that another process holds for a moment, or a store that cannot be read, is `busy`, never `unavailable`, and it never hides the capability (#1999, [ADR 0055](0055-grant-authority-checks.md)).
+On the relay a store that stays unreadable for two seconds ends the channel.
+A caller that has lost the session, or whose service has ended, hears `unavailable` on its own connection.
 An announcement is as open as the text of the same history, which takes no lock.
 
 ### 6. Reading
@@ -118,6 +120,7 @@ One image is read at a time.
 On the relay the hub keeps one lane for the images of a channel (`media/relay-lane.ts`), on the pattern of the terminal lane.
 A frame gets its counter only while nothing else is queued, arrives, runs or is on its way out.
 A channel has one transfer at a time over all its sessions, and one chunk waits at most, because the device asks for each.
+While a message to the same session waits for its child or its authority, a request for an image is `busy`: it neither overtakes that message nor waits behind it.
 Only a message that names the session and the transfer changes it, from the socket that the transfer began on.
 If the hub gives a transfer up, for example after 15 seconds without an answer to a read, it sends the session a cancel, and no other transfer begins until the session has it or 30 seconds are over.
 If a screen and an image both wait they take turns (`remote/relay-lanes.ts`), so at most one of each is ahead of an answer on a slow connection.

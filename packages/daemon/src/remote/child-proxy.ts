@@ -115,6 +115,19 @@ function unregisteredType(data: string): string | null {
   }
 }
 
+/** Whether the child counts this family, and refuses a number that does not follow the last one. */
+function numbered(
+  input:
+    | { readonly kind: 'original' }
+    | { readonly kind: 'message'; readonly message: ProtocolMessage },
+): boolean {
+  return (
+    input.kind === 'original' ||
+    input.message.type === 'chat_submit_request' ||
+    input.message.type === 'browser_link_receiver_request'
+  );
+}
+
 export class ChildProxy {
   private readonly children = new Map<
     string,
@@ -184,18 +197,20 @@ export class ChildProxy {
       const oldest = this.issuedLists.values().next().value;
       if (oldest !== undefined) this.issuedLists.delete(oldest);
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const result = new Promise<ChildList>((resolve, reject) => {
-      this.lists.set(request.id, { sessionId, resolve, reject });
-      timer = setTimeout(() => reject(new Error('CHILD_LIST_UNCERTAIN')), 5000);
-    });
-    // A connection refusal can race the result timeout; observe both promises immediately.
-    void result.catch(() => {});
+    const deadline = performance.now() + 5000;
+    const { promise: result, resolve, reject } = Promise.withResolvers<ChildList>();
+    const entry: NonNullable<ReturnType<typeof this.lists.get>> = { sessionId, resolve, reject };
+    this.lists.set(request.id, entry);
+    const timer = setTimeout(() => reject(new Error('CHILD_LIST_UNCERTAIN')), 5000);
+    void this.sendToChild(sessionId, {
+      kind: 'message',
+      message: request,
+      stillPending: () => this.lists.get(request.id) === entry && performance.now() < deadline,
+    }).catch(reject);
     try {
-      await this.send(sessionId, request);
       return await result;
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       this.lists.delete(request.id);
     }
   }
@@ -248,7 +263,7 @@ export class ChildProxy {
     message: AnswerMessage | NativeAnswerMessage,
     nativeDigest?: string,
   ): Promise<AnswerResultOutcome> {
-    if (this.closed || !this.authorized()) return 'uncertain';
+    if (this.closed || !this.authorized(true)) return 'uncertain';
     const previous = this.answers.get(message.id);
     if (previous) {
       // Register only one waiter for an id. Ordinary request collisions cannot
@@ -261,12 +276,13 @@ export class ChildProxy {
         : 'conflict';
     }
     if (this.answers.size >= 32) return 'busy';
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let complete!: (outcome: AnswerResultOutcome) => void;
-    const result = new Promise<AnswerResultOutcome>((resolve) => {
-      complete = resolve;
-    });
-    const entry = {
+    const { promise: result, resolve } = Promise.withResolvers<AnswerResultOutcome>();
+    let pending = true;
+    const complete = (outcome: AnswerResultOutcome) => {
+      pending = false;
+      resolve(outcome);
+    };
+    const entry: NonNullable<ReturnType<typeof this.answers.get>> = {
       sessionId: message.sessionId,
       questionId: message.questionId,
       resolve: complete,
@@ -276,25 +292,27 @@ export class ChildProxy {
     this.answers.set(message.id, entry);
     const remaining =
       message.type === 'native_answer' ? Math.max(0, message.expiresAt * 1000 - Date.now()) : 10000;
-    timer = setTimeout(() => complete('uncertain'), Math.min(10000, remaining));
-    let outcome: AnswerResultOutcome;
-    try {
-      await this.send(message.sessionId, message);
-      outcome = await result;
-    } catch (error) {
-      outcome =
+    const timeout = Math.min(10000, remaining);
+    const deadline = performance.now() + timeout;
+    const timer = setTimeout(() => complete('uncertain'), timeout);
+    void this.sendToChild(message.sessionId, {
+      kind: 'message',
+      message,
+      stillPending: () =>
+        pending && this.answers.get(message.id) === entry && performance.now() < deadline,
+    }).catch((error: unknown) =>
+      complete(
         error instanceof Error && error.message === 'SESSION_NOT_FOUND'
           ? 'session-not-found'
-          : 'uncertain';
+          : 'uncertain',
+      ),
+    );
+    try {
+      return await result;
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       if (this.answers.get(message.id) === entry) this.answers.delete(message.id);
     }
-    // Every coalesced waiter shares `result` (#1201). A send that fails before any child
-    // answer_result leaves it unsettled, and its timer is cleared above, so settle it with
-    // the first caller's outcome on every exit path. Settling an already settled result is a no-op.
-    complete(outcome);
-    return outcome;
   }
   private refuseAnswers(sessionId?: string, ws?: WebSocket): void {
     for (const entry of this.answers.values())
@@ -307,11 +325,15 @@ export class ChildProxy {
     private readonly deviceId: string,
     private readonly receive: (message: ProtocolMessage) => void,
     private readonly failed: (sessionId: string, stateOwnerLost?: boolean) => void,
-    private readonly authorized: () => boolean,
+    private readonly authorized: (lifecycleOnly?: boolean) => boolean,
     private readonly relayAuthority?: SecurePushAuthority,
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
     private readonly terminal?: TerminalRelay,
+    private readonly waitForAuthorization?: (
+      use: () => void,
+      budget: { remainingMs?: number },
+    ) => Promise<boolean>,
     private readonly media?: MediaRelay,
   ) {}
 
@@ -321,7 +343,7 @@ export class ChildProxy {
     const child = this.children.get(sessionId);
     return this.relayAuthority &&
       !this.closed &&
-      this.authorized() &&
+      this.authorized(true) &&
       live &&
       child?.helloDelivered &&
       child.generation === incarnation(live) &&
@@ -339,8 +361,13 @@ export class ChildProxy {
     if (request.type === 'session_terminal_read') child.receipt.read = request;
     return child.ws;
   }
-  /** Nor does a request for an image. */
+  /**
+   * Nor does a request for an image. While a message to the session waits for its authority or for
+   * the child, this one is `busy`: it goes neither ahead of that message nor behind it. An answer
+   * whose result is still open is no such message, because it left when it was written.
+   */
   sendMedia(sessionId: string, original: string): WebSocket | 'busy' | 'unavailable' {
+    if (this.sendTails.has(sessionId)) return 'busy';
     const child = this.media && this.attachedChild(sessionId, CHAT_MEDIA_CAPABILITY);
     if (!child) return 'unavailable';
     if (child.ws.bufferedAmount !== 0) return 'busy';
@@ -372,19 +399,63 @@ export class ChildProxy {
       image: options.image === true,
     });
   }
-  private async sendToChild(
+  private readonly sendTails = new Map<string, Promise<void>>();
+
+  private sendToChild(
     sessionId: string,
     input:
-      | { readonly kind: 'message'; readonly message: ProtocolMessage }
+      | {
+          readonly kind: 'message';
+          readonly message: ProtocolMessage;
+          readonly stillPending?: () => boolean;
+        }
       | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
   ): Promise<void> {
+    const before = this.sendTails.get(sessionId) ?? Promise.resolve();
+    // Charge authority waits during both the hello and the request to one budget.
+    const budget: { remainingMs?: number } = {};
+    const useAuthority = async (effect: () => void) => {
+      if (this.closed || !this.authorized(true)) return false;
+      const use = () => {
+        if (this.closed) throw new Error('CHILD_UNAVAILABLE');
+        effect();
+      };
+      if (this.waitForAuthorization) return this.waitForAuthorization(use, budget);
+      if (!this.authorized()) return false;
+      use();
+      return true;
+    };
+    const sent = before.then(() => this.sendOrdered(sessionId, input, useAuthority));
+    const tail = sent.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sendTails.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sendTails.get(sessionId) === tail) this.sendTails.delete(sessionId);
+    });
+    return sent;
+  }
+
+  private async sendOrdered(
+    sessionId: string,
+    input:
+      | {
+          readonly kind: 'message';
+          readonly message: ProtocolMessage;
+          readonly stillPending?: () => boolean;
+        }
+      | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
+    useAuthority: (effect: () => void) => Promise<boolean>,
+  ): Promise<void> {
+    if (input.kind === 'message' && input.stillPending?.() === false) return;
     // B2 is structural only; do not allocate/attach a child for this new family.
     if (input.kind === 'message' && input.message.type.startsWith('session_terminal_'))
       throw new Error('TERMINAL_VIEW_UNAVAILABLE');
     const live = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
     if (
       this.closed ||
-      !this.authorized() ||
+      !this.authorized(true) ||
       !live ||
       !Number.isInteger(live.wsPort) ||
       live.wsPort < 1 ||
@@ -451,28 +522,30 @@ export class ChildProxy {
           reject(new Error('CHILD_UNVERIFIED'));
           ws.close();
         }, 10000);
-        ws.onopen = () => {
-          if (this.closed || !this.authorized() || !matches()) {
+        ws.onopen = async () => {
+          try {
+            const sent = await useAuthority(() => {
+              const current = this.children.get(sessionId);
+              if (current?.ws !== ws || !matches() || ws.readyState !== WebSocket.OPEN)
+                throw new Error('CHILD_UNAVAILABLE');
+              const hello = childHello(this.deviceId, sessionId, this.clientCapabilities);
+              current.optedInToChatAcceptance =
+                hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
+              current.nativeImages =
+                hello.clientCapabilities?.includes(NATIVE_IMAGE_INGRESS_CAPABILITY) === true;
+              ws.send(serialize(hello));
+            });
+            if (!sent) throw new Error('CHILD_UNAVAILABLE');
+          } catch (error) {
+            reject(error);
             ws.close();
-            return;
           }
-          const hello = childHello(this.deviceId, sessionId, this.clientCapabilities);
-          const current = this.children.get(sessionId);
-          if (current?.ws !== ws) {
-            ws.close();
-            return;
-          }
-          current.optedInToChatAcceptance =
-            hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
-          current.nativeImages =
-            hello.clientCapabilities?.includes(NATIVE_IMAGE_INGRESS_CAPABILITY) === true;
-          ws.send(serialize(hello));
         };
         ws.onmessage = (event) => {
           if (!receipt.finish) {
             const current =
               !this.closed &&
-              this.authorized() &&
+              this.authorized(true) &&
               matches() &&
               this.children.get(sessionId)?.ws === ws;
             if (!current) {
@@ -561,7 +634,7 @@ export class ChildProxy {
               ws.close();
               return;
             }
-            if (this.closed || !this.authorized() || !matches()) {
+            if (this.closed || !this.authorized(true) || !matches()) {
               reject(new Error('CHILD_UNVERIFIED'));
               ws.close();
               return;
@@ -713,56 +786,69 @@ export class ChildProxy {
       };
       this.children.set(sessionId, child);
     }
-    await child.ready;
-    if (
-      this.closed ||
-      !this.authorized() ||
-      !matches() ||
-      this.children.get(sessionId)?.ws !== child.ws ||
-      child.ws.readyState !== WebSocket.OPEN
-    ) {
-      this.retireStateOwner(sessionId, child.ws);
-      throw new Error('CHILD_UNAVAILABLE');
-    }
-    if (input.kind === 'original') {
-      // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
-      // own. A child that was told otherwise takes no image on this channel.
-      if (input.image && child.nativeImages !== this.nativeImages)
-        throw new Error('CHILD_IMAGE_POLICY');
-      // Consume before the possible raw send, including correlatable malformed/uncertain input.
-      child.stateOwner = true;
-      try {
-        child.ws.send(input.original);
-      } catch (error) {
-        this.retireStateOwner(sessionId, child.ws);
-        throw error;
+    try {
+      await child.ready;
+    } catch (error) {
+      if (this.children.get(sessionId) === child) {
+        this.children.delete(sessionId);
+        child.ws.close();
       }
-      return;
+      throw error;
     }
-    const message = input.message;
-    const pendingAnswer = this.answers.get(message.id);
-    if (pendingAnswer) pendingAnswer.ws = child.ws;
-    const pendingList = this.lists.get(message.id);
-    if (pendingList) pendingList.ws = child.ws;
-    if (message.type === 'hello') {
-      child.helloDelivered = true;
-      if (child.hello) this.receive(child.hello);
-    } else {
-      if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
-        throw new Error('CHILD_PROOF_EXPIRED');
-      // Mark before the possible send, including a refused/unavailable writer.
-      // A failed send cannot establish non-delivery or grant a replacement counter.
+    const readyChild = child;
+    const sent = await useAuthority(() => {
+      if (input.kind === 'message' && input.stillPending?.() === false) return;
+      const child = readyChild;
       if (
-        message.type === 'chat_submit_request' ||
-        message.type === 'browser_link_receiver_request'
-      )
-        child.stateOwner = true;
-      try {
-        child.ws.send(serialize(message));
-      } catch (error) {
+        this.closed ||
+        !matches() ||
+        this.children.get(sessionId)?.ws !== child.ws ||
+        child.ws.readyState !== WebSocket.OPEN
+      ) {
         this.retireStateOwner(sessionId, child.ws);
-        throw error;
+        throw new Error('CHILD_UNAVAILABLE');
       }
+      if (input.kind === 'original') {
+        // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
+        // own. A child that was told otherwise takes no image on this channel.
+        if (input.image && child.nativeImages !== this.nativeImages)
+          throw new Error('CHILD_IMAGE_POLICY');
+        // Consume before the possible raw send, including correlatable malformed/uncertain input.
+        child.stateOwner = true;
+        try {
+          child.ws.send(input.original);
+        } catch (error) {
+          this.retireStateOwner(sessionId, child.ws);
+          throw error;
+        }
+        return;
+      }
+      const message = input.message;
+      const pendingAnswer = this.answers.get(message.id);
+      if (pendingAnswer) pendingAnswer.ws = child.ws;
+      const pendingList = this.lists.get(message.id);
+      if (pendingList) pendingList.ws = child.ws;
+      if (message.type === 'hello') {
+        child.helloDelivered = true;
+        if (child.hello) this.receive(child.hello);
+      } else {
+        if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
+          throw new Error('CHILD_PROOF_EXPIRED');
+        // Mark before the possible send, including a refused/unavailable writer.
+        // A failed send cannot establish non-delivery or grant a replacement counter.
+        if (numbered(input)) child.stateOwner = true;
+        try {
+          child.ws.send(serialize(message));
+        } catch (error) {
+          this.retireStateOwner(sessionId, child.ws);
+          throw error;
+        }
+      }
+    });
+    if (!sent) {
+      // The child takes no later number after a missing one, so a new channel has to begin again.
+      if (numbered(input)) this.retireStateOwner(sessionId, readyChild.ws);
+      throw new Error('CHILD_UNAVAILABLE');
     }
   }
   close(): void {

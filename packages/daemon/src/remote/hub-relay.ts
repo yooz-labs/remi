@@ -51,7 +51,11 @@ import { composerResult } from '../harness/submission-sequence.ts';
 import type { RelayMediaLane } from '../media/relay-lane.ts';
 import { DEFAULT_PUSH_LEASE_MS } from '../notifications/push-lease.ts';
 import { sanitizePushPreferences } from '../notifications/push-preferences.ts';
-import { type SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
+import {
+  type AuthorityVerdict,
+  type SecurePushAuthority,
+  SecurePushStore,
+} from '../notifications/secure-push-store.ts';
 import {
   type ProfilePolicySnapshot,
   logPolicyDrop,
@@ -75,8 +79,8 @@ import { createRelayLanes } from './relay-lanes.ts';
 import { legacyRelayUrlNotice, relayWorkerUrl } from './relay-url.ts';
 import { WorkerControl } from './worker-control.ts';
 
-const AUTHORITY_GRACE_WORD = new Int32Array(new SharedArrayBuffer(4));
-const AUTHORITY_GRACE_MS = 50;
+const AUTHORITY_GRACE_MS = 2000;
+const AUTHORITY_RETRY_MS = 20;
 
 /** A frame whose own strict decoder admits it. The child gets its original text. */
 interface StrictIngress {
@@ -180,6 +184,7 @@ type Peer = {
   pendingFrames: number;
   pendingApplications: number;
   pendingSends: number;
+  lastSend?: Promise<void> | undefined;
   sendNotice: 'PAYLOAD_TOO_LARGE' | 'SEND_QUEUE_FULL' | undefined;
   historyOverflow: boolean;
   listing: boolean;
@@ -202,7 +207,9 @@ type Peer = {
   key?: string;
   pushAuthority?: SecurePushAuthority;
   scope?: 'full' | 'notification';
-  authorityVerdict?: 'fault' | 'revoked' | undefined;
+  authorityVerdict?: AuthorityVerdict;
+  authorityRetry?: Promise<boolean> | undefined;
+  authorityUnknownSince?: number | undefined;
   pushMutation?: number;
   revision?: number;
   timer: ReturnType<typeof setTimeout>;
@@ -283,8 +290,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     });
   }
   get connectionCount(): number {
-    return [...this.peers.values()].filter((peer) => peer.stage === 'ready' && this.current(peer))
-      .length;
+    return [...this.peers.values()].filter((peer) => this.connected(peer)).length;
   }
   get isRunning(): boolean {
     return this.running;
@@ -302,7 +308,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (!this.notificationReady || !control) throw new Error('HOST_SETUP_REQUIRED');
     await this.serial(async () => {
       const current = () => this.running && this.control === control && mayCommit();
-      if (!current() || this.cfg.trust.captureAuthorizationEpoch(publicKey) !== authorizationEpoch)
+      if (!current() || this.cfg.trust.readAuthorizationEpoch(publicKey) !== authorizationEpoch)
         throw new Error('NOTIFICATION_NOT_AUTHORIZED');
       // Existing full enrollment already permits secure registration. Do not
       // make it depend on or duplicate the separate limited-scope store.
@@ -316,7 +322,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       if (!current()) throw new Error('NOTIFICATION_NOT_AUTHORIZED');
       if (!(await control.command({ t: 'enroll', key: new Uint8Array(fromBase64(publicKey)) })))
         throw new Error('HOST_SETUP_REQUIRED');
-      if (!current() || this.cfg.trust.captureAuthorizationEpoch(publicKey) !== authorizationEpoch)
+      if (!current() || this.cfg.trust.readAuthorizationEpoch(publicKey) !== authorizationEpoch)
         throw new Error('NOTIFICATION_NOT_AUTHORIZED');
     });
   }
@@ -327,10 +333,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     mayCommit: () => boolean,
   ): Promise<void> {
     await this.serial(async () => {
-      if (
-        !mayCommit() ||
-        this.cfg.trust.captureAuthorizationEpoch(publicKey) !== authorizationEpoch
-      )
+      if (!mayCommit() || this.cfg.trust.readAuthorizationEpoch(publicKey) !== authorizationEpoch)
         throw new Error('NOTIFICATION_NOT_AUTHORIZED');
       const authority = this.subscriptions.captureAuthority(publicKey);
       if (authority && authority.authorizationEpoch !== authorizationEpoch)
@@ -346,7 +349,11 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     });
   }
   private log(message: string): void {
-    this.cfg.log?.(message);
+    try {
+      this.cfg.log?.(message);
+    } catch {
+      // Diagnostics must not interrupt authorization or transport cleanup.
+    }
   }
   async start(): Promise<void> {
     if (this.running) throw new Error('RELAY_ALREADY_STARTED');
@@ -463,17 +470,6 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private active(peer: Peer): boolean {
     return this.running && !peer.cancelled && this.peers.get(peer.cid) === peer;
   }
-  private enrolled(peer: Peer): boolean {
-    try {
-      if (!peer.key) return false;
-      return peer.scope === 'notification'
-        ? !this.devices.isEnrolled(peer.key) && this.notificationDevices.isEnrolled(peer.key)
-        : peer.scope === 'full' && this.devices.isEnrolled(peer.key);
-    } catch {
-      this.log('Relay authorization store unreadable; routing refused');
-      return false;
-    }
-  }
   private admittedKey(publicKey: string): boolean {
     return this.devices.isEnrolled(publicKey) || this.notificationDevices.isEnrolled(publicKey);
   }
@@ -493,65 +489,118 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return [];
     }
   }
-  private current(peer: Peer): boolean {
-    const current =
+  private live(peer: Peer): boolean {
+    return (
       this.active(peer) &&
       !peer.transportClosing &&
       !!peer.key &&
-      peer.revision === (this.revisions.get(peer.key) ?? 0) &&
-      (peer.pushAuthority
-        ? this.authorityCurrent(peer, peer.pushAuthority)
-        : peer.stage !== 'ready') &&
-      (peer.stage !== 'ready' || this.enrolled(peer));
-    // Every READY check retires a refused peer, including checks after awaits and
-    // connection queries (#1224). Otherwise a transient store fault can consume
-    // one request while leaving its ordered channel usable. Do not await closure:
-    // the receive queue must remain free to drain the counterpart's reply BYE.
-    // An existing transport close owns its uncertainty and cleanup instead.
-    if (!current && peer.stage === 'ready' && this.active(peer) && !peer.transportClosing)
-      void this.closePeer(peer, true);
-    return current;
+      peer.revision === (this.revisions.get(peer.key) ?? 0)
+    );
   }
-  /**
-   * Whether the peer's captured authority is still current (#1201). A revoked grant and an
-   * unreadable store both answer false and close the admitted READY peer through `current`.
-   * Only retryable lock contention gets a bounded50ms fresh-read grace, never cached authority.
-   * That is deliberate for a persistent store fault too:
-   * the channel is ordered and complete, so refusing one frame and staying open would drop it
-   * silently and leave the client's state diverged, while a close makes the client reconnect
-   * and resync. A reconnect re-captures authority under the same lock, so a persistent fault
-   * keeps the peer out and a transient one recovers. Only the log tells them apart, once per
-   * change of verdict, so the check that runs on every outbound frame cannot flood it.
-   */
-  private authorityCurrent(peer: Peer, authority: SecurePushAuthority): boolean {
-    let fault: unknown;
-    let faulted = false;
-    const deadline = performance.now() + AUTHORITY_GRACE_MS;
-    let current = false;
-    for (let attempt = 0; attempt < 51; attempt++) {
-      if (attempt > 0 && performance.now() >= deadline) break;
-      faulted = false;
-      fault = undefined;
-      current = this.subscriptions.isCurrentAuthority(authority, (error) => {
-        faulted = true;
-        fault = error;
-      });
-      if (current || !faulted || !(fault instanceof InterprocessFileLockError) || !fault.retryable)
-        break;
-      const remaining = deadline - performance.now();
-      if (attempt === 50 || remaining <= 0) break;
-      Atomics.wait(AUTHORITY_GRACE_WORD, 0, 0, Math.min(1, remaining));
-    }
-    const verdict = current ? undefined : faulted ? 'fault' : 'revoked';
+  /** Synchronous consumers may use confirmed authority for this step only. */
+  private current(peer: Peer): boolean {
+    if (!this.live(peer)) return false;
+    if (!peer.pushAuthority) return peer.stage !== 'ready';
+    const verdict = this.readAuthority(peer);
+    if (verdict === 'busy' || verdict === 'unreadable') this.watchAuthority(peer);
+    return verdict === 'current';
+  }
+  /** Queued work can survive an unknown result. Only the emitter can release it. */
+  private canQueue(peer: Peer): boolean {
+    if (!this.live(peer)) return false;
+    const verdict = this.readAuthority(peer);
+    if (verdict === 'busy' || verdict === 'unreadable') this.watchAuthority(peer);
+    return verdict !== 'revoked' && this.live(peer);
+  }
+  private readAuthority(peer: Peer): AuthorityVerdict {
+    const verdict =
+      peer.pushAuthority && peer.scope
+        ? this.subscriptions.checkAuthority(peer.pushAuthority, peer.scope)
+        : 'revoked';
     if (verdict !== peer.authorityVerdict) {
       peer.authorityVerdict = verdict;
-      if (verdict === 'fault')
-        this.log(
-          `Relay authority store unreadable (${fault instanceof Error ? fault.name : typeof fault}); failing closed, not a revocation`,
-        );
-      else if (verdict === 'revoked') this.log('Relay authority no longer current; failing closed');
+      if (verdict === 'busy') this.log('Relay authority lock busy; waiting for a fresh read');
+      if (verdict === 'unreadable')
+        this.log('Relay authority store unreadable; waiting for a fresh read');
+      if (verdict === 'revoked') this.log('Relay authority no longer current; failing closed');
     }
-    return current;
+    if (verdict === 'busy' || verdict === 'unreadable') {
+      peer.authorityUnknownSince ??= performance.now();
+    } else {
+      peer.authorityUnknownSince = undefined;
+      if (verdict === 'revoked' && !peer.cancelled) void this.closePeer(peer, true);
+    }
+    return verdict;
+  }
+  private watchAuthority(peer: Peer): void {
+    if (peer.authorityRetry || !this.live(peer)) return;
+    const retry = this.waitForAuthority(peer);
+    peer.authorityRetry = retry;
+    void retry
+      .then((recovered) => {
+        peer.authorityRetry = undefined;
+        if (recovered) this.refreshSessionList(peer);
+      })
+      .catch(() => {
+        peer.authorityRetry = undefined;
+        return this.closePeer(peer).catch(() => {
+          this.log('Relay authority recovery cleanup failed');
+        });
+      });
+  }
+  /** The caller owns ordering. The effect runs in the same turn as the successful read. */
+  private async waitForAuthority(
+    peer: Peer,
+    use?: () => void,
+    budget?: { remainingMs?: number },
+    emitting = false,
+  ): Promise<boolean> {
+    const allowance = budget?.remainingMs ?? AUTHORITY_GRACE_MS;
+    let started: number | undefined;
+    let recoveredAt: number | undefined;
+    try {
+      // An orderly close can drain already numbered frames, subject to the same durable check.
+      // The peer cannot authenticate BYE across a gap in counters.
+      while (this.live(peer) || (emitting && peer.orderlyClosing && !peer.transportClosing)) {
+        if (peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)) return false;
+        const verdict = this.readAuthority(peer);
+        if (verdict === 'revoked') return false;
+        const now = performance.now();
+        const remaining = allowance - (now - (started ?? now));
+        if (verdict === 'current') {
+          recoveredAt = now;
+          if (budget && remaining <= 0) return false;
+          use?.();
+          return true;
+        }
+        started ??= now;
+        const continuous = (peer.authorityUnknownSince ?? now) + AUTHORITY_GRACE_MS - now;
+        if (continuous <= 0) {
+          if (this.live(peer)) {
+            this.log('Relay authority store unreadable for two seconds; closing channel');
+            void this.closePeer(peer, true);
+          }
+          return false;
+        }
+        if (budget && remaining <= 0) {
+          this.watchAuthority(peer);
+          return false;
+        }
+        const next = budget ? Math.min(remaining, continuous) : continuous;
+        await Bun.sleep(Math.min(AUTHORITY_RETRY_MS, next));
+      }
+      return false;
+    } finally {
+      if (budget && started !== undefined)
+        budget.remainingMs = Math.max(
+          0,
+          allowance - ((recoveredAt ?? performance.now()) - started),
+        );
+    }
+  }
+
+  private connected(peer: Peer): boolean {
+    return peer.stage === 'ready' && this.canQueue(peer);
   }
   private openPeer(cid: string): void {
     if (!this.running || !this.machine || this.peers.has(cid)) return;
@@ -615,12 +664,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       }
       peer.receiveTail = peer.receiveTail
         .then(async () => {
-          // Three checks keep a frame from acting after this peer stops being current: this
-          // `active()` guard, the `current()` check after the ready stage's receive and the one
-          // at the top of `route()`. They are redundant on purpose; at the ready stage removing
-          // this guard alone changes nothing a test can see. The branch below exists for a peer
-          // that is no longer enrolled: the ready stage's enrollment check would refuse its reply
-          // BYE before the channel could read it.
+          // A closed peer can still finish its authenticated BYE exchange. Check durable
+          // authority once after decrypting each active inbound frame (#1999).
           if (!this.active(peer)) {
             // In an orderly close's grace (#1225) the peer's reply BYE still arrives: open it so
             // the stream ends clean. Only the channel reads it; nothing after the hub's BYE is
@@ -748,128 +793,66 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
                 );
                 // Capture before edge enrollment/READY awaits. A same-key
                 // regrant or re-pair cannot refresh this channel's authority.
-                const authority = this.subscriptions.captureAuthority(peer.key as string);
-                if (!authority) throw new Error('RELAY_CANCELLED');
-                peer.pushAuthority = authority;
-                peer.scope = 'full';
+                const captured = this.subscriptions.captureScopedAuthority(peer.key as string);
+                if (captured?.scope !== 'full') throw new Error('RELAY_CANCELLED');
+                peer.pushAuthority = captured.authority;
+                peer.scope = captured.scope;
                 if (
                   !this.current(peer) ||
                   !(await this.control?.command({ t: 'enroll', key: step.devicePublicKey }))
                 )
                   throw new Error('RELAY_ENROLL_UNCERTAIN');
               } else {
-                const authority = this.subscriptions.captureAuthority(peer.key as string);
-                if (!authority) throw new Error('RELAY_REVOKED');
-                peer.pushAuthority = authority;
-                peer.scope = this.devices.isEnrolled(peer.key as string) ? 'full' : 'notification';
+                const captured = this.subscriptions.captureScopedAuthority(peer.key as string);
+                if (!captured) throw new Error('RELAY_REVOKED');
+                peer.pushAuthority = captured.authority;
+                peer.scope = captured.scope;
               }
-              if (!this.current(peer) || !this.enrolled(peer)) throw new Error('RELAY_CANCELLED');
+              if (!(await this.waitForAuthority(peer))) throw new Error('RELAY_CANCELLED');
               const ready = await step.ready(Date.now(), {
-                emit: (frame) => {
-                  if (
-                    !this.current(peer) &&
-                    !(peer.orderlyClosing && frame[0] === relayV2.TYPE_BYE)
-                  ) {
-                    void this.closePeer(peer, true);
-                    throw new Error('RELAY_CANCELLED');
+                emit: async (frame) => {
+                  if (peer.orderlyClosing && frame[0] === relayV2.TYPE_BYE) {
+                    ws.send(frame);
+                    return;
                   }
-                  ws.send(frame);
+                  if (!(await this.waitForAuthority(peer, () => ws.send(frame), undefined, true)))
+                    throw new Error('RELAY_CANCELLED');
                 },
                 close: (code, reason) => {
                   if (ws.readyState < WebSocket.CLOSING) peer.hubClosed = true;
                   ws.close(code, reason);
                 },
               });
-              if (!this.current(peer) || !this.enrolled(peer)) {
+              const installed = await this.waitForAuthority(peer, () => {
+                peer.channel = ready.channel;
+                peer.stage = 'ready';
+                this.renewPushLease(peer);
+                clearTimeout(peer.timer);
+                this.install(peer);
+                ws.send(ready.ready);
+                if (offer) {
+                  this.local(offer.owner, {
+                    t: 'paired',
+                    id: offer.requestId,
+                    fingerprint: step.fingerprint,
+                  });
+                  this.discard(offer);
+                }
+              });
+              if (!installed) {
                 await ready.channel.transportClosed();
-                return;
-              }
-              peer.channel = ready.channel;
-              peer.stage = 'ready';
-              this.renewPushLease(peer);
-              clearTimeout(peer.timer);
-              this.install(peer);
-              ws.send(ready.ready);
-              if (offer) {
-                this.local(offer.owner, {
-                  t: 'paired',
-                  id: offer.requestId,
-                  fingerprint: step.fingerprint,
-                });
-                this.discard(offer);
+                void this.closePeer(peer);
               }
             });
           } else if (peer.stage === 'ready') {
             if (typeof event.data === 'string') throw new Error('RELAY_TEXT_AFTER_READY');
-            if (!this.enrolled(peer)) throw new Error('RELAY_REVOKED');
             const bytes = await peer.channel?.receive(new Uint8Array(event.data));
-            if (!this.current(peer) || bytes === undefined) return;
+            if (bytes === undefined) return;
             if (bytes === null) {
               await this.closePeer(peer, true);
               return;
             }
-            // Notification-only enrollment grants no general application ingress,
-            // including future registered families. Classify before ACKs or effects.
-            if (peer.scope === 'notification') {
-              const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-              const message = deserialize(text);
-              if (
-                !message ||
-                ![
-                  'secure_push_register_request',
-                  'secure_push_unregister_request',
-                  'native_answer',
-                  'ping',
-                  'pong',
-                ].includes(message.type)
-              )
-                throw new Error('NOTIFICATION_SCOPE');
-            }
-            if (isTerminalViewCandidate(bytes)) {
-              this.routeTerminal(peer, bytes);
-              return;
-            }
-            if (isChatMediaCandidate(bytes)) {
-              this.routeMedia(peer, bytes);
-              return;
-            }
-            // Classify and decode original decrypted units before generic parse/ACK/ID tracking.
-            const strict = strictIngress(bytes);
-            if (strict === 'invalid') throw new Error('RELAY_INVALID_MESSAGE');
-            const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-              bytes,
-            );
-            let requestId: string;
-            let application: () => Promise<void>;
-            if (strict) {
-              requestId = strict.requestId;
-              application = () => this.routeStrict(peer, strict, original);
-            } else {
-              // Preserve a leading BOM so strict JSON sees the original bytes (#1201).
-              const message = deserialize(original);
-              if (!message || MESSAGE_DIRECTION[message.type] === 'd2c')
-                throw new Error('RELAY_INVALID_MESSAGE');
-              requestId = message.id;
-              application = () => this.route(peer, message);
-            }
-            if (peer.pendingApplications >= 32) {
-              this.sendRaw(
-                peer.cid,
-                createError('BUSY', 'Relay application request capacity reached', {
-                  requestId,
-                }),
-              );
-              return;
-            }
-            peer.pendingApplications++;
-            // Decrypt in order; read-only queries/child waits cannot hold up decisions.
-            void application()
-              .catch(() => {
-                void this.closePeer(peer);
-              })
-              .finally(() => {
-                peer.pendingApplications--;
-              });
+            await this.waitForAuthority(peer, () => this.receiveApplication(peer, bytes));
           } else throw new Error('RELAY_PIPE_ORDER');
         })
         .catch(() => {
@@ -892,6 +875,68 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       );
       void this.transportEnd(peer);
     };
+  }
+  private receiveApplication(peer: Peer, bytes: Uint8Array): void {
+    // Notification-only enrollment grants no general application ingress,
+    // including future registered families. Classify before ACKs or effects.
+    if (peer.scope === 'notification') {
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      const message = deserialize(text);
+      if (
+        !message ||
+        ![
+          'secure_push_register_request',
+          'secure_push_unregister_request',
+          'native_answer',
+          'ping',
+          'pong',
+        ].includes(message.type)
+      )
+        throw new Error('NOTIFICATION_SCOPE');
+    }
+    if (isTerminalViewCandidate(bytes)) {
+      this.routeTerminal(peer, bytes);
+      return;
+    }
+    if (isChatMediaCandidate(bytes)) {
+      this.routeMedia(peer, bytes);
+      return;
+    }
+    // Classify and decode original decrypted units before generic parse/ACK/ID tracking.
+    const strict = strictIngress(bytes);
+    if (strict === 'invalid') throw new Error('RELAY_INVALID_MESSAGE');
+    const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    let requestId: string;
+    let application: () => Promise<void>;
+    if (strict) {
+      requestId = strict.requestId;
+      application = () => this.routeStrict(peer, strict, original);
+    } else {
+      // Preserve a leading BOM so strict JSON sees the original bytes (#1201).
+      const message = deserialize(original);
+      if (!message || MESSAGE_DIRECTION[message.type] === 'd2c')
+        throw new Error('RELAY_INVALID_MESSAGE');
+      requestId = message.id;
+      application = () => this.route(peer, message);
+    }
+    if (peer.pendingApplications >= 32) {
+      this.sendRaw(
+        peer.cid,
+        createError('BUSY', 'Relay application request capacity reached', {
+          requestId,
+        }),
+      );
+      return;
+    }
+    peer.pendingApplications++;
+    // Decrypt in order; read-only queries/child waits cannot hold up decisions.
+    void application()
+      .catch(() => {
+        void this.closePeer(peer);
+      })
+      .finally(() => {
+        peer.pendingApplications--;
+      });
   }
   private transportEnd(peer: Peer): Promise<void> {
     if (peer.ending) return peer.ending;
@@ -952,7 +997,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           }),
         );
       },
-      () => this.current(peer),
+      // Child replies can enter the encrypted queue during a transient fault. The ordered
+      // emitter checks durable authority before any of those bytes leave for the device.
+      (lifecycleOnly) => (lifecycleOnly ? this.live(peer) : this.canQueue(peer)),
       peer.pushAuthority,
       () => {
         if (peer.scope !== 'full') return;
@@ -967,6 +1014,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         forgetSession: (sessionId, code) => terminal.forgetSession(sessionId, code),
         drains: () => (this.running ? this.drainingTerminalChildren : undefined),
       },
+      (use, budget) => this.waitForAuthority(peer, use, budget),
       {
         frame: (socket, message, original, current) => {
           if (peer.mediaAdvertised) media.frame(socket, message, original, current);
@@ -1002,8 +1050,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       {
         skipHelloAck: true,
-        profileUsageRelayCurrent: () =>
-          peer.scope === 'full' && this.current(peer) && this.enrolled(peer),
+        profileUsageRelayCurrent: () => peer.scope === 'full' && this.canQueue(peer),
       },
       peer.cid,
     );
@@ -1064,7 +1111,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.hubLists.delete(request.id);
     }
     const proxy = peer.proxy;
-    if (!this.current(peer) || !proxy) return;
+    if (!proxy || !(await this.waitForAuthority(peer))) return;
     let failed = localTimedOut;
     // Hidden children, and while profiles are in use children with no record yet (L3), are left
     // out before the 32-slot cap, so they neither take a slot nor mark the list partial.
@@ -1106,7 +1153,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         failed = true;
         break;
       }
-      if (!this.current(peer)) return;
+      if (!this.live(peer)) return;
       for (const result of responses) {
         if (result.status !== 'fulfilled') {
           failed = true;
@@ -1210,8 +1257,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   }
   /** To the child of its session, as the text the device sent. The hub keeps nothing of it. */
   private async routeStrict(peer: Peer, frame: StrictIngress, original: string): Promise<void> {
-    if (!this.current(peer) || !this.enrolled(peer) || peer.scope !== 'full')
-      throw new Error('RELAY_REVOKED');
+    if (!this.live(peer) || peer.scope !== 'full') throw new Error('RELAY_REVOKED');
     try {
       if (!peer.proxy) throw new Error('CHILD_UNAVAILABLE');
       // That hello says whether this is a native caller, so no image goes ahead of it.
@@ -1221,7 +1267,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       // sendOriginal consumes ownership before ws.send. A send throw retires that owner
       // and synchronously cancels this peer via install's failed callback. Only a still-current
       // peer can report a failure before the send; a consumed uncertain send stays retired.
-      if (this.current(peer)) this.sendRaw(peer.cid, frame.unavailable());
+      this.sendRaw(peer.cid, frame.unavailable());
     }
   }
 
@@ -1302,13 +1348,13 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS - 1) return;
     // The emitter rechecks channel authority after encryption. This check protects the
     // original grant and enrollment at counter assignment without closing on a busy lock.
-    let entered = false;
+    let known = false;
     let revoked = false;
     let sending: Promise<void> | undefined;
     try {
       return this.cfg.trust.withAuthorizationEpochNonblocking(authority.publicKey, (epoch) => {
-        entered = true;
-        revoked = !this.subscriptions.isCurrentAuthorityInsideLock(authority, epoch);
+        revoked = !this.subscriptions.isCurrentFullAuthorityInsideLock(authority, epoch);
+        known = true;
         // The lane checks childCurrent before scheduling. Recheck at counter assignment.
         if (revoked || (childCurrent && !childCurrent())) throw new Error('RELAY_LANE_UNAVAILABLE');
         sending = this.enqueue(peer, new TextEncoder().encode(original));
@@ -1321,13 +1367,17 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         return sending;
       }
       if (revoked) void this.closePeer(peer, true);
-      if (!entered && error instanceof InterprocessFileLockError && error.retryable) return;
-      throw error;
+      if (known) throw error;
+      if (error instanceof InterprocessFileLockError && error.retryable) return;
+      // An unreadable store says nothing about the device. The look that starts here ends the
+      // channel after two seconds of it, and until then the lane tries again (ADR 0055).
+      if (!this.canQueue(peer)) throw error;
+      return;
     }
   }
 
   private async route(peer: Peer, message: ProtocolMessage): Promise<void> {
-    if (!this.current(peer) || !this.enrolled(peer)) throw new Error('RELAY_REVOKED');
+    if (!this.live(peer)) throw new Error('RELAY_REVOKED');
     if (message.type === 'native_answer') {
       await this.routeNativeAnswer(peer, message);
       return;
@@ -1561,7 +1611,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       );
       return;
     }
-    if (!this.current(peer) || !this.enrolled(peer) || this.machine !== machine || peer.key !== key)
+    if (!(await this.waitForAuthority(peer)) || this.machine !== machine || peer.key !== key)
       return;
     let outcome: import('@remi/shared').AnswerResultOutcome = 'uncertain';
     try {
@@ -1578,7 +1628,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private closePeer(peer: Peer, orderly = false): Promise<void> {
     if (peer.closing) return peer.closing;
     if (peer.stage === 'ready' && !peer.cancelled) this.renewPushLease(peer);
-    // Cancel synchronously, before crypto/storage may resume; only BYE may leave afterward.
+    // Stop new work synchronously. The emitter may drain numbered frames before BYE.
     peer.cancelled = true;
     peer.orderlyClosing = orderly;
     clearTimeout(peer.timer);
@@ -1598,6 +1648,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         let byeSent = false;
         if (orderly && peer.channel) {
           try {
+            // Wait for a free queue slot even if all send slots had been occupied.
+            await peer.lastSend?.catch(() => {});
             await peer.channel.bye();
             byeSent = true;
           } catch {}
@@ -1609,8 +1661,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         if (byeSent) await waitAtMost(peer.gone, ORDERLY_CLOSE_GRACE_MS);
         if (peer.ws.readyState < WebSocket.CLOSING) peer.hubClosed = true;
         peer.ws.close(
-          orderly ? 1000 : relayV2.FAILURE_CLOSE.code,
-          orderly ? '' : relayV2.FAILURE_CLOSE.reason,
+          byeSent ? 1000 : relayV2.FAILURE_CLOSE.code,
+          byeSent ? '' : relayV2.FAILURE_CLOSE.reason,
         );
         if (peer.channel) await peer.channel.transportClosed();
       } finally {
@@ -1724,7 +1776,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     offer.confirmed?.(false);
     offer.policy.secret.fill(0);
     const peer = offer.reserved ? this.peers.get(offer.reserved) : undefined;
-    if (peer && peer.stage !== 'ready') void this.closePeer(peer);
+    if (peer && !peer.cancelled && peer.stage !== 'ready') void this.closePeer(peer);
   }
   private async revoke(
     fingerprint: string,
@@ -1783,8 +1835,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (
       !peer.sendNotice ||
       peer.pendingSends >= relayV2.MAX_PENDING_SENDS ||
-      !this.current(peer) ||
-      !peer.channel
+      !peer.channel ||
+      !this.canQueue(peer)
     )
       return;
     const code = peer.sendNotice;
@@ -1801,12 +1853,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (!channel) return Promise.resolve();
     peer.pendingSends++;
     const sending = channel.send(bytes);
+    peer.lastSend = sending;
     void sending
       .catch(() => {
         this.log('Relay semantic send failed; delivery uncertain');
       })
       .finally(() => {
         peer.pendingSends--;
+        if (peer.lastSend === sending) peer.lastSend = undefined;
         this.flushNotice(peer);
       });
     return sending;
@@ -1824,10 +1878,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       message.type.startsWith('session_terminal_')
     )
       return false;
-    if (!this.current(peer)) {
-      void this.closePeer(peer, true);
-      return false;
-    }
+    if (!this.canQueue(peer)) return false;
     if (
       peer.scope === 'notification' &&
       ![
@@ -1864,7 +1915,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   }
   hasConnection(id: string): boolean {
     const peer = this.peers.get(id);
-    return !!peer && peer.stage === 'ready' && this.current(peer);
+    return !!peer && this.connected(peer);
   }
   closeConnection(id: string): boolean {
     const peer = this.peers.get(id);

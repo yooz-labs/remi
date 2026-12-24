@@ -22,16 +22,17 @@ import { WebSocketAdapter } from '../adapters/websocket-adapter.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import {
   type ConnectionDeviceIdentity,
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../auth/relay-chat-authority.ts';
-import type { HarnessMedia, SessionRuntime } from '../harness/types.ts';
+import type { HarnessMedia, HarnessMediaRead, SessionRuntime } from '../harness/types.ts';
 import type { SecurePushStore } from '../notifications/secure-push-store.ts';
 import type { Connection } from '../server/connection.ts';
 import { isLoopbackAddress } from '../server/peer-helpers.ts';
 import type { SessionBindingStore } from '../session/session-binding-store.ts';
 import type { ManagedSession, SessionRegistry } from '../session/session-registry.ts';
-import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import { imageHeader } from './image-header.ts';
 
 const TOTAL_MS = 300_000;
@@ -50,7 +51,10 @@ export interface ChatMediaServiceHost {
   readonly sessions: SessionRegistry;
   readonly bindings: SessionBindingStore;
   readonly directAdapter: () => WebSocketAdapter | undefined;
-  /** Whether a history load of this session, by a client, would read this history now. */
+  /**
+   * Whether a history load of this session, by a client, would read this history now. It throws when
+   * that could not be read.
+   */
   readonly reads: (sessionId: UUID, media: HarnessMedia) => boolean;
   readonly log: (line: string) => void;
 }
@@ -83,8 +87,8 @@ interface Transfer {
   bytes: Uint8Array | null;
   sequence: number;
   sent: number;
-  /** It ran out of time, which its request is told. */
-  expired: boolean;
+  /** What a request that still waits is told when the transfer has ended. Null: nothing. */
+  ended: 'expired' | 'unavailable' | null;
 }
 
 /** The newest reading of a session's history, and what its live watcher has read. */
@@ -93,6 +97,8 @@ interface Histories {
   live?: HarnessMedia;
 }
 
+/** A history load has no operation of its own here, so its refusal names this one. */
+const LOAD = { operation: 'chat_media_list_request' } as const;
 const isCode = (value: unknown): value is ChatMediaRefusalCode => typeof value === 'string';
 const deviceOf = ({ device }: Owner): string => device?.publicKey ?? 'local';
 const isOver = ({ until, idleUntil }: Transfer): boolean =>
@@ -116,9 +122,14 @@ export class ChatMediaService {
   // --- Who --------------------------------------------------------------------------------------
 
   private connection(id: UUID): Connection | null {
+    return this.closed ? null : this.connected(id);
+  }
+
+  /** Also once the service is closed: who asks then is told so. */
+  private connected(id: UUID): Connection | null {
     const adapter = this.host.directAdapter();
     const connection = adapter instanceof WebSocketAdapter ? adapter.getDirectConnection(id) : null;
-    return !this.closed && connection?.isConnected ? connection : null;
+    return connection?.isConnected ? connection : null;
   }
 
   /** Facts of the upgrade alone: another computer needs a device key, and TLS or the relay. */
@@ -141,14 +152,21 @@ export class ChatMediaService {
     return connection !== null && this.route(connection) !== null;
   }
 
-  /** Inside the device's grant lock, except on `local`, which has none. */
-  private owner(connection: Connection, sessionId: string, grant: string | null): Owner | null {
+  /** `isHeld`: inside the device's grant lock. Else `grant` was just read, or there is none. */
+  private owner(
+    connection: Connection,
+    sessionId: string,
+    grant: string | null,
+    isHeld: boolean,
+  ): Owner | null {
     const route = this.connection(connection.id) === connection ? this.route(connection) : null;
     if (!route) return null;
     const device =
       route === 'local'
         ? null
-        : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
+        : isHeld
+          ? connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority)
+          : connectionDeviceIdentity(connection, grant);
     const session = this.host.sessions.getSessionForConnection(connection.id);
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
     if (
@@ -176,35 +194,52 @@ export class ChatMediaService {
     };
   }
 
-  /** Runs `effect` with the present owner, in one synchronous step under the grant lock. */
+  /**
+   * The present owner, for this synchronous step only. It takes no lock and sends nothing. A store
+   * that cannot be read takes no permission away, so that is `busy` (ADR 0055).
+   */
+  private look(connection: Connection, sessionId: string): Owner | 'busy' | 'unavailable' {
+    const { identityStore, relayAuthority } = this.host;
+    try {
+      const grant = readConnectionAuthorizationEpoch(connection, identityStore, relayAuthority);
+      return this.owner(connection, sessionId, grant, false) ?? 'unavailable';
+    } catch {
+      return 'busy';
+    }
+  }
+
+  /**
+   * Runs `effect` with the present owner, in one synchronous step under the grant lock. Another
+   * process that holds the lock, or a store that cannot be read, is `busy`.
+   */
   private withOwner<T>(
     connection: Connection,
     sessionId: string,
     effect: (owner: Owner) => T,
-    migrate = false,
   ): T | ChatMediaRefusalCode {
-    let entered = false;
-    const step = (grant: string | null) => {
-      entered = true;
-      const owner = this.owner(connection, sessionId, grant);
+    let known = false;
+    const step = (grant: string | null, isHeld: boolean) => {
+      const owner = this.owner(connection, sessionId, grant, isHeld);
+      known = true;
       return owner ? effect(owner) : 'unavailable';
     };
     const key = connectionDeviceKey(connection);
     try {
       return key === null
-        ? step(null)
-        : this.host.identityStore.withAuthorizationEpochNonblocking(key, step, migrate);
-    } catch (error) {
-      // Another process holds the lock for a moment. That takes no permission away (#1999).
-      const busy = !entered && error instanceof InterprocessFileLockError && error.retryable;
-      return busy ? 'busy' : 'unavailable';
+        ? step(null, false)
+        : this.host.identityStore.withAuthorizationEpochNonblocking(key, (grant) =>
+            step(grant, true),
+          );
+    } catch {
+      return known ? 'unavailable' : 'busy';
     }
   }
 
   /** Runs `effect` while the transfer's own owner is unchanged and may read its history. */
   private whileOwned<T>({ owner, media }: Transfer, effect: () => T): T | ChatMediaRefusalCode {
     // It may read files, so it is asked right before the lock. Both are one synchronous step.
-    if (!this.reads(owner.session.sessionId, media)) return 'gone';
+    const reads = this.reads(owner.session.sessionId, media);
+    if (reads !== true) return reads;
     return this.withOwner(owner.connection, owner.session.sessionId, (now) => {
       const same =
         now.route === owner.route &&
@@ -226,21 +261,28 @@ export class ChatMediaService {
   // --- What there is ----------------------------------------------------------------------------
 
   /** Asked again after everything that waits: the history or who may see it can be another one. */
-  private reads(sessionId: UUID, media: HarnessMedia): boolean {
+  private reads(sessionId: UUID, media: HarnessMedia): true | 'gone' | 'busy' {
     try {
-      return media.isCurrent() && this.host.reads(sessionId, media);
+      return media.isCurrent() && this.host.reads(sessionId, media) ? true : 'gone';
     } catch {
-      return false; // Whether a client may see the session could not be read.
+      return 'busy'; // Which file a history load reads could not be read now.
     }
   }
 
-  private find(sessionId: UUID, ref: string): { media: HarnessMedia; item: ChatMediaItem } | null {
+  private find(
+    sessionId: UUID,
+    ref: string,
+  ): { media: HarnessMedia; item: ChatMediaItem } | 'gone' | 'busy' {
     const { loaded, live } = this.histories.get(sessionId) ?? {};
+    let none: 'gone' | 'busy' = 'gone';
     for (const media of [loaded, live]) {
       const item = media?.item(ref);
-      if (media && item && this.reads(sessionId, media)) return { media, item };
+      if (!media || !item) continue;
+      const reads = this.reads(sessionId, media);
+      if (reads === true) return { media, item };
+      if (reads === 'busy') none = reads;
     }
-    return null;
+    return none;
   }
 
   /** Whether this connection gets announcements. It is as open as the text of the same history. */
@@ -256,7 +298,12 @@ export class ChatMediaService {
   /** A client has the whole text of this history now. */
   loaded(id: UUID, sessionId: UUID, requestId: string, media: HarnessMedia): void {
     const connection = this.listener(id, sessionId);
-    if (!connection || !this.reads(sessionId, media)) return;
+    if (!connection) return;
+    const reads = this.reads(sessionId, media);
+    if (reads !== true) {
+      this.refuse(connection, { ...LOAD, requestId, sessionId }, reads);
+      return;
+    }
     const { live } = this.histories.get(sessionId) ?? {};
     // The file was read in one step with this one, so what it does not have is of another history.
     const same = live?.isCurrent() && live.items.every(({ ref }) => media.item(ref));
@@ -267,7 +314,7 @@ export class ChatMediaService {
   /** The live history got these entries, and their text went out. */
   live(sessionId: UUID, media: HarnessMedia, items: readonly ChatMediaItem[]): void {
     const session = this.host.sessions.getSession(sessionId);
-    if (this.closed || !session || !this.reads(sessionId, media)) return;
+    if (this.closed || !session || this.reads(sessionId, media) !== true) return;
     this.histories.set(sessionId, { ...this.histories.get(sessionId), live: media });
     for (const id of session.attachedConnections) {
       const connection = this.listener(id, sessionId);
@@ -283,8 +330,7 @@ export class ChatMediaService {
     } catch {}
     this.host.log('[Media] not announced');
     // Whoever asked for a batch, or loaded the history, is not left waiting for its last frame.
-    const operation = 'chat_media_list_request';
-    if (requestId) this.refuse(connection, { operation, requestId, sessionId }, 'unavailable');
+    if (requestId) this.refuse(connection, { ...LOAD, requestId, sessionId }, 'unavailable');
   }
 
   /**
@@ -331,7 +377,7 @@ export class ChatMediaService {
   // --- Requests ---------------------------------------------------------------------------------
 
   async handle(id: UUID, ingress: ChatMediaIngress): Promise<void> {
-    const connection = this.connection(id);
+    const connection = this.connected(id);
     if (!connection) return;
     const correlation = chatMediaCorrelation(ingress);
     if (ingress.kind === 'malformed') {
@@ -375,11 +421,12 @@ export class ChatMediaService {
   }
 
   private list(connection: Connection, request: ChatMediaListRequest): ChatMediaRefusalCode | null {
-    const owner = this.withOwner(connection, request.sessionId, (now) => now, true);
+    // As the text of the same history: whoever may ask gets it, without a lock.
+    const owner = this.look(connection, request.sessionId);
     if (isCode(owner)) return owner;
     const { sessionId } = owner.session;
     const found = this.find(sessionId, request.before);
-    if (!found) return 'gone';
+    if (isCode(found)) return found;
     const { items } = found.media;
     this.announce(connection, sessionId, request.id, items.slice(0, items.indexOf(found.item)));
     return null;
@@ -389,12 +436,12 @@ export class ChatMediaService {
     connection: Connection,
     request: ChatMediaFetchBegin,
   ): Promise<ChatMediaRefusalCode | null> {
-    const owner = this.withOwner(connection, request.sessionId, (now) => now, true);
+    const owner = this.look(connection, request.sessionId);
     if (isCode(owner)) return owner;
     const { harness, harnessSessionId } = request.binding;
     if (harness !== owner.harness || harnessSessionId !== owner.harnessSessionId) return 'gone';
     const found = this.find(owner.session.sessionId, request.ref);
-    if (!found) return 'gone';
+    if (isCode(found)) return found;
     const { byteLength } = found.item;
     if (byteLength > CHAT_MEDIA_LIMITS.imageBytes) return 'too_large';
 
@@ -424,20 +471,20 @@ export class ChatMediaService {
       bytes: null,
       sequence: 0,
       sent: 0,
-      expired: false,
+      ended: null,
     };
     this.transfers.add(transfer);
     this.timer ??= setInterval(() => this.maintain(), 1000).unref();
     const { sessionId } = owner.session;
-    const read = this.reading.then(() =>
-      this.transfers.has(transfer) && this.reads(sessionId, found.media)
-        ? found.media.read(request.ref)
-        : 'gone',
-    );
+    const read = this.reading.then(async (): Promise<HarnessMediaRead | 'busy'> => {
+      if (!this.transfers.has(transfer)) return 'gone';
+      const reads = this.reads(sessionId, found.media);
+      return reads === true ? found.media.read(request.ref) : reads;
+    });
     this.reading = read.catch(() => {});
     const image = await read.catch(() => 'unavailable' as const);
-    // Cancelled, or its connection or session has ended: nobody waits for an answer.
-    if (!this.transfers.has(transfer)) return transfer.expired ? 'expired' : null;
+    // After a cancel nobody waits for an answer. Whoever lost the session or the service does.
+    if (!this.transfers.has(transfer)) return transfer.ended;
     const refusal = isCode(image) ? image : this.accept(transfer, request, image.bytes, image);
     if (refusal) this.end(transfer, null);
     return refusal;
@@ -521,9 +568,13 @@ export class ChatMediaService {
 
   // --- The end of a transfer --------------------------------------------------------------------
 
-  /** Lets go of the bytes. `outcome` is null when a refusal says it. */
-  private end(transfer: Transfer, outcome: string | null): void {
+  /**
+   * Lets go of the bytes. `outcome` is for the log, and null when a refusal says it. `ended` is for
+   * a begin that still waits.
+   */
+  private end(transfer: Transfer, outcome: string | null, ended: Transfer['ended'] = null): void {
     if (!this.transfers.delete(transfer)) return;
+    transfer.ended = ended;
     transfer.bytes = null;
     if (outcome) this.host.log(`[Media] ${outcome}: ${transfer.sent} bytes`);
     if (this.transfers.size > 0) return;
@@ -538,28 +589,26 @@ export class ChatMediaService {
         !connection.isConnected ||
         this.host.sessions.getAttachmentToken(connection.id) !== attachment
       )
-        this.end(transfer, 'detached');
-      else if (isOver(transfer)) {
-        transfer.expired = true;
-        this.end(transfer, 'expired');
-      }
+        this.end(transfer, 'detached', 'unavailable');
+      else if (isOver(transfer)) this.end(transfer, 'expired', 'expired');
     }
   }
 
   forgetConnection(id: UUID): void {
     for (const transfer of this.transfers)
-      if (transfer.owner.connection.id === id) this.end(transfer, 'detached');
+      if (transfer.owner.connection.id === id) this.end(transfer, 'detached', 'unavailable');
   }
 
   forgetSession(sessionId: UUID): void {
     this.histories.delete(sessionId);
     for (const transfer of this.transfers)
-      if (transfer.owner.session.sessionId === sessionId) this.end(transfer, 'detached');
+      if (transfer.owner.session.sessionId === sessionId)
+        this.end(transfer, 'detached', 'unavailable');
   }
 
   close(): void {
     this.closed = true;
     this.histories.clear();
-    for (const transfer of this.transfers) this.end(transfer, 'closed');
+    for (const transfer of this.transfers) this.end(transfer, 'closed', 'unavailable');
   }
 }

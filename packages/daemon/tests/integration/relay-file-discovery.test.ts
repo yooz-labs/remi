@@ -25,14 +25,13 @@ interface Observation {
   delegateTimedOut?: boolean;
   result?: boolean;
   proxy?: boolean;
-  entered?: boolean;
-  retryable?: boolean;
 }
 function scripts(directory: string, holdMs: number, participants: number) {
   fs.writeFileSync(
     join(directory, 'holder.ts'),
     `import * as fs from 'node:fs';
 import {withInterprocessFileLock} from ${JSON.stringify(resolve(import.meta.dir, '../../src/storage/interprocess-file-lock.ts'))};
+import {dirname,join} from 'node:path';
 const [file, acquired, go, released] = process.argv.slice(2);
 if(!file || !acquired || !go || !released) throw Error('Owned admission inputs absent');
 withInterprocessFileLock(file, () => {
@@ -41,7 +40,14 @@ withInterprocessFileLock(file, () => {
   fs.renameSync(ready, acquired);
   const end=performance.now()+1000;
   while(!fs.existsSync(go)){if(performance.now()>=end)throw Error('Owned admission delegate absent');Bun.sleepSync(1)}
-  Bun.sleepSync(${holdMs});
+  const enrollment = join(dirname(file), 'relay_devices.json');
+  const original = ${holdMs > 2000} ? fs.readFileSync(enrollment) : null;
+  try {
+    if(original) fs.writeFileSync(enrollment, '{');
+    Bun.sleepSync(${holdMs});
+  } finally {
+    if(original) fs.writeFileSync(enrollment, original);
+  }
 });
 fs.writeFileSync(released, String(process.pid), {mode:0o600});
 `,
@@ -53,7 +59,6 @@ fs.writeFileSync(released, String(process.pid), {mode:0o600});
     `import * as fs from 'node:fs';
 import {join} from 'node:path';
 import {BrowserLinkSessionHost} from ${JSON.stringify(resolve(import.meta.dir, '../../src/tunnel/browser-link-session-host.ts'))};
-import {IdentityStore} from ${JSON.stringify(resolve(import.meta.dir, '../../src/auth/identity-store.ts'))};
 const directory=${JSON.stringify(directory)};let count=0;
 const record=value=>{if(count++<128)fs.appendFileSync(join(directory,process.pid+'.jsonl'),JSON.stringify({pid:process.pid,...value})+'\\n',{mode:0o600})};
 const descriptor=Object.getOwnPropertyDescriptor(BrowserLinkSessionHost.prototype,'waitForConnection');
@@ -85,8 +90,6 @@ Object.defineProperty(BrowserLinkSessionHost.prototype,'waitForConnection',{...d
   }
   const result=await Reflect.apply(original,this,args);record({kind:'admission-result',proxy:!!connection?.structuredChatProxyAuthority,result});return result;
 }});
-const grant=Object.getOwnPropertyDescriptor(IdentityStore.prototype,'withAuthorizationEpochNonblocking');const real=grant.value;
-Object.defineProperty(IdentityStore.prototype,'withAuthorizationEpochNonblocking',{...grant,value:function(...args){let entered=false;const callback=args[1];const values=[...args];values[1]=function(...v){entered=true;return Reflect.apply(callback,this,v)};try{return Reflect.apply(real,this,values)}catch(error){record({kind:'grant-error',entered,retryable:error.retryable,name:error.name});throw error}}});
 `,
     { mode: 0o600 },
   );
@@ -237,53 +240,57 @@ test('actual two source CLI children remain discoverable across one shared real2
     expect(list.daemonPorts).toBeUndefined();
     for (const id of expectedIds) {
       await peer.send(createHello('owned-discovery', 'T4', { resumeSessionId: id }));
-      const hello = await nextResult(peer, 'hello_ack');
-      expect(hello.type).toBe('hello_ack');
-      if (hello.type !== 'hello_ack') throw Error('Owned scoped actual child hello absent');
-      expect(hello.sessionId).toBe(id);
-      expect(hello.attachState).toBe('attached');
-      expect(hello.capabilities).toContain('file_download');
+      // While the writer holds the lock, the first hello leaves file download out and a later one adds it.
+      for (let hellos = 1; ; hellos++) {
+        const hello = await nextResult(peer, 'hello_ack');
+        if (hello.type !== 'hello_ack') throw Error('Owned scoped actual child hello absent');
+        expect(hello.sessionId).toBe(id);
+        expect(hello.attachState).toBe('attached');
+        if (hello.capabilities?.includes('file_download')) break;
+        expect(hellos).toBe(1);
+      }
     }
     const rows = observations(directory);
     const acquired = rows.filter((row) => row.kind === 'holder-acquired');
     expect(acquired).toHaveLength(2);
     expect(new Set(acquired.map((row) => row.holderPid)).size).toBe(1);
-    for (const owner of acquired)
-      expect(
-        rows.some(
-          (row) =>
-            row.pid === owner.pid && row.kind === 'grant-error' && !row.entered && row.retryable,
-        ),
-      ).toBe(true);
-    expect(rows.some((row) => row.kind === 'grant-error' && !row.entered && row.retryable)).toBe(
-      true,
-    );
+    expect(f.relay.connectionCount).toBe(1);
     const admissions = rows.filter((row) => row.kind === 'admission-result');
     console.info('Owned actual admission results', JSON.stringify(admissions));
     expect(admissions.filter((row) => row.proxy === true && row.result)).toHaveLength(2);
   });
 }, 30000);
 
-test('a real persistent admission writer retires the relay and a new explicit channel can recover', async () => {
+test('a real persistent admission writer with unreadable authority retires the relay and a new explicit channel can recover', async () => {
   await actualChildren(2600, false, async (f, _expectedIds, directory) => {
     const peer = await f.connect();
+    const started = performance.now();
     await peer.send(createSessionListRequest(false));
-    await until(() => peer.socket.isClosed, 'persistent writer retired actual machine channel');
+    await until(() => {
+      void f.relay.connectionCount;
+      return f.logs.some((line) => line.includes('store unreadable; waiting'));
+    }, 'hub observed the unreadable authority');
+    expect(performance.now() - started).toBeLessThan(1500);
+    const tick = performance.now();
+    await Bun.sleep(20);
+    expect(performance.now() - tick).toBeLessThan(500);
+    expect(peer.socket.isClosed).toBe(false);
+    await until(
+      () => peer.socket.isClosed,
+      'persistent writer retired actual machine channel',
+      6000,
+    );
     await until(
       () => observations(directory).some((row) => row.kind === 'holder-reaped'),
       'persistent original writer released and reaped',
       4000,
     );
-    const rows = observations(directory);
-    expect(rows.some((row) => row.kind === 'admission-result' && row.result === false)).toBe(true);
-    expect(rows.some((row) => row.kind === 'grant-error' && !row.entered && row.retryable)).toBe(
-      true,
-    );
-    expect(peer.socket.isClosed).toBe(true);
+    expect(f.logs.some((line) => line.includes('store unreadable for two seconds'))).toBe(true);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(1950);
     const fresh = await f.connect();
     await fresh.send(createHello('owned-fresh', 'T4', { resumeSessionId: f.sessionId }));
     const hello = await nextResult(fresh, 'hello_ack');
     expect(hello.type).toBe('hello_ack');
     expect(hello.type === 'hello_ack' && hello.capabilities).toContain('file_download');
   });
-}, 15000);
+}, 30000);

@@ -29,7 +29,7 @@ import { createPtyMessageFanout } from './cli/handlers/pty-message-fanout.ts';
 import {
   type HistoryLocatorDeps,
   type TranscriptHandlers,
-  createHistoryLocator,
+  createHistoryReader,
   createTranscriptHandlers,
 } from './cli/handlers/transcript-events.ts';
 import { permissionHoldPolicy } from './cli/hold-policy.ts';
@@ -632,9 +632,6 @@ const registries = createSessionRegistries({
   transcriptWatchers,
   get visibleLivePorts() {
     return visibleLivePorts;
-  },
-  get withReadinessGrant() {
-    return withReadinessGrant;
   },
   endpoints,
   get delegation() {
@@ -1280,7 +1277,6 @@ const { hubClientTracker } = createHubCensus({
 
 const {
   scheduleTerminalReadiness,
-  withReadinessGrant,
   publishSessionReadiness,
   publishDownloadReadiness,
   waitForBrowserStartup,
@@ -1406,9 +1402,7 @@ const {
 } = networkIdentity;
 
 if (servesChatMedia) {
-  // Its lines name sessions and files, and this one is asked for every chunk.
-  const quiet = () => {};
-  const locate = createHistoryLocator(historySources, quiet, quiet);
+  const readsHistory = createHistoryReader(historySources);
   endpoints.chatMediaService = new ChatMediaService({
     authEnabled,
     identityStore: relayTrust,
@@ -1419,10 +1413,7 @@ if (servesChatMedia) {
       const adapter = registry.getAdapter('websocket');
       return adapter instanceof WebSocketAdapter ? adapter : undefined;
     },
-    reads: (sessionId, { filePath }) => {
-      const located = locate(sessionId);
-      return typeof located === 'object' && located !== null && located.filePath === filePath;
-    },
+    reads: (sessionId, { filePath }) => readsHistory(sessionId, filePath),
     log,
   });
 }
