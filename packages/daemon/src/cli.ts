@@ -271,6 +271,7 @@ const harnessEntries: Record<LaunchHarnessId, HarnessEntry> = {
     localArgs: codexLocalArgs,
     validateLocalArgs: validateCodexArgs,
     launchRefusal: codexLaunchRefusal,
+    recentArgs: (args) => args.passthroughArgs,
     resumeCommand: codexResumeCommand,
     remote: {
       validateRemoteArgs: validateCodexRemoteArgs,

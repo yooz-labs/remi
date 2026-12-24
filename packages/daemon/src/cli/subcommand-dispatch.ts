@@ -780,9 +780,8 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
         cliResume !== undefined ||
         !hasConfiguredProfiles)
     ) {
-      const args = validation.validateLocalArgs(
-        validation.localArgs(parsedArgs, claudeArgs, cliDaemonMode),
-      );
+      const localArgs = validation.recentArgs ?? validation.localArgs;
+      const args = validation.validateLocalArgs(localArgs(parsedArgs, claudeArgs, cliDaemonMode));
       if (!args.ok) {
         console.error(args.error);
         process.exit(2);
@@ -841,12 +840,16 @@ export async function dispatchSubcommands(deps: DispatchSubcommandsDeps) {
   };
 }
 
+type LocalArgs = (parsed: ParsedArgs, wrapperArgs: string[], daemon: boolean) => readonly string[];
+
 export interface LocalHarnessValidation {
-  readonly localArgs: (
-    parsed: ParsedArgs,
-    wrapperArgs: string[],
-    daemon: boolean,
-  ) => readonly string[];
+  readonly localArgs: LocalArgs;
+  /**
+   * What the check before the `--recent` picker reads, when it is not `localArgs`. Codex reads the
+   * wrapper's words there even with `--daemon`, so the words after `--` pass as a prompt and are
+   * checked as arguments only at launch.
+   */
+  readonly recentArgs?: LocalArgs;
   readonly validateLocalArgs: (
     args: readonly string[],
   ) =>
