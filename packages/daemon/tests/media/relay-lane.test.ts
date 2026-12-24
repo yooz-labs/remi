@@ -69,7 +69,14 @@ const items = (requestId: string | null, final = true) =>
 /** The two lanes over a channel that this test holds up, and one real socket as the session's. */
 let server: ReturnType<typeof Bun.serve>;
 let socket: WebSocket;
-const state = { idle: true, refuse: false, retry: false, current: true };
+const state = {
+  idle: true,
+  refuse: false,
+  retry: false,
+  holdTerminal: false,
+  holdMedia: false,
+  current: true,
+};
 let sent: string[] = [];
 let logs: string[] = [];
 let lanes: ReturnType<typeof createRelayLanes>;
@@ -84,14 +91,22 @@ beforeEach(async () => {
   });
   socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
   await new Promise((resolve) => socket.addEventListener('open', resolve));
-  Object.assign(state, { idle: true, refuse: false, retry: false, current: true });
+  Object.assign(state, {
+    idle: true,
+    refuse: false,
+    retry: false,
+    holdTerminal: false,
+    holdMedia: false,
+    current: true,
+  });
   sent = [];
   logs = [];
   lanes = createRelayLanes({
     idle: () => state.idle,
-    enqueue: (_lane, original, current) => {
+    enqueue: (lane, original, current) => {
       if (state.refuse || current?.() === false) throw new Error('refused');
-      if (state.retry) return undefined;
+      if (state.retry || (lane === 'terminal' ? state.holdTerminal : state.holdMedia))
+        return undefined;
       sent.push(original);
       return Promise.resolve();
     },
@@ -346,24 +361,30 @@ describe('screens and images', () => {
     clock = 0;
     open(50);
     await until(() => sent.length === 1, 'the acceptance');
-    const order: string[] = [];
     for (let turn = 0; turn < 3; turn++) {
+      const alone = sent.length;
+      give(items(null));
+      await until(() => sent.length === alone + 1, 'an image frame alone');
       state.idle = false;
       const from = sent.length;
       const asked = read(turn);
       ask(asked, chunkOf(asked));
       screen(turn);
+      // An image went last. The screen has the turn, also while its lock is busy.
+      state.holdTerminal = true;
       state.idle = true;
-      await until(() => sent.length >= from + 2, 'both');
-      order.push(...types().slice(from, from + 2));
+      await Bun.sleep(60);
+      expect(sent.length).toBe(from);
+      state.holdMedia = true;
+      state.holdTerminal = false;
+      await Bun.sleep(60);
+      expect(types().slice(from)).toEqual(['session_terminal_snapshot']);
+      // Now the image has it, before the ping that follows the screen.
+      state.holdMedia = false;
+      await until(() => sent.length >= from + 2, 'the image');
+      expect(types()[from + 1]).toBe('chat_media_fetch_chunk');
       await proved();
     }
-    // An image went last each time, so the screen is first each time.
-    expect(order.filter((type) => type.endsWith('snapshot'))).toHaveLength(3);
-    for (let turn = 0; turn < 3; turn++)
-      expect(new Set(order.slice(turn * 2, turn * 2 + 2))).toEqual(
-        new Set(['session_terminal_snapshot', 'chat_media_fetch_chunk']),
-      );
     // Alone, each goes on at once.
     const before = sent.length;
     for (const seq of [10, 11]) {
@@ -381,7 +402,7 @@ describe('screens and images', () => {
     state.idle = false;
     const asked = read(0);
     ask(asked, chunkOf(asked));
-    state.retry = true;
+    state.holdTerminal = true;
     lanes.terminal.refuse(
       { id: id(), sessionId: here, operation: 'session_terminal_open' },
       'busy',
@@ -389,7 +410,7 @@ describe('screens and images', () => {
     state.idle = true;
     await Bun.sleep(60);
     expect(sent).toHaveLength(1);
-    state.retry = false;
+    state.holdTerminal = false;
     await until(() => sent.length === 3, 'both');
     expect(types().slice(1)).toEqual(['session_terminal_refused', 'chat_media_fetch_chunk']);
   });

@@ -564,12 +564,12 @@ describe('what is held in memory', () => {
     async () => {
       const { client, ref } = await connected([pngOf(png(100, 100, 600_000))]);
       const { transferId } = await client.acceptedMedia(ref);
-      for (let seq = 0; seq < 11; seq++)
+      for (let seq = 0; seq < 12; seq++)
         await later(seq * 27_000, async () => {
           expect(await client.readMedia(transferId, seq)).toEqual(chunk());
         });
       await later(11 * 27_000 + 4000, async () => {
-        expect(await client.readMedia(transferId, 11)).toEqual(refusal('expired'));
+        expect(await client.readMedia(transferId, 12)).toEqual(refusal('expired'));
       });
     },
     TIMEOUT,

@@ -53,7 +53,8 @@ export class RelayMediaLane {
 
   constructor(
     private readonly idle: () => boolean,
-    // Undefined: nothing was sent, try again. A throw: it may not be sent. A promise: it will be.
+    // Undefined: nothing was sent, try again. A throw: it may not be sent, also because `current`
+    // says so. A promise: it will be.
     private readonly send: (original: string, current?: () => boolean) => Promise<void> | undefined,
     private readonly log: (code: string) => void,
   ) {}
@@ -251,7 +252,6 @@ export class RelayMediaLane {
     if (!frame || this.sending || !this.idle()) return;
     let sent: Promise<void> | undefined;
     try {
-      if (frame.current?.() === false) throw new Error('The session is not current');
       sent = this.send(frame.original, frame.current);
     } catch {
       this.log('Relay media dropped: unavailable');
