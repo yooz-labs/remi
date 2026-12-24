@@ -1,3 +1,4 @@
+/// <reference path="../../src/fontsource.d.ts" />
 /* eslint-disable react-refresh/only-export-components -- This test module is a page of its own. */
 /**
  * The real chat with messages that have images, for pictures of the states that the composer fixture
