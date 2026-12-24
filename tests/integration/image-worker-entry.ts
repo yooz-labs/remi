@@ -205,8 +205,11 @@ if (process.argv[2] === '--internal-image-worker') {
     assert.deepEqual(JSON.parse(isolated.stdout.toString()), { dotenv: false, bunfig: false });
     checks.push('owned-private-cwd-config-isolation');
     const priorCwd = process.cwd();
+    const priorJit = process.env['BUN_JSC_useJIT'];
     try {
       process.chdir(configCwd);
+      // The worker asserts that no such variable of its parent reaches it.
+      process.env['BUN_JSC_useJIT'] = '0';
       const decoder = createImageDecoder(privateCwd);
       const fixedCommand = imageWorkerCommand();
       assert.deepEqual(
@@ -245,6 +248,8 @@ if (process.argv[2] === '--internal-image-worker') {
       }
     } finally {
       process.chdir(priorCwd);
+      if (priorJit === undefined) Reflect.deleteProperty(process.env, 'BUN_JSC_useJIT');
+      else process.env['BUN_JSC_useJIT'] = priorJit;
     }
     assert.deepEqual(fs.readdirSync(privateCwd), []);
     checks.push('private-worker-directory-stays-empty');

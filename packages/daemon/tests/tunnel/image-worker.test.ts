@@ -43,10 +43,7 @@ test('image worker decodes, cancels and resumes across owned child processes', a
   expect(MAX_RESULT_BYTES).toBe(4096);
   const policyKeys = ['BUN_JSC_useJIT', 'BUN_JSC_useBaselineJIT', 'REMI_DECODER_POLICY_SENTINEL'];
   const savedPolicy = policyKeys.map((key) => process.env[key]);
-  process.env['BUN_JSC_useJIT'] = '0';
-  process.env['BUN_JSC_useBaselineJIT'] = '0';
-  process.env['REMI_DECODER_POLICY_SENTINEL'] = 'parent-sentinel';
-  const parentPolicy = policyKeys.map((key) => process.env[key]);
+  const parentPolicy = ['0', '0', 'parent-sentinel'];
   const home = fs.mkdtempSync(path.join(tmpdir(), 'remi-image-worker-adoption-'));
   const entry = path.join(home, 'entry.ts');
   const worker = path.resolve(import.meta.dir, '../../src/tunnel/image-worker.ts');
@@ -63,6 +60,7 @@ test('image worker decodes, cancels and resumes across owned child processes', a
   let cancellation: AbortController | undefined;
   let repeated: Promise<{ kind: 'completed' } | { kind: 'refused'; error: unknown }> | undefined;
   try {
+    for (const [index, key] of policyKeys.entries()) process.env[key] = parentPolicy[index];
     fs.chmodSync(home, 0o700);
     fs.writeFileSync(entry, `${code}\n`, { flag: 'wx', mode: 0o600 });
     for (const [index, mediaType] of (['image/png', 'image/jpeg'] as const).entries()) {
