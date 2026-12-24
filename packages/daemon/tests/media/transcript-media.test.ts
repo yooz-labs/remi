@@ -430,10 +430,8 @@ describe('reading one image back', () => {
       history.user([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]);
     const { media } = await load(history.text);
     const reads = await Promise.all(media.items.map(({ ref }) => media.read(ref)));
-    expect(reads.map((each) => (typeof each === 'string' ? each : 'read'))).toEqual([
-      ...right.map(() => 'read'),
-      ...wrong.map(() => 'unsupported'),
-    ]);
+    const verdicts: string[] = reads.map((each) => (typeof each === 'string' ? each : 'read'));
+    expect(verdicts).toEqual([...right.map(() => 'read'), ...wrong.map(() => 'unsupported')]);
   });
 
   test('a line over 16 MiB is not read, and one image in it is still announced', async () => {
