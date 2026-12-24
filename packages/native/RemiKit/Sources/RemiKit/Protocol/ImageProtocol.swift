@@ -37,7 +37,7 @@ public enum ImageUploadRefusalCode: String, Sendable, Equatable, CaseIterable {
 
 public struct ImageUploadBegin: Sendable, Equatable {
     public let header: WireHeader
-    /// Image staging accepts the `claude` harness only.
+    /// The conversation the image is for. Any harness: the host says which sessions take one.
     public let binding: AttachedBinding
     public let mediaType: ImageMediaType
     public let byteLength: Int
@@ -203,7 +203,7 @@ public enum ImageUploadMessage: Sendable, Equatable {
             let f = try fields(false, ["binding", "mediaType", "byteLength", "digest"])
             return .begin(
                 ImageUploadBegin(
-                    header: try f.header(), binding: try f.binding("binding", claudeOnly: true),
+                    header: try f.header(), binding: try f.binding("binding"),
                     mediaType: try f.oneOf("mediaType", ImageMediaType.self),
                     byteLength: try f.integer("byteLength", in: length),
                     digest: try f.encoded("digest", bytes: digestBytes)))
@@ -398,7 +398,7 @@ public enum ImageInsertionMessage: Sendable, Equatable {
             let f = try WireFields(json, keys: wireKeys(response: false, ["binding", "artifactId"]))
             return .request(
                 ImageInsertRequest(
-                    header: try f.header(), binding: try f.binding("binding", claudeOnly: true),
+                    header: try f.header(), binding: try f.binding("binding", allowed: AttachedHarness.imageInsertion),
                     artifactId: try f.encoded("artifactId", bytes: 16...16)))
         case "image_insert_result":
             let f = try WireFields(json, keys: wireKeys(response: true, ["outcome", "code"]))

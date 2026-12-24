@@ -387,6 +387,9 @@ extension MachineStore {
             loseStructuredChatTransport(route)
             blockedStructuredChat[route] = nil
             structuredChatReconnects[route] = nil
+            loseComposerTransport(route)
+            composerBlocks[route] = nil
+            composerReconnects[route] = nil
         }
         routeBySession = routeBySession.filter { _, route in !endpoints.contains(route) }
         sessionByKillRequest = sessionByKillRequest.filter { !keyMachineIDs.contains($0.value.machineID) }
@@ -399,6 +402,7 @@ extension MachineStore {
             retiredImageCleanupRecordIDs[key] = nil
         }
         imageAttachments = imageAttachments.filter { !keyMachineIDs.contains($0.key.machineID) }
+        composerNotices = composerNotices.filter { !keyMachineIDs.contains($0.key.machineID) }
         fileDownloads = fileDownloads.filter { !keyMachineIDs.contains($0.key.machineID) }
         transcriptsBySession = transcriptsBySession.filter { !keyMachineIDs.contains($0.key.machineID) }
         userArrivals = userArrivals.filter { !keyMachineIDs.contains($0.key.machineID) }

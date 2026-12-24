@@ -29,7 +29,7 @@ struct SessionScreen: View {
     /// Direct Claude image attachment state and actions for this session (#1313).
     let imageAttachment: SessionImageAttachment?
     /// Reconnects structured chat for this session.
-    let onStructuredChatReconnect: (() -> Void)?
+    let onComposerReconnect: (() -> Void)?
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
@@ -80,10 +80,10 @@ struct SessionScreen: View {
         panes: SessionPanes = .chatOnly,
         initialPane: PhoneSessionPane = .chat,
         imageAttachment: SessionImageAttachment? = nil,
-        onStructuredChatReconnect: (() -> Void)? = nil,
+        onComposerReconnect: (() -> Void)? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
-        self.onStructuredChatReconnect = onStructuredChatReconnect
+        self.onComposerReconnect = onComposerReconnect
         self.onSubagentControl = onSubagentControl
         self.panes = panes
         self.imageAttachment = imageAttachment
@@ -346,8 +346,9 @@ struct SessionScreen: View {
             draft: $draft,
             state: interactionState,
             terminalAvailable: panes.availability.terminal.isAvailable,
+            composer: session.composer,
             structuredChat: session.structuredChat,
-            onReconnect: onStructuredChatReconnect,
+            onReconnect: onComposerReconnect,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
             imageAttachment: imageAttachmentActions,

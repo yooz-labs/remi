@@ -1,3 +1,5 @@
+import RemiKit
+
 /// Transient send feedback held only in memory and never persisted. A tile owns its local fallback,
 /// while a containing screen may own keyed state when layout changes can rebuild the tile. A
 /// retry sets `isSending` and preserves an earlier failure notice; a failure completion keeps that
@@ -27,14 +29,22 @@ public enum RemiBoardTileStateRules {
     ///   - isLive: Whether the session can accept a message.
     ///   - state: The tile's current transient send feedback.
     ///   - acceptsTypedChat: Whether the native store permits Send on this session’s route.
+    ///   - composer: The session's message box on the composer contract, which then decides alone.
     static func canSend(
         draft: String, isLive: Bool, state: RemiBoardTileSendState, acceptsTypedChat: Bool = true,
-        structuredChat: Bool = false
+        structuredChat: Bool = false, composer: ComposerPresentation? = nil
     ) -> Bool {
-        isLive
+        if let composer { return isLive && !state.isSending && composer.allowsSend(draft) }
+        return isLive
             && acceptsTypedChat
             && !state.isSending
             && (structuredChat ? !draft.isEmpty : !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// The tile's text once a send has ended. Only a taken message leaves it, and text typed in the
+    /// meantime is not the sent one.
+    static func draft(_ current: String, afterSending sent: String, taken: Bool) -> String {
+        taken && current.utf8.elementsEqual(sent.utf8) ? "" : current
     }
 
     /// Chooses screen-owned state when supplied, preserving a tile's local state otherwise.

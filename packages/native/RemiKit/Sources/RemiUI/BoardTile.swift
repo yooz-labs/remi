@@ -82,8 +82,8 @@ public struct RemiBoardTileExtras {
     public var imageAvailability: RemiBoardTileImageAvailability?
     /// Sends a delegated worker's Take over or Hand back (M2); nil shows no control.
     public var onSubagentControl: ((SubagentControlAction) -> Void)?
-    public var onPrepareStructuredChat: (() -> Void)?
-    public var onReconnectStructuredChat: (() -> Void)?
+    public var onPrepareComposer: (() -> Void)?
+    public var onReconnectComposer: (() -> Void)?
 
     public init(
         sizeChoices: [RemiTileSize] = [.compact, .regular, .large],
@@ -94,12 +94,12 @@ public struct RemiBoardTileExtras {
         cornerResize: RemiBoardCornerResize? = nil,
         imageAvailability: RemiBoardTileImageAvailability? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil,
-        onPrepareStructuredChat: (() -> Void)? = nil,
-        onReconnectStructuredChat: (() -> Void)? = nil
+        onPrepareComposer: (() -> Void)? = nil,
+        onReconnectComposer: (() -> Void)? = nil
     ) {
         self.onSubagentControl = onSubagentControl
-        self.onPrepareStructuredChat = onPrepareStructuredChat
-        self.onReconnectStructuredChat = onReconnectStructuredChat
+        self.onPrepareComposer = onPrepareComposer
+        self.onReconnectComposer = onReconnectComposer
         self.sizeChoices = sizeChoices
         self.height = height
         self.preview = preview
@@ -221,7 +221,8 @@ public struct RemiBoardTile<Question: View>: View {
     private var canSend: Bool {
         RemiBoardTileStateRules.canSend(
             draft: draft, isLive: session.isLive, state: sendState,
-            acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil
+            acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil,
+            composer: session.composer
         )
     }
 
@@ -259,7 +260,10 @@ public struct RemiBoardTile<Question: View>: View {
                 rowSummary
             }
             if size.showsComposer {
-                if session.isLive, !session.hasComposer { readOnlyNotice } else { quickComposer }
+                if session.isLive, !session.hasComposer { readOnlyNotice } else {
+                    quickComposer
+                    composerStatus
+                }
             }
         }
         .padding(RemiTheme.Spacing.s)
@@ -280,8 +284,8 @@ public struct RemiBoardTile<Question: View>: View {
         .onChange(of: placementDragging) { _, active in
             if !active { extras.placement?.onCancelDrag() }
         }
-        .task(id: session.structuredChatTransportID) {
-            if session.structuredChat != nil { extras.onPrepareStructuredChat?() }
+        .task(id: session.composerTransportID) {
+            if session.composer != nil || session.structuredChat != nil { extras.onPrepareComposer?() }
         }
         .onDisappear { extras.placement?.onCancelDrag() }
     }
@@ -482,7 +486,7 @@ public struct RemiBoardTile<Question: View>: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if sendFailed {
+        if sendFailed, session.composer == nil {
             Label("Not sent. Your text is still here.", systemImage: "exclamationmark.triangle.fill")
                 .font(RemiTheme.Typography.metadata)
                 .foregroundStyle(.secondary)
@@ -500,8 +504,10 @@ public struct RemiBoardTile<Question: View>: View {
     /// field, so focus never lands on a disabled one.
     private var readOnlyNotice: some View {
         Group {
-            if let structuredChat = session.structuredChat {
-                RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectStructuredChat)
+            if let composer = session.composer {
+                RemiComposerSentence(composer: composer, onReconnect: extras.onReconnectComposer)
+            } else if let structuredChat = session.structuredChat {
+                RemiStructuredChatNotice(state: structuredChat, onReconnect: extras.onReconnectComposer)
             } else {
                 Label(RemiReadOnlyChat.notice(harness: session.harness), systemImage: RemiReadOnlyChat.symbol(harness: session.harness))
                     .foregroundStyle(.secondary)
@@ -515,9 +521,22 @@ public struct RemiBoardTile<Question: View>: View {
             .padding(.trailing, cornerResizeTrailingInset)
     }
 
+    /// The same chip and sentence as on the session screen. An image is added and removed there.
+    @ViewBuilder private var composerStatus: some View {
+        if let composer = session.composer {
+            RemiComposerImageChip(image: composer.image, onRemove: nil)
+            RemiComposerSentence(composer: composer, showsWaitingPrompt: true, onReconnect: extras.onReconnectComposer)
+                .padding(.trailing, cornerResizeTrailingInset)
+        }
+    }
+
     private var quickComposer: some View {
         HStack(alignment: .bottom, spacing: RemiTheme.Spacing.xs) {
-            if session.structuredChat == nil, RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
+            if let composer = session.composer {
+                if composer.takesImages {
+                    RemiImageAttachmentButton(compact: true, availability: .openSession, onOpenSession: onOpen)
+                }
+            } else if session.structuredChat == nil, RemiImageAttachmentNotice.isOffered(isLiveMain: session.isLive) {
                 RemiImageAttachmentButton(
                     compact: true,
                     availability: extras.imageAvailability,
@@ -738,8 +757,7 @@ public struct RemiBoardTile<Question: View>: View {
         Task {
             let sent = await onSend(text)
             sendState = sent ? RemiBoardTileSendState() : RemiBoardTileSendState(sendFailed: true)
-            // Text typed while the send was in flight is not the sent text; keep it.
-            if sent, draft.utf8.elementsEqual(text.utf8) { draft = "" }
+            draft = RemiBoardTileStateRules.draft(draft, afterSending: text, taken: sent)
         }
     }
 }

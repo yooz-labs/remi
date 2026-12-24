@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Media normalization and validation for native direct Claude image attachments (#1313, J12).
+/// Media normalization and validation for native image attachments (#1313, J12).
 ///
 /// Follows J12: transcodes HEIC/HEIF to JPEG, downscales oversized images within bounded pixel
 /// and byte budgets (at most 10 MiB, 8,192 px per side, 32,000,000 pixels total), and removes
@@ -535,7 +535,7 @@ final class ActiveImageAttachmentAdmission {
     let endpoint: MachineEndpoint
     let generation: UUID
     let binding: AttachedBinding
-    let admission: SecureDirectAdmission
+    let admission: ImageAdmission
     let machineKey: Data
     var providerTask: Task<Void, Never>?
     var claimed = false
@@ -547,7 +547,7 @@ final class ActiveImageAttachmentAdmission {
         endpoint: MachineEndpoint,
         generation: UUID,
         binding: AttachedBinding,
-        admission: SecureDirectAdmission,
+        admission: ImageAdmission,
         machineKey: Data
     ) {
         self.token = token
@@ -572,9 +572,12 @@ final class SessionImageAttachmentRuntime {
     let key: MachineSessionKey
     let endpoint: MachineEndpoint
     let generation: UUID
-    let admission: SecureDirectAdmission
+    let admission: ImageAdmission
     let binding: AttachedBinding
     let machineKey: Data
+    /// The image goes out in a composer request (ADR 0053). Otherwise it is written into Claude's
+    /// draft and sent by a separate message, as an older daemon takes it.
+    let goesWithMessage: Bool
     var recordID: UUID?
     var transfer: ImageTransferOwner?
     var task: Task<Void, Never>?
@@ -589,9 +592,10 @@ final class SessionImageAttachmentRuntime {
         key: MachineSessionKey,
         endpoint: MachineEndpoint,
         generation: UUID,
-        admission: SecureDirectAdmission,
+        admission: ImageAdmission,
         binding: AttachedBinding,
-        machineKey: Data
+        machineKey: Data,
+        goesWithMessage: Bool
     ) {
         self.key = key
         self.endpoint = endpoint
@@ -599,6 +603,7 @@ final class SessionImageAttachmentRuntime {
         self.admission = admission
         self.binding = binding
         self.machineKey = machineKey
+        self.goesWithMessage = goesWithMessage
     }
 
     func cancelTasks() {
@@ -610,17 +615,18 @@ final class SessionImageAttachmentRuntime {
 }
 
 extension MachineStore {
-    private struct ImageRoute {
+    struct ImageRoute {
         let key: MachineSessionKey
         let endpoint: MachineEndpoint
         let generation: UUID
         let connection: RemiConnection
         let binding: AttachedBinding
-        let admission: SecureDirectAdmission
+        let admission: ImageAdmission
         let machineKey: Data
+        let goesWithMessage: Bool
     }
 
-    private enum ImageRouteResult {
+    enum ImageRouteResult {
         case ready(ImageRoute)
         case blocked(String)
     }
@@ -632,9 +638,10 @@ extension MachineStore {
         imageAttachments[sessionKey(machineID: machineID, sessionID: sessionID)] ?? .idle
     }
 
-    /// Why image attachment cannot be used for this session right now, or nil when admitted.
-    /// Enforces exact signed direct WSS child admission, `native_image_ingress` + `image_staging`
-    /// + `image_insertion` capability echoes, and Claude harness binding.
+    /// Why image attachment cannot be used for this session right now, or nil when admitted. A session
+    /// of the composer contract needs `composer.attachments` on a signed direct WSS or relay
+    /// connection. An older one needs exact signed direct WSS child admission, the
+    /// `native_image_ingress` + `image_staging` + `image_insertion` echoes and a Claude binding.
     public func imageAttachmentBlock(machineID: String, sessionID: String) -> String? {
         if case .blocked(let reason) = imageRoute(machineID: machineID, sessionID: sessionID) {
             return reason
@@ -656,7 +663,7 @@ extension MachineStore {
               route.endpoint == runtime.endpoint,
               route.generation == runtime.generation,
               route.binding == runtime.binding,
-              revalidateSecureDirectAdmission(runtime.admission) == nil
+              holds(runtime.admission)
         else { return false }
         return true
     }
@@ -666,7 +673,7 @@ extension MachineStore {
         return machine.questions.contains { $0.sessionId == sessionID }
     }
 
-    private func imageRoute(machineID: String, sessionID: String) -> ImageRouteResult {
+    func imageRoute(machineID: String, sessionID: String) -> ImageRouteResult {
         guard let machine = machine(withIdentifier: machineID), machine.status == .connected else {
             return .blocked("Connect to this machine to attach images.")
         }
@@ -680,6 +687,13 @@ extension MachineStore {
         guard let hello = helloAcksByEndpoint[route], hello.generation == generation else {
             return .blocked("This session has not finished connecting yet. Try again in a moment.")
         }
+        switch composerPath(for: key, machine: machine) {
+        case .wait: return .blocked("This session has not finished connecting yet. Try again in a moment.")
+        case .unified:
+            return composerImageRoute(key: key, machine: machine, endpoint: route, connection: connection,
+                                      authorityKey: hello.authorityKey)
+        case .legacy: break
+        }
         if let reason = paneTransportPolicy.reason(for: route, needs: .imageStaging) {
             return .blocked(reason)
         }
@@ -689,13 +703,13 @@ extension MachineStore {
         guard let binding = attachedBinding(of: machine, sessionID: sessionID) else {
             return .blocked("This session has not reported its conversation yet. Try again in a moment.")
         }
-        guard binding.harness == .claude else {
+        guard LegacyComposer.insertsImages(binding.harness.rawValue) else {
             return .blocked("Image attachments are available only for Claude sessions.")
         }
         guard let ackSessionID = hello.sessionId, WireGuards.same(ackSessionID, sessionID) else {
             return .blocked("This session route does not match the selected session.")
         }
-        if let helloHarness = hello.harness, !WireGuards.same(helloHarness, "claude") {
+        if let helloHarness = hello.harness, !LegacyComposer.insertsImages(helloHarness) {
             return .blocked("Image attachments are available only for Claude sessions.")
         }
         if let helloHarnessSessionID = hello.harnessSessionId,
@@ -723,8 +737,9 @@ extension MachineStore {
                 generation: generation,
                 connection: connection,
                 binding: binding,
-                admission: admission,
-                machineKey: authorityKey
+                admission: .direct(admission),
+                machineKey: authorityKey,
+                goesWithMessage: false
             ))
         }
     }
@@ -801,7 +816,7 @@ extension MachineStore {
               preCleanupRoute.generation == active.generation,
               preCleanupRoute.binding == active.binding,
               preCleanupRoute.machineKey == active.machineKey,
-              revalidateSecureDirectAdmission(active.admission) == nil
+              holds(active.admission)
         else {
             activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
             imageAttachments[key] = ImageAttachmentState(
@@ -830,7 +845,7 @@ extension MachineStore {
               currentRoute.generation == active.generation,
               currentRoute.binding == active.binding,
               currentRoute.machineKey == active.machineKey,
-              revalidateSecureDirectAdmission(active.admission) == nil
+              holds(active.admission)
         else {
             activeImageAdmissions.removeValue(forKey: admissionToken.id)?.cancel()
             imageAttachments[key] = ImageAttachmentState(
@@ -850,7 +865,7 @@ extension MachineStore {
     }
 
     /// Validates, normalizes (J12), copies into iOS-protected private storage and stages an image
-    /// on the exact signed direct WSS Claude child. Never inserts into draft or sends a turn.
+    /// on the session's exact admitted connection. Never inserts into draft or sends a turn.
     public func stageImage(
         machineID: String,
         sessionID: String,
@@ -884,7 +899,8 @@ extension MachineStore {
             generation: initialRoute.generation,
             admission: initialRoute.admission,
             binding: initialRoute.binding,
-            machineKey: initialRoute.machineKey
+            machineKey: initialRoute.machineKey,
+            goesWithMessage: initialRoute.goesWithMessage
         )
         imageAttachmentRuntimes[key] = runtime
         imageAttachments[key] = ImageAttachmentState(phase: .preparing)
@@ -941,7 +957,7 @@ extension MachineStore {
               currentRoute.endpoint == initialRoute.endpoint,
               currentRoute.generation == initialRoute.generation,
               currentRoute.binding == initialRoute.binding,
-              revalidateSecureDirectAdmission(initialRoute.admission) == nil
+              holds(initialRoute.admission)
         else {
             imageAttachments[key] = ImageAttachmentState(
                 phase: .refused(message: "The session changed before upload began. Choose the image again.", canRetry: true),
@@ -1014,13 +1030,15 @@ extension MachineStore {
                     }
                     imageAttachments[key] = ImageAttachmentState(
                         phase: .uncertain(
-                            message: "This image may already be in your draft from an earlier attempt. Check the session before uploading it again.",
+                            message: runtime.goesWithMessage
+                                ? "This image may already have reached the session. Check it, and choose another image to send one."
+                                : "This image may already be in your draft from an earlier attempt. Check the session before uploading it again.",
                             expiry: nil
                         ),
                         mediaType: normalized.mediaType,
                         byteLength: normalized.byteLength,
                         transformations: normalized.transformations,
-                        requiresClearConfirmation: true
+                        requiresClearConfirmation: !runtime.goesWithMessage
                     )
                     return
                 }
@@ -1152,7 +1170,7 @@ extension MachineStore {
     /// Explicitly inserts the staged image reference into Claude's draft without Enter.
     public func addStagedImageToDraft(machineID: String, sessionID: String) async {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
-        guard let runtime = imageAttachmentRuntimes[key],
+        guard let runtime = imageAttachmentRuntimes[key], !runtime.goesWithMessage,
               let owner = runtime.transfer,
               let current = imageAttachments[key],
               case .staged(let expiry) = current.phase
@@ -1167,7 +1185,7 @@ extension MachineStore {
               route.endpoint == runtime.endpoint,
               route.generation == runtime.generation,
               route.binding == runtime.binding,
-              revalidateSecureDirectAdmission(runtime.admission) == nil
+              holds(runtime.admission)
         else {
             imageAttachments[key] = ImageAttachmentState(
                 phase: .uncertain(
@@ -1330,7 +1348,7 @@ extension MachineStore {
                   route.endpoint == runtime.endpoint,
                   route.generation == runtime.generation,
                   route.binding == runtime.binding,
-                  revalidateSecureDirectAdmission(runtime.admission) == nil
+                  holds(runtime.admission)
             else {
                 return .blocked("The session changed. Clear the image status before sending.")
             }
@@ -1438,7 +1456,7 @@ extension MachineStore {
                   route.endpoint == runtime.endpoint,
                   route.generation == runtime.generation,
                   route.binding == runtime.binding,
-                  revalidateSecureDirectAdmission(runtime.admission) == nil
+                  holds(runtime.admission)
             else {
                 imageAttachments[key] = ImageAttachmentState(
                     phase: .uncertain(
@@ -1503,6 +1521,10 @@ extension MachineStore {
                 retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
             }
             imageAttachmentRuntimes[key] = nil
+            if runtime.goesWithMessage {
+                expireComposerImage(for: key)
+                continue
+            }
             if let current = imageAttachments[key] {
                 switch current.phase {
                 case .preparing:
@@ -1629,6 +1651,11 @@ extension MachineStore {
         }
         guard let current = imageAttachments[key] else {
             imageAttachmentRuntimes[key] = nil
+            return
+        }
+        if runtime.goesWithMessage {
+            imageAttachmentRuntimes[key] = nil
+            expireComposerImage(for: key)
             return
         }
         if sessionEnded {
@@ -1928,6 +1955,8 @@ extension MachineStore {
 
     private func expireImageAttachment(for key: MachineSessionKey, runtime: SessionImageAttachmentRuntime) {
         guard imageAttachmentRuntimes[key] === runtime, let current = imageAttachments[key] else { return }
+        // A message has claimed the image: the host decides, and the message's result settles it.
+        if runtime.goesWithMessage, runtime.sendClaimed { return }
         runtime.cancelTasks()
         _ = runtime.sendPermit?.retire()
         runtime.sendPermit = nil
@@ -1973,7 +2002,7 @@ extension MachineStore {
         }
     }
 
-    private struct ImageRecoveryScope {
+    struct ImageRecoveryScope {
         let machineKey: Data
         let binding: AttachedBinding
     }
@@ -2002,7 +2031,7 @@ extension MachineStore {
         }
         guard let machine = machine(withIdentifier: machineID),
               let binding = attachedBinding(of: machine, sessionID: sessionID),
-              binding.harness == .claude
+              LegacyComposer.insertsImages(binding.harness.rawValue)
         else { return nil }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let route = routeBySession[key],
@@ -2029,6 +2058,12 @@ extension MachineStore {
         guard hasExistingImageRecoveryStorage() else { return }
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard imageAttachmentRuntimes[key] == nil else { return }
+        // Only the older path leaves a reference in a draft that a later Send would take along. On the
+        // composer's path nothing of an earlier run is attached, and the next image clears the records.
+        guard let machine = machine(withIdentifier: machineID), composerPath(for: key, machine: machine) == .legacy else {
+            captureOrphanedImageRecords(for: key)
+            return
+        }
         let routeReady: Bool
         if case .ready = imageRoute(machineID: machineID, sessionID: sessionID) {
             routeReady = true
@@ -2127,7 +2162,7 @@ extension MachineStore {
         }
     }
 
-    private func captureBlockingRecoveryRecords(
+    func captureBlockingRecoveryRecords(
         from owner: ImageInstallationOwner,
         for key: MachineSessionKey,
         scope: ImageRecoveryScope? = nil,
@@ -2160,7 +2195,7 @@ extension MachineStore {
         }
     }
 
-    private func hasExistingImageRecoveryStorage() -> Bool {
+    func hasExistingImageRecoveryStorage() -> Bool {
         if imageStorageHandle != nil || imageStorageFactory != nil { return true }
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return false
@@ -2173,7 +2208,7 @@ extension MachineStore {
         return FileManager.default.fileExists(atPath: journalPath)
     }
 
-    private func cleanupSettledRuntime(for key: MachineSessionKey, confirmClearPossibleReference: Bool) async {
+    func cleanupSettledRuntime(for key: MachineSessionKey, confirmClearPossibleReference: Bool) async {
         if let slotTask = retiredImageSlotTasks.removeValue(forKey: key) {
             await slotTask.value
         }
@@ -2279,7 +2314,7 @@ extension MachineStore {
         }
     }
 
-    private func resolvedImageStorageHandle() throws -> ImageAttachmentStorageHandle {
+    func resolvedImageStorageHandle() throws -> ImageAttachmentStorageHandle {
         if let imageStorageHandle { return imageStorageHandle }
         let created = try (imageStorageFactory?() ?? ImageAttachmentStorageHandle.openProduction())
         imageStorageHandle = created

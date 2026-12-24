@@ -334,6 +334,7 @@ extension MachineStore {
         pendingAnswers.removeAll()
         for (endpoint, generation) in connectionGenerations {
             loseStructuredChatTransport(endpoint)
+            loseComposerTransport(endpoint)
             if let key = brokerKey(endpoint) { RelayChannelBroker.shared.retire(key: key, id: generation) }
             panesConnectionLost(endpoint)
             imageAttachmentsConnectionLost(endpoint)

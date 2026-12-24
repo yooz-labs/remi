@@ -476,8 +476,8 @@ struct PhoneLiveRootView: View {
             onManageMachines: { activeSheet = .machines },
             onDismissError: store.clearLatestError,
             onDismissNotice: dismissNotice,
-            onPrepareStructuredChat: { store.prepareStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
-            onReconnectStructuredChat: { store.reconnectStructuredChat(machineID: $0.machineID, sessionID: $0.id) },
+            onPrepareComposer: { store.prepareComposer(machineID: $0.machineID, sessionID: $0.id) },
+            onReconnectComposer: { store.reconnectComposer(machineID: $0.machineID, sessionID: $0.id) },
             onSubagentControl: requestSubagentControl
         )
     }
@@ -721,13 +721,14 @@ struct PhoneLiveRootView: View {
             machine.sessions.filter { $0.source == "daemon" || $0.canResume == true }.map { session in
                 let count = machine.questions.count { $0.sessionId == session.sessionId }
                 let harness = store.nativeChatHarness(machineID: machine.id, session: session)
+                let box = store.composerPresentation(machineID: machine.id, session: session)
                 return RemiSessionSummary(
                     id: session.sessionId,
                     machineID: machine.id,
                     machineIdentityID: session.machineId ?? machine.machineDescriptor?.id,
                     machineName: machine.displayName,
                     name: session.name ?? URL(fileURLWithPath: session.projectPath).lastPathComponent,
-                    harness: harness ?? "claude",
+                    harness: harness ?? LegacyComposer.unnamedHarness,
                     project: URL(fileURLWithPath: session.projectPath).lastPathComponent,
                     projectPath: session.projectPath,
                     lastActivity: session.lastActivity,
@@ -755,8 +756,9 @@ struct PhoneLiveRootView: View {
                         machineID: machine.id, sessionID: session.sessionId)),
                     acceptsTypedChat: store.nativeChatAvailable(machineID: machine.id, session: session),
                     chatMode: session.chatMode,
-                    structuredChat: store.structuredChatComposerState(machineID: machine.id, session: session),
-                    structuredChatTransportID: store.structuredChatTransportID(machineID: machine.id, sessionID: session.sessionId),
+                    composer: box,
+                    structuredChat: box == nil ? store.structuredChatComposerState(machineID: machine.id, session: session) : nil,
+                    composerTransportID: store.composerTransportID(machineID: machine.id, sessionID: session.sessionId),
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
                 )
@@ -1131,13 +1133,13 @@ struct PhoneLiveRootView: View {
             panes: panes(for: session),
             initialPane: route.pane,
             imageAttachment: session.structuredChat == nil ? imageAttachment(for: session) : nil,
-            onStructuredChatReconnect: { store.reconnectStructuredChat(machineID: session.machineID, sessionID: session.id) },
+            onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
             onSubagentControl: { requestSubagentControl(session, $0) }
         )
         .id(route)
         .onAppear { store.acknowledgeSubagentAttention(machineID: session.machineID, sessionID: session.id) }
-        .task(id: session.structuredChatTransportID) {
-            store.prepareStructuredChat(machineID: session.machineID, sessionID: session.id)
+        .task(id: session.composerTransportID) {
+            store.prepareComposer(machineID: session.machineID, sessionID: session.id)
         }
         .task(id: store.transcriptRouteGeneration(machineID: session.machineID, sessionID: route.conversationID ?? session.id)) {
             store.ensureTranscript(machineID: session.machineID, sessionId: route.conversationID ?? session.id)
@@ -1171,7 +1173,7 @@ struct PhoneLiveRootView: View {
         return store.transcriptRouteGeneration(machineID: session.machineID, sessionID: conversationID)
     }
 
-    /// Direct Claude image attachment state and callbacks for a live session (#1313).
+    /// Image attachment state and callbacks for a live session (#1313).
     private func imageAttachment(for session: RemiSessionSummary) -> SessionImageAttachment {
         let machineID = session.machineID
         let sessionID = session.id

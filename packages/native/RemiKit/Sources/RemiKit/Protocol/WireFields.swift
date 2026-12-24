@@ -5,6 +5,16 @@ import Foundation
 enum WireGuards {
     static let bindingBytes = 200
 
+    /// The spelling of a harness name (`harnessId` in `packages/shared/src/image-wire.ts`). The set
+    /// is open: a name says nothing about whether this app knows it.
+    static func isHarnessName(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard let first = bytes.first, (0x61...0x7A).contains(first), bytes.count <= 32 else { return false }
+        return bytes.allSatisfy {
+            (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x5F || $0 == 0x2D
+        }
+    }
+
     static func isLowercaseHex(_ scalar: Unicode.Scalar) -> Bool {
         (0x30...0x39).contains(scalar.value) || (0x61...0x66).contains(scalar.value)
     }
@@ -84,13 +94,27 @@ enum WireGuards {
     static func same(_ left: String, _ right: String) -> Bool { left.utf8.elementsEqual(right.utf8) }
 }
 
-/// The harness a session is attached to (ADR 0045, 0047). Image operations accept `claude` only;
-/// file fetch accepts `claude` and `codex` (`AttachedHarness.fileFetch`). `agy` is a terminal-view
-/// binding for its PTY launch; a session without a terminal is refused by the host.
-public enum AttachedHarness: String, Sendable, Equatable, CaseIterable {
-    case claude
-    case codex
-    case agy
+/// The harness a session is attached to (ADR 0045, 0047, 0053): any well-formed name. A staged image
+/// takes every one of them. The families that the host serves for some harnesses only name theirs
+/// (`terminalView`, `fileFetch`, `imageInsertion`).
+public struct AttachedHarness: RawRepresentable, Sendable, Hashable {
+    public let rawValue: String
+
+    public init?(rawValue: String) {
+        guard WireGuards.isHarnessName(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    private init(known rawValue: String) { self.rawValue = rawValue }
+
+    public static let claude = AttachedHarness(known: "claude")
+    public static let codex = AttachedHarness(known: "codex")
+    public static let agy = AttachedHarness(known: "agy")
+
+    /// The harnesses whose terminal the host shows.
+    public static let terminalView: Set<AttachedHarness> = [.claude, .codex, .agy]
+    /// ADR 0042: a staged image is written into Claude's own draft only.
+    static let imageInsertion: Set<AttachedHarness> = [.claude]
 }
 
 /// `{harness, harnessSessionId}`: the live binding a request names. The id is opaque, not a UUID.
@@ -195,15 +219,14 @@ struct WireFields {
         return match
     }
 
-    /// `allowed` narrows the harnesses a family accepts; `claudeOnly` is the image families' narrowing.
+    /// `allowed` narrows the harnesses a family accepts; nil takes any well-formed name.
     func binding(
-        _ key: String, claudeOnly: Bool = false, allowed: Set<AttachedHarness> = Set(AttachedHarness.allCases)
+        _ key: String, allowed: Set<AttachedHarness>? = nil
     ) throws -> AttachedBinding {
         let fields = try WireFields(try member(key), keys: ["harness", "harnessSessionId"])
-        let harness = try fields.oneOf("harness", AttachedHarness.self)
         let sessionId = try fields.string("harnessSessionId")
-        guard WireGuards.isHarnessSessionId(sessionId), !claudeOnly || harness == .claude,
-              allowed.contains(harness)
+        guard let harness = try AttachedHarness(rawValue: fields.string("harness")),
+              WireGuards.isHarnessSessionId(sessionId), allowed?.contains(harness) != false
         else {
             throw WireFrameError.invalid(key)
         }

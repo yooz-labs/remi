@@ -194,26 +194,30 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let profileBadge: RemiSessionProfileBadge?
     /// Whether the native store can send chat for this session on its current route.
     public let acceptsTypedChat: Bool
+    /// The message box of a session reached through the composer contract (ADR 0053). Nil for an older
+    /// daemon or hub, whose box follows from the fields below.
+    public let composer: ComposerPresentation?
     /// Explicit wire chat mode when the host provided one; nil for older daemons.
     public let chatMode: SessionChatMode?
     public let structuredChat: StructuredChatComposerState?
-    public let structuredChatTransportID: UUID?
+    public let composerTransportID: UUID?
     /// The session as a delegated worker (M2): badge and Take over control; nil otherwise.
     public let subagent: RemiSubagentPresentation?
     /// A worker of this session needs a look (M2); nil when none does.
     public let subagentAttention: RemiSubagentAttentionPresentation?
 
-    /// A live session whose composer is on: the Board's composer keys and focus order.
-    public var hasComposer: Bool { isLive && acceptsTypedChat }
+    /// A live session with a text field: the Board's composer keys and focus order.
+    public var hasComposer: Bool { isLive && (composer?.showsField ?? acceptsTypedChat) }
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, structuredChatTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, composer: ComposerPresentation? = nil, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, composerTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
         self.subagent = subagent
         self.subagentAttention = subagentAttention
         self.acceptsTypedChat = acceptsTypedChat
+        self.composer = composer
         self.chatMode = chatMode
         self.structuredChat = structuredChat
-        self.structuredChatTransportID = structuredChatTransportID
+        self.composerTransportID = composerTransportID
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID
@@ -338,23 +342,33 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
     case codexAccepted(StructuredChatMethod)
     case codexRefused(StructuredChatRefusal)
     case codexUncertain(StructuredChatUncertainty)
+    /// The composer contract (ADR 0053), the same for every harness.
+    case composerPending
+    case composerAccepted(ComposerDelivery)
+    case composerRefused(ComposerRefusal)
+    case composerUncertain(ComposerUncertainty)
+    case composerLostWhileQueued
 
     public static var allCases: [Self] {
         [.sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain, .codexPending,
-         .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown)]
+         .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown),
+         .composerPending, .composerAccepted(.started), .composerAccepted(.steered), .composerAccepted(.ptySubmitted),
+         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUncertain(.partialInput),
+         .composerLostWhileQueued]
     }
 
     var confirmsAcceptance: Bool {
         switch self {
         case .accepted, .codexAccepted: true
+        case .composerAccepted(let delivery): delivery == .started || delivery == .steered
         default: false
         }
     }
 
     var isStructured: Bool {
         switch self {
-        case .codexPending, .codexAccepted, .codexRefused, .codexUncertain: true
-        default: false
+        case .sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain: false
+        default: true
         }
     }
     public static let retentionNotice = "Available while Remi is running; copy before closing."
@@ -373,6 +387,11 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .structured(.accepted(let method, _)): .codexAccepted(method)
         case .structured(.refused(let code)): .codexRefused(code)
         case .structured(.uncertain(let code)): .codexUncertain(code)
+        case .composerPending: .composerPending
+        case .composer(.accepted(let delivery, _)): .composerAccepted(delivery)
+        case .composer(.refused(let code)): .composerRefused(code)
+        case .composer(.uncertain(let code)): .composerUncertain(code)
+        case .composerLostWhileQueued: .composerLostWhileQueued
         }
     }
 
@@ -392,6 +411,13 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         case .codexAccepted(let method): "Codex accepted (\(method.rawValue))"
         case .codexRefused: "Codex message refused"
         case .codexUncertain: "Codex delivery uncertain"
+        case .composerPending: "Sending"
+        case .composerAccepted(.started): "Taken by the agent"
+        case .composerAccepted(.steered): "Added to the running turn"
+        case .composerAccepted(.ptySubmitted): "Typed into the terminal"
+        case .composerAccepted(.queued): "Queued"
+        case .composerRefused: "Message not delivered"
+        case .composerUncertain, .composerLostWhileQueued: "Delivery uncertain"
         }
     }
 
@@ -413,15 +439,27 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
             default: "No turn was submitted (\(code.rawValue))."
             }
         case .codexUncertain: "This message may have reached Codex. Check the conversation before sending new input."
+        case .composerPending: "Waiting for the machine to answer."
+        case .composerAccepted(.started): "A turn started with this message."
+        case .composerAccepted(.steered): "The agent takes this message into the turn that is running."
+        case .composerAccepted(.ptySubmitted): "The text and its Enter were typed. The agent has not confirmed them yet."
+        case .composerAccepted(.queued): ComposerCopy.queued
+        case .composerRefused(let code): ComposerCopy.sentence(code)
+        case .composerUncertain(let code): ComposerCopy.sentence(code)
+        case .composerLostWhileQueued: ComposerCopy.lostWhileQueued
         }
     }
 }
 
 extension RemiTranscriptEntry {
-    /// A message you sent, as the conversation draws it. One Claude accepted is an ordinary sent
-    /// bubble (#1818); every other state is pending, with what is known about it.
+    /// A message you sent, as the conversation draws it. One that the agent confirmed is an ordinary
+    /// sent bubble (#1818, ADR 0053); every other state is pending, with what is known about it.
     public init(outgoing message: OutgoingMessage) {
-        self = message.delivery == .accepted
+        let confirmed = switch message.delivery {
+        case .accepted, .composer(.accepted(.started, _)), .composer(.accepted(.steered, _)): true
+        default: false
+        }
+        self = confirmed
             ? .user(id: message.presentationID, text: message.content)
             : .pending(id: message.presentationID, text: message.content, state: RemiOutgoingState(message: message))
     }

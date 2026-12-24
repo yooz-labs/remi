@@ -1,0 +1,299 @@
+import Foundation
+
+/// The composer contract (ADR 0053) in the store: which way a session is reached, what its message box
+/// shows, and one send. Nothing here reads the harness's name.
+extension MachineStore {
+    /// One admitted socket or relay channel.
+    struct ComposerRoute {
+        let lifetime: UUID
+        let connection: UUID
+        let controller: UnifiedComposerController
+        var paths: ComposerPaths
+        var attachments: [String: ComposerAttachment] = [:]
+        /// Relay sessions whose own Hello is on its way, and those the hub could not reach.
+        var requested: Set<String> = []
+        var unreachable: Set<String> = []
+    }
+
+    // MARK: The path
+
+    /// The endpoint that carries this session, also before its first list row arrived there.
+    func composerEndpoint(for key: MachineSessionKey, machine: MachineState) -> MachineEndpoint? {
+        if let route = routeBySession[key] { return route }
+        if machine.endpoint.relayPin != nil { return machine.endpoint }
+        guard let port = machine.sessions.first(where: { $0.sessionId == key.sessionID })?.wsPort else { return nil }
+        return port == machine.endpoint.port ? machine.endpoint : machine.endpoint.sessionChild(port: port)
+    }
+
+    func currentComposerRoute(_ endpoint: MachineEndpoint, machine: MachineState) -> ComposerRoute? {
+        guard let route = composerRoutes[endpoint], route.lifetime == machine.pairingLifetime,
+              route.connection == connectionGenerations[endpoint] else { return nil }
+        return route
+    }
+
+    /// How a message reaches this session: one decision per socket and session, from the session's own
+    /// `hello_ack` there and, on the relay, the hub's.
+    func composerPath(for key: MachineSessionKey, machine: MachineState) -> ComposerPath {
+        guard let endpoint = composerEndpoint(for: key, machine: machine) else { return .wait }
+        if let route = currentComposerRoute(endpoint, machine: machine) { return route.paths.path(for: key.sessionID) }
+        // The Hello event of a socket comes just before its admission event.
+        guard let hello = helloAcksByEndpoint[endpoint], hello.generation == connectionGenerations[endpoint] else { return .wait }
+        let own = hello.sessionId.map { WireGuards.same($0, key.sessionID) } == true ? hello.ack : nil
+        return endpoint.relayPin == nil
+            ? .choose(route: .direct, hub: nil, session: own) : .choose(route: .relay, hub: hello.ack, session: nil)
+    }
+
+    func isReachedThroughComposer(_ key: MachineSessionKey) -> Bool {
+        machine(withIdentifier: key.machineID).map { composerPath(for: key, machine: $0) } == .unified
+    }
+
+    // MARK: The message box
+
+    /// The message box of a live session, or nil when an older daemon or hub makes it the older one.
+    public func composerPresentation(machineID: String, session: DiscoverableSession) -> ComposerPresentation? {
+        let key = sessionKey(machineID: machineID, sessionID: session.sessionId)
+        guard session.source == "daemon", let machine = machine(withIdentifier: machineID) else { return nil }
+        let endpoint = composerEndpoint(for: key, machine: machine)
+        switch composerPath(for: key, machine: machine) {
+        case .legacy: return nil
+        // The older path waits for its own reconnect across the socket's end.
+        case .wait where endpoint.map({ isWaitingForLegacyReconnect($0, machine: machine) }) == true: return nil
+        case .wait, .unified: break
+        }
+        let attachment = endpoint.flatMap { currentComposerRoute($0, machine: machine) }?.attachments[session.sessionId]
+        return ComposerPresentation(
+            state: composerState(key: key, session: session, endpoint: endpoint, machine: machine),
+            notice: composerNotices[key],
+            promptWaiting: machine.questions.contains { $0.sessionId == session.sessionId },
+            takesImages: attachment?.takesImages == true
+                && endpoint.map { paneTransportPolicy.reason(for: $0, needs: .imageStaging) == nil } == true,
+            image: ComposerImage(imageAttachments[key] ?? .idle))
+    }
+
+    /// Whether Send is on for this session, whichever way it is reached.
+    public func nativeChatAvailable(machineID: String, session: DiscoverableSession) -> Bool {
+        if let box = composerPresentation(machineID: machineID, session: session) { return box.state == .ready }
+        return composerReadiness(machineID: machineID, session: session).isReady
+    }
+
+    private func isWaitingForLegacyReconnect(_ endpoint: MachineEndpoint, machine: MachineState) -> Bool {
+        blockedStructuredChat[endpoint] == machine.pairingLifetime
+            || structuredChatReconnects[endpoint]?.lifetime == machine.pairingLifetime
+    }
+
+    private func composerState(key: MachineSessionKey, session: DiscoverableSession, endpoint: MachineEndpoint?,
+                               machine: MachineState) -> ComposerPresentation.State {
+        guard session.canAttach != false else { return .unavailable }
+        let waiting: ComposerPresentation.State = machine.status == .connected || machine.status == .connecting ? .connecting : .offline
+        guard let endpoint else { return waiting }
+        if composerReconnects[endpoint]?.lifetime == machine.pairingLifetime { return .connecting }
+        if let block = composerBlocks[endpoint], block.lifetime == machine.pairingLifetime {
+            return .needsReconnect(block.reason.sentence)
+        }
+        if failedChildConnections.contains(endpoint) { return .offline }
+        guard let route = currentComposerRoute(endpoint, machine: machine) else { return waiting }
+        if let reason = route.controller.block { return .needsReconnect(reason.sentence) }
+        guard let attachment = route.attachments[key.sessionID] else {
+            return route.unreachable.contains(key.sessionID) ? .unavailable : .connecting
+        }
+        guard attachment.sendBinding != nil else { return .unavailable }
+        if let pending = route.controller.pendingSessionID { return pending == key.sessionID ? .sending : .sendingElsewhere }
+        return .ready
+    }
+
+    // MARK: Events of the connection
+
+    func admitComposer(on endpoint: MachineEndpoint, socket: UUID, hub: HubSupportAck?, reconnectID: UUID?,
+                       machine: MachineState) {
+        guard let connection = connectionGenerations[endpoint] else { return }
+        loseComposerTransport(endpoint)
+        composerRoutes[endpoint] = ComposerRoute(
+            lifetime: machine.pairingLifetime, connection: connection, controller: .init(socket: socket),
+            paths: ComposerPaths(route: endpoint.relayPin == nil ? .direct : .relay, hub: hub))
+        guard let reconnect = composerReconnects[endpoint], reconnect.id == reconnectID,
+              reconnect.connection == connection, reconnect.lifetime == machine.pairingLifetime else { return }
+        composerReconnects[endpoint] = nil
+        composerBlocks[endpoint] = nil
+        prepareComposer(machineID: machine.id, sessionID: reconnect.sessionID)
+    }
+
+    func updateComposerAttachment(_ sessionID: String, _ attachment: ComposerAttachment?, on endpoint: MachineEndpoint,
+                                  socket: UUID, machineID: String) {
+        guard composerRoutes[endpoint]?.controller.socket == socket else { return }
+        composerRoutes[endpoint]?.attachments[sessionID] = attachment
+        composerRoutes[endpoint]?.requested.remove(sessionID)
+        if let attachment {
+            composerRoutes[endpoint]?.paths.note(attachment.ack, for: sessionID)
+            composerRoutes[endpoint]?.unreachable.remove(sessionID)
+        } else {
+            composerRoutes[endpoint]?.unreachable.insert(sessionID)
+        }
+        // The next words of the box are about the connection as it is now.
+        clearComposerNotice(.connecting, sessionID: sessionID, machineID: machineID)
+        retireUnroutedComposerImage(MachineSessionKey(machineID: machineID, sessionID: sessionID))
+    }
+
+    /// The socket ended. What was on its way is unknown, and only the person may go on after that.
+    func loseComposerTransport(_ endpoint: MachineEndpoint) {
+        guard let route = composerRoutes.removeValue(forKey: endpoint) else { return }
+        route.controller.transportLost()
+        if let reason = route.controller.block { composerBlocks[endpoint] = (route.lifetime, reason) }
+        composerNotices = composerNotices.filter { routeBySession[$0.key] != endpoint }
+    }
+
+    func clearComposerNotice(_ notice: ComposerNotice, sessionID: String, machineID: String) {
+        let key = MachineSessionKey(machineID: machineID, sessionID: sessionID)
+        if composerNotices[key] == notice { composerNotices[key] = nil }
+    }
+
+    /// The turn that a message was refused for is over: the box offers Send again and sends nothing.
+    func noteComposerActivity(_ status: String, sessionID: String, machineID: String) {
+        if status == "idle" { clearComposerNotice(.refused(.busy), sessionID: sessionID, machineID: machineID) }
+    }
+
+    // MARK: Attaching and reconnecting
+
+    /// Changes with each relay channel, so that a screen asks again for its session on the new one.
+    public func composerTransportID(machineID: String, sessionID: String) -> UUID? {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID),
+              let endpoint = composerEndpoint(for: key, machine: machine), endpoint.relayPin != nil else { return nil }
+        return currentComposerRoute(endpoint, machine: machine)?.controller.socket
+    }
+
+    /// On the relay a session's own ack comes only after a Hello that names it. That Hello carries no
+    /// message. A direct session needs none, and neither does anything behind an older hub.
+    public func prepareComposer(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID),
+              let session = machine.sessions.first(where: { $0.sessionId == sessionID }),
+              session.source == "daemon", session.canAttach != false,
+              let endpoint = composerEndpoint(for: key, machine: machine), endpoint.relayPin != nil,
+              let connection = connections[endpoint], let route = currentComposerRoute(endpoint, machine: machine)
+        else { return }
+        guard route.paths.path(for: sessionID) != .legacy else {
+            prepareStructuredChat(machineID: machineID, sessionID: sessionID)
+            return
+        }
+        guard route.attachments[sessionID] == nil, !route.requested.contains(sessionID) else { return }
+        composerRoutes[endpoint]?.requested.insert(sessionID)
+        composerRoutes[endpoint]?.unreachable.remove(sessionID)
+        let socket = route.controller.socket
+        Task { [weak self] in
+            guard await !connection.attachRelayComposer(sessionID: sessionID, socket: socket),
+                  let self, self.composerRoutes[endpoint]?.controller.socket == socket else { return }
+            self.composerRoutes[endpoint]?.requested.remove(sessionID)
+            self.composerRoutes[endpoint]?.unreachable.insert(sessionID)
+        }
+    }
+
+    /// The person's own step after an unknown outcome: another socket with a sequence of its own.
+    /// Nothing is sent again.
+    public func reconnectComposer(machineID: String, sessionID: String) {
+        let key = sessionKey(machineID: machineID, sessionID: sessionID)
+        guard let machine = machine(withIdentifier: key.machineID),
+              let session = machine.sessions.first(where: { $0.sessionId == sessionID }) else { return }
+        guard let box = composerPresentation(machineID: machineID, session: session) else {
+            reconnectStructuredChat(machineID: machineID, sessionID: sessionID)
+            return
+        }
+        guard box.needsReconnect, let endpoint = composerEndpoint(for: key, machine: machine),
+              let connection = connections[endpoint], let generation = connectionGenerations[endpoint] else { return }
+        let attempt = StructuredChatReconnect(lifetime: machine.pairingLifetime, connection: generation, sessionID: sessionID)
+        composerReconnects[endpoint] = attempt
+        Task { [weak self] in
+            await connection.stop()
+            guard let self, self.connectionIsCurrent(endpoint, generation: generation),
+                  self.connections[endpoint] === connection, self.composerReconnects[endpoint]?.id == attempt.id else { return }
+            await connection.startIf(structuredChatReconnect: attempt.id) { [weak self] in
+                await self?.connectionIsCurrent(endpoint, generation: generation) == true
+            }
+            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            if self.composerReconnects[endpoint]?.id == attempt.id { self.composerReconnects[endpoint] = nil }
+        }
+    }
+
+    // MARK: Sending
+
+    /// One explicit send. It returns with the first result, so a refused message never leaves the draft.
+    func sendComposer(_ content: String, key: MachineSessionKey) async -> Bool {
+        composerNotices[key] = nil
+        let image: ClaimedComposerImage?
+        switch await claimComposerImage(for: key) {
+        case .none: image = nil
+        case .claimed(let claimed): image = claimed
+        case .refused(let notice):
+            composerNotices[key] = notice
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            var first: CheckedContinuation<Bool, Never>? = continuation
+            let notice = startComposerSend(content, image: image, key: key) { [weak self] settlement in
+                self?.settleComposerImage(image, settlement)
+                let taken = if case .result(.refused) = settlement { false } else { true }
+                first?.resume(returning: taken)
+                first = nil
+            }
+            guard let notice else { return }
+            settleComposerImage(image, .result(.refused(.unavailable)))
+            composerNotices[key] = notice
+            first?.resume(returning: false)
+            first = nil
+        }
+    }
+
+    /// Everything from the checks to the handoff happens in one step on the main actor. A returned
+    /// notice means that nothing was started and `settled` never runs.
+    private func startComposerSend(
+        _ content: String, image: ClaimedComposerImage?, key: MachineSessionKey,
+        settled: @escaping @MainActor (UnifiedComposerController.Settlement) -> Void
+    ) -> ComposerNotice? {
+        guard let machine = machine(withIdentifier: key.machineID),
+              let endpoint = composerEndpoint(for: key, machine: machine), let connection = connections[endpoint],
+              composerReconnects[endpoint] == nil, composerBlocks[endpoint]?.lifetime != machine.pairingLifetime,
+              let route = currentComposerRoute(endpoint, machine: machine), route.paths.path(for: key.sessionID) == .unified,
+              let binding = route.attachments[key.sessionID]?.sendBinding else { return .refused(.unavailable) }
+        let controller = route.controller, socket = controller.socket
+        let scope = ensureOutgoingScope(for: machine)
+        let group = OutgoingGroupID(profile: scope, sessionID: key.sessionID)
+        let origin = OutgoingOrigin(endpoint: endpoint, connection: route.connection, socket: socket)
+        var requestID = ""
+        var waited = false
+        return controller.submit(content, attachments: image.map { [$0.artifactID] }, sessionID: key.sessionID,
+                                 binding: binding, timeout: composerTimeout) { request in
+            requestID = request.header.id
+            return trackOutgoing(key: key, id: requestID, content: content.isEmpty ? "[Image]" : content, origin: origin,
+                                 scope: scope, relayAwaitsAcceptance: false, delivery: .composerPending, hasImage: image != nil)
+        } send: { submission in
+            await connection.sendComposer(submission, socket: socket)
+        } settled: { [weak self] settlement in
+            guard let self else { return }
+            defer { settled(settlement) }
+            self.outgoingByGroup[group]?.settleComposer(id: requestID, origin: origin, settlement: settlement)
+            switch settlement {
+            case .result(.refused(let code)) where !waited:
+                // The draft still holds the text, so no row repeats it.
+                self.dismissOutgoing(groupID: group, messageID: requestID)
+                self.composerNotices[key] = .refused(code)
+                // The list names the conversation of now, for the next explicit send.
+                if code == .bindingChanged { self.requestSessions(from: endpoint) }
+            case .result(.accepted) where !settlement.isQueued:
+                self.reconcileAcceptedOutgoing(for: key)
+                // The first message of a session may have given it its conversation.
+                if binding.harnessSessionID == nil { self.requestSessions(from: endpoint) }
+            default: break
+            }
+            waited = settlement.isQueued
+        }
+    }
+}
+
+extension ComposerBlock {
+    var sentence: String {
+        switch self {
+        case .unknown(let code): ComposerCopy.sentence(code)
+        case .lostWhileQueued: ComposerCopy.lostWhileQueued
+        case .sequence: "This connection cannot send any more. Reconnect to go on."
+        }
+    }
+}

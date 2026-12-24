@@ -23,7 +23,7 @@ struct MacSessionDetail: View {
     let panes: MacSessionPanes
     let imageAttachment: MacSessionImageAttachment?
     /// Reconnects structured chat for this session.
-    let onStructuredChatReconnect: (() -> Void)?
+    let onComposerReconnect: (() -> Void)?
     /// Take over or hand back this delegated worker (M2); nil shows the badge without a control.
     let onSubagentControl: ((SubagentControlAction) -> Void)?
 
@@ -72,10 +72,10 @@ struct MacSessionDetail: View {
         onDraftChange: @escaping (String) -> Void = { _ in },
         panes: MacSessionPanes = .chatOnly,
         imageAttachment: MacSessionImageAttachment? = nil,
-        onStructuredChatReconnect: (() -> Void)? = nil,
+        onComposerReconnect: (() -> Void)? = nil,
         onSubagentControl: ((SubagentControlAction) -> Void)? = nil
     ) {
-        self.onStructuredChatReconnect = onStructuredChatReconnect
+        self.onComposerReconnect = onComposerReconnect
         self.onSubagentControl = onSubagentControl
         _draft = State(initialValue: initialDraft)
         self.onDraftChange = onDraftChange
@@ -388,8 +388,9 @@ struct MacSessionDetail: View {
             draft: $draft,
             state: interactionState,
             terminalAvailable: panes.availability.terminal.isAvailable,
+            composer: session.composer,
             structuredChat: session.structuredChat,
-            onReconnect: onStructuredChatReconnect,
+            onReconnect: onComposerReconnect,
             atLatest: atLatest,
             onJumpToLatest: jumpToLatestActivity,
             imageAttachment: imageAttachmentActions,

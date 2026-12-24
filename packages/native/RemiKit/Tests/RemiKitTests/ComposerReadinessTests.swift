@@ -732,6 +732,10 @@ struct ComposerReadinessTests {
                     "attachState": "attached",
                     "capabilities": ["structured_chat"],
                 ])
+                if expectedRoute == .direct {
+                    // On a direct socket the session's own Hello says that it is the older kind.
+                    store.receive(.hello(readyAck, authorityPublicKey: authorityKey), from: endpoint, generation: generation)
+                }
                 store.receive(
                     .structuredChatAttachment(
                         sessionID: sid,

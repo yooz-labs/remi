@@ -194,6 +194,12 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case structuredChatAdmission(UUID, reconnect: UUID? = nil)
     case structuredChatAttachment(sessionID: String, StructuredChatAttachment?, generation: UUID)
     case structuredChatResult(StructuredChatResult, generation: UUID)
+    /// A socket or relay channel was admitted (ADR 0053). `hub` is the hub's own ack on the relay and
+    /// nil on a direct connection. It comes once per socket, before every attachment on it.
+    case composerAdmission(socket: UUID, hub: HubSupportAck?, reconnect: UUID? = nil)
+    /// What a session's own `hello_ack` on this socket says; nil once the session is not attached.
+    case composerAttachment(sessionID: String, ComposerAttachment?, socket: UUID)
+    case composerResult(ComposerResult, socket: UUID)
     case pushRegistration(RelayPushResponse)
     case relayStreamEnded(clean: Bool)
     /// A strictly decoded `session_terminal_*` answer (ADR 0047).
@@ -217,6 +223,7 @@ public enum RemiConnectionError: Error, Sendable, Equatable {
     case malformedMessage
     case imageIngressViolation
     case structuredChatViolation
+    case composerViolation
     case authentication(String)
     /// A secure profile's socket was asked to dial something other than `wss://` (#1641).
     case insecureTransport
@@ -313,7 +320,8 @@ public actor RemiConnection {
     private var chatSocketID: UUID?
     /// One id per admitted socket (M2): set by the socket's first admitted Hello and kept across a
     /// readiness refresh (another `hello_ack` on the same socket), unlike `chatSocketID`; cleared
-    /// only when the socket is replaced or closed. A takeover result settles only its own socket.
+    /// only when the socket is replaced or closed. A takeover result settles only its own socket, and
+    /// so do a composer result and a staged image (ADR 0053).
     private var boardSocketID: UUID?
     private var chatSocketAuthenticated = false
     private var relayChatAcceptanceSessions: Set<Data> = []
@@ -329,6 +337,9 @@ public actor RemiConnection {
     private var knownCodexSessions: Set<String> = []
     private var structuredChatAttachments: [String: StructuredChatAttachment] = [:]
     private var relayStructuredChatChildren: Set<String> = []
+    /// The composer's facts on this socket; nil before its first Hello.
+    private var composerPaths: ComposerPaths?
+    private var composerAttachments: [String: ComposerAttachment] = [:]
     private var imageBeginOperation: ImageBeginOperation?
     private var imageProgressWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var imageTransportPolicy: PaneTransportPolicy = .current
@@ -621,14 +632,19 @@ public actor RemiConnection {
     /// frames outside an admitted, signed direct `wss://` route allowed by `panePolicy`.
     /// Runs before touching the socket or relay channel so blocked probes write zero wire bytes.
     private func validateOutgoingFrame(_ data: Data, panePolicy: PaneTransportPolicy, requirePaneFamily: Bool,
-                                       structuredChat: Bool) throws {
+                                       chatAttempt: ChatAttempt?) throws {
         let frameType: String?
         do { frameType = try OutgoingFrameTypeClassifier.topLevelType(in: data) }
         catch { throw PaneTransportBlocked(reason: "Cannot safely verify the outgoing message type.") }
 
         if let frameType, ImageIngressPreflight.isStructuredChatType(frameType),
-           !structuredChat || frameType != StructuredChatFrame.requestType {
+           chatAttempt?.structuredThread == nil || frameType != StructuredChatFrame.requestType {
             throw RemiConnectionError.structuredChatViolation
+        }
+
+        if let frameType, ImageIngressPreflight.isComposerType(frameType),
+           chatAttempt?.composer == nil || frameType != ComposerFrame.requestType {
+            throw RemiConnectionError.composerViolation
         }
 
         if let frameType, ImageIngressPreflight.isImageType(frameType) {
@@ -748,17 +764,22 @@ public actor RemiConnection {
         let structuredSession: String?
         let structuredThread: String?
         let structuredPermit: StructuredChatSendPermit?
+        let composer: UnifiedComposerController.Submission?
         var invoked = false
         init(origin: UUID, imageSendPermit: ImageSendPermit? = nil,
              legacySession: String? = nil, structuredSession: String? = nil, structuredThread: String? = nil,
-             structuredPermit: StructuredChatSendPermit? = nil) {
+             structuredPermit: StructuredChatSendPermit? = nil, composer: UnifiedComposerController.Submission? = nil) {
             self.origin = origin
             self.imageSendPermit = imageSendPermit
             self.legacySession = legacySession
             self.structuredSession = structuredSession
             self.structuredThread = structuredThread
             self.structuredPermit = structuredPermit
+            self.composer = composer
         }
+
+        /// The session that a message of the older path goes to.
+        var olderMessageSession: String? { legacySession ?? (structuredThread == nil ? nil : structuredSession) }
     }
 
     /// Sends once, directly to the same signed local hub that admitted the editor.
@@ -831,11 +852,28 @@ public actor RemiConnection {
         let message = HelloMessage(id: UUID().uuidString.lowercased(), timestamp: Date().ISO8601Format(),
                                    clientVersion: configuration.clientVersion, clientId: configuration.clientId,
                                    resumeSessionId: sessionID, deviceId: configuration.deviceId,
-                                   clientCapabilities: Self.helloCapabilities(advertiseNativeImages: false))
+                                   clientCapabilities: Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages))
         do {
             try await deliver(encoder.encode(message), validateBeforeSend: nil, chatAttempt: attempt)
             return true
         } catch { return false }
+    }
+
+    /// The same metadata-only Hello, for the composer: the session's own ack says how it is reached.
+    /// When the hub cannot reach the session, `composerAttachment` comes with nil.
+    func attachRelayComposer(sessionID: String, socket: UUID) async -> Bool {
+        guard boardSocketID == socket, let generation = structuredChatGeneration else { return false }
+        return await attachRelayStructuredChat(sessionID: sessionID, generation: generation)
+    }
+
+    /// Writes one composer request once, on the socket it was made for. `notInvoked` proves that no
+    /// byte of it reached the socket.
+    func sendComposer(_ submission: UnifiedComposerController.Submission, socket: UUID) async -> ChatSendResult {
+        let attempt = ChatAttempt(origin: socket, composer: submission)
+        do {
+            try await deliver(Data(submission.frame.utf8), validateBeforeSend: nil, chatAttempt: attempt)
+            return .handedOff
+        } catch { return attempt.invoked ? .uncertain : .notInvoked }
     }
 
     func sendStructuredChat(_ submission: StructuredChatController.Submission, generation: UUID) async -> Bool {
@@ -883,14 +921,41 @@ public actor RemiConnection {
 
     private func publishStructuredAttachment(_ sessionID: String, _ attachment: StructuredChatAttachment?) {
         guard let generation = structuredChatGeneration else { return }
-        if attachment?.harness == "codex" { knownCodexSessions.insert(sessionID) }
+        if LegacyComposer.sendsStructured(attachment?.harness) { knownCodexSessions.insert(sessionID) }
         structuredChatAttachments[sessionID] = attachment
         eventHandler(.structuredChatAttachment(sessionID: sessionID, attachment, generation: generation))
+    }
+
+    /// What a session's own ack or list row says now. The first ack of a session also settles which way
+    /// it is reached, until this socket closes.
+    private func publishComposerAttachment(_ sessionID: String, _ attachment: ComposerAttachment?) {
+        guard let socket = boardSocketID else { return }
+        if let attachment { composerPaths?.note(attachment.ack, for: sessionID) }
+        composerAttachments[sessionID] = attachment
+        eventHandler(.composerAttachment(sessionID: sessionID, attachment, socket: socket))
+    }
+
+    /// The session is no longer attached on this socket, for either way in.
+    private func retireAttachments(_ sessionID: String) {
+        publishStructuredAttachment(sessionID, nil)
+        publishComposerAttachment(sessionID, nil)
     }
 
     private func validateChatOrigin(_ attempt: ChatAttempt?) throws {
         guard let attempt else { return }
         guard applicationAdmitted else { throw RelayFailure.closed }
+        if let composer = attempt.composer {
+            let session = composer.request.header.sessionId
+            guard boardSocketID == attempt.origin, composerPaths?.path(for: session) == .unified,
+                  composerAttachments[session]?.sendBinding == composer.request.binding,
+                  composer.permit.claim() else { throw RelayFailure.closed }
+            return
+        }
+        // The last fence of the path rule: whatever asked for it, no older message goes to a session
+        // that is reached through the composer.
+        if let session = attempt.olderMessageSession, composerPaths?.path(for: session) == .unified {
+            throw RelayFailure.closed
+        }
         if let session = attempt.structuredSession {
             guard structuredChatGeneration == attempt.origin else { throw RelayFailure.closed }
             if let thread = attempt.structuredThread {
@@ -907,7 +972,7 @@ public actor RemiConnection {
                   configuration.url.scheme?.lowercased() == "wss",
                   let hello = admittedHello,
                   hello.sessionId.map({ WireGuards.same($0, permit.sessionID) }) == true,
-                  hello.harness.map({ WireGuards.same($0, "claude") }) == true,
+                  LegacyComposer.insertsImages(hello.harness),
                   hello.harnessSessionId.map({ WireGuards.same($0, permit.bindingID) }) == true,
                   Date() < permit.expiresAt
             else {
@@ -917,18 +982,22 @@ public actor RemiConnection {
         }
     }
 
-    /// Direct signed WSS Claude image ingress is qualified (#1313): requires explicit
-    /// `secureTransport`, `PaneTransportPolicy.directClaudeImages`, full key pin, attached
-    /// Claude child binding, and positive server echo of `native_image_ingress`,
-    /// `image_staging` and `image_insertion`.
+    /// The older path's images (#1313): signed direct WSS with `secureTransport`,
+    /// `PaneTransportPolicy.directImages`, the full key pin, an attached Claude child binding, and
+    /// the server's own `native_image_ingress`, `image_staging` and `image_insertion`.
     private static let imageIngressQualified = true
 
     func setImageTransportPolicy(_ policy: PaneTransportPolicy) {
         imageTransportPolicy = policy
     }
 
+    /// Asked before every image frame, in the step that writes it: an authority that no longer comes
+    /// out the same writes nothing.
     func imageBeginAuthority(for begin: ImageUploadBegin, machineKey: Data) -> ImageBeginAuthority? {
-        var qualified = Self.imageIngressQualified && imageTransportPolicy.directClaudeImages
+        if composerPaths?.path(for: begin.header.sessionId) == .unified {
+            return composerImageAuthority(for: begin, machineKey: machineKey)
+        }
+        var qualified = Self.imageIngressQualified && imageTransportPolicy.directImages
             && configuration.secureTransport
         #if DEBUG
         qualified = qualified || ownedImageFixture
@@ -940,15 +1009,48 @@ public actor RemiConnection {
               decoded.base64EncodedString() == pinned, machineKey.count == 32, decoded == machineKey,
               authenticatedServerPublicKey == machineKey, let sessionID = hello.sessionId,
               WireGuards.same(sessionID, begin.header.sessionId),
-              hello.harness.map({ WireGuards.same($0, "claude") }) == true,
+              LegacyComposer.insertsImages(hello.harness),
               let bindingID = hello.harnessSessionId, WireGuards.same(bindingID, begin.binding.harnessSessionId),
-              begin.binding.harness == .claude,
+              LegacyComposer.insertsImages(begin.binding.harness.rawValue),
               HubSupport.check(HubSupportAck(hello), needs: [
                 HubCapability.imageStaging.rawValue,
                 HubCapability.imageInsertion.rawValue,
                 PaneTransportPolicy.nativeImageIngressCapability,
               ]).isSupported else { return nil }
         return ImageBeginAuthority(socketID: socketID, machineKey: machineKey, sessionID: sessionID, bindingID: bindingID)
+    }
+
+    /// Images of the composer contract (ADR 0053), on either route: the session's own ack on this
+    /// socket takes them, for exactly this conversation, on a socket whose machine key is the pinned one.
+    private func composerImageAuthority(for begin: ImageUploadBegin, machineKey: Data) -> ImageBeginAuthority? {
+        guard applicationAdmitted, socket != nil, machineKey.count == 32, let socketID = boardSocketID,
+              carriesComposerImages(from: machineKey),
+              let attachment = composerAttachments[begin.header.sessionId], attachment.takesImages,
+              let binding = attachment.binding, let bindingID = binding.harnessSessionID,
+              WireGuards.same(binding.harness, begin.binding.harness.rawValue),
+              WireGuards.same(bindingID, begin.binding.harnessSessionId) else { return nil }
+        return ImageBeginAuthority(socketID: socketID, machineKey: machineKey,
+                                   sessionID: begin.header.sessionId, bindingID: bindingID)
+    }
+
+    private func carriesComposerImages(from machineKey: Data) -> Bool {
+        if let pin = configuration.relayPin {
+            return imageTransportPolicy.relayImages && relayChannel != nil && !relayClosing
+                && (try? RelayCrypto.unb64(pin.machinePublicKey)) == machineKey
+        }
+        return imageTransportPolicy.directImages && configuration.secureTransport
+            && configuration.url.scheme?.lowercased() == "wss"
+            && configuration.expectedServerPublicKey == machineKey.base64EncodedString()
+            && authenticatedServerPublicKey == machineKey
+    }
+
+    /// The staged image of this socket that a message may name, or nil once it is gone.
+    func stagedImageArtifact(authority: ImageBeginAuthority) -> String? {
+        guard var operation = imageBeginOperation, operation.authority == authority,
+              imageBeginAuthority(for: operation.begin, machineKey: authority.machineKey) == authority else { return nil }
+        operation.flow.tick(now: ProcessInfo.processInfo.systemUptime)
+        imageBeginOperation = operation
+        return operation.flow.stagedArtifactID
     }
 
     enum ImageBeginSendResult: Sendable, Equatable { case notInvoked, handedOff, uncertain }
@@ -1276,11 +1378,10 @@ public actor RemiConnection {
                          requirePaneFamily: Bool = false) async throws {
         if imageAttempt == nil {
             try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily,
-                                      structuredChat: chatAttempt?.structuredThread != nil)
+                                      chatAttempt: chatAttempt)
         }
         guard let socket else { throw URLError(.notConnectedToInternet) }
         if configuration.relayPin != nil {
-            guard imageAttempt == nil else { throw RelayFailure.closed }
             guard relayChannel != nil, !relayClosing, pendingSends < 64 else { throw RelayFailure.closed }
             guard !data.isEmpty, data.count <= RelayCrypto.maxPlaintext else { throw RelayFailure.oversize }
             pendingSends += 1
@@ -1290,11 +1391,14 @@ public actor RemiConnection {
                 guard self.socket === socket, let channel = self.relayChannel else { throw RelayFailure.closed }
                 try validateBeforeSend?()
                 // Re-check outgoing frame policy right before sealing in case transport state changed while waiting.
-                try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily,
-                                      structuredChat: chatAttempt?.structuredThread != nil)
+                if imageAttempt == nil {
+                    try validateOutgoingFrame(data, panePolicy: panePolicy, requirePaneFamily: requirePaneFamily,
+                                              chatAttempt: chatAttempt)
+                }
                 // A stale local intent is not a failure of this replacement channel. Reject
                 // before sealing consumes its sequence, outside the transport-failure catch.
                 try validateChatOrigin(chatAttempt)
+                try enterImageAttempt(imageAttempt)
                 let frame: Data
                 do { frame = try channel.seal(data) }
                 catch {
@@ -1369,6 +1473,11 @@ public actor RemiConnection {
                 if (error as? RemiConnectionError) == .structuredChatViolation {
                     shouldRun = false
                     transition(to: .rejected(reason: "The host sent an invalid structured chat frame."))
+                    return
+                }
+                if (error as? RemiConnectionError) == .composerViolation {
+                    shouldRun = false
+                    transition(to: .rejected(reason: "The host sent a message result that this app cannot read."))
                     return
                 }
                 if let connectionError = error as? RemiConnectionError,
@@ -1526,6 +1635,8 @@ public actor RemiConnection {
                 throw RemiConnectionError.imageIngressViolation
             case .invalid(let reason) where reason == "structured_chat":
                 throw RemiConnectionError.structuredChatViolation
+            case .invalid(let reason) where reason == "composer":
+                throw RemiConnectionError.composerViolation
             case .invalid(let reason) where reason == "pane_oversize":
                 throw RemiConnectionError.paneFrameOversize
             case .invalid:
@@ -1559,6 +1670,14 @@ public actor RemiConnection {
                 throw RemiConnectionError.structuredChatViolation
             }
             eventHandler(.structuredChatResult(result, generation: generation))
+            return
+        }
+        if inboundClass == .composer {
+            guard applicationAdmitted, let origin = boardSocketID,
+                  let frame = try? ComposerFrame.decode(data), case .result(let result) = frame else {
+                throw RemiConnectionError.composerViolation
+            }
+            eventHandler(.composerResult(result, socket: origin))
             return
         }
         if case .image(let imageType) = inboundClass {
@@ -1694,6 +1813,7 @@ public actor RemiConnection {
                    acceptIdentity: { acceptMachineIdentity(descriptor: $0) }
                ) {
                 publishStructuredAttachment(child.sessionID, child.attachment)
+                publishComposerAttachment(child.sessionID, ComposerAttachment(message))
                 return
             }
             guard acceptMachineIdentity(descriptor: message.machine) else { return }
@@ -1714,11 +1834,13 @@ public actor RemiConnection {
             relayKillRequests.removeAll()
             chatSocketID = UUID()
             chatSocketAuthenticated = authority != nil
-            if boardSocketID == nil { boardSocketID = UUID() }
+            let newSocket = boardSocketID == nil
+            if newSocket { boardSocketID = UUID() }
             admittedHello = message
             transition(to: .connected(sessionId: message.sessionId))
-            if message.harness == "codex", let session = message.sessionId { knownCodexSessions.insert(session) }
+            if LegacyComposer.sendsStructured(message.harness), let session = message.sessionId { knownCodexSessions.insert(session) }
             eventHandler(.hello(message, authorityPublicKey: authority))
+            admitComposer(message, newSocket: newSocket)
             if authority != nil {
                 if structuredChatGeneration == nil {
                     let generation = UUID()
@@ -1771,11 +1893,16 @@ public actor RemiConnection {
                     return Data(session.sessionId.utf8)
                 })
             }
-            knownCodexSessions.formUnion(message.sessions.filter { $0.source == "daemon" && $0.harness == "codex" }.map(\.sessionId))
+            knownCodexSessions.formUnion(message.sessions.filter { $0.source == "daemon" && LegacyComposer.sendsStructured($0.harness) }.map(\.sessionId))
             for (sessionID, current) in structuredChatAttachments {
                 var refreshed = current
                 refreshed.update(from: message.sessions.first { $0.sessionId == sessionID })
                 if refreshed != current { publishStructuredAttachment(sessionID, refreshed) }
+            }
+            for (sessionID, current) in composerAttachments {
+                var refreshed = current
+                refreshed.update(from: message.sessions.first { $0.sessionId == sessionID })
+                if refreshed != current { publishComposerAttachment(sessionID, refreshed) }
             }
             eventHandler(.sessions(message))
         case "image_upload_accepted", "image_upload_chunk_ack", "image_upload_result",
@@ -1815,16 +1942,16 @@ public actor RemiConnection {
             let response = try decoder.decode(KillSessionResponseMessage.self, from: data)
             if let sessionID = relayKillRequests.removeValue(forKey: response.requestId), response.success {
                 relayChatAcceptanceSessions.remove(sessionID)
-                publishStructuredAttachment(String(decoding: sessionID, as: UTF8.self), nil)
+                retireAttachments(String(decoding: sessionID, as: UTF8.self))
             }
             eventHandler(.killSessionResponse(response))
         case "session_update":
             let message = try decoder.decode(SessionUpdateMessage.self, from: data)
-            if message.session.endedAt != nil { publishStructuredAttachment(message.session.id, nil) }
+            if message.session.endedAt != nil { retireAttachments(message.session.id) }
             eventHandler(.sessionUpdate(message))
         case "detach_session_ack":
             let message = try decoder.decode(DetachSessionAckMessage.self, from: data)
-            if message.success { publishStructuredAttachment(message.sessionId, nil) }
+            if message.success { retireAttachments(message.sessionId) }
             eventHandler(.detachSessionAck(message))
         case "remi_status":
             eventHandler(.remiStatus(try decoder.decode(RemiStatusMessage.self, from: data)))
@@ -1841,13 +1968,13 @@ public actor RemiConnection {
             if configuration.relayPin != nil, chatSocketAuthenticated, message.code == "SESSION_NOT_FOUND",
                case .string(let sessionID)? = message.details?["sessionId"] {
                 relayChatAcceptanceSessions.remove(Data(sessionID.utf8))
-                publishStructuredAttachment(sessionID, nil)
+                retireAttachments(sessionID)
             }
             if case .string(let requestID)? = message.details?["requestId"] {
                 relayKillRequests[requestID] = nil
             }
             if message.code == "SESSION_ENDED", let sessionID = admittedHello?.sessionId {
-                publishStructuredAttachment(sessionID, nil)
+                retireAttachments(sessionID)
             }
             eventHandler(.error(message, chatOrigin: chatSocketAuthenticated ? chatSocketID : nil))
         case "user_input_result":
@@ -1957,28 +2084,50 @@ public actor RemiConnection {
 
     /// What every Hello asks for: `chat_acceptance` (#1818) and `subagent_board` (M2, the Board's
     /// delegated-worker messages and attributed transcript rows, on every route; a takeover itself
-    /// still needs a signed direct route), plus `native_image_ingress` (#1313) on signed WSS.
+    /// still needs a signed direct route), plus `native_image_ingress` where the app may carry images.
     static func helloCapabilities(advertiseNativeImages: Bool) -> [String] {
         var capabilities = [HubCapability.chatAcceptance.rawValue, SubagentBoard.capability]
         if advertiseNativeImages { capabilities.append(PaneTransportPolicy.nativeImageIngressCapability) }
         return capabilities
     }
 
-    private func sendHello(on task: URLSessionWebSocketTask) async throws {
-        var advertiseNativeImages = configuration.relayPin == nil
-            && configuration.secureTransport
-            && imageTransportPolicy.directClaudeImages
+    /// `native_image_ingress` (#1313) says that this is a native caller, whose images need the owner's
+    /// `[daemon.panes].native_images`. The hub tells it to the children it opens, and takes no image on
+    /// a relay channel whose child was told otherwise, so every Hello of a channel says the same.
+    private var advertisesNativeImages: Bool {
         #if DEBUG
-        advertiseNativeImages = advertiseNativeImages || ownedImageFixture
+        if ownedImageFixture { return true }
         #endif
-        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertiseNativeImages)
+        if configuration.relayPin != nil { return imageTransportPolicy.relayImages }
+        return configuration.secureTransport && imageTransportPolicy.directImages
+    }
+
+    /// The first Hello of a socket fixes the hub's part of the path rule. On a direct connection every
+    /// Hello that names a session is that session's own.
+    private func admitComposer(_ message: HelloAckMessage, newSocket: Bool) {
+        guard let boardSocketID else { return }
+        let relay = configuration.relayPin != nil
+        if newSocket {
+            let hub = relay ? HubSupportAck(message) : nil
+            composerPaths = ComposerPaths(route: relay ? .relay : .direct, hub: hub)
+            eventHandler(.composerAdmission(socket: boardSocketID, hub: hub, reconnect: structuredChatReconnectID))
+        }
+        guard !relay, let session = message.sessionId else { return }
+        for previous in Array(composerAttachments.keys) where previous != session {
+            publishComposerAttachment(previous, nil)
+        }
+        publishComposerAttachment(session, ComposerAttachment(message))
+    }
+
+    private func sendHello(on task: URLSessionWebSocketTask) async throws {
+        let clientCapabilities = Self.helloCapabilities(advertiseNativeImages: advertisesNativeImages)
         let message = HelloMessage(
             id: UUID().uuidString.lowercased(),
             timestamp: Date().ISO8601Format(),
             clientVersion: configuration.clientVersion,
             clientId: configuration.clientId,
             deviceId: configuration.deviceId,
-            // Request chat_acceptance (#1818) and opt-in native_image_ingress (#1313) on signed WSS.
+            // Request chat_acceptance (#1818) and, where images may go, opt in to native_image_ingress.
             clientCapabilities: clientCapabilities
         )
         if configuration.relayPin != nil { try await send(message) }
@@ -1994,6 +2143,8 @@ public actor RemiConnection {
         admittedHello = nil
         structuredChatGeneration = nil
         structuredChatAttachments.removeAll()
+        composerPaths = nil
+        composerAttachments.removeAll()
         knownCodexSessions.removeAll()
         relayStructuredChatChildren.removeAll()
         imageBeginOperation = nil
@@ -2095,6 +2246,7 @@ public actor RemiConnection {
                 guard String(data: plaintext, encoding: .utf8) != nil else { throw RelayFailure.malformed }
                 do { try await handle(plaintext, on: task) }
                 catch RemiConnectionError.structuredChatViolation { throw RemiConnectionError.structuredChatViolation }
+                catch RemiConnectionError.composerViolation { throw RemiConnectionError.composerViolation }
                 catch { throw RelayFailure.malformed }
                 continue
             }

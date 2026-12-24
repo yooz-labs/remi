@@ -46,9 +46,9 @@ struct PhoneBoardScreen: View {
     /// Preview and test seed used only when no board state has been stored.
     var initialBoard: RemiBoardState? = nil
     /// Requests structured chat metadata for the card's session.
-    var onPrepareStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    var onPrepareComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Reconnects structured chat for the card's session.
-    var onReconnectStructuredChat: ((RemiSessionSummary) -> Void)? = nil
+    var onReconnectComposer: ((RemiSessionSummary) -> Void)? = nil
     /// Take over or hand back a delegated worker's card (M2); nil shows no control.
     var onSubagentControl: ((RemiSessionSummary, SubagentControlAction) -> Void)? = nil
 
@@ -403,8 +403,8 @@ struct PhoneBoardScreen: View {
                 growsToContent: presentation.growsToContent,
                 cornerResize: cornerResize(for: session, key: key, presentation: presentation),
                 onSubagentControl: onSubagentControl.map { control in { control(session, $0) } },
-                onPrepareStructuredChat: onPrepareStructuredChat.map { prepare in { prepare(session) } },
-                onReconnectStructuredChat: onReconnectStructuredChat.map { reconnect in { reconnect(session) } }
+                onPrepareComposer: onPrepareComposer.map { prepare in { prepare(session) } },
+                onReconnectComposer: onReconnectComposer.map { reconnect in { reconnect(session) } }
             ),
             sendState: sendStateBinding(for: key)
         )
