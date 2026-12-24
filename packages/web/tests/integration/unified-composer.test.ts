@@ -17,6 +17,7 @@ import {
   type UnlockedIdentity,
   composerPath,
   createError,
+  createHelloAck,
   createIdentity,
   relayV2,
 } from '@remi/shared';
@@ -1522,6 +1523,50 @@ describe('on relay, both ends have to speak the composer', () => {
     TIMEOUT,
   );
 });
+
+test(
+  'on relay, a session that the hub has lost is the one that a full table forgets',
+  async () => {
+    const hub: { tell?: (message: Parameters<HubRelay['sendRaw']>[1]) => void } = {};
+    class TellingHub extends HubRelay {
+      override sendRaw(...args: Parameters<HubRelay['sendRaw']>): ReturnType<HubRelay['sendRaw']> {
+        hub.tell = (message) => void super.sendRaw(args[0], message);
+        return super.sendRaw(...args);
+      }
+    }
+    const { fixture, app } = await start({
+      mode: 'relay',
+      harnesses: ['claude'],
+      hub: { relay: TellingHub, capabilities: DAEMON_CAPABILITIES },
+    });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    const routes = () => app.connections[0]?.composerRoutes ?? [];
+    const hello = (n: number) =>
+      hub.tell?.(
+        createHelloAck('1.0.0', `s${n}` as UUID, {
+          attachState: 'attached',
+          capabilities: [...COMPOSER_CAPABILITIES],
+        }),
+      );
+    for (let n = 2; n <= 64; n++) hello(n);
+    await app.until(() => routes().length === 64, 'a full table');
+    // What the hub sends when a session's own connection closes.
+    hub.tell?.(
+      createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
+        sessionId: 's40',
+      }),
+    );
+    hello(65);
+    await app.until(() => routes().some((each) => each.sessionId === 's65'), 'the next session');
+    const ids = routes().map((each) => each.sessionId);
+    expect(ids).toHaveLength(64);
+    expect(ids).not.toContain('s40');
+    expect(ids).toContain(child.sessionId);
+  },
+  TIMEOUT,
+);
 
 describe('on relay, nothing goes out until the session and the hub have both said hello', () => {
   /** Holds one of the two acks back until `release`: the hub's own, or the session's. */
