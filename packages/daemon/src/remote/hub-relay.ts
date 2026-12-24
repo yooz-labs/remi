@@ -922,6 +922,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         lane === 'media'
           ? this.enqueueLane(peer, original, peer.mediaAdvertised, childCurrent)
           : this.enqueueTerminal(peer, original, childCurrent),
+      forwardMedia: (sessionId, original) =>
+        peer.proxy?.sendMedia(sessionId, original) ?? 'unavailable',
+      loadFailed: (sessionId) => peer.historyOverflow || peer.historyFailed.has(sessionId),
       log: (line) => this.log(line),
     });
     peer.terminal = terminal;
@@ -1259,14 +1262,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private routeMedia(peer: Peer, bytes: Uint8Array): void {
     const ingress = decodeChatMediaIngress(bytes);
     if (!ingress || !peer.media) throw new Error('RELAY_INVALID_MESSAGE');
-    const { media, proxy } = peer;
-    if (!peer.mediaAdvertised || !proxy || !this.active(peer)) return;
+    const { media } = peer;
+    if (!peer.mediaAdvertised || !peer.proxy || !this.active(peer)) return;
     if (ingress.kind === 'malformed') {
       media.refuse(ingress.correlation, 'malformed');
       return;
     }
     const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    media.request(ingress.request, () => proxy.sendMedia(ingress.request.sessionId, original));
+    media.request(ingress.request, original);
   }
 
   private enqueueTerminal(
@@ -1431,7 +1434,11 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     }
     // Heartbeats are machine-scoped even when a legacy decoder preserves extra fields.
     if (message.type === 'ping' || message.type === 'pong') {
-      if (message.type === 'pong' && peer.terminal?.pong(message.pingId)) return;
+      if (
+        message.type === 'pong' &&
+        (peer.terminal?.pong(message.pingId) || peer.media?.pong(message.pingId))
+      )
+        return;
       peer.connection?.handleMessage(serialize(message));
       return;
     }

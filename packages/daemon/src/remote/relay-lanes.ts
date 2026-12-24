@@ -1,5 +1,5 @@
 /** What waits behind everything else on one encrypted machine channel: screens and images. */
-import { RelayMediaLane } from '../media/relay-lane.ts';
+import { type MediaForward, RelayMediaLane } from '../media/relay-lane.ts';
 import { RelayTerminalView } from '../terminal/relay-view.ts';
 
 export interface RelayLaneChannel {
@@ -14,6 +14,10 @@ export interface RelayLaneChannel {
     original: string,
     current?: () => boolean,
   ) => Promise<void> | undefined;
+  /** Gives a request about an image to its session. */
+  readonly forwardMedia: MediaForward;
+  /** Whether a part of the session's last history load did not reach the device. */
+  readonly loadFailed: (sessionId: string) => boolean;
   readonly log: (line: string) => void;
 }
 
@@ -21,7 +25,13 @@ export interface RelayLaneChannel {
  * Control replies of the terminal go first. A screen and an image that both wait take turns, so at
  * most one of each is ahead of an answer on a slow connection, and neither holds the other up.
  */
-export function createRelayLanes({ idle, enqueue, log }: RelayLaneChannel): {
+export function createRelayLanes({
+  idle,
+  enqueue,
+  forwardMedia,
+  loadFailed,
+  log,
+}: RelayLaneChannel): {
   readonly terminal: RelayTerminalView;
   readonly media: RelayMediaLane;
 } {
@@ -47,6 +57,8 @@ export function createRelayLanes({ idle, enqueue, log }: RelayLaneChannel): {
       return sent;
     },
     log,
+    forwardMedia,
+    loadFailed,
   );
   return { terminal, media };
 }

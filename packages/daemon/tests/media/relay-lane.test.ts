@@ -1,6 +1,7 @@
 /** What waits behind everything else on a machine channel: screens and images (ADR 0054). */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
+  type ChatMediaRefusalCode,
   type ChatMediaRequest,
   type ChatMediaResponse,
   createPong,
@@ -34,6 +35,11 @@ const read = (seq: number): ChatMediaRequest => ({
   seq,
   receivedBytes: seq * 32768,
 });
+const cancel = (beginId: string, sessionId = here): ChatMediaRequest => ({
+  type: 'chat_media_fetch_cancel',
+  ...envelope(sessionId),
+  beginId,
+});
 const accepted = ({ id: requestId, sessionId }: ChatMediaRequest, chunks: number) =>
   ({
     type: 'chat_media_fetch_accepted',
@@ -56,10 +62,10 @@ const chunkOf = (request: ChatMediaRequest) =>
     seq: request.type === 'chat_media_fetch_read' ? request.seq : 0,
     data: Buffer.alloc(32768, 1).toString('base64url'),
   }) as const;
-const items = (requestId: string | null, final = true) =>
+const items = (requestId: string | null, final = true, sessionId = here) =>
   ({
     type: 'chat_media_items',
-    ...envelope(),
+    ...envelope(sessionId),
     requestId,
     items: [],
     final,
@@ -76,8 +82,21 @@ const state = {
   holdTerminal: false,
   holdMedia: false,
   current: true,
+  /** The device answers each ping behind an announcement. */
+  pongs: true,
+  loadFailed: false,
+  /** Why the session takes no request. */
+  away: null as 'busy' | 'unavailable' | null,
+  /** How often a lane asked whether the channel is idle, and to send. */
+  asked: 0,
+  tried: 0,
 };
+const fresh = structuredClone(state);
 let sent: string[] = [];
+/** The ids of the pings behind the announcements. */
+let pings: string[] = [];
+/** What the sessions got. */
+let forwarded: Array<{ readonly sessionId: string; readonly request: ChatMediaRequest }> = [];
 let logs: string[] = [];
 let lanes: ReturnType<typeof createRelayLanes>;
 const realNow = performance.now;
@@ -91,23 +110,34 @@ beforeEach(async () => {
   });
   socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
   await new Promise((resolve) => socket.addEventListener('open', resolve));
-  Object.assign(state, {
-    idle: true,
-    refuse: false,
-    retry: false,
-    holdTerminal: false,
-    holdMedia: false,
-    current: true,
-  });
+  Object.assign(state, fresh);
   sent = [];
+  pings = [];
+  forwarded = [];
   logs = [];
   lanes = createRelayLanes({
-    idle: () => state.idle,
+    idle: () => {
+      state.asked += 1;
+      return state.idle;
+    },
+    forwardMedia: (sessionId, original) => {
+      if (state.away) return state.away;
+      const request = decodeChatMediaFrame(original) as ChatMediaRequest;
+      forwarded.push({ sessionId, request });
+      return socket;
+    },
+    loadFailed: () => state.loadFailed,
     enqueue: (lane, original, current) => {
+      state.tried += 1;
       if (state.refuse || current?.() === false) throw new Error('refused');
       if (state.retry || (lane === 'terminal' ? state.holdTerminal : state.holdMedia))
         return undefined;
-      sent.push(original);
+      const message = JSON.parse(original);
+      if (lane === 'terminal' || message.type !== 'ping') sent.push(original);
+      else {
+        pings.push(message.id);
+        if (state.pongs) setTimeout(() => lanes.media.pong(message.id));
+      }
       return Promise.resolve();
     },
     log: (line) => void logs.push(line),
@@ -128,6 +158,15 @@ const until = async (condition: () => boolean, what: string) => {
     await Bun.sleep(2);
   }
 };
+/** The lanes had more than one turn since. */
+async function turns() {
+  const { asked, tried } = state;
+  await until(() => state.asked > asked + 6 || state.tried > tried + 6, 'a few turns');
+}
+const cancels = () =>
+  forwarded.flatMap(({ request }) =>
+    request.type === 'chat_media_fetch_cancel' ? [[request.sessionId, request.beginId]] : [],
+  );
 const types = () => sent.map((text) => JSON.parse(text).type as string);
 const refusals = () =>
   sent.flatMap((text) => {
@@ -136,17 +175,35 @@ const refusals = () =>
   });
 /** Sends `request` to the session, which answers with `answer`. */
 function ask(request: ChatMediaRequest, answer?: ChatMediaResponse): ChatMediaRequest {
-  lanes.media.request(request, () => socket);
+  lanes.media.request(request, encodeChatMediaFrame(request));
   if (answer) give(answer);
   return request;
 }
-const give = (answer: ChatMediaResponse) =>
-  lanes.media.frame(socket, answer, encodeChatMediaFrame(answer), () => state.current);
+const give = (answer: ChatMediaResponse, from = socket) =>
+  lanes.media.frame(from, answer, encodeChatMediaFrame(answer), () => state.current);
 /** An open transfer of `chunks` full chunks. */
 function open(chunks: number) {
   const request = begin();
   ask(request, accepted(request, chunks));
   return request;
+}
+const refused = (request: ChatMediaRequest, code: ChatMediaRefusalCode) =>
+  ({
+    type: 'chat_media_refused',
+    ...envelope(request.sessionId),
+    requestId: request.id,
+    operation: request.type,
+    code,
+  }) as const;
+/** Whether another transfer would have to wait. It leaves none open. */
+async function isOpen(): Promise<boolean> {
+  const { away } = state;
+  state.away = 'unavailable';
+  const probe = ask(begin(elsewhere));
+  state.away = away;
+  const answer = () => refusals().find(([request]) => request === probe.id);
+  await until(() => answer() !== undefined, 'the answer to the probe');
+  return answer()?.[1] === 'busy';
 }
 
 describe('the lane of the images', () => {
@@ -154,7 +211,7 @@ describe('the lane of the images', () => {
     state.idle = false;
     open(2);
     give(items(null));
-    await Bun.sleep(60);
+    await turns();
     expect(sent).toEqual([]);
     expect(lanes.media.waiting).toBe(true);
     state.idle = true;
@@ -165,7 +222,7 @@ describe('the lane of the images', () => {
   test('a busy lock is tried again, and never costs a frame', async () => {
     state.retry = true;
     open(2);
-    await Bun.sleep(60);
+    await turns();
     expect(sent).toEqual([]);
     state.retry = false;
     await until(() => sent.length === 1, 'the frame');
@@ -204,8 +261,8 @@ describe('the lane of the images', () => {
     const still = list();
     ask(still);
     give(items(one.id));
-    const next = list();
-    ask(next, items(next.id));
+    const waits = list();
+    ask(waits); // The answer to the first one is complete, and still waits here.
     state.idle = true;
     await until(() => sent.length === 9, 'every answer');
     expect(refusals()).toEqual([
@@ -213,47 +270,84 @@ describe('the lane of the images', () => {
       [third.id, 'busy'],
       [two.id, 'busy'],
       [still.id, 'busy'],
+      [waits.id, 'busy'],
     ]);
+    const next = list();
+    ask(next, items(next.id));
+    await until(() => sent.at(-1)?.includes(next.id) === true, 'the next list');
   });
 
   test('a refusal other than busy ends the transfer, and so does a cancel', async () => {
-    const answer = (request: ChatMediaRequest, code: 'busy' | 'gone') =>
-      give({
-        type: 'chat_media_refused',
-        ...envelope(request.sessionId),
-        requestId: request.id,
-        operation: request.type,
-        code,
-      });
     open(5);
     const [busy, gone] = [read(0), read(0)];
-    ask(busy);
-    answer(busy, 'busy');
-    expect(isOpen()).toBe(true);
-    ask(gone);
-    answer(gone, 'gone');
-    expect(isOpen()).toBe(false);
+    ask(busy, refused(busy, 'busy'));
+    expect(await isOpen()).toBe(true);
+    ask(gone, refused(gone, 'gone'));
+    expect(await isOpen()).toBe(false);
 
     const { id: beginId } = open(5);
-    const waits = read(0);
-    ask(waits);
-    ask({ type: 'chat_media_fetch_cancel', ...envelope(), beginId });
-    expect(isOpen()).toBe(false);
+    const waits = ask(read(0));
+    ask(cancel(beginId));
+    expect(await isOpen()).toBe(false);
     give(chunkOf(waits)); // Nobody waits for it any more.
-    await until(() => !lanes.media.waiting, 'the other frames');
-    await Bun.sleep(50);
+    give(items(null));
+    await until(() => types().at(-1) === 'chat_media_items', 'what was allowed after it');
     expect(types()).not.toContain('chat_media_fetch_chunk');
+    expect(cancels()).toEqual([[here, beginId]]);
+  });
 
-    /** Whether another transfer would have to wait. It leaves none open. */
-    function isOpen(): boolean {
-      const probe = begin(elsewhere);
-      let forwarded = false;
-      lanes.media.request(probe, () => {
-        forwarded = true;
-        return 'unavailable';
-      });
-      return !forwarded;
+  test('only a message that names the session and the transfer changes it', async () => {
+    const { id: beginId } = open(5);
+    const other = Buffer.alloc(16, 8).toString('base64url');
+    // A read of an old transfer, and one that names another session.
+    const strangers = [
+      { ...read(0), transferId: other } as ChatMediaRequest,
+      { ...read(0), sessionId: elsewhere } as ChatMediaRequest,
+    ];
+    for (const stranger of strangers) {
+      ask(stranger, refused(stranger, 'expired'));
+      expect(await isOpen()).toBe(true);
     }
+    ask(cancel(beginId, elsewhere));
+    ask(cancel(id()));
+    expect(await isOpen()).toBe(true);
+    // They did not reach a session either.
+    expect(forwarded.map(({ request }) => request.type)).toEqual(['chat_media_fetch_begin']);
+
+    // The answer of another socket, and a chunk of another transfer.
+    const asked = ask(read(0));
+    const second = new WebSocket(`ws://127.0.0.1:${server.port}`);
+    give(refused(asked, 'gone'), second);
+    give({ ...chunkOf(asked), transferId: other });
+    second.close();
+    expect(await isOpen()).toBe(true);
+    give(chunkOf(asked));
+    await until(() => types().includes('chat_media_fetch_chunk'), 'the right one');
+    expect(refusals().filter(([, code]) => code === 'expired')).toEqual(
+      strangers.map((each) => [each.id, 'expired']),
+    );
+  });
+
+  for (const away of ['busy', 'unavailable'] as const)
+    test(`a cancel that the session did not take (${away}) is tried again`, async () => {
+      const { id: beginId } = open(5);
+      state.away = away;
+      ask(cancel(beginId));
+      await turns();
+      expect(await isOpen()).toBe(true);
+      state.away = null;
+      await until(() => cancels().length === 1, 'the cancel');
+      expect(cancels()).toEqual([[here, beginId]]);
+      expect(await isOpen()).toBe(false);
+    });
+
+  test('a cancel that no session ever takes ends with its limit', async () => {
+    const { id: beginId } = open(5);
+    state.away = 'busy';
+    ask(cancel(beginId));
+    performance.now = () => realNow.call(performance) + 31_000;
+    expect(await isOpen()).toBe(false);
+    expect(cancels()).toEqual([]);
   });
 
   test('a session that is lost answers what is open, and a chunk of it is not sent', async () => {
@@ -285,11 +379,17 @@ describe('the lane of the images', () => {
     performance.now = () => realNow.call(performance) + 16_000;
     await until(() => refusals().length === 1, 'the refusal');
     expect(refusals()).toEqual([[waits.id, 'expired']]);
-    open(5);
+    // The session may be about to answer, so it gets a cancel.
+    expect(cancels()).toEqual([[here, waits.id]]);
+    const { id: silent } = open(5);
     performance.now = () => realNow.call(performance) + 47_000;
     const next = begin(elsewhere);
     ask(next, accepted(next, 1));
     await until(() => sent.at(-1)?.includes(next.id) === true, 'the next transfer');
+    expect(cancels()).toEqual([
+      [here, waits.id],
+      [here, silent],
+    ]);
     socket.close();
     const lost = list();
     ask(lost);
@@ -297,17 +397,154 @@ describe('the lane of the images', () => {
     expect(refusals()[1]).toEqual([lost.id, 'unavailable']);
   });
 
+  test('a read that ran out of time ends the transfer at the session too', async () => {
+    const { id: beginId } = open(5);
+    const late = ask(read(0));
+    state.away = 'busy';
+    performance.now = () => realNow.call(performance) + 16_000;
+    await until(() => refusals().length === 1, 'the refusal');
+    expect(refusals()).toEqual([[late.id, 'expired']]);
+    // The session has it still, so no other one begins, and nothing more of it is read.
+    expect(await isOpen()).toBe(true);
+    const again = ask(read(0));
+    await until(() => refusals().some(([request]) => request === again.id), 'its refusal');
+    expect(refusals().at(-1)).toEqual([again.id, 'expired']);
+    state.away = null;
+    await until(() => cancels().length === 1, 'the cancel');
+    expect(cancels()).toEqual([[here, beginId]]);
+    expect(await isOpen()).toBe(false);
+  });
+
   test('what waits has a bound, and the announcements over it are dropped', async () => {
     state.idle = false;
     for (let count = 0; count < 100; count++) give(items(null));
     const asked = list();
     ask(asked);
-    expect(logs).toHaveLength(69);
+    expect(logs).toHaveLength(68);
     expect(new Set(logs)).toEqual(new Set(['Relay media dropped: busy']));
     state.idle = true;
+    await until(() => sent.length === 33, 'the frames');
+    expect(refusals()).toEqual([[asked.id, 'busy']]);
+    const last = items(null);
+    give(last);
+    await until(() => sent.at(-1)?.includes(last.id) === true, 'the next one');
+    expect(sent.length).toBe(34);
+  });
+
+  test('a list has a place for all its frames from the start', async () => {
+    state.idle = false;
+    const asked = ask(list());
+    for (let count = 0; count < 100; count++) give(items(null));
+    for (let page = 0; page < 4; page++) give(items(asked.id, page === 3));
+    state.idle = true;
+    const answer = () => sent.filter((text) => text.includes(asked.id));
+    await until(() => answer().length === 4, 'the whole answer');
+    expect(JSON.parse(answer().at(-1) ?? '{}').final).toBe(true);
+    expect(refusals()).toEqual([]);
+    // One that brings more than any list has is refused, and its frames do not go.
+    state.idle = false;
+    const endless = ask(list());
+    for (let page = 0; page < 9; page++) give(items(endless.id, false));
+    state.idle = true;
+    await until(() => refusals().length === 1, 'the refusal');
+    give(items(null));
+    await until(() => types().at(-1) === 'chat_media_items', 'what was allowed after it');
+    expect(refusals()).toEqual([[endless.id, 'unavailable']]);
+    expect(sent.filter((text) => text.includes(endless.id))).toHaveLength(1);
+  });
+
+  test('items for a list count only from its socket and its session', async () => {
+    const asked = ask(list());
+    const second = new WebSocket(`ws://127.0.0.1:${server.port}`);
+    give(items(asked.id), second);
+    give(items(asked.id, true, elsewhere));
+    second.close();
+    const fetches = ask(begin());
+    give(items(fetches.id));
+    // The list is still open: another one waits for it.
+    const next = ask(list());
+    expect(refusals()).toEqual([[next.id, 'busy']]);
+    give(items(asked.id));
+    await until(() => sent.some((text) => text.includes(asked.id)), 'the answer');
+    expect(types().filter((type) => type === 'chat_media_items')).toHaveLength(1);
+  });
+
+  test('a history load that has no place is refused in one', async () => {
+    state.idle = false;
+    const load = id();
+    give(items(load, false));
+    for (let count = 0; count < 40; count++) give(items(null));
+    give(items(load, false));
+    give(items(load));
+    state.idle = true;
     await until(() => sent.length === 32, 'the frames');
-    await Bun.sleep(50);
-    expect(sent.length).toBe(32);
+    // Its first frame does not go, for a batch without an end is none.
+    expect(sent.filter((text) => text.includes(load))).toHaveLength(1);
+    expect(refusals()).toEqual([[load, 'busy']]);
+  });
+
+  test('a history load that failed announces nothing', async () => {
+    state.loadFailed = true;
+    const load = id();
+    give(items(load, false));
+    give(items(load));
+    await until(() => refusals().length === 1, 'the refusal');
+    expect(refusals()).toEqual([[load, 'unavailable']]);
+    expect(types()).not.toContain('chat_media_items');
+  });
+
+  test('a list that may not be sent any more is refused', async () => {
+    state.idle = false;
+    const asked = ask(list());
+    give(items(asked.id, false));
+    state.current = false;
+    state.idle = true;
+    await until(() => refusals().length === 1, 'the refusal');
+    give(items(asked.id));
+    state.current = true;
+    const next = ask(list());
+    give(items(next.id));
+    await until(() => sent.length === 2, 'the next list');
+    expect(refusals()).toEqual([[asked.id, 'unavailable']]);
+    expect(sent[1]).toContain(next.id);
+  });
+
+  test('one announcement is on its way until the device has answered behind it', async () => {
+    state.pongs = false;
+    const load = id();
+    for (const final of [false, false, true]) give(items(load, final));
+    await until(() => pings.length === 1, 'the ping');
+    expect(types()).toEqual(['chat_media_items']);
+    // Everything else goes on, also a screen: this lane waits for no turn.
+    expect(lanes.media.waiting).toBe(false);
+    open(5);
+    const asked = read(0);
+    ask(asked, chunkOf(asked));
+    await until(() => types().at(-1) === 'chat_media_fetch_chunk', 'the chunk');
+    expect(types().filter((type) => type === 'chat_media_items')).toHaveLength(1);
+    expect(lanes.media.pong(id())).toBe(false);
+    for (const count of [2, 3]) {
+      expect(lanes.media.pong(pings.at(-1) ?? '')).toBe(true);
+      await until(() => pings.length === count, 'the next one');
+      expect(types().filter((type) => type === 'chat_media_items')).toHaveLength(count);
+    }
+  });
+
+  test('a device that answers no ping gets no other announcement, and a list is refused', async () => {
+    state.pongs = false;
+    give(items(null));
+    await until(() => pings.length === 1, 'the ping');
+    const asked = ask(list());
+    give(items(asked.id));
+    give(items(null));
+    performance.now = () => realNow.call(performance) + 31_000;
+    await until(() => refusals().length === 1, 'the refusal');
+    expect(refusals()).toEqual([[asked.id, 'expired']]);
+    expect(types().filter((type) => type === 'chat_media_items')).toHaveLength(1);
+    // The answer comes after all.
+    expect(lanes.media.pong(pings[0] ?? '')).toBe(true);
+    give(items(null));
+    await until(() => pings.length === 2, 'the next one');
   });
 
   test('on a channel that takes nothing any more, nothing waits', async () => {
@@ -373,11 +610,12 @@ describe('screens and images', () => {
       // An image went last. The screen has the turn, also while its lock is busy.
       state.holdTerminal = true;
       state.idle = true;
-      await Bun.sleep(60);
+      await turns();
       expect(sent.length).toBe(from);
       state.holdMedia = true;
       state.holdTerminal = false;
-      await Bun.sleep(60);
+      await until(() => sent.length > from, 'the screen');
+      await turns();
       expect(types().slice(from)).toEqual(['session_terminal_snapshot']);
       // Now the image has it, before the ping that follows the screen.
       state.holdMedia = false;
@@ -408,7 +646,7 @@ describe('screens and images', () => {
       'busy',
     );
     state.idle = true;
-    await Bun.sleep(60);
+    await turns();
     expect(sent).toHaveLength(1);
     state.holdTerminal = false;
     await until(() => sent.length === 3, 'both');
