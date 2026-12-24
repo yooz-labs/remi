@@ -173,3 +173,26 @@ Retries keep these original deadlines; a fresh response timestamp never extends 
 
 This scope requires no new machine hardening, host signing setting, account grant or device setup.
 The practical boundaries are the intended client, session, bytes, private storage and predictable cleanup.
+
+## Amendment 2026-12-24: a busy computer is not an unreadable image (#1993)
+
+Every failure of the decoder used to answer `decode_failed`, so a valid image was called unreadable when the computer was busy.
+The refusal codes stay as they are; what the host answers after a decoder failure is now:
+
+| The decoder | Code | What the clients say |
+|---|---|---|
+| refused the image | `decode_failed` | The host could not read this image. Choose another PNG or JPEG. |
+| ran out of time, or was busy | `expired` | The upload took too long. Choose the image again to retry. |
+| did not start, ended without an answer, or gave an answer that is not valid | `integrity` | The host could not verify this image. Choose it again to retry. |
+
+After each of them the partial is retired as before; a new try is a new upload.
+When its cleanup fails, the host tries that again for about half a second before it answers `cleanup_failed`: a worker that could not be started can hold the copied lock of the upload for a moment.
+
+The time limit is 12 seconds and no longer 5.
+It ends a worker that hangs; the limits on bytes and pixels, which did not change, and one worker at a time bound the work.
+It counts from the arrival of `image_upload_complete`, with the digest and the wait for other images, because the web and native clients wait 15 seconds for the result.
+A longer limit needs a longer wait in the clients first.
+The log names the kind of failure and the milliseconds, and nothing about the image.
+
+The limit does not make every image fit on every computer.
+The worker runs without a just-in-time compiler (#1417), and on the owner's Mac a JPEG of 4032 by 3024 pixels took 7.2 seconds of processor time in it, so it could never pass the old limit there.

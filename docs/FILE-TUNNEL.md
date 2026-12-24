@@ -217,6 +217,7 @@ Refusal codes are exactly `malformed`, `unavailable`, `busy`, `conflict`, `seque
 Use `unavailable` for unknown IDs, another device/grant/session, revoked authority, missing binding or unreadable authority state; these cases share the same response shape without an existence oracle.
 Resolve identifiers only within the admitted device/grant/session namespace; never probe another owner's artifact and then report whether it exists.
 Other codes require the currently authorized owning device/grant: capacity is `busy`; conflicting request reuse is `conflict`; order/length is `sequence`; digest mismatch is `integrity`; content-kind mismatch is `unsupported_media`; decoder refusal is `decode_failed`.
+A decoder that ran out of time or was busy is `expired`, and one that did not start or gave no usable answer is `integrity`: the image itself was not refused, and the client may send it again (#1993, ADR 0041).
 An owned known transfer reaching its deadline, changing binding or failing deletion uses `expired`, `binding_changed` or `cleanup_failed`, respectively; changed binding grants no further effect.
 
 ### Retry, retirement and cleanup
@@ -714,7 +715,7 @@ No production child entry, startup caller, message registration or upload
 capability was added at this milestone.
 
 The controller retains owned input, its single busy slot, 4,096-byte output cap,
-at-most-5,000-ms deadline, SIGKILL cancellation and awaited child exit before
+at-most-5,000-ms deadline (12,000 ms since #1993), SIGKILL cancellation and awaited child exit before
 slot release. Its child environment still admits PATH, LANG and TMPDIR plus the
 fixed interpreter policy; the parent environment remains unchanged. Worker input
 bounds, normalized refusal, scalar pixel result and repeated proof mode retain
