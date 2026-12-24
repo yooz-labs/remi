@@ -24,6 +24,7 @@ public struct ProfileStatusCache: Sendable {
     private static let maximumBytes = 4 * 1_048_576
 
     public let directory: URL
+    var temporaryURL: URL { directory.appendingPathComponent("profile-status.json.tmp") }
     var fileURL: URL { directory.appendingPathComponent("profile-status.json") }
 
     public init(directory: URL) {
@@ -38,6 +39,7 @@ public struct ProfileStatusCache: Sendable {
     }
 
     func load() -> [Record] {
+        removeTemporaryFile()
         guard let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maximumBytes,
               let data = try? Data(contentsOf: fileURL), let file = try? JSONDecoder().decode(File.self, from: data),
               file.version == Self.version else { return [] }
@@ -47,31 +49,44 @@ public struct ProfileStatusCache: Sendable {
     /// Replaces the file. When that fails the old file is deleted, so that a machine that was forgotten
     /// is not left in it.
     func save(_ records: [Record]) {
+        removeTemporaryFile()
         let manager = FileManager.default
         guard !records.isEmpty else {
             try? manager.removeItem(at: fileURL)
             return
         }
-        let temporary = directory.appendingPathComponent("profile-status.json.tmp")
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            let data = try encoder.encode(File(version: Self.version, machines: records))
-            var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
-            #if os(iOS)
-            attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
-            #endif
-            guard manager.createFile(atPath: temporary.path, contents: data, attributes: attributes),
-                  rename(temporary.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            var file = fileURL
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? file.setResourceValues(values)
+            try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: records)))
+            guard rename(temporaryURL.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
-            try? manager.removeItem(at: temporary)
+            removeTemporaryFile()
             try? manager.removeItem(at: fileURL)
         }
+    }
+
+    /// A run that ended between the write and the rename leaves this file behind. Nothing reads it.
+    private func removeTemporaryFile() {
+        try? FileManager.default.removeItem(at: temporaryURL)
+    }
+
+    /// Gives the file its protection while it is still empty, so that the list never lies in an open one.
+    func writeTemporaryFile(_ data: Data) throws {
+        let descriptor = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                              ofItemAtPath: temporaryURL.path)
+        #endif
+        var url = temporaryURL
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        try handle.write(contentsOf: data)
+        try handle.close()
     }
 }
