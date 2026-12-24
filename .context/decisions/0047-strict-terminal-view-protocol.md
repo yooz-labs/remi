@@ -172,4 +172,6 @@ A reconnect requires a fresh open.
 
 The existing refusal codes still apply. `unavailable` covers a disabled setting or a
 session without usable capture, including launch with all model slots occupied.
-An active view quota can return `busy`. T2 owns any finer client explanation.
+An active view quota can return `busy`. An open immediately after a close or an
+ended view can also briefly return `busy` while the old reservation is released.
+The client retries the open after a brief delay. T2 owns any finer client explanation.

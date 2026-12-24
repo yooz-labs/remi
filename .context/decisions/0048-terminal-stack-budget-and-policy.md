@@ -80,9 +80,13 @@ caller, which T1b adds. The combined Relay qualification remains separate.
 The child borrows the existing model and view for its encoded frame.
 The native WebSocket pong ordered after that frame and an empty local native
 queue settle the child's charge. If the local socket ends before settlement, the
-child retains the existing quarantine. A missing device pong never holds that
-child charge. There is no private receipt header, heartbeat, or cancellation
-between child and hub.
+child retains the existing quarantine. When the device channel ends during a
+forwarded read, the hub removes the child from routing immediately and leaves its
+local socket open only for the reply and its automatic native pong. The hub
+discards the reply and closes the socket after the pong, after a refusal with no
+pong due, after one second at most, or immediately on hub shutdown.
+A missing device pong never holds that child charge.
+There is no private receipt header, heartbeat, or cancellation between child and hub.
 
 Each enrolled Relay channel has one terminal lane for one plaintext snapshot
 of at most 65,536 bytes and its one encrypted frame, from arrival until the
@@ -90,6 +94,8 @@ matching encrypted device pong. This is beside the existing 64 pending Relay
 sends of up to 524,288 plaintext bytes each. The hub waits for ordinary work
 before assigning a snapshot counter. Its separate terminal control queue holds
 at most eight control replies or reservations and retries a busy grant lock.
+Once all eight positions are occupied, further requests receive no reply.
+The client keeps its own request timer and sends only a few requests at a time.
 
 These rules replace the earlier T1a amendment's two-hop child receipt,
 15-second child quarantine, private cancellation, and fresh-channel recovery.
@@ -98,6 +104,7 @@ detach, lost child or binding change. It refuses an unanswered read after 15
 seconds with `expired`. If the snapshot already supplied the result, the
 hub remembers its challenge and refuses further reads with `busy` until the
 matching pong or channel closure, including after the original deadline.
+A challenge that fails before counter assignment is retried while its channel and authority remain current.
 The 4 MiB model, 32 MiB home, eight model and 1/2/4/8 view caps are unchanged.
 
 The recorded six compiled Direct cells do not establish combined Relay
