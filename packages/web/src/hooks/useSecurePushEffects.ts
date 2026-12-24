@@ -542,7 +542,7 @@ export function useSecurePushEffects({
   }, [connectedIds, cmSendMessage]);
 
   const handleSettingsChange = useCallback(
-    (chosen: AppSettings) => {
+    (chosen: Partial<AppSettings>) => {
       const newSettings = saveSettingsChange(settings, chosen);
       setSettings(newSettings);
 

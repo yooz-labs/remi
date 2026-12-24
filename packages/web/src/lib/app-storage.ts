@@ -87,19 +87,19 @@ export function loadSettings(): AppSettings {
 }
 
 /**
- * Save what a person changed, and only that: another tab can have changed the rest since this one
- * read it. Returns the settings as they are now.
+ * Save what a person chose, also when it is what this tab shows already, and nothing else: another
+ * tab can have changed any of it since. Returns the settings as they are now.
  */
-export function saveSettingsChange(shown: AppSettings, chosen: AppSettings): AppSettings {
-  const changed = Object.fromEntries(
-    Object.entries(chosen).filter(([key, value]) => shown[key as keyof AppSettings] !== value),
-  );
-  const settings: AppSettings = { ...loadSettings(), ...changed };
+export function saveSettingsChange(
+  shown: AppSettings,
+  chosen: Partial<AppSettings>,
+): AppSettings {
+  const settings: AppSettings = { ...loadSettings(), ...chosen };
   try {
     localStorage.setItem(LOCALSTORAGE_SETTINGS_KEY, JSON.stringify(settings));
   } catch (err) {
     console.warn('Failed to save settings:', err);
-    return chosen;
+    return { ...shown, ...chosen };
   }
   return settings;
 }

@@ -38,7 +38,8 @@ interface SettingsPanelProps {
   readonly open: boolean;
   readonly settings: AppSettings;
   readonly onClose: () => void;
-  readonly onChange: (settings: AppSettings) => void;
+  /** What the person chose, and nothing else. */
+  readonly onChange: (chosen: Partial<AppSettings>) => void;
   readonly onEnableSecurePush?: () => Promise<void>;
 }
 
@@ -442,7 +443,7 @@ export function SettingsPanel({
   if (!open) return null;
 
   const update = (partial: Partial<AppSettings>) => {
-    onChange({ ...settings, ...partial });
+    onChange(partial);
   };
 
   /**
