@@ -498,6 +498,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
       promptUp: () => isPromptUp(decisions),
+      atRest: () => input.turn() === 'idle',
       ...(deps.observeLocalPtyOutput !== undefined && {
         observeLocalPtyOutput: deps.observeLocalPtyOutput,
       }),

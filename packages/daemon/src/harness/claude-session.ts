@@ -574,6 +574,7 @@ export async function createClaudeSession(
         // N unprotected until the next tick or the heartbeat.
         observeLocalPtyOutput,
         promptUp: () => isPromptUp(decisions),
+        atRest: () => input?.driver.turn?.() === 'idle',
         ...(ctx.onLocalWriteDetach !== undefined && {
           onLocalWriteDetach: ctx.onLocalWriteDetach,
         }),
@@ -707,12 +708,12 @@ export async function createClaudeSession(
                 return false;
               }
               if (phase === 'text') {
-                // The command would be sent as a message, behind what Remi left in the box.
-                if (ptySession.input.unsentKind !== null) {
+                // The command would be sent as a message, behind what is in the box.
+                if (!ptySession.input.mayWrite('message')) {
                   guardRefusal = {
                     code: 'rejected',
                     reason:
-                      'An unsent message or image is in the terminal. Send or clear it first.',
+                      'There is unsent text or an image in the terminal. Send it, or clear it with Ctrl-C, first.',
                   };
                   return false;
                 }

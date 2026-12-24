@@ -114,6 +114,8 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     this.removers = [
       pty.onMessageEnter((text, alone) => this.messageEntered(text, alone)),
       pty.input.onBareEscape(() => this.escaped()),
+      // A Ctrl-C stops a turn as an Escape does, and reports as little.
+      pty.input.onInterrupt(() => this.escaped()),
       pty.onAgentState(({ state }) => {
         this.reported = true;
         if (state === 'working' || state === 'blocked') {
@@ -315,7 +317,7 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
     if (!this.options.started()) return 'starting';
     if (!this.takesPaste()) return 'unavailable';
     if (isPromptUp(decisions)) return 'prompt_up';
-    if (this.putBackCheck !== null || pty.input.state === 'draft') return 'tui_busy';
+    if (!pty.input.mayWrite('message')) return 'tui_busy';
     return this.options.blocked?.(phase) ?? null;
   }
 
@@ -441,13 +443,14 @@ export class ManagedPtyWrapperDriver implements HarnessInputDriver {
       return;
     }
     const check = {};
+    const { clears } = pty.input;
     this.setPutBackCheck(check);
     void putBack()
       .catch(() => true)
       .then((back) => {
         if (this.putBackCheck !== check) return;
         this.setPutBackCheck(null);
-        if (back) pty.input.markDraft();
+        if (back && pty.input.clears === clears) pty.input.markDraft();
       });
   }
 }

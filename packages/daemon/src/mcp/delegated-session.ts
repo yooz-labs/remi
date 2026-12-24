@@ -701,11 +701,11 @@ export class ClaudeInboxWriter implements InboxWriter {
   }
 
   /**
-   * Remi left a text or an image in the box, and this message's Enter would send it too. Like a
-   * prompt, that waits for a person at the terminal. A hand-back does not empty the box.
+   * There may be text in the box, of Remi or of a person, and this message's Enter would send it too.
+   * Like a prompt, that waits for a person at the terminal. A hand-back does not empty the box.
    */
   private holdsText(): boolean {
-    return (this.deps.pty()?.input.unsentKind ?? null) !== null;
+    return this.deps.pty()?.input.mayWrite('message') === false;
   }
 
   /** A positive observation that is current right now. */

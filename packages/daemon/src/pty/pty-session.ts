@@ -85,6 +85,9 @@ export interface PTYSessionConfig {
    * person's key reached the message box (`input`). Left out, a prompt counts as up.
    */
   readonly promptUp?: () => boolean;
+
+  /** Whether nothing runs in the program, so that a Ctrl-C clears its box. Left out, something may. */
+  readonly atRest?: () => boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -171,7 +174,7 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
-  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp'>>;
+  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp' | 'atRest'>>;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
 
@@ -185,6 +188,7 @@ export class PTYSession {
   readonly modes = new VtModeObserver();
   /** What a person typed into this terminal and has not sent. */
   readonly input: WrapperInputArbitrator;
+  private columns: number;
   /** The state the program reports about itself (OSC 7501). */
   readonly agentState = new AgentStateObserver({
     onQuery: () => this.answerAgentStateQuery(),
@@ -206,7 +210,12 @@ export class PTYSession {
   ) {
     this.id = generateId();
     this.createdAt = now();
-    this.input = new WrapperInputArbitrator(config.promptUp);
+    this.columns = (config.size ?? DEFAULT_SIZE).cols;
+    this.input = new WrapperInputArbitrator({
+      promptUp: config.promptUp,
+      atRest: config.atRest,
+      columns: () => this.columns,
+    });
     this.events = events;
     this.submitDelay =
       dependencies.submitDelay ?? (() => new Promise((resolve) => setTimeout(resolve, 50)));
@@ -470,6 +479,7 @@ export class PTYSession {
       // The caller's attachment/binding/prompt can change while queued (#1488).
       if (guard && !guard('text')) return;
       const wasEmpty = this.input.state === 'clean';
+      let tried = false;
       let entered = false;
       try {
         // Write the text first. A write that fails may have left a part of it.
@@ -483,12 +493,13 @@ export class PTYSession {
         // A prompt can also appear during the text-to-Enter delay (#1488).
         if (guard && !guard('enter')) return;
         // Send CR (Enter key) separately
+        tried = true;
         this.termWrite('\r');
         entered = true;
       } finally {
         if (target === 'message') {
           if (entered) this.noteMessageEnter(text, wasEmpty);
-          else this.input.noteUnsent(text, 'message');
+          else this.input.noteUnsent(text, 'message', tried);
         }
       }
     });
@@ -538,7 +549,7 @@ export class PTYSession {
         }
         if (enter === 'failed') {
           // The Enter may have arrived. Only a report of a later Enter would say so.
-          this.input.noteUnsent(text, 'message');
+          this.input.noteUnsent(text, 'message', true);
           return 'unknown';
         }
       }
@@ -727,6 +738,7 @@ export class PTYSession {
 
     const actual = { cols: size.cols, rows: size.rows };
     this.process.terminal.resize(actual.cols, actual.rows);
+    this.columns = actual.cols;
     this.observeRead((observer) => observer.resized(Object.freeze(actual)));
   }
 

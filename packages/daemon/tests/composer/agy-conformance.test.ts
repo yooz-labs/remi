@@ -93,8 +93,8 @@ describe('agy: a message only while it waits for one', () => {
       it.beforeEnter(() => it.print(on));
       expect(await it.send('hello')).toEqual(uncertain('partial_input'));
       await it.print(off);
-      await it.type('\x15');
-      expected += `${paste('hello')}\x15`;
+      await it.type('\x03');
+      expected += `${paste('hello')}\x03`;
       expect(await written(it)).toEqual([expected]);
     }
   });

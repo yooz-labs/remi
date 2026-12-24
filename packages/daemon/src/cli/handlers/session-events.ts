@@ -268,7 +268,7 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
                 (bindingStore.getIdentity(sessionId)?.harnessSessionId ?? null) ===
                   capturedBinding &&
                 (promptUp?.(sessionId) ?? null) === null;
-              if (valid && terminal.input.mayHoldText) {
+              if (valid && !terminal.input.mayWrite('exit')) {
                 log(
                   `[Stop] ${sessionName}'s message box may hold text that was not sent; not typing ${exitInput} into it, forcing close`,
                 );

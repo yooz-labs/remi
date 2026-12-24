@@ -72,7 +72,7 @@ test(
     expect(await submit(client, first)).toMatchObject(lost);
     expect(await references(client)).toBe(1);
 
-    await child.launched.type('\x15');
+    await child.launched.type('\x03');
     expect(await submit(client, second)).toMatchObject({ outcome: 'accepted' });
     expect(await insert(client, second.artifactId)).toMatchObject({
       outcome: 'refused',

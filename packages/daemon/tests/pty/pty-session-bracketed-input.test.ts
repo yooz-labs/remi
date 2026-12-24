@@ -78,6 +78,7 @@ async function open(
       args: ['-c', script],
       env: { FILE: file },
       promptUp: () => false,
+      atRest: () => true,
       ...options.config,
     },
     {
@@ -314,7 +315,7 @@ describe('submitBracketedInput', () => {
     expect(session.input.state).toBe('draft');
   });
 
-  test('after partial the input is a draft, and Ctrl-U makes it clean', async () => {
+  test('after partial the input is a draft, and Ctrl-C makes it clean', async () => {
     const session = await open();
     const result = await session.submitBracketedInput(
       'hello',
@@ -322,7 +323,7 @@ describe('submitBracketedInput', () => {
     );
     expect(result).toBe('partial');
     expect(session.input.state).toBe('draft');
-    await session.write('\x15', undefined, 'local');
+    await session.write('\x03', undefined, 'local');
     expect(session.input.state).toBe('clean');
   });
 
@@ -427,7 +428,8 @@ describe('submitBracketedInput', () => {
     await session.submitInput('three');
     // The person's draft went along, and no signal has said that it was taken.
     await session.submitInput('four');
-    await session.write('\x15', undefined, 'local');
+    // Four Enters have no report yet, so four presses may only stop turns.
+    for (let press = 0; press < 5; press++) await session.write('\x03', undefined, 'local');
     await session.submitInput('five');
     // Something was found to be in the box while the text was on its way.
     const pause = Reflect.get(session, 'submitDelay');
@@ -435,7 +437,8 @@ describe('submitBracketedInput', () => {
     await session.submitInput('six');
     Reflect.set(session, 'submitDelay', pause);
     // An earlier message is reported only after the text went in, so the box was not known then.
-    await session.write('\x15mine\r', undefined, 'local');
+    for (let press = 0; press < 3; press++) await session.write('\x03', undefined, 'local');
+    await session.write('mine\r', undefined, 'local');
     Reflect.set(session, 'submitDelay', async () => session.input.noteHarnessSubmit());
     await session.submitInput('seven');
     Reflect.set(session, 'submitDelay', pause);

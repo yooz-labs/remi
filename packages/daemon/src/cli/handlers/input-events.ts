@@ -321,7 +321,7 @@ const CHAT_NOT_ACCEPTED_MESSAGE =
   'This session does not take typed messages from the app yet; type in the terminal.';
 
 const UNSENT_TEXT_MESSAGE =
-  'An earlier message is still in the terminal and was not sent. Send or clear it there first.';
+  'An earlier message is still in the terminal and was not sent. Send it there, or clear it with Ctrl-C.';
 
 /** The `input_refused` trace record's reason, by source. */
 const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
@@ -519,7 +519,7 @@ const SCREEN_REFUSALS = {
     logLine: () => 'a structured answer for a card no held hook stands behind',
   },
   // ADR 0053: the option's digit alone can close the dialog, and the Enter after it then sends what
-  // Remi left in the message box under it.
+  // is in the message box under it.
   unsentText: {
     reason: 'unsent-text',
     removalReason: 'user_answer:unsent_text',
@@ -1325,7 +1325,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
       const screenOptions = observedPromptOptions?.(session.sessionId) ?? null;
       const refusal = screenRefusal(active, answer, ptyInput, screenOptions);
       if (refusal !== null) return refuseSubmit(refusal, ptyInput, screenOptions);
-      if (terminal.input.unsentKind !== null) {
+      if (!terminal.input.mayWrite('message')) {
         return refuseSubmit(SCREEN_REFUSALS.unsentText, ptyInput, screenOptions);
       }
 
@@ -1339,7 +1339,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
             ptyInput,
             (phase) => {
               // Again at the write: a Send that was queued before this answer can leave its text.
-              if (phase === 'text') leftText = terminal.input.unsentKind !== null;
+              if (phase === 'text') leftText = !terminal.input.mayWrite('message');
               return !leftText;
             },
             'dialog',
@@ -1550,7 +1550,7 @@ export function createInputHandlers(deps: InputHandlerDeps) {
         }
         // Text of an earlier message would be sent with this one, perhaps for another person. An
         // inserted image is not that: it waits for this message.
-        if (phase === 'text' && terminal.input.unsentKind === 'message') {
+        if (phase === 'text' && !terminal.input.mayWrite('appended')) {
           return refuse('INPUT_NOT_DELIVERED', UNSENT_TEXT_MESSAGE);
         }
         // From this synchronous boundary onward, a failed write may have typed text.

@@ -50,7 +50,9 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-const RECORDER = 'stty -echo; while IFS= read -r line; do printf "%s\\n" "$line" >> "$OUT"; done';
+// A Ctrl-C drops the line that was typed, as it clears a message box, and ends nothing.
+const RECORDER =
+  'trap "" INT; stty -echo; while IFS= read -r line; do printf "%s\\n" "$line" >> "$OUT"; done';
 
 interface ClaudeRig {
   pty: PTYSession;
@@ -76,6 +78,7 @@ async function claudeRig(
       env: { OUT: out },
       cwd: dir,
       promptUp: () => state.hookOpen || state.promptUp !== null,
+      atRest: () => true,
     },
     {},
     {
@@ -272,13 +275,13 @@ describe('Claude worker through the guarded PTY path', () => {
     expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(waits);
     // A key that went to a prompt does not empty it either.
     rig.state.hookOpen = true;
-    await rig.pty.write('\x15', undefined, 'local');
+    await rig.pty.write('\x03', undefined, 'local');
     rig.state.hookOpen = false;
     expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(waits);
     await sleep(100);
     expect(rig.lines()).toEqual([]);
     // The person clears it at the terminal, and the same request goes.
-    await rig.pty.write('\x15', undefined, 'local');
+    await rig.pty.write('\x03', undefined, 'local');
     expect(await rig.inbox.sendAgent('r', 'parent', 'after')).toEqual(accepted());
     await until(() => rig.lines().length === 1, 'the line after hand-back');
     expect(rig.lines()).toEqual(['after']);
@@ -294,6 +297,27 @@ describe('Claude worker through the guarded PTY path', () => {
     expect(await queued).toEqual({ outcome: 'refused', code: 'prompt_up' });
     await sleep(100);
     expect(rig.lines()).toEqual([]);
+  });
+
+  test("a person's own draft holds it too, before and after a hand-back", async () => {
+    const rig = await claudeRig();
+    rig.writer.noteStatus('idle');
+    await rig.pty.write('mine', undefined, 'local');
+    const waits = { outcome: 'refused', code: 'prompt_up' } as const;
+    expect(rig.writer.readiness()).toBe('prompt_up');
+    expect(await rig.inbox.sendAgent('a', 'parent', 'after')).toEqual(waits);
+    await rig.inbox.handBack();
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('b', 'parent', 'after')).toEqual(waits);
+    await sleep(100);
+    expect(rig.lines()).toEqual([]);
+    // Once the person has cleared it, the message is the only one in the box.
+    await rig.pty.write('\x03', undefined, 'local');
+    await rig.inbox.handBack();
+    rig.writer.noteStatus('idle');
+    expect(await rig.inbox.sendAgent('c', 'parent', 'after')).toEqual(accepted());
+    await until(() => rig.lines().length === 1, 'the line after the draft');
+    expect(rig.lines()).toEqual(['after']);
   });
 
   test('a status between the text and its Enter refuses the Enter and fences agent input', async () => {

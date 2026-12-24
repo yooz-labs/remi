@@ -79,10 +79,14 @@ describe('claude: its own cases', () => {
     expect(await it.send('more')).toEqual(uncertain('partial_input'));
     await it.print(report('working'));
     expect(await it.send('more')).toEqual(refused('tui_busy'));
-    await it.type('\x15');
+    // The first Ctrl-C only stops the turn, and the box is cleared by the next.
+    await it.type('\x03');
+    expect(await it.send('more')).toEqual(refused('tui_busy'));
+    await it.type('\x03');
+    await it.took('from the terminal');
     it.beforeEnter(() => it.prompt());
     expect(await it.send('more')).toEqual(uncertain('partial_input'));
-    expect(await written(it)).toEqual([`${paste('more')}\x15${paste('more')}`]);
+    expect(await written(it)).toEqual([`${paste('more')}\x03\x03${paste('more')}`]);
   });
 
   test('a turn that a subagent reports is not the main one', async () => {
@@ -213,12 +217,12 @@ describe('claude: its own cases', () => {
       await it.type('mine');
       await it.print(report('idle'));
       expect(await it.send('hello')).toEqual(refused('tui_busy'));
-      await it.type('\x15');
+      await it.type('\x03');
       await until(() => it.driver.readiness() === 'ready', 'an empty box', 500);
       await it.prompt();
       await it.print(report('working') + report('idle'));
       expect(await it.send('hello')).toEqual(refused('prompt_up'));
-      expect(await written(it)).toEqual(['\x1bmine\x15']);
+      expect(await written(it)).toEqual(['\x1bmine\x03']);
     });
   });
 
@@ -248,7 +252,7 @@ describe('claude: its own cases', () => {
       await Bun.sleep(1_200);
       expect(await it.send('hello')).toEqual(refused('tui_busy'));
       expect(it.pty.input.state).toBe('draft');
-      await it.type('\x15');
+      await it.type('\x03');
       expect(it.driver.readiness()).toBe('ready');
     });
 
@@ -298,9 +302,11 @@ describe('claude: its own cases', () => {
         expect(await it.send('next')).toEqual(refused('tui_busy'));
         await Bun.sleep(2_100);
         expect(await it.send('next')).toEqual(refused('tui_busy'));
-        await it.type('\x15');
-        expect(it.driver.readiness()).toBe('ready');
-        expect(await written(it)).toEqual([`${paste(text)}\r\x1b\x15`]);
+        // Neither the turn nor the message that was never reported may be what they stop.
+        for (let press = 0; press < 3; press++) await it.type('\x03');
+        // Each of them may have stopped a turn, as an Escape does.
+        await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 3_000);
+        expect(await written(it)).toEqual([`${paste(text)}\r\x1b\x03\x03\x03`]);
       }, 10_000);
     }
 
@@ -318,8 +324,8 @@ describe('claude: its own cases', () => {
       await until(() => it.driver.turn?.() === 'interrupted', 'two seconds of silence', 3_000);
       expect(await it.send('next')).toEqual(refused('tui_busy'));
       expect(await written(it)).toEqual(['mine/model\r\x1b']);
-      await it.type('\x15');
-      expect(it.driver.readiness()).toBe('ready');
+      for (let press = 0; press < 3; press++) await it.type('\x03');
+      await until(() => it.driver.readiness() === 'ready', 'two seconds of silence', 3_000);
     });
 
     test('a command typed while a message may be back in the box is a message', async () => {
