@@ -1032,7 +1032,8 @@ export function useConnectionManager(
         // Track session ID + attach state from hello_ack
         if (message.type === 'hello_ack') {
           const binding = harnessBindingOf(message);
-          mc.composerRoutes.hello(message, binding);
+          mc.composerRoutes.hello(message, binding, (id) => id === mc.composer?.pendingSession ||
+            id === (mc.mode === 'relay' ? mc.relayResumeSessionId : mc.sessionId));
           if (mc.mode === 'relay') {
             applyRelayHelloAck(mc, message);
           } else {

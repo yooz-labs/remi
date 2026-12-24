@@ -50,15 +50,25 @@ function supportOf(value: unknown): ComposerSupport | null {
 
 const MAX_ROUTES = 64;
 
-/** The acks of one socket. A list row can change a binding here, and never a path or `composer`. */
+interface RouteEntry {
+  readonly ack: HubSupportAck;
+  readonly route: ComposerRoute;
+  /** The session ended, or this connection left it. The next hello of it changes that. */
+  readonly left?: boolean;
+}
+
+/**
+ * The acks of one socket. A list row can change a binding here, and never a path or `composer`.
+ *
+ * It holds `MAX_ROUTES` sessions, the longest unopened first. A relay channel can outlive many more,
+ * and nothing says that each of them ended. A full table forgets, and never refuses a hello: the
+ * session of that hello would wait for it until the socket closes.
+ */
 export class ComposerRoutes {
   private readonly mode: 'direct' | 'relay';
   /** Relay only: the hub's own ack on the channel. */
   private hub: HubSupportAck | null = null;
-  private readonly entries = new Map<
-    string,
-    { readonly ack: HubSupportAck; readonly route: ComposerRoute }
-  >();
+  private readonly entries = new Map<string, RouteEntry>();
 
   constructor(mode: 'direct' | 'relay') {
     this.mode = mode;
@@ -76,7 +86,12 @@ export class ComposerRoutes {
     return this.get(sessionId)?.path ?? 'wait';
   }
 
-  hello(message: HelloAckMessage, binding: ComposerBinding): void {
+  /** `isOpen` names the sessions that keep their entry, and so their path, also in a full table. */
+  hello(
+    message: HelloAckMessage,
+    binding: ComposerBinding,
+    isOpen: (sessionId: string) => boolean = () => false,
+  ): void {
     const ack: HubSupportAck = {
       protocolVersion: message.protocolVersion,
       capabilities: message.capabilities,
@@ -88,11 +103,12 @@ export class ComposerRoutes {
     if (!sessionId) {
       if (this.mode === 'direct') return;
       this.hub = ack;
-      for (const [id, { ack: own, route }] of this.entries) this.put(own, this.decided(own, route), id);
+      for (const [id, entry] of this.entries)
+        this.entries.set(id, { ...entry, route: this.decided(entry.ack, entry.route) });
       return;
     }
     const previous = this.get(sessionId);
-    if (!previous && this.entries.size >= MAX_ROUTES) return;
+    if (!previous) this.makeRoom(isOpen);
     const route: ComposerRoute = {
       sessionId,
       path: previous?.path ?? 'wait',
@@ -100,16 +116,28 @@ export class ComposerRoutes {
       attachState: message.attachState ?? null,
       binding,
     };
-    this.put(ack, this.decided(ack, route), sessionId);
+    this.entries.delete(sessionId); // To the end: opened last.
+    this.entries.set(sessionId, { ack, route: this.decided(ack, route) });
+  }
+
+  private makeRoom(isOpen: (sessionId: string) => boolean): void {
+    if (this.entries.size < MAX_ROUTES) return;
+    const closed = [...this.entries].filter(([id]) => !isOpen(id));
+    const left = closed.filter(([, entry]) => entry.left);
+    for (const [id] of left.length > 0 ? left : closed.slice(0, 1)) this.entries.delete(id);
   }
 
   bind(sessionId: string, binding: ComposerBinding): void {
-    this.change(sessionId, { binding });
+    const entry = this.entries.get(sessionId);
+    if (entry) this.entries.set(sessionId, { ...entry, route: { ...entry.route, binding } });
   }
 
-  /** The session ended, or this connection left it. Its path stays. */
+  /** The session ended, or this connection left it. Its path stays until a full table forgets it. */
   detach(sessionId: string): void {
-    this.change(sessionId, { composer: null, attachState: null });
+    const entry = this.entries.get(sessionId);
+    if (!entry) return;
+    const route = { ...entry.route, composer: null, attachState: null };
+    this.entries.set(sessionId, { ack: entry.ack, route, left: true });
   }
 
   /** The socket closed. */
@@ -125,12 +153,5 @@ export class ComposerRoutes {
   private decided(ack: HubSupportAck, route: ComposerRoute): ComposerRoute {
     if (route.path !== 'wait' || (this.mode === 'relay' && !this.hub)) return route;
     return { ...route, path: composerPath(this.mode, this.hub, ack) };
-  }
-  private change(sessionId: string, more: Partial<ComposerRoute>): void {
-    const entry = this.entries.get(sessionId);
-    if (entry) this.put(entry.ack, { ...entry.route, ...more }, sessionId);
-  }
-  private put(ack: HubSupportAck, route: ComposerRoute, sessionId: string): void {
-    this.entries.set(sessionId, { ack, route });
   }
 }

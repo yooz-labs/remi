@@ -515,6 +515,65 @@ describe('the path rule', () => {
     routes.hello(ack(V097_CAPABILITIES), binding);
     expect(routes.get('one')?.path).toBe('legacy');
   });
+
+  describe('a full table takes the next hello', () => {
+    const binding = { harness: 'claude', harnessSessionId: null };
+    const ack = (sessionId: string | null, capabilities: readonly string[] = COMPOSER_CAPABILITIES) =>
+      ({
+        protocolVersion: 1,
+        capabilities,
+        sessionId,
+        attachState: 'attached',
+      }) as unknown as HelloAckMessage;
+    const full = () => {
+      const routes = new ComposerRoutes('relay');
+      routes.hello(ack(null), binding);
+      for (let n = 1; n <= 64; n++) routes.hello(ack(`s${n}`), binding);
+      expect(routes.all).toHaveLength(64);
+      return routes;
+    };
+
+    test('and forgets the session that was opened longest ago', () => {
+      const routes = full();
+      routes.hello(ack('s1'), binding); // Opened again, so `s2` is now the oldest.
+      routes.hello(ack('new'), binding);
+      expect(routes.get('new')).toMatchObject({ path: 'unified', attachState: 'attached' });
+      expect(routes.all).toHaveLength(64);
+      expect([routes.path('s1'), routes.path('s2'), routes.path('s3')]).toEqual([
+        'unified',
+        'wait',
+        'unified',
+      ]);
+    });
+
+    test('and forgets the sessions that ended or were left before any other', () => {
+      const routes = full();
+      routes.detach('s5');
+      routes.detach('s60');
+      routes.bind('s60', binding);
+      expect(routes.path('s60')).toBe('unified');
+      routes.hello(ack('new'), binding);
+      expect(routes.path('new')).toBe('unified');
+      expect(routes.all).toHaveLength(63);
+      expect([routes.path('s1'), routes.path('s5'), routes.path('s60')]).toEqual([
+        'unified',
+        'wait',
+        'wait',
+      ]);
+    });
+
+    test('and never forgets an open one, whose path stays as decided', () => {
+      const routes = full();
+      routes.detach('s2');
+      const open = (id: string) => id === 's1' || id === 's2';
+      for (let n = 65; n <= 200; n++) routes.hello(ack(`s${n}`), binding, open);
+      expect(routes.all).toHaveLength(64);
+      expect(routes.path('s200')).toBe('unified');
+      expect(routes.path('s2')).toBe('unified');
+      routes.hello(ack('s1', V097_CAPABILITIES), binding, open);
+      expect(routes.path('s1')).toBe('unified');
+    });
+  });
 });
 
 describe('a v0.9.7 daemon gets the frames of v0.9.7', () => {
