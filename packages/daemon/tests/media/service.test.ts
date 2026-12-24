@@ -260,6 +260,14 @@ describe('announcing', () => {
       });
       await client.until(() => client.received.some(({ type }) => type === 'error'), 'the refusal');
       await client.send(createDetachSession(child.sessionId));
+      const session = child.launched.registry.getSession(child.sessionId);
+      await client.until(
+        () =>
+          child.adapter
+            .directConnections()
+            .every(({ id }) => !session?.attachedConnections.has(id)),
+        'the detach',
+      );
       const more = new History();
       more.step([big()]);
       appendFileSync(fileOf(child), more.text);
