@@ -2,6 +2,11 @@
 import { admitImage } from './image-admission';
 
 export const MAX_RESULT_BYTES = 4096;
+/**
+ * How long one worker may run (#1993). It ends a worker that hangs; the byte and pixel limits bound
+ * the work. A client waits 15 seconds for the result, so this stays below that.
+ */
+export const MAX_DECODE_MS = 12_000;
 export interface DecodedPixels {
   width: number;
   height: number;
@@ -51,8 +56,8 @@ export class DecoderProcess {
   ): Promise<DecodedPixels> {
     if (this.busy) throw new DecoderProcessError('busy');
     if (options.signal?.aborted) throw new DecoderProcessError('cancelled');
-    const milliseconds = options.milliseconds ?? 5000;
-    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > 5000)
+    const milliseconds = options.milliseconds ?? MAX_DECODE_MS;
+    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > MAX_DECODE_MS)
       throw new DecoderProcessError('expired');
     let admitted: ReturnType<typeof admitImage>;
     try {
@@ -175,8 +180,8 @@ export class DecoderProcess {
   ): Promise<void> {
     if (this.busy) throw new DecoderProcessError('busy');
     if (options.signal.aborted) throw new DecoderProcessError('cancelled');
-    const milliseconds = options.milliseconds ?? 5000;
-    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > 5000)
+    const milliseconds = options.milliseconds ?? MAX_DECODE_MS;
+    if (!Number.isFinite(milliseconds) || milliseconds < 1 || milliseconds > MAX_DECODE_MS)
       throw new DecoderProcessError('expired');
     let admitted: ReturnType<typeof admitImage>;
     try {

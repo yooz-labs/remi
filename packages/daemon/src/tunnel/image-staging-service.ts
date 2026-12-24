@@ -27,6 +27,7 @@ import {
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
 } from '../auth/relay-chat-authority';
+import { logError } from '../cli/logger';
 import type { SessionRuntime, TerminalHandle } from '../harness/types';
 import type { SecurePushStore } from '../notifications/secure-push-store';
 import type { Connection } from '../server/connection';
@@ -39,6 +40,7 @@ import {
   type ImageInsertionLease,
   type ImageReservation,
 } from './image-insertion-lease';
+import { DecoderProcessError, MAX_DECODE_MS } from './image-process';
 import { type ImageDecoder, createImageDecoder } from './image-worker-command';
 import type { JournalLease } from './journal-schema';
 import {
@@ -139,6 +141,19 @@ const boundedPositiveInt = (
 };
 const fault = (code: ImageStagingRefusalCode): never => {
   throw new StagingFault(code);
+};
+/**
+ * What a client hears when the check of its image ended without a result (#1993). Only `refused` is
+ * about the image. After the others the same image may be sent again, and both codes say so.
+ */
+const decoderRefusals: Record<DecoderProcessError['code'], ImageStagingRefusalCode> = {
+  refused: 'decode_failed',
+  expired: 'expired',
+  busy: 'expired',
+  failed: 'integrity',
+  protocol: 'integrity',
+  // Only the end of the transfer itself cancels its check.
+  cancelled: 'unavailable',
 };
 const sameBinding = (
   a: ImageStagingBinding,
@@ -787,11 +802,8 @@ export class ImageStagingService {
         (code === 'binding_changed' || !['staged', 'cancelled'].includes(record.state)) &&
         !['busy', 'conflict'].includes(code)
       ) {
-        try {
-          await this.retire(record, code === 'expired' ? 'expired' : 'cleanup_failed');
-        } catch {
+        if (!(await this.retireSoon(record, code === 'expired' ? 'expired' : 'cleanup_failed')))
           if (code !== 'unavailable') code = 'cleanup_failed';
-        }
       }
       const response: ImageStagingResponse = {
         ...envelope(request),
@@ -835,6 +847,7 @@ export class ImageStagingService {
     request: ImageUploadComplete,
     deliver: Delivery,
   ): Promise<void> {
+    const started = performance.now();
     this.act(record, () => {
       record.writer.close();
       record.writerClosed = true;
@@ -860,14 +873,23 @@ export class ImageStagingService {
     }
     // Admission bounds the waiting work. One owned decoder runs at a time;
     // every queued operation rechecks authority and the original deadline.
+    // The wait for the others counts too: the client's own wait began with its request.
     const decoded = this.decodeTail.then(async () => {
       const pending = this.act(record, () =>
-        this.decoder.decode(bytes, record.begin.mediaType, { signal: record.abort.signal }),
+        this.decoder.decode(bytes, record.begin.mediaType, {
+          signal: record.abort.signal,
+          milliseconds: started + MAX_DECODE_MS - performance.now(),
+        }),
       );
       try {
         await pending;
-      } catch {
-        return fault(this.expired(record) ? 'expired' : 'decode_failed');
+      } catch (error) {
+        const kind = error instanceof DecoderProcessError ? error.code : 'failed';
+        if (kind !== 'cancelled')
+          logError(
+            `Image check ended: ${kind} after ${Math.round(performance.now() - started)} ms`,
+          );
+        return fault(this.expired(record) ? 'expired' : decoderRefusals[kind]);
       }
     });
     this.decodeTail = decoded.then(
@@ -889,6 +911,28 @@ export class ImageStagingService {
       // Keep the read view/intent flock for the artifact lifetime: another live daemon's boot cannot settle it.
       deliver(this.result(record, request));
     });
+  }
+
+  /**
+   * A worker that could not be started holds the copied lock of the upload until the system has ended
+   * it, a moment after `decode` failed. So a cleanup that failed is tried again before anybody hears
+   * of it. What still fails stays charged, and `maintain` goes on with it.
+   */
+  private async retireSoon(
+    record: Transfer,
+    state: 'expired' | 'cleanup_failed',
+  ): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.retire(record, state);
+        return true;
+      } catch {
+        if (attempt === 10) return false;
+        await Bun.sleep(50);
+        // `maintain` or `close` may have settled it meanwhile.
+        if (!this.debt.has(record)) return true;
+      }
+    }
   }
 
   private async retire(
