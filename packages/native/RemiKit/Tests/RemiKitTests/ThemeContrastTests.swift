@@ -14,9 +14,10 @@ enum Contrast {
     }
 
     /// The colors as they are drawn: each layer over the ones before it, the first one opaque.
-    @MainActor static func drawn(_ layers: [Color], _ scheme: ColorScheme) -> (Double, Double, Double) {
+    @MainActor static func drawn(_ layers: [Color], _ scheme: ColorScheme, _ contrast: ColorSchemeContrast = .standard) -> (Double, Double, Double) {
         var environment = EnvironmentValues()
         environment.colorScheme = scheme
+        environment._colorSchemeContrast = contrast
         return layers.reduce((0, 0, 0)) { below, layer in
             let color = layer.resolve(in: environment)
             let alpha = Double(color.opacity)
@@ -26,8 +27,8 @@ enum Contrast {
         }
     }
 
-    @MainActor static func ratio(_ mark: Color, on layers: [Color], _ scheme: ColorScheme) -> Double {
-        let back = drawn(layers, scheme), front = drawn(layers + [mark], scheme)
+    @MainActor static func ratio(_ mark: Color, on layers: [Color], _ scheme: ColorScheme, _ contrast: ColorSchemeContrast = .standard) -> Double {
+        let back = drawn(layers, scheme, contrast), front = drawn(layers + [mark], scheme, contrast)
         let values = [luminance(back.0, back.1, back.2), luminance(front.0, front.1, front.2)].sorted()
         return (values[1] + 0.05) / (values[0] + 0.05)
     }
@@ -62,7 +63,14 @@ enum Contrast {
         Pair(name: "selected Board filter and its count", color: .primary, layers: [Token.attention.opacity(0.35)], need: .text),
         Pair(name: "Board filter for what needs you", color: .primary, layers: [Token.attention.opacity(0.18)], need: .text),
         Pair(name: "label of a prominent button", color: .white, layers: [Token.accentFill], need: .text),
+        // Not on `surface` over the Mac's dark gray: there no fill has 3 to 1 around it and 4.5 to 1
+        // under white, so a panel with such a button is on the page color.
         Pair(name: "prominent button on the page", color: Token.accentFill, need: .mark),
+        Pair(name: "prominent button on the notification banner", color: Token.accentFill, layers: [Token.accentText.opacity(0.08)], need: .mark),
+        // A choice of a form.
+        Pair(name: "chosen answer", color: .primary, layers: [Token.surface, Token.accentWash], need: .text),
+        Pair(name: "check mark of a chosen answer", color: Token.accentText, layers: [Token.surface, Token.accentWash], need: .mark),
+        Pair(name: "edge of a chosen answer", color: Token.accentText, layers: [Token.surface], need: .mark),
         // The green without a fill.
         Pair(name: "accent text", color: Token.accentText, need: .text),
         Pair(name: "accent text on a surface", color: Token.accentText, layers: [Token.surface], need: .text),
@@ -77,11 +85,31 @@ enum Contrast {
         Pair(name: "failure", color: Token.failure, need: .text),
     ]
 
-    @Test(arguments: pairs, [ColorScheme.light, .dark]) func everyPairCanBeRead(_ pair: Pair, _ scheme: ColorScheme) {
-        // The page is black on the phone in dark, and a dark gray on the Mac.
-        for page in scheme == .dark ? [Color.black, Color(red: 30 / 255, green: 30 / 255, blue: 30 / 255)] : [.white] {
-            let ratio = Contrast.ratio(pair.color, on: [page] + pair.layers, scheme)
-            #expect(ratio >= pair.need.rawValue, "\(pair.name) in \(scheme) is \(ratio) to 1")
+    nonisolated struct Appearance: Sendable, CustomTestStringConvertible {
+        let scheme: ColorScheme
+        let contrast: ColorSchemeContrast
+        var testDescription: String { "\(scheme), \(contrast) contrast" }
+        /// The page is black on the phone in dark, and a dark gray on the Mac.
+        var pages: [Color] { scheme == .dark ? [.black, Color(red: 30 / 255, green: 30 / 255, blue: 30 / 255)] : [.white] }
+    }
+
+    nonisolated static let appearances = [ColorScheme.light, .dark].flatMap { scheme in
+        [ColorSchemeContrast.standard, .increased].map { Appearance(scheme: scheme, contrast: $0) }
+    }
+
+    @Test(arguments: pairs, appearances) func everyPairCanBeRead(_ pair: Pair, _ appearance: Appearance) {
+        for page in appearance.pages {
+            let ratio = Contrast.ratio(pair.color, on: [page] + pair.layers, appearance.scheme, appearance.contrast)
+            #expect(ratio >= pair.need.rawValue, "\(pair.name) in \(appearance) is \(ratio) to 1")
+        }
+    }
+
+    /// At standard contrast lime is faint on a light page, by the owner's choice; see `attentionOutline`.
+    @Test(arguments: [ColorScheme.light, .dark]) func increaseContrastGivesRealLines(_ scheme: ColorScheme) {
+        for page in Appearance(scheme: scheme, contrast: .increased).pages {
+            #expect(Contrast.ratio(Token.attentionOutline(.increased), on: [page], scheme, .increased) >= 3)
+            #expect(Contrast.ratio(Token.attentionOutline(.increased), on: [page, Token.attentionWash], scheme, .increased) >= 3)
+            #expect(Contrast.ratio(Token.answerEdge(.increased), on: [page, Token.surface], scheme, .increased) >= 3)
         }
     }
 
@@ -148,13 +176,12 @@ struct AttentionInkTests {
     /// How often a file may use the ink, and what is filled there.
     static let solidFills: [String: (count: Int, fill: String)] = [
         ui + "QuestionCard.swift": (3, "the one-time yes with its detail, and Submit when the form is complete"),
-        ui + "Rows.swift": (2, "the question counts of a session and of a machine"),
-        ui + "StatusBadge.swift": (1, "the Needs you badge"),
+        ui + "Rows.swift": (1, "the question count of a machine"),
+        ui + "StatusBadge.swift": (2, "the Needs you badge, and the question count that the lists share"),
         ui + "BoardTile.swift": (1, "the button that says how many questions wait"),
         ui + "Composer.swift": (1, "Send, on glass with the attention tint"),
         ui + "RemiImageAttachmentControl.swift": (1, "Add to draft"),
         ui + "Components/RelayNotificationPanel.swift": (1, "the circle of the header"),
-        "Mac/MacLiveRootView.swift": (2, "the question counts of a project and of a session"),
         "Mac/MacLiveNeedsYouMenu.swift": (3, "a machine's state when it is not connected, the header's circle and its count"),
         "iPhone/PhoneDrawerView.swift": (1, "the question count of a row"),
         "iPhone/PhoneMachineStrip.swift": (1, "the question count of a machine"),
@@ -182,7 +209,10 @@ struct AttentionInkTests {
             let lines = source.components(separatedBy: "\n")
             for (index, line) in lines.enumerated() where line.contains("Prominent)") && line.contains("buttonStyle(") {
                 found += 1
-                #expect(lines[index + 1].contains(".tint(RemiTheme.Color."), "\(path):\(index + 1) needs .tint(RemiTheme.Color.accentFill)")
+                #expect(lines[index + 1].contains(".tint(RemiTheme.Color.accentFill)")
+                    // Add to draft: lime, with the ink on the line after it.
+                    || (lines[index + 1].contains(".tint(RemiTheme.Color.attention)") && lines[index + 2].contains("attentionInk")),
+                    "\(path):\(index + 1) needs .tint(RemiTheme.Color.accentFill)")
             }
         }
         #expect(found > 20)

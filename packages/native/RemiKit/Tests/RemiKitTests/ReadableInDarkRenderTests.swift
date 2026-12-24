@@ -12,8 +12,10 @@ import Testing
 struct ReadableInDarkRenderTests {
     enum Look: String, CaseIterable, Sendable {
         case light, dark, largeLight = "large-light", largeDark = "large-dark"
-        var scheme: ColorScheme { self == .light || self == .largeLight ? .light : .dark }
-        var typeSize: DynamicTypeSize { self == .light || self == .dark ? .large : .accessibility5 }
+        case contrastLight = "contrast-light", contrastDark = "contrast-dark"
+        var scheme: ColorScheme { [.light, .largeLight, .contrastLight].contains(self) ? .light : .dark }
+        var typeSize: DynamicTypeSize { [.largeLight, .largeDark].contains(self) ? .accessibility5 : .large }
+        var contrast: ColorSchemeContrast { [.contrastLight, .contrastDark].contains(self) ? .increased : .standard }
     }
 
     struct Card: Sendable, CustomTestStringConvertible {
@@ -39,13 +41,26 @@ struct ReadableInDarkRenderTests {
         RenderedView(view.padding(16).frame(maxHeight: .infinity, alignment: .top).dynamicTypeSize(look.typeSize)
                          // As in the window that a person works in, where buttons have their tint.
                          .environment(\.controlActiveState, .key),
-                     size: size, scheme: look.scheme)
+                     size: size, scheme: look.scheme, contrast: look.contrast)
     }
 
     private func write(_ bitmap: NSBitmapImageRep, _ name: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["REMI_DARK_RENDER_DIR"] else { return }
         try #require(bitmap.representation(using: .png, properties: [:]))
             .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
+    }
+
+    /// Where the main label of an answer is, without its second text: that one can be read while the
+    /// label cannot. The tag is at the end of the row, or under the label at the largest sizes.
+    private func labelArea(of option: RemiQuestionOption, in button: CGRect, _ look: Look) -> CGRect {
+        let hasTag = option.role == .allow || option.grantsForSession
+        var area = button
+        if option.detail != nil || (hasTag && look.typeSize.isAccessibilitySize) {
+            area = CGRect(x: area.minX, y: area.midY, width: area.width, height: area.height / 2)
+        }
+        if hasTag, !look.typeSize.isAccessibilitySize { area.size.width -= 100 }
+        // Clear of the edge, which is dark or light itself and comes further in at the round corners.
+        return area.insetBy(dx: 10, dy: 4)
     }
 
     @Test(arguments: cards, Look.allCases) func everyAnswerCanBeRead(_ card: Card, _ look: Look) async throws {
@@ -59,9 +74,10 @@ struct ReadableInDarkRenderTests {
         try write(bitmap, "question-\(card.name)-\(look.rawValue)")
         let buttons = view.elements.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.isEnabled && $0.text != "Cancel" }
         #expect(buttons.count == card.model.options.count)
-        for button in buttons {
-            let ratio = try view.contrast(bitmap, in: button.frame)
-            #expect(ratio >= 4.5, "\(button.text) is \(ratio) to 1 in \(look.rawValue)")
+        for option in card.model.options {
+            let button = try #require(buttons.first { $0.text.hasPrefix(option.label) })
+            let ratio = try view.contrast(bitmap, in: labelArea(of: option, in: button.frame, look), inset: 0)
+            #expect(ratio >= 4.5, "\(option.label) is \(ratio) to 1 in \(look.rawValue)")
         }
         // The answer is the option's own, whatever its color.
         for option in card.model.options { try #require(buttons.first { $0.text.hasPrefix(option.label) }).press() }
@@ -75,20 +91,64 @@ struct ReadableInDarkRenderTests {
                         look, size: CGSize(width: 390, height: look.typeSize.isAccessibilitySize ? 720 : 460))
         defer { view.close() }
         try await view.settle()
-        let choice = try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue },
-                                  "\(view.elements.map { ($0.role, $0.text) })")
+        func choice() throws -> RenderedView.Element {
+            try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue },
+                         "\(view.elements.map { ($0.role, $0.text) })")
+        }
+        let option = RemiPreviewData.askUserQuestion.steps[0].options[0]
+        let atRest = labelArea(of: option, in: try choice().frame, look)
         #expect(view.element("Submit")?.isEnabled == false)
-        #expect(try view.contrast(try view.bitmap(), in: choice.frame) >= 4.5)
-        choice.press()
+        #expect(try view.contrast(try view.bitmap(), in: atRest, inset: 0) >= 4.5)
+        try choice().press()
         try await view.settle()
         let bitmap = try view.bitmap()
-        #expect(try view.contrast(bitmap, in: choice.frame) >= 4.5)
+        let chosen = labelArea(of: option, in: try choice().frame, look)
+        #expect(chosen == atRest, "Choosing moves the words")
+        #expect(try view.contrast(bitmap, in: chosen, inset: 0) >= 4.5)
         try write(bitmap, "question-form-complete-\(look.rawValue)")
         let submit = try #require(view.element("Submit"))
         #expect(submit.isEnabled)
         #expect(try view.contrast(bitmap, in: submit.frame) >= 4.5)
         submit.press()
         #expect(answers.forms.map { $0.map(\.optionIDs) } == [[["cards"]]])
+    }
+
+    private struct Choice<Style: ToggleStyle>: View {
+        let style: Style
+        @State private var isOn = false
+
+        var body: some View {
+            Toggle(isOn: $isOn) { VStack { Text("Question cards"); Text("Optimize the loop") } }.toggleStyle(style)
+        }
+    }
+
+    /// The choice is drawn here, and for an assistive app it is the system's own toggle.
+    @Test func aChoiceIsTheSystemsToggleForVoiceOver() async throws {
+        func heard(_ view: RenderedView) async throws -> [String] {
+            func toggle() throws -> RenderedView.Element {
+                try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue })
+            }
+            try await view.settle()
+            let before = try toggle()
+            before.press()
+            try await view.settle()
+            return [before.role, before.text, before.value, try toggle().value]
+        }
+        let own = draw(Choice(style: QuestionChoiceStyle()), .light, size: CGSize(width: 300, height: 100))
+        let system = draw(Choice(style: .button), .light, size: CGSize(width: 300, height: 100))
+        defer { own.close(); system.close() }
+        let expected = try await heard(system)
+        #expect(expected[2] != expected[3])
+        #expect(try await heard(own) == expected)
+    }
+
+    @Test(arguments: Look.allCases) func theQuestionCountCanBeRead(_ look: Look) async throws {
+        let view = draw(RemiQuestionCountBadge(count: 3), look, size: CGSize(width: 90, height: 60))
+        defer { view.close() }
+        try await view.settle()
+        // Without its fill the ink would be on the page, which is black in dark.
+        let count = try #require(view.elements.first { $0.text == "3" })
+        #expect(try view.contrast(try view.bitmap(), in: count.frame, inset: 0) >= 4.5)
     }
 
     private struct Tiles: View {
@@ -131,7 +191,7 @@ struct ReadableInDarkRenderTests {
     }
 
     /// The tile's own tint is behind the card there.
-    @Test(arguments: [Look.light, .dark]) func answersOnABoardTileCanBeRead(_ look: Look) async throws {
+    @Test(arguments: [Look.light, .dark, .contrastLight, .contrastDark]) func answersOnABoardTileCanBeRead(_ look: Look) async throws {
         let view = draw(AskingTile(), look, size: CGSize(width: 420, height: 640))
         defer { view.close() }
         try await view.settle()
@@ -139,7 +199,7 @@ struct ReadableInDarkRenderTests {
         try write(bitmap, "board-question-\(look.rawValue)")
         for option in RemiPreviewData.standingGrantQuestion.options {
             let button = try #require(view.elements.first { $0.role == NSAccessibility.Role.button.rawValue && $0.text.hasPrefix(option.label) })
-            let ratio = try view.contrast(bitmap, in: button.frame)
+            let ratio = try view.contrast(bitmap, in: labelArea(of: option, in: button.frame, look), inset: 0)
             #expect(ratio >= 4.5, "\(option.label) is \(ratio) to 1 in \(look.rawValue)")
         }
     }

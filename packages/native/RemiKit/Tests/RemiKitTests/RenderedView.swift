@@ -11,6 +11,8 @@ import Testing
         let role: String
         /// The label of a control, or the text of a line.
         let text: String
+        /// What a toggle says of its state.
+        let value: String
         let frame: CGRect
         let isEnabled: Bool
         fileprivate let node: NSObject
@@ -22,19 +24,26 @@ import Testing
     private let host: NSView
     private let window: NSWindow
 
-    init(_ view: some View, size: CGSize, scheme: ColorScheme = .light) {
+    init(_ view: some View, size: CGSize, scheme: ColorScheme = .light, contrast: ColorSchemeContrast = .standard) {
         self.size = size
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         // SwiftUI builds its elements only once somebody asks for them.
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true, with: "AXEnhancedUserInterface")
         host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
-            .background(scheme == .dark ? Color.black : Color.white).environment(\.colorScheme, scheme))
+            .background(scheme == .dark ? Color.black : Color.white).environment(\.colorScheme, scheme)
+            .environment(\._colorSchemeContrast, contrast))
         host.frame = CGRect(origin: .zero, size: size)
         window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.setFrameOrigin(CGPoint(x: -12000, y: -12000))
-        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        let name: NSAppearance.Name = switch (scheme == .dark, contrast == .increased) {
+        case (false, false): .aqua
+        case (true, false): .darkAqua
+        case (false, true): .accessibilityHighContrastAqua
+        case (true, true): .accessibilityHighContrastDarkAqua
+        }
+        window.appearance = NSAppearance(named: name)
         window.contentView = host
     }
 
@@ -59,6 +68,7 @@ import Testing
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
                 text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
+                value: Self.value(node, "accessibilityValue").map { "\($0)" } ?? "",
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true, node: node)
             let children = Self.value(node, "accessibilityChildren") as? [Any] ?? []
