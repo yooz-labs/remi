@@ -86,6 +86,7 @@ describe('chat acceptance through the hook bridge (#1818)', () => {
         command: '/bin/sh',
         args: ['-c', 'stty raw -echo; printf __ready__; exec /bin/cat'],
         cwd: home,
+        promptUp: () => promptUp !== null,
       },
       {
         onData: (data) => {

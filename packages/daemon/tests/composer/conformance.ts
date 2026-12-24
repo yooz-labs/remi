@@ -193,7 +193,7 @@ export function conformance(name: HarnessName): void {
           expect(commits.slice(1)).not.toContain(true);
           expect(commits.length).toBeGreaterThan(1);
           expect(await it.send('next')).toEqual(refused('tui_busy'));
-          await it.type('\x15');
+          await it.type('\x03');
         } else {
           expect(sent).toEqual(refused('unavailable'));
           expect(before).toEqual([]);
@@ -203,7 +203,7 @@ export function conformance(name: HarnessName): void {
         // The device's present grant decides about a new admission, and never revives the old one.
         expect(await it.send('old', grant.admission)).toEqual(refused('unavailable'));
         const fresh = await it.send('new', grant.admitAgain());
-        const cleared = managed ? `${paste('hello')}\x15` : '';
+        const cleared = managed ? `${paste('hello')}\x03` : '';
         if (again) {
           expect(fresh).toMatchObject({ outcome: 'accepted' });
           expect(await written(it)).toEqual([
@@ -231,11 +231,11 @@ export function conformance(name: HarnessName): void {
       // Any outcome settles an id, a refusal as well.
       await it.send('hello', open(), { id, refuseKnownId: true });
       const before = await written(it);
-      if (managed) await it.type('\x15');
+      if (managed) await it.type('\x03');
       expect(await it.send('hello', open(), { id, refuseKnownId: true })).toEqual(
         refused('conflict'),
       );
-      expect(await written(it)).toEqual(managed ? [`${before[0]}\x15`] : before);
+      expect(await written(it)).toEqual(managed ? [`${before[0]}\x03`] : before);
       // The option is the caller's: `chat_submit_request` has its own sequence rule.
       expect(await it.send('hello', open(), { id })).not.toEqual(refused('conflict'));
     });

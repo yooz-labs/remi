@@ -933,6 +933,14 @@ export function setupHookBridge(
     dismissTurnFailedNotice();
     handlers.onPreToolUse?.(input);
   });
+  /** The call of a prompt ran, and no phone had answered it: a key at the terminal did. */
+  const noteChosen = (): void => {
+    try {
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteChosen();
+    } catch (err) {
+      logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
+    }
+  };
   hookServer.on('PostToolUse', (input) => {
     binder.onHookEvent(input);
     if (!binder.admits(input)) return;
@@ -992,12 +1000,13 @@ export function setupHookBridge(
     // prompt: Claude runs the tool and never closes the held request, and
     // this PostToolUse carries the tool_use_id the prompt was paired with.
     // The hold ends with the empty response Claude ignores.
-    autoApproveGate.cancelExternallyResolved(
+    const answered = autoApproveGate.cancelExternallyResolved(
       { toolName: input.tool_name, toolInput: input.tool_input, toolUseId: input.tool_use_id },
       'PostToolUse',
       // #1127 review S4: an unpaired AskUserQuestion / ExitPlanMode hold.
       { toolFinished: true },
     );
+    if (answered) noteChosen();
     autoApproveGate.noteToolUseEnded(input.tool_use_id);
     handlers.onPostToolUse?.(input);
   });
@@ -1187,12 +1196,13 @@ export function setupHookBridge(
     }
     // #1126: a Yes answered in the terminal whose tool then failed still
     // proves the held prompt was answered; same cancel as PostToolUse.
-    autoApproveGate.cancelExternallyResolved(
+    const answered = autoApproveGate.cancelExternallyResolved(
       { toolName: input.tool_name, toolInput: input.tool_input, toolUseId: input.tool_use_id },
       'PostToolUseFailure',
       // #1127 review S4: an unpaired AskUserQuestion / ExitPlanMode hold.
       { toolFinished: true },
     );
+    if (answered) noteChosen();
     autoApproveGate.noteToolUseEnded(input.tool_use_id);
     handlers.onPostToolUseFailure?.(input);
   });
@@ -1354,7 +1364,7 @@ export function setupHookBridge(
     autoApproveGate.cancelStale('UserPromptSubmit', { mainOnly: true });
     // U1a: Claude took a message, so the oldest Enter that waits for this is no draft any more.
     try {
-      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit();
+      sessionRegistry.getSession(sessionId)?.terminal?.input.noteHarnessSubmit(input.prompt);
     } catch (err) {
       logError(`[Hooks] input state update failed for ${sessionId}: ${errorToString(err)}`);
     }

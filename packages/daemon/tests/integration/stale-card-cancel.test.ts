@@ -7,6 +7,7 @@ import type { ProtocolMessage, Question } from '@remi/shared';
 import { MessageAPI } from '../../src/api/message-api.ts';
 import { QuestionPresenceTracker } from '../../src/api/question-presence-tracker.ts';
 import { createInputHandlers, trackerScreenDeps } from '../../src/cli/handlers/input-events.ts';
+import { promptUpFor } from '../../src/cli/handlers/prompt-up.ts';
 import { parseQuestion } from '../../src/parser/question-parser.ts';
 import { PTYSession } from '../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../src/session/session-binding-store.ts';
@@ -40,6 +41,8 @@ async function pipeline(submitDelay?: () => Promise<void>) {
       command: '/bin/sh',
       args: ['-c', 'stty raw -echo; printf __ready__; exec /bin/cat'],
       cwd: home,
+      // As the harness wires it. No hook holds a prompt here.
+      promptUp: () => promptUpFor(undefined, tracker) !== null,
     },
     {
       onData: (data) => {
@@ -105,7 +108,8 @@ test('a typed dialog answer does not take the submit signal of the next message'
   expect(p.resolutions).toEqual([p.question.id]);
   expect(p.pty.input.state).toBe('clean');
 
-  // Then a person sends a message at the terminal, and Claude reports that one only.
+  // The dialog is gone. Then a person sends a message at the terminal, and Claude reports that one only.
+  p.tracker.onStatusChange('thinking');
   await p.pty.write('hello', undefined, 'local');
   await p.pty.write('\r', undefined, 'local');
   expect(p.pty.input.state).toBe('draft');

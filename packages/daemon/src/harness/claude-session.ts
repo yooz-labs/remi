@@ -81,6 +81,7 @@ import type { BrowserLinkLaunch } from '../tunnel/browser-link-session-host.ts';
 import { ClaudeLaunchRefusal, validateClaudeLocalArgs } from './claude-args.ts';
 import { type ClaudeInput, createClaudeInput } from './claude-input.ts';
 import type { AnswerCommit, AnswerValidity, HeldAnswer, HeldAnswerOutcome } from './decision.ts';
+import { isPromptUp } from './managed-pty-driver.ts';
 import type {
   CompactionGuardResult,
   CompactionOutcome,
@@ -185,6 +186,8 @@ const NO_GATE: ClaudeGate = {
  */
 class ClaudeDecisions implements DecisionChannel {
   screen: DecisionScreen | undefined;
+  /** Set once the terminal exists. */
+  reportsBlocked: (() => boolean) | undefined;
   private gate: ClaudeGate = NO_GATE;
 
   constructor(private readonly questionFor: (questionId: UUID) => Question | null) {}
@@ -570,6 +573,8 @@ export async function createClaudeSession(
         // reset) -- ask the bar to repaint immediately instead of leaving row
         // N unprotected until the next tick or the heartbeat.
         observeLocalPtyOutput,
+        promptUp: () => isPromptUp(decisions),
+        atRest: () => input?.driver.turn?.() === 'idle',
         ...(ctx.onLocalWriteDetach !== undefined && {
           onLocalWriteDetach: ctx.onLocalWriteDetach,
         }),
@@ -598,6 +603,7 @@ export async function createClaudeSession(
       },
     );
 
+    decisions.reportsBlocked = () => ptySession.agentState.state === 'blocked';
     browserLaunch?.attach(ptySession);
     // Without hooks nothing says when Claude is ready, so there is no driver and only typed chat.
     if (launchHookServer) {
@@ -701,7 +707,18 @@ export async function createClaudeSession(
                 guardRefusal = { code: check.code, reason: check.reason };
                 return false;
               }
-              if (phase === 'text') enteredTextPhase = true;
+              if (phase === 'text') {
+                // The command would be sent as a message, behind what is in the box.
+                if (!ptySession.input.mayWrite('message')) {
+                  guardRefusal = {
+                    code: 'rejected',
+                    reason:
+                      'There is unsent text or an image in the terminal. Send it, or clear it with Ctrl-C, first.',
+                  };
+                  return false;
+                }
+                enteredTextPhase = true;
+              }
               return true;
             });
           } catch {

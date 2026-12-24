@@ -18,6 +18,9 @@
  *   - `menu`: the tracker observes a numbered selection box
  *     (`observedPromptOptions` + `isNumberedMenu`), which covers hook-less
  *     prompts (sandbox network, trust, agent-team dialogs).
+ *   - `reported`: the program itself says that it is blocked (`reportsBlocked`), also when no hook
+ *     and no parse saw its dialog. It is read here, and not beside this signal, so that the message
+ *     box, the keys a person types, chat and Stop can never disagree about one prompt (ADR 0053).
  * Before #1155 Stop read only the screen parse and the chat guard only the
  * screen parse and `held`, so a dialog the parse missed (a parse that a text
  * status cleared, or a prompt released at its deadline) could receive typed
@@ -53,7 +56,7 @@ import type { QuestionOption, UUID } from '@remi/shared';
 import { isNumberedMenu } from './screen-menu.ts';
 
 /** Which source says a prompt is up, in the order they are checked. */
-export type PromptUp = 'held' | 'terminal' | 'menu';
+export type PromptUp = 'held' | 'terminal' | 'menu' | 'reported';
 
 /** The gate reads (`SessionGateHandle`, backed by `PermissionRelayGate`). */
 export interface PromptUpGate {
@@ -61,6 +64,8 @@ export interface PromptUpGate {
   /** A live main hold, or a hook-backed prompt waiting in the terminal
    *  younger than the short `hold_seconds` window. */
   hasOpenHookPrompt(): boolean;
+  /** The program's own report in the terminal stream (OSC 7501), or what else its terminal shows. */
+  readonly reportsBlocked?: (() => boolean) | undefined;
 }
 
 /** The tracker read (`QuestionPresenceTracker`). */
@@ -80,6 +85,7 @@ export function promptUpFor(
   if (gate?.hasMainHold() === true) return 'held';
   if (gate?.hasOpenHookPrompt() === true) return 'terminal';
   if (isNumberedMenu(screen?.observedPromptOptions() ?? null)) return 'menu';
+  if (gate?.reportsBlocked?.() === true) return 'reported';
   return null;
 }
 
