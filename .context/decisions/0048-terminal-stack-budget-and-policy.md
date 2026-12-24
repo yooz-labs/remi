@@ -71,28 +71,34 @@ acceptance remains separate. Finite retained state is not an OS/RSS ceiling.
 - The session decision and exact source/binary/owned artifacts are retained in
   the task's private owner-four-mib-decision.json and APPROVED-FOUR-MIB-PLAN.md.
 
-## Amendment: snapshot ownership through Relay (T1a)
+## Amendment: snapshot ownership through Relay (T1a and fix round 1)
 
-The child borrows the existing model and view for its original encoded frame.
-The send slot waits for the native WebSocket pong ordered after that frame and
-for its native queue to drain. On its proven local proxy socket, the child then
-signals that receipt using a protocol ping with the frame's ID and the Unix
-epoch timestamp reserved on the private hop. The proxy consumes this ping even
-when the matching read has already ended.
-The hub queues at most one snapshot on a machine channel and keeps only its
-original JSON until the send. It sends a fresh encrypted ping after emitting the
-snapshot and returns the private correlated pong to the same child only after
-the enrolled device echoes that challenge. The child releases on the two receipts.
+This replaces the Consequences requirement that a qualified real caller precede
+advertisement. The lead approved the additive daemon capability before its first
+caller, which T1b adds. The combined Relay qualification remains separate.
 
-The child quarantines its model and view after a 15-second deadline or uncertain
-retirement. A private cancellation uses the snapshot ID as the pong correlation.
-If the deadline expired, the child uses that ID for the pong's own ID as well,
-so either the child or hub timer can end the same pending read with `expired`. Closing a view or losing its authority discards any waiting hub copy.
-After an uncertain ciphertext prefix, chat and approvals continue on the
-channel and a new terminal snapshot requires a fresh channel.
+The child borrows the existing model and view for its encoded frame.
+The native WebSocket pong ordered after that frame and an empty local native
+queue settle the child's charge. If the local socket ends before settlement, the
+child retains the existing quarantine. A missing device pong never holds that
+child charge. There is no private receipt header, heartbeat, or cancellation
+between child and hub.
+
+Each enrolled Relay channel has one terminal lane for one plaintext snapshot
+of at most 65,536 bytes and its one encrypted frame, from arrival until the
+matching encrypted device pong. This is beside the existing 64 pending Relay
+sends of up to 524,288 plaintext bytes each. The hub waits for ordinary work
+before assigning a snapshot counter. Its separate terminal control queue holds
+at most eight control replies or reservations and retries a busy grant lock.
+
+These rules replace the earlier T1a amendment's two-hop child receipt,
+15-second child quarantine, private cancellation, and fresh-channel recovery.
+The hub discards an unsent snapshot and answers an unanswered read on close,
+detach, lost child or binding change. It refuses an unanswered read after 15
+seconds with `expired`. If the snapshot already supplied the result, the
+hub remembers its challenge and refuses further reads with `busy` until the
+matching pong or channel closure, including after the original deadline.
 The 4 MiB model, 32 MiB home, eight model and 1/2/4/8 view caps are unchanged.
 
-The source Worker/PTY integration test exercises the two-hop receipt and
-terminal-only timeout. The recorded six compiled Direct cells do not establish
-combined Relay resource qualification, and signed devices and deployed behavior
-have separate acceptance gates.
+The recorded six compiled Direct cells do not establish combined Relay
+resource qualification. Signed devices and deployment have separate gates.

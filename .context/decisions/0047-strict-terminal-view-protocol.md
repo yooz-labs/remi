@@ -140,30 +140,36 @@ ADR 0047 and ADR 0048 remains unchanged:
 - Rendered UI (`OG-VIS`) and owner-provisioned system-trust hardware (`OG-TRUST`)
   verification remain separate explicit owner gates.
 
-## Amendment: enrolled Relay child routing (T1a)
+## Amendment: enrolled Relay child routing (T1a and fix round 1)
+
+This replaces the Runtime boundary's B4 routing guard and real-caller prerequisite,
+and the signed-WSS amendment's statement that Relay never advertises or admits terminal views.
+The lead approved advertising the additive daemon routing capability before a real caller.
+No application calls the capability yet. T1b adds the native caller.
 
 The eight frames and protocol version 1 stay in use.
 A Relay client checks `terminal_view_relay` on the hub's machine ack and
-`terminal_view` on the attached session's own ack before sending an open.
-The hub uses the strict codec in both directions and forwards the original JSON.
+`terminal_view` on the attached session's ack before sending an open.
+The hub strictly decodes both directions, forwards original terminal frames,
+and uses the direct ingress decoder for correlated `malformed` refusals.
 The Worker carries the existing encrypted channel frames.
 
-The hub proves the local child socket and its live registration.
-It forwards the original fully enrolled device grant and enrollment to the child,
-which checks the local upgrade capability and the hub's versioned receipt header.
-The session checks its startup `[daemon.panes].terminal_view` flag, running PTY,
-capture, attachment and binding for the original actor under the grant lock.
-From open through send, the view belongs to that child connection and attachment.
-A local capability alone, a pairing ticket and plain Direct WS grant no view.
+The hub verifies the local child socket and its live registration.
+The child uses the loopback upgrade capability and the existing Relay authority descriptor
+for the original enrolled device. The startup setting still defaults to off.
+Admission and snapshot send check the original grant, enrollment, connection, attachment,
+runtime, PTY, capture and binding. A local capability alone, a pairing ticket and plain
+Direct WS grant no view.
 
-The child keeps the same terminal reservations while a Relay snapshot is in flight.
-Only the ordered native child receipt and the matching encrypted device pong
-settle a snapshot. The hub assigns the snapshot's counter when the channel has
-no ordinary work waiting. Each Relay view spaces reads by at least one second.
-The 15-second receipt deadline ends the view and retains the charge when proof
-is uncertain. A channel with an uncertain snapshot prefix keeps serving chat and
-approvals and needs a fresh connection before it can send another snapshot.
-Each new connection requires a fresh open.
+The child settles its charge at the ordered native pong and local drain.
+The hub has a separate snapshot lane until the matching encrypted pong.
+A read that has yet to send a result expires after 15 seconds. A snapshot already sent
+is the read's single result. Its missing pong keeps the lane busy until matching proof
+or channel closure. Close and detach end an unanswered read immediately, while any
+assigned prefix stays in the lane. Chat and approvals retain priority.
+The hub spaces successful reads by at least one second on the same session attachment.
+A reconnect requires a fresh open.
 
-This amendment covers daemon routing. Native Relay admission and rendering are
-covered by the separate native card.
+The existing refusal codes still apply. `unavailable` covers a disabled setting or a
+session without usable capture, including launch with all model slots occupied.
+An active view quota can return `busy`. T2 owns any finer client explanation.
