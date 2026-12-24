@@ -1735,7 +1735,7 @@ describe('what cli.ts hands the harness (#1164)', () => {
 
   // Scoped to the harness's own construction: `currentPort: () => PORT` is
   // also spelled by other dependencies elsewhere in the file.
-  const construction = () => slice(cli, 'const claudeHarness = new ClaudeHarness(', '\n});');
+  const construction = () => slice(cli, 'const claudeHarness = new ClaudeHarness(', '\n  });');
 
   test('getters for hookServer, the port, the websocket port and [prompts]', () => {
     expect(construction()).toContain('hookServer: () => hooks.hookServer,');

@@ -9,6 +9,12 @@
 
 import { HARNESS_IDS, isHarnessId } from '@remi/shared';
 import type { HarnessId } from '@remi/shared';
+import {
+  HARNESS_LAUNCH,
+  type HarnessLaunchRow,
+  type HarnessSubcommand,
+  harnessSubcommand,
+} from '../harness/registry.ts';
 
 const SUBCOMMAND_LIST = [
   'ls',
@@ -34,22 +40,14 @@ const SUBCOMMAND_LIST = [
   'status',
   'logs',
   'serve',
-  'codex',
-  'claude',
-  'agy',
-  'pair',
 ] as const;
 
-export type Subcommand = (typeof SUBCOMMAND_LIST)[number];
-
-const HARNESS_SUBCOMMANDS: ReadonlySet<string> = new Set(['claude', 'codex', 'agy']);
-
-const isHarnessSubcommand = (value: string | undefined): boolean =>
-  value !== undefined && HARNESS_SUBCOMMANDS.has(value);
+type ManagementSubcommand = (typeof SUBCOMMAND_LIST)[number];
+export type Subcommand = ManagementSubcommand | HarnessSubcommand;
 
 const SUBCOMMANDS: ReadonlySet<string> = new Set(SUBCOMMAND_LIST);
 
-const SUBCOMMANDS_WITH_POSITIONAL_ARG: ReadonlySet<Subcommand> = new Set<Subcommand>([
+const SUBCOMMANDS_WITH_POSITIONAL_ARG: ReadonlySet<string> = new Set([
   'attach',
   'config',
   'import-key',
@@ -63,7 +61,7 @@ const SUBCOMMANDS_WITH_POSITIONAL_ARG: ReadonlySet<Subcommand> = new Set<Subcomm
  *  rather than the single positional every other subcommand takes. Their words
  *  are collected into `subcommandArgs` instead of falling through to
  *  `claudeArgs`. #819 */
-const SUBCOMMANDS_WITH_ARG_LIST: ReadonlySet<Subcommand> = new Set<Subcommand>([
+const SUBCOMMANDS_WITH_ARG_LIST: ReadonlySet<string> = new Set([
   'devices',
   'profile',
   // `remi keys grant|revoke <fingerprint> settings` (#1805); bare `remi keys` still lists.
@@ -71,7 +69,7 @@ const SUBCOMMANDS_WITH_ARG_LIST: ReadonlySet<Subcommand> = new Set<Subcommand>([
 ]);
 
 export function isSubcommand(s: string): s is Subcommand {
-  return SUBCOMMANDS.has(s);
+  return SUBCOMMANDS.has(s) || harnessSubcommand(s, HARNESS_LAUNCH) !== undefined;
 }
 
 /** Check if a string looks like a filesystem path (for `remi new /path` support). */
@@ -85,7 +83,7 @@ export function isPathLike(s: string): boolean {
   );
 }
 
-export interface ParsedArgs {
+export interface ParsedArgs<Alias extends string = HarnessSubcommand> {
   readonly port: number | undefined;
   readonly noTelegram: boolean;
   readonly maxBulletLength: number | undefined;
@@ -100,7 +98,7 @@ export interface ParsedArgs {
   readonly showSessions: 'running' | 'all' | 'exited' | false;
   readonly install: boolean;
   readonly uninstall: boolean;
-  readonly subcommand: Subcommand | undefined;
+  readonly subcommand: ManagementSubcommand | Alias | undefined;
   readonly subcommandArg: string | undefined;
   /** All operands of a verb-taking subcommand (#819): e.g. `remi profile add foo`
    *  -> `['add', 'foo']`. Empty for every other subcommand; `subcommandArg`
@@ -171,7 +169,17 @@ export function looseArgs(
   return parsed.claudeArgs.slice(0, parsed.claudeArgs.length - parsed.explicitArgs.length);
 }
 
-export function parseArgs(args: readonly string[]): ParsedArgs {
+export function parseArgs(args: readonly string[]): ParsedArgs;
+export function parseArgs<Alias extends string>(
+  args: readonly string[],
+  table: readonly HarnessLaunchRow<string, Alias>[],
+): ParsedArgs<Alias>;
+export function parseArgs(
+  args: readonly string[],
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): ParsedArgs<string> {
+  const isHarnessSubcommand = (value: string | undefined): boolean =>
+    harnessSubcommand(value, table) !== undefined;
   let port: number | undefined;
   let noTelegram = false;
   let maxBulletLength: number | undefined;
@@ -186,7 +194,7 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
   let install = false;
   let uninstall = false;
   let orphanTimeout: number | undefined;
-  let subcommand: Subcommand | undefined;
+  let subcommand: string | undefined;
   let subcommandArg: string | undefined;
   const subcommandArgs: string[] = [];
   let codeRefresh = false;
@@ -448,13 +456,14 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
       }
       recent = true;
     } else if (
-      isSubcommand(arg as string) &&
+      arg !== undefined &&
+      (SUBCOMMANDS.has(arg) || isHarnessSubcommand(arg)) &&
       !isHarnessSubcommand(subcommand) &&
       !(isHarnessSubcommand(arg) && subcommand !== undefined)
     ) {
-      // Once either harness alias is selected, later command-looking words are its arguments.
+      // Once a harness alias is selected, later command-looking words are its arguments.
       // An alias only starts a command when none was given: `remi stop codex` still stops.
-      subcommand = arg as Subcommand;
+      subcommand = arg;
       if (SUBCOMMANDS_WITH_ARG_LIST.has(subcommand)) {
         // Consume every following operand up to the first flag: the verb and
         // its arguments both belong to this subcommand.
@@ -518,14 +527,10 @@ export function parseArgs(args: readonly string[]): ParsedArgs {
     }
   }
 
-  if (
-    error === undefined &&
-    isHarnessSubcommand(subcommand) &&
-    harness !== undefined &&
-    harness !== subcommand
-  ) {
+  const alias = harnessSubcommand(subcommand, table);
+  if (error === undefined && alias && harness !== undefined && harness !== alias.id) {
     const flagName = sawAgyFlag && !sawHarnessFlag ? '--agy' : `--harness ${harness}`;
-    error = `Error: ${flagName} conflicts with the ${subcommand} subcommand.`;
+    error = `Error: ${flagName} conflicts with the ${alias.subcommand} subcommand.`;
   }
   if (error === undefined && qrVersion !== undefined && subcommand !== 'pair') {
     error = 'Error: --qr-version is only valid with remi pair.';

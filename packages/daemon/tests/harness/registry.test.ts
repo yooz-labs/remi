@@ -11,8 +11,17 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createCreateSessionRequest, serialize } from '@remi/shared';
 import { HarnessRegistry } from '../../src/harness/registry.ts';
 import type { HarnessSpec } from '../../src/harness/registry.ts';
+import {
+  type HubHandle,
+  cleanupHub,
+  connectAndHello,
+  makeIsolatedDirs,
+  pollUntil,
+  spawnHub,
+} from '../integration/hub-test-utils.ts';
 
 const spec = (command: string): HarnessSpec => ({
   command,
@@ -96,3 +105,41 @@ describe('HarnessRegistry.available (#1179)', () => {
     expect(claudeOnly.get('claude')?.command).toBe('claude');
   });
 });
+
+test('a hub omits OpenCode from hello_ack and refuses create even when it is on PATH', async () => {
+  const dirs = makeIsolatedDirs();
+  const bin = path.join(dirs.home, 'bin');
+  let hub: HubHandle | undefined;
+  let socket: WebSocket | undefined;
+  try {
+    fs.mkdirSync(bin);
+    fs.symlinkSync(process.execPath, path.join(bin, 'bun'));
+    for (const command of ['claude', 'codex', 'agy', 'opencode']) {
+      fs.writeFileSync(path.join(bin, command), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    }
+    hub = await spawnHub(dirs, { PATH: `${bin}:/usr/bin:/bin` });
+    const { ws, received } = await connectAndHello(hub.port);
+    socket = ws;
+    const hello = received.find((message) => message.type === 'hello_ack');
+    expect(hello?.harnesses).toEqual(['claude', 'codex', 'agy']);
+
+    const request = createCreateSessionRequest(dirs.work, { harness: 'opencode' });
+    ws.send(serialize(request));
+    const response = () =>
+      received.find(
+        (message) => message.type === 'create_session_response' && message.requestId === request.id,
+      );
+    await pollUntil(() => response() !== undefined, 5000, 'the adapter refusal');
+    expect(response()).toMatchObject({
+      success: false,
+      error: 'This remi has no opencode adapter; the request was not started.',
+    });
+  } finally {
+    socket?.close();
+    if (hub) await cleanupHub(hub);
+    else {
+      fs.rmSync(dirs.home, { recursive: true, force: true });
+      fs.rmSync(dirs.work, { recursive: true, force: true });
+    }
+  }
+}, 30_000);

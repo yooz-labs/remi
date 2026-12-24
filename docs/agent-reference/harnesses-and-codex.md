@@ -177,3 +177,31 @@ Only the managed input driver (next section) acts on them. Typed chat, card answ
 Claude's `SessionStart` hook is described in [the hook contract](../claude-code-hook-contract.md).
 
 **Live check on Claude Code 2.1.357 (2026-12-23).** In a `remi --daemon` session, which has no local terminal, Remi answered the query 3 ms after it came. After the folder was trusted, one `SessionStart` with source `startup` arrived, OSC 7501 `idle` followed, and the message box was empty.
+
+## Adding a harness
+
+Four edits add a harness to the daemon. Parsing, `harness.default`, the `--harness` help, the refusals, the app's sign-in list, the resume hints and `hello_ack.harnesses` follow from them.
+
+1. **Adapter.** Add `packages/daemon/src/harness/<id>/` with a class that implements `Harness` (`harness/types.ts`) and the argument checks for local and remote launches. If `HARNESS_IDS` in `packages/shared/src/harness.ts` does not name the id, add it there; `opencode` is already in it.
+2. **Row.** Add a row to `HARNESS_LAUNCH` in `harness/registry.ts`. `configurableDefault` says whether `harness.default` may name it. In `resume`, `hostRefusal` and `daemonForm` are the texts for `--resume` with `--host` and `--daemon`, `wrapperRefusal` and `appRefusal` refuse `remi <alias> --resume` and the app's resume request, and `argument` is the word before the session id in `remi <alias> <argument> <id>`. Every row but Claude's must have the last three, or it does not compile. `remoteRefusal` is optional: only the harness's own entry reads it.
+3. **Entry.** Add a member to `harnessEntries` in `cli.ts`; it does not compile while a row has none.
+   - `create` builds the adapter when it is the one being launched. Its `prepare` checks the arguments and returns the ones to launch with (`prepareAdapterLaunch` does this for Codex and Antigravity).
+   - `localArgs` picks the words the harness reads from the command line, and `validateLocalArgs` checks them and returns the session id a resume names as `resumeThreadId`, in lowercase. `recentArgs` is only for a harness whose check before the `--recent` picker reads other words.
+   - `launchRefusal` turns an error of its own launch into a message and an exit code, or returns null.
+   - `resumeCommand`, optional, prints the resume line in `remi --sessions`.
+   - `remote` is what a `create_session_request` may ask: `validateRemoteArgs` is default-deny and also returns `resumeThreadId`, which keeps a resume out of a new worktree. `launchRefusal` and `headlessNotice` are optional.
+4. **Import list.** Add the directory's allowlist and its importer rule to `packages/daemon/tests/harness/harness-boundary.test.ts`, as the Antigravity block does. Nothing fails if this is left out, so check it in review.
+
+Some existing tests pin today's three harnesses, or say that `opencode` has no adapter, and change with the new one. A trial `opencode` row and entry (2026-12-23) broke one test in each of these files under `packages/daemon/tests/`: `config.test.ts`, `cli/default-harness-dispatch.test.ts`, `cli/help.test.ts`, `cli/handlers/session-profiles-events.test.ts`, `cli/handlers/resume-session-events-wire.test.ts`, `harness/registry.test.ts` and `integration/codex-launch-characterization.test.ts`. The whole suite was not run with the trial.
+
+**Two lifecycle places stay explicit.** They are decisions for the author of the adapter, and leaving them alone is a choice too:
+
+- **Status bar.** `startWrapperRuntime` (`cli/wrapper-runtime.ts`) reserves the bottom terminal row for Remi's status bar for Claude and Antigravity only. Add the harness if its terminal program redraws correctly with one row less.
+- **Dispose on exit.** `registerExitCleanup` (`cli/hub-runtime.ts`) disposes the sessions when the process exits for Antigravity only, because its adapter must remove the hooks it wrote into the workspace. Add the harness if its adapter leaves something behind that only `dispose` removes.
+
+**Features that name their harnesses** include profiles and usage, delegated workers, staged images, structured chat, compaction, browser links, file download and the terminal view. Extend each feature when the new harness supports it. A help page of its own (`harnessHelp` in `cli/help.ts`) is optional.
+
+`no-closed-harness-lists.test.ts` checks TypeScript under `packages/daemon/src/` for equality comparisons, switch cases and constants naming an id, unions of two or more ids, and array or object literals naming two or more ids.
+It also catches single entries in named arrays of ids or map entries, array literals used as receivers or passed to `new Set` or `new Map`, and object literals indexed directly.
+The guard checks exact counts for the entries in `allowed` and counts `harnessEntries` and `harnessHelp` as one match each regardless of their member counts.
+The exact-count scan skips `harness/` and the individual profile and delegation paths named in `featureFiles`, which have a separate check that each still names a harness.
