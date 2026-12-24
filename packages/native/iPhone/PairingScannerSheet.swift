@@ -110,7 +110,11 @@ struct PairingScannerSheet: View {
         }
         .padding(24)
         .frame(maxWidth: 360)
-        .background(.thinMaterial, in: .rect(cornerRadius: 24))
+        // Not a material: what is behind it could leave the button's fill too little contrast.
+        .background(.background, in: .rect(cornerRadius: 24))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24).stroke(RemiTheme.Color.hairline, lineWidth: 1).allowsHitTesting(false)
+        }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
