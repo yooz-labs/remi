@@ -793,6 +793,11 @@ describe('on relay, both ends have to speak the composer', () => {
       });
       const child = fixture.child('claude');
       await open(app, fixture, child);
+      // The session's own ack lists the composer. The hub in front of it does not.
+      await app.until(
+        () => app.connections[0]?.composerRoutes?.[0]?.composer?.input === true,
+        'the ack of the session',
+      );
       await app.ready();
       expect(app.readiness?.path).toBeUndefined();
       expect(app.picker).toBe(false);
