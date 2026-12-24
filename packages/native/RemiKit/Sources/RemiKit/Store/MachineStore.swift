@@ -237,8 +237,16 @@ public final class MachineStore {
     /// person has not checked yet. Kept here, not in a sheet, so a reopened sheet starts blocked;
     /// cleared by the acknowledgment, a new admission, or removing the machine.
     public internal(set) var uncertainProfileCreateMachines: Set<String> = []
+    /// Sign-in status, settings and the requests under way (#1789).
+    var profileStatus = ProfileStatusState()
+    /// Where the last-known lists are kept between runs; nil keeps them in memory only.
+    @ObservationIgnored var profileStatusCache: ProfileStatusCache?
+    /// The machine may run each harness's own check first, for up to `check_timeout_seconds` (at most 120).
+    @ObservationIgnored var profileStatusTimeout: Duration = .seconds(130)
+    /// Settings and guides are answered without a check.
+    @ObservationIgnored var profileSettingsTimeout: Duration = .seconds(15)
     #if DEBUG
-    /// Receives each profile lookup and create frame instead of the connection, and answers what
+    /// Receives each profile lookup, create and status frame instead of the connection, and answers what
     /// the socket did with it, so tests drive the real state path without a socket.
     @ObservationIgnored var profileFrameSender: (@MainActor (Data) -> RemiConnection.ChatSendResult)?
     #endif
@@ -1072,6 +1080,8 @@ public final class MachineStore {
                 // A new admission starts from no evidence; its census and lookups supply it again.
                 accountProfileSharing[machines[index].id] = nil
                 let admittedMachine = machines[index].id
+                failProfileStatusRequests { $0.machineID == admittedMachine }
+                dropProfileStatusOfAnotherKey(machineIndex: index)
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
                 machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
@@ -1298,6 +1308,9 @@ public final class MachineStore {
         case .sessionProfiles(let response):
             receiveProfileLookupResponse(response, from: endpoint, generation: generation,
                                          machineIndex: index, currentParentSocket: currentParentSocket)
+        case .profileStatus(let reply):
+            receiveProfileStatus(reply, from: endpoint, generation: generation,
+                                 machineIndex: index, currentParentSocket: currentParentSocket)
         case .resumeSessionResponse(let response):
             guard currentParentSocket else {
                 finishResume(requestID: response.requestId,
@@ -1362,6 +1375,7 @@ public final class MachineStore {
                 }
             }
         case .error(let error, let socket):
+            if receiveProfileStatusError(error, from: endpoint, generation: generation, machineIndex: index) { return }
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)

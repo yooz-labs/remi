@@ -824,6 +824,7 @@ extension MachineStore {
             retireChildrenWithOldAuthority(parent: route, key: nil, retireAll: true, machineIndex: fallbackIndex)
         }
         var target = machines[other]
+        let targetID = target.id
         let source = machines[fallbackIndex]
         if let sourceKey = outgoingAuthenticatedAuthorities[source.pairingLifetime],
            outgoingAuthenticatedAuthorities[target.pairingLifetime] == sourceKey {
@@ -879,6 +880,7 @@ extension MachineStore {
         let removed = fallbackIndex
         machines.remove(at: removed)
         let finalIndex = other > removed ? other - 1 : other
+        mergeProfileStatus(from: [source.id, targetID], into: machines[finalIndex])
         // #1561: both profiles' routes are retained. Keep each socket's actual
         // owning route so child discovery and dispatch follow that transport.
         return finalIndex

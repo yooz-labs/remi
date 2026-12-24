@@ -143,16 +143,22 @@ extension MachineStore {
     /// the active route must be connected and admitted, and its current `hello_ack` must list
     /// `session_profiles` (`HubSupport.check`).
     public func accountProfileSupport(machineID: String) -> AccountProfileSupport {
-        guard let machine = machine(withIdentifier: machineID) else { return .unavailable }
+        guard let (route, ack) = admittedProfileRoute(machineID: machineID) else { return .unavailable }
+        let support = HubSupport.check(ack, needs: [HubCapability.sessionProfiles])
+        guard support.isSupported else { return .incapable(message: support.message ?? "") }
+        return .capable(route)
+    }
+
+    /// The machine's active route while it is connected and admitted, with its current `hello_ack`.
+    func admittedProfileRoute(machineID: String) -> (route: AccountProfileRoute, ack: HubSupportAck)? {
+        guard let machine = machine(withIdentifier: machineID) else { return nil }
         let endpoint = machine.endpoint
         guard machine.status == .connected, let generation = connectionGenerations[endpoint],
               connections[endpoint] != nil, let admission = profileAdmissions[endpoint],
               admission.generation == generation, let ack = machine.helloAck
-        else { return .unavailable }
-        let support = HubSupport.check(ack, needs: [HubCapability.sessionProfiles])
-        guard support.isSupported else { return .incapable(message: support.message ?? "") }
-        return .capable(AccountProfileRoute(machineID: machine.id, endpoint: endpoint,
-            lifetime: machine.pairingLifetime, generation: generation, admission: admission.id))
+        else { return nil }
+        return (AccountProfileRoute(machineID: machine.id, endpoint: endpoint,
+            lifetime: machine.pairingLifetime, generation: generation, admission: admission.id), ack)
     }
 
     /// Whether the machine's latest admitted `hello_ack` lists `session_profiles`. Session surfaces
@@ -200,7 +206,7 @@ extension MachineStore {
             await MainActor.run { self?.finishProfileLookup(request.id, .failed(.timedOut)) }
         }
         pendingProfileLookups[request.id] = PendingAccountProfileLookup(route: route, onResult: onResult, timeout: timer)
-        sendProfileFrame(request, on: route) { [weak self] result in
+        sendProfileFrame(request, on: route, isCurrent: { [weak self] in self?.isCurrentProfileRoute(route) == true }) { [weak self] result in
             switch result {
             case .handedOff: break
             case .notInvoked, .deviceKeyUnproven: self?.finishProfileLookup(request.id, .failed(.notSent))
@@ -241,7 +247,7 @@ extension MachineStore {
             await MainActor.run { self?.finishProfileCreate(request.id, .uncertain) }
         }
         pendingProfileCreates[request.id] = PendingAccountProfileCreate(route: route, onResult: onResult, timeout: timer)
-        sendProfileFrame(request, on: route) { [weak self] result in
+        sendProfileFrame(request, on: route, isCurrent: { [weak self] in self?.isCurrentProfileRoute(route) == true }) { [weak self] result in
             switch result {
             case .handedOff: break
             case .notInvoked, .deviceKeyUnproven: self?.finishProfileCreate(request.id, .notSent)
@@ -269,9 +275,11 @@ extension MachineStore {
         uncertainProfileCreateOrder.removeAll { uncertainProfileCreates[$0] == nil }
     }
 
-    private func sendProfileFrame<T: Encodable & Sendable>(
+    /// Writes one frame to the socket of `route`, while `isCurrent` still holds.
+    func sendProfileFrame<T: Encodable & Sendable>(
         _ message: T,
         on route: AccountProfileRoute,
+        isCurrent: @escaping @MainActor () -> Bool,
         completion: @escaping @MainActor (RemiConnection.ChatSendResult) -> Void
     ) {
         #if DEBUG
@@ -285,8 +293,7 @@ extension MachineStore {
         Task {
             // Bind the send to the socket admitted when the route is checked, as chat does.
             guard let origin = await connection.chatOrigin(),
-                  connections[route.endpoint] === connection,
-                  accountProfileSupport(machineID: route.machineID) == .capable(route)
+                  connections[route.endpoint] === connection, isCurrent()
             else {
                 completion(.notInvoked)
                 return
@@ -316,9 +323,14 @@ extension MachineStore {
         pending.onResult(outcome)
     }
 
-    /// Fails every pending profile request whose route matches: a lookup as lost, a create as
-    /// uncertain, because it may already have reached the machine.
+    private func isCurrentProfileRoute(_ route: AccountProfileRoute) -> Bool {
+        accountProfileSupport(machineID: route.machineID) == .capable(route)
+    }
+
+    /// Fails every pending profile request whose route matches: a create as uncertain, because it may
+    /// already have reached the machine, and any other request as lost.
     func failAccountProfileRequests(where matches: (AccountProfileRoute) -> Bool) {
+        failProfileStatusRequests(where: matches)
         for (id, pending) in pendingProfileLookups where matches(pending.route) {
             finishProfileLookup(id, .failed(.connectionLost))
         }
