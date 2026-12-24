@@ -51,6 +51,10 @@ public final class NewSessionDraft {
     public internal(set) var selectedProfileID: String?
     /// True when the person picked a profile other than the offered default.
     public internal(set) var profileChosenByPerson = false
+    /// Hub-written sign-in steps for the selected profile when it is known signed out or not its own sign-in (#1789).
+    public internal(set) var profileSignInGuideSteps: [ProfileGuideStep] = []
+    /// Non-blocking note after a Check on the selected profile (e.g. earlier result or failure).
+    public internal(set) var profileSignInCheckNote: String?
     /// The machine's refusal text (unescaped), or the copy for a failed or uncertain create.
     public internal(set) var profileCreateMessage: String?
     /// Without a store only; with one, the machine's state in the store decides.
@@ -63,6 +67,9 @@ public final class NewSessionDraft {
     var profileCreateRequestID: String?
     var committedDirectory: String?
     var pendingLookupID: String?
+    var profileStatusRequestedRoute: AccountProfileRoute?
+    var profileSignInGuideKey: String?
+    var pendingSignInGuideID: String?
     /// The machine this sheet started a profile choice on; its create never falls back to legacy.
     var profileFlowMachineID: String?
     var isClosed = false
@@ -186,6 +193,33 @@ public enum NewSessionProfileLookup: Sendable, Equatable {
     case failed(directory: String, message: String)
 }
 
+/// A known sign-in problem on the selected profile and harness (#1789, ADR 0051 A5).
+/// Unknown sign-in states never block Create, so only `signedOut` and `notOwnLogin` appear here.
+public enum NewSessionProfileSignInIssue: Sendable, Equatable {
+    case signedOut
+    case notOwnLogin(ProfileLoginSource)
+
+    public var reasonText: String {
+        switch self {
+        case .signedOut:
+            "This profile is not signed in. Sign in at the machine, then check again."
+        case .notOwnLogin(let source):
+            if source != .other {
+                "Another credential would be used: \(HubText.oneLine(source.rawValue, limit: 64)). Fix that at the machine, then check again."
+            } else {
+                "Another credential would be used. Fix that at the machine, then check again."
+            }
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .signedOut: "xmark.octagon"
+        case .notOwnLogin: "exclamationmark.triangle"
+        }
+    }
+}
+
 extension NewSessionDraft {
     /// The live answer for the selected machine. Without a store the sheet is legacy.
     public var profileSupport: AccountProfileSupport {
@@ -252,8 +286,33 @@ extension NewSessionDraft {
         case .ready(_, let response):
             if let refusal = response.refusal { return refusal.text }
             if profileCreateUncertain { return AccountProfileCopy.uncertainCreate }
-            return selectedProfile == nil ? AccountProfileCopy.chooseRequired : nil
+            if selectedProfile == nil { return AccountProfileCopy.chooseRequired }
+            if let issue = profileSignInIssue { return issue.reasonText }
+            return nil
         }
+    }
+
+    /// A known `signed_out` or `not_own_login` on the selected profile and harness, when the machine
+    /// supports `profile_status`. Unknown states and hubs without `profile_status` return nil so
+    /// Create stays enabled (ADR 0051 A5, #1789).
+    public var profileSignInIssue: NewSessionProfileSignInIssue? {
+        guard let store, store.profileStatusSupport(machineID: machineID).route != nil,
+              let profile = selectedProfile, profile.id != AccountProfileID.builtInDefault,
+              let entry = store.lastKnownProfileStatus(machineID: machineID)?.profiles.first(where: { $0.id == profile.id }),
+              let target = entry.harnesses.first(where: { WireGuards.same($0.harness, harness) })
+        else { return nil }
+        switch target.signIn {
+        case .signedOut: return .signedOut
+        case .notOwnLogin(let source): return .notOwnLogin(source)
+        case .signedIn, .unknown: return nil
+        }
+    }
+
+    public var isCheckingSelectedProfile: Bool {
+        guard let store, let profileID = selectedProfile?.id, profileID != AccountProfileID.builtInDefault else {
+            return false
+        }
+        return store.isCheckingProfile(machineID: machineID, profileID: profileID)
     }
 
     public var isCreatingInProfile: Bool { profileCreateRequestID != nil }
@@ -263,6 +322,7 @@ extension NewSessionDraft {
     var canCreateInProfile: Bool {
         guard !isCreatingInProfile, !profileCreateUncertain, case .ready(let ticket, let response) = profileLookup,
               response.refusal == nil, selectedProfile != nil,
+              profileSignInIssue == nil,
               ticket.directory == trimmedRepository,
               profileSupport.route != nil
         else { return false }
@@ -336,6 +396,86 @@ extension NewSessionDraft {
         selectedProfileID = id
         profileChosenByPerson = response.offeredDefault(for: harness)?.id != id
         profileCreateMessage = nil
+        profileSignInCheckNote = nil
+        refreshProfileSignInGuideIfNeeded()
+    }
+
+    /// Re-runs the sign-in check on the selected profile from inside the new-session sheet (#1789).
+    public func checkSelectedProfile() {
+        guard let store, let profileID = selectedProfile?.id, profileID != AccountProfileID.builtInDefault,
+              !isCheckingSelectedProfile else { return }
+        profileSignInCheckNote = nil
+        let gate = AccountProfileReplyGate<ProfileCheckOutcome>()
+        switch store.checkProfile(machineID: machineID, profileID: profileID, onResult: gate.deliver) {
+        case .sent:
+            gate.install { [weak self] outcome in
+                guard let self, !self.isClosed, self.selectedProfile?.id == profileID else { return }
+                switch outcome {
+                case .answered(let result):
+                    if result.isEarlierResult, self.profileSignInIssue != nil {
+                        self.profileSignInCheckNote = "The machine returned its recent check. Wait a moment before checking again."
+                    } else {
+                        self.profileSignInCheckNote = nil
+                    }
+                    self.refreshProfileSignInGuideIfNeeded()
+                case .refused(let refusal):
+                    self.profileSignInCheckNote = refusal.text
+                case .failed(let failure):
+                    self.profileSignInCheckNote = failure.message
+                }
+            }
+        case .alreadyRunning:
+            break
+        case .unavailable:
+            profileSignInCheckNote = "Connect to this machine to check the profile."
+        }
+    }
+
+    /// Ensures the machine's profile status is loaded once per route (non-blocking) and requests
+    /// the hub's sign-in guide when the selected profile is known unusable.
+    func refreshProfileSignInStatusAndGuide() {
+        guard !isClosed, let store, let route = store.profileStatusSupport(machineID: machineID).route else {
+            profileSignInGuideSteps = []
+            profileSignInGuideKey = nil
+            pendingSignInGuideID = nil
+            return
+        }
+        if store.lastKnownProfileStatus(machineID: machineID) == nil, profileStatusRequestedRoute != route {
+            profileStatusRequestedRoute = route
+            let gate = AccountProfileReplyGate<ProfileStatusOutcome>()
+            if store.requestProfileStatus(machineID: machineID, onResult: gate.deliver) != nil {
+                gate.install { [weak self] _ in
+                    self?.refreshProfileSignInGuideIfNeeded()
+                }
+            }
+        }
+        refreshProfileSignInGuideIfNeeded()
+    }
+
+    func refreshProfileSignInGuideIfNeeded() {
+        guard !isClosed, let store, let route = store.profileStatusSupport(machineID: machineID).route,
+              let profile = selectedProfile, profileSignInIssue != nil else {
+            profileSignInGuideSteps = []
+            profileSignInGuideKey = nil
+            pendingSignInGuideID = nil
+            return
+        }
+        let key = "\(route.machineID)|\(route.admission.uuidString)|\(profile.id)"
+        guard profileSignInGuideKey != key else { return }
+        profileSignInGuideKey = key
+        profileSignInGuideSteps = []
+        let gate = AccountProfileReplyGate<ProfileGuideOutcome>()
+        guard let ticket = store.requestProfileGuide(machineID: machineID, guide: .login(id: profile.id), onResult: gate.deliver) else {
+            return
+        }
+        pendingSignInGuideID = ticket.requestID
+        gate.install { [weak self, id = ticket.requestID, expectedKey = key] outcome in
+            guard let self, !self.isClosed, self.pendingSignInGuideID == id, self.profileSignInGuideKey == expectedKey else { return }
+            self.pendingSignInGuideID = nil
+            if case .answered(let steps) = outcome {
+                self.profileSignInGuideSteps = steps
+            }
+        }
     }
 
     /// Sends one create in the selected profile on the route the lookup used. Dismiss on
@@ -358,6 +498,7 @@ extension NewSessionDraft {
         isClosed = true
         pendingLookupID = nil
         profileCreateRequestID = nil
+        pendingSignInGuideID = nil
     }
 
     /// Only the answer to the lookup this sheet is waiting for counts; any earlier one is stale.
@@ -371,6 +512,7 @@ extension NewSessionDraft {
             profileLookup = .ready(ticket, response)
             selectedProfileID = response.offeredDefault(for: harness)?.id
             profileChosenByPerson = false
+            refreshProfileSignInStatusAndGuide()
         case .failed(let failure):
             profileLookup = .failed(directory: ticket.directory ?? "", message: failure.message)
             selectedProfileID = nil
@@ -408,6 +550,10 @@ extension NewSessionDraft {
         selectedProfileID = nil
         profileChosenByPerson = false
         committedDirectory = nil
+        profileSignInGuideSteps = []
+        profileSignInGuideKey = nil
+        pendingSignInGuideID = nil
+        profileSignInCheckNote = nil
     }
 
     func reconcileProfileSelection() {
@@ -420,5 +566,7 @@ extension NewSessionDraft {
             selectedProfileID = offered.id
             profileChosenByPerson = false
         }
+        profileSignInCheckNote = nil
+        refreshProfileSignInGuideIfNeeded()
     }
 }

@@ -103,9 +103,48 @@ public struct RemiNewSessionProfileRows: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let issue = draft.profileSignInIssue {
+                    signInWarning(issue)
+                }
                 RemiProfileGuideLink()
             }
         }
+    }
+
+    private func signInWarning(_ issue: NewSessionProfileSignInIssue) -> some View {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+            Label {
+                Text(verbatim: issue.reasonText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: issue.symbol)
+            }
+            .font(.callout)
+            .accessibilityElement(children: .combine)
+
+            ForEach(Array(draft.profileSignInGuideSteps.enumerated()), id: \.offset) { _, step in
+                RemiProfileCommandStep(step)
+            }
+
+            HStack(spacing: RemiTheme.Spacing.s) {
+                Button(draft.isCheckingSelectedProfile ? "Checking…" : "Check") {
+                    draft.checkSelectedProfile()
+                }
+                .disabled(draft.isCheckingSelectedProfile)
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                if draft.isCheckingSelectedProfile {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if let note = draft.profileSignInCheckNote {
+                Text(verbatim: note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, RemiTheme.Spacing.xxs)
     }
 
     private var selection: Binding<String> {
