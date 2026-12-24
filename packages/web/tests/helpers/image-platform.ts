@@ -21,6 +21,8 @@ export function taggedPng(tag: string): Uint8Array {
 export function installImagePlatform(document: object) {
   const urls = new Set<string>();
   const decoded: string[] = [];
+  /** Full images in memory. Each has to be closed. */
+  const bitmaps = { opened: 0, closed: 0 };
   /** Files with these names cannot be decoded. */
   const broken = new Set<string>();
   /** Nothing is decoded before this. */
@@ -48,7 +50,13 @@ export function installImagePlatform(document: object) {
       decoded.push(file.name);
       if (broken.has(file.name)) throw new DOMException('Cannot decode', 'InvalidStateError');
       const header = Buffer.from(await file.slice(16, 24).arrayBuffer());
-      return { file, width: header.readUInt32BE(0), height: header.readUInt32BE(4), close() {} };
+      bitmaps.opened++;
+      return {
+        file,
+        width: header.readUInt32BE(0),
+        height: header.readUInt32BE(4),
+        close: () => void bitmaps.closed++,
+      };
     },
   });
   Object.defineProperty(document, 'createElement', {
@@ -71,6 +79,7 @@ export function installImagePlatform(document: object) {
     /** Every object URL that is not revoked. */
     urls,
     decoded,
+    bitmaps,
     broken,
     hold(until: Promise<unknown>) {
       gate = until;

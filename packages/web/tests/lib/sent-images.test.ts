@@ -19,6 +19,8 @@ beforeEach(() => {
   platform = installImagePlatform(document);
 });
 afterEach(() => {
+  // Whatever became of an image, its full pixels are let go.
+  expect(platform.bitmaps.closed).toBe(platform.bitmaps.opened);
   platform.restore();
   if (hadDocument) Object.defineProperty(globalThis, 'document', hadDocument);
   else Reflect.deleteProperty(globalThis, 'document');
@@ -106,6 +108,23 @@ describe('SentImages', () => {
     expect(platform.urls.has(oldest?.url ?? '')).toBe(false);
   });
 
+  test('a file that left while it waited for its turn is let go, and never decoded', async () => {
+    let decode = () => {};
+    platform.hold(new Promise<void>((done) => (decode = done)));
+    const size = taggedPng('a').length;
+    const images = new SentImages(() => {}, size * 2);
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    for (const name of names) images.stage(name, HOST, 's', file(name));
+    // What is held is in the budget. The queue has no way to a file but through its entry.
+    const held = [...(Reflect.get(images, 'entries') as Map<string, { source: File | null }>)];
+    expect(held.filter(([, { source }]) => source).map(([id]) => id)).toEqual(['e', 'f']);
+    images.take('one', names);
+    decode();
+    await settled();
+    expect(phases(images, 'one')).toEqual(['lost', 'lost', 'lost', 'lost', 'ready', 'ready']);
+    expect(platform.decoded).toEqual(['e', 'f']);
+  });
+
   test('files that wait for a tap count too', () => {
     const images = new SentImages(() => {}, taggedPng('a').length * 2);
     images.eager = false;
@@ -164,6 +183,7 @@ describe('SentImages', () => {
     images.forgetSession('s');
     decode();
     await settled();
+    expect(platform.bitmaps).toEqual({ opened: 1, closed: 1 });
     expect(platform.urls.size).toBe(0);
     expect(images.all.size).toBe(0);
   });

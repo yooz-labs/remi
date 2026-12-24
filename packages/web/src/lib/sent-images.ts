@@ -131,32 +131,32 @@ export class SentImages {
   }
 
   private make(entry: Entry): void {
-    const { source } = entry;
-    if (!source || entry.queued) return;
+    if (!entry.source || entry.queued) return;
     entry.queued = true;
-    this.work = this.work.then(async () => {
-      if (!this.waits(entry)) return;
-      const preview = await makePreview(source).catch(() => null);
-      // It can have left while it was decoded.
-      if (!this.waits(entry)) return;
-      if (preview) {
-        entry.source = null;
-        entry.bytes = preview.blob.size;
-        entry.view = {
-          id: entry.id,
-          phase: 'ready',
-          url: URL.createObjectURL(preview.blob),
-          width: preview.width,
-          height: preview.height,
-        };
-        this.trim();
-      } else this.lose(entry);
-      this.changed();
-    });
+    // The queue holds the ID and not the file, so that an image that left leaves nothing here.
+    const { id } = entry;
+    this.work = this.work.then(() => this.makeNow(id));
   }
 
-  private waits(entry: Entry): boolean {
-    return this.entries.get(entry.id) === entry && entry.view.phase === 'waiting';
+  private async makeNow(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry?.source) return;
+    const preview = await makePreview(entry.source).catch(() => null);
+    // It can have left while it was decoded.
+    if (this.entries.get(id) !== entry || entry.view.phase !== 'waiting') return;
+    if (preview) {
+      entry.source = null;
+      entry.bytes = preview.blob.size;
+      entry.view = {
+        id,
+        phase: 'ready',
+        url: URL.createObjectURL(preview.blob),
+        width: preview.width,
+        height: preview.height,
+      };
+      this.trim();
+    } else this.lose(entry);
+    this.changed();
   }
 
   private trim(): void {
@@ -191,7 +191,10 @@ export class SentImages {
   }
 }
 
-/** Decode, make smaller, and encode again. Rejects when this browser cannot read the image. */
+/**
+ * Decode, make smaller, and encode again. For a moment this needs the pixels of the full image, which
+ * no budget counts. Rejects when this browser cannot read the image.
+ */
 async function makePreview(file: File): Promise<Preview> {
   const bitmap = await createImageBitmap(file);
   try {
