@@ -22,7 +22,7 @@
 import type { SubagentControlAction, SubagentControlOutcome, UUID } from '@remi/shared';
 import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
-import { connectionDeviceIdentityInsideLock } from '../../auth/relay-chat-authority';
+import { connectionDeviceIdentity } from '../../auth/relay-chat-authority';
 import type { SessionRuntime } from '../../harness/types';
 import type { Connection } from '../../server/connection';
 import type { InboxControlCommit, InboxResult } from '../../session/session-inbox';
@@ -116,12 +116,12 @@ export class SubagentControlService {
     return connection;
   }
 
-  /** Must run inside the device's grant lock. */
+  /** Resolve this direct actor against the supplied grant snapshot. */
   private authority(id: UUID, sessionId: UUID, grant: string | null): Authority | null {
     if (this.closed || !grant) return null;
     const connection = this.direct(id);
     if (!connection) return null;
-    const actor = connectionDeviceIdentityInsideLock(connection, grant);
+    const actor = connectionDeviceIdentity(connection, grant);
     const session = this.host.sessions.getSessionForConnection(id);
     const attachment = this.host.sessions.getAttachmentToken(id);
     const target = this.host.target(sessionId);
@@ -155,6 +155,8 @@ export class SubagentControlService {
     try {
       const publicKey = this.direct(id)?.connectionClientPublicKey;
       if (!publicKey) return null;
+      const epoch = this.host.identityStore.readAuthorizationEpoch(publicKey);
+      if (epoch) return this.authority(id, sessionId, epoch);
       return this.host.identityStore.withAuthorizationEpochNonblocking(
         publicKey,
         (grant) => this.authority(id, sessionId, grant),
@@ -254,16 +256,25 @@ export class SubagentControlService {
           ? 'refused'
           : 'uncertain';
     // The latch is disclosed only while the same authority still holds.
-    if (
-      this.own(authority, () =>
-        deliver(
-          outcome === 'applied'
-            ? { outcome, humanActive: authority.target.humanActive() }
-            : { outcome },
-        ),
-      )
-    )
-      return;
+    let attempted = false;
+    try {
+      const delivered = await this.host.identityStore.withAuthorizationEpochAsync(
+        authority.publicKey,
+        (grant) => {
+          if (!same(authority, this.authority(id, sessionId, grant))) return false;
+          attempted = true;
+          deliver(
+            outcome === 'applied'
+              ? { outcome, humanActive: authority.target.humanActive() }
+              : { outcome },
+          );
+          return true;
+        },
+      );
+      if (delivered) return;
+    } catch {
+      if (attempted) return;
+    }
     // The authority changed after the request: an applied effect cannot be confirmed to this
     // caller any more, and nothing goes to a connection that is no longer the same one.
     if (this.direct(id) !== authority.connection) return;

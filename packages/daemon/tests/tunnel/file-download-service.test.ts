@@ -22,6 +22,7 @@ import {
   downloadFixture,
   until,
 } from '../helpers/file-download-service-fixture';
+import { grantLockProcess, revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const fixtures: DownloadFixture[] = [];
@@ -75,6 +76,33 @@ async function pull(peer: DownloadPeer, value: FileFetchAccepted) {
   return Buffer.concat(chunks);
 }
 const records = (f: DownloadFixture) => (f.service as unknown as { records: Set<unknown> }).records;
+
+test('download availability checks the original grant without waiting for a writer', async () => {
+  const f = await fixture();
+  const owner = await f.client();
+  const holder = await grantLockProcess(join(f.files.home, 'auth'));
+  await holder.lock();
+  try {
+    const started = performance.now();
+    expect(f.service.isAvailable(owner.id)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
+  } finally {
+    await holder.release();
+    await holder.close();
+  }
+  expect(f.service.isAvailable(owner.id)).toBe(true);
+
+  const acquire = f.base.trust.withAuthorizationEpochNonblocking.bind(f.base.trust);
+  f.base.trust.withAuthorizationEpochNonblocking = (...args) => {
+    revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
+    return acquire(...args);
+  };
+  try {
+    expect(f.service.isAvailable(owner.id)).toBe(false);
+  } finally {
+    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochNonblocking');
+  }
+});
 
 test('original grant never retries a nested retryable lock error after its effect entered', async () => {
   const f = await fixture();
@@ -382,7 +410,7 @@ test('original grant revoke/regrant between private read and actual send never s
   f.write('sample.bin', 'old grant bytes');
   const value = accepted(await peer.submit(peer.begin()));
   const pending = f.service.handle(peer.id, peer.read(value));
-  await f.base.trust.removeAuthorizedKey(peer.identity.fingerprint);
+  revokeGrantInProcess(f.base.trust, peer.identity.fingerprint);
   await f.base.trust.addAuthorizedKey(peer.identity.publicKeyRaw, 'owned replacement grant');
   await pending;
   await Bun.sleep(10);
@@ -888,3 +916,130 @@ test('relay-enabled plaintext file service denies signed-direct, capability-only
     await f.close();
   }
 }, 15000);
+
+test('an unowned download refusal cannot borrow a replacement attachment or grant', async () => {
+  const f = await fixture();
+  const owner = await f.client();
+  const { id, timestamp, sessionId } = owner.begin();
+  const request = {
+    id,
+    timestamp,
+    sessionId,
+    type: 'file_fetch_read' as const,
+    transferId: 'A'.repeat(22),
+    seq: 0,
+    receivedBytes: 0,
+  };
+  const holder = await grantLockProcess(join(f.files.home, 'auth'));
+  await holder.lock();
+  let pending: Promise<void> | undefined;
+  try {
+    pending = f.service.handle(owner.id, request);
+    f.base.registry.detachConnection(owner.id);
+    expect(f.base.registry.attachConnection(f.sessionId(), owner.id).success).toBe(true);
+  } finally {
+    await holder.release();
+    await holder.close();
+    await pending;
+  }
+  const acquire = f.base.trust.withAuthorizationEpochAsync.bind(f.base.trust);
+  let replaced = false;
+  f.base.trust.withAuthorizationEpochAsync = async (...args) => {
+    revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
+    await f.base.trust.addAuthorizedKey(f.base.identity.publicKeyRaw, 'replacement grant');
+    replaced = true;
+    return acquire(...args);
+  };
+  const second = { ...request, id: randomUUID() };
+  try {
+    await f.service.handle(owner.id, second);
+  } finally {
+    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochAsync');
+  }
+  expect(replaced).toBe(true);
+  await Bun.sleep(50); // Drain frames from the local TLS socket.
+  expect(owner.frames).toEqual([]);
+}, 15_000);
+
+test('malformed download work with a busy grant replies while the writer still owns the lock', async () => {
+  const f = await fixture();
+  f.write('sample.bin', 'owned');
+  const owner = await f.client();
+  const value = accepted(await owner.submit(owner.begin()));
+  const read = owner.read(value, 0, 0);
+  const holder = await grantLockProcess(join(f.files.home, 'auth'));
+  await holder.lock();
+  try {
+    f.service.refuseMalformed(owner.id, {
+      operation: read.type,
+      requestId: read.id,
+      sessionId: read.sessionId,
+      transferId: value.transferId,
+      beginId: null,
+    });
+    await until(
+      () => owner.frames.some((m) => m.type === 'file_fetch_refused' && m.requestId === read.id),
+      'immediate malformed refusal',
+      600,
+    );
+    expect(owner.frames.find((m) => 'requestId' in m && m.requestId === read.id)).toMatchObject({
+      type: 'file_fetch_refused',
+      code: 'busy',
+    });
+  } finally {
+    await holder.release();
+    await holder.close();
+  }
+}, 10_000);
+
+test('a malformed request for a download of an earlier grant hears unavailable', async () => {
+  const f = await fixture();
+  f.write('sample.bin', 'owned');
+  const owner = await f.client();
+  const value = accepted(await owner.submit(owner.begin()));
+  const read = owner.read(value, 0, 0);
+  const correlation = {
+    operation: read.type,
+    requestId: read.id,
+    sessionId: read.sessionId,
+    transferId: value.transferId,
+    beginId: null,
+  };
+  revokeGrantInProcess(f.base.trust, f.base.identity.fingerprint);
+  await f.base.trust.addAuthorizedKey(f.base.identity.publicKeyRaw, 'replacement grant');
+  f.service.refuseMalformed(owner.id, correlation);
+  const answers = () =>
+    owner.frames.filter((frame) => 'requestId' in frame && frame.requestId === read.id);
+  await until(() => answers().length > 0, 'the refusal');
+  expect(answers()).toMatchObject([{ type: 'file_fetch_refused', code: 'unavailable' }]);
+}, 10_000);
+
+test('session invalidation joins a terminal download refusal before releasing its roots', async () => {
+  const f = await fixture();
+  f.write('sample.bin', 'owned');
+  const owner = await f.client();
+  const value = accepted(await owner.submit(owner.begin()));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const acquire = f.base.trust.withAuthorizationEpochAsync.bind(f.base.trust);
+  f.base.trust.withAuthorizationEpochAsync = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return acquire(...args);
+  };
+  const completion = f.service.handle(owner.id, owner.complete(value));
+  await entered.promise; // Early complete is refused with integrity.
+  let invalidated = false;
+  const invalidation = f.service.invalidateSession(f.sessionId()).then(() => {
+    invalidated = true;
+  });
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(invalidated).toBe(false);
+  } finally {
+    release.resolve();
+    await Promise.all([completion, invalidation]);
+    Reflect.deleteProperty(f.base.trust, 'withAuthorizationEpochAsync');
+  }
+  expect(records(f).size).toBe(0);
+}, 10_000);

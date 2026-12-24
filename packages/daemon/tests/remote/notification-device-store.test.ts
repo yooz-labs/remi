@@ -78,7 +78,7 @@ test('secure subscription capture and final rechecks retain notification scope e
   if (!snapshot) throw new Error('OWNED_SUBSCRIPTION_MISSING');
   expect(subscriptions.withCurrentSubscription(snapshot, () => 'current')).toBe('current');
   store.remove(identity.fingerprint);
-  expect(subscriptions.isCurrentAuthority(authority)).toBe(false);
+  expect(subscriptions.checkAuthority(authority, 'notification')).toBe('revoked');
   expect(subscriptions.withCurrentSubscription(snapshot, () => 'must not run')).toBeNull();
 });
 
@@ -88,10 +88,26 @@ test('upgrading to full relay enrollment retires a captured notification channel
   const notification = subscriptions.captureAuthority(identity.publicKey);
   if (!notification) throw new Error('OWNED_NOTIFICATION_AUTHORITY_MISSING');
   await new RelayDeviceStore(directory, trust).add(identity.publicKey, 'explicit full enrollment');
-  expect(subscriptions.isCurrentAuthority(notification)).toBe(false);
+  expect(subscriptions.checkAuthority(notification, 'notification')).toBe('revoked');
   expect(subscriptions.captureAuthority(identity.publicKey)?.enrollmentEpoch).not.toBe(
     notification.enrollmentEpoch,
   );
+});
+
+test('removing a full enrollment exposes the same notification authority', async () => {
+  const { identity } = await enrolled();
+  const subscriptions = new SecurePushStore(directory, trust);
+  const relay = new RelayDeviceStore(directory, trust);
+  const authority = subscriptions.captureAuthority(identity.publicKey);
+  if (!authority) throw new Error('OWNED_NOTIFICATION_AUTHORITY_MISSING');
+  expect(subscriptions.checkAuthority(authority, 'notification')).toBe('current');
+  await relay.add(identity.publicKey, 'full enrollment');
+  expect(subscriptions.checkAuthority(authority, 'notification')).toBe('revoked');
+  relay.remove(identity.fingerprint);
+  expect(subscriptions.checkAuthority(authority, 'notification')).toBe('current');
+  expect(subscriptions.captureAuthority(identity.publicKey)).toEqual(authority);
+  store.remove(identity.fingerprint);
+  expect(subscriptions.checkAuthority(authority, 'notification')).toBe('revoked');
 });
 
 test('malformed notification storage refuses with a fixed class and no parser text', async () => {

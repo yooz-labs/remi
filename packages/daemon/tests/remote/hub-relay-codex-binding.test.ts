@@ -58,6 +58,7 @@ import {
 } from '../helpers/codex-threads.ts';
 import { collect, installFakeAgents } from '../helpers/fake-agent-clis.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { emptySidecar, noProfiles, noRecord } from '../helpers/no-profiles-policy.ts';
 import {
   CLI_TS,
@@ -632,7 +633,7 @@ describe('Direct live Codex binding propagation', () => {
     expect(initialAck.capabilities).toContain(STRUCTURED_CHAT_CAPABILITY);
 
     // Revoke the device grant before the Codex thread binds.
-    expect(trust.removeAuthorizedKey(device.fingerprint)).toBe(true);
+    revokeGrantInProcess(trust, device.fingerprint);
     const acksBeforeBind = client.received.filter(isAck).length;
 
     server.emit(

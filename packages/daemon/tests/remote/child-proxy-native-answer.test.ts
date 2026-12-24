@@ -9,9 +9,13 @@ import { join } from 'node:path';
 import {
   type AnswerResultOutcome,
   type NativeAnswerMessage,
+  createAnswer,
   createAnswerResult,
+  createHello,
   createHelloAck,
   createIdentity,
+  createPing,
+  createSessionListResponse,
   deserialize,
   generateId,
   relayV2,
@@ -27,7 +31,11 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-type ChildBehavior = 'close-after-hello' | 'ack-then-hold' | 'ack-then-answer';
+type ChildBehavior =
+  | 'close-after-hello'
+  | 'ack-then-hold'
+  | 'ack-then-answer'
+  | 'reject-first-hello';
 
 async function fixture(behavior: ChildBehavior, delayMs: number) {
   const dir = mkdtempSync(join(tmpdir(), 'remi-child-native-'));
@@ -37,6 +45,7 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
   const token = loadOrCreateCapabilityToken(join(dir, 'capability.key'));
   const sessionId = generateId();
   const received: string[] = [];
+  let hellos = 0;
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
@@ -52,12 +61,17 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
         if (!message) throw new Error('INVALID_FIXTURE_REQUEST');
         received.push(message.type);
         if (message.type === 'hello') {
+          const id = behavior === 'reject-first-hello' && ++hellos === 1 ? generateId() : sessionId;
           setTimeout(() => {
             if (behavior === 'close-after-hello') ws.close();
-            else
-              ws.send(serialize(createHelloAck('2.0.0', sessionId, { attachState: 'attached' })));
+            else ws.send(serialize(createHelloAck('2.0.0', id, { attachState: 'attached' })));
           }, delayMs);
-        } else if (message.type === 'native_answer' && behavior === 'ack-then-answer') {
+        } else if (message.type === 'session_list_request') {
+          ws.send(serialize(createSessionListResponse([], message.id)));
+        } else if (
+          (message.type === 'native_answer' || message.type === 'answer') &&
+          behavior === 'ack-then-answer'
+        ) {
           ws.send(
             serialize(
               createAnswerResult(message.id, message.sessionId, message.questionId, 'delivered'),
@@ -68,7 +82,8 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
     },
   });
   const port = server.port;
-  if (port === undefined) throw new Error('MISSING_FIXTURE_PORT');
+  if (port === undefined || (port >= 18765 && port <= 18785))
+    throw new Error('MISSING_FIXTURE_PORT');
   const registry = new SessionRegistryFile(join(dir, 'live'));
   const entry = {
     sessionId,
@@ -80,11 +95,12 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
     startedAt: '2026-01-01T00:00:00Z',
   };
   registry.register(entry);
+  const lost: string[] = [];
   const proxy = new ChildProxy(
     registry,
     'owned-device',
     () => {},
-    () => {},
+    (id, stateOwnerLost) => stateOwnerLost && lost.push(id),
     () => true,
     undefined,
     undefined,
@@ -136,7 +152,7 @@ async function fixture(behavior: ChildBehavior, delayMs: number) {
     };
   }
   const answers = () => (proxy as unknown as { answers: Map<string, unknown> }).answers;
-  return { proxy, registry, entry, received, proof, answers };
+  return { proxy, registry, entry, received, proof, answers, lost };
 }
 
 async function settled(
@@ -189,4 +205,58 @@ test('coalescing still shares one real child result and one wire frame (#1201)',
   expect(await settled(first, 3000)).toBe('delivered');
   expect(await settled(second, 1000)).toBe('delivered');
   expect(f.received.filter((type) => type === 'native_answer')).toHaveLength(1);
+});
+
+test('queued lists and answers reach their own deadlines and never write afterwards', async () => {
+  const f = await fixture('ack-then-answer', 0);
+  const { sessionId } = f.entry;
+  await f.proxy.send(sessionId, createHello('owned-client', '2.0.0'));
+  const barrier = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  // Hold the answer at its final authority step. The list queues behind that write.
+  Reflect.set(f.proxy, 'waitForAuthorization', async (send: () => void) => {
+    entered.resolve();
+    await barrier.promise;
+    send();
+    return true;
+  });
+  const answer = f.proxy.answer(createAnswer(sessionId, generateId(), 'Yes'));
+  await entered.promise;
+  const list = f.proxy.list(sessionId, false).then(
+    () => 'sent',
+    () => 'expired',
+  );
+  try {
+    expect(await Promise.race([list, Bun.sleep(6500).then(() => 'pending')])).toBe('expired');
+    expect(await settled(answer, 6000)).toBe('uncertain');
+    expect(f.answers().size).toBe(0);
+  } finally {
+    barrier.resolve();
+  }
+  await f.proxy.list(sessionId, false);
+  expect(f.received).toEqual(['hello', 'session_list_request']);
+}, 16_000);
+
+test('a refused child hello is evicted before the next queued list', async () => {
+  const f = await fixture('reject-first-hello', 0);
+  const first = f.proxy.list(f.entry.sessionId, false);
+  const next = f.proxy.list(f.entry.sessionId, false);
+  const outcomes = await Promise.allSettled([first, next]);
+  expect(outcomes.map((outcome) => outcome.status)).toEqual(['rejected', 'fulfilled']);
+  expect(f.received).toEqual(['hello', 'hello', 'session_list_request']);
+});
+
+test('a numbered message that was not sent ends the channel, and an answer does not', async () => {
+  const f = await fixture('ack-then-hold', 0);
+  const { sessionId } = f.entry;
+  // The child counts what comes this way, so one that is missing would refuse all that follow.
+  await f.proxy.sendOriginal(sessionId, serialize(createPing()));
+  Reflect.set(f.proxy, 'waitForAuthorization', async () => false);
+  expect(await settled(f.proxy.answer(createAnswer(sessionId, generateId(), 'Yes')), 2000)).toBe(
+    'uncertain',
+  );
+  expect(f.lost).toEqual([]);
+  const next = f.proxy.sendOriginal(sessionId, serialize(createPing()));
+  await expect(next).rejects.toThrow('CHILD_UNAVAILABLE');
+  expect(f.lost).toEqual([sessionId]);
 });

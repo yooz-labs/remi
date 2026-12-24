@@ -121,7 +121,7 @@ interface Machine {
 function portOf(adapter: WebSocketAdapter): number {
   const { port } = (adapter as unknown as { server: { port: number } }).server;
   // 18765 is the owner's own hub.
-  if (!port || port === 18765) throw new Error('Invalid fixture port');
+  if (!port || (port >= 18765 && port <= 18785)) throw new Error('Invalid fixture port');
   return port;
 }
 
@@ -419,6 +419,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     port,
     launched,
     service,
+    structured,
     images,
     adapter,
     bindings,

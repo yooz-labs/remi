@@ -156,8 +156,20 @@ test('secure READY channel cannot adopt a new real pairing generation or corrupt
   try {
     const { writeFileSync } = await import('node:fs');
     const { join } = await import('node:path');
-    writeFileSync(join(corrupt.dir, 'relay_devices.json'), '{');
+    const { readFileSync } = await import('node:fs');
+    const file = join(corrupt.dir, 'relay_devices.json');
+    const original = readFileSync(file);
+    const started = performance.now();
+    writeFileSync(file, '{');
+    expect(corrupt.relay.connectionCount).toBe(1);
+    expect(await corrupt.channel.receive(await corrupt.socket.binary(5000))).toBeNull();
+    expect(performance.now() - started).toBeGreaterThanOrEqual(1950);
+    await corrupt.channel.bye();
+    expect((await corrupt.socket.closed).code).toBe(1000);
     expect(corrupt.relay.connectionCount).toBe(0);
+    writeFileSync(file, original);
+    const fresh = await corrupt.connect();
+    expect(corrupt.relay.hasConnection(fresh.cid)).toBe(true);
   } finally {
     await corrupt.cleanup();
   }

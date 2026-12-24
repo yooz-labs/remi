@@ -86,7 +86,7 @@ export class NotificationHostService {
         this.options.subscriptions.renew(authority);
         state = this.options.subscriptions.subscriptionState(authority) ?? state;
       }
-      if (!current() || this.options.trust.captureAuthorizationEpoch(client.publicKey) !== epoch)
+      if (!current() || this.options.trust.readAuthorizationEpoch(client.publicKey) !== epoch)
         return { success: false, error: 'NOT_AUTHORIZED' };
       return { success: true, ...state, relayUrl: this.origin };
     } catch (error) {

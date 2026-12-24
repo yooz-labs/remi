@@ -18,8 +18,10 @@ import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
 import {
   type ConnectionDeviceIdentity,
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../../auth/relay-chat-authority';
 import { type QueuedSend, type SessionComposer, composerOf } from '../../composer/index';
 import { ComposerSequence, composerResult } from '../../harness/submission-sequence';
@@ -38,7 +40,7 @@ const MAX_SESSIONS = 64;
 /** Requests of one connection that are not answered yet. Clients send one at a time. */
 const MAX_PENDING = 32;
 /** Another process can hold the grant's lock for a moment, which is no revocation. */
-const LOCK_WAIT_MS = 250;
+const LOCK_WAIT_MS = 1000;
 
 export interface ComposerServiceHost {
   /** The daemon's own setting. That a connection has no authenticator never says so. */
@@ -184,11 +186,14 @@ export class SessionComposerService {
     route: Route,
     sessionId: UUID,
     grant: string | null,
+    look = false,
   ): Authority | null {
     const actor =
       route === 'local'
         ? null
-        : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
+        : look
+          ? connectionDeviceIdentity(connection, grant)
+          : connectionDeviceIdentityInsideLock(connection, grant, this.host.relayAuthority);
     if (route !== 'local' && (!actor || !grant)) return null;
     const session = this.host.sessions.getSessionForConnection(connection.id);
     const attachment = this.host.sessions.getAttachmentToken(connection.id);
@@ -248,8 +253,23 @@ export class SessionComposerService {
     const captured = arrivals.last.then(() =>
       this.patiently(
         connection,
-        () =>
-          this.locked(device, (grant) => this.authority(connection, route, sessionId, grant), true),
+        () => {
+          const grant =
+            device === null
+              ? null
+              : readConnectionAuthorizationEpoch(
+                  connection,
+                  this.host.identityStore,
+                  this.host.relayAuthority,
+                );
+          if (grant || route !== 'signed')
+            return this.authority(connection, route, sessionId, grant, true);
+          return this.locked(
+            device,
+            (epoch) => this.authority(connection, route, sessionId, epoch),
+            true,
+          );
+        },
         arrived,
       ),
     );
@@ -286,7 +306,7 @@ export class SessionComposerService {
   private current(
     authority: Authority,
     grant: string | null,
-    { detached = false, learned = false } = {},
+    { detached = false, learned = false, look = false } = {},
   ): boolean {
     if (this.closed || (authority.device && authority.device.grant !== grant)) return false;
     let now: Omit<Authority, 'connection' | 'route' | 'device' | 'attachment'> | null;
@@ -298,7 +318,7 @@ export class SessionComposerService {
       const connection = this.connection(authority.connection.id);
       const same =
         connection === authority.connection && this.route(connection) === authority.route
-          ? this.authority(connection, authority.route, authority.session.sessionId, grant)
+          ? this.authority(connection, authority.route, authority.session.sessionId, grant, look)
           : null;
       if (
         same?.attachment !== authority.attachment ||
@@ -467,13 +487,17 @@ export class SessionComposerService {
     const wait: { entry: Queued | null } = { entry: null };
     /** What the lock read, while it is held: only then may the images be used up. */
     let held: { readonly grant: string | null } | null = null;
+    let busy = false;
     const commit = (effect: () => void): boolean => {
+      busy = false;
+      let invoked = false;
       try {
         return this.hold(
           authority,
           (grant) => {
             held = { grant };
             try {
+              invoked = true;
               effect();
             } finally {
               held = null;
@@ -481,7 +505,9 @@ export class SessionComposerService {
           },
           { detached: wait.entry?.detached === true },
         );
-      } catch {
+      } catch (error) {
+        if (invoked) throw error;
+        busy = error instanceof InterprocessFileLockError && error.retryable;
         return false;
       }
     };
@@ -492,7 +518,26 @@ export class SessionComposerService {
         context: authority.context,
         ...(authority.harnessSessionId !== null && { conversationId: authority.harnessSessionId }),
         refuseKnownId: true,
-        admission: { current: () => commit(() => {}), commit },
+        admission: {
+          current: () => {
+            try {
+              const grant = authority.device
+                ? readConnectionAuthorizationEpoch(
+                    authority.connection,
+                    this.host.identityStore,
+                    this.host.relayAuthority,
+                  )
+                : null;
+              return this.current(authority, grant, {
+                detached: wait.entry?.detached === true,
+                look: true,
+              });
+            } catch {
+              return false;
+            }
+          },
+          commit,
+        },
         ...(images && {
           attachments: {
             paths: images.paths,
@@ -511,6 +556,8 @@ export class SessionComposerService {
     let sent: InputOutcome | QueuedSend;
     try {
       sent = await (this.host.humanChat ? this.host.humanChat(submit) : submit());
+      if (busy && 'outcome' in sent && sent.outcome === 'refused')
+        sent = { outcome: 'refused', code: 'busy' };
     } catch (error) {
       images?.release();
       throw error;
@@ -534,7 +581,9 @@ export class SessionComposerService {
     const final = sent.final.then((outcome) => {
       this.queued.delete(entry);
       images?.release();
-      return outcome;
+      return busy && outcome.outcome === 'refused'
+        ? { outcome: 'refused' as const, code: 'busy' as const }
+        : outcome;
     });
     return { outcome: 'queued' as const, final };
   }
