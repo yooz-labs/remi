@@ -7,6 +7,8 @@ export interface CodexSendRefusal {
   readonly sessionId: UUID;
   readonly message: string;
   readonly kind: 'local' | 'route';
+  /** The agent was working. Offer to send again once it is idle; nothing sends by itself. */
+  readonly sendAgain?: boolean;
 }
 
 /** Prepare the wire intent, then publish UI changes only if the controller takes ownership. */

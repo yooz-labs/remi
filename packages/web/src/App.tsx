@@ -39,6 +39,7 @@ import {
   useSessionState,
 } from '@/hooks/useSessionLifecycleActions';
 import { dismissCodexSessionNotice, selectVisibleCodexNotice } from '@/lib/codex-startup-notice';
+import { composerRouteOf } from '@/lib/composer-routes';
 import { deriveConnectionBannerError } from '@/lib/connection-banner';
 import { hasIdentity } from '@/lib/identity-client';
 import {
@@ -111,6 +112,10 @@ function App() {
     cancelImageUpload,
     dismissImageUpload,
     addImageToDraft,
+    composerImages,
+    canAddComposerImage,
+    addComposerImage,
+    removeComposerImage,
     getOwnFingerprint,
     getConnectionMode,
     getDirectConnectionUrl,
@@ -195,6 +200,7 @@ function App() {
     handleEscape,
     handleSend,
     handleRetryMessage,
+    handlePutBackMessage,
     handleReply,
     handleClearReply,
   } = useChatActions({
@@ -311,6 +317,7 @@ function App() {
         )
       }
       sendRefusal={sendRefusal?.sessionId === activeSession.id ? sendRefusal.message : null}
+      offerSendAgain={sendRefusal?.sendAgain}
       onDismissSendRefusal={() => setSendRefusal(null)}
       onDraftChange={() =>
         setSendRefusal((prev) => (prev?.sessionId === activeSession.id ? null : prev))
@@ -333,6 +340,7 @@ function App() {
       onCancel={handleEscape}
       onReply={handleReply}
       onRetryMessage={handleRetryMessage}
+      onPutBackMessage={handlePutBackMessage}
       replyContext={sessionReplyContext}
       onClearReply={handleClearReply}
       onBack={handleBack}
@@ -387,7 +395,23 @@ function App() {
         onSave: () => saveDownloadedFile(activeSession.connectionId, activeSession.id),
         onReleaseSave: () => releaseFileDownloadSave(activeSession.connectionId),
       }}
-      imageUpload={{
+      composerImages={
+        // On the older path only for images that are on the draft already.
+        activeComposerReadiness?.path || composerImages.has(activeSession.id)
+          ? {
+              available:
+                activeComposerReadiness?.path !== undefined &&
+                composerRouteOf(activeConnection, activeSession.id)?.composer?.attachments === true,
+              canAdd: canAddComposerImage(activeSession.connectionId, activeSession.id),
+              images: composerImages.get(activeSession.id) ?? [],
+              onAdd: (file) => {
+                void addComposerImage(activeSession.connectionId, activeSession.id, file);
+              },
+              onRemove: (id) => removeComposerImage(activeSession.id, id),
+            }
+          : undefined
+      }
+      imageUpload={activeComposerReadiness?.path ? undefined : {
         enabled:
           activeConnection?.mode === 'direct' &&
           activeConnection.sessionId === activeSession.id &&

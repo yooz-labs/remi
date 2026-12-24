@@ -125,6 +125,12 @@ export interface ConnectionState {
   readonly structuredChatRelayResumingSessionId?: string | null;
   /** Per-child structured chat route snapshots observed on a relay connection. */
   readonly structuredChatRelayChildren?: readonly StructuredChatChildRoute[];
+  /** Every session an ack of this socket named, and the way its messages go (ADR 0053). */
+  readonly composerRoutes?: readonly import('@/lib/composer-routes').ComposerRoute[];
+  /** The session whose composer message waits for its first result on this connection. */
+  readonly composerPending?: string | null;
+  /** An outcome left this socket unusable for another composer message. */
+  readonly composerNeedsReconnect?: boolean;
   /** Protocol version on this connection's latest hello_ack, for `hubSupport` (M2). */
   readonly protocolVersion?: unknown;
   /**
@@ -179,11 +185,15 @@ export interface UIMessage {
   readonly state: UIMessageState;
   /** Text may be in the terminal but Enter was withheld; never retry blindly (#1488). */
   readonly inputMayBePartial?: boolean;
+  /** Images that went out with this message through the composer. */
+  readonly imageCount?: number;
   /** Structured submission is distinct from a transport receipt or model completion. */
   readonly chatSubmission?: {
-    readonly outcome: 'pending' | 'accepted' | 'refused' | 'uncertain';
+    readonly outcome: 'pending' | 'queued' | 'accepted' | 'refused' | 'uncertain';
     readonly label: string;
   };
+  /** A refused message that is nowhere but on this row. A person can put it back into the box. */
+  readonly unsent?: import('@/lib/composer-draft').UnsentMessage;
   readonly isEditing: boolean;
   readonly editedAt?: Timestamp;
   readonly tool?: string;

@@ -23,6 +23,10 @@ interface MessageListProps {
   readonly onReply?: (message: UIMessage) => void;
   /** Tap-to-retry a 'failed' message bubble (#663). */
   readonly onRetryMessage?: (message: UIMessage) => void;
+  /** Put a refused message back into the message box. Absent while the box holds a draft. */
+  readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
+  /** Whether the message box can send images on this connection. */
+  readonly takesImages?: boolean;
   readonly viewMode?: ViewMode;
   readonly keyboardVisible?: boolean;
   readonly showTimestamps?: boolean;
@@ -131,6 +135,8 @@ export function MessageList({
   onBulletExpand,
   onReply,
   onRetryMessage,
+  onPutBackMessage,
+  takesImages = false,
   viewMode = 'compact',
   keyboardVisible = false,
   showTimestamps = true,
@@ -233,6 +239,8 @@ export function MessageList({
                   onBulletExpand={onBulletExpand}
                   onReply={onReply}
                   onRetryMessage={onRetryMessage}
+                  onPutBackMessage={onPutBackMessage}
+                  takesImages={takesImages}
                   viewMode={viewMode}
                   showTimestamp={showTimestamps}
                 />
