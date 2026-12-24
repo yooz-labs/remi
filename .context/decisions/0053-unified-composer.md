@@ -125,11 +125,14 @@ The hub opens a child socket with one `hello`, perhaps before the device's own. 
 ### 7. What the older frames keep
 
 `user_input` and `chat_submit_request` keep their bytes, codes, timing and capability rules, and are never queued.
+One refusal is new: while text that Remi left without an Enter may be in the terminal's message box, `user_input` is refused as `INPUT_NOT_DELIVERED`, because its Enter would send both.
+A typed card answer and `/compact` are refused then too. A parent agent's message is held back by its inbox instead, until the owner hands the session back.
 `acceptsTypedChat` and `chatMode` keep their values, so an older client still sees agy as read-only.
 
 ## Consequences
 
 - **What a pasted message cannot guarantee (Claude and agy).** The check and the Enter are one step in Remi, but not in the terminal program. A dialog that opens after the last byte that Remi read can take the Enter. `pty_submitted` says only that the text and its Enter were written.
+- **Text without its Enter, and Stop.** Stop types `/exit` and an Enter only into a box that holds nothing that Remi left there and no draft, checked at the write itself. Otherwise it closes the session without typing. Only the program's own report of a later message shows that the text is gone; without one, every Stop of that session is such a close. The same holds after `delivery_unknown` when writing the Enter failed. After an Enter that was written, Stop types `/exit`, also when nothing reported the message yet.
 - **`shell_text`.** Text whose first visible character is `!` runs as a shell command in Claude's and agy's boxes, without a permission check. The composer refuses it there. Codex takes it as text. Typed chat from older clients is not changed.
 - **agy.** Only while it waits for a message. Some of its starts report nothing that Remi may count, and then it stays `starting` until its next `idle` report (see [the driver notes](../../docs/agent-reference/harnesses-and-codex.md)).
 - **What was measured.** Only PNG was sent to the real command-line programs, one per program. JPEG was tested up to the program's input.
