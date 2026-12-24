@@ -207,13 +207,14 @@ extension MachineStore {
     @discardableResult
     public func sendChat(machineID: String, sessionId: String, content: String, claudeSessionId: String? = nil) async -> Bool {
         let key = sessionKey(machineID: machineID, sessionID: sessionId)
+        let submitted = drafts[key].takeSendRevision()
         guard let machine = machine(withIdentifier: key.machineID) else {
             latestOperationError = "Cannot send message: this session is unavailable."
             return false
         }
         switch composerPath(for: key, machine: machine) {
         case .legacy: return await sendLegacyChat(content, key: key, machine: machine, claudeSessionId: claudeSessionId)
-        case .unified: return await sendComposer(content, key: key)
+        case .unified: return await sendComposer(content, submitted: submitted, key: key)
         case .wait:
             composerNotices[key] = .connecting
             return false

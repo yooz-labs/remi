@@ -21,6 +21,15 @@ import Testing
         #expect(draft.isEmpty)
     }
 
+    @Test func aKeyPressedRightAfterSendMakesANewerDraft() {
+        let draft = SessionDraft("one")
+        let sent = draft.beginSend()
+        draft.text = "one more"
+        #expect(draft.takeSendRevision() == sent)
+        #expect(!draft.clear(ifUntouchedSince: sent))
+        #expect(draft.takeSendRevision() == draft.revision, "One tap counts for one send")
+    }
+
     @Test func textIsComparedByBytes() {
         let draft = SessionDraft("\u{E9}")
         draft.text = "e\u{301}"

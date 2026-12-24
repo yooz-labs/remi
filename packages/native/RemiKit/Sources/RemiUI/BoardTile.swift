@@ -761,7 +761,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     private func send() {
         guard canSend else { return }
-        let text = draft.text, submitted = draft.revision
+        let text = draft.text, submitted = draft.beginSend()
         sendState = RemiBoardTileSendState(isSending: true, sendFailed: sendState.sendFailed)
         Task {
             let sent = await onSend(text)

@@ -235,7 +235,7 @@ public final class RemiSessionSendController {
         }
         guard !isSending else { return false }
 
-        let submitted = draft.revision
+        let submitted = draft.beginSend()
         isSending = true
         sendFailed = false
 

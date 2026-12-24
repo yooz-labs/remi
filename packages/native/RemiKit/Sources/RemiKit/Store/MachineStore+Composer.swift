@@ -216,12 +216,9 @@ extension MachineStore {
     // MARK: Sending
 
     /// One explicit send. It returns with the first result, so a refused message never leaves the draft.
-    func sendComposer(_ content: String, key: MachineSessionKey) async -> Bool {
+    /// `submitted` is the revision of the draft that a person sent, for the answer to compare with.
+    func sendComposer(_ content: String, submitted: UInt64, key: MachineSessionKey) async -> Bool {
         composerNotices[key] = nil
-        let draft = drafts[key]
-        // What the draft is compared with when the answer comes. A draft that is not the sent text is
-        // already a newer one.
-        let submitted = draft.text.utf8.elementsEqual(content.utf8) ? draft.revision : nil
         let image: ClaimedComposerImage?
         switch await claimComposerImage(for: key) {
         case .none: image = nil
@@ -248,7 +245,7 @@ extension MachineStore {
     /// Everything from the checks to the handoff happens in one step on the main actor. A returned
     /// notice means that nothing was started and `settled` never runs.
     private func startComposerSend(
-        _ content: String, submitted: UInt64?, image: ClaimedComposerImage?, key: MachineSessionKey,
+        _ content: String, submitted: UInt64, image: ClaimedComposerImage?, key: MachineSessionKey,
         settled: @escaping @MainActor (UnifiedComposerController.Settlement) -> Void
     ) -> ComposerNotice? {
         guard let machine = machine(withIdentifier: key.machineID),
@@ -277,7 +274,7 @@ extension MachineStore {
             defer { settled(settlement) }
             self.outgoingByGroup[group]?.settleComposer(id: requestID, origin: origin, settlement: settlement)
             guard case .result(.refused(let code)) = settlement else {
-                if !taken, let revision = left, draft.clear(ifUntouchedSince: revision) { left = draft.revision }
+                if !taken, draft.clear(ifUntouchedSince: left) { left = draft.revision }
                 taken = true
                 if let image { self.settleSentComposerImage(image, settlement) }
                 if case .result(.accepted) = settlement, !settlement.isQueued {

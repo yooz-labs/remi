@@ -12,6 +12,7 @@ public final class SessionDraft {
     /// Grows with every change: typed text, also only a space, an image that a person adds or removes,
     /// and a message that is taken out or put back. An image that expires is no change.
     @ObservationIgnored public private(set) var revision: UInt64 = 0
+    @ObservationIgnored private var sendRevision: UInt64?
     @ObservationIgnored fileprivate var changed: (() -> Void)?
 
     public init(_ text: String = "") {
@@ -32,6 +33,19 @@ public final class SessionDraft {
     func touch() {
         revision &+= 1
         changed?()
+    }
+
+    /// A person tapped Send. The send itself starts a moment later, and a key pressed in between already
+    /// makes a newer draft.
+    public func beginSend() -> UInt64 {
+        sendRevision = revision
+        return revision
+    }
+
+    /// The revision that the send which starts now was tapped at.
+    func takeSendRevision() -> UInt64 {
+        defer { sendRevision = nil }
+        return sendRevision ?? revision
     }
 
     /// Takes a sent message out, unless the draft changed after `revision`: then what is there is not
