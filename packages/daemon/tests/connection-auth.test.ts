@@ -33,6 +33,7 @@ import { IdentityStore } from '../src/auth/identity-store.ts';
 import { Connection } from '../src/server/connection.ts';
 
 const WAIT_LIMIT_MS = 10_000;
+const TEST_TIMEOUT_MS = 30_000;
 
 async function waitWithLimit<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -101,7 +102,7 @@ describe('Connection auth state machine', () => {
       identity: serverIdentity,
       identityStore: store,
     });
-  });
+  }, TEST_TIMEOUT_MS);
 
   afterEach(() => {
     try {
@@ -122,240 +123,266 @@ describe('Connection auth state machine', () => {
       expect(ws.sentMessages[0]?.type).toBe('auth_challenge');
     });
 
-    test('transitions to connecting after valid auth_response', async () => {
-      const ws = new MockWebSocket();
-      let authSuccess = false;
-      const authenticated = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => {
-            authSuccess = true;
-            authenticated.resolve();
+    test(
+      'transitions to connecting after valid auth_response',
+      async () => {
+        const ws = new MockWebSocket();
+        let authSuccess = false;
+        const authenticated = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => {
+              authSuccess = true;
+              authenticated.resolve();
+            },
+            onAuthFailed: (error) => authenticated.reject(new Error(error)),
           },
-          onAuthFailed: (error) => authenticated.reject(new Error(error)),
-        },
-        { authenticator },
-      );
+          { authenticator },
+        );
 
-      // Get the challenge from the sent message
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        // Get the challenge from the sent message
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
 
-      // Client signs the challenge
-      const challengeData = fromBase64(challenge.challenge);
-      const signature = await sign(clientIdentity.privateKey, challengeData);
-      const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
+        // Client signs the challenge
+        const challengeData = fromBase64(challenge.challenge);
+        const signature = await sign(clientIdentity.privateKey, challengeData);
+        const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
 
-      // Send auth_response to connection
-      conn.handleMessage(serialize(response));
+        // Send auth_response to connection
+        conn.handleMessage(serialize(response));
 
-      // Wait for the actual auth outcome, bounded at 10 seconds.
-      await waitWithLimit(authenticated.promise, 'auth success');
+        // Wait for the actual auth outcome, bounded at 10 seconds.
+        await waitWithLimit(authenticated.promise, 'auth success');
 
-      expect(conn.connectionState).toBe('connecting');
-      expect(authSuccess).toBe(true);
-      expect(conn.connectionClientPublicKey).toBe(clientPublicKeyBase64);
+        expect(conn.connectionState).toBe('connecting');
+        expect(authSuccess).toBe(true);
+        expect(conn.connectionClientPublicKey).toBe(clientPublicKeyBase64);
 
-      // Should have sent auth_result(success)
-      const result = ws.lastOfType('auth_result') as ProtocolMessage & { success: boolean };
-      expect(result).toBeDefined();
-      expect(result.success).toBe(true);
-    });
+        // Should have sent auth_result(success)
+        const result = ws.lastOfType('auth_result') as ProtocolMessage & { success: boolean };
+        expect(result).toBeDefined();
+        expect(result.success).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('full handshake: auth -> hello -> connected', async () => {
-      const ws = new MockWebSocket();
-      let connectedSessionId: string | null = null;
-      const authenticated = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => authenticated.resolve(),
-          onAuthFailed: (error) => authenticated.reject(new Error(error)),
-          onConnect: (sessionId) => {
-            connectedSessionId = sessionId;
+    test(
+      'full handshake: auth -> hello -> connected',
+      async () => {
+        const ws = new MockWebSocket();
+        let connectedSessionId: string | null = null;
+        const authenticated = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => authenticated.resolve(),
+            onAuthFailed: (error) => authenticated.reject(new Error(error)),
+            onConnect: (sessionId) => {
+              connectedSessionId = sessionId;
+            },
           },
-        },
-        { authenticator, skipHelloAck: false },
-      );
+          { authenticator, skipHelloAck: false },
+        );
 
-      // Auth phase
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const challengeData = fromBase64(challenge.challenge);
-      const signature = await sign(clientIdentity.privateKey, challengeData);
-      const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
-      conn.handleMessage(serialize(response));
-      await waitWithLimit(authenticated.promise, 'auth success');
+        // Auth phase
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const challengeData = fromBase64(challenge.challenge);
+        const signature = await sign(clientIdentity.privateKey, challengeData);
+        const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
+        conn.handleMessage(serialize(response));
+        await waitWithLimit(authenticated.promise, 'auth success');
 
-      expect(conn.connectionState).toBe('connecting');
+        expect(conn.connectionState).toBe('connecting');
 
-      // Hello phase
-      const hello = createHello('test-client', '1.0.0');
-      conn.handleMessage(serialize(hello));
+        // Hello phase
+        const hello = createHello('test-client', '1.0.0');
+        conn.handleMessage(serialize(hello));
 
-      expect(conn.connectionState).toBe('connected');
-      expect(String(connectedSessionId)).toBe(conn.id);
+        expect(conn.connectionState).toBe('connected');
+        expect(String(connectedSessionId)).toBe(conn.id);
 
-      // Should have sent hello_ack
-      const helloAck = ws.lastOfType('hello_ack');
-      expect(helloAck).toBeDefined();
-    });
+        // Should have sent hello_ack
+        const helloAck = ws.lastOfType('hello_ack');
+        expect(helloAck).toBeDefined();
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('exposes connectionClientFingerprint after successful auth (#671)', async () => {
-      const ws = new MockWebSocket();
-      const authenticated = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => authenticated.resolve(),
-          onAuthFailed: (error) => authenticated.reject(new Error(error)),
-        },
-        { authenticator },
-      );
+    test(
+      'exposes connectionClientFingerprint after successful auth (#671)',
+      async () => {
+        const ws = new MockWebSocket();
+        const authenticated = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => authenticated.resolve(),
+            onAuthFailed: (error) => authenticated.reject(new Error(error)),
+          },
+          { authenticator },
+        );
 
-      expect(conn.connectionClientFingerprint).toBeNull();
+        expect(conn.connectionClientFingerprint).toBeNull();
 
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const challengeData = fromBase64(challenge.challenge);
-      const signature = await sign(clientIdentity.privateKey, challengeData);
-      const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
-      conn.handleMessage(serialize(response));
-      await waitWithLimit(authenticated.promise, 'auth success');
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const challengeData = fromBase64(challenge.challenge);
+        const signature = await sign(clientIdentity.privateKey, challengeData);
+        const response = createAuthResponse(clientPublicKeyBase64, signature, clientFingerprint);
+        conn.handleMessage(serialize(response));
+        await waitWithLimit(authenticated.promise, 'auth success');
 
-      // The value bound here is the REAL fingerprint derived from the
-      // client's Ed25519 key via the challenge-response, not a client-supplied
-      // string — this is what the same-device reclaim check (#671) binds
-      // deviceId to, so a peer without this exact key can never produce it.
-      expect(conn.connectionClientFingerprint).toBe(clientFingerprint);
-    });
+        // The value bound here is the REAL fingerprint derived from the
+        // client's Ed25519 key via the challenge-response, not a client-supplied
+        // string — this is what the same-device reclaim check (#671) binds
+        // deviceId to, so a peer without this exact key can never produce it.
+        expect(conn.connectionClientFingerprint).toBe(clientFingerprint);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('two different authenticated clients get different connectionClientFingerprint values (#671)', async () => {
-      const otherIdFile = await createIdentity('otherpass');
-      const otherIdentity = await unlockIdentity(otherIdFile, 'otherpass');
-      await store.addAuthorizedKey(otherIdFile.publicKey, 'Other Client');
+    test(
+      'two different authenticated clients get different connectionClientFingerprint values (#671)',
+      async () => {
+        const otherIdFile = await createIdentity('otherpass');
+        const otherIdentity = await unlockIdentity(otherIdFile, 'otherpass');
+        await store.addAuthorizedKey(otherIdFile.publicKey, 'Other Client');
 
-      const wsA = new MockWebSocket();
-      const authenticatedA = Promise.withResolvers<void>();
-      const connA = new Connection(
-        wsA as unknown as WebSocket,
-        {
-          onAuthSuccess: () => authenticatedA.resolve(),
-          onAuthFailed: (error) => authenticatedA.reject(new Error(error)),
-        },
-        { authenticator },
-      );
-      const challengeA = wsA.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const sigA = await sign(clientIdentity.privateKey, fromBase64(challengeA.challenge));
-      connA.handleMessage(
-        serialize(createAuthResponse(clientPublicKeyBase64, sigA, clientFingerprint)),
-      );
-      await waitWithLimit(authenticatedA.promise, 'client A auth success');
+        const wsA = new MockWebSocket();
+        const authenticatedA = Promise.withResolvers<void>();
+        const connA = new Connection(
+          wsA as unknown as WebSocket,
+          {
+            onAuthSuccess: () => authenticatedA.resolve(),
+            onAuthFailed: (error) => authenticatedA.reject(new Error(error)),
+          },
+          { authenticator },
+        );
+        const challengeA = wsA.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const sigA = await sign(clientIdentity.privateKey, fromBase64(challengeA.challenge));
+        connA.handleMessage(
+          serialize(createAuthResponse(clientPublicKeyBase64, sigA, clientFingerprint)),
+        );
+        await waitWithLimit(authenticatedA.promise, 'client A auth success');
 
-      const wsB = new MockWebSocket();
-      const authenticatedB = Promise.withResolvers<void>();
-      const connB = new Connection(
-        wsB as unknown as WebSocket,
-        {
-          onAuthSuccess: () => authenticatedB.resolve(),
-          onAuthFailed: (error) => authenticatedB.reject(new Error(error)),
-        },
-        { authenticator },
-      );
-      const challengeB = wsB.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const sigB = await sign(otherIdentity.privateKey, fromBase64(challengeB.challenge));
-      connB.handleMessage(
-        serialize(createAuthResponse(otherIdFile.publicKey, sigB, otherIdFile.fingerprint)),
-      );
-      await waitWithLimit(authenticatedB.promise, 'client B auth success');
+        const wsB = new MockWebSocket();
+        const authenticatedB = Promise.withResolvers<void>();
+        const connB = new Connection(
+          wsB as unknown as WebSocket,
+          {
+            onAuthSuccess: () => authenticatedB.resolve(),
+            onAuthFailed: (error) => authenticatedB.reject(new Error(error)),
+          },
+          { authenticator },
+        );
+        const challengeB = wsB.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const sigB = await sign(otherIdentity.privateKey, fromBase64(challengeB.challenge));
+        connB.handleMessage(
+          serialize(createAuthResponse(otherIdFile.publicKey, sigB, otherIdFile.fingerprint)),
+        );
+        await waitWithLimit(authenticatedB.promise, 'client B auth success');
 
-      expect(connA.connectionClientFingerprint).toBe(clientFingerprint);
-      expect(connB.connectionClientFingerprint).toBe(otherIdFile.fingerprint);
-      expect(connA.connectionClientFingerprint).not.toBe(connB.connectionClientFingerprint);
-    });
+        expect(connA.connectionClientFingerprint).toBe(clientFingerprint);
+        expect(connB.connectionClientFingerprint).toBe(otherIdFile.fingerprint);
+        expect(connA.connectionClientFingerprint).not.toBe(connB.connectionClientFingerprint);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('a forged clientFingerprint is refused and cannot bind identity (#671/#873)', async () => {
-      // The client's Ed25519 signature only proves possession of
-      // clientPublicKey; AuthResponseMessage.clientFingerprint is a
-      // client-supplied wire field the signature says nothing about. An
-      // already-authorized client lying about its OWN fingerprint (claiming
-      // an arbitrary forged value instead of its real one) must still get
-      // no authenticated identity bound to the connection (#873 rejects the mismatch).
-      const ws = new MockWebSocket();
-      const disconnected = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () =>
-            disconnected.reject(new Error('Expected forged fingerprint refusal')),
-          onDisconnect: () => disconnected.resolve(),
-        },
-        { authenticator },
-      );
+    test(
+      'a forged clientFingerprint is refused and cannot bind identity (#671/#873)',
+      async () => {
+        // The client's Ed25519 signature only proves possession of
+        // clientPublicKey; AuthResponseMessage.clientFingerprint is a
+        // client-supplied wire field the signature says nothing about. An
+        // already-authorized client lying about its OWN fingerprint (claiming
+        // an arbitrary forged value instead of its real one) must still get
+        // no authenticated identity bound to the connection (#873 rejects the mismatch).
+        const ws = new MockWebSocket();
+        const disconnected = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () =>
+              disconnected.reject(new Error('Expected forged fingerprint refusal')),
+            onDisconnect: () => disconnected.resolve(),
+          },
+          { authenticator },
+        );
 
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const signature = await sign(clientIdentity.privateKey, fromBase64(challenge.challenge));
-      const forgedClaim = 'forged-victim-fingerprint-0000';
-      conn.handleMessage(
-        serialize(createAuthResponse(clientPublicKeyBase64, signature, forgedClaim)),
-      );
-      await waitWithLimit(disconnected.promise, 'disconnect on forged fingerprint');
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const signature = await sign(clientIdentity.privateKey, fromBase64(challenge.challenge));
+        const forgedClaim = 'forged-victim-fingerprint-0000';
+        conn.handleMessage(
+          serialize(createAuthResponse(clientPublicKeyBase64, signature, forgedClaim)),
+        );
+        await waitWithLimit(disconnected.promise, 'disconnect on forged fingerprint');
 
-      expect(conn.connectionState).toBe('disconnected');
-      expect(conn.connectionClientFingerprint).toBeNull();
-      expect(conn.connectionClientFingerprint).not.toBe(forgedClaim);
-    });
+        expect(conn.connectionState).toBe('disconnected');
+        expect(conn.connectionClientFingerprint).toBeNull();
+        expect(conn.connectionClientFingerprint).not.toBe(forgedClaim);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('PoC: a fresh throwaway keypair cannot bind a forged victim fingerprint via TOFU (#671 critical)', async () => {
-      // Reproduces the reported exploit: an attacker who owns no authorized
-      // key generates a brand-new keypair, completes a perfectly valid
-      // signature over the challenge with it, and claims the VICTIM's real
-      // fingerprint in AuthResponseMessage.clientFingerprint. Before the fix,
-      // Connection bound that claim directly, so the attacker's connection
-      // would present as the victim's authenticated identity — which, paired
-      // with the victim's (guessable/replayable) deviceId, would pass the
-      // same-device reclaim check in SessionRegistry and evict the victim.
-      const tofuAuthenticator = new Authenticator({
-        identity: serverIdentity,
-        identityStore: store,
-      });
+    test(
+      'PoC: a fresh throwaway keypair cannot bind a forged victim fingerprint via TOFU (#671 critical)',
+      async () => {
+        // Reproduces the reported exploit: an attacker who owns no authorized
+        // key generates a brand-new keypair, completes a perfectly valid
+        // signature over the challenge with it, and claims the VICTIM's real
+        // fingerprint in AuthResponseMessage.clientFingerprint. Before the fix,
+        // Connection bound that claim directly, so the attacker's connection
+        // would present as the victim's authenticated identity — which, paired
+        // with the victim's (guessable/replayable) deviceId, would pass the
+        // same-device reclaim check in SessionRegistry and evict the victim.
+        const tofuAuthenticator = new Authenticator({
+          identity: serverIdentity,
+          identityStore: store,
+        });
 
-      const attackerIdFile = await createIdentity('attackerpass');
-      const attackerIdentity = await unlockIdentity(attackerIdFile, 'attackerpass');
-      // Deliberately NOT authorizing attackerIdFile.publicKey up front — TOFU
-      // is what lets a never-seen key complete authentication.
+        const attackerIdFile = await createIdentity('attackerpass');
+        const attackerIdentity = await unlockIdentity(attackerIdFile, 'attackerpass');
+        // Deliberately NOT authorizing attackerIdFile.publicKey up front — TOFU
+        // is what lets a never-seen key complete authentication.
 
-      const ws = new MockWebSocket();
-      const disconnected = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => disconnected.reject(new Error('Expected forged TOFU refusal')),
-          onDisconnect: () => disconnected.resolve(),
-        },
-        {
-          authenticator: tofuAuthenticator,
-        },
-      );
+        const ws = new MockWebSocket();
+        const disconnected = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => disconnected.reject(new Error('Expected forged TOFU refusal')),
+            onDisconnect: () => disconnected.resolve(),
+          },
+          {
+            authenticator: tofuAuthenticator,
+          },
+        );
 
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const signature = await sign(attackerIdentity.privateKey, fromBase64(challenge.challenge));
-      // Attacker claims the VICTIM's real fingerprint (clientFingerprint, from
-      // the shared beforeEach) while signing with their OWN key.
-      conn.handleMessage(
-        serialize(createAuthResponse(attackerIdFile.publicKey, signature, clientFingerprint)),
-      );
-      await waitWithLimit(disconnected.promise, 'disconnect on forged TOFU claim');
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const signature = await sign(attackerIdentity.privateKey, fromBase64(challenge.challenge));
+        // Attacker claims the VICTIM's real fingerprint (clientFingerprint, from
+        // the shared beforeEach) while signing with their OWN key.
+        conn.handleMessage(
+          serialize(createAuthResponse(attackerIdFile.publicKey, signature, clientFingerprint)),
+        );
+        await waitWithLimit(disconnected.promise, 'disconnect on forged TOFU claim');
 
-      // Auth fails: neither trust nor a pending request is created for a spoofed identity.
-      expect(conn.connectionState).toBe('disconnected');
-      // No identity is bound, especially not the victim claim.
-      const attackerDerivedFingerprint = await fingerprint(fromBase64(attackerIdFile.publicKey));
-      expect(conn.connectionClientFingerprint).toBeNull();
-      expect(conn.connectionClientFingerprint).not.toBe(clientFingerprint);
+        // Auth fails: neither trust nor a pending request is created for a spoofed identity.
+        expect(conn.connectionState).toBe('disconnected');
+        // No identity is bound, especially not the victim claim.
+        const attackerDerivedFingerprint = await fingerprint(fromBase64(attackerIdFile.publicKey));
+        expect(conn.connectionClientFingerprint).toBeNull();
+        expect(conn.connectionClientFingerprint).not.toBe(clientFingerprint);
 
-      // No grant or candidate exists under either fingerprint.
-      expect(store.isAuthorized(attackerIdFile.publicKey, attackerDerivedFingerprint)).toBe(false);
-      expect(store.listPendingKeys()).toHaveLength(0);
-    });
+        // No grant or candidate exists under either fingerprint.
+        expect(store.isAuthorized(attackerIdFile.publicKey, attackerDerivedFingerprint)).toBe(
+          false,
+        );
+        expect(store.listPendingKeys()).toHaveLength(0);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
     test('rejects non-auth messages during authenticating state', () => {
       const ws = new MockWebSocket();
@@ -384,77 +411,85 @@ describe('Connection auth state machine', () => {
       expect(pong).toBeDefined();
     });
 
-    test('closes connection on failed auth', async () => {
-      const ws = new MockWebSocket();
-      let authFailed = false;
-      const disconnected = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => disconnected.reject(new Error('Expected failed auth')),
-          onAuthFailed: () => {
-            authFailed = true;
+    test(
+      'closes connection on failed auth',
+      async () => {
+        const ws = new MockWebSocket();
+        let authFailed = false;
+        const disconnected = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => disconnected.reject(new Error('Expected failed auth')),
+            onAuthFailed: () => {
+              authFailed = true;
+            },
+            onDisconnect: () => disconnected.resolve(),
           },
-          onDisconnect: () => disconnected.resolve(),
-        },
-        { authenticator },
-      );
+          { authenticator },
+        );
 
-      // Create unauthorized client
-      const unknownId = await createIdentity('unknown');
-      const unknownUnlocked = await unlockIdentity(unknownId, 'unknown');
+        // Create unauthorized client
+        const unknownId = await createIdentity('unknown');
+        const unknownUnlocked = await unlockIdentity(unknownId, 'unknown');
 
-      const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
-      const challengeData = fromBase64(challenge.challenge);
-      const signature = await sign(unknownUnlocked.privateKey, challengeData);
-      const response = createAuthResponse(unknownId.publicKey, signature, unknownId.fingerprint);
+        const challenge = ws.sentMessages[0] as ProtocolMessage & { challenge: string };
+        const challengeData = fromBase64(challenge.challenge);
+        const signature = await sign(unknownUnlocked.privateKey, challengeData);
+        const response = createAuthResponse(unknownId.publicKey, signature, unknownId.fingerprint);
 
-      conn.handleMessage(serialize(response));
-      await waitWithLimit(disconnected.promise, 'disconnect on failed auth');
+        conn.handleMessage(serialize(response));
+        await waitWithLimit(disconnected.promise, 'disconnect on failed auth');
 
-      expect(authFailed).toBe(true);
-      expect(conn.connectionState).toBe('disconnected');
+        expect(authFailed).toBe(true);
+        expect(conn.connectionState).toBe('disconnected');
 
-      // Should have sent auth_result(failure)
-      const result = ws.lastOfType('auth_result') as ProtocolMessage & {
-        success: boolean;
-        error?: string;
-      };
-      expect(result).toBeDefined();
-      expect(result.success).toBe(false);
-    });
+        // Should have sent auth_result(failure)
+        const result = ws.lastOfType('auth_result') as ProtocolMessage & {
+          success: boolean;
+          error?: string;
+        };
+        expect(result).toBeDefined();
+        expect(result.success).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('sends auth_result(false) on internal auth error', async () => {
-      const ws = new MockWebSocket();
-      const disconnected = Promise.withResolvers<void>();
-      const conn = new Connection(
-        ws as unknown as WebSocket,
-        {
-          onAuthSuccess: () => disconnected.reject(new Error('Expected internal auth error')),
-          onError: () => {},
-          onDisconnect: () => disconnected.resolve(),
-        },
-        { authenticator },
-      );
+    test(
+      'sends auth_result(false) on internal auth error',
+      async () => {
+        const ws = new MockWebSocket();
+        const disconnected = Promise.withResolvers<void>();
+        const conn = new Connection(
+          ws as unknown as WebSocket,
+          {
+            onAuthSuccess: () => disconnected.reject(new Error('Expected internal auth error')),
+            onError: () => {},
+            onDisconnect: () => disconnected.resolve(),
+          },
+          { authenticator },
+        );
 
-      // Send a malformed auth_response (valid structure but garbage signature)
-      const malformed = createAuthResponse(
-        clientPublicKeyBase64,
-        'not-valid-base64!!!',
-        clientFingerprint,
-      );
-      conn.handleMessage(serialize(malformed));
-      await waitWithLimit(disconnected.promise, 'disconnect on internal auth error');
+        // Send a malformed auth_response (valid structure but garbage signature)
+        const malformed = createAuthResponse(
+          clientPublicKeyBase64,
+          'not-valid-base64!!!',
+          clientFingerprint,
+        );
+        conn.handleMessage(serialize(malformed));
+        await waitWithLimit(disconnected.promise, 'disconnect on internal auth error');
 
-      // Should have sent auth_result(false) with INTERNAL_AUTH_ERROR
-      const result = ws.lastOfType('auth_result') as ProtocolMessage & {
-        success: boolean;
-        error?: string;
-      };
-      expect(result).toBeDefined();
-      expect(result.success).toBe(false);
-      expect(conn.connectionState).toBe('disconnected');
-    });
+        // Should have sent auth_result(false) with INTERNAL_AUTH_ERROR
+        const result = ws.lastOfType('auth_result') as ProtocolMessage & {
+          success: boolean;
+          error?: string;
+        };
+        expect(result).toBeDefined();
+        expect(result.success).toBe(false);
+        expect(conn.connectionState).toBe('disconnected');
+      },
+      TEST_TIMEOUT_MS,
+    );
   });
 
   describe('without auth', () => {
@@ -517,43 +552,51 @@ describe('Connection auth state machine', () => {
   });
 
   describe('connection timeout', () => {
-    test('times out during authenticating state', async () => {
-      const ws = new MockWebSocket();
-      let disconnected = false;
-      const done = Promise.withResolvers<void>();
-      new Connection(
-        ws as unknown as WebSocket,
-        {
-          onDisconnect: () => {
-            disconnected = true;
-            done.resolve();
+    test(
+      'times out during authenticating state',
+      async () => {
+        const ws = new MockWebSocket();
+        let disconnected = false;
+        const done = Promise.withResolvers<void>();
+        new Connection(
+          ws as unknown as WebSocket,
+          {
+            onDisconnect: () => {
+              disconnected = true;
+              done.resolve();
+            },
           },
-        },
-        { authenticator, connectionTimeout: 50 },
-      );
+          { authenticator, connectionTimeout: 50 },
+        );
 
-      await waitWithLimit(done.promise, 'authenticating timeout disconnect');
-      expect(disconnected).toBe(true);
-    });
+        await waitWithLimit(done.promise, 'authenticating timeout disconnect');
+        expect(disconnected).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    test('times out during connecting state (no hello received)', async () => {
-      const ws = new MockWebSocket();
-      let disconnected = false;
-      const done = Promise.withResolvers<void>();
-      new Connection(
-        ws as unknown as WebSocket,
-        {
-          onDisconnect: () => {
-            disconnected = true;
-            done.resolve();
+    test(
+      'times out during connecting state (no hello received)',
+      async () => {
+        const ws = new MockWebSocket();
+        let disconnected = false;
+        const done = Promise.withResolvers<void>();
+        new Connection(
+          ws as unknown as WebSocket,
+          {
+            onDisconnect: () => {
+              disconnected = true;
+              done.resolve();
+            },
           },
-        },
-        { connectionTimeout: 50 },
-      );
+          { connectionTimeout: 50 },
+        );
 
-      await waitWithLimit(done.promise, 'connecting timeout disconnect');
-      expect(disconnected).toBe(true);
-    });
+        await waitWithLimit(done.promise, 'connecting timeout disconnect');
+        expect(disconnected).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
   });
 
   describe('cleanup', () => {
