@@ -344,18 +344,32 @@ export class TranscriptWatcher {
       this.fileOffset += bytesConsumed;
 
       for (const line of lines) {
-        const liveAppend = lineOffset >= this.replayThrough;
-        lineOffset += Buffer.byteLength(line, 'utf-8') + 1;
+        const lineStart = lineOffset;
+        const lineBytes = Buffer.byteLength(line, 'utf-8');
+        const liveAppend = lineStart >= this.replayThrough;
+        lineOffset += lineBytes + 1;
         const trimmed = line.trim();
         if (!trimmed) continue;
 
+        // Callers log these messages, so they carry no text from the line. A `JSON.parse` message
+        // can quote its input, and a callback's message can hold anything, so neither is passed on.
+        let raw: unknown;
         try {
-          const raw = JSON.parse(trimmed);
-          const entry = queuedCommandEntry(raw) ?? (raw as TranscriptEntry);
-          this.processEntry(entry, liveAppend);
+          raw = JSON.parse(trimmed);
         } catch {
           this.events.onError?.(
-            new Error(`Failed to parse transcript line: ${trimmed.slice(0, 100)}`),
+            new Error(`Failed to parse transcript line at byte ${lineStart} (${lineBytes} bytes)`),
+          );
+          continue;
+        }
+        try {
+          this.processEntry(queuedCommandEntry(raw) ?? (raw as TranscriptEntry), liveAppend);
+        } catch (error) {
+          const name = error instanceof Error ? error.name : typeof error;
+          this.events.onError?.(
+            new Error(
+              `Failed to handle transcript line at byte ${lineStart} (${lineBytes} bytes): ${name}`,
+            ),
           );
         }
       }
