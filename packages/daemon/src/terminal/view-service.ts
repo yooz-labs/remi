@@ -427,12 +427,17 @@ export class TerminalViewService {
     const request = correlation(ingress);
     const scheduled = owned.slot.schedule((deliver) => {
       let grantEntered = false;
+      let answered = false;
+      const refuse = (code: TerminalViewRefusalCode) => {
+        answered = true;
+        this.refuseRelay(connection, request, code);
+      };
       try {
         this.grant(owned.authority.publicKey, (currentEpoch) => {
           grantEntered = true;
           const fault = this.current(owned, currentEpoch);
           if (owned.state === 'retired' || fault === 'unavailable') {
-            this.refuseRelay(connection, request, 'unavailable');
+            refuse('unavailable');
             this.retire(owned);
             return;
           }
@@ -440,9 +445,11 @@ export class TerminalViewService {
           if (!frame) {
             // Lost quota ownership retires the capture; a live original context with
             // no frame is temporary parser/model/ledger pressure, not a new authority.
-            if (owned.authority.context.available) this.hold(owned, ingress);
-            else {
-              this.refuseRelay(connection, request, 'unavailable');
+            if (owned.authority.context.available) {
+              answered = owned.authority.proxy !== null;
+              this.hold(owned, ingress);
+            } else {
+              refuse('unavailable');
               this.retire(owned);
             }
             return;
@@ -466,6 +473,12 @@ export class TerminalViewService {
           let entered = false;
           try {
             const response = this.response(owned, ingress, frame.revision, frame.snapshot, fault);
+            answered = true;
+            // Relay refusals carry no screen and never have a native receipt behind them.
+            if (owned.authority.proxy && response.type === 'session_terminal_refused') {
+              connection.send(response);
+              return;
+            }
             entered = true;
             const outcome = deliver({
               message: response,
@@ -473,7 +486,7 @@ export class TerminalViewService {
               quarantine: () => finish(true),
             });
             if (outcome === 'unavailable' && owned.authority.proxy) {
-              this.refuseRelay(connection, request, 'busy');
+              refuse('busy');
             }
           } finally {
             if (!entered) finish(false);
@@ -481,7 +494,11 @@ export class TerminalViewService {
         });
       } catch (error) {
         if (grantWasBusy(error, grantEntered)) this.hold(owned, ingress);
-        else this.retire(owned); // Never replay after callback entry or uncertain lock release.
+        else {
+          // A fault after native delivery or refusal cannot produce a second reply.
+          if (!answered) refuse('unavailable');
+          this.retire(owned);
+        }
       }
       return undefined;
     });

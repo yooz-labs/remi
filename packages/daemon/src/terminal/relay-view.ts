@@ -276,6 +276,7 @@ export class RelayTerminalView {
       this.refuse(pending.request, closed ? 'unavailable' : 'expired');
     }
     if (read && clock >= read.deadline) this.endRead('expired');
+    // The hub also checks frame.current() inside the grant lock at counter assignment.
     else if (read && (read.socket.readyState !== WebSocket.OPEN || read.frame?.current() === false))
       this.endRead('unavailable');
 
@@ -306,7 +307,7 @@ export class RelayTerminalView {
         );
       } catch {
         this.log('unavailable');
-        prefix.pingStarted = true;
+        // No counter was assigned. A later tick retries unless the hub retires the channel.
       }
       return;
     }

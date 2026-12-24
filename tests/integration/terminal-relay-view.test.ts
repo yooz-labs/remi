@@ -53,7 +53,10 @@ import { SessionBindingStore } from '../../packages/daemon/src/session/session-b
 import { SessionRegistryFile } from '../../packages/daemon/src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../packages/daemon/src/session/session-registry.ts';
 import { SessionStore } from '../../packages/daemon/src/session/session-store.ts';
-import { withInterprocessFileLockNonblocking } from '../../packages/daemon/src/storage/interprocess-file-lock.ts';
+import {
+  InterprocessFileLockError,
+  withInterprocessFileLockNonblocking,
+} from '../../packages/daemon/src/storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from '../../packages/daemon/src/terminal/capture-host.ts';
 import type { BoundedScreen } from '../../packages/daemon/src/terminal/screen.ts';
 import { TerminalViewService } from '../../packages/daemon/src/terminal/view-service.ts';
@@ -240,7 +243,7 @@ async function startTerminal(
         adapter.sendRaw(
           id,
           createHelloAck('owned child', sessionId, {
-            ...binding,
+            binding: { identity: binding, transcriptPath: null },
             attachState: 'attached',
             capabilities: service.isAvailable(id) ? ['terminal_view'] : [],
           }),
@@ -406,7 +409,8 @@ async function startTerminal(
     const request = { ...open, ...envelope() };
     await send(request);
     const opened = await reply(request);
-    if (opened.type !== 'session_terminal_opened') throw new Error('Terminal did not open');
+    if (opened.type !== 'session_terminal_opened')
+      throw new Error(`Terminal did not open: ${JSON.stringify(opened)}`);
     return opened.viewId;
   }
   async function holdList() {
@@ -483,6 +487,7 @@ async function startTerminal(
     const peers = Reflect.get(hub, 'peers') as Map<
       string,
       {
+        cid: string;
         proxy?: ChildProxy;
         terminal?: object;
       }
@@ -493,6 +498,14 @@ async function startTerminal(
   }
   const waitingSnapshot = () => !!Reflect.get(relayPeer().terminal ?? {}, 'read')?.frame;
   const waitingForPong = () => !!Reflect.get(relayPeer().terminal ?? {}, 'prefix')?.pingEmitted;
+  const charged = () =>
+    JSON.parse(readFileSync(join(home, 'terminal-view/reservations.json'), 'utf8'));
+  const waitForViews = (count: number) =>
+    until(
+      () =>
+        charged().records.filter((row: { kind: string }) => row.kind === 'view').length === count,
+      `ledger has ${count} view reservations`,
+    );
   return {
     send,
     sendOriginal,
@@ -517,12 +530,15 @@ async function startTerminal(
     logs,
     url,
     machineKey,
+    deviceHome,
     otherDeviceHome,
     trust,
     device,
     live,
     liveEntry,
     capture,
+    sessions,
+    bindings,
     service,
     adapter,
     isDisconnected: () => disconnected,
@@ -533,7 +549,8 @@ async function startTerminal(
     chat,
     holdNo,
     answerNo: () => createAnswer(sessionId, question.id, 'No', binding.harnessSessionId),
-    charged: () => JSON.parse(readFileSync(join(home, 'terminal-view/reservations.json'), 'utf8')),
+    charged,
+    waitForViews,
   };
 }
 
@@ -813,10 +830,9 @@ test('Revocation after capture suppresses the waiting snapshot', async () => {
     });
     expect(f.trust.removeAuthorizedKey(f.device.fingerprint)).toBe(true);
     Reflect.set(peer, 'pendingApplications', 0);
-    await until(() => f.logs.includes('unavailable') || f.isDisconnected(), 'revoked send refused');
+    await until(() => Reflect.get(peer, 'cancelled') === true, 'hub retired the revoked peer');
     expect(snapshotQueued).toBe(false);
     expect(f.available()).toBe(true);
-    await Bun.sleep(100);
     expect(
       f.messages.find(
         (message) => message.type === 'session_terminal_snapshot' && message.requestId === read.id,
@@ -877,7 +893,138 @@ test('An unmatched child snapshot releases on its ordered native receipt', async
   });
 }, 15_000);
 
-test('Close answers a waiting read once and permits immediate reopen', async () => {
+test('Proxy close after the child sends a read waits for its native pong', async () => {
+  await withTerminal(async (f) => {
+    const connection = f.adapter.directConnections()[0];
+    if (!connection) throw new Error('Missing terminal child');
+    const peer = f.relayPeer();
+    const view = await f.openView();
+    const native = Reflect.get(connection, 'ws') as { send(text: string): number };
+    const send = native.send;
+    const read = f.read(view);
+    let closedAfterFrame = false;
+    native.send = function (text) {
+      const result = send.call(this, text);
+      const frame = deserialize(text);
+      if (frame?.type === 'session_terminal_snapshot' && frame.requestId === read.id) {
+        closedAfterFrame = true;
+        // Same turn as the native send, before the hub can receive and pong the frame.
+        f.hub.closeConnection(peer.cid);
+      }
+      return result;
+    };
+    await f.send(read);
+    await until(() => closedAfterFrame, 'proxy closed after the child handled the read');
+    await until(() => f.adapter.directConnections().length === 0, 'child socket closed');
+    expect(f.available()).toBe(true);
+    await f.waitForViews(0);
+    expect(f.messages.some((m) => m.type === 'session_terminal_snapshot')).toBe(false);
+  });
+}, 15_000);
+
+test.each(['deadline', 'hub shutdown'] as const)(
+  'A child that never answers a disconnected device closes on %s',
+  async (ending) => {
+    await withTerminal(async (f) => {
+      const view = await f.openView();
+      const read = f.read(view);
+      const handle = f.service.handle;
+      let received = false;
+      f.service.handle = function (id, ingress) {
+        if (ingress.kind === 'request' && ingress.request.id === read.id) received = true;
+        else handle.call(this, id, ingress);
+      };
+      await f.send(read);
+      await until(() => received, 'forwarded read reached the silent child');
+      const drains = Reflect.get(f.hub, 'drainingTerminalChildren') as Set<() => void>;
+      const closePeer = Reflect.get(f.hub, 'closePeer') as (
+        peer: unknown,
+        orderly?: boolean,
+      ) => Promise<void>;
+      let drainStarted: boolean | undefined;
+      Reflect.set(f.hub, 'closePeer', (peer: unknown, orderly?: boolean) => {
+        const result = closePeer.call(f.hub, peer, orderly);
+        drainStarted ??= drains.size === 1;
+        return result;
+      });
+      f.disconnect?.();
+      await until(() => drainStarted !== undefined, 'hub ended the device channel');
+      expect(drainStarted).toBe(true);
+      if (ending === 'hub shutdown') {
+        const stopped = f.hub.stop();
+        expect(drains.size).toBe(0);
+        await stopped;
+      }
+      await until(() => f.adapter.directConnections().length === 0, 'silent child socket closed');
+      expect(drains.size).toBe(0);
+      expect(f.available()).toBe(true);
+    });
+  },
+  15_000,
+);
+
+test.each([1, 2, 3, 4])(
+  'Device disconnects 0 to 5 ms after reads (batch %i)',
+  async () => {
+    await withTerminal(async (f) => {
+      f.disconnect?.();
+      await until(
+        () => f.adapter.directConnections().length === 0,
+        'initial fixture socket closed',
+      );
+      for (let delay = 0; delay <= 5; delay++) {
+        const received: ProtocolMessage[] = [];
+        let failure: unknown;
+        const phone = await openTerminalPeer(
+          f.url,
+          f.deviceHome,
+          f.machineKey,
+          (message) => received.push(message),
+          (error) => {
+            failure = error;
+          },
+        );
+        try {
+          await phone.send(createHello('reconnected device', 'terminal'));
+          await until(
+            () => received.some((m) => m.type === 'hello_ack' && m.sessionId === null),
+            'machine hello',
+          );
+          await phone.send(
+            createHello('reconnected device', 'terminal', { resumeSessionId: f.open.sessionId }),
+          );
+          await until(
+            () => received.some((m) => m.type === 'hello_ack' && m.sessionId === f.open.sessionId),
+            'child hello',
+          );
+          const open = { ...f.open, timestamp: now(), id: randomUUID() };
+          await phone.send(open);
+          const opened = () =>
+            received.find(
+              (m): m is Extract<ProtocolMessage, { type: 'session_terminal_opened' }> =>
+                m.type === 'session_terminal_opened' && m.requestId === open.id,
+            );
+          await until(() => failure !== undefined || opened() !== undefined, 'reopened terminal');
+          const view = opened();
+          if (!view) throw failure ?? new Error('Missing reopened view');
+          await phone.send(f.read(view.viewId));
+          if (delay) await Bun.sleep(delay);
+        } finally {
+          phone.socket.close();
+        }
+        await until(
+          () => f.adapter.directConnections().length === 0,
+          'child gone after timed phone loss',
+        );
+        expect(f.available()).toBe(true);
+        await f.waitForViews(0);
+      }
+    });
+  },
+  30_000,
+);
+
+test('Close answers a waiting read once and permits reopen after retirement', async () => {
   await withTerminal(async (f) => {
     const view = await f.openView();
     const release = await f.holdList();
@@ -889,6 +1036,7 @@ test('Close answers a waiting read once and permits immediate reopen', async () 
     await f.send(close);
     expect(await f.reply(read)).toMatchObject({ code: 'unavailable' });
     expect((await f.reply(close)).type).toBe('session_terminal_closed');
+    await f.waitForViews(0);
     const next = f.read(await f.openView());
     await f.send(next);
     release();
@@ -930,7 +1078,340 @@ test('A Relay open answers busy when its device view quota is in use', async () 
       first.retire();
       second.retire();
     }
+    await f.waitForViews(0);
     await f.openView();
+  });
+}, 15_000);
+
+test('A changed child binding ends a waiting snapshot with binding_changed', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const release = await f.holdList();
+    const read = f.read(view);
+    await f.send(read);
+    await until(f.waitingSnapshot, 'snapshot queued under the original binding');
+    const harnessSessionId = randomUUID();
+    f.bindings.update(read.sessionId, harnessSessionId);
+    const child = f.adapter.directConnections()[0];
+    child?.send(
+      createHelloAck('rebound child', read.sessionId, {
+        binding: { identity: { ...f.open.binding, harnessSessionId }, transcriptPath: null },
+        attachState: 'attached',
+        capabilities: ['terminal_view'],
+      }),
+    );
+    await f.wait(
+      (m): m is Extract<ProtocolMessage, { type: 'hello_ack' }> =>
+        m.type === 'hello_ack' && m.harnessSessionId === harnessSessionId,
+    );
+    expect(await f.reply(read)).toMatchObject({ code: 'binding_changed' });
+    release();
+    expect(f.messages.some((m) => m.type === 'session_terminal_snapshot')).toBe(false);
+  });
+}, 15_000);
+
+test.each(['detached', 'without capability'] as const)(
+  'Child hello %s ends an unanswered open',
+  async (state) => {
+    await withTerminal(async (f) => {
+      const child = f.adapter.directConnections()[0];
+      if (!child) throw new Error('Missing child');
+      let opened = false;
+      const send = child.send;
+      child.send = function (message) {
+        if (message.type !== 'session_terminal_opened') return send.call(this, message);
+        opened = true; // The service opened the view, but this response never leaves the child.
+      };
+      await f.send(f.open);
+      await until(() => opened, 'child open executed');
+      child.send(
+        createHelloAck('changed child', f.open.sessionId, {
+          binding: { identity: f.open.binding, transcriptPath: null },
+          attachState: state === 'detached' ? 'queued' : 'attached',
+          capabilities: state === 'detached' ? ['terminal_view'] : [],
+        }),
+      );
+      expect(await f.reply(f.open)).toMatchObject({ code: 'unavailable' });
+    });
+  },
+  15_000,
+);
+
+test('Terminal queue reserves replies and forwards each pending ID only once', async () => {
+  await withTerminal(async (f) => {
+    const child = f.adapter.directConnections()[0];
+    if (!child) throw new Error('Missing child');
+    const opened: ProtocolMessage[] = [];
+    const send = child.send;
+    child.send = function (message) {
+      if (message.type === 'session_terminal_opened') opened.push(message);
+      else send.call(this, message);
+    };
+    await f.send(f.open);
+    await until(() => opened.length === 1, 'first open reserved at the hub');
+    await f.send(f.open);
+    await until(() => f.logs.includes('busy') || opened.length > 1, 'duplicate reached the hub');
+    expect(opened).toHaveLength(1);
+
+    const terminal = f.relayPeer().terminal;
+    if (!terminal) throw new Error('Missing terminal lane');
+    Reflect.set(terminal, 'sendingControl', true);
+    const burst = Array.from({ length: 8 }, () => ({ ...f.open, id: randomUUID() }));
+    for (const request of burst) await f.send(request);
+    const refused = burst[6];
+    const dropped = burst[7];
+    if (!refused || !dropped) throw new Error('Missing overflow requests');
+    await until(
+      () => f.logs.filter((line) => line === 'busy').length >= 2 || opened.length > 7,
+      'overflow reached the full control queue',
+    );
+    Reflect.set(terminal, 'sendingControl', false);
+    expect(f.logs.filter((line) => line === 'busy')).toHaveLength(2);
+    expect(opened).toHaveLength(7);
+    expect(await f.reply(refused)).toMatchObject({ code: 'busy' });
+    expect(f.messages.some((m) => 'requestId' in m && m.requestId === dropped.id)).toBe(false);
+  });
+}, 15_000);
+
+test('Unanswered child open and close both expire at the hub', async () => {
+  await withTerminal(async (f) => {
+    const child = f.adapter.directConnections()[0];
+    if (!child) throw new Error('Missing child');
+    let viewId: string | undefined;
+    let closed = false;
+    const send = child.send;
+    child.send = function (message) {
+      if (message.type === 'session_terminal_opened') viewId = message.viewId;
+      else if (message.type === 'session_terminal_closed') closed = true;
+      else send.call(this, message);
+    };
+    await f.send(f.open);
+    await until(() => viewId !== undefined, 'child opened without delivering its response');
+    if (!viewId) throw new Error('Missing child view');
+    const close = f.close(viewId);
+    await f.send(close);
+    await until(() => closed, 'child closed without delivering its response');
+    expect(await f.reply(f.open, 18_000)).toMatchObject({ code: 'expired' });
+    expect(await f.reply(close, 18_000)).toMatchObject({ code: 'expired' });
+  });
+}, 25_000);
+
+test('Queued opened becomes unavailable when its child loses authority', async () => {
+  await withTerminal(async (f) => {
+    const terminal = f.relayPeer().terminal;
+    if (!terminal) throw new Error('Missing terminal lane');
+    Reflect.set(terminal, 'sendingControl', true);
+    await f.send(f.open);
+    await until(() => Reflect.get(terminal, 'controls').length === 1, 'opened queued at hub');
+    f.live.register({
+      ...f.liveEntry,
+      startedAt: new Date(Date.parse(f.liveEntry.startedAt) + 1).toISOString(),
+    });
+    Reflect.set(terminal, 'sendingControl', false);
+    expect(await f.reply(f.open)).toMatchObject({ code: 'unavailable' });
+  });
+}, 15_000);
+
+test.each(['incoming frame', 'native buffer', 'last send slot'] as const)(
+  'Terminal yields to ordinary work at the %s boundary',
+  async (stage) => {
+    await withTerminal(async (f) => {
+      const peer = f.relayPeer();
+      const terminal = peer.terminal;
+      if (!terminal) throw new Error('Missing terminal lane');
+      const view = await f.openView();
+      const read = f.read(view);
+      const control = stage === 'last send slot';
+      const request = control ? { ...f.open, id: randomUUID() } : read;
+      const socket = Reflect.get(peer, 'ws') as WebSocket;
+      if (stage === 'incoming frame') Reflect.set(peer, 'pendingFrames', 1);
+      if (stage === 'native buffer')
+        Object.defineProperty(socket, 'bufferedAmount', { configurable: true, value: 1 });
+      if (control) Reflect.set(peer, 'pendingSends', relayV2.MAX_PENDING_SENDS - 1);
+
+      const advance = Reflect.get(terminal, 'advance') as (clock: number) => void;
+      let checked = false;
+      let retained = false;
+      const workWaiting = () =>
+        control ? Reflect.get(terminal, 'controls').length === 1 : f.waitingSnapshot();
+      Reflect.set(terminal, 'advance', (clock: number) => {
+        const waiting = workWaiting();
+        advance.call(terminal, clock);
+        if (waiting && !checked) {
+          checked = true;
+          retained = workWaiting() && !Reflect.get(terminal, 'sendingControl');
+        }
+      });
+      await f.send(request);
+      await until(() => checked, 'hub considered the terminal send under pressure');
+      expect(retained).toBe(true);
+      if (stage === 'incoming frame') Reflect.set(peer, 'pendingFrames', 0);
+      if (stage === 'native buffer') Reflect.deleteProperty(socket, 'bufferedAmount');
+      if (control) Reflect.set(peer, 'pendingSends', 0);
+      expect((await f.reply(request)).type).toBe(
+        control ? 'session_terminal_opened' : 'session_terminal_snapshot',
+      );
+    });
+  },
+  15_000,
+);
+
+test.each(['attachment changed', 'slot refused', 'scheduled read threw'] as const)(
+  'Child read receives one refusal when %s',
+  async (fault) => {
+    await withTerminal(async (f) => {
+      const child = f.adapter.directConnections()[0];
+      if (!child) throw new Error('Missing child');
+      const native = Reflect.get(child, 'ws') as { getBufferedAmount(): number };
+      const getBufferedAmount = native.getBufferedAmount;
+      let blockNative = false;
+      // The real slot captures this function on open. Only its native preflight is faulted.
+      native.getBufferedAmount = function () {
+        return blockNative ? 1 : getBufferedAmount.call(this);
+      };
+      const view = await f.openView();
+      if (fault === 'attachment changed') {
+        const attachment = f.sessions.getAttachmentToken(child.id);
+        f.sessions.detachConnection(child.id);
+        f.sessions.attachConnection(f.open.sessionId, child.id);
+        expect(f.sessions.getAttachmentToken(child.id)).not.toBe(attachment);
+      } else if (fault === 'slot refused') {
+        blockNative = true;
+      } else {
+        const response = Reflect.get(f.service, 'response');
+        Reflect.set(f.service, 'response', (...args: unknown[]) => {
+          response.apply(f.service, args);
+          throw new Error('Injected failure before native send');
+        });
+      }
+      const read = f.read(view);
+      const responses: ProtocolMessage[] = [];
+      const send = child.send;
+      child.send = function (message) {
+        if ('requestId' in message && message.requestId === read.id) responses.push(message);
+        send.call(this, message);
+      };
+      await f.send(read);
+      expect(await f.reply(read)).toMatchObject({
+        code: fault === 'scheduled read threw' ? 'unavailable' : 'busy',
+      });
+      expect(responses).toHaveLength(1);
+      expect(f.available()).toBe(true);
+    });
+  },
+  15_000,
+);
+
+test('A grant failure after counter assignment keeps the original result and challenge', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const withGrant = f.trust.withAuthorizationEpochNonblocking;
+    const enqueue = Reflect.get(f.hub, 'enqueue') as (
+      peer: unknown,
+      bytes: Uint8Array,
+    ) => Promise<void>;
+    let snapshotAssigned = false;
+    let assignments = 0;
+    Reflect.set(f.hub, 'enqueue', (peer: unknown, bytes: Uint8Array) => {
+      const result = enqueue.call(f.hub, peer, bytes);
+      if (deserialize(new TextDecoder().decode(bytes))?.type === 'session_terminal_snapshot') {
+        snapshotAssigned = true;
+        assignments++;
+      }
+      return result;
+    });
+    f.trust.withAuthorizationEpochNonblocking = function (key, operation, migrate) {
+      const result = withGrant.call(this, key, operation, migrate);
+      if (snapshotAssigned) {
+        snapshotAssigned = false;
+        throw new InterprocessFileLockError('owned grant', 'injected failure after assignment');
+      }
+      return result as ReturnType<typeof operation>;
+    };
+    const read = f.read(view);
+    await f.send(read);
+    const snapshot = await f.reply(read);
+    expect(snapshot.type).toBe('session_terminal_snapshot');
+    const ping = await f.pingAfter(f.messages.indexOf(snapshot));
+    await f.send(createPong(ping.id));
+    await until(
+      () => !Reflect.get(f.relayPeer().terminal ?? {}, 'prefix'),
+      'original prefix settled',
+    );
+    expect(assignments).toBe(1);
+    expect(f.messages.filter((m) => 'requestId' in m && m.requestId === read.id)).toHaveLength(1);
+  });
+}, 15_000);
+
+test('A non-retryable grant fault before sending the challenge retries', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const enqueue = Reflect.get(f.hub, 'enqueueTerminal') as (
+      peer: unknown,
+      original: string,
+      current?: () => boolean,
+    ) => Promise<void> | undefined;
+    let fail = true;
+    Reflect.set(
+      f.hub,
+      'enqueueTerminal',
+      (peer: unknown, original: string, current?: () => boolean) => {
+        const send = () => enqueue.call(f.hub, peer, original, current);
+        if (!fail || deserialize(original)?.type !== 'ping') return send();
+        fail = false;
+        const path = join(f.home, 'authorized_keys.json');
+        // Creating a lock beneath a regular file fails before the grant callback.
+        Reflect.set(f.trust, 'authorizedKeysPath', join(path, 'keys'));
+        try {
+          return send();
+        } finally {
+          Reflect.set(f.trust, 'authorizedKeysPath', path);
+        }
+      },
+    );
+    const read = f.read(view);
+    await f.send(read);
+    const snapshot = await f.reply(read);
+    const ping = await f.pingAfter(f.messages.indexOf(snapshot));
+    expect(fail).toBe(false);
+    expect(f.logs).toContain('unavailable');
+    await f.send(createPong(ping.id));
+    await until(
+      () => !Reflect.get(f.relayPeer().terminal ?? {}, 'prefix'),
+      'retried challenge settled',
+    );
+  });
+}, 15_000);
+
+test('Revoking the grant before a challenge stops the terminal timer', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const relay = f.relayPeer();
+    const terminal = relay.terminal;
+    if (!terminal) throw new Error('Missing terminal lane');
+    const send = Reflect.get(f.hub, 'enqueueTerminal') as (
+      peer: unknown,
+      original: string,
+      current?: () => boolean,
+    ) => Promise<void> | undefined;
+    let challenge: string | undefined;
+    Reflect.set(
+      f.hub,
+      'enqueueTerminal',
+      (peer: unknown, original: string, current?: () => boolean) => {
+        const message = deserialize(original);
+        if (!challenge && message?.type === 'ping') {
+          challenge = message.id;
+          expect(f.trust.removeAuthorizedKey(f.device.fingerprint)).toBe(true);
+        }
+        return send.call(f.hub, peer, original, current);
+      },
+    );
+    await f.send(f.read(view));
+    await until(() => challenge !== undefined, 'hub attempted the challenge after the snapshot');
+    expect(Reflect.get(relay, 'cancelled')).toBe(true);
+    expect(Reflect.get(terminal, 'timer')).toBeUndefined();
+    expect(f.messages.some((m) => m.type === 'ping' && m.id === challenge)).toBe(false);
   });
 }, 15_000);
 

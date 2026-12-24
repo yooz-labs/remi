@@ -245,6 +245,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private readonly peers = new Map<string, Peer>();
   /** Peers whose close is still running (a pipe in its orderly grace, #1225), for `stop()`. */
   private readonly closingPeers = new Set<Peer>();
+  private readonly drainingTerminalChildren = new Set<() => void>();
   private readonly offers = new Map<string, Offer>();
   private readonly locals = new Map<string, (text: string) => void>();
   private readonly devices: RelayDeviceStore;
@@ -945,6 +946,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           if (peer.terminalAdvertised) terminal.frame(socket, message, original, current);
         },
         forgetSession: (sessionId, code) => terminal.forgetSession(sessionId, code),
+        drains: () => (this.running ? this.drainingTerminalChildren : undefined),
       },
     );
     // This scope intentionally has no application Hello. Its restricted RPCs
@@ -1247,18 +1249,19 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)
     )
       throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+    // The Channel enforces the hard cap. Leave its last slot for ordinary traffic.
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS - 1) return;
     // The emitter rechecks channel authority after encryption. This check protects the
     // original grant and enrollment at counter assignment without closing on a busy lock.
     let entered = false;
+    let revoked = false;
     let sending: Promise<void> | undefined;
     try {
       return this.cfg.trust.withAuthorizationEpochNonblocking(authority.publicKey, (epoch) => {
         entered = true;
-        if (
-          !this.subscriptions.isCurrentAuthorityInsideLock(authority, epoch) ||
-          (childCurrent && !childCurrent())
-        )
+        revoked = !this.subscriptions.isCurrentAuthorityInsideLock(authority, epoch);
+        // The lane checks childCurrent before scheduling. Recheck at counter assignment.
+        if (revoked || (childCurrent && !childCurrent()))
           throw new Error('TERMINAL_VIEW_UNAVAILABLE');
         sending = this.enqueue(peer, new TextEncoder().encode(original));
         return sending;
@@ -1269,6 +1272,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         this.log('unavailable');
         return sending;
       }
+      if (revoked) void this.closePeer(peer, true);
       if (!entered && error instanceof InterprocessFileLockError && error.retryable) return;
       throw error;
     }
@@ -1386,6 +1390,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.connection?.handleMessage(serialize(message));
       return;
     }
+    // The verified child's detach ack repeats this if the child detached independently.
     if (message.type === 'detach_session') peer.terminal?.forgetSession(message.sessionId);
     if (message.type === 'session_list_request') {
       if (peer.listing) {
@@ -1812,6 +1817,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    for (const finish of this.drainingTerminalChildren) finish();
     clearInterval(this.pushLeaseTimer);
     this.pushLeaseTimer = undefined;
     if (this.reconnect) clearTimeout(this.reconnect);
