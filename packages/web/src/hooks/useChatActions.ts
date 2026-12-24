@@ -14,6 +14,7 @@ import {
 } from '@/lib/composer-draft';
 import { projectComposerReadiness } from '@/lib/composer-readiness';
 import { usesStructuredChat } from '@/lib/legacy-composer';
+import { newestEntryTime } from '@/lib/message-dedup';
 import {
   EMPTY_PENDING_SENDS,
   type PendingSendMap,
@@ -127,7 +128,13 @@ export function useChatRefMirrors({
 }
 
 /** An entry of the history that no request of this page has a part in any more. */
-function asOwnEntry({ chatSubmission: _request, unsent: _unsent, ...entry }: UIMessage): UIMessage {
+function asOwnEntry({
+  chatSubmission: _request,
+  unsent: _unsent,
+  imageCount: _images,
+  entryInDoubt: _doubt,
+  ...entry
+}: UIMessage): UIMessage {
   return { ...entry, id: entry.entryUuid as UUID, state: 'read' };
 }
 
@@ -264,8 +271,16 @@ export function useChatActions({
   );
   useEffect(() => {
     const rows = imageRowsRef.current;
-    for (const { id, imageCount } of messages)
+    for (const { id, imageCount, entryInDoubt, entryUuid, chatSubmission } of messages)
       if (imageCount && !rows.has(id)) rows.set(id, null);
+      // Its entry shows none. Until the outcome is known, a refusal can still bring the message back.
+      else if (
+        entryInDoubt &&
+        entryUuid &&
+        chatSubmission?.outcome !== 'pending' &&
+        chatSubmission?.outcome !== 'queued'
+      )
+        forgetSentImages({ requestId: id });
     for (const [id, timer] of rows)
       if (timer === null && !imageRowIsHere(id))
         rows.set(
@@ -640,6 +655,7 @@ export function useChatActions({
       // Taken from the draft. Every outcome comes later, and compares with this.
       revision = touchDraft(key);
       setSendRefusal(null);
+      const sentAfter = newestEntryTime(messagesRef.current, sessionId);
       sent = {
         id,
         sessionId,
@@ -651,6 +667,7 @@ export function useChatActions({
         isEditing: false,
         source: 'optimistic',
         imageCount: handoff.imageCount,
+        ...(sentAfter && { sentAfter }),
         chatSubmission: { outcome: 'pending', label: 'Sending…' },
       };
       const row = sent;

@@ -29,38 +29,52 @@ export interface IncomingMessage {
 
 export type DedupResult =
   | { readonly action: 'add' }
-  | { readonly action: 'replace'; readonly replaceIndex: number; readonly preserveId?: string }
+  | {
+      readonly action: 'replace';
+      readonly replaceIndex: number;
+      readonly preserveId?: string;
+      /** Every message that the entry can be, when one of several has images and nobody can know. */
+      readonly inDoubt?: ReadonlySet<number>;
+    }
   | { readonly action: 'skip' };
 
+/** How a message names an image file for an agent that takes it by its path (ADR 0042). */
+const IMAGE_REFERENCE = /\s*@"[^"\n]+"\s*$/;
+
+/** Whether an entry has the text of this message, also when its image files are named after it. */
 export function isSameText(
   row: UIMessage,
   entry: Pick<IncomingMessage, 'sessionId' | 'sender' | 'content'>,
 ): boolean {
-  return (
-    row.sessionId === entry.sessionId &&
-    row.sender === entry.sender &&
-    row.content === entry.content
-  );
+  if (row.sessionId !== entry.sessionId || row.sender !== entry.sender) return false;
+  if (row.content === entry.content) return true;
+  if (!row.imageCount) return false;
+  let words = entry.content;
+  for (let image = 0; image < row.imageCount; image++) {
+    if (!IMAGE_REFERENCE.test(words)) return false;
+    words = words.replace(IMAGE_REFERENCE, '');
+  }
+  return words.trim() === row.content.trim();
 }
 
-/** The two clocks can differ by this much. */
-const CLOCK_SKEW_MS = 5000;
+/** The time of the newest history entry that a session shows, on the host's clock. */
+export function newestEntryTime(
+  rows: readonly UIMessage[],
+  sessionId: string,
+): UIMessage['timestamp'] | undefined {
+  let newest: UIMessage['timestamp'] | undefined;
+  for (const { sessionId: session, entryUuid, timestamp } of rows)
+    if (session === sessionId && entryUuid && !(Date.parse(newest ?? '') >= Date.parse(timestamp)))
+      newest = timestamp;
+  return newest;
+}
 
-/**
- * Whether an entry is certainly this message with images, the only one that waits with this text:
- * the host accepted it before, no other entry with the text came since it was sent, and the entry is
- * not older than the message. A wrong picture is worse than none, so any doubt says no. Then the
- * entry is a row of its own, and this one keeps its picture and its state.
- */
-function isOwnEntry(row: UIMessage, entry: IncomingMessage): boolean {
-  const older =
-    entry.timestamp !== undefined &&
-    Date.parse(entry.timestamp) < Date.parse(row.timestamp) - CLOCK_SKEW_MS;
+/** Whether the host wrote the entry before the message was sent. Both times are the host's own. */
+function isOlder(entry: IncomingMessage, row: UIMessage): boolean {
   return (
-    row.chatSubmission?.outcome === 'accepted' &&
-    !row.entryInDoubt &&
-    !row.inputMayBePartial &&
-    !older
+    entry.timestamp !== undefined &&
+    row.sentAfter !== undefined &&
+    Date.parse(entry.timestamp) <= Date.parse(row.sentAfter)
   );
 }
 
@@ -70,7 +84,9 @@ function isOwnEntry(row: UIMessage, entry: IncomingMessage): boolean {
  *
  * Three-way dedup handles: optimistic (user-sent) + PTY echo + transcript.
  *
- * A message with images is replaced only by an entry that is certainly its own (`isOwnEntry`).
+ * An entry always takes the place of the oldest message that waits with its text, so that no message
+ * stands twice. When several wait and one of them has images, nobody can know whose entry it is, and
+ * from then on none of their entries shows an image or a count (`inDoubt`).
  *
  * When replacing an optimistic or PTY message, `preserveId` is set to the
  * original message's `id` so the caller can keep the same React key and
@@ -86,15 +102,24 @@ export function deduplicateMessage(
     // and no entryUuid yet. Partial input remains independent: identical
     // transcript text cannot prove that its stopped line was submitted (#1488).
     const waiting = existingMessages.flatMap((m, index) =>
-      isSameText(m, incoming) && !m.entryUuid && m.source !== 'transcript' ? [{ m, index }] : [],
+      isSameText(m, incoming) &&
+      !m.entryUuid &&
+      m.source !== 'transcript' &&
+      !m.inputMayBePartial &&
+      m.chatSubmission?.outcome !== 'refused'
+        ? [{ m, index }]
+        : [],
     );
-    const found = waiting.some(({ m }) => m.imageCount)
-      ? waiting.find(({ m }) => waiting.length === 1 && isOwnEntry(m, incoming))
-      : waiting.find(({ m }) => !m.inputMayBePartial && m.chatSubmission?.outcome !== 'refused');
-    if (found) {
-      return { action: 'replace', replaceIndex: found.index, preserveId: found.m.id };
-    }
-    return { action: 'add' };
+    const withImages = waiting.some(({ m }) => m.imageCount || m.entryInDoubt);
+    const oldest = waiting.find(({ m }) => !withImages || !isOlder(incoming, m));
+    if (!oldest) return { action: 'add' };
+    const inDoubt = withImages && (waiting.length > 1 || oldest.m.entryInDoubt);
+    return {
+      action: 'replace',
+      replaceIndex: oldest.index,
+      preserveId: oldest.m.id,
+      ...(inDoubt && { inDoubt: new Set(waiting.map(({ index }) => index)) }),
+    };
   }
 
   if (incoming.source === 'pty') {
@@ -132,26 +157,32 @@ export function deduplicateMessage(
   return { action: 'add' };
 }
 
-/** A message with images that still waits for its entry, after an entry with its text came. */
-export function inDoubt(row: UIMessage): UIMessage {
-  return row.imageCount && !row.entryUuid ? { ...row, entryInDoubt: true } : row;
-}
-
 /**
  * A transcript item cannot erase what only this client knows: the separately correlated submission
- * verdict, and how many images went out with the text.
+ * verdict, and how many images went out with the text. The names of the image files, which the agent
+ * got after the words, are not shown. In doubt, the entry has no images: the message can be another.
  */
-export function replaceTranscriptMessage(previous: UIMessage, incoming: UIMessage): UIMessage {
+export function replaceTranscriptMessage(
+  previous: UIMessage,
+  incoming: UIMessage,
+  inDoubt = false,
+): UIMessage {
   return {
     ...incoming,
     id: previous.id,
+    // Of an entry in doubt that has no words, the file names are all there is to show.
+    ...(previous.imageCount &&
+      (previous.content || !inDoubt) &&
+      previous.content !== incoming.content && { content: previous.content, bullets: undefined }),
+    ...(inDoubt && { entryInDoubt: true }),
     ...(previous.chatSubmission
       ? {
           chatSubmission: previous.chatSubmission,
           state: previous.state,
         }
       : {}),
-    ...(incoming.imageCount === undefined &&
+    ...(!inDoubt &&
+      incoming.imageCount === undefined &&
       previous.imageCount !== undefined && { imageCount: previous.imageCount }),
   };
 }

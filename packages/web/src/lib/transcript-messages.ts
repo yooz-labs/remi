@@ -4,12 +4,7 @@
  * tile read one attribution and tests run the same updates App does.
  */
 
-import {
-  deduplicateMessage,
-  inDoubt,
-  isSameText,
-  replaceTranscriptMessage,
-} from '@/lib/message-dedup';
+import { deduplicateMessage, replaceTranscriptMessage } from '@/lib/message-dedup';
 import { stripProtocolTags } from '@/lib/message-filter';
 import type { ConnectionId, SenderAttribution, UIBullet, UIMessage, UISession } from '@/types';
 import type { TranscriptContentMessage } from '@remi/shared';
@@ -151,10 +146,17 @@ export function applyTranscriptContent(
   if (dedup.action === 'replace') {
     // Replace the optimistic/PTY duplicate with the transcript version,
     // preserving the original id as React key to prevent remount flicker
-    const replaced = replaceTranscriptMessage(prev[dedup.replaceIndex] as UIMessage, uiMessage);
-    return prev.map((m, i) => (i === dedup.replaceIndex ? replaced : m));
+    const { replaceIndex, inDoubt } = dedup;
+    const replaced = replaceTranscriptMessage(
+      prev[replaceIndex] as UIMessage,
+      uiMessage,
+      inDoubt !== undefined,
+    );
+    return prev.map((m, i) =>
+      i === replaceIndex ? replaced : inDoubt?.has(i) ? { ...m, entryInDoubt: true } : m,
+    );
   }
-  return [...prev.map((m) => (isSameText(m, uiMessage) ? inDoubt(m) : m)), uiMessage];
+  return [...prev, uiMessage];
 }
 
 /** Update a session's last-active time and bump unread if not active.
