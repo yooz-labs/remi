@@ -1,8 +1,8 @@
 import type { ImageUploadState } from '@/components/chat/ImageUpload';
-import { type ProtocolMessage, generateId, hubSupport } from '@remi/shared';
+import { legacyImageContext } from '@/lib/legacy-composer';
+import { type ProtocolMessage, generateId } from '@remi/shared';
 import type { ImageInsertRequest, ImageInsertResult } from '../../../shared/src/image-insertion.ts';
 import {
-  IMAGE_STAGING_CAPABILITY,
   IMAGE_STAGING_LIMITS,
   type ImageStagingMediaType,
   type ImageStagingMessage,
@@ -14,23 +14,31 @@ import { ImageDraftController } from './image-draft';
 const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface ImageUploadContext {
-  readonly transport: 'direct';
+  /** The route of the session. The frames and the one-chunk-at-a-time rule are the same on both. */
+  readonly transport: 'direct' | 'relay';
   /** Opaque identity of the concrete connection owner. */
   readonly connection: object;
-  /** Opaque per-WebSocket identity; changes on every reconnect. */
+  /** Opaque identity of the WebSocket or relay channel; changes on every reconnect. */
   readonly generation: object;
   readonly sessionId: string;
-  readonly binding: { readonly harness: 'claude'; readonly harnessSessionId: string };
+  readonly binding: { readonly harness: string; readonly harnessSessionId: string };
   readonly capabilities: readonly string[];
   readonly protocolVersion: unknown;
 }
 
 export interface ImageUploadTransport {
-  /** True means the request was queued to the current direct WebSocket. */
+  /** True means the request was queued to the current WebSocket or relay channel. */
   readonly send: (request: ImageStagingRequest) => boolean;
   readonly sendInsertion?: (request: ImageInsertRequest) => boolean;
-  /** Null until the current direct connection is authenticated and attached. */
+  /** Null until the current connection is authenticated and attached. */
   readonly context: () => ImageUploadContext | null;
+}
+
+/** Who may upload, and who takes the staged image. */
+export interface ImageUploadOptions {
+  /** Default: what `image_staging` covers in v0.9.x. */
+  readonly accepts?: (context: ImageUploadContext) => boolean;
+  readonly staged?: (result: Extract<ImageStagingMessage, { type: 'image_upload_result' }>) => void;
 }
 
 type ImageStagingResponse = Extract<
@@ -48,9 +56,11 @@ type ImageStagingResponse = Extract<
 type ExpectedResponseType = Exclude<ImageStagingResponse['type'], 'image_upload_refused'>;
 
 interface CapturedContext {
+  readonly transport: ImageUploadContext['transport'];
   readonly connection: object;
   readonly generation: object;
   readonly sessionId: string;
+  readonly harness: string;
   readonly harnessSessionId: string;
   readonly protocolVersion: unknown;
 }
@@ -143,16 +153,13 @@ function encodeBase64Url(bytes: Uint8Array): string {
 function sameContext(current: ImageUploadContext | null, captured: CapturedContext): boolean {
   return (
     current !== null &&
-    current.transport === 'direct' &&
+    current.transport === captured.transport &&
     current.connection === captured.connection &&
     current.generation === captured.generation &&
     current.sessionId === captured.sessionId &&
     current.protocolVersion === captured.protocolVersion &&
-    current.binding.harness === 'claude' &&
-    current.binding.harnessSessionId === captured.harnessSessionId &&
-    hubSupport({ protocolVersion: current.protocolVersion, capabilities: current.capabilities }, [
-      IMAGE_STAGING_CAPABILITY,
-    ]).supported
+    current.binding.harness === captured.harness &&
+    current.binding.harnessSessionId === captured.harnessSessionId
   );
 }
 
@@ -167,15 +174,10 @@ function hasControlCharacters(value: string): boolean {
 function captureContext(context: ImageUploadContext | null): CapturedContext | null {
   if (
     context === null ||
-    context.transport !== 'direct' ||
     !context.connection ||
     !context.generation ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(context.sessionId) ||
-    context.binding.harness !== 'claude' ||
-    context.binding.harnessSessionId.length === 0 ||
-    !hubSupport({ protocolVersion: context.protocolVersion, capabilities: context.capabilities }, [
-      IMAGE_STAGING_CAPABILITY,
-    ]).supported
+    context.binding.harnessSessionId.length === 0
   ) {
     return null;
   }
@@ -191,9 +193,11 @@ function captureContext(context: ImageUploadContext | null): CapturedContext | n
   }
 
   return {
+    transport: context.transport,
     connection: context.connection,
     generation: context.generation,
     sessionId: context.sessionId,
+    harness: context.binding.harness,
     harnessSessionId: bindingText,
     protocolVersion: context.protocolVersion,
   };
@@ -238,7 +242,7 @@ function failureMessage(error: unknown): { phase: 'failed' | 'uncertain'; messag
   };
 }
 
-/** Direct-only stop-and-wait client for the ADR 0041 image staging operation. */
+/** Stop-and-wait client for the ADR 0041 image staging operation, on either route. */
 export class ImageUploadController {
   private readonly transport: ImageUploadTransport;
   private readonly onState: (state: ImageUploadState) => void;
@@ -247,14 +251,22 @@ export class ImageUploadController {
   private readonly pending = new Map<string, PendingRequest>();
   private disposed = false;
   private readonly draft: ImageDraftController;
+  private readonly accepts: (context: ImageUploadContext) => boolean;
+  private readonly staged: ImageUploadOptions['staged'];
 
-  constructor(transport: ImageUploadTransport, onState: (state: ImageUploadState) => void) {
+  constructor(
+    transport: ImageUploadTransport,
+    onState: (state: ImageUploadState) => void,
+    options: ImageUploadOptions = {},
+  ) {
     this.transport = transport;
+    this.accepts = options.accepts ?? legacyImageContext;
+    this.staged = options.staged;
     this.draft = new ImageDraftController(transport, onState);
     this.onState = onState;
   }
 
-  /** Whether a new upload can start in the controller's current direct context. */
+  /** Whether a new upload can start in the controller's current context. */
   get canUpload(): boolean {
     if (this.disposed || this.active || !this.draft.canReplace) return false;
     const context = this.captureCurrentContext();
@@ -541,7 +553,10 @@ export class ImageUploadController {
         id: newRequestId(),
         timestamp: timestamp(),
         sessionId: active.context.sessionId,
-        binding: { harness: 'claude', harnessSessionId: active.context.harnessSessionId },
+        binding: {
+          harness: active.context.harness,
+          harnessSessionId: active.context.harnessSessionId,
+        },
         mediaType: active.mediaType,
         byteLength: active.byteLength,
         digest,
@@ -864,9 +879,14 @@ export class ImageUploadController {
     return response;
   }
 
+  private context(): ImageUploadContext | null {
+    const context = this.transport.context();
+    return context && this.accepts(context) ? context : null;
+  }
+
   private captureCurrentContext(): CapturedContext | null {
     try {
-      return captureContext(this.transport.context());
+      return captureContext(this.context());
     } catch {
       return null;
     }
@@ -874,7 +894,7 @@ export class ImageUploadController {
 
   private isCurrent(active: ActiveUpload): boolean {
     try {
-      return sameContext(this.transport.context(), active.context);
+      return sameContext(this.context(), active.context);
     } catch {
       return false;
     }
@@ -964,6 +984,7 @@ export class ImageUploadController {
     this.active = null;
     if (!this.disposed) {
       if (state.phase === 'staged' && active.stagedResult) {
+        this.staged?.(active.stagedResult);
         const draft = this.draft.stage(
           active.filename,
           active.stagedResult.artifactId,
@@ -981,6 +1002,7 @@ function sameCapturedContext(left: CapturedContext | null, right: CapturedContex
     left.connection === right.connection &&
     left.generation === right.generation &&
     left.sessionId === right.sessionId &&
+    left.harness === right.harness &&
     left.harnessSessionId === right.harnessSessionId
   );
 }

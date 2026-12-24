@@ -7,15 +7,15 @@
 import { describe, expect, test } from 'bun:test';
 import { type ChatSubmitRequest, type HarnessId, type SessionChatMode, generateId } from '@remi/shared';
 import {
-  canSendTypedInputWithConnection,
-  submitStructuredChatWithConnection,
-} from '../../src/hooks/useConnectionManager.ts';
-import {
   type ComposerConnection,
   type ComposerSession,
   projectComposerReadiness,
-  resolveSessionChatMode,
 } from '../../src/lib/composer-readiness.ts';
+import {
+  canSendTypedInputWithConnection,
+  resolveSessionChatMode,
+  submitStructuredChatWithConnection,
+} from '../../src/lib/legacy-composer.ts';
 import { StructuredChatController } from '../../src/lib/structured-chat.ts';
 import type { ConnectionId, UISession } from '../../src/types/index.ts';
 
@@ -47,6 +47,16 @@ function makeConnection(overrides: Partial<ComposerConnection> = {}): ComposerCo
     harnessSessionId: THREAD,
     structuredChatNeedsReconnect: false,
     structuredChatPending: null,
+    // A daemon older than the composer: its ack decided the legacy path for this session.
+    composerRoutes: [
+      {
+        sessionId: SID,
+        path: 'legacy',
+        composer: null,
+        attachState: 'attached',
+        binding: { harness: 'claude', harnessSessionId: THREAD },
+      },
+    ],
     ...overrides,
   };
 }

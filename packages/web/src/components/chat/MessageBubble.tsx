@@ -230,12 +230,17 @@ function MessageContent({
     ? message.contentBlocks!.filter((b) => b.type === 'tool_use' || b.type === 'tool_result')
     : [];
 
-  const content = message.content || (isUser && message.source === 'optimistic' ? 'Image draft' : '');
+  const images = message.imageCount ?? 0;
+  const imageNote = images > 0 ? (images === 1 ? '1 image' : `${images} images`) : '';
+  const content =
+    message.content ||
+    (isUser && message.source === 'optimistic' && !imageNote ? 'Image draft' : '');
 
   if (enhanced) {
     return (
       <>
         {content && <ChatMessage content={content} isUser={isUser} />}
+        {imageNote && <p className="mt-1 text-xs opacity-80">{imageNote}</p>}
         {toolBlocks.length > 0 && (
           <div className="mt-1">
             {toolBlocks.map((block, i) => (
@@ -250,6 +255,7 @@ function MessageContent({
   return (
     <>
       {content && <InlineMarkdown content={content} isUser={isUser} />}
+      {imageNote && <p className="mt-1 text-xs opacity-80">{imageNote}</p>}
       {toolBlocks.length > 0 && (
         <div className="mt-1">
           {toolBlocks.map((block, i) => (
@@ -404,6 +410,7 @@ export function MessageBubble({
           {isUser && message.chatSubmission ? (
             <span role="status" className="text-[10px] font-medium">
               {message.chatSubmission.outcome === 'pending' ? 'Sending…' :
+                message.chatSubmission.outcome === 'queued' ? 'Queued' :
                 message.chatSubmission.outcome === 'accepted' ? message.chatSubmission.label :
                   message.chatSubmission.outcome === 'refused' ? 'Not sent' : 'Delivery unknown'}
             </span>
@@ -426,8 +433,8 @@ export function MessageBubble({
             isUser && <StatusIcon state={message.state} />
           )}
         </div>
-        {isUser && message.chatSubmission && ['refused', 'uncertain'].includes(message.chatSubmission.outcome) && (
-          <p role="alert" className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
+        {isUser && message.chatSubmission && ['queued', 'refused', 'uncertain'].includes(message.chatSubmission.outcome) && (
+          <p role={message.chatSubmission.outcome === 'queued' ? 'status' : 'alert'} className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
         )}
         {isUser && message.inputMayBePartial && (
           <p role="alert" className="mt-2 max-w-full text-xs leading-4 text-[var(--color-error)]">

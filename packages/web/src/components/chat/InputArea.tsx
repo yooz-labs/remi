@@ -5,6 +5,7 @@
  */
 
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
+import { registerDraftBox } from '@/lib/composer-draft';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -13,6 +14,8 @@ import { CornerUpLeft, Send, StopCircle, X } from 'lucide-react';
 import {
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useRef,
@@ -23,8 +26,14 @@ interface InputAreaProps {
   /** Submit the message; returning `false` refuses pre-invocation and preserves the draft. */
   readonly onSend: (message: string) => boolean | void;
   readonly onDraftChange?: () => void;
-  /** Enables a separate explicit Send for a confirmed image already in the terminal draft. */
+  /** Enables Send without text: an image is in the terminal's draft, or waits with this one. */
   readonly hasImageDraft?: boolean;
+  /** Typing stays on and Send does nothing: a message or an image is on its way. */
+  readonly sendBlocked?: boolean;
+  /** Beside the text, for the image picker. */
+  readonly leading?: ReactNode;
+  /** Filled with this box's own Send, for a button elsewhere that repeats it. */
+  readonly submitRef?: RefObject<(() => void) | null>;
   /** Answer the active question (#401). Quick-response chips route here so
    *  tapping Yes/No on a 2-option permission sends `sendAnswer` not the
    *  literal "y"/"n" via `sendInput`. Required when `question` is set
@@ -84,6 +93,9 @@ export function InputArea({
   onSend,
   onDraftChange,
   hasImageDraft = false,
+  sendBlocked = false,
+  leading,
+  submitRef,
   onAnswer,
   onCancel,
   disabled = false,
@@ -124,6 +136,19 @@ export function InputArea({
     } catch {
       setValue('');
     }
+  }, [draftKey]);
+
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  // A refused send brings its text back, unless something newer was typed meanwhile.
+  useEffect(() => {
+    if (!draftKey) return;
+    return registerDraftBox(draftKey, (text) => {
+      if (valueRef.current.trim()) return false;
+      valueRef.current = text;
+      setValue(text);
+      return true;
+    });
   }, [draftKey]);
 
   // Persist on every keystroke. Empty drafts remove the key so localStorage
@@ -179,7 +204,7 @@ export function InputArea({
       e.stopPropagation();
 
       const trimmed = value.trim();
-      if ((!trimmed && !hasImageDraft) || disabled) {
+      if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
         return;
       }
 
@@ -214,7 +239,7 @@ export function InputArea({
       return;
     }
     const trimmed = value.trim();
-    if ((!trimmed && !hasImageDraft) || disabled) {
+    if ((!trimmed && !hasImageDraft) || disabled || sendBlocked) {
       return;
     }
 
@@ -231,6 +256,10 @@ export function InputArea({
       textareaRef.current.style.height = 'auto';
     }
   };
+
+  useEffect(() => {
+    if (submitRef) submitRef.current = handleSend;
+  });
 
   // #624 review: the escape — send Esc to the session (interrupt running work /
   // cancel an on-screen prompt). Confirmed via the Stop dialog so it can never
@@ -346,6 +375,7 @@ export function InputArea({
 
       {/* Input row */}
       <div className="flex items-end gap-2 p-3">
+        {leading}
         {/* Text input */}
         <div className="relative flex-1">
           <textarea
@@ -379,9 +409,10 @@ export function InputArea({
           onPointerLeave={cancelLongPress}
           onPointerCancel={cancelLongPress}
           disabled={disabled}
+          aria-disabled={sendBlocked || undefined}
           className={clsx(
             'flex size-10 shrink-0 select-none items-center justify-center rounded-full transition-all',
-            value.trim() || hasImageDraft
+            (value.trim() || hasImageDraft) && !sendBlocked
               ? 'bg-[var(--color-primary)] text-[var(--color-accent-ink)] hover:bg-[var(--color-primary-dark)] active:scale-95'
               : 'bg-[var(--color-surface-light)] text-[var(--color-text-muted)]',
             disabled && 'cursor-not-allowed opacity-50',

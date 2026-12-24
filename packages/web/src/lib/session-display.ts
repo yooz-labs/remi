@@ -118,6 +118,20 @@ export function harnessLabel(harness: HarnessId | undefined): string | null {
   }
 }
 
+/** The harness in a sentence. A label only: nothing is decided from it. */
+export function harnessName(harness: string | undefined): string {
+  return harness === undefined || harness === 'claude'
+    ? 'Claude'
+    : (harnessLabel(harness as HarnessId) ?? 'the agent');
+}
+
+/** Whether a session's start and link notices are shown above its message box (Codex, #1175). */
+export function showsStartupNotices(
+  session: { readonly harness?: string | undefined } | null | undefined,
+): boolean {
+  return session?.harness === 'codex';
+}
+
 function unknownHarnessLabel(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const name = value.trim();

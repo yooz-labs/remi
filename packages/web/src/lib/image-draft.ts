@@ -1,4 +1,5 @@
 import type { ImageDraftState, ImageUploadState } from '@/components/chat/ImageUpload';
+import { legacyImageContext } from '@/lib/legacy-composer';
 import { type ProtocolMessage, generateId, hubSupport } from '@remi/shared';
 import {
   IMAGE_INSERTION_CAPABILITY,
@@ -245,10 +246,13 @@ export class ImageDraftController {
   }
 
   private supported(context: ImageUploadContext): boolean {
-    return hubSupport(
-      { protocolVersion: context.protocolVersion, capabilities: context.capabilities },
-      [IMAGE_INSERTION_CAPABILITY],
-    ).supported;
+    return (
+      legacyImageContext(context) &&
+      hubSupport(
+        { protocolVersion: context.protocolVersion, capabilities: context.capabilities },
+        [IMAGE_INSERTION_CAPABILITY],
+      ).supported
+    );
   }
 
   private ensureCurrent(draft: Draft): boolean {
@@ -262,12 +266,11 @@ export class ImageDraftController {
     if (
       !current ||
       !this.supported(current) ||
-      current.transport !== 'direct' ||
       current.connection !== original.connection ||
       current.generation !== original.generation ||
       current.sessionId !== original.sessionId ||
       current.protocolVersion !== original.protocolVersion ||
-      current.binding.harness !== 'claude' ||
+      current.binding.harness !== original.binding.harness ||
       current.binding.harnessSessionId !== original.binding.harnessSessionId ||
       draft.state.phase === 'unavailable' ||
       (draft.state.phase === 'uncertain' && draft.state.action === null)

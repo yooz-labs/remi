@@ -8,6 +8,7 @@ import { type BrowserLinkMessage, type BrowserLinkReceiverRequest, decodeBrowser
 import type { ConnectionStatus } from '@/types';
 import { type FileDownloadMessage, type FileDownloadOperation, decodeFileDownloadFrame, encodeFileDownloadFrame } from '../../../shared/src/file-download.ts';
 import { type ChatSubmitRequest, type ChatSubmitResult, decodeStructuredChatFrame, encodeStructuredChatFrame } from '@remi/shared';
+import { type ComposerSubmitRequest, type ComposerSubmitResult, decodeComposerFrame, encodeComposerFrame } from '@remi/shared';
 import type { ProtocolMessage } from '@remi/shared/protocol.ts';
 import { createPing, createPong, deserialize, serialize } from '@remi/shared/protocol.ts';
 import {
@@ -17,6 +18,7 @@ import {
   encodeImageInsertionFrame,
 } from '../../../shared/src/image-insertion.ts';
 import {
+  isComposerCandidate,
   isImageInsertionCandidate,
   isImageStagingCandidate,
   isStructuredChatCandidate,
@@ -83,6 +85,8 @@ export interface WebSocketClientEvents {
   onFileDownloadMessage?: (raw: string | Uint8Array) => void;
   onBrowserLinkMessage?: (message: Exclude<BrowserLinkMessage, BrowserLinkReceiverRequest>) => void;
   onStructuredChatResult?: (message: ChatSubmitResult) => void;
+  /** Called only for strictly decoded results of the composer (ADR 0053). */
+  onComposerResult?: (message: ComposerSubmitResult) => void;
   /** Called when connection status changes */
   onStatusChange?: (status: ConnectionStatus) => void;
   /** Called when a message is received */
@@ -416,6 +420,14 @@ export class WebSocketClient {
     catch { this.handleError(new Error('Unable to send structured chat')); return false; }
   }
 
+  /** One message through the composer, on the present socket. Never queued or replayed. */
+  sendComposer(request: ComposerSubmitRequest): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.status !== 'connected') return false;
+    try { ws.send(encodeComposerFrame(request)); return true; }
+    catch { this.handleError(new Error('Unable to send the message')); return false; }
+  }
+
   /** Handle WebSocket open */
   private handleOpen(source: WebSocket): void {
     if (this.ws !== source) return;
@@ -514,6 +526,16 @@ export class WebSocketClient {
         }
         try { this.events.onBrowserLinkMessage?.(message); }
         catch { this.handleError(new Error('Browser link response handler failed')); }
+        return;
+      }
+      if (raw !== null && isComposerCandidate(raw)) {
+        const message = decodeComposerFrame(raw);
+        if (message?.type !== 'composer_submit_result') {
+          this.handleError(new Error('Invalid composer result'));
+          source.close(1002, 'Invalid composer result'); return;
+        }
+        try { this.events.onComposerResult?.(message); }
+        catch { this.handleError(new Error('Composer result handler failed')); }
         return;
       }
       if (raw !== null && isStructuredChatCandidate(raw)) {

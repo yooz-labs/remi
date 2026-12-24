@@ -3,7 +3,9 @@ import type { useProtocolRefs } from '@/hooks/useProtocolMessageHandler';
 import type { useSessionState } from '@/hooks/useSessionLifecycleActions';
 import { LOCALSTORAGE_SESSION_KEY } from '@/lib/app-storage';
 import { type CodexSendRefusal, beginCodexComposerSend } from '@/lib/codex-composer-send';
+import { returnDraft } from '@/lib/composer-draft';
 import { projectComposerReadiness } from '@/lib/composer-readiness';
+import { usesStructuredChat } from '@/lib/legacy-composer';
 import {
   EMPTY_PENDING_SENDS,
   type PendingSendMap,
@@ -20,6 +22,11 @@ import {
 } from '@/lib/question-collection';
 import { type ReplyContext, formatReplyMessage } from '@/lib/reply-format';
 import { chatSubmissionLabel } from '@/lib/structured-chat';
+import {
+  type ComposerOutcome,
+  type TakenImages,
+  composerOutcomeText,
+} from '@/lib/unified-composer';
 import type { ConnectionId, ConnectionState, UIMessage, UIQuestion, UISession } from '@/types';
 import { generateId } from '@remi/shared/protocol.ts';
 import type { UUID } from '@remi/shared/types.ts';
@@ -95,7 +102,7 @@ export function useChatRefMirrors({
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
-    setSendRefusal(null);
+    setSendRefusal((prev) => (prev?.sessionId === activeSessionId ? prev : null));
   }, [activeSessionId]);
 
   useEffect(() => {
@@ -139,6 +146,8 @@ export function useChatActions({
     | 'submitStructuredChat'
     | 'takeImageDraftForSend'
     | 'sendInput'
+    | 'submitComposer'
+    | 'routeComposerImages'
   >;
   session: Pick<
     ReturnType<typeof useSessionState>,
@@ -179,6 +188,8 @@ export function useChatActions({
     submitStructuredChat,
     takeImageDraftForSend,
     sendInput,
+    submitComposer,
+    routeComposerImages,
   } = manager;
   const {
     messages,
@@ -222,6 +233,10 @@ export function useChatActions({
     }
     previousImageAttachmentRef.current = next;
   }, [selectedImageConnectionId, selectedImageSessionId, cancelImageUpload]);
+  useEffect(() => {
+    if (selectedImageConnectionId && selectedImageSessionId)
+      routeComposerImages(selectedImageConnectionId, selectedImageSessionId);
+  }, [selectedImageConnectionId, selectedImageSessionId, routeComposerImages]);
   const sessionMessages = messages.filter((m) => m.sessionId === activeSessionId);
   // All pending prompts for the active session (main + any subagents), oldest
   // first; rendered as a stack of cards (#437).
@@ -445,7 +460,81 @@ export function useChatActions({
     sendEscape(connId, activeSessionId, binding as UUID | undefined);
   }, [activeSessionId, getActiveConnectionId, sendEscape, sessions]);
 
-  // Send a regular user input message, optionally with a reply context.
+  /**
+   * Send through the composer (ADR 0053), the same way for every harness. The box is cleared once the
+   * message was taken. A refusal means that nothing was written, so the text, the reply and the images
+   * come back, and the row goes. If the box holds something newer by then, the row stays instead.
+   */
+  const sendUnified = useCallback(
+    (session: UISession, content: string): boolean => {
+      const sessionId = session.id;
+      const reply = replyContextsRef.current.get(sessionId);
+      const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
+      const id = generateId();
+      const patch = (more: Partial<UIMessage>) =>
+        setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...more } : m)));
+      const report = (outcome: ComposerOutcome, images: TakenImages) => {
+        const label = composerOutcomeText(outcome, session.harness);
+        if (outcome.outcome === 'accepted') {
+          const queued = outcome.delivery === 'queued';
+          patch({
+            state: queued ? 'sending' : 'delivered',
+            chatSubmission: { outcome: queued ? 'queued' : 'accepted', label },
+          });
+          return;
+        }
+        if (outcome.outcome === 'refused' && returnDraft(sessionId, content)) {
+          images.giveBack(outcome.code === 'attachment_unavailable');
+          if (reply)
+            setReplyContexts((prev) =>
+              prev.has(sessionId) ? prev : new Map(prev).set(sessionId, reply),
+            );
+          setMessages((prev) => prev.filter((m) => m.id !== id));
+          setSendRefusal({
+            sessionId,
+            message: label,
+            kind: 'local',
+            sendAgain: outcome.code === 'busy',
+          });
+          return;
+        }
+        patch({ state: 'failed', chatSubmission: { outcome: outcome.outcome, label } });
+      };
+      const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
+      if (!handoff.started) {
+        setSendRefusal({ sessionId, message: handoff.message, kind: 'local' });
+        return false;
+      }
+      setSendRefusal(null);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id,
+          sessionId,
+          connectionId: session.connectionId,
+          sender: 'user',
+          content: wireContent,
+          timestamp: new Date().toISOString(),
+          state: 'sending',
+          isEditing: false,
+          source: 'optimistic',
+          imageCount: handoff.imageCount,
+          chatSubmission: { outcome: 'pending', label: 'Sending…' },
+        },
+      ]);
+      if (reply)
+        setReplyContexts((prev) => {
+          const next = new Map(prev);
+          next.delete(sessionId);
+          return next;
+        });
+      return true;
+    },
+    [submitComposer],
+  );
+
+  // Send a regular user input message, optionally with a reply context. The composer comes first;
+  // what follows it is the path of a daemon older than ADR 0053.
   // Codex sends validate formatted wire text and live readiness synchronously before
   // claiming the draft/reply or adding an optimistic row; Claude/agy keep legacy paths (#401).
   const handleSend = useCallback(
@@ -457,8 +546,13 @@ export function useChatActions({
       const selected = sessionsRef.current.find((s) => s.id === activeSessionId);
       if (selected?.isSubagent) return false;
       const connId = selected?.connectionId ?? getActiveConnectionId();
+      const selectedConnection =
+        connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
+      const readiness = selected ? projectComposerReadiness(selected, selectedConnection) : null;
+      // Also while nothing decided the path yet: the composer refuses it, and no older frame goes out.
+      if (selected && readiness?.path) return sendUnified(selected, content);
       if (!connId) {
-        if (selected?.harness === 'codex') {
+        if (usesStructuredChat(selected)) {
           setSendRefusal({
             sessionId: activeSessionId,
             message: 'Cannot send: not connected to daemon.',
@@ -479,9 +573,7 @@ export function useChatActions({
         return true;
       }
 
-      const selectedConnection =
-        connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
-      if (selected?.harness === 'codex') {
+      if (selected && usesStructuredChat(selected)) {
         const messageId = generateId();
         const send = beginCodexComposerSend(
           {
@@ -525,8 +617,7 @@ export function useChatActions({
         return true;
       }
 
-      if (selected) {
-        const readiness = projectComposerReadiness(selected, selectedConnection);
+      if (readiness && !readiness.path) {
         if (readiness.chatMode !== 'pty_guarded' || readiness.status === 'read_only') {
           return false;
         }
@@ -610,6 +701,7 @@ export function useChatActions({
       getActiveConnectionId,
       sendInput,
       submitStructuredChat,
+      sendUnified,
       sessions,
       takeImageDraftForSend,
     ],
@@ -626,6 +718,13 @@ export function useChatActions({
       const retrySession = sessionsRef.current.find((s) => s.id === sid);
       const connId = retrySession?.connectionId ?? getActiveConnectionId();
       if (!connId) return;
+      const connection = connectionsRef.current.find((c) => c.connectionId === connId) ?? null;
+      if (retrySession && projectComposerReadiness(retrySession, connection).path) {
+        // Sent over the older path, and the daemon speaks the composer now: back into the box.
+        if (returnDraft(sid, message.content))
+          setMessages((prev) => prev.filter((m) => m.id !== message.id));
+        return;
+      }
       const binding = retrySession?.claudeSessionId;
 
       setMessages((prev) =>
@@ -741,7 +840,11 @@ export function useChatActions({
     ? projectComposerReadiness(activeSession, activeConnection)
     : null;
   const activeStructuredStatus =
-    activeComposerReadiness?.chatMode === 'structured' ? activeComposerReadiness.status : null;
+    activeComposerReadiness &&
+    !activeComposerReadiness.path &&
+    activeComposerReadiness.chatMode === 'structured'
+      ? activeComposerReadiness.status
+      : null;
   useEffect(() => {
     if (activeStructuredStatus === 'ready') {
       setSendRefusal((prev) =>
