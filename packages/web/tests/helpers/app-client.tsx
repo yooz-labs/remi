@@ -75,7 +75,10 @@ function installWindow(): { container: Element; restore: () => void } {
 
 export type AppClient = Awaited<ReturnType<typeof startAppClient>>;
 
-export async function startAppClient(identity: UnlockedIdentity | null = null) {
+export async function startAppClient(
+  identity: UnlockedIdentity | null = null,
+  autoReconnect = false,
+) {
   const { container, restore } = installWindow();
   const { createRoot } = await import('react-dom/client');
   const { useConnectionManager } = await import('../../src/hooks');
@@ -105,7 +108,7 @@ export async function startAppClient(identity: UnlockedIdentity | null = null) {
     const manager = useConnectionManager({
       onMessage,
       unlockedIdentity: identity,
-      autoReconnect: false,
+      autoReconnect,
     });
     protocol.connectionModeRef.current = manager.getConnectionMode;
     protocol.directConnectionUrlRef.current = manager.getDirectConnectionUrl;

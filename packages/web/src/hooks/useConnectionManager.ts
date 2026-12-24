@@ -236,6 +236,11 @@ interface ManagedConnection {
   imageUploadAuthenticated: boolean;
   /** Direct only: the key that signed the challenge of the open socket. Null: none did. */
   signedWith: string | null;
+  /**
+   * Direct only: a socket of this connection signed with this device's key once, so any later one is
+   * a reconnect. Removing the key ends that too, also while none is open.
+   */
+  provedKey: boolean;
   imageUploadController?: ImageUploadController;
   structuredChatController?: StructuredChatController;
   /** The acks of this socket: which session goes which way (ADR 0053). */
@@ -329,14 +334,18 @@ function invalidateIdentityConnection(mc: ManagedConnection, message = 'Identity
 /**
  * This device's key was replaced or removed. A connection that proved the old one ends here, so
  * that no caller of any kind can send through it. With `reconnect`, a direct one opens a new socket
- * once, and the ordinary handshake proves the new key there. A relay channel only closes: whoever
- * owns its saved pin opens the next one.
+ * once, and the ordinary handshake proves the new key there. Without it, a reconnect that waits or
+ * is under way ends as well: its handshake would make a new key in place of the removed one. A relay
+ * channel only closes: whoever owns its saved pin opens the next one.
  */
 function retireIdentity(mc: ManagedConnection, reconnect: boolean): void {
   if (mc.mode === 'relay') invalidateIdentityConnection(mc);
-  else if (mc.signedWith === null) return;
-  else if (reconnect) mc.client.forceReconnect();
-  else invalidateIdentityConnection(mc);
+  else if (reconnect) {
+    if (mc.signedWith !== null) mc.client.forceReconnect();
+  } else if (mc.provedKey) {
+    mc.provedKey = false;
+    invalidateIdentityConnection(mc);
+  }
 }
 
 /** The identity of the socket or relay channel that is open and authenticated now. */
@@ -877,6 +886,7 @@ export function useConnectionManager(
         if (connectionsMapRef.current.get(mc.connectionId) !== mc || mc.pendingChallenge !== pending || identityRef.current !== identity || !mc.approval.isCurrent(attempt)) return;
         mc.authAttempt = attempt;
         mc.signedWith = identity.publicKeyRaw;
+        mc.provedKey = true;
         mc.client.send(response);
       } catch (err) {
         if (connectionsMapRef.current.get(mc.connectionId) !== mc || mc.pendingChallenge !== pending) return;
@@ -1217,8 +1227,8 @@ export function useConnectionManager(
         const host = source.hostname;
         const port = Number(source.port || (protocol === 'wss' ? 443 : 80));
         const resolved = await resolveDaemonPort(host, port, { protocol });
-        // Bail if the connection was torn down (or replaced) while probing.
-        if (connectionsMapRef.current.get(mc.connectionId) !== mc) return;
+        // Bail if the connection was torn down (or replaced) while probing, or ended with its key.
+        if (connectionsMapRef.current.get(mc.connectionId) !== mc || mc.status !== 'reconnecting') return;
 
         if (resolved === null) {
           console.warn(`[ConnectionManager] no daemon on ${host}; marking unreachable`);
@@ -1305,6 +1315,7 @@ export function useConnectionManager(
         sessionId: null,
         imageUploadAuthenticated: false,
         signedWith: null,
+        provedKey: false,
         imageUploadState: { phase: 'idle' },
         imageUploadSessionId: null,
         composerRoutes: new ComposerRoutes('direct'),
@@ -1547,7 +1558,7 @@ export function useConnectionManager(
     existing?.relayCancel?.(); existing?.relayRequests?.closed(); existing?.client.disconnect();
     const mc: ManagedConnection = {
       client: null as unknown as ConnectionTransport, connectionId, url: pin.relayUrl, mode: 'relay',
-      status: 'connecting', error: null, sessionId: null, imageUploadAuthenticated: false, signedWith: null, imageUploadState: { phase: 'idle' }, imageUploadSessionId: null, helloSent: false, pendingChallenge: null,
+      status: 'connecting', error: null, sessionId: null, imageUploadAuthenticated: false, signedWith: null, provedKey: false, imageUploadState: { phase: 'idle' }, imageUploadSessionId: null, helloSent: false, pendingChallenge: null,
       approval: new ConnectionApproval(), authAttempt: null, needsPassphrase: false,
       serverFingerprint: null, staggerSlot: -1, relayPin: pin, sessionAttachments: new Map(), relayChatSessions: new Map(),
       composerRoutes: new ComposerRoutes('relay'),

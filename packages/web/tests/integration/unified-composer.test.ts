@@ -55,8 +55,8 @@ afterEach(async () => {
 type Route = 'direct' | 'relay';
 const ROUTES: Route[] = ['direct', 'relay'];
 
-async function client(device: UnlockedIdentity | null): Promise<AppClient> {
-  const app = await startAppClient(device);
+async function client(device: UnlockedIdentity | null, autoReconnect = false): Promise<AppClient> {
+  const app = await startAppClient(device, autoReconnect);
   cleanups.push(app.stop);
   return app;
 }
@@ -937,7 +937,7 @@ async function reconnected(app: AppClient): Promise<void> {
 
 describe('a socket that proved a key which is no longer the one of this device', () => {
   type Frame = { readonly type: string; readonly clientPublicKey?: string };
-  const opened = async (devices: readonly UnlockedIdentity[]) => {
+  const opened = async (devices: readonly UnlockedIdentity[], autoReconnect = false) => {
     const fixture = await startComposerFixture({
       mode: 'direct',
       harnesses: ['claude'],
@@ -946,7 +946,7 @@ describe('a socket that proved a key which is no longer the one of this device',
     cleanups.push(fixture.stop);
     const child = fixture.child('claude');
     const sent = sentTo(child.port);
-    const app = await client(devices[0] ?? null);
+    const app = await client(devices[0] ?? null, autoReconnect);
     await open(app, fixture, child);
     await app.ready();
     await app.add('image', PNG);
@@ -1045,6 +1045,41 @@ describe('a socket that proved a key which is no longer the one of this device',
       expect(localStorage.getItem('remi-identity')).toBeNull();
       expect(proofs()).toHaveLength(1);
       expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
+    },
+    TIMEOUT,
+  );
+
+  // Longer than the pause of either reconnect, its jitter included.
+  const NO_KEY = 3000;
+  const removed = async (app: AppClient, after: () => readonly Frame[]) => {
+    const { removeIdentity } = await import('../../src/lib/identity-client');
+    removeIdentity();
+    await app.until(() => app.connections[0]?.status === 'disconnected', 'the end of it');
+    await Bun.sleep(NO_KEY);
+    expect(localStorage.getItem('remi-identity')).toBeNull();
+    expect(app.connections[0]?.status).toBe('disconnected');
+    expect(after().filter(({ type }) => type === 'auth_response')).toEqual([]);
+  };
+
+  test(
+    'is not replaced any more when the new key is removed before the new socket opens',
+    async () => {
+      const { app, after } = await opened([await newDevice()]);
+      const { saveIdentity } = await import('../../src/lib/identity-client');
+      saveIdentity(await createIdentity());
+      await app.until(() => app.connections[0]?.status === 'reconnecting', 'the pause');
+      await removed(app, after);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'is not replaced by an ordinary reconnect when the key is removed after the socket was lost',
+    async () => {
+      const { app, child, after } = await opened([await newDevice()], true);
+      await child.command('close-child');
+      await app.until(() => app.connections[0]?.status === 'reconnecting', 'the lost socket');
+      await removed(app, after);
     },
     TIMEOUT,
   );
