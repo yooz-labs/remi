@@ -135,6 +135,7 @@ export interface ChatMediaFetchAccepted extends Response<'chat_media_fetch_accep
 export interface ChatMediaFetchRead extends Envelope<'chat_media_fetch_read'> {
   readonly transferId: string;
   readonly seq: number;
+  /** Always `seq` full chunks. */
   readonly receivedBytes: number;
 }
 export interface ChatMediaFetchChunk extends Response<'chat_media_fetch_chunk'> {
@@ -255,6 +256,12 @@ function validated(value: unknown): ChatMediaMessage | null {
   if (
     message.type === 'chat_media_fetch_accepted' &&
     message.width * message.height > CHAT_MEDIA_LIMITS.imagePixels
+  )
+    return null;
+  // Every chunk before the one that is asked for was full.
+  if (
+    message.type === 'chat_media_fetch_read' &&
+    message.receivedBytes !== message.seq * CHAT_MEDIA_LIMITS.chunkBytes
   )
     return null;
   return message;

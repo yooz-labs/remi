@@ -151,6 +151,19 @@ positive.push({
   expected: begin,
 });
 
+/** The same message with spaces in it, `bytes` long. */
+const padded = (message: Fields, bytes: number) => {
+  const raw = JSON.stringify(message);
+  return `{${' '.repeat(bytes - raw.length)}${raw.slice(1)}`;
+};
+for (const [name, message, most] of [
+  ['items', items, CHAT_MEDIA_LIMITS.itemsBytes],
+  ['frame', begin, CHAT_MEDIA_LIMITS.frameBytes],
+] as const) {
+  positive.push({ name: `${name}-longest`, raw: padded(message, most), expected: message });
+  negative.push({ name: `${name}-one-byte-too-long`, raw: padded(message, most + 1) });
+}
+
 const seeds = { items, list, begin, accepted, read, chunk, cancel, refused };
 for (const [name, seed] of Object.entries(seeds)) {
   bad(`${name}:unknown-member`, { ...seed, path: '/etc/passwd' });
@@ -167,7 +180,16 @@ for (const [name, seed] of Object.entries(seeds)) {
     bad(`${name}:bad-id:${id}`, { ...seed, id });
   for (const timestamp of ['', '2026-12-24', '2026-02-30T12:00:00.000Z', '2026-12-24T12:00:00Z'])
     bad(`${name}:bad-timestamp:${timestamp}`, { ...seed, timestamp });
+  // Any version may name a session, and only version 4 a request.
+  for (const sessionId of ['', 'x', envelope.sessionId.toUpperCase(), `${envelope.sessionId}0`])
+    bad(`${name}:bad-session:${sessionId}`, { ...seed, sessionId });
+  for (const key of ['requestId', 'beginId'])
+    if (key in seed)
+      for (const value of ['', 'x', requestId.toUpperCase(), envelope.sessionId])
+        bad(`${name}:bad-${key}:${value}`, { ...seed, [key]: value });
 }
+for (const expiresAt of ['', '2026-12-24', '2026-02-30T12:00:00.000Z', '2026-12-24T12:05:00Z'])
+  bad(`accepted-bad-expiry:${expiresAt}`, { ...accepted, expiresAt });
 
 for (const [name, value] of [
   ['empty', ''],
@@ -248,6 +270,15 @@ for (const seq of [-1, 1.5, CHAT_MEDIA_LIMITS.maxSequence + 1, '1']) {
   bad(`read-bad-sequence:${seq}`, { ...read, seq });
   bad(`chunk-bad-sequence:${seq}`, { ...chunk, seq });
 }
+for (const [seq, receivedBytes] of [
+  [0, 1],
+  [0, 32768],
+  [1, 0],
+  [1, 32767],
+  [2, 32768],
+  [CHAT_MEDIA_LIMITS.maxSequence, CHAT_MEDIA_LIMITS.imageBytes],
+])
+  bad(`read-bad-pair:${seq}-${receivedBytes}`, { ...read, seq, receivedBytes });
 bad('read-too-many-bytes', { ...read, receivedBytes: CHAT_MEDIA_LIMITS.imageBytes + 1 });
 for (const value of [
   '',
