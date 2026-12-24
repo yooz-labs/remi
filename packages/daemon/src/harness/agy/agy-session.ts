@@ -523,6 +523,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     },
   );
 
+  // It reports a dialog that no hook announced, and hides its cursor while it draws one.
+  decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
   const input = createAgyInput({ pty, decisions, conversation: () => boundConversationId });
 
   // agy fires no hook when Escape ends a turn; these two are what remains

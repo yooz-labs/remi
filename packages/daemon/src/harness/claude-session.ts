@@ -186,6 +186,8 @@ const NO_GATE: ClaudeGate = {
  */
 class ClaudeDecisions implements DecisionChannel {
   screen: DecisionScreen | undefined;
+  /** Set once the terminal exists. */
+  reportsBlocked: (() => boolean) | undefined;
   private gate: ClaudeGate = NO_GATE;
 
   constructor(private readonly questionFor: (questionId: UUID) => Question | null) {}
@@ -600,6 +602,7 @@ export async function createClaudeSession(
       },
     );
 
+    decisions.reportsBlocked = () => ptySession.agentState.state === 'blocked';
     browserLaunch?.attach(ptySession);
     // Without hooks nothing says when Claude is ready, so there is no driver and only typed chat.
     if (launchHookServer) {

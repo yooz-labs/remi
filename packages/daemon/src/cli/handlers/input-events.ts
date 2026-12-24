@@ -309,6 +309,7 @@ const PROMPT_UP_MESSAGE: Readonly<Record<PromptUp, string>> = {
   held: PROMPT_WAITING_HELD_MESSAGE,
   terminal: PROMPT_WAITING_TERMINAL_MESSAGE,
   menu: PROMPT_WAITING_MESSAGE,
+  reported: PROMPT_WAITING_MESSAGE,
 };
 
 /**
@@ -327,6 +328,7 @@ const PROMPT_UP_TRACE_REASON: Readonly<Record<PromptUp, string>> = {
   held: 'chat-into-held-prompt',
   terminal: 'chat-into-terminal-prompt',
   menu: 'chat-into-menu',
+  reported: 'chat-into-reported-prompt',
 };
 
 /** The daemon log's wording, by source. */
@@ -334,6 +336,7 @@ const PROMPT_UP_LOG: Readonly<Record<PromptUp, string>> = {
   held: 'a held prompt is on screen',
   terminal: 'a prompt handed to the terminal may be on screen',
   menu: 'a prompt menu is on screen',
+  reported: 'the program reports that it is blocked',
 };
 
 /** The tracker reads the answer guards use (`QuestionPresenceTracker`). */
