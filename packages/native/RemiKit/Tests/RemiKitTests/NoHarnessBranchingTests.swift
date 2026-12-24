@@ -59,6 +59,7 @@ struct NoHarnessBranchingTests {
         Exemption(file: kit + "Store/MachineStore.swift", code: "?? NewSessionDraft.defaultHarnesses", why: offered),
         Exemption(file: kit + "Store/MachineStoreModels.swift", code: "harnesses = NewSessionDraft.defaultHarnesses", why: offered),
         Exemption(file: kit + "Store/NewSessionDraft.swift", code: "availableHarnesses.contains(harness)", why: "the machine's own list decides"),
+        Exemption(file: ui + "RemiProfileGuideViews.swift", code: "profileGuideHarnesses", why: "the host's profile_guide_request accepts only these harnesses (ADR 0051 A4)"),
     ]
 
     /// The apps' sources by path, as the scan reads them.

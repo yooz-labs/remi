@@ -74,9 +74,27 @@ writeFileSync(probes, '');
 writeFileSync(
   join(dirname(agents.env['SHELL'] as string), 'claude'),
   `#!/bin/sh
+if [ "$1 $2" = 'auth login' ]; then
+  if [ -n "$CLAUDE_CONFIG_DIR" ]; then
+    mkdir -p "$CLAUDE_CONFIG_DIR"
+    touch "$CLAUDE_CONFIG_DIR/.fake-logged-in"
+  fi
+  exit 0
+fi
 [ "$1 $2 $3" = 'auth status --json' ] || exit 1
 echo probe >> '${probes}'
-printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"s1a-marker@example.invalid","orgName":"S1A-MARKER-ORG"}'
+if [ "$CLAUDE_CONFIG_DIR" = '${profileDirectory}' ] || [ -f "$CLAUDE_CONFIG_DIR/.fake-logged-in" ]; then
+  printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"s1a-marker@example.invalid","orgName":"S1A-MARKER-ORG"}'
+else
+  printf '%s' '{"loggedIn":false}'
+fi
+`,
+  { mode: 0o700 },
+);
+writeFileSync(
+  join(dirname(agents.env['SHELL'] as string), 'remi'),
+  `#!/bin/sh
+exec '${process.execPath}' '${cli}' "$@"
 `,
   { mode: 0o700 },
 );
@@ -190,6 +208,19 @@ try {
   for (;;) {
     const line = await lifecycle.nextLine();
     if (line === null || line === 'stop') break;
+    if (line.startsWith('run-guide ')) {
+      const command = line.slice('run-guide '.length);
+      const child = Bun.spawn(['/usr/bin/script', '-q', '/dev/null', '/bin/sh', '-c', command], {
+        cwd: root,
+        env: { ...agents.env, HOME: root, REMI_HOME: state, NODE_ENV: 'test' },
+        stdout: 'ignore',
+        stderr: 'pipe',
+      });
+      const exitCode = await child.exited;
+      const stderr = await new Response(child.stderr).text();
+      emit({ ran: true, exitCode, stderr });
+      continue;
+    }
     const [command, value] = line.split(' ');
     if (command !== 'approve' || !value) throw new Error('unknown fixture command');
     await store.authorizePendingKey(value, 'owned profile status test');
