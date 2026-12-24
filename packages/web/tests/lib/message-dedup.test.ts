@@ -305,3 +305,40 @@ describe('a transcript entry that replaces a message with images', () => {
     expect('imageCount' in replaceTranscriptMessage(plain, entry)).toBe(false);
   });
 });
+
+describe('a refused message that is only on its row', () => {
+  const row = (artifactIds: readonly string[]) =>
+    makeUIMessage({
+      sender: 'user',
+      source: 'optimistic',
+      state: 'failed',
+      chatSubmission: { outcome: 'refused', label: 'Not sent.' },
+      unsent: {
+        text: 'Hello world',
+        reply: null,
+        images: { artifactIds, giveBack: () => {} },
+        imagesGone: false,
+      },
+    });
+  const BUTTON = 'Put back in the message box';
+  const shown = (artifactIds: readonly string[], showsImages: boolean, empty = true) =>
+    renderToStaticMarkup(
+      createElement(MessageBubble, {
+        message: row(artifactIds),
+        showsImages,
+        onPutBackMessage: empty ? () => {} : undefined,
+      }),
+    );
+
+  test('offers the way back, unless the connection cannot show its images', () => {
+    expect(shown(['a'], true)).toContain(BUTTON);
+    expect(shown([], false)).toContain(BUTTON);
+    for (const empty of [true, false]) {
+      const html = shown(['a'], false, empty);
+      expect(html).not.toContain(BUTTON);
+      expect(html).toContain('This connection cannot show its images, so the message stays here.');
+      expect(html).not.toContain('Empty the message box');
+    }
+    expect(shown(['a'], true, false)).toContain('Empty the message box to put this message back.');
+  });
+});

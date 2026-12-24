@@ -749,10 +749,13 @@ describe('every result code', () => {
 
 describe('a late refusal of a message with a reply and an image', () => {
   /** Queued, so that the draft can change before the refusal. `refuse` ends its lifetime. */
-  const queued = async () => {
-    const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
-    const child = fixture.child('opencode');
-    await open(app, fixture, child);
+  const queued = async (
+    options: ComposerFixtureOptions = { mode: 'direct', harnesses: ['opencode'] },
+  ) => {
+    const { fixture, app } = await start(options);
+    const child = fixture.child(options.harnesses?.[0] ?? 'opencode');
+    app.direct(child.port);
+    await app.open(child.sessionId);
     await app.ready();
     await child.command('busy');
     await app.add('older.png', PNG);
@@ -910,6 +913,57 @@ describe('a late refusal of a message with a reply and an image', () => {
       await Bun.sleep(50);
       expect(app.rows).toHaveLength(1);
       expect(draftOf(app)).toEqual({ ...EMPTY, text: 'from another tab' });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'stays on its row while the session is on the older path, which shows no images',
+    async () => {
+      const { fixture, app, child, refuse } = await queued({
+        mode: 'direct',
+        harnesses: ['claude'],
+        queues: () => true,
+      });
+      // The daemon went back to v0.9.7: its later acks do not list the composer.
+      let older = true;
+      const sendRaw = child.adapter.sendRaw.bind(child.adapter);
+      child.adapter.sendRaw = (id, message) =>
+        sendRaw(
+          id,
+          older && message.type === 'hello_ack'
+            ? { ...message, capabilities: V097_CAPABILITIES }
+            : message,
+        );
+      const again = async () => {
+        await child.command('close-child');
+        await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+        // Nothing says yet what the next connection can show.
+        putBack(app);
+        await open(app, fixture, child);
+        await app.ready();
+      };
+      app.type('newer');
+      refuse();
+      await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
+      app.type('');
+      await again();
+      expect(app.readiness?.path).toBeUndefined();
+      putBack(app);
+      await Bun.sleep(50);
+      expect(draftOf(app)).toEqual(EMPTY);
+      expect(app.rows).toMatchObject([{ state: 'failed', imageCount: 1 }]);
+
+      older = false;
+      await again();
+      expect(app.readiness?.path).toBe('unified');
+      putBack(app);
+      await app.until(
+        () => Bun.deepEquals(draftOf(app), { ...OLDER, images: ['older.png expired'] }),
+        'the message with its expired image',
+      );
+      expect(app.send(app.draft)).toBe(false);
+      expect(child.requests).toMatchObject({ composer: 1, typed: 0 });
     },
     TIMEOUT,
   );

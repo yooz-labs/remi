@@ -38,6 +38,8 @@ interface MessageBubbleProps {
   readonly onRetryMessage?: (message: UIMessage) => void;
   /** Put a refused message back into the message box. Absent while the box holds a draft. */
   readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
+  /** Whether the message box can show images on this connection. */
+  readonly showsImages?: boolean;
   readonly viewMode?: ViewMode;
 }
 
@@ -280,6 +282,7 @@ export function MessageBubble({
   onReply,
   onRetryMessage,
   onPutBackMessage,
+  showsImages = false,
   viewMode = 'compact',
 }: MessageBubbleProps) {
   const isUser = message.sender === 'user';
@@ -444,7 +447,11 @@ export function MessageBubble({
           <p role={message.chatSubmission.outcome === 'queued' ? 'status' : 'alert'} className="mt-2 max-w-full text-xs leading-4">{message.chatSubmission.label}</p>
         )}
         {isUser && message.unsent &&
-          (onPutBackMessage ? (
+          (message.unsent.images.artifactIds.length > 0 && !showsImages ? (
+            <p className="mt-2 max-w-full text-xs leading-4 opacity-80">
+              This connection cannot show its images, so the message stays here.
+            </p>
+          ) : onPutBackMessage ? (
             <button
               type="button"
               onClick={() => onPutBackMessage(message)}

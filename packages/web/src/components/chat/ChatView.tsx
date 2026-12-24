@@ -334,6 +334,7 @@ export function ChatView({
         onReply={onReply}
         onRetryMessage={onRetryMessage}
         onPutBackMessage={draftEmpty ? onPutBackMessage : undefined}
+        showsImages={routed && activeReadiness.path === 'unified'}
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}

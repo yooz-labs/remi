@@ -485,6 +485,19 @@ export function useChatActions({
     [routeComposerImages],
   );
 
+  /**
+   * Whether the draft can show all of the message where the session is reached now. The older path
+   * shows no images of a draft, so the text could go out without them.
+   */
+  const canPutBack = useCallback((sessionId: UUID, { images }: UnsentMessage): boolean => {
+    if (images.artifactIds.length === 0) return true;
+    const session = sessionsRef.current.find((each) => each.id === sessionId);
+    const connection = connectionsRef.current.find(
+      (each) => each.connectionId === session?.connectionId,
+    );
+    return !!session && projectComposerReadiness(session, connection).path === 'unified';
+  }, []);
+
   const draftIsEmpty = useCallback(
     (sessionId: UUID): boolean =>
       readDraft(draftKeyOf(sessionId)) === '' &&
@@ -544,6 +557,7 @@ export function useChatActions({
         if (
           draftRevision(key) === revision &&
           savedDraft(key) === '' &&
+          canPutBack(sessionId, unsent) &&
           putBack(sessionId, unsent)
         ) {
           settle(() => []);
@@ -590,20 +604,20 @@ export function useChatActions({
         });
       return true;
     },
-    [submitComposer, putBack],
+    [submitComposer, putBack, canPutBack],
   );
 
   /** A person asks for a refused message back. Offered, and done, only while the draft is empty. */
   const handlePutBackMessage = useCallback(
     ({ id, sessionId, unsent }: UIMessage) => {
-      if (!unsent || !draftIsEmpty(sessionId)) return;
+      if (!unsent || !draftIsEmpty(sessionId) || !canPutBack(sessionId, unsent)) return;
       const key = draftKeyOf(sessionId);
       const saved = savedDraft(key);
       // Another tab saved it, and the box here does not show it yet. Show it, and overwrite nothing.
       if (saved) writeDraft(key, saved);
       else if (putBack(sessionId, unsent)) setMessages((prev) => prev.filter((m) => m.id !== id));
     },
-    [draftIsEmpty, putBack],
+    [draftIsEmpty, putBack, canPutBack],
   );
 
   // Send a regular user input message, optionally with a reply context. The composer comes first;

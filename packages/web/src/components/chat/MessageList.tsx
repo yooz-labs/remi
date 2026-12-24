@@ -25,6 +25,8 @@ interface MessageListProps {
   readonly onRetryMessage?: (message: UIMessage) => void;
   /** Put a refused message back into the message box. Absent while the box holds a draft. */
   readonly onPutBackMessage?: ((message: UIMessage) => void) | undefined;
+  /** Whether the message box can show images on this connection. */
+  readonly showsImages?: boolean;
   readonly viewMode?: ViewMode;
   readonly keyboardVisible?: boolean;
   readonly showTimestamps?: boolean;
@@ -134,6 +136,7 @@ export function MessageList({
   onReply,
   onRetryMessage,
   onPutBackMessage,
+  showsImages = false,
   viewMode = 'compact',
   keyboardVisible = false,
   showTimestamps = true,
@@ -237,6 +240,7 @@ export function MessageList({
                   onReply={onReply}
                   onRetryMessage={onRetryMessage}
                   onPutBackMessage={onPutBackMessage}
+                  showsImages={showsImages}
                   viewMode={viewMode}
                   showTimestamp={showTimestamps}
                 />
