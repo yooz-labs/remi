@@ -297,7 +297,10 @@ export class ChildProxy {
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
     private readonly terminal?: TerminalRelay,
-    private readonly waitForAuthorization?: () => Promise<boolean>,
+    private readonly waitForAuthorization?: (
+      use: () => void,
+      budget: { deadline?: number },
+    ) => Promise<boolean>,
   ) {}
 
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
@@ -308,7 +311,7 @@ export class ChildProxy {
       !this.terminal ||
       !this.relayAuthority ||
       this.closed ||
-      !this.authorized() ||
+      !this.authorized(true) ||
       !live ||
       !child?.helloDelivered ||
       child.generation !== incarnation(live) ||
@@ -343,24 +346,54 @@ export class ChildProxy {
       image: options.image === true,
     });
   }
-  private async sendToChild(
+  private readonly sendTails = new Map<string, Promise<void>>();
+
+  private sendToChild(
     sessionId: string,
     input:
       | { readonly kind: 'message'; readonly message: ProtocolMessage }
       | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
   ): Promise<void> {
+    const before = this.sendTails.get(sessionId) ?? Promise.resolve();
+    // Using the same deadline for the hello and the request prevents recovery from resetting it.
+    const budget: { deadline?: number } = {};
+    const useAuthority = async (effect: () => void) => {
+      if (this.closed || !this.authorized(true)) return false;
+      const use = () => {
+        if (this.closed) throw new Error('CHILD_UNAVAILABLE');
+        effect();
+      };
+      if (this.waitForAuthorization) return this.waitForAuthorization(use, budget);
+      if (!this.authorized()) return false;
+      use();
+      return true;
+    };
+    const sent = before.then(() => this.sendOrdered(sessionId, input, useAuthority));
+    const tail = sent.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sendTails.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sendTails.get(sessionId) === tail) this.sendTails.delete(sessionId);
+    });
+    return sent;
+  }
+
+  private async sendOrdered(
+    sessionId: string,
+    input:
+      | { readonly kind: 'message'; readonly message: ProtocolMessage }
+      | { readonly kind: 'original'; readonly original: string; readonly image: boolean },
+    useAuthority: (effect: () => void) => Promise<boolean>,
+  ): Promise<void> {
     // B2 is structural only; do not allocate/attach a child for this new family.
     if (input.kind === 'message' && input.message.type.startsWith('session_terminal_'))
       throw new Error('TERMINAL_VIEW_UNAVAILABLE');
-    while (!this.authorized()) {
-      if (!(await this.waitForAuthorization?.())) {
-        this.retireStateOwner(sessionId);
-        throw new Error('SESSION_NOT_FOUND');
-      }
-    }
     const live = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
     if (
       this.closed ||
+      !this.authorized(true) ||
       !live ||
       !Number.isInteger(live.wsPort) ||
       live.wsPort < 1 ||
@@ -413,27 +446,23 @@ export class ChildProxy {
           ws.close();
         }, 10000);
         ws.onopen = async () => {
-          while (!this.authorized()) {
-            if (!(await this.waitForAuthorization?.())) {
-              ws.close();
-              return;
-            }
-          }
-          if (this.closed || !matches()) {
+          try {
+            const sent = await useAuthority(() => {
+              const current = this.children.get(sessionId);
+              if (current?.ws !== ws || !matches() || ws.readyState !== WebSocket.OPEN)
+                throw new Error('CHILD_UNAVAILABLE');
+              const hello = childHello(this.deviceId, sessionId, this.clientCapabilities);
+              current.optedInToChatAcceptance =
+                hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
+              current.nativeImages =
+                hello.clientCapabilities?.includes(NATIVE_IMAGE_INGRESS_CAPABILITY) === true;
+              ws.send(serialize(hello));
+            });
+            if (!sent) throw new Error('CHILD_UNAVAILABLE');
+          } catch (error) {
+            reject(error);
             ws.close();
-            return;
           }
-          const hello = childHello(this.deviceId, sessionId, this.clientCapabilities);
-          const current = this.children.get(sessionId);
-          if (current?.ws !== ws) {
-            ws.close();
-            return;
-          }
-          current.optedInToChatAcceptance =
-            hello.clientCapabilities?.includes(CHAT_ACCEPTANCE_CAPABILITY) === true;
-          current.nativeImages =
-            hello.clientCapabilities?.includes(NATIVE_IMAGE_INGRESS_CAPABILITY) === true;
-          ws.send(serialize(hello));
         };
         ws.onmessage = (event) => {
           if (!receipt.finish) {
@@ -673,61 +702,62 @@ export class ChildProxy {
       this.children.set(sessionId, child);
     }
     await child.ready;
-    // An async recovery only permits another look, in the same step as the send.
-    while (!this.authorized()) {
-      if (!(await this.waitForAuthorization?.())) {
+    const readyChild = child;
+    const sent = await useAuthority(() => {
+      const child = readyChild;
+      if (
+        this.closed ||
+        !matches() ||
+        this.children.get(sessionId)?.ws !== child.ws ||
+        child.ws.readyState !== WebSocket.OPEN
+      ) {
         this.retireStateOwner(sessionId, child.ws);
         throw new Error('CHILD_UNAVAILABLE');
       }
-    }
-    if (
-      this.closed ||
-      !matches() ||
-      this.children.get(sessionId)?.ws !== child.ws ||
-      child.ws.readyState !== WebSocket.OPEN
-    ) {
-      this.retireStateOwner(sessionId, child.ws);
-      throw new Error('CHILD_UNAVAILABLE');
-    }
-    if (input.kind === 'original') {
-      // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
-      // own. A child that was told otherwise takes no image on this channel.
-      if (input.image && child.nativeImages !== this.nativeImages)
-        throw new Error('CHILD_IMAGE_POLICY');
-      // Consume before the possible raw send, including correlatable malformed/uncertain input.
-      child.stateOwner = true;
-      try {
-        child.ws.send(input.original);
-      } catch (error) {
-        this.retireStateOwner(sessionId, child.ws);
-        throw error;
-      }
-      return;
-    }
-    const message = input.message;
-    const pendingAnswer = this.answers.get(message.id);
-    if (pendingAnswer) pendingAnswer.ws = child.ws;
-    const pendingList = this.lists.get(message.id);
-    if (pendingList) pendingList.ws = child.ws;
-    if (message.type === 'hello') {
-      child.helloDelivered = true;
-      if (child.hello) this.receive(child.hello);
-    } else {
-      if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
-        throw new Error('CHILD_PROOF_EXPIRED');
-      // Mark before the possible send, including a refused/unavailable writer.
-      // A failed send cannot establish non-delivery or grant a replacement counter.
-      if (
-        message.type === 'chat_submit_request' ||
-        message.type === 'browser_link_receiver_request'
-      )
+      if (input.kind === 'original') {
+        // The child applies the owner's opt-in by the one hello it got, perhaps before this client's
+        // own. A child that was told otherwise takes no image on this channel.
+        if (input.image && child.nativeImages !== this.nativeImages)
+          throw new Error('CHILD_IMAGE_POLICY');
+        // Consume before the possible raw send, including correlatable malformed/uncertain input.
         child.stateOwner = true;
-      try {
-        child.ws.send(serialize(message));
-      } catch (error) {
-        this.retireStateOwner(sessionId, child.ws);
-        throw error;
+        try {
+          child.ws.send(input.original);
+        } catch (error) {
+          this.retireStateOwner(sessionId, child.ws);
+          throw error;
+        }
+        return;
       }
+      const message = input.message;
+      const pendingAnswer = this.answers.get(message.id);
+      if (pendingAnswer) pendingAnswer.ws = child.ws;
+      const pendingList = this.lists.get(message.id);
+      if (pendingList) pendingList.ws = child.ws;
+      if (message.type === 'hello') {
+        child.helloDelivered = true;
+        if (child.hello) this.receive(child.hello);
+      } else {
+        if (message.type === 'native_answer' && Date.now() >= message.expiresAt * 1000)
+          throw new Error('CHILD_PROOF_EXPIRED');
+        // Mark before the possible send, including a refused/unavailable writer.
+        // A failed send cannot establish non-delivery or grant a replacement counter.
+        if (
+          message.type === 'chat_submit_request' ||
+          message.type === 'browser_link_receiver_request'
+        )
+          child.stateOwner = true;
+        try {
+          child.ws.send(serialize(message));
+        } catch (error) {
+          this.retireStateOwner(sessionId, child.ws);
+          throw error;
+        }
+      }
+    });
+    if (!sent) {
+      this.retireStateOwner(sessionId, readyChild.ws);
+      throw new Error('CHILD_UNAVAILABLE');
     }
   }
   close(): void {

@@ -5,7 +5,9 @@ All notable changes to Remi are documented here.
 ## [Unreleased]
 
 - **A busy permission file no longer disconnects a phone (`#1999`):** When another session of the same computer used the file for more than a moment, a phone on the relay lost its connection, or a session showed fewer controls.
-  Remi now looks at the permission without waiting for the others, and tries again for up to two seconds when it cannot read it.
+  Remi reads the phone's permission while other sessions use the file.
+  If the phone's permission is temporarily unknown, Remi keeps its requests and replies in order while it retries for up to two seconds.
+  A longer fault ends the connection, and the phone can reconnect after the store recovers.
   Taking a device's permission away still ends its connection at once.
 - **Your own images in your messages (web):** A message that you sent with images shows small previews of them, and a click opens one large. The browser makes the previews and keeps at most 64 MB of them in memory, never in its storage, so they show until you reload the page, and only in the browser that sent them. A new setting for each browser, "Images in chat", chooses "Small previews" (the default) or "One line".
 - **A busy computer is not an unreadable image (`#1993`):** The host said "could not read this image" for a valid image whenever its check did not finish.

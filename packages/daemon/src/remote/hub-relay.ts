@@ -179,6 +179,7 @@ type Peer = {
   pendingFrames: number;
   pendingApplications: number;
   pendingSends: number;
+  lastSend?: Promise<void> | undefined;
   sendNotice: 'PAYLOAD_TOO_LARGE' | 'SEND_QUEUE_FULL' | undefined;
   historyOverflow: boolean;
   listing: boolean;
@@ -341,7 +342,11 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     });
   }
   private log(message: string): void {
-    this.cfg.log?.(message);
+    try {
+      this.cfg.log?.(message);
+    } catch {
+      // Diagnostics must not interrupt authorization or transport cleanup.
+    }
   }
   async start(): Promise<void> {
     if (this.running) throw new Error('RELAY_ALREADY_STARTED');
@@ -486,13 +491,19 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     );
   }
   /** Synchronous consumers may use confirmed authority for this step only. */
-  private current(peer: Peer, lifecycleOnly = false): boolean {
+  private current(peer: Peer): boolean {
     if (!this.live(peer)) return false;
-    if (lifecycleOnly) return true;
     if (!peer.pushAuthority) return peer.stage !== 'ready';
     const verdict = this.readAuthority(peer);
     if (verdict === 'busy' || verdict === 'unreadable') this.watchAuthority(peer);
     return verdict === 'current';
+  }
+  /** Queued work can survive an unknown result. Only the emitter can release it. */
+  private canQueue(peer: Peer): boolean {
+    if (!this.live(peer)) return false;
+    const verdict = this.readAuthority(peer);
+    if (verdict === 'busy' || verdict === 'unreadable') this.watchAuthority(peer);
+    return verdict !== 'revoked' && this.live(peer);
   }
   private readAuthority(peer: Peer): AuthorityVerdict {
     const verdict =
@@ -508,13 +519,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     }
     if (verdict === 'busy' || verdict === 'unreadable') {
       peer.authorityUnknownSince ??= performance.now();
-      if (performance.now() - peer.authorityUnknownSince >= AUTHORITY_GRACE_MS) {
-        this.log('Relay authority store unreadable for two seconds; closing channel');
-        void this.closePeer(peer, true);
-      }
     } else {
       peer.authorityUnknownSince = undefined;
-      if (verdict === 'revoked' && peer.stage === 'ready') void this.closePeer(peer, true);
+      if (verdict === 'revoked' && !peer.cancelled) void this.closePeer(peer, true);
     }
     return verdict;
   }
@@ -522,30 +529,52 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (peer.authorityRetry || !this.live(peer)) return;
     const retry = this.waitForAuthority(peer);
     peer.authorityRetry = retry;
-    void retry.finally(() => {
-      peer.authorityRetry = undefined;
-    });
+    void retry
+      .then((recovered) => {
+        peer.authorityRetry = undefined;
+        if (recovered) this.refreshSessionList(peer);
+      })
+      .catch(() => {
+        peer.authorityRetry = undefined;
+        return this.closePeer(peer).catch(() => {
+          this.log('Relay authority recovery cleanup failed');
+        });
+      });
   }
-  /** Channel emit awaits this inside its ordered send queue; receiveTail owns inbound order. */
-  private async waitForAuthority(peer: Peer, use?: () => void): Promise<boolean> {
-    while (this.live(peer)) {
+  /** The caller owns ordering. The effect runs in the same turn as the successful read. */
+  private async waitForAuthority(
+    peer: Peer,
+    use?: () => void,
+    budget: { deadline?: number } = {},
+    emitting = false,
+  ): Promise<boolean> {
+    // An orderly close can drain already numbered frames, subject to the same durable check.
+    // The peer cannot authenticate BYE across a gap in counters.
+    while (this.live(peer) || (emitting && peer.orderlyClosing && !peer.transportClosing)) {
+      if (peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)) return false;
       const verdict = this.readAuthority(peer);
       if (verdict === 'current') {
         use?.();
         return true;
       }
-      if (verdict === 'revoked' || !this.live(peer)) return false;
+      if (verdict === 'revoked') return false;
+      const now = performance.now();
+      budget.deadline ??= now + AUTHORITY_GRACE_MS;
       const remaining =
-        AUTHORITY_GRACE_MS - (performance.now() - (peer.authorityUnknownSince ?? 0));
-      await Bun.sleep(Math.min(AUTHORITY_RETRY_MS, Math.max(0, remaining)));
+        Math.min(budget.deadline, (peer.authorityUnknownSince ?? now) + AUTHORITY_GRACE_MS) - now;
+      if (remaining <= 0) {
+        if (this.live(peer)) {
+          this.log('Relay authority store unreadable for two seconds; closing channel');
+          void this.closePeer(peer, true);
+        }
+        return false;
+      }
+      await Bun.sleep(Math.min(AUTHORITY_RETRY_MS, remaining));
     }
     return false;
   }
   private connected(peer: Peer): boolean {
-    if (peer.stage !== 'ready' || !this.live(peer)) return false;
-    const verdict = this.readAuthority(peer);
-    if (verdict === 'busy' || verdict === 'unreadable') this.watchAuthority(peer);
-    return this.live(peer);
+    return peer.stage === 'ready' && this.canQueue(peer);
   }
   private openPeer(cid: string): void {
     if (!this.running || !this.machine || this.peers.has(cid)) return;
@@ -760,7 +789,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
                     ws.send(frame);
                     return;
                   }
-                  if (!(await this.waitForAuthority(peer, () => ws.send(frame))))
+                  if (!(await this.waitForAuthority(peer, () => ws.send(frame), undefined, true)))
                     throw new Error('RELAY_CANCELLED');
                 },
                 close: (code, reason) => {
@@ -784,7 +813,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
                   this.discard(offer);
                 }
               });
-              if (!installed) await ready.channel.transportClosed();
+              if (!installed) {
+                await ready.channel.transportClosed();
+                void this.closePeer(peer);
+              }
             });
           } else if (peer.stage === 'ready') {
             if (typeof event.data === 'string') throw new Error('RELAY_TEXT_AFTER_READY');
@@ -929,7 +961,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       // Child replies can enter the encrypted queue during a transient fault. The ordered
       // emitter checks durable authority before any of those bytes leave for the device.
-      (lifecycleOnly) => this.current(peer, lifecycleOnly),
+      (lifecycleOnly) => (lifecycleOnly ? this.live(peer) : this.canQueue(peer)),
       peer.pushAuthority,
       () => {
         if (peer.scope !== 'full') return;
@@ -944,7 +976,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         forgetSession: (sessionId, code) => terminal.forgetSession(sessionId, code),
         drains: () => (this.running ? this.drainingTerminalChildren : undefined),
       },
-      () => this.waitForAuthority(peer),
+      (use, budget) => this.waitForAuthority(peer, use, budget),
     );
     // This scope intentionally has no application Hello. Its restricted RPCs
     // do not need Connection's general dispatch or its pre-Hello deadline.
@@ -974,7 +1006,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       },
       {
         skipHelloAck: true,
-        profileUsageRelayCurrent: () => peer.scope === 'full' && this.current(peer),
+        profileUsageRelayCurrent: () => peer.scope === 'full' && this.canQueue(peer),
       },
       peer.cid,
     );
@@ -1035,7 +1067,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       peer.hubLists.delete(request.id);
     }
     const proxy = peer.proxy;
-    if (!this.current(peer) || !proxy) return;
+    if (!proxy || !(await this.waitForAuthority(peer))) return;
     let failed = localTimedOut;
     // Hidden children, and while profiles are in use children with no record yet (L3), are left
     // out before the 32-slot cap, so they neither take a slot nor mark the list partial.
@@ -1077,7 +1109,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         failed = true;
         break;
       }
-      if (!this.current(peer)) return;
+      if (!this.live(peer)) return;
       for (const result of responses) {
         if (result.status !== 'fulfilled') {
           failed = true;
@@ -1191,7 +1223,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       // sendOriginal consumes ownership before ws.send. A send throw retires that owner
       // and synchronously cancels this peer via install's failed callback. Only a still-current
       // peer can report a failure before the send; a consumed uncertain send stays retired.
-      if (this.current(peer)) this.sendRaw(peer.cid, frame.unavailable());
+      this.sendRaw(peer.cid, frame.unavailable());
     }
   }
 
@@ -1518,7 +1550,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private closePeer(peer: Peer, orderly = false): Promise<void> {
     if (peer.closing) return peer.closing;
     if (peer.stage === 'ready' && !peer.cancelled) this.renewPushLease(peer);
-    // Cancel synchronously, before crypto/storage may resume; only BYE may leave afterward.
+    // Stop new work synchronously. The emitter may drain numbered frames before BYE.
     peer.cancelled = true;
     peer.orderlyClosing = orderly;
     clearTimeout(peer.timer);
@@ -1537,6 +1569,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         let byeSent = false;
         if (orderly && peer.channel) {
           try {
+            // Wait for a free queue slot even if all send slots had been occupied.
+            await peer.lastSend?.catch(() => {});
             await peer.channel.bye();
             byeSent = true;
           } catch {}
@@ -1548,8 +1582,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         if (byeSent) await waitAtMost(peer.gone, ORDERLY_CLOSE_GRACE_MS);
         if (peer.ws.readyState < WebSocket.CLOSING) peer.hubClosed = true;
         peer.ws.close(
-          orderly ? 1000 : relayV2.FAILURE_CLOSE.code,
-          orderly ? '' : relayV2.FAILURE_CLOSE.reason,
+          byeSent ? 1000 : relayV2.FAILURE_CLOSE.code,
+          byeSent ? '' : relayV2.FAILURE_CLOSE.reason,
         );
         if (peer.channel) await peer.channel.transportClosed();
       } finally {
@@ -1663,7 +1697,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     offer.confirmed?.(false);
     offer.policy.secret.fill(0);
     const peer = offer.reserved ? this.peers.get(offer.reserved) : undefined;
-    if (peer && peer.stage !== 'ready') void this.closePeer(peer);
+    if (peer && !peer.cancelled && peer.stage !== 'ready') void this.closePeer(peer);
   }
   private async revoke(
     fingerprint: string,
@@ -1722,8 +1756,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (
       !peer.sendNotice ||
       peer.pendingSends >= relayV2.MAX_PENDING_SENDS ||
-      !this.live(peer) ||
-      !peer.channel
+      !peer.channel ||
+      !this.canQueue(peer)
     )
       return;
     const code = peer.sendNotice;
@@ -1740,12 +1774,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     if (!channel) return Promise.resolve();
     peer.pendingSends++;
     const sending = channel.send(bytes);
+    peer.lastSend = sending;
     void sending
       .catch(() => {
         this.log('Relay semantic send failed; delivery uncertain');
       })
       .finally(() => {
         peer.pendingSends--;
+        if (peer.lastSend === sending) peer.lastSend = undefined;
         this.flushNotice(peer);
       });
     return sending;
@@ -1763,7 +1799,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       message.type.startsWith('session_terminal_')
     )
       return false;
-    if (!this.live(peer)) return false;
+    if (!this.canQueue(peer)) return false;
     if (
       peer.scope === 'notification' &&
       ![
