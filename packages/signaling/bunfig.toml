@@ -5,5 +5,4 @@
 preload = [
   "../daemon/tests/throwaway-home.ts",
   "../daemon/tests/debug/test-harness-marker.ts",
-  "../daemon/tests/unset-remi-home.ts",
 ]

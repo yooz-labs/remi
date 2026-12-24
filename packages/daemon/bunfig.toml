@@ -5,10 +5,9 @@
 # bunfig.toml, so without this file that invocation path would silently
 # never set the marker. See tests/debug/test-harness-marker.ts for the full
 # rationale (#934 follow-up).
-# The first preload gives the tests a throwaway home folder (#1998) and the
-# last removes an exported REMI_HOME (#1155), as at the root.
+# The first preload gives the tests a throwaway home folder (#1998) and removes
+# an exported REMI_HOME (#1155), as at the root.
 preload = [
   "./tests/throwaway-home.ts",
   "./tests/debug/test-harness-marker.ts",
-  "./tests/unset-remi-home.ts",
 ]
