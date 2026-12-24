@@ -94,6 +94,7 @@ export class Socket {
   /** Resolves with the close code and reason, once the socket has closed. */
   readonly closed: Promise<{ code: number; reason: string }>;
   isClosed = false;
+  private readonly end: (close: { code: number; reason: string }) => void;
 
   private constructor(readonly ws: WebSocket) {
     ws.binaryType = 'arraybuffer';
@@ -102,12 +103,15 @@ export class Socket {
       if (this.tapped) this.tapped(m);
       else this.inbox.push(m);
     };
+    let resolveClosed: (close: { code: number; reason: string }) => void = () => {};
     this.closed = new Promise((resolve) => {
-      ws.onclose = (e) => {
-        this.isClosed = true;
-        resolve({ code: e.code, reason: e.reason });
-      };
+      resolveClosed = resolve;
     });
+    this.end = (close) => {
+      this.isClosed = true;
+      resolveClosed(close);
+    };
+    ws.onclose = (e) => this.end({ code: e.code, reason: e.reason });
   }
 
   /** Open a WebSocket; rejects when the upgrade is refused (a status other than 101). */
@@ -158,8 +162,17 @@ export class Socket {
     return this.inbox.quiet(ms);
   }
 
-  close(code = 1000): void {
-    this.ws.close(code);
+  /**
+   * This side's own close ends the socket for the test at once. The Worker answers no Close frame,
+   * and since Bun 1.4.4 the client's close event would wait 20 s for one (#1273). The connection
+   * stays up for a moment, so the last frames and the Close still reach the Worker.
+   */
+  close(code = 1000, reason = ''): void {
+    if (this.isClosed) return;
+    this.ws.close(code, reason);
+    queueMicrotask(() => this.end({ code, reason }));
+    const ws = this.ws as unknown as { terminate(): void };
+    setTimeout(() => ws.terminate(), 1000).unref();
   }
 }
 

@@ -16,11 +16,12 @@
  * reply into a reset connection and records the close as abnormal, and it can lose what it had not
  * read yet, the hub's BYE included (7 of 102 loaded runs, #1271 review). Bun 1.4.2 ends the
  * connection with a FIN and keeps it open for the peer's answer, so a late answer still completes
- * the closing handshake. The hub therefore leaves an orderly close to the far side for a bounded
+ * the closing handshake. Since 1.4.4 the client also holds its FIN and its `close` event back until
+ * the answer is there, or until it gives up after 20 s and more. The hub therefore leaves an orderly close to the far side for a bounded
  * time after its BYE (`ORDERLY_CLOSE_GRACE_MS` in `hub-relay.ts`).
  *
  * The test is the slow peer: it answers each Close 300 ms late and records how the connection
- * ended. The 1.4.2 pin must answer every Close before ending the connection (#1273).
+ * ended. The pin must answer every Close before ending the connection (#1273).
  * The historical 1.3.11 reset observations remain above; they are no longer an accepted outcome.
  *
  * Measured on macOS only. CI runs Linux, where nobody has observed how either runtime ends the
@@ -49,16 +50,12 @@ interface PeerState {
 }
 
 /**
- * The closing handshake completed: the client's FIN, the peer's late answer written, and a close
- * with no error. A reset shows as `close ECONNRESET`; any other ending (an answer that could not
+ * The closing handshake completed: the peer's late answer written, and a close with no error. The
+ * client's FIN may come before the answer (1.4.2) or after it (since 1.4.4). A reset shows as `close ECONNRESET`; any other ending (an answer that could not
  * be written) is not graceful either.
  */
 function graceful(events: readonly string[]): boolean {
-  return (
-    events.includes('fin') &&
-    events.includes('answered') &&
-    !events.some((e) => e !== 'close' && e.startsWith('close'))
-  );
+  return events.includes('answered') && !events.some((e) => e !== 'close' && e.startsWith('close'));
 }
 
 test.skipIf(process.platform !== 'darwin')(
