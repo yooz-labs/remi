@@ -363,3 +363,44 @@ for (const ending of ['recovery', 'revocation', 'orderly close'] as const) {
     }
   }, 20_000);
 }
+
+test('a request budget counts authority waits and leaves the continuous-fault watch independent', async () => {
+  const hub = await resumedHub();
+  cleanup.push(hub.cleanup);
+  const peers = Reflect.get(hub.relay, 'peers') as Map<string, object>;
+  const peer = [...peers.values()][0];
+  if (!peer) throw new Error('Missing READY peer');
+  const wait = (
+    Reflect.get(hub.relay, 'waitForAuthority') as (
+      peer: object,
+      use: () => void,
+      budget: { remainingMs?: number },
+    ) => Promise<boolean>
+  ).bind(hub.relay, peer, () => {});
+  const file = join(hub.dir, 'authorized_keys.json');
+  const original = readFileSync(file);
+  const budget: { remainingMs?: number } = {};
+  const shortWait = async (budget: { remainingMs?: number }) => {
+    writeFileSync(file, '{');
+    const pending = wait(budget);
+    await Bun.sleep(50);
+    writeFileSync(file, original);
+    return pending;
+  };
+  try {
+    expect(await shortWait(budget)).toBe(true);
+    // A child may take longer than the whole authority budget to acknowledge its hello.
+    await Bun.sleep(2100);
+    expect(await shortWait(budget)).toBe(true);
+    expect(budget.remainingMs).toBeGreaterThan(1500);
+    expect(budget.remainingMs).toBeLessThan(2000);
+
+    // Model a request that already spent nearly all of its budget in earlier waits.
+    expect(await shortWait({ remainingMs: 10 })).toBe(false);
+    expect(hub.relay.connectionCount).toBe(1);
+    const ping = createPing();
+    expect(await hub.exchange(ping)).toMatchObject({ type: 'pong', pingId: ping.id });
+  } finally {
+    writeFileSync(file, original);
+  }
+}, 15_000);

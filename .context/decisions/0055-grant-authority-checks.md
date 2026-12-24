@@ -36,7 +36,13 @@ Legacy epoch migration is a capture-time effect under the lock.
 
 A notification-only look takes the grant lock without waiting.
 A busy lock or unreadable store yields an unknown result and the affected channel retries asynchronously, in order, for at most two seconds.
-A sustained unknown result ends the channel as an unreadable authority store. A confirmed revocation ends it immediately.
+A continuous unknown result of two seconds ends the channel as an unreadable authority store.
+A child request has a separate two-second allowance for authority waits.
+Time spent opening the child does not use this allowance, and recovery preserves the remaining allowance.
+Exhausting only the request allowance refuses that request.
+A refused message that the child counts also ends the channel, because the child takes no later number after a missing one.
+Answer and list receipts settle at their own deadlines, and the child writer drops requests whose original receipt has settled.
+A confirmed revocation ends the channel immediately.
 An affirmative result is valid only for the synchronous step that uses it.
 
 Effects continue to acquire the grant lock and compare the original authority before invoking the effect.
@@ -111,8 +117,11 @@ The file-download capability check opens and closes its directory roots inside o
 A busy or failed check omits the capability from the immediate hello.
 After a busy check, the readiness publisher retries off the main loop for up to one second for the original connection and attachment.
 It recomputes readiness and sends a scoped hello inside the lock without replaying history or pending questions.
-An admitted file-download or image-upload refusal acquires the original grant off the main loop with a one-second limit.
-On a lock timeout, a read-only check can authorize a generic `busy` reply.
+A refusal caused by a busy grant lock can send a generic `busy` immediately after a read-only authority check.
+Other admitted file-download and image-upload refusals can wait off the main loop for up to one second.
+Delivery rechecks the captured attachment and ends when the service closes or the attachment changes.
+A still-attached upload caller whose grant was revoked gets `unavailable`.
+Malformed upload refusals decide their code at delivery, and download invalidation joins terminal refusal work before releasing roots.
 Browser link receiver contention uses its existing `capacity` response without consuming the request sequence.
 
 ## Authority-check cost

@@ -527,8 +527,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   }
   private watchAuthority(peer: Peer): void {
     if (peer.authorityRetry || !this.live(peer)) return;
-    // No request waits here, so a recovery that another check saw starts the two seconds again.
-    const retry = this.waitForAuthority(peer, undefined, { deadline: Number.POSITIVE_INFINITY });
+    const retry = this.waitForAuthority(peer);
     peer.authorityRetry = retry;
     void retry
       .then((recovered) => {
@@ -546,34 +545,53 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   private async waitForAuthority(
     peer: Peer,
     use?: () => void,
-    budget: { deadline?: number } = {},
+    budget?: { remainingMs?: number },
     emitting = false,
   ): Promise<boolean> {
-    // An orderly close can drain already numbered frames, subject to the same durable check.
-    // The peer cannot authenticate BYE across a gap in counters.
-    while (this.live(peer) || (emitting && peer.orderlyClosing && !peer.transportClosing)) {
-      if (peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)) return false;
-      const verdict = this.readAuthority(peer);
-      if (verdict === 'current') {
-        use?.();
-        return true;
-      }
-      if (verdict === 'revoked') return false;
-      const now = performance.now();
-      budget.deadline ??= now + AUTHORITY_GRACE_MS;
-      const remaining =
-        Math.min(budget.deadline, (peer.authorityUnknownSince ?? now) + AUTHORITY_GRACE_MS) - now;
-      if (remaining <= 0) {
-        if (this.live(peer)) {
-          this.log('Relay authority store unreadable for two seconds; closing channel');
-          void this.closePeer(peer, true);
+    const allowance = budget?.remainingMs ?? AUTHORITY_GRACE_MS;
+    let started: number | undefined;
+    let recoveredAt: number | undefined;
+    try {
+      // An orderly close can drain already numbered frames, subject to the same durable check.
+      // The peer cannot authenticate BYE across a gap in counters.
+      while (this.live(peer) || (emitting && peer.orderlyClosing && !peer.transportClosing)) {
+        if (peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)) return false;
+        const verdict = this.readAuthority(peer);
+        if (verdict === 'revoked') return false;
+        const now = performance.now();
+        const remaining = allowance - (now - (started ?? now));
+        if (verdict === 'current') {
+          recoveredAt = now;
+          if (budget && remaining <= 0) return false;
+          use?.();
+          return true;
         }
-        return false;
+        started ??= now;
+        const continuous = (peer.authorityUnknownSince ?? now) + AUTHORITY_GRACE_MS - now;
+        if (continuous <= 0) {
+          if (this.live(peer)) {
+            this.log('Relay authority store unreadable for two seconds; closing channel');
+            void this.closePeer(peer, true);
+          }
+          return false;
+        }
+        if (budget && remaining <= 0) {
+          this.watchAuthority(peer);
+          return false;
+        }
+        const next = budget ? Math.min(remaining, continuous) : continuous;
+        await Bun.sleep(Math.min(AUTHORITY_RETRY_MS, next));
       }
-      await Bun.sleep(Math.min(AUTHORITY_RETRY_MS, remaining));
+      return false;
+    } finally {
+      if (budget && started !== undefined)
+        budget.remainingMs = Math.max(
+          0,
+          allowance - ((recoveredAt ?? performance.now()) - started),
+        );
     }
-    return false;
   }
+
   private connected(peer: Peer): boolean {
     return peer.stage === 'ready' && this.canQueue(peer);
   }
