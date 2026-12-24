@@ -951,9 +951,8 @@ public actor RemiConnection {
                   composer.permit.claim() else { throw RelayFailure.closed }
             return
         }
-        // The last fence of the path rule: whatever asked for it, no older message goes to a session
-        // that is reached through the composer.
-        if let session = attempt.olderMessageSession, composerPaths?.path(for: session) == .unified {
+        // Older input can enter the socket only after the required acknowledgments chose that path.
+        if let session = attempt.olderMessageSession, composerPaths?.path(for: session) != .legacy {
             throw RelayFailure.closed
         }
         if let session = attempt.structuredSession {

@@ -161,8 +161,8 @@ extension MachineStore {
         return currentComposerRoute(endpoint, machine: machine)?.controller.socket
     }
 
-    /// On the relay a session's own ack comes only after a Hello that names it. That Hello carries no
-    /// message. A direct session needs none, and neither does anything behind an older hub.
+    /// On the relay a session's own ack comes only after a metadata-only Hello that names it.
+    /// This is needed behind older hubs too. A direct session has its own connection.
     public func prepareComposer(machineID: String, sessionID: String) {
         let key = sessionKey(machineID: machineID, sessionID: sessionID)
         guard let machine = machine(withIdentifier: key.machineID),

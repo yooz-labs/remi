@@ -247,9 +247,12 @@ public enum ComposerPath: String, Sendable, Equatable {
     /// `hub` is the hub's own `hello_ack` on the relay channel, which a direct connection has none of.
     /// `session` is the `hello_ack` that names the session. Nil means that it has not arrived.
     public static func choose(route: Route, hub: HubSupportAck?, session: HubSupportAck?) -> Self {
-        let ends = route == .relay ? [hub, session] : [session]
-        if ends.contains(where: { $0.map { !speaksComposer($0) } ?? false }) { return .legacy }
-        return ends.contains { $0 == nil } ? .wait : .unified
+        guard let session else { return .wait }
+        if route == .relay {
+            guard let hub else { return .wait }
+            guard speaksComposer(hub) else { return .legacy }
+        }
+        return speaksComposer(session) ? .unified : .legacy
     }
 
     private static func speaksComposer(_ ack: HubSupportAck) -> Bool {

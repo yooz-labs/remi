@@ -44,7 +44,9 @@ The codes and rules exist, and are tested, because a client must know them befor
 
 **On the relay, both ends must list the capability.**
 An older hub closes the whole channel at a message type that it does not know, and a hub that was not restarted after an upgrade is such a hub.
-A client that sees the capability only from the session keeps the older path for it.
+A client waits for the session's own acknowledgment on Direct and for both the hub and session acknowledgments on Relay, even when the hub is older.
+Once all required acknowledgments arrive, the client uses the unified path if all list the capability and the older path otherwise.
+The decision stays fixed for that socket and session.
 `composerPath` is that rule, in both languages.
 A hub never adds, removes or changes the capability or the field of a session behind it.
 
