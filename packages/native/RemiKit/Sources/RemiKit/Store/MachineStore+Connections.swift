@@ -100,6 +100,8 @@ extension MachineStore {
     /// full-key, machine-ID and session-less Hello verification on this socket.
     func admitRecovery(target: MachineRecoveryTarget, endpoint: MachineEndpoint, discovered: Bool,
                        connection: RemiConnection, generation: UUID, hello: HelloAckMessage, key: Data) throws -> PairingAdoption {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         // The caller rechecked all mutable authority immediately before this
         // synchronous commit. Never add an await between that check and install.
         guard let index = machines.firstIndex(where: { $0.id == target.id && $0.pairingLifetime == target.lifetime }) else {
@@ -179,6 +181,8 @@ extension MachineStore {
     /// A layer change is an explicit routing decision, never a replay of an
     /// outstanding operation. Retire generations before closing the sockets.
     public func setConnectionPreference(_ preference: MachineConnectionPreference, for endpoint: MachineEndpoint) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         guard let index = machineIndex(containing: endpoint) else { return }
         // A secure entry accepts only a choice that applies to its own wss:// routes (#1641).
         guard machines[index].applicableConnectionPreferences.contains(preference) else { return }
@@ -310,6 +314,8 @@ extension MachineStore {
 
     @discardableResult
     private func retireForegroundState(invalidateAnswers: Bool) -> (connections: [RemiConnection], pairingCancellation: Task<Void, Never>?) {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         selectLocalHubConfig(nil)
         let pairingCancellation = pairingCoordinator?.cancel()
         recoveryCoordinator?.stop()
@@ -824,6 +830,7 @@ extension MachineStore {
             retireChildrenWithOldAuthority(parent: route, key: nil, retireAll: true, machineIndex: fallbackIndex)
         }
         var target = machines[other]
+        let targetID = target.id
         let source = machines[fallbackIndex]
         if let sourceKey = outgoingAuthenticatedAuthorities[source.pairingLifetime],
            outgoingAuthenticatedAuthorities[target.pairingLifetime] == sourceKey {
@@ -879,6 +886,7 @@ extension MachineStore {
         let removed = fallbackIndex
         machines.remove(at: removed)
         let finalIndex = other > removed ? other - 1 : other
+        mergeProfileStatus(from: [source.id, targetID], into: machines[finalIndex])
         // #1561: both profiles' routes are retained. Keep each socket's actual
         // owning route so child discovery and dispatch follow that transport.
         return finalIndex

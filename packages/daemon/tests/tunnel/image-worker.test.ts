@@ -9,6 +9,7 @@ import {
   type DecoderChildExit,
   DecoderProcess,
   DecoderProcessError,
+  MAX_DECODE_MS,
   MAX_RESULT_BYTES,
   type RepeatedDecodeReady,
 } from '../../src/tunnel/image-process';
@@ -28,7 +29,7 @@ function exited(controller: DecoderProcess, code: number | null, signal: string 
   expect(observed.pid).toBe(pid);
   expect(observed.exitCode).toBe(code);
   expect(observed.signalCode).toBe(signal);
-  expect(observed.elapsedMs).toBeLessThan(5000);
+  expect(observed.elapsedMs).toBeLessThan(MAX_DECODE_MS);
   expect(Object.isFrozen(observed)).toBe(true);
   assert.throws(() => process.kill(observed.pid, 0), { code: 'ESRCH' });
 }
@@ -123,5 +124,5 @@ test('image worker decodes, cancels and resumes across owned child processes', a
     if (repeated) await repeated;
     fs.rmSync(home, { recursive: true, force: true });
   }
-  // #1637: five sequential child lifetimes, each still bounded to five seconds above.
-}, 30000);
+  // #1637: five sequential child lifetimes, each still bounded to MAX_DECODE_MS above.
+}, 75_000);

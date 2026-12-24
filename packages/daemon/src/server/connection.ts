@@ -710,7 +710,7 @@ export class Connection {
     const ping = ws.ping;
     if (
       !this.isConnected ||
-      this.connectionListenerTransport !== 'public-tls' ||
+      (this.connectionListenerTransport !== 'public-tls' && !this.terminalRelayChild) ||
       !buffered ||
       !ping
     )
@@ -723,6 +723,11 @@ export class Connection {
       send: (text) => ws.send(text),
       ping: (nonce) => ping.call(ws, nonce),
     };
+  }
+
+  /** The upgrade proved the local capability and the Relay descriptor. */
+  get terminalRelayChild(): boolean {
+    return this.structuredChatProxyAuthority !== null;
   }
 
   observeNativeSocket(observer: NativeSocketObserver): (() => void) | null {

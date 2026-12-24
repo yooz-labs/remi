@@ -182,6 +182,8 @@ public enum RemiInboundEvent: Sendable, Equatable {
     case createSessionResponse(CreateSessionResponseMessage)
     /// The answer to a `session_profiles_request` (#1749, #1788).
     case sessionProfiles(SessionProfilesResponseMessage)
+    /// The answer to a profile status, check, settings or guide request (#1789).
+    case profileStatus(ProfileStatusReply)
     case resumeSessionResponse(ResumeSessionResponseMessage)
     case killSessionResponse(KillSessionResponseMessage)
     case sessionUpdate(SessionUpdateMessage)
@@ -1945,6 +1947,12 @@ public actor RemiConnection {
             eventHandler(.sessionProfiles(
                 try decoder.decode(SessionProfilesResponseMessage.self, from: data)
             ))
+        case "profile_status_response", "profile_settings_response", "profile_guide_response":
+            if let reply = ProfileStatusReply.decode(type: envelope.type, from: data) {
+                eventHandler(.profileStatus(reply))
+            } else {
+                eventHandler(.unsupported(type: envelope.type))
+            }
         case "resume_session_response":
             eventHandler(.resumeSessionResponse(
                 try decoder.decode(ResumeSessionResponseMessage.self, from: data)

@@ -1109,6 +1109,10 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
         );
     },
     ...sessionHandlers,
+    onDetachSession: (connectionId, sessionId, requestId) => {
+      sessionHandlers.onDetachSession(connectionId, sessionId, requestId);
+      terminalViewService.current?.forgetSession(sessionId);
+    },
     ...connectionHandlers,
     ...transcriptHandlers,
     ...resumeSessionHandlers,

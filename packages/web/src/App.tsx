@@ -86,6 +86,7 @@ function App() {
     clientId: 'remi-web',
     clientVersion: '0.0.1',
     autoReconnect: settings.autoReconnect,
+    imagePreviews: settings.imagesInChat === 'previews',
   });
   const {
     connections,
@@ -113,6 +114,8 @@ function App() {
     dismissImageUpload,
     addImageToDraft,
     composerImages,
+    sentImages,
+    loadSentImages,
     canAddComposerImage,
     addComposerImage,
     removeComposerImage,
@@ -353,6 +356,7 @@ function App() {
       onEndSession={activeSession?.source === 'daemon' ? handleEndSession : undefined}
       delegation={activeDelegation}
       showTimestamps={settings.showTimestamps}
+      sentImages={{ view: settings.imagesInChat, all: sentImages, onLoad: loadSentImages }}
       browserLinks={{
         state:
           activeConnection?.mode === 'relay'

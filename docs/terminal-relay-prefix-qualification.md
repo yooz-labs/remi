@@ -1,5 +1,10 @@
 # Encrypted terminal prefix probe (#1656)
 
+This is a historical qualification of the standalone prefix probe.
+The T1a amendment to [ADR 0048](../.context/decisions/0048-terminal-stack-budget-and-policy.md)
+describes production routing and separate child and hub ownership.
+
+
 This test-only phase of #1595 establishes a necessary ownership control before
 production relay integration. It does not enable terminal relay support.
 The receipt (`terminal-relay-prefix-qualification.json`, preserved in git history
@@ -63,4 +68,4 @@ metadata and native ciphertext disposal, complete combined child/hub accounting
 under the existing 4 MiB/model and 32 MiB/home policy, all six compiled resource
 and held-No cells, terminal-only pressure containment, and a real production
 caller. Native, signed-device and deployed acceptance remain separate.
-All existing terminal relay guards and capability restrictions stay in place.
+Those guard and advertisement restrictions applied to the probe at the time.

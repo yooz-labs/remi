@@ -25,6 +25,8 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     case fileDownload = "file_download"
     case notifications
     case sessionProfiles = "session_profiles"
+    /// Sign-in status, Check, settings and guides of a machine's profiles (#1789). Only a hub lists it.
+    case profileStatus = "profile_status"
     /// Advertised when the attached signed public direct WSS session has `[daemon.panes].terminal_view`
     /// enabled (#1641, ADR 0047).
     case terminalView = "terminal_view"
@@ -50,6 +52,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .fileDownload: "download a file from the attached session"
         case .notifications: "manage paired-device background notifications"
         case .sessionProfiles: "list profiles and start a session in a chosen profile"
+        case .profileStatus: "show or check the sign-in of its profiles"
         case .terminalView: "show the terminal of the attached session"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
         case .unifiedComposer: "take a message through the shared message box"
@@ -194,23 +197,21 @@ public enum HubSupport: Sendable, Equatable {
     /// "This machine's remi (<version>)", the version escaped and cut, or without it when absent or empty.
     private static func quotedRemi(_ daemonVersion: String?) -> String {
         guard let daemonVersion, !daemonVersion.isEmpty else { return "This machine's remi" }
-        // Cut before escaping, by code point, so the cut never lands inside an escape or a pair.
-        let points = Array(daemonVersion.unicodeScalars)
-        let shown: String
-        if points.count > maxQuotedVersion {
-            var cut = String.UnicodeScalarView()
-            cut.append(contentsOf: points.prefix(maxQuotedVersion))
-            shown = oneLine(String(cut)) + "..."
-        } else {
-            shown = oneLine(daemonVersion)
-        }
-        return "This machine's remi (\(shown))"
+        return "This machine's remi (\(HubText.oneLine(daemonVersion, limit: maxQuotedVersion)))"
     }
+}
 
-    /// `PushDisplayText.escape`, plus the newline and tab it leaves alone, since a message is one line.
-    private static func oneLine(_ text: String) -> String {
-        PushDisplayText.escape(text)
+/// Text a machine sent, made safe to show.
+public enum HubText {
+    /// `text` on one line: at most `limit` code points and then "...", with each control and
+    /// bidirectional character in its visible form (`PushDisplayText.escape`, plus the newline and tab
+    /// that it leaves alone).
+    public static func oneLine(_ text: String, limit: Int = 4096) -> String {
+        // Cut before escaping, by code point, so the cut never lands inside an escape or a pair.
+        let points = text.unicodeScalars
+        let isLong = points.count > limit
+        return PushDisplayText.escape(isLong ? String(points.prefix(limit)) : text)
             .replacingOccurrences(of: "\n", with: "\\u000A")
-            .replacingOccurrences(of: "\t", with: "\\u0009")
+            .replacingOccurrences(of: "\t", with: "\\u0009") + (isLong ? "..." : "")
     }
 }

@@ -213,6 +213,8 @@ extension MachineStore {
     func admitPairing(_ connection: RemiConnection, endpoint: MachineEndpoint, hints: [MachineEndpoint],
                               hello: HelloAckMessage, authority: Data, origin: PairingOrigin?,
                               preference: MachineConnectionPreference) -> PairingAdoption {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         let index: Int
         if let origin, let existing = machines.firstIndex(where: { $0.pairingLifetime == origin.lifetime }) {
             index = existing
@@ -253,6 +255,8 @@ extension MachineStore {
     }
 
     @discardableResult public func removeMachine(_ endpoint: MachineEndpoint) -> Bool {
+        holdProfileReports()
+        defer { releaseProfileReports() }
         recoveryCoordinator?.invalidate()
         defer {
             invalidateLocalConfigIfStale()
@@ -417,6 +421,7 @@ extension MachineStore {
         sessionProfileRecords = sessionProfileRecords.filter { !keyMachineIDs.contains($0.key.machineID) }
         forgetUncertainProfileCreates(machineIDs: keyMachineIDs)
         accountProfileSharing = accountProfileSharing.filter { !keyMachineIDs.contains($0.key) }
+        forgetProfileStatus(machineIDs: keyMachineIDs)
         return true
     }
 

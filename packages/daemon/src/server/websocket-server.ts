@@ -415,7 +415,9 @@ export class WebSocketServer {
               connectionId: generateId(),
               peerAddress,
               hasCapability,
-              ...(relayChatAuthority ? { relayChatAuthority } : {}),
+              ...(relayChatAuthority && {
+                relayChatAuthority,
+              }),
             },
           });
 
