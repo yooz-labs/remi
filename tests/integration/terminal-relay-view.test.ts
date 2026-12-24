@@ -862,7 +862,7 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
   });
 }, 20_000);
 
-test('Relay delivers chat, approval, answer and terminal during 30 seconds of grant contention', async () => {
+test('Relay preserves ordered chat and terminal across contention and commits an answer after release', async () => {
   await withTerminal(
     async (f) => {
       const view = await f.openView();

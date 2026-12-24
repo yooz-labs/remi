@@ -7,6 +7,7 @@ import {
   createPong,
   createSessionListRequest,
   createSessionListResponse,
+  createSessionUpdate,
   deserialize,
   relayV2,
   serialize,
@@ -187,3 +188,18 @@ test('a list invalidation during unreadable authority refreshes on recovery with
     await owned.cleanup();
   }
 }, 20_000);
+
+test('a revoked grant closes the peer and is logged as a revocation (#1201)', async () => {
+  const owned = await resumed();
+  try {
+    expect(owned.trust.removeAuthorizedKey(owned.device.fingerprint)).toBe(true);
+    owned.relay.broadcast(createSessionUpdate('owned-session', 'idle'));
+    expect((await owned.socket.closed).code).toBeGreaterThan(0);
+    expect(owned.logs.filter((line) => line.startsWith('Relay authority'))).toEqual([
+      'Relay authority no longer current; failing closed',
+    ]);
+    expect(owned.logs.some((line) => line.includes('unreadable'))).toBe(false);
+  } finally {
+    await owned.cleanup();
+  }
+}, 25000);

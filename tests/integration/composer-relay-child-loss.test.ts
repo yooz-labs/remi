@@ -256,7 +256,7 @@ test(
     >;
     const peer = [...peers.values()][0];
     if (!peer) throw new Error('Missing attached relay peer');
-    type Wait = (use: () => void, budget: { deadline?: number }) => Promise<boolean>;
+    type Wait = (use: () => void, budget: { remainingMs?: number }) => Promise<boolean>;
     const wait = Reflect.get(peer.proxy, 'waitForAuthorization') as Wait;
     const resumed = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -266,7 +266,7 @@ test(
     Reflect.set(
       peer.proxy,
       'waitForAuthorization',
-      async (use: () => void, budget: { deadline?: number }) => {
+      async (use: () => void, budget: { remainingMs?: number }) => {
         if (first) {
           first = false;
           writeFileSync(file, '{');
