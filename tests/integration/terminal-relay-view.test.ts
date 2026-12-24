@@ -1,6 +1,6 @@
 /** Production hub, child proxy and terminal service over the source Worker and a real PTY. */
 import { expect, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -19,6 +19,8 @@ import {
   type TerminalViewRequest,
   createAgentOutput,
   createAnswer,
+  createDetachSession,
+  createDetachSessionAck,
   createHello,
   createHelloAck,
   createPing,
@@ -30,7 +32,6 @@ import {
   hubSupport,
   now,
   relayV2,
-  serialize,
 } from '@remi/shared';
 import { WebSocketAdapter } from '../../packages/daemon/src/adapters/websocket-adapter.ts';
 import { MessageAPI } from '../../packages/daemon/src/api/message-api.ts';
@@ -52,9 +53,16 @@ import { SessionBindingStore } from '../../packages/daemon/src/session/session-b
 import { SessionRegistryFile } from '../../packages/daemon/src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../packages/daemon/src/session/session-registry.ts';
 import { SessionStore } from '../../packages/daemon/src/session/session-store.ts';
+import { withInterprocessFileLockNonblocking } from '../../packages/daemon/src/storage/interprocess-file-lock.ts';
 import { TerminalCaptureHost } from '../../packages/daemon/src/terminal/capture-host.ts';
+import type { BoundedScreen } from '../../packages/daemon/src/terminal/screen.ts';
 import { TerminalViewService } from '../../packages/daemon/src/terminal/view-service.ts';
 import { until } from '../../packages/daemon/tests/helpers/browser-link-service-fixture.ts';
+import {
+  FAKE_CLAUDE,
+  collect,
+  installFakeAgents,
+} from '../../packages/daemon/tests/helpers/fake-agent-clis.ts';
 import { noProfilesRelayPolicy } from '../../packages/daemon/tests/helpers/no-profiles-policy.ts';
 import { tapWorker } from '../../packages/daemon/tests/helpers/worker-tap.ts';
 import {
@@ -69,6 +77,7 @@ interface Options {
   readonly advertised?: boolean;
   readonly enabled?: boolean;
   readonly separateDevice?: boolean;
+  readonly secondDevice?: boolean;
 }
 
 async function withTerminal(
@@ -96,7 +105,7 @@ async function withTerminal(
 
 async function startTerminal(
   cleanups: (() => unknown)[],
-  { advertised = true, enabled = true, separateDevice = false }: Options,
+  { advertised = true, enabled = true, separateDevice = false, secondDevice = false }: Options,
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-terminal-relay-')));
   cleanups.push(() => rmSync(home, { force: true, recursive: true }));
@@ -117,6 +126,14 @@ async function startTerminal(
   await trust.addAuthorizedKey(device.publicKeyRaw, 'owned terminal device');
   const enrollment = new RelayDeviceStore(home, trust);
   await enrollment.add(device.publicKeyRaw, 'owned terminal device');
+  const otherDeviceHome = join(home, 'other-device');
+  if (secondDevice) {
+    const store = new IdentityStore(otherDeviceHome);
+    await store.generate();
+    const other = await store.unlock();
+    await trust.addAuthorizedKey(other.publicKeyRaw, 'second terminal device');
+    await enrollment.add(other.publicKeyRaw, 'second terminal device');
+  }
   const authority = new SecurePushStore(home, trust);
   const sessions = new SessionRegistry();
   const bindings = new SessionBindingStore(new SessionStore(join(home, 'sessions.json')));
@@ -230,6 +247,11 @@ async function startTerminal(
         );
       },
       onTerminalView: (id, ingress) => service.handle(id, ingress),
+      onDetachSession: (id, target) => {
+        service.forgetSession(target);
+        sessions.detachConnection(id);
+        adapter.sendRaw(id, createDetachSessionAck(target, true));
+      },
       onAnswer: input.onAnswer,
       onSessionListRequest: (id, request) => {
         adapter.sendRaw(id, createSessionListResponse([], request));
@@ -260,6 +282,7 @@ async function startTerminal(
   live.register(liveEntry);
 
   let admitted = false;
+  const logs: string[] = [];
   let listReply: (() => void) | undefined;
   const hub = new HubRelay(
     {
@@ -270,6 +293,7 @@ async function startTerminal(
       registry: live,
       remotePolicy: noProfilesRelayPolicy(home),
       log: (line) => {
+        logs.push(line);
         if (line === 'Relay control admitted') admitted = true;
       },
     },
@@ -292,7 +316,11 @@ async function startTerminal(
   );
   cleanups.push(() => hub.stop());
   await hub.start();
-  await until(() => admitted, 'source Worker admitted production hub', 5000);
+  try {
+    await until(() => admitted, 'source Worker admitted production hub', 10_000);
+  } catch (error) {
+    throw new Error(`${String(error)}; hub log: ${logs.join(' | ')}`, { cause: error });
+  }
   const machineKey = Buffer.from(machine.publicKeyRaw, 'base64');
   const rid = await relayV2.ridOf(machineKey);
   const url = clientUrl(worker, Buffer.from(rid).toString('hex'));
@@ -300,6 +328,8 @@ async function startTerminal(
   let failure: unknown;
   let disconnected = false;
   let send: (message: ProtocolMessage, stop?: boolean) => unknown;
+  let disconnect: (() => void) | undefined;
+  let sendOriginal: ((original: string) => Promise<void>) | undefined;
   let resumeDevice: () => void = () => {};
   let stopped: string | undefined;
   if (separateDevice) {
@@ -352,6 +382,8 @@ async function startTerminal(
       disconnected = true;
     });
     send = peer.send;
+    sendOriginal = peer.sendOriginal;
+    disconnect = () => peer.socket.close();
     cleanups.push(() => peer.socket.close());
   }
   async function wait<T extends ProtocolMessage>(
@@ -371,8 +403,9 @@ async function startTerminal(
   const envelope = () => ({ sessionId, id: randomUUID(), timestamp: now() });
   const open = { ...envelope(), type: 'session_terminal_open' as const, binding };
   async function openView() {
-    await send(open);
-    const opened = await reply(open);
+    const request = { ...open, ...envelope() };
+    await send(request);
+    const opened = await reply(request);
     if (opened.type !== 'session_terminal_opened') throw new Error('Terminal did not open');
     return opened.viewId;
   }
@@ -446,9 +479,28 @@ async function startTerminal(
       'new actual PTY output',
     );
   }
+  function relayPeer() {
+    const peers = Reflect.get(hub, 'peers') as Map<
+      string,
+      {
+        proxy?: ChildProxy;
+        terminal?: object;
+      }
+    >;
+    const peer = [...peers.values()][0];
+    if (!peer) throw new Error('Missing admitted relay peer');
+    return peer;
+  }
+  const waitingSnapshot = () => !!Reflect.get(relayPeer().terminal ?? {}, 'read')?.frame;
+  const waitingForPong = () => !!Reflect.get(relayPeer().terminal ?? {}, 'prefix')?.pingEmitted;
   return {
     send,
+    sendOriginal,
+    disconnect,
     wait,
+    relayPeer,
+    waitingSnapshot,
+    waitingForPong,
     reply,
     pingAfter,
     messages,
@@ -461,11 +513,17 @@ async function startTerminal(
     print,
     wire,
     hub,
+    home,
+    logs,
+    url,
+    machineKey,
+    otherDeviceHome,
     trust,
     device,
     live,
     liveEntry,
     capture,
+    service,
     adapter,
     isDisconnected: () => disconnected,
     stopped: (id: string) => stopped === id,
@@ -501,7 +559,7 @@ test('Relay opens, reads three exact PTY screens and closes with ciphertext at t
       previousRead = performance.now();
       revision = snapshot.revision;
       const ping = await f.pingAfter(f.messages.indexOf(snapshot));
-      expect(f.available()).toBe(false);
+      await until(f.available, 'local native receipt released the model');
       await f.send(createPong(ping.id));
       await until(f.available, 'charged snapshot released');
     }
@@ -514,6 +572,42 @@ test('Relay opens, reads three exact PTY screens and closes with ciphertext at t
       for (const text of screenText) expect(Buffer.from(frame.bytes).includes(text)).toBe(false);
   });
 }, 25_000);
+
+test('The next read is held for one second from the previous receipt', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const first = f.read(view);
+    await f.send(first);
+    const snapshot = await f.reply(first);
+    if (snapshot.type !== 'session_terminal_snapshot') throw new Error('Missing first snapshot');
+    const ping = await f.pingAfter(f.messages.indexOf(snapshot));
+    const peer = f.relayPeer();
+    const terminal = peer.terminal;
+    if (!terminal) throw new Error('Missing terminal lane');
+    // Keep the next reply waiting until both sides have processed the previous
+    // receipt and the next request. Drive the real tick at the two boundary times.
+    Reflect.set(peer, 'pendingApplications', 1);
+    try {
+      await f.send(createPong(ping.id));
+      await until(() => !Reflect.get(terminal, 'prefix'), 'previous reply receipt');
+      const next = f.read(view, snapshot.revision);
+      await f.send(next);
+      await until(f.waitingSnapshot, 'next read is queued');
+      const child = Reflect.get(terminal, 'read')?.socket as WebSocket | undefined;
+      const previous =
+        child && (Reflect.get(terminal, 'lastReply') as WeakMap<WebSocket, number>).get(child);
+      if (previous === undefined) throw new Error('Missing actual previous receipt time');
+      Reflect.set(peer, 'pendingApplications', 0);
+      const advance = Reflect.get(terminal, 'advance') as (time: number) => void;
+      advance.call(terminal, previous + 999);
+      expect(f.waitingSnapshot()).toBe(true);
+      advance.call(terminal, previous + 1000);
+      expect(await f.reply(next)).toMatchObject({ type: 'session_terminal_unchanged' });
+    } finally {
+      Reflect.set(peer, 'pendingApplications', 0);
+    }
+  });
+}, 15_000);
 
 test('Machine routing and attached capture are advertised by different acks', async () => {
   await withTerminal(
@@ -543,68 +637,122 @@ test('Machine routing and attached capture are advertised by different acks', as
   );
 }, 25_000);
 
-test('A stopped device, early pong and wrong pong hold the charge until timeout while chat survives', async () => {
+test('A stopped device holds only its lane and a late pong reopens it', async () => {
   await withTerminal(
     async (f) => {
-      const viewId = await f.openView();
-      await until(f.available, 'initial model available');
-      const early = createPing();
-      await f.send(createPong(early.id));
-      const read = f.read(viewId);
-      const prior = f.wire.frames.length;
+      const view = await f.openView();
+      const read = f.read(view);
       await f.send(read, true);
       await until(() => f.stopped(read.id), 'device stopping after forwarding read');
-      await until(
-        () =>
-          f.wire.frames
-            .slice(prior)
-            .filter((frame) => frame.peer === 'hub' && frame.sent && frame.kind === 'binary')
-            .length >= 2,
-        'snapshot and ordered challenge sent while device stopped',
-      );
-      expect(f.messages.some((message) => message.type === 'session_terminal_snapshot')).toBe(
-        false,
-      );
-      expect(f.available()).toBe(false);
+      await until(f.waitingForPong, 'snapshot and challenge emitted');
+      await until(f.available, 'local native receipt released the model');
       f.resumeDevice();
       const snapshot = await f.reply(read);
-      if (snapshot.type !== 'session_terminal_snapshot')
-        throw new Error('Missing stopped snapshot');
       const ping = await f.pingAfter(f.messages.indexOf(snapshot));
-      expect(ping.id).not.toBe(snapshot.id);
-      // Legacy extra sessionId must never bypass the encrypted challenge via the child's receipt.
-      const untrusted = { ...createPong(snapshot.id), sessionId: read.sessionId };
-      await f.send(untrusted);
+      expect(ping.id).toBe(Reflect.get(f.relayPeer().terminal ?? {}, 'prefix')?.challenge);
       await f.send(createPong(randomUUID()));
-      const ordinary = createPing();
-      await f.send(ordinary);
-      await f.wait((message) => message.type === 'pong' && message.pingId === ordinary.id);
-      expect(f.available()).toBe(false);
-      expect(f.capture.contextFor(read.sessionId)).not.toBeNull();
-
-      const expired = await f.wait(
-        (message) => message.type === 'session_terminal_refused' && message.requestId === read.id,
-        17_000,
-      );
-      expect(expired).toMatchObject({ code: 'expired' });
-      await until(
-        () => f.capture.contextFor(read.sessionId) === null,
-        'timed-out model quarantined',
-      );
-      expect(f.charged().records).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ kind: 'model', session: read.sessionId }),
-          expect.objectContaining({ kind: 'view' }),
-        ]),
-      );
-      await f.send(createPong(ping.id));
+      await until(() => f.logs.includes('expired'), 'hub deadline elapsed', 17_500);
+      const blocked = f.read(view);
+      await f.send(blocked);
+      expect(await f.reply(blocked)).toMatchObject({ code: 'busy' });
+      expect(f.messages.filter((m) => 'requestId' in m && m.requestId === read.id)).toHaveLength(1);
+      expect(f.available()).toBe(true);
       const chat = f.chat('Chat after terminal expiry');
-      expect(await f.wait((message) => message.id === chat.id)).toEqual(chat);
+      expect(await f.wait((m) => m.id === chat.id)).toEqual(chat);
+      await f.send(createPong(ping.id));
+      await until(
+        () => !Reflect.get(f.relayPeer().terminal ?? {}, 'prefix'),
+        'late pong releases lane',
+      );
+      const next = f.read(view);
+      await f.send(next);
+      expect(await f.reply(next)).toMatchObject({ type: 'session_terminal_snapshot' });
       expect(f.isDisconnected()).toBe(false);
     },
     { separateDevice: true },
   );
+}, 35_000);
+
+test('Hub deadline expires an unsent read and leaves the capture usable', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    // Hold ordinary work past the production list RPC's shorter timeout.
+    const peer = f.relayPeer();
+    Reflect.set(peer, 'pendingApplications', Reflect.get(peer, 'pendingApplications') + 1);
+    try {
+      const read = f.read(view);
+      await f.send(read);
+      await until(f.waitingSnapshot, 'snapshot waiting in hub');
+      expect(await f.reply(read, 18_000)).toMatchObject({ code: 'expired' });
+    } finally {
+      Reflect.set(peer, 'pendingApplications', Reflect.get(peer, 'pendingApplications') - 1);
+    }
+    await f.openView();
+    expect(f.available()).toBe(true);
+  });
 }, 30_000);
+
+test.each(['chat', 'answer'] as const)(
+  'A queued %s alone holds the snapshot counter',
+  async (kind) => {
+    await withTerminal(async (f) => {
+      const view = await f.openView();
+      const peer = f.relayPeer();
+      const channel = Reflect.get(peer, 'channel') as object;
+      const io = Reflect.get(channel, 'io') as {
+        emit: (frame: Uint8Array) => void | Promise<void>;
+      };
+      const original = io.emit;
+      const release = Promise.withResolvers<void>();
+      let queued = false;
+      const read = f.read(view);
+      try {
+        // Hold the snapshot before queuing real priority work, then leave only that
+        // encrypted send pending at the emitter. Its bytes still go to workerd.
+        Reflect.set(peer, 'pendingApplications', 1);
+        await f.send(read);
+        await until(f.waitingSnapshot, 'snapshot available to the hub');
+        io.emit = async (frame) => {
+          queued = true;
+          await release.promise;
+          await original(frame);
+        };
+        let priority: Promise<ProtocolMessage>;
+        if (kind === 'chat') {
+          const chat = f.chat('Queued chat alone');
+          priority = f.wait((m) => m.id === chat.id);
+        } else {
+          const held = f.holdNo();
+          const answer = f.answerNo();
+          await f.send(answer);
+          priority = f.wait((m) => m.type === 'answer_result' && m.requestId === answer.id);
+          expect(await held).toBe('deny');
+        }
+        await until(
+          () =>
+            queued &&
+            Reflect.get(peer, 'pendingApplications') === 1 &&
+            Reflect.get(peer, 'pendingFrames') === 0,
+          'only the queued message has priority',
+        );
+        Reflect.set(peer, 'pendingApplications', 0);
+        await Bun.sleep(100);
+        expect(f.waitingSnapshot()).toBe(true);
+        expect(Reflect.get(peer, 'pendingSends')).toBe(1);
+        io.emit = original;
+        release.resolve();
+        const first = await priority;
+        const snapshot = await f.reply(read);
+        expect(snapshot.type).toBe('session_terminal_snapshot');
+        expect(f.messages.indexOf(first)).toBeLessThan(f.messages.indexOf(snapshot));
+      } finally {
+        io.emit = original;
+        release.resolve();
+      }
+    });
+  },
+  15_000,
+);
 
 test('Held No and chat take the encrypted channel before a waiting snapshot', async () => {
   await withTerminal(async (f) => {
@@ -614,14 +762,13 @@ test('Held No and chat take the encrypted channel before a waiting snapshot', as
     const releaseList = await f.holdList();
     const read = f.read(viewId);
     await f.send(read);
-    await until(() => !f.available(), 'snapshot charged behind priority work');
+    await until(f.waitingSnapshot, 'snapshot waits behind priority work');
     // The child has sent its frame, but the device cannot yet have seen a challenge.
     await f.send(createPong(read.id));
     const ordinary = createPing();
     await f.send(ordinary);
     await f.wait((message) => message.type === 'pong' && message.pingId === ordinary.id);
-    expect(f.available()).toBe(false);
-    await Bun.sleep(50);
+    await until(f.available, 'model released while hub waits');
     const chat = f.chat('Agent chat during terminal wait');
     const answer = f.answerNo();
     await f.send(answer);
@@ -647,13 +794,28 @@ test('Revocation after capture suppresses the waiting snapshot', async () => {
   await withTerminal(async (f) => {
     const viewId = await f.openView();
     await until(f.available, 'initial model available');
-    const releaseList = await f.holdList();
+    const peer = f.relayPeer();
+    Reflect.set(peer, 'pendingApplications', 1);
     const read = f.read(viewId);
     await f.send(read);
-    await until(() => !f.available(), 'original grant captured its snapshot');
+    await until(f.waitingSnapshot, 'original grant captured its snapshot');
+    await until(f.available, 'native receipt released the model');
+    // A frame suppressed by the final emitter would still have taken a counter.
+    const enqueue = Reflect.get(f.hub, 'enqueue') as (
+      peer: unknown,
+      bytes: Uint8Array,
+    ) => Promise<void>;
+    let snapshotQueued = false;
+    Reflect.set(f.hub, 'enqueue', (peer: unknown, bytes: Uint8Array) => {
+      if (deserialize(new TextDecoder().decode(bytes))?.type === 'session_terminal_snapshot')
+        snapshotQueued = true;
+      return enqueue.call(f.hub, peer, bytes);
+    });
     expect(f.trust.removeAuthorizedKey(f.device.fingerprint)).toBe(true);
-    releaseList();
-    await until(() => f.capture.contextFor(read.sessionId) === null, 'revoked view quarantined');
+    Reflect.set(peer, 'pendingApplications', 0);
+    await until(() => f.logs.includes('unavailable') || f.isDisconnected(), 'revoked send refused');
+    expect(snapshotQueued).toBe(false);
+    expect(f.available()).toBe(true);
     await Bun.sleep(100);
     expect(
       f.messages.find(
@@ -670,7 +832,8 @@ test('A replaced child ends its waiting view and keeps the machine channel open'
     const releaseList = await f.holdList();
     const read = f.read(viewId);
     await f.send(read);
-    await until(() => !f.available(), 'old child captured its snapshot');
+    await until(f.waitingSnapshot, 'old child captured its snapshot');
+    await until(f.available, 'native receipt released the model');
     const oldId = f.adapter.directConnections()[0]?.id;
     const oldStarted = Date.parse(f.liveEntry.startedAt);
     f.live.register({ ...f.liveEntry, startedAt: new Date(oldStarted + 1).toISOString() });
@@ -682,10 +845,8 @@ test('A replaced child ends its waiting view and keeps the machine channel open'
       'replacement socket',
     );
     releaseList();
-    await until(
-      () => f.capture.contextFor(read.sessionId) === null,
-      'lost child quarantined its frame',
-    );
+    expect(await f.reply(read)).toMatchObject({ code: 'unavailable' });
+    expect(f.available()).toBe(true);
     const stale = f.read(viewId);
     await f.send(stale);
     expect(await f.reply(stale)).toMatchObject({
@@ -697,31 +858,486 @@ test('A replaced child ends its waiting view and keeps the machine channel open'
   });
 }, 15_000);
 
-test('A child receipt without a waiting read cannot complete as a heartbeat', async () => {
+test('An unmatched child snapshot releases on its ordered native receipt', async () => {
   await withTerminal(async (f) => {
     const viewId = await f.openView();
     await until(f.available, 'initial model available');
-    const peers = Reflect.get(f.hub, 'peers') as Map<string, { proxy?: ChildProxy }>;
-    const proxy = [...peers.values()][0]?.proxy;
     const read = f.read(viewId);
-    // Exercise the actual child after its hub-side correlation has gone away.
-    const child = proxy?.sendTerminal(read, encodeTerminalViewFrame(read));
+    const child = f.relayPeer().proxy?.sendTerminal(read, encodeTerminalViewFrame(read));
     if (!child) throw new Error('Missing verified child');
-    let snapshotId: string | undefined;
-    let livenessConfirmed = false;
-    const first = createPing();
-    const second = createPing();
+    let received = false;
     child.addEventListener('message', ({ data }) => {
-      if (typeof data !== 'string') return;
-      const message = deserialize(data);
+      const message = typeof data === 'string' ? deserialize(data) : null;
       if (message?.type === 'session_terminal_snapshot' && message.requestId === read.id)
-        snapshotId = message.id;
-      if (message?.type === 'ping' && message.id === snapshotId) child.send(serialize(first));
-      if (message?.type === 'pong' && message.pingId === first.id) child.send(serialize(second));
-      if (message?.type === 'pong' && message.pingId === second.id) livenessConfirmed = true;
+        received = true;
     });
-    await until(() => livenessConfirmed, 'native receipt then regular child round trips');
-    expect(f.available()).toBe(false);
+    await until(() => received, 'child snapshot reached the local socket');
+    await until(f.available, 'native receipt with no hub correlation');
     expect(f.messages.some((message) => message.type === 'session_terminal_snapshot')).toBe(false);
   });
 }, 15_000);
+
+test('Close answers a waiting read once and permits immediate reopen', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const release = await f.holdList();
+    const read = f.read(view);
+    await f.send(read);
+    await until(f.waitingSnapshot, 'snapshot waiting in hub');
+    await until(f.available, 'local receipt');
+    const close = f.close(view);
+    await f.send(close);
+    expect(await f.reply(read)).toMatchObject({ code: 'unavailable' });
+    expect((await f.reply(close)).type).toBe('session_terminal_closed');
+    const next = f.read(await f.openView());
+    await f.send(next);
+    release();
+    expect((await f.reply(next)).type).toBe('session_terminal_snapshot');
+    expect(f.messages.filter((m) => 'requestId' in m && m.requestId === read.id)).toHaveLength(1);
+  });
+}, 15_000);
+
+test('Detach discards a waiting snapshot and answers the read', async () => {
+  await withTerminal(async (f) => {
+    const view = await f.openView();
+    const release = await f.holdList();
+    const read = f.read(view);
+    await f.send(read);
+    await until(f.waitingSnapshot, 'snapshot waiting before detach');
+    await until(f.available, 'native receipt before detach');
+    await f.send(createDetachSession(read.sessionId));
+    expect(await f.reply(read)).toMatchObject({ code: 'unavailable' });
+    expect(await f.wait((m) => m.type === 'detach_session_ack')).toMatchObject({ success: true });
+    release();
+    expect(f.available()).toBe(true);
+    expect(f.messages.some((m) => m.type === 'session_terminal_snapshot')).toBe(false);
+  });
+}, 15_000);
+
+test('A Relay open answers busy when its device view quota is in use', async () => {
+  await withTerminal(async (f) => {
+    const context = f.capture.contextFor(f.open.sessionId);
+    if (!context) throw new Error('Missing model for quota test');
+    const device = createHash('sha256')
+      .update(Buffer.from(f.device.publicKeyRaw, 'base64'))
+      .digest('hex');
+    const first = context.reserveView(device, randomUUID());
+    const second = context.reserveView(device, randomUUID());
+    try {
+      await f.send(f.open);
+      expect(await f.reply(f.open)).toMatchObject({ code: 'busy' });
+    } finally {
+      first.retire();
+      second.retire();
+    }
+    await f.openView();
+  });
+}, 15_000);
+
+test('Borrowed model and malformed open each get a correlated refusal', async () => {
+  await withTerminal(async (f) => {
+    const borrowed = f.capture.contextFor(f.open.sessionId)?.borrow();
+    if (!borrowed) throw new Error('Model unavailable');
+    try {
+      await f.send(f.open);
+      expect(await f.reply(f.open)).toMatchObject({ code: 'busy' });
+    } finally {
+      borrowed.release();
+    }
+    const malformed = { ...f.open, id: randomUUID(), binding: { ...f.open.binding, extra: true } };
+    if (!f.sendOriginal) throw new Error('Missing raw peer send');
+    await f.sendOriginal(JSON.stringify(malformed));
+    expect(await f.reply(malformed)).toMatchObject({ code: 'malformed' });
+    await f.openView();
+  });
+}, 15_000);
+
+test('Busy grant retries control, snapshot and challenge before assigning a counter', async () => {
+  await withTerminal(async (f) => {
+    const attempt = Reflect.get(f.hub, 'enqueueTerminal') as (
+      peer: unknown,
+      original: string,
+      current?: () => boolean,
+    ) => Promise<void> | undefined;
+    const faults = new Set(['session_terminal_opened', 'session_terminal_snapshot', 'ping']);
+    let challenge: string | undefined;
+    let releaseChallenge = false;
+    Reflect.set(
+      f.hub,
+      'enqueueTerminal',
+      (peer: unknown, original: string, current?: () => boolean) => {
+        const message = deserialize(original);
+        const send = () => attempt.call(f.hub, peer, original, current);
+        if (!message) return send();
+        if (faults.delete(message.type)) {
+          if (message.type === 'ping') challenge = message.id;
+          // Hold the real grant lock for precisely this admission attempt.
+          const outcome = withInterprocessFileLockNonblocking(
+            join(f.home, 'authorized_keys.json'),
+            send,
+          );
+          expect(outcome).toBeUndefined();
+          return outcome;
+        }
+        if (message.type === 'ping' && !releaseChallenge) return;
+        return send();
+      },
+    );
+    const view = await f.openView();
+    const read = f.read(view);
+    await f.send(read);
+    expect((await f.reply(read)).type).toBe('session_terminal_snapshot');
+    await until(() => challenge !== undefined, 'hub challenged the assigned prefix');
+    if (!challenge) throw new Error('Missing actual challenge');
+    await f.send(createPong(challenge));
+    const blocked = f.read(view);
+    await f.send(blocked);
+    expect(await f.reply(blocked)).toMatchObject({ code: 'busy' });
+    releaseChallenge = true;
+    await f.wait((m) => m.type === 'ping' && m.id === challenge);
+    await f.send(createPong(challenge));
+    await until(() => !Reflect.get(f.relayPeer().terminal ?? {}, 'prefix'), 'matching pong');
+    expect(faults.size).toBe(0);
+    const next = f.read(view);
+    await f.send(next);
+    expect((await f.reply(next)).type).toBe('session_terminal_snapshot');
+  });
+}, 20_000);
+
+test('Another device reads during an outstanding prefix and after phone loss', async () => {
+  await withTerminal(
+    async (f) => {
+      const view = await f.openView();
+      const read = f.read(view);
+      await f.send(read);
+      expect((await f.reply(read)).type).toBe('session_terminal_snapshot');
+      await until(f.waitingForPong, 'first device has an unacknowledged snapshot');
+      await until(f.available, 'first local receipt');
+
+      const received: ProtocolMessage[] = [];
+      let failure: unknown;
+      const other = await openTerminalPeer(
+        f.url,
+        f.otherDeviceHome,
+        f.machineKey,
+        (message) => received.push(message),
+        (error) => {
+          failure = error;
+        },
+      );
+      async function wait<T extends ProtocolMessage>(match: (m: ProtocolMessage) => m is T) {
+        await until(() => failure !== undefined || received.some(match), 'second terminal device');
+        if (failure) throw failure;
+        const reply = received.find(match);
+        if (!reply) throw new Error('Missing second device reply');
+        return reply;
+      }
+      try {
+        await other.send(createHello('second terminal device', 'terminal'));
+        await wait((m) => m.type === 'hello_ack' && m.sessionId === null);
+        await other.send(
+          createHello('second terminal device', 'terminal', { resumeSessionId: read.sessionId }),
+        );
+        await wait((m) => m.type === 'hello_ack' && m.sessionId === read.sessionId);
+        const open = { ...f.open, id: randomUUID() };
+        await other.send(open);
+        const opened = await wait(
+          (m) => m.type === 'session_terminal_opened' && m.requestId === open.id,
+        );
+        const readOther = async () => {
+          const request = f.read(opened.viewId);
+          await other.send(request);
+          const snapshot = await wait(
+            (m) => m.type === 'session_terminal_snapshot' && m.requestId === request.id,
+          );
+          const ping = await wait(
+            (m) => m.type === 'ping' && received.indexOf(m) > received.indexOf(snapshot),
+          );
+          await other.send(createPong(ping.id));
+        };
+        await readOther();
+        f.disconnect?.();
+        await until(
+          () => f.charged().records.filter((r: { kind: string }) => r.kind === 'view').length === 1,
+          'disconnected device view released',
+        );
+        expect(
+          f.charged().records.filter((r: { kind: string }) => r.kind === 'model'),
+        ).toHaveLength(1);
+        await readOther();
+      } finally {
+        other.socket.close();
+      }
+    },
+    { secondDevice: true },
+  );
+}, 20_000);
+
+test('An open during pending parser output answers busy', async () => {
+  await withTerminal(async (f) => {
+    const captures = Reflect.get(f.capture, 'captures') as Map<string, { screen: BoundedScreen }>;
+    const screen = captures.get(f.open.sessionId)?.screen;
+    if (!screen) throw new Error('Missing live parser');
+    const handle = f.service.handle;
+    let outputQueued = false;
+    f.service.handle = function (id, ingress) {
+      if (!outputQueued) {
+        outputQueued = true;
+        expect(screen.observe(Buffer.from('pending parser output'))).toBe(true);
+        expect(screen.pending.operations).toBeGreaterThan(0);
+      }
+      handle.call(this, id, ingress);
+    };
+    await f.send(f.open);
+    expect(await f.reply(f.open)).toMatchObject({ code: 'busy' });
+    await screen.whenIdle();
+    await f.openView();
+  });
+}, 15_000);
+
+test.each([true, false])(
+  'CLI hub and child use the source Worker (capture %s)',
+  async (enabled) => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'remi-relay-cli-')));
+    const worker = await startWorker();
+    const processes: Bun.Subprocess[] = [];
+    let socket: Awaited<ReturnType<typeof openTerminalPeer>>['socket'] | undefined;
+    const hubLog = { text: '' };
+    const childLog = { text: '' };
+    try {
+      const userHome = join(home, 'user');
+      const work = join(home, 'project');
+      mkdirSync(userHome, { mode: 0o700 });
+      mkdirSync(work, { mode: 0o700 });
+      const agents = installFakeAgents(userHome, { claude: true });
+      const marker = 'relay process screen';
+      writeFileSync(
+        join(userHome, 'fake-bin', 'claude'),
+        FAKE_CLAUDE.replace('i=0', `printf '\\033[2J\\033[H%s' '${marker}'\ni=0`),
+      );
+      const trust = new IdentityStore(home);
+      await trust.generate();
+      const machine = await trust.unlock();
+      const deviceHome = join(home, 'device');
+      const deviceStore = new IdentityStore(deviceHome);
+      await deviceStore.generate();
+      const device = await deviceStore.unlock();
+      await trust.addAuthorizedKey(device.publicKeyRaw, 'owned CLI relay device');
+      await new RelayDeviceStore(home, trust).add(device.publicKeyRaw, 'owned CLI relay device');
+
+      const pickPort = () => {
+        const listener = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+        const port = listener.port;
+        listener.stop(true);
+        if (!port || port < 18790 || port > 65515) throw new Error('No safe CLI fixture port');
+        return port;
+      };
+      const base = pickPort();
+      let childPort = pickPort();
+      while (childPort >= base && childPort <= base + 20) childPort = pickPort();
+      writeFileSync(
+        join(home, 'config.toml'),
+        `
+[daemon]
+bind = "127.0.0.1"
+base_port = ${base}
+[daemon.panes]
+terminal_view = ${enabled}
+[network]
+relay = true
+signaling_url = "${worker.wsUrl}"
+`,
+      );
+      const spawn = (args: string[], log: { text: string }, cwd = work) => {
+        const proc = Bun.spawn(
+          [
+            process.execPath,
+            '--no-env-file',
+            join(import.meta.dir, '../../packages/daemon/src/entry.ts'),
+            ...args,
+            '--no-mdns',
+            '--no-telegram',
+          ],
+          {
+            env: {
+              ...agents.env,
+              HOME: userHome,
+              REMI_HOME: home,
+              TMPDIR: tmpdir(),
+              TERM: 'xterm-256color',
+            },
+            cwd,
+            stdout: 'pipe',
+            stderr: 'pipe',
+          },
+        );
+        processes.push(proc);
+        collect(proc.stdout, log);
+        collect(proc.stderr, log);
+        return proc;
+      };
+      const hub = spawn(['serve', '--relay'], hubLog);
+      await until(
+        () => hubLog.text.includes('Relay control admitted') || hub.exitCode !== null,
+        'CLI hub admission',
+        20_000,
+      );
+      expect(hub.exitCode).toBeNull();
+      const child = spawn(['--daemon', '--no-relay', '--port', String(childPort)], childLog);
+      const live = new SessionRegistryFile(join(home, 'live-sessions'));
+      const entry = () => live.listLive().find((row) => row.pid === child.pid);
+      await until(() => !!entry() || child.exitCode !== null, 'CLI child registration', 20_000);
+      const sessionId = entry()?.sessionId;
+      if (!sessionId) throw new Error('CLI child did not register');
+      const machineKey = Buffer.from(machine.publicKeyRaw, 'base64');
+      const rid = Buffer.from(await relayV2.ridOf(machineKey)).toString('hex');
+      const received: ProtocolMessage[] = [];
+      let failure: unknown;
+      const peer = await openTerminalPeer(
+        clientUrl(worker, rid),
+        deviceHome,
+        machineKey,
+        (message) => received.push(message),
+        (error) => {
+          failure = error;
+        },
+      );
+      socket = peer.socket;
+      async function wait<T extends ProtocolMessage>(match: (m: ProtocolMessage) => m is T) {
+        await until(() => failure !== undefined || received.some(match), 'CLI relay reply', 12_000);
+        if (failure) throw failure;
+        const message = received.find(match);
+        if (!message) throw new Error('Missing CLI reply');
+        return message;
+      }
+      await peer.send(createHello('owned process test', 'terminal'));
+      const hubAck = await wait((m) => m.type === 'hello_ack' && m.sessionId === null);
+      expect(hubAck.capabilities).toContain('terminal_view_relay');
+      await peer.send(
+        createHello('owned process test', 'terminal', { resumeSessionId: sessionId }),
+      );
+      const childAck = await wait(
+        (m) =>
+          m.type === 'hello_ack' &&
+          m.sessionId === sessionId &&
+          !!m.harnessSessionId &&
+          (!enabled || m.capabilities?.includes('terminal_view') === true),
+      );
+      expect(childAck.capabilities?.includes('terminal_view') ?? false).toBe(enabled);
+      const envelope = () => ({ id: randomUUID(), sessionId, timestamp: now() });
+      const open = () => ({
+        ...envelope(),
+        type: 'session_terminal_open' as const,
+        binding: { harness: 'claude' as const, harnessSessionId: childAck.harnessSessionId ?? '' },
+      });
+      const reply = (request: TerminalViewRequest) =>
+        wait((m) => 'requestId' in m && m.requestId === request.id);
+      // A real child can report busy while its startup parser or shared grant
+      // lock is occupied. Retry only explicit busy outcomes with fresh IDs.
+      async function requestWithBusyRetry(make: () => TerminalViewRequest) {
+        const deadline = performance.now() + 4000;
+        for (;;) {
+          const request = make();
+          await peer.send(request);
+          const result = await reply(request);
+          if (
+            result.type !== 'session_terminal_refused' ||
+            result.code !== 'busy' ||
+            performance.now() >= deadline
+          )
+            return result;
+          await Bun.sleep(25);
+        }
+      }
+      const opened = await requestWithBusyRetry(open);
+      if (!enabled) {
+        expect(opened).toMatchObject({ type: 'session_terminal_refused', code: 'unavailable' });
+        return;
+      }
+      if (opened.type !== 'session_terminal_opened')
+        throw new Error(`CLI terminal did not open: ${JSON.stringify(opened)}`);
+      const read = () => ({
+        ...envelope(),
+        type: 'session_terminal_read' as const,
+        viewId: opened.viewId,
+        afterRevision: null,
+      });
+      const snapshot = await requestWithBusyRetry(read);
+      if (snapshot.type !== 'session_terminal_snapshot')
+        throw new Error(`CLI terminal did not return a snapshot: ${JSON.stringify(snapshot)}`);
+      expect(snapshot.lines[0]).toBe(marker);
+      const challenge = await wait(
+        (m) => m.type === 'ping' && received.indexOf(m) > received.indexOf(snapshot),
+      );
+      const siblingWork = join(home, 'sibling');
+      mkdirSync(siblingWork);
+      const sibling = spawn(
+        ['--daemon', '--no-relay', '--port', String(pickPort())],
+        childLog,
+        siblingWork,
+      );
+      const siblingEntry = () => live.listLive().find((row) => row.pid === sibling.pid);
+      await until(() => !!siblingEntry() || sibling.exitCode !== null, 'second CLI child', 20_000);
+      const siblingId = siblingEntry()?.sessionId;
+      if (!siblingId) throw new Error('Second CLI child did not register');
+      await peer.send(
+        createHello('owned process test', 'terminal', { resumeSessionId: siblingId }),
+      );
+      const siblingAck = await wait(
+        (m) =>
+          m.type === 'hello_ack' &&
+          m.sessionId === siblingId &&
+          !!m.harnessSessionId &&
+          m.capabilities?.includes('terminal_view') === true,
+      );
+      const siblingOpen = () => ({
+        ...open(),
+        sessionId: siblingId,
+        binding: {
+          harness: 'claude' as const,
+          harnessSessionId: siblingAck.harnessSessionId ?? '',
+        },
+      });
+      await peer.send(createDetachSession(sessionId));
+      expect(
+        await wait((m) => m.type === 'detach_session_ack' && m.sessionId === sessionId),
+      ).toMatchObject({ success: true });
+      const siblingOpened = await requestWithBusyRetry(siblingOpen);
+      if (siblingOpened.type !== 'session_terminal_opened')
+        throw new Error(`Second CLI terminal did not open: ${JSON.stringify(siblingOpened)}`);
+      const siblingRead = () => ({
+        ...read(),
+        sessionId: siblingId,
+        viewId: siblingOpened.viewId,
+      });
+      const blocked = siblingRead();
+      await peer.send(blocked);
+      expect(await reply(blocked)).toMatchObject({ code: 'busy' });
+      await peer.send(createPong(challenge.id));
+      expect(await requestWithBusyRetry(siblingRead)).toMatchObject({
+        type: 'session_terminal_snapshot',
+      });
+      const afterDetach = open();
+      await peer.send(afterDetach);
+      expect(await reply(afterDetach)).toMatchObject({ code: 'unavailable' });
+    } catch (error) {
+      throw new Error(
+        `Owned CLI relay failed: ${String(error)}\nHub:\n${hubLog.text}\nChild:\n${childLog.text}`,
+        { cause: error },
+      );
+    } finally {
+      socket?.close();
+      const release = join(home, 'user', 'fake-claude', 'release');
+      if (existsSync(join(home, 'user', 'fake-claude'))) writeFileSync(release, '');
+      for (const proc of processes.reverse()) {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM');
+        await Promise.race([proc.exited, Bun.sleep(2000)]);
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+        await proc.exited;
+      }
+      await worker.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  55_000,
+);

@@ -62,6 +62,7 @@ export async function openTerminalPeer(
     });
     return {
       socket,
+      sendOriginal: (original: string) => channel.send(Buffer.from(original)),
       send: (message: ProtocolMessage) => channel.send(Buffer.from(serialize(message))),
     };
   } catch (error) {

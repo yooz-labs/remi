@@ -28,7 +28,6 @@ import {
   publishLocalDaemonEndpoint,
   releaseLocalDaemonEndpoint,
 } from '../storage/local-daemon-endpoints.ts';
-import { RELAY_TERMINAL_RECEIPT_HEADER } from '../terminal/ingress.ts';
 import {
   type ClientMessageEventsWithConnectionId,
   bindConnectionId,
@@ -148,7 +147,6 @@ interface WSData {
   nativeConnection?: Connection | undefined;
   readonly listenerTransport: import('./connection.ts').ConnectionListenerTransport;
   relayChatAuthority?: SecurePushAuthority;
-  relayTerminalReceipts?: boolean;
   relayControl?: boolean;
   connectionId: UUID;
   /** Peer IP captured at upgrade time (used to skip auth for loopback). */
@@ -419,7 +417,6 @@ export class WebSocketServer {
               hasCapability,
               ...(relayChatAuthority && {
                 relayChatAuthority,
-                relayTerminalReceipts: req.headers.get(RELAY_TERMINAL_RECEIPT_HEADER) === '1',
               }),
             },
           });
@@ -842,7 +839,6 @@ export class WebSocketServer {
       ws.data.peerAddress,
       ws.data.relayChatAuthority,
       ws.data.listenerTransport,
-      ws.data.relayTerminalReceipts,
     );
 
     ws.data.nativeConnection = connection;

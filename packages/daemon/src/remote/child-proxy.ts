@@ -30,10 +30,6 @@ import { resolveDaemonWsTarget } from '../cli/daemon-target.ts';
 import { log } from '../cli/logger.ts';
 import type { SecurePushAuthority } from '../notifications/secure-push-store';
 import type { LiveSessionEntry, SessionRegistryFile } from '../session/session-registry-file.ts';
-import {
-  RELAY_TERMINAL_RECEIPT_HEADER,
-  RELAY_TERMINAL_RECEIPT_TIMESTAMP,
-} from '../terminal/ingress.ts';
 import type { TerminalViewResponse } from '../terminal/relay-view.ts';
 
 /** At most this many distinct (child, type) pairs are ever logged per proxy. */
@@ -61,11 +57,8 @@ interface TerminalRelay {
     message: TerminalViewResponse,
     original: string,
     current: () => boolean,
-    confirm: () => void,
   ): void;
-  nativeReceipt(socket: WebSocket, id: string): void;
-  childCancelled(socket: WebSocket, id: string, expired: boolean): void;
-  forgetSession(sessionId: string): void;
+  forgetSession(sessionId: string, code?: 'binding_changed' | 'unavailable'): void;
 }
 
 /**
@@ -386,8 +379,6 @@ export class ChildProxy {
         options.headers[RELAY_CHAT_AUTHORITY_HEADER] = encodeRelayChatAuthority(
           this.relayAuthority,
         );
-      if (this.terminal && this.relayAuthority)
-        options.headers[RELAY_TERMINAL_RECEIPT_HEADER] = '1';
       const ws = new WebSocket(target.url, options as never);
       let verified = false;
       const ready = new Promise<void>((resolve, reject) => {
@@ -431,7 +422,6 @@ export class ChildProxy {
               return;
             const message = decodeTerminalViewFrame(original);
             if (!message || !('requestId' in message) || message.sessionId !== sessionId) return;
-            const receiptId = message.id;
             const hello = current.hello;
             const canSend = () =>
               !this.closed &&
@@ -442,13 +432,7 @@ export class ChildProxy {
               current.hello?.harness === hello?.harness &&
               current.hello?.attachState === 'attached' &&
               hubSupport(current.hello, ['terminal_view']).supported;
-            this.terminal.frame(ws, message, original, canSend, () => {
-              try {
-                ws.send(serialize(createPong(receiptId)));
-              } catch {
-                // Uncertain proof stays charged at the child until its terminal timeout.
-              }
-            });
+            this.terminal.frame(ws, message, original, canSend);
             return;
           }
           const incoming = typeof original === 'string' ? deserialize(original) : null;
@@ -509,6 +493,18 @@ export class ChildProxy {
               const previous = current.hello;
               current.hello = incoming;
               if (
+                previous &&
+                (previous.harness !== incoming.harness ||
+                  previous.harnessSessionId !== incoming.harnessSessionId)
+              ) {
+                this.terminal?.forgetSession(sessionId, 'binding_changed');
+              } else if (
+                incoming.attachState !== 'attached' ||
+                !hubSupport(incoming, ['terminal_view']).supported
+              ) {
+                this.terminal?.forgetSession(sessionId);
+              }
+              if (
                 current.optedInToChatAcceptance &&
                 previous &&
                 supportsChatAcceptance(previous) !== supportsChatAcceptance(incoming)
@@ -521,10 +517,6 @@ export class ChildProxy {
             return;
           }
           if (incoming.type === 'ping') {
-            if (incoming.timestamp === RELAY_TERMINAL_RECEIPT_TIMESTAMP) {
-              this.terminal?.nativeReceipt(ws, incoming.id);
-              return;
-            }
             // The hub is this child's peer. A sessionless remote Pong would
             // reach the machine Connection, not this verified socket (#1202).
             try {
@@ -536,10 +528,7 @@ export class ChildProxy {
             }
             return;
           }
-          if (incoming.type === 'pong') {
-            this.terminal?.childCancelled(ws, incoming.pingId, incoming.id === incoming.pingId);
-            return;
-          }
+          if (incoming.type === 'pong') return;
           if (incoming.type === 'detach_session_ack' && incoming.success) {
             this.terminal?.forgetSession(sessionId);
             const child = this.children.get(sessionId);

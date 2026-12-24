@@ -8,11 +8,6 @@ import {
 } from '@remi/shared';
 import { parseStrictJson } from '@remi/shared/relay/strict-json';
 
-/** Opt-in to the terminal receipt exchange on a capability-proved child upgrade. */
-export const RELAY_TERMINAL_RECEIPT_HEADER = 'x-remi-terminal-receipt';
-/** Marks a private child receipt so it can never receive an ordinary heartbeat pong. */
-export const RELAY_TERMINAL_RECEIPT_TIMESTAMP = '1970-01-01T00:00:00.000Z';
-
 export interface TerminalCorrelation {
   readonly id: string;
   readonly sessionId: string;
