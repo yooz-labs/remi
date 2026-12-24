@@ -4,8 +4,9 @@
  * Chat input with expanding textarea, send button, and quick actions.
  */
 
+import { useStoredDraft } from '@/hooks/useStoredDraft';
 import { composerDraftAfterSend } from '@/lib/codex-composer-send';
-import { registerDraftBox, touchDraft } from '@/lib/composer-draft';
+import { touchDraft } from '@/lib/composer-draft';
 import { hapticImpact } from '@/lib/haptics';
 import { type ReplyContext, previewText } from '@/lib/reply-format';
 import type { UIQuestion } from '@/types';
@@ -110,17 +111,7 @@ export function InputArea({
   onClearReply,
   draftKey,
 }: InputAreaProps) {
-  // Hydrate draft from localStorage when a draftKey is provided. The lazy
-  // initializer runs only on mount; subsequent draftKey changes (session
-  // switches) re-hydrate via the effect below.
-  const [value, setValue] = useState<string>(() => {
-    if (!draftKey) return '';
-    try {
-      return localStorage.getItem(draftKey) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const { value, change, handOff } = useStoredDraft(draftKey);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const sendingRef = useRef(false);
@@ -131,47 +122,8 @@ export function InputArea({
   const longPressedRef = useRef(false);
   const [stopDialogOpen, setStopDialogOpen] = useState(false);
 
-  // Re-hydrate when the active session (and therefore draftKey) changes.
-  useEffect(() => {
-    if (!draftKey) return;
-    try {
-      setValue(localStorage.getItem(draftKey) ?? '');
-    } catch {
-      setValue('');
-    }
-  }, [draftKey]);
-
-  const valueRef = useRef(value);
-  valueRef.current = value;
-  // A refused message can come back into the box. `composer-draft.ts` says when.
-  useEffect(() => {
-    if (!draftKey) return;
-    return registerDraftBox(draftKey, {
-      read: () => valueRef.current,
-      write: (text) => {
-        valueRef.current = text;
-        setValue(text);
-      },
-    });
-  }, [draftKey]);
   const empty = value === '';
   useEffect(() => onEmptyChange?.(empty), [empty, onEmptyChange]);
-
-  // Persist on every keystroke. Empty drafts remove the key so localStorage
-  // doesn't grow unboundedly with one entry per session that was once
-  // visited.
-  useEffect(() => {
-    if (!draftKey) return;
-    try {
-      if (value) {
-        localStorage.setItem(draftKey, value);
-      } else {
-        localStorage.removeItem(draftKey);
-      }
-    } catch {
-      // Storage may be full or disabled (private mode); drop silently.
-    }
-  }, [value, draftKey]);
 
   // Scroll input into view when focused on iOS (keyboard pushes content up)
   const handleFocus = useCallback(() => {
@@ -201,7 +153,7 @@ export function InputArea({
     }
     onDraftChange?.();
     if (draftKey) touchDraft(draftKey);
-    setValue(e.target.value);
+    change(e.target.value);
   };
 
   // Handle key press - send on Enter, allow Shift+Enter for newlines
@@ -224,7 +176,7 @@ export function InputArea({
       }
 
       hapticImpact('light');
-      setValue(next.draft);
+      handOff();
 
       // Reset textarea height
       if (textareaRef.current) {
@@ -256,7 +208,7 @@ export function InputArea({
     }
 
     hapticImpact('light');
-    setValue(next.draft);
+    handOff();
 
     // Reset height
     if (textareaRef.current) {

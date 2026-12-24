@@ -431,6 +431,23 @@ test('guarded PTY: accepted queued enqueue finishes after revoke; no strict in-f
   expect(f.invocations()).toBe(1);
 });
 
+test('a typed answer is refused while text that was not sent is in the message box', async () => {
+  for (const queued of [false, true]) {
+    const f = await fixture();
+    const t = await terminal(f);
+    // Its Enter is refused, as when the sender loses its authority or a dialog opens.
+    const left = f.pty.submitInput('left behind', (phase) => phase === 'text');
+    if (!queued) await left;
+    expect(await t.handlers.guardedAnswer(f.sid, t.qid, '3', f.commit)).toBe('stale');
+    await left;
+    await f.pty.write('END');
+    await until(() => f.output().includes('END'));
+    expect(f.output()).toBe('left behindEND');
+    expect(f.invocations()).toBe(queued ? 1 : 0);
+    expect(f.registry.getQuestion(f.sid, t.qid)).toBeNull();
+  }
+});
+
 test('guarded strict lookup never uses connection aliases or another active question', async () => {
   const f = await fixture();
   const t = await terminal(f);

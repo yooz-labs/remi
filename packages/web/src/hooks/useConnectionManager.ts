@@ -1032,7 +1032,7 @@ export function useConnectionManager(
         // Track session ID + attach state from hello_ack
         if (message.type === 'hello_ack') {
           const binding = harnessBindingOf(message);
-          mc.composerRoutes.hello(message, binding);
+          mc.composerRoutes.hello(message, binding, mc);
           if (mc.mode === 'relay') {
             applyRelayHelloAck(mc, message);
           } else {
@@ -1087,6 +1087,7 @@ export function useConnectionManager(
           mc.composerRoutes.detach(message.sessionId);
           syncState();
         }
+        if (message.type === 'error' && mc.mode === 'relay') mc.composerRoutes.lost(message);
         if (message.type === 'error' && message.code === 'SESSION_ENDED' && mc.mode === 'direct' && mc.sessionId) {
           mc.composerRoutes.detach(mc.sessionId);
           syncState();

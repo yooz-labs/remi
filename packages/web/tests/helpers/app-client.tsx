@@ -3,7 +3,8 @@
  * React runs them for real. The document is a stub, because the component draws nothing.
  */
 import type { UnlockedIdentity } from '@remi/shared';
-import { draftKeyOf, touchDraft } from '../../src/lib/composer-draft';
+import { composerDraftAfterSend } from '../../src/lib/codex-composer-send';
+import { clearSentDraft, draftKeyOf, touchDraft } from '../../src/lib/composer-draft';
 import type { ComposerReadiness } from '../../src/lib/composer-readiness';
 import type { ComposerImage } from '../../src/lib/unified-composer';
 import type { RelayMachinePin } from '../../src/lib/relay-machine-channel';
@@ -80,11 +81,13 @@ export async function startAppClient(
   autoReconnect = false,
 ) {
   const { container, restore } = installWindow();
+  const { useState } = await import('react');
   const { createRoot } = await import('react-dom/client');
   const { useConnectionManager } = await import('../../src/hooks');
   const { useChatActions, useChatRefMirrors, useChatState } = await import(
     '../../src/hooks/useChatActions'
   );
+  const { useStoredDraft } = await import('../../src/hooks/useStoredDraft');
   const { useProfilePanelModel } = await import('../../src/hooks/useProfilePanelState');
   const { useProtocolMessageHandler, useProtocolRefs, useSubagentBoardState } = await import(
     '../../src/hooks/useProtocolMessageHandler'
@@ -95,6 +98,13 @@ export async function startAppClient(
   );
 
   let hooks: Hooks | null = null;
+  let box: ReturnType<typeof useStoredDraft> | null = null;
+  let showBox: (draftKey: string) => void = () => {};
+  /** The text of `InputArea`, with its own hook. */
+  function Box({ draftKey }: { readonly draftKey: string }) {
+    box = useStoredDraft(draftKey);
+    return null;
+  }
   function Client() {
     const session = useSessionState();
     const state = useChatState();
@@ -132,7 +142,9 @@ export async function startAppClient(
       chat: state,
     });
     hooks = { chat, state, session, manager };
-    return null;
+    const [boxKey, setBoxKey] = useState<string | null>(null);
+    showBox = setBoxKey;
+    return boxKey ? <Box draftKey={boxKey} /> : null;
   }
   const root = createRoot(container);
   root.render(<Client />);
@@ -219,8 +231,31 @@ export async function startAppClient(
       const key = draftKeyOf(activeId());
       client.type(text);
       const taken = now().chat.handleSend(text);
-      if (taken) localStorage.removeItem(key);
+      if (taken) clearSentDraft(key, text);
       return taken;
+    },
+    /** Put the message box on screen. Without it, `type` and `send` do what it does. */
+    async box() {
+      const key = draftKeyOf(activeId());
+      showBox(key);
+      const shown = await until(() => box, 'the message box');
+      const current = () => box ?? shown;
+      return {
+        get text(): string {
+          return current().value;
+        },
+        async type(text: string): Promise<void> {
+          touchDraft(key);
+          current().change(text);
+          await until(() => current().value === text, 'the text to be shown');
+        },
+        send(): boolean {
+          const { value, handOff } = current();
+          const next = composerDraftAfterSend(value, now().chat.handleSend(value.trim()));
+          if (next.accepted) handOff();
+          return next.accepted;
+        },
+      };
     },
     /** Pick an image. Settles when the upload has ended, one way or the other. */
     async addOnce(name: string, bytes: Uint8Array): Promise<void> {

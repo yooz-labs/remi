@@ -899,7 +899,7 @@ const AGY_MAY_IMPORT: ReadonlyArray<{ readonly target: string; readonly why: str
   },
   {
     target: 'harness/managed-pty-driver',
-    why: 'ManagedPtyWrapperDriver, which sends a message while agy waits for one (U1b, Q5)',
+    why: 'ManagedPtyWrapperDriver, which sends a message while agy waits for one (U1b, Q5), and its prompt signal',
   },
 ];
 
