@@ -5,10 +5,11 @@
  */
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
-import { createIdentity } from '@remi/shared';
+import { type UUID, createIdentity } from '@remi/shared';
+import { createTranscriptContent } from '@remi/shared/protocol.ts';
 import { PNG } from '../../../daemon/tests/helpers/composer-client.ts';
 import { startComposerFixture } from '../../../daemon/tests/helpers/composer-fixture.ts';
 import { type AppBrowser, messageBox, startAppBrowser } from '../helpers/app-browser';
@@ -337,6 +338,83 @@ browserTest(
     }
   },
   180_000,
+);
+
+browserTest(
+  'an image that is sent while Claude works stands there once, with its picture',
+  async () => {
+    const identity = await createIdentity();
+    const fixture = await startComposerFixture({
+      mode: 'direct',
+      harnesses: ['claude'],
+      devices: [identity.publicKey],
+    });
+    try {
+      const child = fixture.child('claude');
+      const viewport = { width: 390, height: 844 };
+      const { page, close } = await browser.open({ identity, port: child.port, viewport });
+      const box = messageBox(page);
+      await page.getByText('work', { exact: true }).first().click();
+      await box.text.and(page.locator(':enabled')).waitFor();
+      await child.command('busy');
+      await box.text.fill('What is this?');
+      await box.addImage('drawing.png', PNG);
+      let enter = () => {};
+      const typed = new Promise<void>((done) => {
+        child.launched.beforeEnter(() => {
+          done();
+          return new Promise<void>((go) => (enter = go));
+        });
+      });
+      await box.send.click();
+      await typed;
+      const image = page.getByRole('img', { name: 'Your image', exact: true });
+      // In the chat. The list of sessions shows the newest text as well.
+      const rows = page.locator('[data-message-row]');
+      const once = async (state: string) => {
+        await image.waitFor();
+        await settle(page);
+        expect([await image.count(), await rows.count()]).toEqual([1, 1]);
+        const text = await rows.innerText();
+        expect(text).toContain('What is this?');
+        expect(text).not.toContain('@"');
+        await page.screenshot({
+          path: join(artifacts, `working-claude-${state}-390.png`),
+          mask: [page.getByText(hostname().split('.')[0] ?? '')],
+          maskColor: '#bbbbbb',
+        });
+      };
+      // The entry comes before the host's answer, with the text that Claude has: the words and the
+      // name of the file.
+      const written = 'What is this? @"/fixture/images/drawing.png"';
+      const message = {
+        id: crypto.randomUUID(),
+        sessionId: child.sessionId,
+        sender: 'user',
+        content: written,
+        createdAt: new Date().toISOString(),
+        state: 'delivered',
+        isEditing: false,
+        bullets: [],
+      } as unknown as Parameters<typeof createTranscriptContent>[4];
+      for (const { id } of child.adapter.directConnections())
+        child.adapter.sendRaw(
+          id,
+          createTranscriptContent(child.sessionId as UUID, 'entry-1', 'user', written, message, false),
+        );
+      await once('entry');
+      enter();
+      await page.getByText('Typed into Claude').waitFor();
+      await once('answered');
+      // What the host typed has that form.
+      expect(await child.written()).toMatch(/What is this\? @"\/[^"]+\.png"/);
+      await close();
+      expect(browser.errors).toEqual([]);
+    } finally {
+      await fixture.stop();
+    }
+  },
+  120_000,
 );
 
 browserTest(

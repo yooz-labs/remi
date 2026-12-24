@@ -2,7 +2,7 @@
  * Your own image in your message, over the app's own hooks, real sockets and the real daemon service.
  * Only the browser's image decoder is stood in for (`image-platform.ts`).
  */
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, setSystemTime, test } from 'bun:test';
 import { type UUID, generateId } from '@remi/shared';
 import {
   createKillSessionRequest,
@@ -65,13 +65,13 @@ const messages = (app: AppClient) => app.now().session.messages;
 const entries = (app: AppClient) => messages(app).filter(({ entryUuid }) => entryUuid);
 
 /** The history says what was typed, as the daemon tells it to every client. */
-function history(child: ComposerChild, text: string) {
+function history(child: ComposerChild, text: string, createdAt = new Date().toISOString()) {
   const message = {
     id: generateId(),
     sessionId: child.sessionId as UUID,
     sender: 'user',
     content: text,
-    createdAt: new Date().toISOString(),
+    createdAt,
     state: 'delivered',
     isEditing: false,
     bullets: [],
@@ -129,37 +129,59 @@ test(
 );
 
 test(
-  'two messages with the same text keep their own image, and no entry shows one',
+  'of two messages with the same text no entry shows an image, and none stands twice',
   async () => {
-    const { app, child } = await start('codex');
+    const { app, platform, child } = await start('codex');
     for (const [index, name] of ['first', 'second'].entries()) {
       await app.add(`${name}.png`, taggedPng(name));
       app.send('same words');
       await app.until(() => outcomeOf(app, index) === 'accepted', `the ${name} message`);
     }
     const [first, second] = app.rows.map(({ id }) => id);
-    await app.until(
-      () => app.rows.every((row) => imagesOf(app, row)[0]?.phase === 'ready'),
-      'both previews',
-    );
-    // Whose entry comes first cannot be known, so nothing here depends on it.
-    for (const count of [1, 2]) {
-      history(child, 'same words');
-      await app.until(() => entries(app).length === count, `history entry ${count}`);
-      for (const entry of entries(app)) {
-        expect(entry.imageCount).toBeUndefined();
-        expect(imagesOf(app, entry)).toEqual([]);
+    const row = (id: string | undefined) => messages(app).find((each) => each.id === id);
+    await app.until(() => platform.urls.size === 2, 'both previews');
+    history(child, 'same words');
+    await app.until(() => entries(app).length === 1, 'the first entry');
+    expect(row(first)?.entryUuid).toBeDefined();
+    expect(row(first)?.imageCount).toBeUndefined();
+    // What still waits is certainly the second message.
+    expect(await shownBy(app, row(second))).toEqual(taggedPng('second'));
+    history(child, 'same words');
+    await app.until(() => entries(app).length === 2, 'the second entry');
+    expect(messages(app).filter(({ sender }) => sender === 'user')).toHaveLength(2);
+    expect(row(second)?.imageCount).toBeUndefined();
+    await app.until(() => platform.urls.size === 0, 'both previews to be released');
+  },
+  TIMEOUT,
+);
+
+test(
+  'a phone clock that is wrong changes nothing, and old history takes no message',
+  async () => {
+    const { app, child } = await start('codex');
+    const host = Date.parse('2026-12-24T09:00:00.000Z');
+    const at = (minute: number) => new Date(host + minute * 60_000).toISOString();
+    history(child, 'before', at(5));
+    await app.until(() => entries(app).length === 1, 'the history');
+    for (const [index, wrong] of [-10, 10].entries()) {
+      await app.add('a.png', taggedPng(`a${wrong}`));
+      setSystemTime(new Date(host + (6 + index * 10 + wrong) * 60_000));
+      try {
+        app.send('look');
+      } finally {
+        setSystemTime();
       }
-      for (const [id, name] of [
-        [first, 'first'],
-        [second, 'second'],
-      ])
-        expect(
-          await shownBy(
-            app,
-            app.rows.find((each) => each.id === id),
-          ),
-        ).toEqual(taggedPng(name ?? ''));
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      const { id } = app.rows[0] as UIMessage;
+      // Loaded late, and written before the newest entry that was there.
+      const known = entries(app).length;
+      history(child, 'look', at(4 + index * 0.5));
+      await app.until(() => entries(app).length === known + 1, 'the old entry');
+      expect(app.rows.map((row) => row.id)).toEqual([id]);
+      history(child, 'look', at(7 + index * 10));
+      await app.until(() => app.rows.length === 0, 'its own entry');
+      const entry = entries(app).find((each) => each.id === id);
+      expect(await shownBy(app, entry)).toEqual(taggedPng(`a${wrong}`));
     }
   },
   TIMEOUT,
@@ -185,15 +207,24 @@ for (const picture of [true, false])
       const [entry] = entries(app);
       expect(entry).toMatchObject({ content: 'look', state: 'read' });
       expect(entry?.chatSubmission).toBeUndefined();
+      expect(entry?.imageCount).toBeUndefined();
+      expect(imagesOf(app, entry)).toEqual([]);
+      if (!picture) return;
+      // Sent again, it has its image again.
+      await child.command('idle');
+      expect(app.send(app.draft)).toBe(true);
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+      expect(await shownBy(app, app.rows[0])).toEqual(taggedPng('a'));
     },
     TIMEOUT,
   );
 
 test(
-  'a refused message has a row again when an entry with its text took that',
+  'a refused message has a row again, with its image, when an entry with its text took that',
   async () => {
     const { app, child } = await start('opencode');
     await child.command('busy');
+    await app.add('a.png', taggedPng('a'));
     app.send('look');
     await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
     history(child, 'look');
@@ -204,7 +235,9 @@ test(
     await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
     expect(app.rows).toMatchObject([{ content: 'look', state: 'failed' }]);
     expect(app.rows[0]?.unsent?.text).toBe('look');
+    expect(await shownBy(app, app.rows[0])).toEqual(taggedPng('a'));
     expect(entries(app)).toMatchObject([{ content: 'look', state: 'read' }]);
+    expect(entries(app)[0]?.imageCount).toBeUndefined();
   },
   TIMEOUT,
 );
@@ -312,16 +345,16 @@ test(
     await app.until(() => imagesOf(app, row(second))[0]?.phase === 'ready', 'both previews');
     expect(await shownBy(app, row(first))).toEqual(taggedPng('first'));
 
-    // The history of one of them, and then of the other. Which is whose is not known.
-    for (const count of [1, 2]) {
-      history(child, 'look');
-      await app.until(() => entries(app).length === count, `entry ${count}`);
-      expect(entries(app).every((entry) => entry.imageCount === undefined)).toBe(true);
-      expect(app.rows.map(({ id }) => id)).toEqual([first, second] as UUID[]);
-      expect(await shownBy(app, row(first))).toEqual(taggedPng('first'));
-      expect(await shownBy(app, row(second))).toEqual(taggedPng('second'));
-    }
-    expect(platform.urls.size).toBe(2);
+    // The history of one of them. It takes the oldest, and it can be the second message.
+    history(child, 'look');
+    await app.until(() => row(first)?.entryUuid, 'the first entry');
+    expect(row(first)?.imageCount).toBeUndefined();
+    await app.until(() => imagesOf(app, row(first)).length === 0, 'its preview to be released');
+    expect(await shownBy(app, row(second))).toEqual(taggedPng('second'));
+    history(child, 'look');
+    await app.until(() => row(second)?.entryUuid, 'the second entry');
+    await app.until(() => platform.urls.size === 0, 'the second preview to be released');
+    expect(messages(app).filter(({ sender }) => sender === 'user')).toHaveLength(2);
   },
   TIMEOUT,
 );
