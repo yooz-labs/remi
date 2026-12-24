@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { HarnessId } from '@remi/shared';
 import {
   type MachineDescriptor,
   type UnlockedIdentity,
@@ -33,7 +34,6 @@ import {
   loadConfigWithNotices,
 } from '../config/index.ts';
 import { configPathForDisplay, isRemiHomeOverridden } from '../config/remi-home.ts';
-import type { claudeLaunchRefusal } from '../harness/claude-args.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
@@ -313,7 +313,7 @@ export function createHookLifecycle(): HookLifecycle {
 
 interface RegisterExitCleanupDeps {
   readonly awakeWiring: AwakeWiring;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly outerRawOutput: TtyRawOutput;
   readonly hooks: { readonly hookConfigManager: HookConfigManager | null };
@@ -869,7 +869,7 @@ interface RegisterNetworkAdaptersDeps {
   readonly cliPushSecret: string | undefined;
   readonly cliSignalingUrl: string | undefined;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly hubRelay: HubRelay | undefined;
   readonly inputHandlers: InputHandlers;
@@ -1504,18 +1504,13 @@ export interface HubRuntimeDeps {
     readonly probeDaemonSessionPort: typeof probeDaemonSessionPort;
     readonly startSessionPort: typeof startSessionPort;
   };
-  readonly agyLaunchArgs: string[];
-  readonly agyLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly authenticator: Authenticator | undefined;
   readonly awakeHoldEntry: (sessionId: string) => { awakeHold?: AwakeHoldObservation };
   readonly bindDelegation: (sessionId: string, launch: LaunchFrame) => Promise<boolean>;
   readonly bindHost: string;
-  readonly claudeLaunchRefusal: typeof claudeLaunchRefusal;
   readonly cleanup: () => Promise<void>;
   readonly cleanupStatusFile: () => void;
   readonly cliSignalingUrl: string | undefined;
-  readonly codexLaunchArgs: string[];
-  readonly codexLaunchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
   readonly collectLiveSessionsUpdate: () => LiveSessionsCollectResult | null;
   readonly createNewSession: (
     sessionId: string,
@@ -1531,12 +1526,14 @@ export interface HubRuntimeDeps {
   readonly delegatedMessageFanout: (sessionId: string, message: ProtocolMessage) => void;
   readonly fatalTlsStartup: () => Promise<never>;
   readonly forceReleaseAllSessions: () => void;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly launchArgs: string[] | undefined;
+  readonly launchRefusal: (error: unknown) => { message: string; exitCode: 1 | 2 } | null;
+  readonly harnessId: HarnessId;
   readonly hubBasePort: number;
   readonly hubClientTracker: HubClientTracker | null;
   hubRelay: HubRelay | undefined;
   readonly launchEnvironment: Record<string, string | undefined> | undefined;
-  readonly liveEntryHarness: () => { harness?: 'codex' | 'claude' | 'agy' | 'opencode' };
+  readonly liveEntryHarness: () => { harness?: HarnessId };
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
   readonly MAX_BULLET_LENGTH: number;
@@ -1584,24 +1581,21 @@ export interface HubRuntimeDeps {
 
 export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
   const {
-    agyLaunchArgs,
-    agyLaunchRefusal,
     authenticator,
     awakeHoldEntry,
     bindDelegation,
     bindHost,
-    claudeLaunchRefusal,
     cleanup,
     cleanupStatusFile,
     cliSignalingUrl,
-    codexLaunchArgs,
-    codexLaunchRefusal,
     collectLiveSessionsUpdate,
     createNewSession,
     daemonTls,
     delegatedMessageFanout,
     fatalTlsStartup,
     forceReleaseAllSessions,
+    launchArgs,
+    launchRefusal,
     harnessId,
     hubBasePort,
     hubClientTracker,
@@ -2042,11 +2036,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
         sessionId,
         workingDirectory,
         delegatedLaunch === null ? ptyMessageFanout : delegatedMessageFanout,
-        harnessId === 'codex'
-          ? codexLaunchArgs
-          : harnessId === 'agy'
-            ? agyLaunchArgs
-            : [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
+        launchArgs ?? [...(selectedProfile?.args ?? []), ...parsedArgs.explicitArgs],
         false,
         0,
         delegatedLaunch?.hostArgs,
@@ -2060,7 +2050,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
       liveSessionsRegistry.unregister(sessionId);
       await registry.stopAll();
       // A harness refusal after preflight keeps its own exit code.
-      const refusal = codexLaunchRefusal(err) ?? agyLaunchRefusal(err) ?? claudeLaunchRefusal(err);
+      const refusal = launchRefusal(err);
       process.exit(refusal?.exitCode ?? 1);
     }
 

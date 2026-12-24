@@ -1,4 +1,5 @@
 import * as os from 'node:os';
+import type { HarnessId } from '@remi/shared';
 import { type ProtocolMessage, type UUID, createSessionUpdate, errorToString } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
@@ -50,7 +51,7 @@ interface CreateSessionHostsDeps {
   readonly authEnabled: boolean;
   readonly bindingStore: SessionBindingStore;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly publishDownloadReadiness: (sessionId: string) => void;
   readonly publishSessionReadiness: (

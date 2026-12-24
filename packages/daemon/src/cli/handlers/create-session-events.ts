@@ -22,6 +22,7 @@ import {
   isHarnessId,
 } from '@remi/shared';
 import type { HarnessId, SessionProfileRef, SessionWorkspace, UUID } from '@remi/shared';
+import { noAdapterRefusal } from '../../harness/registry.ts';
 
 import type { HarnessRegistry, StartedSession } from '../../harness/registry.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
@@ -185,7 +186,7 @@ export function checkHarnessRequest(
   const id = harness ?? 'claude';
   const spec = registry.get(id);
   if (spec === undefined) {
-    return { ok: false, error: `This remi has no ${id} adapter; the request was not started.` };
+    return { ok: false, error: noAdapterRefusal(id, true) };
   }
   // A request that names no harness keeps Claude's old behavior, a spawn that fails inside the
   // child if there is no `claude`; one that names a harness is held to what is installed.
@@ -431,7 +432,7 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
       if (
         chosen !== 'default' &&
         configured &&
-        (harness === 'opencode' || harness === 'agy' || !configured[harness])
+        !Object.entries(configured).some(([key, value]) => key === harness && Boolean(value))
       )
         return { ok: false, error: 'This profile does not configure that harness.' };
       // M1: a delegated launch's policy was resolved without a profile's arguments or environment,

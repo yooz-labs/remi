@@ -177,3 +177,10 @@ Only the managed input driver (next section) acts on them. Typed chat, card answ
 Claude's `SessionStart` hook is described in [the hook contract](../claude-code-hook-contract.md).
 
 **Live check on Claude Code 2.1.357 (2026-12-23).** In a `remi --daemon` session, which has no local terminal, Remi answered the query 3 ms after it came. After the folder was trusted, one `SessionStart` with source `startup` arrived, OSC 7501 `idle` followed, and the message box was empty.
+
+## Adding a harness
+
+1. Add its adapter directory under `packages/daemon/src/harness/`.
+2. Add its launch row to `HARNESS_LAUNCH` in `harness/registry.ts`. The row provides the subcommand, executable, config eligibility, and resume guidance.
+3. Add its entry to `harnessEntries` in `cli.ts`. Supply the launch factory, local argument validation, remote create rules, and launch refusal handling.
+4. Add its import allowlist to `packages/daemon/tests/harness/harness-boundary.test.ts`. Keep adapter imports behind the CLI entry point.

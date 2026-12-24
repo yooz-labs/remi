@@ -13,6 +13,7 @@ import {
   generateId,
   now,
 } from '@remi/shared';
+import type { HarnessId } from '@remi/shared';
 import type { MachineDescriptor } from '@remi/shared';
 import type { ProtocolMessage } from '@remi/shared';
 import type { TranscriptContentMessage } from '@remi/shared';
@@ -124,7 +125,7 @@ interface CreateConnectionWiringDeps {
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly forgetConnectionToken: (connectionId: string) => void;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly hubClientTracker: HubClientTracker | null;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
@@ -256,7 +257,7 @@ export function createConnectionWiring(deps: CreateConnectionWiringDeps) {
 
 interface CreateSessionEndpointsDeps {
   readonly authEnabled: boolean;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly nativeImagesEnabled: boolean;
   readonly registry: AdapterRegistry;
   readonly REMI_DIR: string;
@@ -482,7 +483,7 @@ interface CreateSessionManagementDeps {
     binding: string,
   ) => ProfileLimitWait | undefined;
   readonly harness: Harness;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
@@ -652,7 +653,7 @@ interface CreateResumeHandlersDeps {
   readonly createSessionHandlers_: CreateSessionHandlers;
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly harness: Harness;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessRegistry: HarnessRegistry;
   readonly machineDescriptor: () => MachineDescriptor | undefined;
   readonly profileMetadata: Pick<StoredSession, 'profile' | 'profileSnapshot'> | undefined;
@@ -765,7 +766,7 @@ interface CreateSharedEventsDeps {
   ) => ProfileLimitWait | undefined;
   readonly getProfileUsageRefresh: () => UsageRefresh;
   readonly getProfileUsageStore: () => UsageStore;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly inputHandlers: InputHandlers;
   readonly isNativeImageCaller: (id: string) => boolean;

@@ -1,5 +1,6 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { HarnessId } from '@remi/shared';
 import type { ProtocolMessage, UUID } from '@remi/shared';
 import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
 import { WebSocketAdapter } from '../adapters/index.ts';
@@ -36,7 +37,7 @@ import { log, logError } from './logger.ts';
 
 interface CreateDelegationRuntimeDeps {
   readonly bindingStore: SessionBindingStore;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly promptUpWiring: PromptUpDeps;
   readonly ptyMessageFanout: PtyMessageFanout;

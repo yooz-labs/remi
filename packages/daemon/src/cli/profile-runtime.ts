@@ -1,7 +1,9 @@
 import * as path from 'node:path';
+import type { HarnessId } from '@remi/shared';
 import { type UUID, errorToString } from '@remi/shared';
 import type { RemiConfig } from '../config/config.ts';
 import { CONFIG_PATH } from '../config/index.ts';
+import { launchRow, noAdapterRefusal } from '../harness/registry.ts';
 import type { CodexUsageSink, RegisteredHarnessSession } from '../harness/types.ts';
 import type { NotificationDispatcher } from '../notifications/notification-dispatcher.ts';
 import { deliverProfileUsageWarning } from '../notifications/profile-usage-warning.ts';
@@ -48,15 +50,14 @@ import { isSessionLaunch } from './launch-harness.ts';
 import { log, logError } from './logger.ts';
 import { detectGitInfo } from './startup-env.ts';
 import type { RemiStatus } from './status-writer.ts';
+import type { LocalHarnessValidation } from './subcommand-dispatch.ts';
 
 interface SelectLaunchProfileDeps {
-  readonly AGY_RESUME_ONLY: string;
-  readonly CLAUDE_RESUME_ONLY: string;
   readonly claudeArgs: string[];
   readonly cliDaemonMode: boolean;
   readonly cliResume: string | true | undefined;
-  readonly explicitHarness: 'codex' | 'claude' | 'agy' | 'opencode' | undefined;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly explicitHarness: HarnessId | undefined;
+  readonly harnessId: HarnessId;
   readonly hasConfiguredProfiles: boolean;
   readonly parsedArgs: ParsedArgs;
   readonly REMI_DIR: string;
@@ -65,22 +66,11 @@ interface SelectLaunchProfileDeps {
   readonly resumeRecord: StoredSessionType | null;
   readonly serveMode: boolean;
   readonly updateRemiStatus: (patch: Partial<RemiStatus>) => void;
-  readonly validateAgyArgs: (
-    args: readonly string[],
-  ) =>
-    | { readonly ok: true; readonly resumeConversationId: string | null }
-    | { readonly ok: false; readonly error: string };
-  readonly validateCodexArgs: (
-    args: readonly string[],
-  ) =>
-    | { readonly ok: true; readonly resumeThreadId: string | null }
-    | { readonly ok: false; readonly error: string };
+  readonly localValidation: (id: HarnessId) => LocalHarnessValidation | undefined;
 }
 
 export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
   const {
-    AGY_RESUME_ONLY,
-    CLAUDE_RESUME_ONLY,
     claudeArgs,
     cliDaemonMode,
     cliResume,
@@ -92,8 +82,7 @@ export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
     remiProfileEnv,
     serveMode,
     updateRemiStatus,
-    validateAgyArgs,
-    validateCodexArgs,
+    localValidation,
   } = deps;
   let harnessId = deps.harnessId;
   let resumeRecord = deps.resumeRecord;
@@ -128,37 +117,20 @@ export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
         }
       }
     }
-    if (!resumeRecord && harnessId === 'codex') {
-      const args = validateCodexArgs(
-        cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.passthroughArgs,
+    if (!resumeRecord && harnessId !== 'claude') {
+      const validation = localValidation(harnessId);
+      const args = validation?.validateLocalArgs(
+        validation.localArgs(parsedArgs, claudeArgs, cliDaemonMode),
       );
-      if (args.ok && args.resumeThreadId) {
+      if (args?.ok && args.resumeThreadId) {
         try {
           resumeRecord =
             new SessionStore()
               .list()
               .find(
                 (s) =>
-                  s.harness === 'codex' &&
+                  s.harness === harnessId &&
                   s.harnessSessionId?.toLowerCase() === args.resumeThreadId,
-              ) ?? null;
-        } catch (error) {
-          if (hasConfiguredProfiles) refuseProfile(errorToString(error));
-          log(`Could not read resume records: ${errorToString(error)}`);
-        }
-      }
-    }
-    if (!resumeRecord && harnessId === 'agy') {
-      const args = validateAgyArgs(cliDaemonMode ? parsedArgs.explicitArgs : parsedArgs.claudeArgs);
-      if (args.ok && args.resumeConversationId) {
-        try {
-          resumeRecord =
-            new SessionStore()
-              .list()
-              .find(
-                (s) =>
-                  s.harness === 'agy' &&
-                  s.harnessSessionId?.toLowerCase() === args.resumeConversationId,
               ) ?? null;
         } catch (error) {
           if (hasConfiguredProfiles) refuseProfile(errorToString(error));
@@ -216,7 +188,7 @@ export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
           : (explicitHarness ?? selectedProfile.harness ?? remiConfig.harness.default);
       if (harnessId === 'agy') refuseProfile(`Profile ${resolution.id} does not configure agy.`);
       if (harnessId !== 'claude' && harnessId !== 'codex')
-        refuseProfile(`This build has no ${harnessId} adapter.`);
+        refuseProfile(noAdapterRefusal(harnessId));
       const spec = selectedProfile[harnessId];
       if (!spec) refuseProfile(`Profile ${resolution.id} does not configure ${harnessId}.`);
       if (spec.expects !== 'subscription' && spec.expects !== 'api_key')
@@ -276,9 +248,12 @@ export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
       };
       updateRemiStatus({ profileLabel: selectedProfile.label });
       if (harnessId === 'claude') claudeArgs.unshift(...selectedProfile.args);
-    } else if (cliResume !== undefined && (harnessId === 'codex' || harnessId === 'agy')) {
-      console.error(harnessId === 'codex' ? CLAUDE_RESUME_ONLY : AGY_RESUME_ONLY);
-      process.exit(2);
+    } else if (cliResume !== undefined) {
+      const refusal = launchRow(harnessId)?.resume.wrapperRefusal;
+      if (refusal !== undefined) {
+        console.error(refusal);
+        process.exit(2);
+      }
     }
   }
 
@@ -298,7 +273,7 @@ export function createProfileSidecarReader({ REMI_DIR }: { readonly REMI_DIR: st
 
 interface CreateProfileRuntimeDeps {
   readonly bindingStore: SessionBindingStore;
-  readonly harnessId: 'codex' | 'claude' | 'agy' | 'opencode';
+  readonly harnessId: HarnessId;
   readonly harnessSessions: Map<string, RegisteredHarnessSession>;
   readonly liveSessionsRegistry: SessionRegistryFile;
   readonly profileMetadata: Pick<StoredSessionType, 'profile' | 'profileSnapshot'> | undefined;

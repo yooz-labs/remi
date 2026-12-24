@@ -17,6 +17,120 @@
 import { HARNESS_IDS } from '@remi/shared';
 import type { HarnessId } from '@remi/shared';
 
+/** Static launch facts, usable before the daemon has constructed its adapters. */
+export interface HarnessLaunchRow<Id extends string = string, Alias extends string = string> {
+  readonly id: Id;
+  readonly subcommand: Alias;
+  readonly command: string;
+  readonly label: string;
+  readonly configurableDefault: boolean;
+  readonly remoteRefusal?: {
+    readonly held: string;
+    readonly legacyWriter?: string;
+    readonly ambiguous?: string;
+  };
+  readonly resume: {
+    readonly hostRefusal: string;
+    readonly daemonForm: string;
+    readonly wrapperRefusal?: string;
+    readonly appRefusal?: string;
+  };
+}
+
+const LEGACY_HOST_RESUME_REFUSAL =
+  'remi: --resume is not sent to a remote host; put it after --: -- --resume <uuid>';
+
+export const HARNESS_LAUNCH = [
+  {
+    id: 'claude',
+    subcommand: 'claude',
+    command: 'claude',
+    label: 'Claude',
+    configurableDefault: true,
+    remoteRefusal: {
+      held: 'That Claude session is already open in a live remi session on the host.',
+    },
+    resume: {
+      hostRefusal: LEGACY_HOST_RESUME_REFUSAL,
+      daemonForm: 'remi --daemon -- --resume <Claude-session-UUID>',
+    },
+  },
+  {
+    id: 'codex',
+    subcommand: 'codex',
+    command: 'codex',
+    label: 'Codex',
+    configurableDefault: true,
+    remoteRefusal: {
+      held: 'That Codex thread is already open in a live remi session on the host.',
+      legacyWriter:
+        "An older remi is running on the host and would erase the Codex session id from its sessions file, so a Codex session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.",
+      ambiguous:
+        "That Codex thread cannot be resumed from here: the host's records of it are ambiguous.",
+    },
+    resume: {
+      hostRefusal:
+        'remi: --resume is not sent to a remote host; for Codex put the resume after --: remi codex --host <host> -- resume <thread id>',
+      daemonForm: 'remi codex --daemon -- resume <thread id>',
+      wrapperRefusal:
+        "--resume is remi's flag for Claude sessions; resume a Codex thread with `remi codex resume <thread id>` (`remi --sessions` lists the ids).",
+      appRefusal:
+        "Resuming a session from the app is not supported for Codex yet. Run 'remi codex resume <thread id>' from a terminal on the host machine ('remi --sessions' lists the ids).",
+    },
+  },
+  {
+    id: 'agy',
+    subcommand: 'agy',
+    command: 'agy',
+    label: 'Antigravity',
+    configurableDefault: true,
+    remoteRefusal: {
+      held: 'That Antigravity conversation is already open in a live remi session on the host.',
+      legacyWriter:
+        "An older remi is running on the host and would erase the Antigravity session id from its sessions file, so an Antigravity session was not started. Update or stop that remi on the host, then try again; the host's remi log names it.",
+      ambiguous:
+        "That Antigravity conversation cannot be resumed from here: the host's records of it are ambiguous.",
+    },
+    resume: {
+      hostRefusal:
+        'remi: --resume is not sent to a remote host; for Antigravity put -r after --: remi agy --host <host> -- -r <conversation id>',
+      daemonForm: 'remi agy --daemon -- -r <conversation id>',
+      wrapperRefusal:
+        "--resume is remi's flag for Claude sessions; resume an Antigravity session with `remi agy -r <conversation id>` (`remi --sessions` lists the ids).",
+      appRefusal:
+        "Resuming a session from the app is not supported for Antigravity yet. Run 'remi agy -r <conversation id>' from a terminal on the host machine ('remi --sessions' lists the ids).",
+    },
+  },
+] as const satisfies readonly HarnessLaunchRow<HarnessId>[];
+
+type LaunchRow = (typeof HARNESS_LAUNCH)[number];
+export type LaunchHarnessId = LaunchRow['id'];
+export type HarnessSubcommand = LaunchRow['subcommand'];
+export type ConfiguredHarnessDefault = Extract<LaunchRow, { configurableDefault: true }>['id'];
+
+export function launchRow<Id extends LaunchHarnessId>(id: Id): Extract<LaunchRow, { id: Id }>;
+export function launchRow(id: string): HarnessLaunchRow<LaunchHarnessId> | undefined;
+export function launchRow(id: string): HarnessLaunchRow<LaunchHarnessId> | undefined {
+  return HARNESS_LAUNCH.find((row) => row.id === id);
+}
+
+export function harnessSubcommand<Row extends HarnessLaunchRow>(
+  subcommand: string | undefined,
+  table: readonly Row[],
+): Row | undefined {
+  return table.find((row) => row.subcommand === subcommand);
+}
+
+export function hostResumeRefusal(row: HarnessLaunchRow | undefined): string {
+  return row?.resume.hostRefusal ?? LEGACY_HOST_RESUME_REFUSAL;
+}
+
+export function noAdapterRefusal(id: string, remote = false): string {
+  return remote
+    ? `This remi has no ${id} adapter; the request was not started.`
+    : `This build has no ${id} adapter.`;
+}
+
 export type RemoteArgsResult =
   | {
       readonly ok: true;

@@ -53,6 +53,7 @@ import type {
   SessionProfileRef,
   UUID,
 } from '@remi/shared';
+import { launchRow } from '../../harness/registry.ts';
 
 import type { Harness } from '../../harness/types.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
@@ -86,13 +87,10 @@ export type CreateNewSessionFn = (
  * that works for Codex; they never echo the request, which is client-supplied.
  */
 export function harnessResumeUnsupportedMessage(harnessId: HarnessId): string {
-  if (harnessId === 'codex') {
-    return "Resuming a session from the app is not supported for Codex yet. Run 'remi codex resume <thread id>' from a terminal on the host machine ('remi --sessions' lists the ids).";
-  }
-  if (harnessId === 'agy') {
-    return "Resuming a session from the app is not supported for Antigravity yet. Run 'remi agy -r <conversation id>' from a terminal on the host machine ('remi --sessions' lists the ids).";
-  }
-  return `Resuming a session from the app is not supported for ${harnessId} yet.`;
+  return (
+    launchRow(harnessId)?.resume.appRefusal ??
+    `Resuming a session from the app is not supported for ${harnessId} yet.`
+  );
 }
 
 /** Same code vocabulary as the `error` frame (see `connection.ts` UNSUPPORTED). */
