@@ -11,6 +11,7 @@ import { createServer as createNetServer } from 'node:net';
  */
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { NO_AGENT_STATE } from '../../packages/daemon/tests/helpers/no-agent-state.ts';
 import type { relayV2 as RelayTypes } from '../../packages/shared/src/index.ts';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'remi-r5-cli-route-')));
@@ -329,6 +330,7 @@ try {
     { mode: 0o700 },
   );
   const env = {
+    ...NO_AGENT_STATE,
     HOME: home,
     REMI_HOME: state,
     PATH: `${bin}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`,

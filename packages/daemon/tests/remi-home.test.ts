@@ -184,7 +184,7 @@ describe('REMI_HOME moves the state a real cli.ts writes', () => {
 /**
  * #1155: the README recommends exporting `REMI_HOME` to run remi from source,
  * and tests that expect the default state layout failed when it was exported.
- * Both `bunfig.toml` files preload `tests/unset-remi-home.ts`, which removes
+ * Every `bunfig.toml` preloads `tests/throwaway-home.ts`, which removes
  * it. Each case runs a real `bun test` of a probe file with `REMI_HOME`
  * exported, from the repo root and from this package (each reads its own
  * `bunfig.toml`); the probe passes only if the variable was removed.

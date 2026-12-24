@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { withInterprocessFileLockNonblocking } from '../../src/storage/interprocess-file-lock';
 import { beginJournal, settleJournal } from '../../src/tunnel/journal-settlement';
 import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storage';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const homes: string[] = [];
 const home = () => {
@@ -75,7 +76,12 @@ test('real process death releases journal ownership for the same shared recovery
   );
   const child = Bun.spawn([process.execPath, '--no-env-file', source, directory], {
     cwd: directory,
-    env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: directory, TMPDIR: tmpdir() },
+    env: {
+      ...NO_AGENT_STATE,
+      PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+      HOME: directory,
+      TMPDIR: tmpdir(),
+    },
     stdout: 'ignore',
     stderr: 'pipe',
   });

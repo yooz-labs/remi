@@ -68,7 +68,7 @@ evidence, not just its conclusion.
 bun install
 bun run dev          # web dev server
 REMI_HOME=/tmp/remi-dev bun run daemon   # daemon from source; state under REMI_HOME, not ~/.remi
-bun test             # tests (NO MOCKS); a bunfig preload unsets REMI_HOME for them
+bun test             # tests (NO MOCKS); bunfig preloads give them a throwaway HOME and unset REMI_HOME, so start them at the root or in a package folder
 
 # Native apps (Mac and iPhone)
 # The legacy Capacitor iOS shell (packages/web/ios/) is retired in favor of packages/native.

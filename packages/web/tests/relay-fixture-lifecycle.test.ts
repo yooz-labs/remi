@@ -11,6 +11,7 @@ import {
   ownedRelayHub,
   registerOwnedRelayFixtureCleanup,
 } from './helpers/relay-hub';
+import { NO_AGENT_STATE } from '../../daemon/tests/helpers/no-agent-state.ts';
 registerOwnedRelayFixtureCleanup();
 
 function alive(pid: number): boolean {
@@ -143,7 +144,7 @@ test('owned relay teardown runs in each importing test file', async () => {
     [process.execPath, 'test', join(dir, 'first.test.ts'), join(dir, 'second.test.ts')],
     {
       cwd: join(import.meta.dir, '../../..'),
-      env: { HOME: dir, PATH: '/usr/bin:/bin', E2E_BUNDLER: 'esbuild' },
+      env: { ...NO_AGENT_STATE, HOME: dir, PATH: '/usr/bin:/bin', E2E_BUNDLER: 'esbuild' },
       stdout: 'pipe',
       stderr: 'pipe',
     },
@@ -280,7 +281,7 @@ test('real Bun assertion and timeout failures still dispose their owned fixture'
       );
       const runner = Bun.spawn([process.execPath, 'test', file], {
         cwd: join(import.meta.dir, '../../..'),
-        env: { HOME: dir, PATH: '/usr/bin:/bin', E2E_BUNDLER: 'esbuild' },
+        env: { ...NO_AGENT_STATE, HOME: dir, PATH: '/usr/bin:/bin', E2E_BUNDLER: 'esbuild' },
         stdout: 'pipe',
         stderr: 'pipe',
       });

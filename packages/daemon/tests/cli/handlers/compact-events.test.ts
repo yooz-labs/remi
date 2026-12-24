@@ -44,6 +44,7 @@ import { PTYSession } from '../../../src/pty/index.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry, ptySessionLaunch } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { childEnv } from '../../helpers/child-env.ts';
 import { headlessLaunch } from '../../helpers/headless-launch.ts';
 import { reserveRange } from '../../session/port-test-helpers.ts';
 
@@ -98,7 +99,7 @@ describe('compact-events refusal paths and real-PTY guard (#1751)', () => {
         cwd: tmpDir,
         command: sinkScript,
         args: [],
-        env: { PATH: '/usr/bin:/bin' },
+        env: childEnv(),
       },
       {},
     );

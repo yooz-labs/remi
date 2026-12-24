@@ -9,6 +9,7 @@ import { usageDirectoryEntries, withUsageDirectory } from '../../src/profiles/us
 import { UsageRefreshMailbox, refreshNonce } from '../../src/profiles/usage-refresh-mailbox.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 
 const cli = path.resolve(import.meta.dir, '../../src/cli.ts');
@@ -37,7 +38,13 @@ function fixture() {
 function spawn(home: string, args: string[]) {
   const child = Bun.spawn([process.execPath, ...args], {
     cwd: home,
-    env: { HOME: home, REMI_HOME: home, PATH: '/usr/bin:/bin', NODE_ENV: 'test' },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: home,
+      REMI_HOME: home,
+      PATH: '/usr/bin:/bin',
+      NODE_ENV: 'test',
+    },
     stdout: 'ignore',
     stderr: 'pipe',
   });
