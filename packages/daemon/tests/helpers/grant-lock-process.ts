@@ -1,6 +1,7 @@
 /** Coordinate with a real lock holder without guessing when the child acquired the lock. */
 import { dirname, join } from 'node:path';
 import type { IdentityStore } from '../../src/auth/identity-store.ts';
+import { childEnv } from './child-env.ts';
 
 const lockingModule = new URL('../../src/storage/interprocess-file-lock.ts', import.meta.url);
 const source = `
@@ -22,6 +23,7 @@ export async function grantLockProcess(directory: string) {
   const child = Bun.spawn(
     [process.execPath, '-e', source, join(directory, 'authorized_keys.json')],
     {
+      env: childEnv(),
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'inherit',
@@ -72,7 +74,7 @@ export function revokeGrantInProcess(store: IdentityStore, fingerprint: string):
   `;
   const child = Bun.spawnSync(
     [process.execPath, '-e', operation, dirname(store.identityPath), fingerprint],
-    { stderr: 'inherit', timeout: 10_000 },
+    { env: childEnv(), stderr: 'inherit', timeout: 10_000 },
   );
   if (child.exitCode !== 0) throw new Error(`Grant writer exited with status ${child.exitCode}`);
 }

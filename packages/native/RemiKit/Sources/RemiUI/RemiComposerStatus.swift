@@ -21,7 +21,7 @@ struct RemiComposerSentence: View {
             HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
                 if isWarning {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(RemiTheme.Color.attention)
+                        .foregroundStyle(RemiTheme.Color.caution)
                         .accessibilityHidden(true)
                 }
                 Text(text)
@@ -104,7 +104,7 @@ struct RemiComposerImageChip: View {
         case .uploading, .sending: ProgressView().controlSize(.mini).accessibilityHidden(true)
         case .expired, .failed:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(RemiTheme.Color.attention)
+                .foregroundStyle(RemiTheme.Color.caution)
                 .accessibilityHidden(true)
         case .ready, .none: Image(systemName: "photo").foregroundStyle(.secondary).accessibilityHidden(true)
         }

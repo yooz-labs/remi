@@ -10,6 +10,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createIdentity, decodePairingLink } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const CLI = path.resolve(import.meta.dir, '../../src/cli.ts');
 const dirs: string[] = [];
@@ -47,7 +48,13 @@ async function setup(status: Record<string, unknown> = {}) {
       ...status,
     }),
   );
-  const env = { HOME: dir, REMI_HOME: remiHome, PATH: '/usr/bin:/bin', NODE_ENV: 'test' };
+  const env = {
+    ...NO_AGENT_STATE,
+    HOME: dir,
+    REMI_HOME: remiHome,
+    PATH: '/usr/bin:/bin',
+    NODE_ENV: 'test',
+  };
   return { dir, remiHome, store, env };
 }
 

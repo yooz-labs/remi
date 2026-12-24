@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { childEnv } from './child-env.ts';
 import { installFakeAgents, waitForRecordedArgv } from './fake-agent-clis.ts';
 
 const ARGS = ['--no-alt-screen', '-m', 'fixture-model', '-s', 'read-only'];
@@ -29,7 +30,7 @@ describe('a fake agent that is slow to record', () => {
     spawnedAt = Date.now();
     proc = Bun.spawn([path.join(home, 'fake-bin', 'codex'), ...ARGS], {
       // The fake is a shell script: a system PATH is all it needs, and the delay is two tenths of a second per argument.
-      env: { PATH: '/usr/bin:/bin', FAKE_CODEX_DIR: codexDir, FAKE_AGENT_RECORD_DELAY: '0.2' },
+      env: childEnv({ FAKE_CODEX_DIR: codexDir, FAKE_AGENT_RECORD_DELAY: '0.2' }),
       stdout: 'ignore',
       stderr: 'ignore',
     });

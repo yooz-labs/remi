@@ -33,6 +33,7 @@ import {
   type StoredSession,
 } from '../../session/session-store.ts';
 import { shellQuote } from '../../session/shell-quote.ts';
+import { isPromptUp } from '../managed-pty-driver.ts';
 import type { HarnessLaunchContext, HarnessSession } from '../types.ts';
 import { resolveAgyWorkingDirectory, validateAgyArgs } from './agy-args.ts';
 import { AgyDecisions } from './agy-decisions.ts';
@@ -379,7 +380,7 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       // agy fires this before every model call. Only the first one of a turn (number 0, seen on
       // 1.6.3) means that it took a message; a later one says nothing about a new draft.
       if (payload.invocationNum === 0 || turnStartedAtMs === null) {
-        pty.input.noteHarnessSubmit();
+        pty.input.noteHarnessSubmit(payload.lastUserInput);
         input.turnStarted(payload.lastUserInput);
       } else {
         input.turnContinued();
@@ -496,6 +497,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
       wsPort: deps.wsPort(),
       sendMessage: ctx.sendMessage,
       cleanup: deps.cleanup,
+      promptUp: () => isPromptUp(decisions),
+      atRest: () => input.turn() === 'idle',
       ...(deps.observeLocalPtyOutput !== undefined && {
         observeLocalPtyOutput: deps.observeLocalPtyOutput,
       }),
@@ -521,6 +524,8 @@ export function createAgySession(deps: AgyLaunchDeps, ctx: HarnessLaunchContext)
     },
   );
 
+  // It reports a dialog that no hook announced, and hides its cursor while it draws one.
+  decisions.reportsBlocked = () => pty.agentState.state === 'blocked' || !pty.modes.cursorVisible;
   const input = createAgyInput({ pty, decisions, conversation: () => boundConversationId });
 
   // agy fires no hook when Escape ends a turn; these two are what remains

@@ -13,6 +13,7 @@ import {
   TerminalReservationError as LegacyReservationError,
   TerminalReservations as LegacyReservations,
 } from '../fixtures/terminal-reservations-v1.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 import { publishReadyFile } from './publish-ready-file.ts';
 
 const file = (home: string) => join(home, 'terminal-view', 'reservations.json');
@@ -99,7 +100,7 @@ export async function runTerminalBudgetMigrationProof(command: readonly string[]
     const prefix = join(home, 'legacy-owner');
     const child = Bun.spawn([...command, '--terminal-legacy-reservation-child', home, prefix], {
       cwd: home,
-      env: { HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
+      env: { ...NO_AGENT_STATE, HOME: home, TMPDIR: tmpdir(), PATH: '/usr/bin:/bin' },
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',

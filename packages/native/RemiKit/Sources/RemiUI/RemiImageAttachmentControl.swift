@@ -472,7 +472,7 @@ public struct RemiImageAttachmentStatusStrip: View {
                 }
                 if case .uploading(let sent, let total) = actions.state.phase, total > 0 {
                     ProgressView(value: Double(min(sent, total)), total: Double(total))
-                        .tint(RemiTheme.Color.attention)
+                        .tint(RemiTheme.Color.accentText)
                         .accessibilityLabel("Image upload progress")
                         .accessibilityValue("\(Self.formatBytes(sent)) of \(Self.formatBytes(total))")
                 }
@@ -490,11 +490,11 @@ public struct RemiImageAttachmentStatusStrip: View {
                 .padding(.top, 2)
         case .staged, .inserted, .sendRequested:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(RemiTheme.Color.accentText)
                 .accessibilityHidden(true)
         case .refused, .insertionRefused, .uncertain, .sendUncertain, .expired, .insertedExpired:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(RemiTheme.Color.attention)
+                .foregroundStyle(RemiTheme.Color.caution)
                 .accessibilityHidden(true)
         case .cancelled, .idle:
             Image(systemName: "photo")

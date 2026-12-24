@@ -8,6 +8,7 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { CLI_TS, pollUntil } from './hub-test-utils.ts';
 
 type Sandbox = { root: string; home: string; work: string; bin: string; tmp: string };
@@ -30,6 +31,7 @@ function createSandbox(): Sandbox {
 
 function isolatedEnv(sandbox: Sandbox): Record<string, string> {
   return {
+    ...NO_AGENT_STATE,
     HOME: sandbox.home,
     PATH: [sandbox.bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter),
     TMPDIR: sandbox.tmp,

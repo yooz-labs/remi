@@ -16,6 +16,7 @@ import {
   unlockIdentity,
 } from '@remi/shared';
 import { buildHeadlessSystemdUnit } from '../../src/cli/service-templates.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 
 const cli = join(import.meta.dir, '../../src/cli.ts');
@@ -47,7 +48,13 @@ afterEach(async () => {
 function spawnCli(...args: string[]) {
   return Bun.spawn([process.execPath, cli, ...args], {
     cwd: home,
-    env: { HOME: home, REMI_HOME: remiHome, PATH: '/usr/bin:/bin', SHELL: '/bin/sh' },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: home,
+      REMI_HOME: remiHome,
+      PATH: '/usr/bin:/bin',
+      SHELL: '/bin/sh',
+    },
     stdout: 'pipe',
     stderr: 'pipe',
   });

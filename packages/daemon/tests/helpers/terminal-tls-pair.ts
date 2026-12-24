@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { connect as connectTLS } from 'node:tls';
 import { TerminalSendSlot } from '../../src/terminal/send-slot.ts';
 import { directTlsFixture } from './direct-tls-fixture.ts';
+import { NO_AGENT_STATE } from './no-agent-state.ts';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean, name: string) {
@@ -372,6 +373,8 @@ export async function createNativeTlsTerminalPair() {
         stdout: 'pipe',
         stderr: 'pipe',
         env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),

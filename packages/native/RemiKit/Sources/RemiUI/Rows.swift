@@ -52,12 +52,7 @@ public struct RemiSessionRow: View {
                     }
                     Spacer()
                     if session.openQuestionCount > 0 {
-                        Label("\(session.openQuestionCount)", systemImage: "questionmark.bubble.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(RemiTheme.Color.attentionInk)
-                            .padding(.horizontal, RemiTheme.Spacing.xs)
-                            .padding(.vertical, RemiTheme.Spacing.xxxs)
-                            .background(RemiTheme.Color.attention, in: Capsule())
+                        RemiQuestionCountBadge(count: session.openQuestionCount)
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -71,7 +66,7 @@ public struct RemiSessionRow: View {
                 if let resumeError = session.resumeError {
                     Text(resumeError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(RemiTheme.Color.failure)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

@@ -31,6 +31,7 @@ import type {
 } from '@remi/shared';
 import { formatQuestionBanner, runAttachClient } from '../../src/cli/attach-client.ts';
 import { HEARTBEAT_MS } from '../../src/cli/status-bar.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
 const TEST_PORT = 9873;
 
@@ -1356,7 +1357,10 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
 
       const chunks: Buffer[] = [];
       proc = Bun.spawn([process.execPath, '-e', script], {
-        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
         terminal: {
           cols: 120,
           rows: 40,
@@ -1452,7 +1456,10 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
       let seen = '';
       let sentDetach = false;
       proc = Bun.spawn([process.execPath, '-e', script], {
-        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
         terminal: {
           cols: 120,
           rows: 40,
@@ -1570,7 +1577,10 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
       let seen = '';
       let sentTerm = false;
       proc = Bun.spawn([process.execPath, '-e', script], {
-        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
         terminal: {
           cols: 120,
           rows: 40,
@@ -1677,7 +1687,10 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
 
       const chunks: Buffer[] = [];
       proc = Bun.spawn([process.execPath, '-e', script], {
-        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
         terminal: {
           cols: 120,
           rows: 40,
@@ -1783,7 +1796,10 @@ describe('runAttachClient outer OPOST lifecycle on real PTY', () => {
 
       const chunks: Buffer[] = [];
       proc = Bun.spawn([process.execPath, '-e', script], {
-        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+        env: childEnv({
+          PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+          TERM: 'xterm-256color',
+        }),
         terminal: {
           cols: 120,
           rows: 40,

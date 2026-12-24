@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { parseArgs } from '../../src/cli/arg-parser.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const cli = path.resolve(import.meta.dir, '../../src/cli.ts');
 const CLAUDE_FORM = 'remi --daemon -- --resume <Claude-session-UUID>';
@@ -31,7 +32,13 @@ async function run(args: readonly string[], setup?: (home: string) => void) {
       : null;
     const child = Bun.spawn([process.execPath, '--no-env-file', cli, ...args], {
       cwd: home,
-      env: { HOME: userHome, REMI_HOME: home, PATH: '/usr/bin:/bin', REMI_HUB_AUTOSTART: '0' },
+      env: {
+        ...NO_AGENT_STATE,
+        HOME: userHome,
+        REMI_HOME: home,
+        PATH: '/usr/bin:/bin',
+        REMI_HUB_AUTOSTART: '0',
+      },
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',

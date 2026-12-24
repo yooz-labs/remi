@@ -124,7 +124,9 @@ async function runWorker(root: string, workerIndex: number, files: string[]): Pr
     ];
     const child = Bun.spawn(argv, {
       cwd: root,
-      env: { ...process.env, HOME: home },
+      // The tests' temporary folders, the throwaway home among them (#1998), go away with this one
+      // also when the timeout kills them.
+      env: { ...process.env, HOME: home, TMPDIR: home },
       detached: true,
       stdin: 'ignore',
       stdout: 'inherit',
