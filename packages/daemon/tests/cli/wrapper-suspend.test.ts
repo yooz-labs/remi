@@ -8,6 +8,7 @@ import { expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { childEnv } from '../helpers/child-env.ts';
 
 const runner = path.resolve(import.meta.dir, './fixtures/wrapper-suspend-pty.py');
 const cli = path.resolve(import.meta.dir, '../../src/cli.ts');
@@ -17,7 +18,7 @@ test('wrapper Ctrl-Z/fg preserves stdin and keeps the PTY child running', async 
   try {
     const proc = Bun.spawn(
       ['/usr/bin/python3', runner, '--root', dir, '--bun', process.execPath, '--cli', cli],
-      { stdout: 'pipe', stderr: 'pipe', env: { PATH: '/usr/bin:/bin' } },
+      { stdout: 'pipe', stderr: 'pipe', env: childEnv() },
     );
     const [output, errors, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -75,7 +76,7 @@ test('startup timeout cleans up live owned processes with verified identities', 
         '--deadline-seconds',
         '2',
       ],
-      { stdout: 'pipe', stderr: 'pipe', env: { PATH: '/usr/bin:/bin' } },
+      { stdout: 'pipe', stderr: 'pipe', env: childEnv() },
     );
     const [output, errors, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),

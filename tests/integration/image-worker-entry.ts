@@ -61,6 +61,7 @@ if (process.argv[2] === '--internal-image-worker') {
   for (const dir of [home, state, project, privateCwd, configCwd])
     fs.mkdirSync(dir, { mode: 0o700 });
   const runtimeEnv = {
+    HOME: home,
     PATH: '/usr/bin:/bin',
     LANG: 'en_US.UTF-8',
     TMPDIR: os.tmpdir(),

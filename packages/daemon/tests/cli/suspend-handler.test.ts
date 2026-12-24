@@ -19,6 +19,7 @@ import {
   type SuspendHandlerController,
   installSuspendHandler,
 } from '../../src/cli/suspend-handler';
+import { childEnv } from '../helpers/child-env.ts';
 
 describe('installSuspendHandler', () => {
   let controller: SuspendHandlerController | null = null;
@@ -374,7 +375,10 @@ describe('installSuspendHandler', () => {
 
     const chunks: Buffer[] = [];
     const proc = Bun.spawn([process.execPath, '-e', script], {
-      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+      env: childEnv({
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        TERM: 'xterm-256color',
+      }),
       terminal: {
         cols: 80,
         rows: 24,
@@ -474,7 +478,10 @@ describe('installSuspendHandler', () => {
     `;
 
     const proc = Bun.spawn([process.execPath, '-e', script], {
-      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', TERM: 'xterm-256color' },
+      env: childEnv({
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        TERM: 'xterm-256color',
+      }),
       terminal: {
         cols: 80,
         rows: 24,

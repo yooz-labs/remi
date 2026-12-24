@@ -14,6 +14,7 @@ import {
   type BrowserLinkProducerContext,
   BrowserLinkProducerRuntime,
 } from '../../src/tunnel/browser-link-producer.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const ENTRY = resolve(import.meta.dir, '../../src/entry.ts');
 const MODULE = resolve(import.meta.dir, '../../src/tunnel/browser-link-producer.ts');
@@ -25,6 +26,7 @@ const context = (): BrowserLinkProducerContext => ({
   runtime: {},
 });
 const envFor = (home: string) => ({
+  ...NO_AGENT_STATE,
   PATH: process.env['PATH'] ?? '/usr/bin:/bin',
   HOME: home,
   REMI_HOME: 'relative-refusal-control',

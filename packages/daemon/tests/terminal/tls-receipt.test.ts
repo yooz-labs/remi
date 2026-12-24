@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 test('actual TLS sender retains nine native receipt and uncertain-disposal scenarios', async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'terminal-tls-receipt-test-')));
@@ -17,6 +18,7 @@ test('actual TLS sender retains nine native receipt and uncertain-disposal scena
     {
       cwd: root,
       env: {
+        ...NO_AGENT_STATE,
         HOME: home,
         REMI_HOME: join(home, 'state'),
         TMPDIR: home,

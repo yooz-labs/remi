@@ -39,6 +39,7 @@ import { SETTINGS_AUDIT_FILE } from '../../src/config/settings-audit.ts';
 import { newRevisionKey, readSettings } from '../../src/config/settings-writer.ts';
 import { SessionRegistryFile } from '../../src/session/session-registry-file.ts';
 import { installFakeAgents, recordedArgv } from '../helpers/fake-agent-clis.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { occupyEphemeral, reserveRange } from '../session/port-test-helpers.ts';
 import { CLI_TS, makeIsolatedDirs, pollUntil } from './hub-test-utils.ts';
 
@@ -283,6 +284,7 @@ async function startHub(options: { auth: boolean; daemon?: boolean }): Promise<H
   // A standalone daemon starts its agent at once, so it gets the repository's fake agents.
   const agents = options.daemon ? installFakeAgents(home).env : {};
   const env: Record<string, string> = {
+    ...NO_AGENT_STATE,
     HOME: home,
     REMI_HOME: directory,
     TMPDIR: home,

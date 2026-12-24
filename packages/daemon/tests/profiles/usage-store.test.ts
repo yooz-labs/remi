@@ -9,6 +9,7 @@ import {
   writeUsageFile,
 } from '../../src/profiles/usage-key.ts';
 import { UsageStore } from '../../src/profiles/usage-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 const directories: string[] = [];
 function scratch(): string {
@@ -97,7 +98,12 @@ describe('profile usage transactions', () => {
     const code = `import {UsageStore} from ${JSON.stringify(modulePath)}; const s=new UsageStore(process.argv[1]); const k=process.argv[2]; for(let i=2;i<32;i++) s.mergeCodexUpdate('work',0,{primary:{[k]:{value:i,observedAt:i}}});`;
     const children = ['usedPercent', 'resetsAt'].map((field) =>
       Bun.spawn([process.execPath, '-e', code, home, field], {
-        env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin:/bin', TMPDIR: os.tmpdir() },
+        env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: os.tmpdir(),
+        },
         stdout: 'pipe',
         stderr: 'pipe',
       }),
@@ -115,7 +121,12 @@ describe('profile usage transactions', () => {
         home,
       ],
       {
-        env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin:/bin', TMPDIR: os.tmpdir() },
+        env: {
+          ...NO_AGENT_STATE,
+          HOME: home,
+          PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+          TMPDIR: os.tmpdir(),
+        },
         stdout: 'pipe',
         stderr: 'pipe',
       },

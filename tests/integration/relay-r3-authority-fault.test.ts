@@ -13,6 +13,7 @@ import {
   relayV2,
   serialize,
 } from '@remi/shared';
+import { childEnv } from '../../packages/daemon/tests/helpers/child-env.ts';
 import { MESSAGE_WAIT_MS, resumed } from './relay-r3-fixture.ts';
 
 test('a real busy authority writer retires the peer without blocking the hub event loop (#1224)', async () => {
@@ -28,7 +29,7 @@ test('a real busy authority writer retires the peer without blocking the hub eve
       owned.dir,
       '2600',
     ],
-    { cwd: owned.dir, env: {}, stdout: 'pipe', stderr: 'pipe' },
+    { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
   );
   try {
     const deadline = performance.now() + 3000;
@@ -94,7 +95,7 @@ for (const trigger of ['inbound', 'connection-count', 'connection-presence'] as 
         owned.dir,
         '2600',
       ],
-      { cwd: owned.dir, env: {}, stdout: 'pipe', stderr: 'pipe' },
+      { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
     );
     try {
       const deadline = performance.now() + 3000;
@@ -194,7 +195,7 @@ test('a held session-list response resumes into a real busy writer and retires t
         owned.dir,
         '2600',
       ],
-      { cwd: owned.dir, env: {}, stdout: 'pipe', stderr: 'pipe' },
+      { cwd: owned.dir, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
     );
     try {
       const deadline = performance.now() + 3000;
