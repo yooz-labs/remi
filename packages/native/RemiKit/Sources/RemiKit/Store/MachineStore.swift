@@ -51,6 +51,8 @@ public final class MachineStore {
     @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
     @ObservationIgnored var retiredImageCleanupRecordIDs: [MachineSessionKey: Set<UUID>] = [:]
     @ObservationIgnored var retiredImageSlotTasks: [MachineSessionKey: Task<Void, Never>] = [:]
+    /// Lets go of the image of a dismissed row. The next selection waits for it.
+    @ObservationIgnored var dismissedImageRelease: Task<Void, Never>?
     @ObservationIgnored var rehydratedBlockingImageRecordIDs: Set<UUID> = []
     @ObservationIgnored var activeImageAdmissions: [UUID: ActiveImageAttachmentAdmission] = [:]
     @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?
@@ -137,6 +139,17 @@ public final class MachineStore {
     var blockedStructuredChat: [MachineEndpoint: UUID] = [:]
     var structuredChatReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
     @ObservationIgnored var structuredChatTimeout: Duration = .seconds(15)
+
+    /// The composer contract (ADR 0053) on each admitted socket, by endpoint.
+    var composerRoutes: [MachineEndpoint: ComposerRoute] = [:]
+    /// Why sending waits for an explicit reconnect, after an outcome that is not known.
+    var composerBlocks: [MachineEndpoint: (lifetime: UUID, reason: ComposerBlock)] = [:]
+    var composerReconnects: [MachineEndpoint: StructuredChatReconnect] = [:]
+    /// What each session's message box holds, for every view of the session.
+    public let drafts = SessionDrafts()
+    /// What the message box of a session says after a send that did not go out.
+    var composerNotices: [MachineSessionKey: ComposerNotice] = [:]
+    @ObservationIgnored var composerTimeout: Duration = .seconds(15)
 
     /// Retained storage is indexed by an immutable profile namespace, never host:port (#1710).
     var outgoingByGroup: [OutgoingGroupID: OutgoingMessages] = [:]
@@ -351,7 +364,9 @@ public final class MachineStore {
             // Retire signers synchronously, before the asynchronous socket stop.
             for (route, oldGeneration) in oldValue where connectionGenerations[route] != oldGeneration {
                 loseStructuredChatTransport(route)
+                loseComposerTransport(route)
                 if structuredChatReconnects[route]?.connection == oldGeneration { structuredChatReconnects[route] = nil }
+                if composerReconnects[route]?.connection == oldGeneration { composerReconnects[route] = nil }
                 // A take-over request on the replaced connection lost its route (M2).
                 for (requestID, pending) in pendingSubagentControls
                 where pending.endpoint == route && pending.generation == oldGeneration {
@@ -509,6 +524,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     public init(
@@ -575,6 +591,7 @@ public final class MachineStore {
                 pushTrustIntents.insert(endpoint.publicConfiguration)
             }
         }
+        followAttachedImages()
     }
 
     /// Resolves either the stable authenticated ID or the legacy endpoint ID. This keeps
@@ -663,6 +680,7 @@ public final class MachineStore {
         }
         if case .connected = state {} else {
             loseStructuredChatTransport(endpoint)
+            loseComposerTransport(endpoint)
             if helloAcksByEndpoint[endpoint]?.generation == generation {
                 helloAcksByEndpoint[endpoint] = nil
             }
@@ -853,6 +871,12 @@ public final class MachineStore {
             let key = MachineSessionKey(machineID: machines[index].id, sessionID: result.header.sessionId)
             structuredChatRoutes[endpoint]?.controller.receive(result, generation: socket,
                 current: structuredChatContext(for: key, on: endpoint))
+        case .composerAdmission(let socket, let hub, let reconnectID):
+            admitComposer(on: endpoint, socket: socket, hub: hub, reconnectID: reconnectID, machine: machines[index])
+        case .composerAttachment(let sessionID, let attachment, let socket):
+            updateComposerAttachment(sessionID, attachment, on: endpoint, socket: socket, machineID: machines[index].id)
+        case .composerResult(let result, let socket):
+            composerRoutes[endpoint]?.controller.receive(result, socket: socket)
         case .hubStatus(let status):
             guard endpoint == parent, endpoint.isThisMacProbeRoute,
                   machines[index].endpoint == endpoint, currentParentSocket, let callbackEpoch,
@@ -903,9 +927,11 @@ public final class MachineStore {
             }
         case .sessionUpdate(let message):
             machines[index].sessionActivity[message.session.id] = .init(status: message.session.status, origin: endpoint)
+            noteComposerActivity(message.session.status, sessionID: message.session.id, machineID: machines[index].id)
             // An ended session is no longer this socket's attachment (M2).
             if message.session.endedAt != nil {
                 endBoardAttachment(message.session.id, on: endpoint)
+                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
                 dropAcceptedOutgoing(for: MachineSessionKey(machineID: machines[index].id, sessionID: message.session.id))
             }
         case .detachSessionAck(let message):
@@ -913,6 +939,7 @@ public final class MachineStore {
             if message.success { endBoardAttachment(message.sessionId, on: endpoint) }
         case .remiStatus(let message):
             machines[index].sessionActivity[message.sessionId] = .init(status: message.status.sessionStatus, origin: endpoint)
+            noteComposerActivity(message.status.sessionStatus, sessionID: message.sessionId, machineID: machines[index].id)
         case .terminalView(let message):
             receiveTerminalView(message, from: endpoint, machineIndex: index)
         case .fileFetch(let message):
@@ -920,6 +947,7 @@ public final class MachineStore {
         case .relayStreamEnded(let clean):
             // Child-owner loss closes the machine channel with an authenticated BYE.
             loseStructuredChatTransport(endpoint, blockIfUsed: true)
+            loseComposerTransport(endpoint)
             if !clean { latestOperationError = "The relay closed without an authenticated ending. Check the session for uncertain delivery." }
         case .relayReady:
             pendingRelayIDs.remove(parent.id)
@@ -1007,7 +1035,10 @@ public final class MachineStore {
             }
             if !supportsNativeImages || identityChanged {
                 let machineID = machines[index].id
-                retireImageAttachments(where: { $0.machineID == machineID && routeBySession[$0] == endpoint })
+                // On the composer's path the session's own attachment decides, in the event after this one.
+                retireImageAttachments(where: {
+                    $0.machineID == machineID && routeBySession[$0] == endpoint && !isReachedThroughComposer($0)
+                })
             }
             helloAcksByEndpoint[endpoint] = EndpointHelloRecord(
                 generation: generation,
@@ -1043,7 +1074,7 @@ public final class MachineStore {
                 let admittedMachine = machines[index].id
                 sessionProfileRecords = sessionProfileRecords.filter { $0.key.machineID != admittedMachine }
                 forgetUncertainProfileCreates(machineIDs: [admittedMachine])
-                machines[index].harnesses = acknowledgment.harnesses ?? ["claude"]
+                machines[index].harnesses = acknowledgment.harnesses ?? NewSessionDraft.defaultHarnesses
                 if machines[index].capabilities.contains("workspaces") {
                     requestRecentRepositories(from: endpoint)
                 }
@@ -1195,6 +1226,7 @@ public final class MachineStore {
             recentlyResolvedQuestions.removeAll { $0.id == resolvedID }
             resolvedQuestionRemovalTasks.removeValue(forKey: resolvedID)?.cancel()
         case .questionResolved(let message):
+            clearComposerNotice(.refused(.promptUp), sessionID: message.sessionId, machineID: machines[index].id)
             resolveQuestion(message, machineIndex: index, machineID: machines[index].id)
         case .questionSnapshot(let snapshot):
             let previousSnapshot = machines[index].questionConnectionSnapshots[snapshot.sessionId]
@@ -1295,12 +1327,14 @@ public final class MachineStore {
                 machines[index].questions.removeAll { $0.sessionId == sessionId }
                 machines[index].questionConnectionSnapshots.removeValue(forKey: sessionId)
                 transcriptsBySession[killedKey] = nil
+                drafts.end(killedKey)
                 dropAcceptedOutgoing(for: killedKey)
                 userArrivals[killedKey] = nil
                 transcriptRouteGenerations[killedKey] = nil
                 sessionViewsBySession[killedKey] = nil
                 subagentAttention[killedKey] = nil
                 subagentControlNotices[killedKey] = nil
+                composerNotices[killedKey] = nil
                 if let route = routeBySession[killedKey] { endBoardAttachment(sessionId, on: route) }
                 routeBySession[killedKey] = nil
                 if let questionEndpointID,
@@ -1331,6 +1365,7 @@ public final class MachineStore {
             // The attached session ended under this socket (M2).
             if error.code == "SESSION_ENDED", let attached = helloAcksByEndpoint[endpoint]?.attachedSessionID {
                 endBoardAttachment(attached, on: endpoint)
+                drafts.end(MachineSessionKey(machineID: machines[index].id, sessionID: attached))
             }
             if let socket, case .string(let sessionID)? = error.details?["sessionId"] {
                 let origin = OutgoingOrigin(endpoint: endpoint, connection: generation, socket: socket)

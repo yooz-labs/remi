@@ -1,3 +1,4 @@
+import RemiKit
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -11,13 +12,13 @@ struct RemiComposerAction {
 
     static func resolve(draft: String, keyboardUp: Bool, atLatest: Bool,
         promptWaiting: Bool = false, isSending: Bool = false, hasJumpHandler: Bool = true,
-        hasConfirmedImageDraft: Bool = false) -> Self {
+        hasConfirmedImageDraft: Bool = false, sendDisabled: Bool = false) -> Self {
         if promptWaiting { return Self(role: .interrupt, label: "Interrupt agent", isEnabled: true) }
         if RemiComposerSubmission.content(from: draft) != nil {
-            return Self(role: .send, label: "Send message", isEnabled: !isSending)
+            return Self(role: .send, label: "Send message", isEnabled: !isSending && !sendDisabled)
         }
         if hasConfirmedImageDraft {
-            return Self(role: .send, label: "Send image draft", isEnabled: !isSending)
+            return Self(role: .send, label: "Send image draft", isEnabled: !isSending && !sendDisabled)
         }
         if keyboardUp { return Self(role: .hideKeyboard, label: "Hide keyboard", isEnabled: !isSending) }
         return Self(role: .jumpToLatest, label: "Jump to latest", isEnabled: !atLatest && hasJumpHandler && !isSending)
@@ -42,7 +43,9 @@ public extension EnvironmentValues {
 /// it to explain that image attachments are currently unavailable. Accessories should be as
 /// tall as the field (see `RemiTheme.Size.minimumTapTarget`) so the row stays aligned.
 public struct RemiComposer<LeadingAccessory: View>: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.remiOpaqueSurfaces) private var opaqueSurfaces
+    private var reduceTransparency: Bool { systemReduceTransparency || opaqueSurfaces }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Height of the field and diameter of the action button; grows with Dynamic Type so the
     /// glyph never outgrows its circle.
@@ -54,6 +57,8 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     private let promptWaiting: Bool
     private let isSending: Bool
     private let hasConfirmedImageDraft: Bool
+    /// Send is off, while the field still takes text.
+    private let sendDisabled: Bool
     private let onSend: () -> Void
     private let onInterrupt: (() -> Void)?
     private let atLatest: Bool
@@ -66,6 +71,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         promptWaiting: Bool,
         isSending: Bool = false,
         hasConfirmedImageDraft: Bool = false,
+        sendDisabled: Bool = false,
         atLatest: Bool = true,
         onJumpToLatest: (() -> Void)? = nil,
         onPasteImage: (() -> Void)? = nil,
@@ -77,6 +83,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         self.promptWaiting = promptWaiting
         self.isSending = isSending
         self.hasConfirmedImageDraft = hasConfirmedImageDraft
+        self.sendDisabled = sendDisabled
         self.atLatest = atLatest
         self.onJumpToLatest = onJumpToLatest
         self.onPasteImage = onPasteImage
@@ -88,7 +95,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
             if promptWaiting {
-                Label("Answer the waiting prompt before sending another message.", systemImage: "questionmark.bubble")
+                Label(ComposerCopy.waitingPrompt, systemImage: "questionmark.bubble")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -187,7 +194,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
     #endif
 
     private var canSend: Bool {
-        !isSending && !promptWaiting
+        !isSending && !promptWaiting && !sendDisabled
             && RemiComposerSubmission.submissionContent(from: text, hasConfirmedImageDraft: hasConfirmedImageDraft) != nil
     }
 
@@ -199,7 +206,7 @@ public struct RemiComposer<LeadingAccessory: View>: View {
         #endif
         return .resolve(draft: text, keyboardUp: keyboardUp, atLatest: atLatest,
             promptWaiting: promptWaiting, isSending: isSending, hasJumpHandler: onJumpToLatest != nil,
-            hasConfirmedImageDraft: hasConfirmedImageDraft)
+            hasConfirmedImageDraft: hasConfirmedImageDraft, sendDisabled: sendDisabled)
     }
 
     private var actionButton: some View {

@@ -327,7 +327,7 @@ public enum RemiBoardTileImageAvailability: Equatable, Sendable {
     case unavailable(String)
 }
 
-/// Leading composer control for explicit direct Claude image paste and attach (#1313).
+/// Leading composer control for explicit image paste and attach (#1313).
 public struct RemiImageAttachmentControl: View {
     let actions: RemiImageAttachmentActions
     @ScaledMetric(relativeTo: .body) private var controlSize: CGFloat = RemiTheme.Size.minimumTapTarget
@@ -398,7 +398,7 @@ public struct RemiImageAttachmentControl: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help(canPick
-            ? "Attach or paste an image for this Claude session"
+            ? "Attach or paste an image for this session"
             : "Finish or clear the current image attachment first")
         #else
         .buttonStyle(.plain)
@@ -408,7 +408,7 @@ public struct RemiImageAttachmentControl: View {
         .disabled(!canPick)
         .accessibilityLabel("Attach image")
         .accessibilityHint(canPick
-            ? "Choose a photo, file, or paste an image to stage for this Claude session"
+            ? "Choose a photo, file, or paste an image to stage for this session"
             : "Finish or clear the current image attachment first")
     }
 }

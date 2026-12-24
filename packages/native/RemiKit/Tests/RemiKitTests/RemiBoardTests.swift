@@ -268,19 +268,19 @@ import Testing
     // MARK: writing
 
     @Test func aFocusedComposerMeansWriting() {
-        #expect(RemiBoardOrder.isWriting(hasFocus: true, drafts: [:], composerKeys: []))
+        #expect(RemiBoardOrder.isWriting(hasFocus: true, drafted: [], composerKeys: []))
     }
 
     @Test func aDraftOnAShownTileMeansWriting() {
-        #expect(RemiBoardOrder.isWriting(hasFocus: false, drafts: ["a": "hi"], composerKeys: ["a", "b"]))
+        #expect(RemiBoardOrder.isWriting(hasFocus: false, drafted: ["a"], composerKeys: ["a", "b"]))
     }
 
     @Test func aDraftOfATileNotOnScreenDoesNotFreezeTheBoard() {
-        #expect(!RemiBoardOrder.isWriting(hasFocus: false, drafts: ["gone": "hi"], composerKeys: ["a"]))
+        #expect(!RemiBoardOrder.isWriting(hasFocus: false, drafted: ["gone"], composerKeys: ["a"]))
     }
 
     @Test func emptyDraftsAreNotWriting() {
-        #expect(!RemiBoardOrder.isWriting(hasFocus: false, drafts: ["a": ""], composerKeys: ["a"]))
+        #expect(!RemiBoardOrder.isWriting(hasFocus: false, drafted: [], composerKeys: ["a"]))
     }
 
     @Test func heldSlotsFollowTheShownOrderEvenWithARepeatedKey() {

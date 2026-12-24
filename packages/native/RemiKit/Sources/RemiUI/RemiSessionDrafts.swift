@@ -50,6 +50,22 @@ public struct RemiSessionDrafts: Equatable, Sendable {
         entries.first { $0.machineID == key.machineID && $0.sessionID == key.sessionID }?.text ?? ""
     }
 
+    /// These drafts brought up to what `texts` holds: the changed ones become the most recent, and one
+    /// that is not there any more goes.
+    public func mirroring(_ texts: [RemiSessionKey: String]) -> Self {
+        var copy = self
+        copy.entries.removeAll { texts[RemiSessionKey(machineID: $0.machineID, sessionID: $0.sessionID)] == nil }
+        for key in texts.keys.sorted(by: { ($0.machineID, $0.sessionID) < ($1.machineID, $1.sessionID) }) {
+            copy = copy.setting(texts[key] ?? "", for: key)
+        }
+        return copy
+    }
+
+    /// Every stored draft.
+    public var all: [(key: RemiSessionKey, text: String)] {
+        entries.map { (RemiSessionKey(machineID: $0.machineID, sessionID: $0.sessionID), $0.text) }
+    }
+
     /// These drafts with `text` stored for `key`. An empty `text` removes the draft; a changed
     /// one becomes the most recent. Unchanged text returns the drafts as they were.
     public func setting(_ text: String, for key: RemiSessionKey) -> Self {
@@ -59,23 +75,6 @@ public struct RemiSessionDrafts: Equatable, Sendable {
         if !text.isEmpty {
             copy.entries.append(Entry(machineID: key.machineID, sessionID: key.sessionID, text: text))
             copy.entries = Array(copy.entries.suffix(Self.maximumDrafts))
-        }
-        return copy
-    }
-
-    /// Drafts whose session is gone. A draft is dropped when its machine is no longer saved, or
-    /// when its machine's session list is known (`loadedMachineIDs`) and the session is not in
-    /// it. A machine whose list has not loaded yet keeps its drafts: absence proves nothing.
-    public func pruned(
-        savedMachineIDs: Set<String>,
-        loadedMachineIDs: Set<String>,
-        sessionKeys: Set<RemiSessionKey>
-    ) -> Self {
-        var copy = self
-        copy.entries.removeAll { entry in
-            guard savedMachineIDs.contains(entry.machineID) else { return true }
-            guard loadedMachineIDs.contains(entry.machineID) else { return false }
-            return !sessionKeys.contains(RemiSessionKey(machineID: entry.machineID, sessionID: entry.sessionID))
         }
         return copy
     }

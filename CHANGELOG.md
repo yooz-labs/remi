@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **No conversation text in transcript errors:** An unreadable transcript line, or a failure while handling one, is now reported by its byte offset and length only, and a malformed entry ID is no longer logged, so these reports put no conversation text in the daemon's log.
+
 ## [0.9.7] - 2026-12-22
 
 - **Remote profile listing and `remi new recent` alias (`#1956`):** Added `remi profile ls --host <host> [--port <port>]` to query configured profiles from a remote Remi hub over the authenticated WebSocket connection, and added `remi new recent` as a positional alias for `remi new --recent`.

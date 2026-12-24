@@ -84,14 +84,24 @@ struct ImageProtocolTests {
         }
     }
 
-    @Test func stagingAcceptsTheClaudeHarnessOnly() throws {
+    @Test func stagingAcceptsAnyHarnessByAValidName() throws {
         let begin = try String(decoding: FixtureConformanceTests.fixture("image_upload_begin"), as: UTF8.self)
         guard begin.contains("\"claude\"") else {
             Issue.record("fixture no longer names claude")
             return
         }
-        expectShapeRefusal {
-            try ImageUploadMessage.decode(begin.replacingOccurrences(of: "\"claude\"", with: "\"codex\""))
+        for name in ["codex", "agy", "opencode", "a-later-one"] {
+            guard case .begin(let parsed) = try ImageUploadMessage.decode(
+                begin.replacingOccurrences(of: "\"claude\"", with: "\"\(name)\"")) else {
+                Issue.record("\(name) is not a begin")
+                continue
+            }
+            #expect(parsed.binding.harness.rawValue == name)
+        }
+        for name in ["", "Claude", "two words"] {
+            expectShapeRefusal("name \(name)") {
+                try ImageUploadMessage.decode(begin.replacingOccurrences(of: "\"claude\"", with: "\"\(name)\""))
+            }
         }
     }
 

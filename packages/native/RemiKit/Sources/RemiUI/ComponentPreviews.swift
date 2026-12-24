@@ -1,4 +1,5 @@
 #if DEBUG
+import RemiKit
 import SwiftUI
 
 private struct QuestionCardGallery: View {
@@ -136,30 +137,30 @@ private struct ComposerArrowPreview: View {
 }
 
 private struct SessionInteractionGallery: View {
-    @State private var draft = "Review the next change"
+    @State private var draft = SessionDraft("Review the next change")
 
     var body: some View {
         VStack(spacing: RemiTheme.Spacing.l) {
             RemiSessionInteractionBar(
-                draft: $draft,
+                draft: draft,
                 state: .liveMain(promptWaiting: false),
                 onSend: { _ in true },
                 onInterrupt: {}
             )
             RemiSessionInteractionBar(
-                draft: $draft,
+                draft: draft,
                 state: .liveMain(promptWaiting: true),
                 onSend: { _ in true },
                 onInterrupt: nil
             )
             RemiSessionInteractionBar(
-                draft: $draft,
+                draft: draft,
                 state: .liveSubagent,
                 onSend: { _ in true },
                 onInterrupt: {}
             )
             RemiSessionInteractionBar(
-                draft: $draft,
+                draft: draft,
                 state: .finished,
                 onSend: { _ in true },
                 onInterrupt: {}

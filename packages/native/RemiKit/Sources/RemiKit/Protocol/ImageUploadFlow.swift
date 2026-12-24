@@ -67,9 +67,14 @@ struct ImageUploadFlow: Sendable {
     /// Original host deadlines, when actually received. Unknown is never fabricated.
     private(set) var knownPartialExpiry: String?
     private(set) var knownStagedExpiry: String?
+    /// The staged image that a message may name, while its own deadline allows it (ADR 0053).
+    var stagedArtifactID: String? {
+        if case .staged = status { return artifactID }
+        return nil
+    }
 
     init(begin: ImageUploadBegin, now: TimeInterval) throws {
-        guard now.isFinite, begin.binding.harness == .claude,
+        guard now.isFinite,
               WireGuards.isHarnessSessionId(begin.binding.harnessSessionId),
               (1...ImageStagingLimits.imageBytes).contains(begin.byteLength),
               WireGuards.decodeBase64URL(begin.digest)?.count == 32 else {
