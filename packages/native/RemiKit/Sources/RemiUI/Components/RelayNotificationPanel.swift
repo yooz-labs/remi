@@ -66,7 +66,7 @@ public struct RelayNotificationPanel: View {
                 .frame(maxWidth: 620)
                 .frame(maxWidth: .infinity)
             }
-            .background(RemiTheme.Color.surface.opacity(0.72))
+            .background(.background)
             .navigationTitle("Relay notification")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

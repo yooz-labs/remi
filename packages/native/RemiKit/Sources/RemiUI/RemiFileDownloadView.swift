@@ -163,7 +163,7 @@ public struct RemiFileDownloadView: View {
                 .buttonStyle(.bordered)
         }
         .padding(RemiTheme.Spacing.m)
-        .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+        .modifier(DownloadPanel())
     }
 
     private func verified(name: String, count: Int, hostSettled: Bool) -> some View {
@@ -193,7 +193,7 @@ public struct RemiFileDownloadView: View {
             }
         }
         .padding(RemiTheme.Spacing.m)
-        .background(RemiTheme.Color.surface, in: RoundedRectangle(cornerRadius: RemiTheme.Radius.control))
+        .modifier(DownloadPanel())
     }
 
     private func finished(_ message: String, systemImage: String) -> some View {
@@ -286,3 +286,13 @@ public enum RemiFileDownloadPreviewFlows {
     .environment(\.dynamicTypeSize, .accessibility3)
 }
 #endif
+
+/// The page color with an edge, because `accentFill` needs it behind Save.
+private struct DownloadPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
+        content
+            .background(.background, in: shape)
+            .overlay { shape.stroke(RemiTheme.Color.hairline, lineWidth: 1).allowsHitTesting(false) }
+    }
+}
