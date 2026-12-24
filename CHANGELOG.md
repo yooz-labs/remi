@@ -4,6 +4,8 @@ All notable changes to Remi are documented here.
 
 ## [Unreleased]
 
+- **Relay grant checks (`#1999`):** A busy grant lock no longer disconnects a full Relay peer or hides a session's controls during capability checks. Notification-only channels wait briefly for a fresh authority check in frame order.
+
 - **A busy computer is not an unreadable image (`#1993`):** The host said "could not read this image" for a valid image whenever its check did not finish.
   Now only an image that the decoder refuses is called unreadable; after a check that ran out of time, did not start or broke, the person is asked to choose the same image again.
   The answer comes within about 12 seconds of the end of the upload, also behind another image that hangs, which stays below the 15 seconds that the apps wait.
