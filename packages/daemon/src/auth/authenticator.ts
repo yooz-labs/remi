@@ -217,10 +217,11 @@ export class Authenticator {
         this.store.readAuthorizationEpoch(publicKey) ??
         (await this.store.withAuthorizationEpochAsync(publicKey, (current) => current, true));
       if (!epoch) return { result: createAuthResult(false, undefined, 'UNKNOWN_KEY') };
-    } catch {
+      void this.store.touchAuthorizedKeyAsync(fingerprint, publicKey, epoch);
+    } catch (error) {
+      console.error(`Auth store error during grant capture: ${errorToString(error)}`);
       return { result: createAuthResult(false, undefined, 'AUTH_STORE_ERROR') };
     }
-    this.store.touchAuthorizedKey(fingerprint);
 
     // Sign the same challenge with server's key for mutual authentication
     try {

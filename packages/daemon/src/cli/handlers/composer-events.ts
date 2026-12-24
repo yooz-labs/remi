@@ -489,6 +489,7 @@ export class SessionComposerService {
     let held: { readonly grant: string | null } | null = null;
     let busy = false;
     const commit = (effect: () => void): boolean => {
+      busy = false;
       let invoked = false;
       try {
         return this.hold(
@@ -580,7 +581,9 @@ export class SessionComposerService {
     const final = sent.final.then((outcome) => {
       this.queued.delete(entry);
       images?.release();
-      return outcome;
+      return busy && outcome.outcome === 'refused'
+        ? { outcome: 'refused' as const, code: 'busy' as const }
+        : outcome;
     });
     return { outcome: 'queued' as const, final };
   }

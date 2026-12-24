@@ -43,7 +43,6 @@ import type { CurrentOwnedSession } from './current-session.ts';
 import type { SessionComposerService } from './handlers/composer-events.ts';
 import { createConnectionHello } from './handlers/connection-events.ts';
 import type { SubagentBoardFields } from './handlers/session-list-entries.ts';
-import type { AuthorizationEpochAcquirer } from './handlers/structured-chat-events.ts';
 import type { DeviceTokenEntry } from './handlers/trivial-events.ts';
 import { logError } from './logger.ts';
 import { createMessageApiForSession } from './session-phases/message-api-setup.ts';
@@ -403,9 +402,7 @@ interface CreateReadinessPublisherDeps {
   readonly bindingStore: SessionBindingStore;
   readonly capabilitiesForConnection: (
     id: string,
-    options?:
-      | { terminalView?: boolean; structuredChatAcquire?: AuthorizationEpochAcquirer }
-      | undefined,
+    options?: { terminalView?: boolean; fileDownload?: boolean } | undefined,
   ) => readonly string[];
   readonly currentOwnedSession: () => CurrentOwnedSession | null;
   readonly daemonTls: { readonly key: string; readonly cert: string } | undefined;
@@ -484,13 +481,6 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
   function publishDownloadReadiness(sessionId: UUID): void {
     publishSessionReadiness(sessionId, 'file_download');
   }
-  function withReadinessGrant<T>(
-    key: string,
-    operation: (epoch: string | null) => T,
-    migrate = false,
-  ): T {
-    return deps.relayTrust.withAuthorizationEpochNonblocking(key, operation, migrate);
-  }
   /** Refresh only an attached original actor with current service-specific readiness. */
   function publishSessionReadiness(
     sessionId: UUID,
@@ -524,30 +514,6 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         const original = actor && grant ? { ...actor, grant } : null;
         const current = currentOwnedSession();
         if (!original || current?.sessionId !== sessionId) continue;
-        const capabilities = capabilitiesForConnection(id, {
-          ...(feature === 'terminal_view' && { terminalView: true }),
-          structuredChatAcquire: withReadinessGrant,
-        });
-        if (!capabilities.includes(feature)) continue;
-        const message = createConnectionHello(
-          {
-            machine: machineDescriptor,
-            capabilities,
-            remiVersion: REMI_VERSION,
-            harnesses: () => harnessRegistry.available(),
-            acceptsTypedChat: sessionAcceptsChat,
-            chatMode: sessionChatModeFor,
-            composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
-            subagentBoard: subagentBoardFor,
-          },
-          id,
-          sessionId,
-          {
-            attachState: 'attached',
-            binding: { identity: current.identity, transcriptPath: current.transcriptPath },
-            ...(current.profile && { profile: current.profile }),
-          },
-        );
         const sendReadiness = (epoch: string | null) => {
           const identity = bindingStore.getIdentity(sessionId);
           const actor = connectionDeviceIdentityInsideLock(
@@ -563,6 +529,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             actor.proxy !== original.proxy ||
             adapter.getDirectConnection(id) !== connection ||
             !connection.isConnected ||
+            !session.runtime.isRunning ||
             sessionRegistry.getSessionForConnection(id) !== session ||
             sessionRegistry.getAttachmentToken(id) !== attachment ||
             owner.contextFor(sessionId) !== context ||
@@ -571,6 +538,33 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, epoch))
           )
             return;
+          const latest = currentOwnedSession();
+          if (latest?.sessionId !== sessionId) return;
+          const capabilities = capabilitiesForConnection(id, {
+            ...(feature === 'terminal_view' && { terminalView: true }),
+            fileDownload:
+              deps.endpoints.fileDownloadSessionHost?.service?.isAvailable(id, epoch) ?? false,
+          });
+          if (!capabilities.includes(feature)) return;
+          const message = createConnectionHello(
+            {
+              machine: machineDescriptor,
+              capabilities,
+              remiVersion: REMI_VERSION,
+              harnesses: () => harnessRegistry.available(),
+              acceptsTypedChat: sessionAcceptsChat,
+              chatMode: sessionChatModeFor,
+              composer: (connId, sid) => deps.endpoints.composerService?.supportFor(connId, sid),
+              subagentBoard: subagentBoardFor,
+            },
+            id,
+            sessionId,
+            {
+              attachState: 'attached',
+              binding: { identity: latest.identity, transcriptPath: latest.transcriptPath },
+              ...(latest.profile && { profile: latest.profile }),
+            },
+          );
           sendToConnection(id, message);
           const pendingPush = pendingCodexBindingPush.get(sessionId);
           if (
@@ -583,7 +577,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
         };
         let entered = false;
         try {
-          withReadinessGrant(key, (epoch) => {
+          deps.relayTrust.withAuthorizationEpochNonblocking(key, (epoch) => {
             entered = true;
             sendReadiness(epoch);
           });
@@ -598,7 +592,6 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
   }
   return {
     scheduleTerminalReadiness,
-    withReadinessGrant,
     publishSessionReadiness,
     publishDownloadReadiness,
     waitForBrowserStartup,

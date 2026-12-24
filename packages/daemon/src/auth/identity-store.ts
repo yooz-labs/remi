@@ -545,20 +545,38 @@ export class IdentityStore {
       (key) => key.fingerprint === fp && key.publicKey === publicKey,
     );
   }
+  private updateKeyLastUsed(fp: Fingerprint): void {
+    const file = this.loadAuthorizedKeys();
+    if (!file.keys.some((key) => key.fingerprint === fp)) return;
+    this.writeAuthorizedKeys({
+      ...file,
+      keys: file.keys.map((key) =>
+        key.fingerprint === fp ? { ...key, lastUsedAt: new Date().toISOString() } : key,
+      ),
+    });
+  }
   touchAuthorizedKey(fp: Fingerprint): void {
     try {
-      this.transaction(() => {
-        const file = this.loadAuthorizedKeys();
-        this.writeAuthorizedKeys({
-          ...file,
-          keys: file.keys.map((key) =>
-            key.fingerprint === fp ? { ...key, lastUsedAt: new Date().toISOString() } : key,
-          ),
-        });
+      this.transaction(() => this.updateKeyLastUsed(fp));
+    } catch (err) {
+      this.logLastUsedError(fp, err);
+    }
+  }
+  async touchAuthorizedKeyAsync(
+    fp: Fingerprint,
+    publicKey: string,
+    original: string,
+  ): Promise<void> {
+    try {
+      await this.withAuthorizationEpochAsync(publicKey, (epoch) => {
+        if (epoch === original) this.updateKeyLastUsed(fp);
       });
     } catch (err) {
-      console.warn(`Failed to update lastUsedAt for key ${fp}: ${errorToString(err)}`);
+      this.logLastUsedError(fp, err);
     }
+  }
+  private logLastUsedError(fp: Fingerprint, err: unknown): void {
+    console.warn(`Failed to update lastUsedAt for key ${fp}: ${errorToString(err)}`);
   }
   listAuthorizedKeys(): readonly AuthorizedKey[] {
     return this.loadAuthorizedKeys().keys;

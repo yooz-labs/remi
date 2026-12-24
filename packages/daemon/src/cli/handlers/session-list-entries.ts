@@ -163,7 +163,12 @@ export interface CodexBindingPushDeps extends Omit<SessionListBroadcastDeps, 'se
     connectionId: UUID,
     sessionId: UUID,
     current: CurrentOwnedSession,
+    fileDownload?: boolean,
   ) => ProtocolMessage;
+  readonly withFileDownloadAvailability?: (
+    id: UUID,
+    publish: (available: boolean) => void,
+  ) => Promise<void>;
   readonly send: (connectionId: UUID, message: ProtocolMessage) => boolean;
 }
 
@@ -211,15 +216,32 @@ export function pushCodexBindingCommit(
     return;
   }
 
+  const harness = current.identity.harness;
   for (const connId of [...session.attachedConnections]) {
     if (skipHelloFor?.has(connId)) continue;
-    try {
-      if (deps.sessionRegistry.getSessionForConnection(connId) !== session) continue;
-      deps.send(connId, deps.buildHelloAck(connId, sessionId, current));
-    } catch (err) {
+    const report = (err: unknown) =>
       logError(
         `[CodexBinding] Failed to push hello_ack to connection ${connId.slice(0, 8)} for session ${sessionId.slice(0, 8)}: ${errorToString(err)}`,
       );
+    try {
+      if (deps.sessionRegistry.getSessionForConnection(connId) !== session) continue;
+      const publish = (fileDownload?: boolean) => {
+        const latest = deps.currentOwnedSession();
+        if (
+          skipHelloFor?.has(connId) ||
+          deps.sessionRegistry.getSessionForConnection(connId) !== session ||
+          latest?.sessionId !== sessionId ||
+          latest.identity.harness !== harness ||
+          latest.identity.harnessSessionId !== expectedThreadId
+        )
+          return;
+        deps.send(connId, deps.buildHelloAck(connId, sessionId, latest, fileDownload));
+      };
+      if (deps.withFileDownloadAvailability)
+        void deps.withFileDownloadAvailability(connId, publish).catch(report);
+      else publish();
+    } catch (err) {
+      report(err);
     }
   }
 

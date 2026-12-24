@@ -22,7 +22,7 @@
 import type { SubagentControlAction, SubagentControlOutcome, UUID } from '@remi/shared';
 import { WebSocketAdapter } from '../../adapters/websocket-adapter';
 import type { IdentityStore } from '../../auth/identity-store';
-import { connectionDeviceIdentityInsideLock } from '../../auth/relay-chat-authority';
+import { connectionDeviceIdentity } from '../../auth/relay-chat-authority';
 import type { SessionRuntime } from '../../harness/types';
 import type { Connection } from '../../server/connection';
 import type { InboxControlCommit, InboxResult } from '../../session/session-inbox';
@@ -116,12 +116,12 @@ export class SubagentControlService {
     return connection;
   }
 
-  /** Must run inside the device's grant lock. */
+  /** Resolve this direct actor against the supplied grant snapshot. */
   private authority(id: UUID, sessionId: UUID, grant: string | null): Authority | null {
     if (this.closed || !grant) return null;
     const connection = this.direct(id);
     if (!connection) return null;
-    const actor = connectionDeviceIdentityInsideLock(connection, grant);
+    const actor = connectionDeviceIdentity(connection, grant);
     const session = this.host.sessions.getSessionForConnection(id);
     const attachment = this.host.sessions.getAttachmentToken(id);
     const target = this.host.target(sessionId);

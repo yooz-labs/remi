@@ -20,12 +20,6 @@ import type { SessionBindingStore } from '../../session/session-binding-store';
 import type { ManagedSession, SessionRegistry } from '../../session/session-registry';
 import { InterprocessFileLockError } from '../../storage/interprocess-file-lock';
 
-export type AuthorizationEpochAcquirer = <T>(
-  publicKey: string,
-  operation: (current: string | null) => T,
-  migrate?: boolean,
-) => T;
-
 interface Host {
   readonly identityStore: IdentityStore;
   readonly sessions: SessionRegistry;
@@ -275,7 +269,7 @@ export class StructuredChatService {
     }
   }
 
-  isAvailable(id: UUID, _options?: { readonly acquire?: AuthorizationEpochAcquirer }): boolean {
+  isAvailable(id: UUID): boolean {
     // Availability describes this actual handler/writer; first-turn binding can
     // arrive after hello. Admission still requires a live exact bound context.
     try {
@@ -384,7 +378,8 @@ export class StructuredChatService {
           connection === this.direct(id) &&
           result.outcome === 'refused' &&
           error instanceof InterprocessFileLockError &&
-          error.retryable
+          error.retryable &&
+          this.current(authority)
         ) {
           deliver(response(request, { outcome: 'refused', code: 'busy' }));
           return;
@@ -396,9 +391,7 @@ export class StructuredChatService {
       response(
         request,
         result.outcome === 'refused'
-          ? result.code === 'busy'
-            ? { outcome: 'refused', code: 'busy' }
-            : refused()
+          ? refused()
           : { outcome: 'uncertain', code: 'delivery_unknown' },
       ),
     );

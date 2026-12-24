@@ -89,7 +89,9 @@ export interface ConnectionHandlerDeps {
    */
   capabilities?: readonly string[];
   /** Current direct attachment capabilities, evaluated after attachment. */
-  capabilitiesForConnection?: (id: UUID) => readonly string[];
+  capabilitiesForConnection?: ((id: UUID, fileDownload?: boolean) => readonly string[]) | undefined;
+  /** Publish a file-download capability only while the attachment's grant lock is held. */
+  withFileDownloadAvailability?: (id: UUID, publish: (available: boolean) => void) => Promise<void>;
   /** Forward to AdapterRegistry.trackConnection. */
   trackConnection: (connectionId: UUID, adapterType: string) => void;
   /** Forward to AdapterRegistry.untrackConnection. */
@@ -190,10 +192,15 @@ export function createConnectionHandlers(deps: ConnectionHandlerDeps) {
    * Every hello_ack names the daemon's version, the harnesses it can start and its capabilities
    * (#539, #1179, #1237); `createHelloAck` adds the protocol version.
    */
-  const ack = (connectionId: UUID, sessionId: UUID | null, options: CreateHelloAckOptions = {}) => {
+  const ack = (
+    connectionId: UUID,
+    sessionId: UUID | null,
+    options: CreateHelloAckOptions = {},
+    capabilitiesForConnection = deps.capabilitiesForConnection,
+  ) => {
     const current = currentOwnedSession();
     return createConnectionHello(
-      { ...deps, capabilities, harnesses, remiVersion },
+      { ...deps, capabilitiesForConnection, capabilities, harnesses, remiVersion },
       connectionId,
       sessionId,
       {
@@ -251,18 +258,33 @@ export function createConnectionHandlers(deps: ConnectionHandlerDeps) {
         if (!isQueryMode) {
           const result = sessionRegistry.attachConnection(currentPrimary, connectionId);
           if (result.success) {
-            send(
-              connectionId,
-              ack(connectionId, currentPrimary, {
-                resumeInfo: {
-                  isResume: result.replayMessages.length > 0,
-                  replayCount: result.replayMessages.length,
-                  nextBulletId: result.nextBulletId,
-                },
-                binding: currentBinding(),
-                attachState: result.attachState,
-              }),
-            );
+            const publish = (available?: boolean) => {
+              send(
+                connectionId,
+                ack(
+                  connectionId,
+                  currentPrimary,
+                  {
+                    resumeInfo: {
+                      isResume: result.replayMessages.length > 0,
+                      replayCount: result.replayMessages.length,
+                      nextBulletId: result.nextBulletId,
+                    },
+                    binding: currentBinding(),
+                    attachState: result.attachState,
+                  },
+                  (id) => deps.capabilitiesForConnection?.(id, available) ?? capabilities,
+                ),
+              );
+            };
+            if (deps.withFileDownloadAvailability) {
+              let published = false;
+              await deps.withFileDownloadAvailability(connectionId, (available) => {
+                publish(available);
+                published = true;
+              });
+              if (!published) return;
+            } else publish();
             onPeerConnect?.(connectionId, metadata);
             if (result.replayMessages.length > 0) {
               send(connectionId, createReplayBatch(currentPrimary, result.replayMessages, true));

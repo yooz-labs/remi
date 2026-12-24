@@ -323,62 +323,40 @@ export class ImageStagingService {
 
   /** Bounded correlation hints may locate authority, but never create transfer authority. */
   refuseMalformed(id: UUID, correlation: ImageStagingCorrelation, deliver: Delivery): void {
-    let code: ImageStagingRefusalCode = 'unavailable';
-    const response = () =>
-      deliver({
+    const known =
+      correlation.operation === 'image_upload_begin'
+        ? this.begins.get(correlation.requestId)
+        : correlation.transferId
+          ? this.transfers.get(correlation.transferId)
+          : undefined;
+    let authority: Authority | undefined;
+    try {
+      if (known) {
+        if (
+          known.begin.sessionId === correlation.sessionId &&
+          this.direct(id) === known.authority.connection
+        )
+          authority = known.authority;
+      } else if (correlation.operation === 'image_upload_begin') {
+        authority = this.currentAuthority(id, correlation.sessionId);
+      }
+    } catch {}
+    void this.publishRefusal(
+      authority,
+      {
         type: 'image_upload_refused',
         id: randomUUID(),
         timestamp: new Date().toISOString(),
         requestId: correlation.requestId,
         sessionId: correlation.sessionId,
         operation: correlation.operation,
-        code,
-      });
-    try {
-      if (this.closed) {
-        response();
-        return;
-      }
-      const known =
-        correlation.operation === 'image_upload_begin'
-          ? this.begins.get(correlation.requestId)
-          : correlation.transferId
-            ? this.transfers.get(correlation.transferId)
-            : undefined;
-      if (known) {
-        if (
-          known.retired ||
-          this.expired(known) ||
-          known.begin.sessionId !== correlation.sessionId ||
-          this.direct(id) !== known.authority.connection
-        ) {
-          response();
-          return;
-        }
-        this.owner(
-          known,
-          () => {
-            const binding = this.host.bindingStore.getIdentity(correlation.sessionId);
-            code = !binding?.harnessSessionId
-              ? 'unavailable'
-              : sameBinding(known.authority.binding, binding)
-                ? 'malformed'
-                : 'binding_changed';
-            response();
-          },
-          false,
-        );
-      } else if (correlation.operation === 'image_upload_begin') {
-        const authority = this.currentAuthority(id, correlation.sessionId);
-        this.owner({ authority }, () => {
-          code = 'malformed';
-          response();
-        });
-      } else response();
-    } catch {
-      code = 'unavailable';
-      response();
-    }
+        code:
+          authority && !(known?.retired || (known && this.expired(known)))
+            ? 'malformed'
+            : 'unavailable',
+      },
+      deliver,
+    ).catch(() => {});
   }
 
   private owner<T>(record: Pick<Transfer, 'authority'>, operation: () => T, binding = true): T {
@@ -689,6 +667,7 @@ export class ImageStagingService {
       throw new Error('Invalid image staging request');
     const arrived = performance.now();
     let record: Transfer | undefined;
+    let captured: Authority | undefined;
     let checking = false;
     try {
       if (this.closed) return fault('unavailable');
@@ -696,7 +675,8 @@ export class ImageStagingService {
         const previous = this.begins.get(request.id);
         if (previous) {
           if (this.direct(id) !== previous.authority.connection) return fault('unavailable');
-          this.look(previous.authority, false);
+          captured = previous.authority;
+          this.look(captured, false);
           record = previous;
           this.owner(record, () => {
             if (record?.state !== 'receiving')
@@ -716,6 +696,7 @@ export class ImageStagingService {
           return;
         }
         const authority = this.capture(id, request);
+        captured = authority;
         if (this.transfers.size >= 128) return fault('busy');
         const writer = this.owner({ authority }, () => {
           return beginJournal(
@@ -761,7 +742,8 @@ export class ImageStagingService {
         this.direct(id) !== existing.authority.connection
       )
         return fault('unavailable');
-      this.look(existing.authority, false);
+      captured = existing.authority;
+      this.look(captured, false);
       record = existing;
       const current = existing;
       this.look(current.authority);
@@ -861,33 +843,51 @@ export class ImageStagingService {
         operation: request.type,
         code,
       };
-      if (code === 'unavailable' || code === 'busy') deliver(response);
-      else if (!record) {
+      await this.publishRefusal(captured, response, deliver);
+    }
+  }
+
+  private async publishRefusal(
+    authority: Authority | undefined,
+    response: Extract<ImageStagingResponse, { type: 'image_upload_refused' }>,
+    deliver: Delivery,
+  ): Promise<void> {
+    if (!authority) {
+      deliver({ ...response, code: 'unavailable' });
+      return;
+    }
+    let entered = false;
+    try {
+      await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
+        entered = true;
+        if (
+          epoch !== authority.epoch ||
+          this.direct(authority.connection.id) !== authority.connection ||
+          !connectionDeviceIdentityInsideLock(authority.connection, epoch, this.host.relayAuthority)
+        )
+          return;
         try {
-          if (request.type !== 'image_upload_begin') return fault('unavailable');
-          const authority = this.capture(id, request);
-          this.owner({ authority }, () => deliver(response));
-        } catch {
+          this.assertOwner(authority, epoch, false);
+        } catch (error) {
+          if (!(error instanceof StagingFault)) throw error;
           deliver({ ...response, code: 'unavailable' });
+          return;
         }
-      } else {
+        const binding = this.host.bindingStore.getIdentity(response.sessionId);
+        const code = !binding?.harnessSessionId
+          ? 'unavailable'
+          : sameBinding(authority.binding, binding)
+            ? response.code
+            : 'binding_changed';
+        deliver({ ...response, code });
+      });
+    } catch (error) {
+      if (entered && !(error instanceof StagingFault)) throw error;
+      if (!entered && error instanceof InterprocessFileLockError && error.retryable) {
         try {
-          this.owner(
-            record,
-            () => {
-              const binding = this.host.bindingStore.getIdentity(request.sessionId as UUID);
-              const currentCode = !binding?.harnessSessionId
-                ? 'unavailable'
-                : record && sameBinding(record.authority.binding, binding)
-                  ? code
-                  : 'binding_changed';
-              deliver({ ...response, code: currentCode });
-            },
-            false,
-          );
-        } catch {
-          deliver({ ...response, code: 'unavailable' });
-        }
+          this.look(authority, false);
+          deliver({ ...response, code: 'busy' });
+        } catch {}
       }
     }
   }
