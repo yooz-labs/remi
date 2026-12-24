@@ -300,7 +300,7 @@ describe('Connection auth state machine', () => {
         // no authenticated identity bound to the connection (#873 rejects the mismatch).
         const ws = new MockWebSocket();
         const events: string[] = [];
-        let authFailedError: string | null = null;
+        const failures: string[] = [];
         const disconnected = Promise.withResolvers<void>();
         const conn = new Connection(
           ws as unknown as WebSocket,
@@ -309,7 +309,7 @@ describe('Connection auth state machine', () => {
               disconnected.reject(new Error('Expected forged fingerprint refusal')),
             onAuthFailed: (error) => {
               events.push('auth_failed');
-              authFailedError = error;
+              failures.push(error);
             },
             onDisconnect: () => {
               events.push('disconnect');
@@ -329,7 +329,7 @@ describe('Connection auth state machine', () => {
 
         // Require the refusal itself before the close so a handshake timer cannot pass.
         expect(events).toEqual(['auth_failed', 'disconnect']);
-        expect(authFailedError).toBe('FINGERPRINT_MISMATCH');
+        expect(failures).toEqual(['FINGERPRINT_MISMATCH']);
         const result = ws.lastOfType('auth_result') as ProtocolMessage & {
           success: boolean;
           error?: string;
@@ -367,7 +367,7 @@ describe('Connection auth state machine', () => {
 
         const ws = new MockWebSocket();
         const events: string[] = [];
-        let authFailedError: string | null = null;
+        const failures: string[] = [];
         const disconnected = Promise.withResolvers<void>();
         const conn = new Connection(
           ws as unknown as WebSocket,
@@ -375,7 +375,7 @@ describe('Connection auth state machine', () => {
             onAuthSuccess: () => disconnected.reject(new Error('Expected forged TOFU refusal')),
             onAuthFailed: (error) => {
               events.push('auth_failed');
-              authFailedError = error;
+              failures.push(error);
             },
             onDisconnect: () => {
               events.push('disconnect');
@@ -398,7 +398,7 @@ describe('Connection auth state machine', () => {
 
         // Require the refusal itself before the close so a handshake timer cannot pass.
         expect(events).toEqual(['auth_failed', 'disconnect']);
-        expect(authFailedError).toBe('FINGERPRINT_MISMATCH');
+        expect(failures).toEqual(['FINGERPRINT_MISMATCH']);
         const result = ws.lastOfType('auth_result') as ProtocolMessage & {
           success: boolean;
           error?: string;
@@ -497,7 +497,7 @@ describe('Connection auth state machine', () => {
       'sends auth_result(false) with VERIFICATION_ERROR on malformed signature',
       async () => {
         const ws = new MockWebSocket();
-        let authFailedError: string | null = null;
+        const failures: string[] = [];
         const disconnected = Promise.withResolvers<void>();
         const conn = new Connection(
           ws as unknown as WebSocket,
@@ -505,7 +505,7 @@ describe('Connection auth state machine', () => {
             onAuthSuccess: () =>
               disconnected.reject(new Error('Expected malformed signature refusal')),
             onAuthFailed: (error) => {
-              authFailedError = error;
+              failures.push(error);
             },
             onError: () => {},
             onDisconnect: () => disconnected.resolve(),
@@ -523,7 +523,7 @@ describe('Connection auth state machine', () => {
         await waitWithLimit(disconnected.promise, 'disconnect on malformed signature');
 
         // Should have sent auth_result(false) with VERIFICATION_ERROR
-        expect(authFailedError).toBe('VERIFICATION_ERROR');
+        expect(failures).toEqual(['VERIFICATION_ERROR']);
         const result = ws.lastOfType('auth_result') as ProtocolMessage & {
           success: boolean;
           error?: string;
