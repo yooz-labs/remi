@@ -32,11 +32,16 @@ export interface LiveSessionsWatcherDeps {
   readonly collect: () => LiveSessionsCollectResult | null;
   /** Broadcast the resulting `session_list_response` to connected clients. */
   readonly broadcast: (message: ProtocolMessage) => void;
+  /**
+   * Whether anyone would receive a broadcast. Every session's status change rewrites its registry
+   * file, so without a client the list would be built for nobody on each one.
+   */
+  readonly hasClients: () => boolean;
   readonly logError: (message: string) => void;
   /** Debounce window in ms. Default 300 (tests override to a small value). */
   readonly debounceMs?: number;
   /**
-   * Fired on EVERY debounced flush, regardless of whether `collect()`
+   * Fired on EVERY debounced flush, regardless of whether a client is connected or `collect()`
    * produced a broadcast (#650): session REMOVALS change the hub census but
    * never yield `newPorts`, so the hub's client tracker hooks here.
    */
@@ -56,6 +61,7 @@ export function startLiveSessionsWatcher(deps: LiveSessionsWatcherDeps): () => v
     debounceTimer = null;
     try {
       deps.onDirChange?.();
+      if (!deps.hasClients()) return;
       const result = deps.collect();
       if (!result || result.newPorts.length === 0) return;
       const message = createSessionListResponse(

@@ -1726,6 +1726,7 @@ export async function startHubOrDaemonRuntime(deps: HubRuntimeDeps) {
     dirPath: liveSessionsRegistry.dirPath,
     collect: collectLiveSessionsUpdate,
     broadcast: (message) => registry.broadcast(message),
+    hasClients: () => registry.totalConnections > 0,
     logError,
     // Session registrations AND removals change the hub census (#650);
     // collect() only broadcasts on new ports, so the tracker hooks the raw
