@@ -93,6 +93,7 @@ export const PROTOCOL_CAPABILITIES: Readonly<Record<string, string>> = {
    * the session row's `composer` say.
    */
   unified_composer: 'take a message through the shared message box',
+  composer_clear: 'clear unsent text at the computer',
   /**
    * `user_input_result`: a Claude session with the hook bridge (#1818) reports, per chat message,
    * that Claude Code submitted the prompt the message typed (its `UserPromptSubmit` hook carried

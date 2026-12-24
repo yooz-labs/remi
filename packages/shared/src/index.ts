@@ -431,6 +431,7 @@ export {
   isImageStagingCandidate,
   isImageInsertionCandidate,
   isComposerCandidate,
+  isComposerClearCandidate,
   isStructuredChatCandidate,
   extractImageStagingRefusalCorrelation,
   extractImageInsertionRefusalCorrelation,

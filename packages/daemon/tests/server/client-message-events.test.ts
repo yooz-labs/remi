@@ -51,6 +51,7 @@ const GOLDEN_KEYS = [
   'onBrowserLinkReceiver',
   'onStructuredChat',
   'onComposerSubmit',
+  'onComposerClear',
   'onConfigRequest', // #1805
   'onImageInsert',
   // Explicit R6 signed-proof event, added to the original 13 (#1201).
@@ -128,9 +129,9 @@ test('the file download semantic event crosses the actual generic pick/bind forw
 });
 
 describe('CLIENT_MESSAGE_EVENT_KEYS', () => {
-  test('has exactly 33 entries with no duplicates', () => {
-    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(33);
-    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(33);
+  test('has exactly 34 entries with no duplicates', () => {
+    expect(CLIENT_MESSAGE_EVENT_KEYS.length).toBe(34);
+    expect(new Set(CLIENT_MESSAGE_EVENT_KEYS).size).toBe(34);
   });
 
   test('is exactly the golden key set, no more, no fewer', () => {

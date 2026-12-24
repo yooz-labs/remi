@@ -22,7 +22,13 @@ import type { ConfigReadRequestMessage } from '@remi/shared';
 import type { ConfigWriteRequestMessage } from '@remi/shared';
 import type { FileDownloadIngressResult } from '@remi/shared';
 import type { ChatSubmitRequest } from '@remi/shared';
-import type { ComposerSubmitRequest, ComposerSubmitResult } from '@remi/shared';
+import {
+  COMPOSER_CLEAR_CAPABILITY,
+  type ComposerClearRequest,
+  type ComposerClearResult,
+  type ComposerSubmitRequest,
+  type ComposerSubmitResult,
+} from '@remi/shared';
 import type { ImageInsertionIngressResult } from '@remi/shared';
 import type { ImageStagingIngressResult } from '@remi/shared';
 import type { ImageStagingMessage } from '@remi/shared';
@@ -37,7 +43,7 @@ import type { RemiConfig } from '../config/config.ts';
 import { CONFIG_PATH } from '../config/index.ts';
 import { newRevisionKey } from '../config/settings-writer.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
-import { composerResult } from '../harness/submission-sequence.ts';
+import { composerClearResult, composerResult } from '../harness/submission-sequence.ts';
 import type { RegisteredHarnessSession } from '../harness/types.ts';
 import type { Harness } from '../harness/types.ts';
 import type { HookServer } from '../hooks/hook-server.ts';
@@ -374,6 +380,7 @@ export function createSessionEndpoints(deps: CreateSessionEndpointsDeps) {
     (harnessId === 'codex' || (harnessId === 'claude' && deps.hooks.hookServer !== null))
       ? [SESSION_COMPACTION_CAPABILITY]
       : []),
+    ...(!serveMode && services.composerService?.canClearFor(id) ? [COMPOSER_CLEAR_CAPABILITY] : []),
     ...(services.notificationHostService?.isAvailable(id) ? ['notifications'] : []),
     ...(configEventHandlers?.capabilitiesFor(id) ?? []),
   ];
@@ -954,6 +961,14 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
       if (deps.endpoints.composerService)
         await deps.endpoints.composerService.handle(connectionId, request, deliver);
       else deliver(composerResult(request, { outcome: 'refused', code: 'unavailable' }));
+    },
+    onComposerClear: async (connectionId: UUID, request: ComposerClearRequest) => {
+      const deliver = (result: ComposerClearResult) => {
+        sendToConnection(connectionId, result);
+      };
+      if (deps.endpoints.composerService)
+        await deps.endpoints.composerService.handleClear(connectionId, request, deliver);
+      else deliver(composerClearResult(request, { outcome: 'refused', code: 'unavailable' }));
     },
     ...(() => {
       const base = createImageInsertionHandlers({

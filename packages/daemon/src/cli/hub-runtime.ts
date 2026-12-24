@@ -1090,6 +1090,10 @@ export async function registerNetworkAdapters(deps: RegisterNetworkAdaptersDeps)
       images: () => deps.endpoints.imageStagingService,
       mayUpload: deps.mayUploadImages,
       humanChat,
+      humanClear: (effect) =>
+        deps.delegation.delegatedSession?.inbox?.pending
+          ? Promise.resolve({ outcome: 'refused', code: 'busy' })
+          : effect(),
     });
   }
 

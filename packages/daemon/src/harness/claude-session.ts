@@ -371,6 +371,7 @@ export async function createClaudeSession(
         messageApi.handleMessage(message);
       },
       onQuestion: (question) => {
+        input?.notePromptObserved();
         // #625 single gate: when a hook server is active the permission gate is
         // the primary authority for permission questions and drives their
         // pushes itself (held binary and multi-choice prompts at once via

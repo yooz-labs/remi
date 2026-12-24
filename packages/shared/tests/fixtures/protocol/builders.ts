@@ -18,7 +18,7 @@
 
 import { readFileSync } from 'node:fs';
 import { decodeBrowserLinkFrame } from '../../../src/browser-links.ts';
-import { decodeComposerFrame } from '../../../src/composer.ts';
+import { decodeComposerClearFrame, decodeComposerFrame } from '../../../src/composer.ts';
 import { decodeFileDownloadFrame } from '../../../src/file-download.ts';
 import { identityFromClaudeId } from '../../../src/harness.ts';
 import { decodeImageInsertionFrame } from '../../../src/image-insertion.ts';
@@ -520,6 +520,8 @@ const builders: { [K in keyof ProtocolMessageMap]: () => ProtocolMessageMap[K] }
   chat_submit_result: () => chatVector('chat_submit_result'),
   composer_submit_request: () => composerVector('composer_submit_request'),
   composer_submit_result: () => composerVector('composer_submit_result'),
+  composer_clear_request: () => composerClearVector('composer_clear_request'),
+  composer_clear_result: () => composerClearVector('composer_clear_result'),
   image_insert_request: () => insertionVector('image_insert_request'),
   image_insert_result: () => insertionVector('image_insert_result'),
   image_upload_begin: () => imageVector('image_upload_begin'),
@@ -913,6 +915,18 @@ function composerVector<K extends 'composer_submit_request' | 'composer_submit_r
   return message as ProtocolMessageMap[K];
 }
 
+function composerClearVector<K extends 'composer_clear_request' | 'composer_clear_result'>(
+  type: K,
+): ProtocolMessageMap[K] {
+  const vectors = JSON.parse(
+    readFileSync(new URL('../composer-clear/vectors.json', import.meta.url), 'utf8'),
+  ) as { positive: { raw: string; expected: { type: string } }[] };
+  const vector = vectors.positive.find((entry) => entry.expected.type === type);
+  const message = vector && decodeComposerClearFrame(vector.raw);
+  if (!message || message.type !== type) throw new Error('Missing composer clear fixture');
+  return message as ProtocolMessageMap[K];
+}
+
 /**
  * A second golden for a message type whose wire shape grew: the shape an older peer still sends
  * (#1179 review, G16). `FIXTURE_BUILDERS` holds one current shape per registry type; a variant is
@@ -1180,6 +1194,19 @@ const variants: Record<
         acceptsTypedChat: false,
         chatMode: 'read_only',
         capabilities: ['workspaces', 'unified_composer'],
+        composer: { input: true, attachments: false },
+      }),
+  },
+  hello_ack_composer_clear: {
+    type: 'hello_ack',
+    build: () =>
+      createHelloAck('1.0.0', SESSION_ID, {
+        binding: {
+          identity: { harness: 'claude', harnessSessionId: null },
+          transcriptPath: null,
+        },
+        chatMode: 'pty_guarded',
+        capabilities: ['workspaces', 'unified_composer', 'composer_clear'],
         composer: { input: true, attachments: false },
       }),
   },

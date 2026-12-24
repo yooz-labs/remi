@@ -130,11 +130,26 @@ It still goes out together with a person's own draft or an inserted image, as be
 A typed card answer, `/compact` and a parent agent's message ask for the whole state of the box: they are refused while it may hold any unsent text, also a person's. The parent agent gets `prompt_up`. An owner's hand-back does not empty the box, so it does not change that.
 `acceptsTypedChat` and `chatMode` keep their values, so an older client still sees agy as read-only.
 
+### Amendment for #2008. Clear a draft at the computer
+
+`composer_clear_request` names the session, request id, connection sequence and exact conversation binding.
+`composer_clear_result` echoes the request id and sequence with `cleared`, `refused` or `uncertain`.
+Clear has its own sequence per connection and session, uses the same authority as Send, and never waits for a turn.
+The web client offers it after `tui_busy` when the session ack lists `composer_clear`.
+Over Relay the hub ack must list it too.
+
+The daemon writes one Ctrl-C at the serialized input boundary only when Claude reports that its main turn is at rest, the prompt signal is clear, and it has reason to believe one press will clear a draft.
+It refuses when a Ctrl-C has reached the terminal in the previous five seconds.
+Any intervening prompt, agent report or terminal key within 300 ms leaves the draft uncertain.
+A clear can discard the terminal draft and let Stop type `/exit` again.
+The web draft stays available for the next deliberate Send.
+Antigravity has no clear driver, and Codex sends directly to its thread.
+
 ## Consequences
 
 - **What a pasted message cannot guarantee (Claude and agy).** The check and the Enter are one step in Remi, but not in the terminal program. A dialog that opens after the last byte that Remi read can take the Enter. `pty_submitted` says only that the text and its Enter were written.
 - **Text without its Enter, and Stop.** Stop types `/exit` and an Enter only into a box that holds nothing that Remi left there and no draft, checked at the write itself. Otherwise it closes the session without typing. Only the program's own report shows that the text is gone, and only together with an Enter that this terminal wrote or saw after the text while no prompt was up. Without it, every Stop of that session is such a close. This stays so after a person edited the text and sent it, and after an Enter that arrived although writing it failed. That is accepted: the session was to end, and a close types nothing. After an Enter that was written, Stop types `/exit`, also when nothing reported the message yet.
-- **Text without its Enter, and everything else.** For every other sender the box is free again when the program reports the message, or when a person clears the box with Ctrl-C. Without anyone at the terminal, the way out is to stop the session and resume it. A way for the phone to clear the box after a clear question is tracked.
+- **Text without its Enter, and everything else.** For every other sender the box is free again when the program reports the message, when a person clears the box with Ctrl-C, or after a confirmed remote clear.
 - **What Ctrl-C proves.** [Claude Code's documentation](https://code.claude.com/docs/en/interactive-mode) says of it: "Interrupts a running operation. If nothing is running, the first press clears the prompt input and a second press exits Claude Code." So one press is enough only when Claude is known to rest and no Enter waits for its report. Otherwise Remi counts one more press, in a row, for a running turn, for each such Enter, and for a history search or transcript that may be open over the box. In a box that is already empty the second press can exit Claude, so a person waits between two presses until Claude no longer says that the next one exits. That is the price of never sending text that is still there. An Enter that is never reported, such as that of `/model`, costs such a press. For agy the same is assumed and was not checked in its own documentation.
 - **What Ctrl-U proves.** The same page says "Delete from cursor to line start". So it empties the box only for a draft that was plainly typed, on one line shorter than the terminal by a margin, with no cursor key since. It never clears text that Remi left.
 - **Keys while a prompt counts as up.** One function says so for a program (`promptUpFor`), and the message box, the reading of a person's keys, chat, `/compact`, a parent agent's message and Stop all use it. It includes the program's own report that it is blocked, and for agy a hidden cursor. A key of that time never empties the box: Ctrl-C, Ctrl-U or a cursor key makes its text unknown. The signal can outlast its prompt, because a No in the terminal is reported by nothing until the next message. An Enter of that time counts when the program then reports exactly what the person typed. Where that cannot be compared (a paste, a recalled message, an edit with the cursor keys, a command that is never reported) the draft stays and the apps get `tui_busy`. A number key is no draft if it was the first and the last key at Claude's prompt and the call of exactly that prompt then ran or failed. When only the turn ended, it stays one.

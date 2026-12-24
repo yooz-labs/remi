@@ -40,6 +40,7 @@
 import type {
   AnswerExtras,
   ChatSubmitRequest,
+  ComposerClearRequest,
   ComposerSubmitRequest,
   ConfigReadRequestMessage,
   ConfigWriteRequestMessage,
@@ -105,6 +106,7 @@ export interface ClientMessageEventArgs {
   onStructuredChat: [request: ChatSubmitRequest];
   /** Strictly decoded (ADR 0053); admission and authority stay on the host. */
   onComposerSubmit: [request: ComposerSubmitRequest];
+  onComposerClear: [request: ComposerClearRequest];
   /** Strictly decoded hub settings request (#1805); route and grant checks stay on the host. */
   onConfigRequest: [request: ConfigReadRequestMessage | ConfigWriteRequestMessage];
   onImageInsert: [ingress: Exclude<ImageInsertionIngressResult, { kind: 'uncorrelatable' }>];
@@ -210,6 +212,7 @@ export const CLIENT_MESSAGE_EVENT_KEYS = [
   'onBrowserLinkReceiver',
   'onStructuredChat',
   'onComposerSubmit',
+  'onComposerClear',
   'onConfigRequest',
   'onImageInsert',
   'onImageUpload',
@@ -291,6 +294,7 @@ export type ClientMessageEvents = {
             | 'onImageInsert'
             | 'onStructuredChat'
             | 'onComposerSubmit'
+            | 'onComposerClear'
             | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'
@@ -322,6 +326,7 @@ export type ClientMessageEventsWithConnectionId = {
             | 'onImageInsert'
             | 'onStructuredChat'
             | 'onComposerSubmit'
+            | 'onComposerClear'
             | 'onConfigRequest'
             | 'onSubagentControl'
             | 'onBrowserLinkReceiver'

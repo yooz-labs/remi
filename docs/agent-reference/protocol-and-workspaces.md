@@ -29,6 +29,17 @@ The view carries normalized snapshots and has no terminal input or resize.
 - `unified_composer` means that the daemon speaks the contract. It is listed also by a hub and for a session that takes no message.
 - `composer: {input, attachments}` says what a session takes, on each session row and each session-bearing `hello_ack`. On the ack it is also about that connection.
 - A client chooses the path with `composerPath(route, hub, session)`. On the relay both the hub's own ack and the session's must list the capability, because an older hub ends the channel at a message type that it does not know.
+
+#### Clear the terminal draft (#2008)
+
+`composer_clear_request` carries the standard message id and timestamp, `sessionId`, a clear-specific `seq` starting at one, and the exact `binding`.
+`composer_clear_result` echoes the session, sequence and `requestId`.
+Its outcome is `cleared`, `refused` with a code, or `uncertain`.
+The refusal codes are `busy`, `prompt_up`, `too_soon`, `not_needed`, `unsupported`, and `unavailable`.
+The shared vectors are in `packages/shared/tests/fixtures/composer-clear/vectors.json`.
+Use this pair only when the attached session ack lists `composer_clear` and, on Relay, the hub ack lists it.
+An uncertain result can mean that Ctrl-C reached the terminal.
+The next clear or Send is a new action by the person.
 - `queued` is provisional: one later result with the same request id and sequence settles it. No shipped session queues.
 - A code that is not in the lists needs a new capability.
 

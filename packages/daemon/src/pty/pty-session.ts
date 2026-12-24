@@ -6,7 +6,7 @@
  */
 
 import { generateId, now } from '@remi/shared';
-import type { AgentStatus, Timestamp, UUID } from '@remi/shared';
+import type { AgentStatus, ComposerClearOutcome, Timestamp, UUID } from '@remi/shared';
 import { AGENT_STATE_QUERY_REPLY, AgentStateObserver } from './agent-state-observer.ts';
 import type { AgentStateReport } from './agent-state-observer.ts';
 import { withoutRemiSecrets } from './child-env.ts';
@@ -360,6 +360,9 @@ export class PTYSession {
    * queue is what makes removing the lock safe this time.
    */
   private writeChain: Promise<void> = Promise.resolve();
+  private writesPending = 0;
+  private clearPending = false;
+  private writes = 0;
 
   /**
    * Queue `fn` to run only after every previously-queued write has settled
@@ -368,7 +371,10 @@ export class PTYSession {
    * the chain for writes queued after it.
    */
   private enqueueWrite<T>(fn: () => Promise<T> | T): Promise<T> {
-    const run = this.writeChain.then(fn);
+    this.writesPending += 1;
+    const run = this.writeChain.then(fn).finally(() => {
+      this.writesPending -= 1;
+    });
     this.writeChain = run.then(
       () => undefined,
       () => undefined,
@@ -443,9 +449,58 @@ export class PTYSession {
    * exact bytes, then writes them. Callers must have already checked `running`
    * and must only call this from inside `enqueueWrite` (#795).
    */
-  private termWrite(data: string | Uint8Array): void {
+  private termWrite(data: string | Uint8Array): number {
+    this.writes += 1;
+    if (typeof data === 'string' ? data.includes('\x03') : data.includes(3))
+      this.input.noteClearAttempt();
     ptyCapture.in(data);
-    this.process?.terminal?.write(data);
+    return this.process?.terminal?.write(data) ?? 0;
+  }
+
+  /** The only remote clear byte. Authority and the box are checked at the serialized write. */
+  async clearBox(
+    commit: (effect: () => void) => boolean,
+    observed: () => object,
+    available: () => boolean,
+    atRest: () => boolean,
+  ): Promise<ComposerClearOutcome> {
+    if (this.writesPending !== 0 || this.clearPending) return { outcome: 'refused', code: 'busy' };
+    this.clearPending = true;
+    let receipt: (() => boolean) | undefined;
+    let outcome: ComposerClearOutcome = { outcome: 'refused', code: 'unavailable' };
+    try {
+      await this.enqueueWrite(() => {
+        commit(() => {
+          if (this.state !== 'running' || !this.process?.terminal || !available()) return;
+          const code = this.input.clearRefusal(atRest());
+          if (code !== null) {
+            outcome = { outcome: 'refused', code };
+            return;
+          }
+          const report = observed();
+          const agent = this.agentState.generation;
+          const writes = this.writes + 1;
+          // Until the observation window ends, no safe writer can use this box.
+          this.input.markDraft();
+          outcome = { outcome: 'uncertain' };
+          if (this.termWrite('\x03') !== 1) return;
+          receipt = () =>
+            this.writes === writes &&
+            this.agentState.generation === agent &&
+            observed() === report &&
+            available() &&
+            atRest() &&
+            !this.input.isPromptUp();
+        });
+      });
+      if (!receipt) return outcome;
+      await Bun.sleep(300);
+      return this.input.finishClear(receipt()) ? { outcome: 'cleared' } : outcome;
+    } catch {
+      return outcome;
+    } finally {
+      this.clearPending = false;
+    }
   }
 
   /**

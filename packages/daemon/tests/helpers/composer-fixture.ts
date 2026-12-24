@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
+  COMPOSER_CLEAR_CAPABILITY,
   type ComposerSubmitResult,
   type HarnessId,
   type ProtocolMessage,
@@ -102,6 +103,7 @@ export interface ComposerFixtureOptions {
   readonly tapWorker?: boolean;
   /** Test seam: let another harness's composer queue as well. */
   readonly queues?: (harness: ComposerHarness) => boolean;
+  readonly beforeClear?: () => Promise<void>;
 }
 
 export type ComposerChild = Awaited<ReturnType<typeof startChild>>;
@@ -214,6 +216,12 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
     images: () => images,
     mayUpload,
     composerFor: () => composer,
+    ...(options.beforeClear && {
+      humanClear: async (effect) => {
+        await options.beforeClear?.();
+        return effect();
+      },
+    }),
   });
   const structured =
     authEnabled && session.structuredChat ? new StructuredChatService(shared) : undefined;
@@ -224,6 +232,7 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
       {
         capabilitiesForConnection: () => [
           ...DAEMON_CAPABILITIES,
+          ...(service.canClearFor(id) ? [COMPOSER_CLEAR_CAPABILITY] : []),
           ...(harness === 'claude' && images?.isAvailable(id)
             ? ['image_staging', 'image_insertion']
             : []),
@@ -379,6 +388,9 @@ async function startChild(machine: Machine, harness: ComposerHarness) {
           results.push(result);
           send(id, result);
         });
+      },
+      async onComposerClear(id, request) {
+        await service.handleClear(id, request, (result) => void send(id, result));
       },
       async onImageUpload(id, ingress) {
         requests.uploads += 1;
@@ -554,7 +566,11 @@ export async function startComposerFixture(options: ComposerFixtureOptions) {
           createConnectionHello(
             {
               harnesses: () => [],
-              capabilities: options.hub?.capabilities ?? DAEMON_CAPABILITIES,
+              capabilities:
+                options.hub?.capabilities ??
+                (mode === 'relay'
+                  ? [...DAEMON_CAPABILITIES, COMPOSER_CLEAR_CAPABILITY]
+                  : DAEMON_CAPABILITIES),
               remiVersion: 'fixture',
             },
             id,

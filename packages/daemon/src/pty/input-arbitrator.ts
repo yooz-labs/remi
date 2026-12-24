@@ -35,6 +35,7 @@
 export type TerminalInputOrigin = 'local' | 'attach';
 export type DraftState = 'clean' | 'draft';
 export type BareEscapeListener = (origin: TerminalInputOrigin) => void;
+export const CLEAR_COOLDOWN_MS = 5_000;
 
 /**
  * Who asks to write a text and an Enter.
@@ -53,6 +54,7 @@ export interface ProgramSignals {
   readonly atRest?: (() => boolean) | undefined;
   /** The width of the terminal. */
   readonly columns?: (() => number) | undefined;
+  readonly now?: (() => number) | undefined;
 }
 
 const ESC = '\x1b';
@@ -200,6 +202,8 @@ export class WrapperInputArbitrator {
   /** A message may be coming back into the box; the driver is finding out. */
   private mayComeBack = false;
   private humanBytes = 0;
+  private lastCtrlC = Number.NEGATIVE_INFINITY;
+  lastEnterAt = Number.NEGATIVE_INFINITY;
   private readonly parsers: Record<TerminalInputOrigin, InputParser> = {
     local: newParser(),
     attach: newParser(),
@@ -210,6 +214,45 @@ export class WrapperInputArbitrator {
   clears = 0;
 
   constructor(private readonly program: ProgramSignals = {}) {}
+
+  /** The phone can clear only when one press can reach and empty the box. */
+  clearRefusal(atRest: boolean): 'prompt_up' | 'too_soon' | 'not_needed' | 'busy' | null {
+    if (this.isPromptUp()) return 'prompt_up';
+    if (this.now() - this.lastCtrlC < CLEAR_COOLDOWN_MS) return 'too_soon';
+    if (this.mayWrite('message')) return 'not_needed';
+    if (
+      !atRest ||
+      this.elsewhere ||
+      this.mayComeBack ||
+      this.pendingEnters.length > 0 ||
+      this.uncounted > 0 ||
+      Object.values(this.parsers).some((parser) => parser.state !== 'ground')
+    )
+      return 'busy';
+    return null;
+  }
+
+  /** Record an attempted Ctrl-C before it can reach the PTY, even if the write fails. */
+  noteClearAttempt(): void {
+    this.lastCtrlC = this.now();
+  }
+
+  /** With no intervening signal, the phone's key ended every draft, including Remi's. */
+  finishClear(unchanged: boolean): boolean {
+    if (!unchanged) {
+      this.markDraft();
+      return false;
+    }
+    this.current = emptyBox();
+    this.unsent = [];
+    this.lastWasInterrupt = false;
+    this.clears += 1;
+    return true;
+  }
+
+  private now(): number {
+    return this.program.now?.() ?? performance.now();
+  }
 
   /** The one question before the first byte of a text and its Enter, inside the queued write. */
   mayWrite(writer: BoxWriter): boolean {
@@ -295,6 +338,7 @@ export class WrapperInputArbitrator {
    * next one. Not for an Enter that answers a dialog: no submit signal would ever confirm it.
    */
   noteEnter(message = ''): void {
+    this.lastEnterAt = this.now();
     this.lastWasInterrupt = false;
     const { draft, text, choice } = this.current;
     // An Enter that went to a prompt sent nothing of what was in the box.
@@ -310,7 +354,7 @@ export class WrapperInputArbitrator {
     this.current = emptyBox();
   }
 
-  private isPromptUp(): boolean {
+  isPromptUp(): boolean {
     let up = true;
     try {
       up = this.program.promptUp?.() ?? true;
@@ -673,6 +717,7 @@ export class WrapperInputArbitrator {
    * can be such things.
    */
   private interrupt(): void {
+    this.noteClearAttempt();
     this.lastWasInterrupt = !this.toPrompt;
     const sent = this.pendingEnters.length + this.uncounted;
     if (!this.toPrompt) {
@@ -769,6 +814,7 @@ export class WrapperInputArbitrator {
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
+    this.lastEnterAt = this.now();
     if (!this.current.draft) {
       // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
       if (this.mayComeBack) this.uncounted += 1;

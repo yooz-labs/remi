@@ -37,12 +37,15 @@ export interface ClaudeInput {
   noteSessionStart(source: string | undefined): void;
   /** The transcript shows a person's message that Claude took into the running turn. */
   noteQueuedMessage(): void;
+  notePromptObserved(): void;
   dispose(): void;
 }
 
 export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
   let started = false;
   let message: MessageMark | null = null;
+  let observation = {};
+  let lastTurnStartedAt = Number.NEGATIVE_INFINITY;
 
   const driver = new ManagedPtyWrapperDriver({
     pty: deps.pty,
@@ -59,15 +62,23 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
     imageReference: (path) => ` @"${path}" `,
     // Claude puts a message back into its box when Escape comes before any of the answer (E7).
     putBack: async () => !(await answerBegan(message)),
+    clearSignals: {
+      // The driver's idle state alone includes startup and Stop hooks that can continue.
+      atRest: () =>
+        deps.pty.agentState.restingAfter(Math.max(lastTurnStartedAt, deps.pty.input.lastEnterAt)),
+      observed: () => observation,
+    },
   });
 
   return {
     driver,
     noteHook: (input) => {
+      observation = {};
       started = true;
       if (typeof input.agent_id === 'string' && input.agent_id !== '') return;
       switch (input.hook_event_name) {
         case 'UserPromptSubmit':
+          lastTurnStartedAt = performance.now();
           message = markMessage(input.transcript_path);
           driver.turnStarted(typeof input.prompt === 'string' ? input.prompt : undefined);
           return;
@@ -83,6 +94,7 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
       }
     },
     noteSessionStart: (source) => {
+      observation = {};
       const running = started;
       started = true;
       if (source === 'compact') driver.commandEnded();
@@ -90,7 +102,13 @@ export function createClaudeInput(deps: ClaudeInputDeps): ClaudeInput {
         driver.conversationReplaced();
       }
     },
-    noteQueuedMessage: () => driver.messageJoined(),
+    noteQueuedMessage: () => {
+      observation = {};
+      driver.messageJoined();
+    },
+    notePromptObserved: () => {
+      observation = {};
+    },
     dispose: () => driver.dispose(),
   };
 }

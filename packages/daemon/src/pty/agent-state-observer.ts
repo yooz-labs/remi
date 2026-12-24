@@ -61,6 +61,7 @@ type ParserState = 'ground' | 'escape' | 'command' | 'key' | 'value' | 'skip';
 
 export class AgentStateObserver {
   private last: AgentStateReport | null = null;
+  private main: { readonly report: AgentStateReport; readonly at: number } | null = null;
   private reports = 0;
   private consumed = 0;
 
@@ -72,6 +73,7 @@ export class AgentStateObserver {
   private key = '';
   private stateValue: string | null = null;
   private kindValue: string | null = null;
+  private identified = false;
   private fields = 0;
 
   constructor(
@@ -100,6 +102,16 @@ export class AgentStateObserver {
   /** Increases with every report, also when it repeats the same state. */
   get generation(): number {
     return this.reports;
+  }
+
+  /** Claude's unqualified report is for the main agent. An id qualifies a subagent report. */
+  restingAfter(at: number): boolean {
+    const main = this.main;
+    return (
+      main !== null &&
+      main.at > at &&
+      (main.report.state === 'idle' || main.report.state === 'done')
+    );
   }
 
   observe(bytes: Uint8Array): void {
@@ -160,6 +172,7 @@ export class AgentStateObserver {
     this.key = '';
     this.stateValue = null;
     this.kindValue = null;
+    this.identified = false;
     this.fields = 0;
   }
 
@@ -191,6 +204,7 @@ export class AgentStateObserver {
     }
     if (this.parser === 'key' && byte === 0x3d /* = */) {
       this.key = this.token;
+      if (this.key === 'id') this.identified = true;
       this.token = '';
       this.parser = 'value';
       return;
@@ -230,6 +244,7 @@ export class AgentStateObserver {
           : (KINDS.find((kind) => kind === this.kindValue) ?? 'unknown'),
     });
     this.last = report;
+    if (!this.identified) this.main = { report, at: performance.now() };
     this.reports += 1;
     this.events.onReport?.(report, this.consumed);
   }

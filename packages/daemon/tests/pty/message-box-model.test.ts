@@ -16,7 +16,8 @@
  *
  * Run by hand: `MODEL_SEEDS=1:500000 bun test packages/daemon/tests/pty/message-box-model.test.ts`.
  *
- * Not in the model: OSC 7501 reports, a terminal reply split over two writes, and vim mode.
+ * The clear step takes the OSC 7501 rest observation synchronously. The model does not parse OSC
+ * frames or cover a terminal reply split over two writes or vim mode.
  */
 import { describe, expect, test } from 'bun:test';
 import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
@@ -52,6 +53,8 @@ class Program {
   private history: string[] = [];
   private deleted: Cell[] = [];
   private lastKey = '';
+  private ctrlCAt = Number.NEGATIVE_INFINITY;
+  now = 0;
   private prompts = 0;
 
   get text(): string {
@@ -60,6 +63,8 @@ class Program {
 
   key(key: string, who: Who = 'person'): void {
     const before = this.lastKey;
+    const priorCtrlC = this.ctrlCAt;
+    if (key === 'ctrl-c') this.ctrlCAt = this.now;
     this.lastKey = key;
     if (this.transcript) {
       if (key === 'ctrl-c' || key === 'escape' || key === 'ctrl-o') this.transcript = false;
@@ -79,7 +84,8 @@ class Program {
         return;
       case 'ctrl-c':
         if (this.running) this.interrupt();
-        else if (before === 'ctrl-c' && this.box.length === 0) this.exited = true;
+        else if (before === 'ctrl-c' && this.now - priorCtrlC < 5_000 && this.box.length === 0)
+          this.exited = true;
         else {
           if (this.box.length > 0) this.history.push(this.text);
           this.put([]);
@@ -287,6 +293,10 @@ const STEPS: Readonly<Record<string, number>> = {
   'signal-unknown': 1,
   'signal-known': 2,
   'phone-answers': 2,
+  'phone-clears': 8,
+  'phone-clears-key': 2,
+  'phone-clears-report': 2,
+  'phone-clears-prompt': 2,
   /** The oldest hook arrives, or all of them. */
   hook: 9,
   hooks: 6,
@@ -310,7 +320,7 @@ const STEPS: Readonly<Record<string, number>> = {
 };
 
 interface Breach {
-  readonly rule: 'a' | 'b' | 'c';
+  readonly rule: 'a' | 'b' | 'c' | 'clear';
   readonly what: string;
 }
 
@@ -337,6 +347,7 @@ class Remi {
       },
       atRest: () => this.turn === 'idle',
       columns: () => COLUMNS,
+      now: () => this.program.now,
     });
     this.input.onBareEscape(() => this.stopped());
     this.input.onInterrupt(() => this.stopped());
@@ -396,6 +407,7 @@ class Remi {
   }
   step(name: string): void {
     const { program, input } = this;
+    program.now += 400;
     if (name in BYTES || /^[abc/123]+$/.test(name)) {
       this.meets();
       if (name in BYTES || name.length === 1) program.key(name);
@@ -442,6 +454,12 @@ class Remi {
         program.choose(true);
         return;
       }
+      case 'phone-clears':
+      case 'phone-clears-key':
+      case 'phone-clears-report':
+      case 'phone-clears-prompt':
+        this.clear(name);
+        return;
       case 'hook':
         this.settle();
         this.hook();
@@ -474,6 +492,32 @@ class Remi {
         return;
       default:
         if (this.may('message')) this.send('s', name);
+    }
+  }
+
+  private clear(step: string): void {
+    const { input, program } = this;
+    // The separate OSC report says whether a turn runs. Stop hooks can arrive late.
+    if (input.clearRefusal(this.turn === 'idle' && !program.running) !== null) return;
+    const unseen = this.unseen;
+    this.meets();
+    if (this.promptUp && program.prompt)
+      this.breaches.push({ rule: 'clear', what: 'Ctrl-C into an announced prompt' });
+    if (unseen) this.breaches.push({ rule: 'c', what: 'Ctrl-C into an unannounced prompt' });
+    input.noteClearAttempt();
+    program.key('ctrl-c', 'remi');
+    if (program.exited) this.breaches.push({ rule: 'clear', what: 'the phone exited the program' });
+    if (step === 'phone-clears-key') {
+      program.key('a');
+      input.observeWrite('a', 'local');
+    }
+    if (step === 'phone-clears-report') this.hook();
+    if (step === 'phone-clears-prompt') program.open(true);
+    if (input.finishClear(step === 'phone-clears')) {
+      if (step !== 'phone-clears')
+        this.breaches.push({ rule: 'clear', what: 'cleared after a competing event' });
+      if (program.box.length > 0 && !unseen)
+        this.breaches.push({ rule: 'clear', what: 'cleared with text still in the box' });
     }
   }
 
@@ -611,6 +655,8 @@ function run(steps: readonly string[]): Outcome {
   for (const [at, step] of steps.entries()) {
     if (step in BYTES || step in PASTES || /^[abc/123]+$/.test(step)) last = step;
     remi.step(step);
+    const clearBreach = remi.breaches.slice(seen).find(({ rule }) => rule === 'clear');
+    if (clearBreach) return done({ breach: { ...clearBreach, at } });
     if (remi.program.exited) return done();
     remi.check();
     const breaches = remi.breaches.slice(seen);
