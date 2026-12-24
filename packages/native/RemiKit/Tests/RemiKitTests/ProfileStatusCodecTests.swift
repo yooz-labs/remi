@@ -89,6 +89,10 @@ struct ProfileStatusCodecTests {
         (["login": "future", "reason": "timeout"], .unknown(.timeout)),
         (["login": "not_own_login", "source": "future"], .unknown(nil)),
         (["login": "not_own_login"], .unknown(nil)),
+        (["login": "signed_in", "source": "future"], .unknown(nil)),
+        (["login": "signed_in", "source": 7], .unknown(nil)),
+        (["login": "signed_out", "source": "future", "reason": "error"], .unknown(.error)),
+        (["login": "signed_in", "source": "other"], .signedIn),
         (["login": "signed_in", "expects": "future"], .unknown(nil)),
         (["login": "signed_out", "expects": "gateway_key", "reason": "not_checked"], .unknown(.notChecked)),
         (["login": "signed_in", "expects": 7], .unknown(nil)),
@@ -102,6 +106,35 @@ struct ProfileStatusCodecTests {
         if fields["expects"] as? String == "gateway_key" { #expect(row.expects.known == nil) }
         // What was sent is kept, so a later version of the app can read it.
         if let name = fields["login"] as? String { #expect(row.login.name == name) }
+    }
+
+    /// The wire has no revision of a profile, so only check times of the same harnesses order two rows.
+    @Test func onlyNewerChecksOutliveALaterRow() throws {
+        func row(_ label: String, _ harnesses: [[String: Any]]) throws -> ProfileStatusEntry {
+            let entry: [String: Any] = ["id": "work", "label": label, "isDefault": false, "selectable": true, "harnesses": harnesses]
+            return try #require(try Self.status("profile_status_response", ["profiles": [entry]]).profiles.first)
+        }
+        func harness(_ name: String, _ minute: Int?, expects: String = "subscription") -> [String: Any] {
+            var row: [String: Any] = ["harness": name, "expects": expects, "login": "signed_in"]
+            if let minute { row["checkedAt"] = "2026-01-01T00:0\(minute):00.000Z" }
+            return row
+        }
+        let later = try row("Office", [harness("claude", 2), harness("codex", 2)])
+        let kept = later.keepingNewerCheck(of: try row("Work", [harness("claude", 3), harness("codex", 2)]))
+        #expect(kept.label == "Office")
+        #expect(kept.checkTimes == ["claude": "2026-01-01T00:03:00.000Z", "codex": "2026-01-01T00:02:00.000Z"])
+        for earlier in [
+            [harness("claude", 1), harness("codex", 1)], [harness("claude", 2), harness("codex", 2)],
+            [harness("claude", 3), harness("codex", 1)], [harness("claude", 3), harness("codex", nil)],
+            [harness("claude", 3)], [harness("claude", 3), harness("codex", 3, expects: "api_key")],
+            [harness("claude", 3), harness("other", 3)], [],
+        ] {
+            #expect(later.keepingNewerCheck(of: try row("Work", earlier)) == later, "\(earlier)")
+        }
+        // The later row was sent with no result: its profile changed during the check.
+        let changed = try row("Office", [])
+        #expect(changed.keepingNewerCheck(of: later) == changed)
+        #expect(later.keepingNewerCheck(of: nil) == later)
     }
 
     /// The names are the ones of `protocol.ts`, all of them.

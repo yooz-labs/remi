@@ -53,8 +53,18 @@ struct ProfileStatusStoreTests {
     @discardableResult
     private func admit(_ bench: Bench, _ endpoint: MachineEndpoint = studio, key: Data? = key,
                        capabilities: [String] = ["session_profiles", "profile_status"]) throws -> UUID {
+        let generation = try hello(bench, endpoint, key: key, capabilities: capabilities)
+        #expect(bench.store.machineIndex(containing: endpoint).map { bench.store.machines[$0].status } == .connected)
+        return generation
+    }
+
+    @discardableResult
+    private func hello(_ bench: Bench, _ endpoint: MachineEndpoint = studio, key: Data? = key,
+                       capabilities: [String] = ["session_profiles", "profile_status"],
+                       harnesses: [String] = ["claude"]) throws -> UUID {
         let generation = try #require(bench.store.connectionGenerations[endpoint])
-        var changes: [String: Any?] = ["profile": nil, "sessionId": nil, "capabilities": capabilities, "machine": nil]
+        var changes: [String: Any?] = ["profile": nil, "sessionId": nil, "capabilities": capabilities, "machine": nil,
+                                       "harnesses": harnesses]
         if let key {
             changes["machine"] = ["id": try MachineIdentityVerifier.machineID(forPublicKey: key), "name": "Studio",
                                   "platform": "darwin", "remiVersion": "0.9.8", "harnesses": ["claude"], "capabilities": []]
@@ -62,7 +72,6 @@ struct ProfileStatusStoreTests {
         }
         let hello = try JSONDecoder().decode(HelloAckMessage.self, from: FixtureConformanceTests.edited("hello_ack_profile", changes))
         bench.store.receive(.hello(hello, authorityPublicKey: key), from: endpoint, generation: generation)
-        #expect(bench.store.machineIndex(containing: endpoint).map { bench.store.machines[$0].status } == .connected)
         return generation
     }
 
@@ -167,8 +176,9 @@ struct ProfileStatusStoreTests {
     }
 
     @Test func aLateReplyOfAnOlderConnectionIsIgnored() throws {
-        let bench = bench()
+        let bench = bench([Self.studio, Self.other])
         defer { bench.store.stop() }
+        try admit(bench, Self.other, key: Data(repeating: 9, count: 32))
         let generation = try admit(bench)
         try answer(bench, try bench.list(), [row("work", "signed_out")])
         guard case .sent(let lost) = bench.check() else { Issue.record("Not sent"); return }
@@ -183,17 +193,36 @@ struct ProfileStatusStoreTests {
         #expect(bench.store.isCheckingProfile(machineID: bench.machineID, profileID: "work"))
         #expect(signIns(bench) == ["work": .signedOut])
 
+        // Another machine that is connected as well names the same request.
+        let elsewhere = try #require(bench.store.connectionGenerations[Self.other])
+        try answer(bench, current.requestID, [row("work")], from: Self.other, generation: elsewhere)
+        #expect(bench.store.isCheckingProfile(machineID: bench.machineID, profileID: "work"))
+        #expect(bench.checks.count == 1)
+        #expect(signIns(bench) == ["work": .signedOut])
+        #expect(bench.store.lastKnownProfileStatus(machineID: Self.other.id) == nil)
+        // The right one settles it.
+        try answer(bench, current.requestID, [row("work", at: "2026-01-01T00:01:00.000Z")])
+        #expect(signIns(bench) == ["work": .signedIn])
+        guard case .answered = bench.checks.last, bench.checks.count == 2 else { Issue.record("No result"); return }
+    }
+
+    @Test func aReplacedConnectionAnswersTooLate() throws {
+        let bench = bench()
+        defer { bench.store.stop() }
+        let generation = try admit(bench)
+        try answer(bench, try bench.list(), [row("work", "signed_out")])
+        guard case .sent(let current) = bench.check() else { Issue.record("Not sent"); return }
         // A replaced connection answers for its own request too late.
         bench.store.ownedReplaceConnectionGeneration(Self.studio)
         try answer(bench, current.requestID, [row("work")], generation: generation)
         #expect(signIns(bench) == ["work": .signedOut])
-        #expect(bench.checks.count == 1)
+        #expect(bench.checks.isEmpty)
 
         // The stale request does not hold up the next press, and ends once.
         try admit(bench)
         guard case .sent = bench.check() else { Issue.record("Not sent"); return }
-        #expect(bench.checks == [.failed(.connectionLost), .failed(.connectionLost)])
-        #expect(bench.sent("profile_check_request").count == 3)
+        #expect(bench.checks == [.failed(.connectionLost)])
+        #expect(bench.sent("profile_check_request").count == 2)
     }
 
     @Test func aCheckAnsweredWhileAListIsMadeIsTheNewerOne() throws {
@@ -205,6 +234,17 @@ struct ProfileStatusStoreTests {
         guard case .sent(let check) = bench.check() else { Issue.record("Not sent"); return }
         try answer(bench, check.requestID, [row("work", at: "2026-01-01T00:01:00.000Z")])
         try answer(bench, list, [row("work", "signed_out"), row("lab")])
+        #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
+        // The machine looked at the profile again, after the check: the list's row is the newer one.
+        let slow = try bench.list()
+        guard case .sent(let before) = bench.check() else { Issue.record("Not sent"); return }
+        try answer(bench, before.requestID, [row("work", at: "2026-01-01T00:02:00.000Z")])
+        try answer(bench, slow, [row("work", "signed_out", at: "2026-01-01T00:03:00.000Z"), row("lab")])
+        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
+        // The same for a check whose answer comes after a newer list.
+        guard case .sent(let late) = bench.check() else { Issue.record("Not sent"); return }
+        try answer(bench, try bench.list(), [row("work", at: "2026-01-01T00:05:00.000Z"), row("lab")])
+        try answer(bench, late.requestID, [row("work", "signed_out", at: "2026-01-01T00:04:00.000Z")])
         #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
         // The next list counts again.
         try answer(bench, try bench.list(), [row("work", "signed_out")])
@@ -247,23 +287,161 @@ struct ProfileStatusStoreTests {
         try answer(bench, check.requestID, [row("lab")])
         #expect(bench.checks == [.failed(.unreadable)])
 
-        // No answer at all, then a late one.
+        // No answer in time.
         bench.store.profileStatusTimeout = .milliseconds(50)
         let count = bench.statuses.count
-        let slow = try bench.list()
+        try bench.list()
         let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         while bench.statuses.count == count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         #expect(bench.statuses.last == .failed(.timedOut))
-        try answer(bench, slow, [row("work")])
         #expect(bench.statuses.count == count + 1)
-        #expect(known(bench) == nil)
-        #expect(bench.store.profileStatus.pending.isEmpty)
 
         // Stopping the store ends what is under way.
         bench.store.profileStatusTimeout = .seconds(130)
         try bench.list()
         bench.store.stop()
         #expect(bench.statuses.last == .failed(.connectionLost))
+        #expect(bench.statuses.count == count + 2)
+        #expect(bench.store.profileStatus.pending.isEmpty)
+    }
+
+    /// The caller has its result, and the machine answers later on the same connection (a profile that
+    /// changes during a slow check is checked again).
+    @Test func aLateAnswerUpdatesTheRowsAndCallsNobody() async throws {
+        let bench = bench()
+        defer { bench.store.stop() }
+        let generation = try admit(bench)
+        try answer(bench, try bench.list(), [row("work", "signed_out"), row("lab", "signed_out")])
+        func expire(_ send: () throws -> String) async throws -> String {
+            bench.store.profileStatusTimeout = .milliseconds(30)
+            let count = bench.statuses.count + bench.checks.count
+            let id = try send()
+            bench.store.profileStatusTimeout = .seconds(130)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while bench.statuses.count + bench.checks.count == count, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return id
+        }
+        func check(_ profileID: String) throws -> String {
+            guard case .sent(let ticket) = bench.check(profileID) else { throw CocoaError(.featureUnsupported) }
+            return ticket.requestID
+        }
+
+        let list = try await expire { try bench.list() }
+        #expect(bench.statuses.last == .failed(.timedOut))
+        try answer(bench, list, [row("work"), row("lab", "signed_out")])
+        #expect(signIns(bench) == ["work": .signedIn, "lab": .signedOut])
+        #expect(bench.statuses.count == 2)
+
+        // A late check does not count as running, and of two late checks the newer one is remembered.
+        let first = try await expire { try check("work") }
+        #expect(!bench.store.isCheckingProfile(machineID: bench.machineID, profileID: "work"))
+        let second = try await expire { try check("lab") }
+        #expect(bench.checks == [.failed(.timedOut), .failed(.timedOut)])
+        #expect(Array(bench.store.profileStatus.pending.keys) == [second])
+        try answer(bench, first, [row("work", "signed_out", at: "2026-01-01T00:01:00.000Z")])
+        #expect(signIns(bench) == ["work": .signedIn, "lab": .signedOut])
+        try answer(bench, second, [row("lab", at: "2026-01-01T00:01:00.000Z")])
+        #expect(signIns(bench) == ["work": .signedIn, "lab": .signedIn])
+        #expect(bench.checks.count == 2)
+
+        // A late answer that is older than a row that came meanwhile does not undo it.
+        let old = try await expire { try bench.list() }
+        try answer(bench, try check("work"), [row("work", "signed_out", at: "2026-01-01T00:02:00.000Z")])
+        try answer(bench, old, [row("work"), row("lab")])
+        #expect(signIns(bench) == ["work": .signedOut, "lab": .signedIn])
+
+        // It goes with its connection.
+        let gone = try await expire { try bench.list() }
+        #expect(bench.store.profileStatus.pending.count == 1)
+        bench.store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+        #expect(bench.store.profileStatus.pending.isEmpty)
+        let count = bench.statuses.count
+        try admit(bench)
+        try answer(bench, gone, [])
+        #expect(known(bench)?.profiles.count == 2)
+        #expect(bench.statuses.count == count)
+    }
+
+    // MARK: Callers that change the store
+
+    enum Ending: CaseIterable, Sendable { case hello, lostConnection, rejected, stop, forget, answer, error, otherRoute }
+
+    /// A caller may remove the machine when it hears the result, whatever ended its request.
+    @Test(arguments: Ending.allCases, [1, 2]) func aCallerMayRemoveTheMachine(_ ending: Ending, _ machines: Int) throws {
+        let bench = bench(machines == 1 ? [Self.studio] : [Self.studio, Self.other])
+        defer { bench.store.stop() }
+        if machines == 2 { try admit(bench, Self.other, key: Data(repeating: 9, count: 32)) }
+        let generation = try admit(bench)
+        let store = bench.store
+        let other = store.machine(withIdentifier: Self.other.id)
+        var results = 0, depth = -1
+        let ticket = store.requestProfileStatus(machineID: Self.studio.id) { _ in
+            results += 1
+            depth = store.profileReports.depth
+            #expect(store.removeMachine(Self.studio))
+        }
+        let id = try #require(ticket).requestID
+        switch ending {
+        case .hello: try hello(bench, harnesses: ["codex"])
+        case .lostConnection: store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+        case .rejected: store.receive(.rejected(reason: "Refused"), from: Self.studio, generation: generation)
+        case .stop: store.stop()
+        case .forget: #expect(store.removeMachine(Self.studio))
+        case .answer: try answer(bench, id, [row("work")])
+        case .error:
+            store.receive(.error(ErrorMessage(type: "error", id: "e", timestamp: "2026-01-01T00:00:00.000Z",
+                code: "INTERNAL_ERROR", message: "Failed", details: ["requestId": .string(id)])),
+                from: Self.studio, generation: generation)
+        case .otherRoute:
+            // The machine moved to another admission without a word; the next request finds the stale one.
+            store.profileAdmissions[Self.studio] = AccountProfileAdmission(generation: generation, id: UUID())
+            _ = store.requestProfileSettings(machineID: Self.studio.id, profileID: "work") { _ in }
+        }
+        #expect(results == 1)
+        #expect(depth == 0, "Every change of the store was complete")
+        #expect(store.machines.map(\.id) == (machines == 1 ? [] : [Self.other.id]))
+        #expect(store.profileStatus.known.isEmpty)
+        #expect(store.profileStatus.pending.isEmpty)
+        if let other {
+            let after = try #require(store.machine(withIdentifier: Self.other.id))
+            #expect(after.harnesses == other.harnesses)
+            #expect(after.helloAck == other.helloAck)
+            #expect(after.displayName == other.displayName)
+            if ending != .stop { #expect(after.status == .connected) }
+        }
+    }
+
+    /// The picker's lookup ends on the same path.
+    @Test(arguments: [1, 2]) func aLookupsCallerMayRemoveTheMachine(_ machines: Int) throws {
+        let bench = bench(machines == 1 ? [Self.studio] : [Self.studio, Self.other])
+        defer { bench.store.stop() }
+        if machines == 2 { try admit(bench, Self.other, key: Data(repeating: 9, count: 32)) }
+        let generation = try admit(bench)
+        var results = 0
+        _ = bench.store.requestAccountProfiles(machineID: Self.studio.id, directory: nil) { _ in
+            results += 1
+            #expect(bench.store.removeMachine(Self.studio))
+        }
+        bench.store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+        #expect(results == 1)
+        #expect(bench.store.machines.map(\.id) == (machines == 1 ? [] : [Self.other.id]))
+    }
+
+    @Test func aCallerMayRemoveAMachineThatWasMerged() throws {
+        let bench = bench([Self.studio, Self.other])
+        defer { bench.store.stop() }
+        try admit(bench)
+        var results = 0
+        _ = bench.store.requestProfileStatus(machineID: Self.studio.id) { _ in
+            results += 1
+            #expect(bench.store.machines.count == 1)
+            #expect(bench.store.removeMachine(Self.other))
+        }
+        try hello(bench, Self.other)
+        #expect(results == 1)
+        #expect(bench.store.machines.isEmpty)
     }
 
     @Test func refusalsAreToldApart() throws {
@@ -412,6 +590,44 @@ struct ProfileStatusStoreTests {
         try admit(bench, Self.other)
         #expect(bench.store.machines.count == 1)
         #expect(signIns(bench) == ["work": .signedIn])
+    }
+
+    /// A run that ended between the write and the rename left the list in the temporary file.
+    @Test func aTemporaryFileIsNotLeftBehind() throws {
+        let cache = temporaryCache()
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: cache.directory) }
+        try manager.createDirectory(at: cache.directory, withIntermediateDirectories: true)
+        func plant() throws {
+            try Data("Work".utf8).write(to: cache.temporaryURL)
+            try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: cache.temporaryURL.path)
+        }
+        func isLeft() -> Bool { manager.fileExists(atPath: cache.temporaryURL.path) }
+        // At the start.
+        try plant()
+        let bench = bench()
+        defer { bench.store.stop() }
+        bench.store.restoreProfileStatus(from: cache)
+        #expect(!isLeft())
+        // Before a write, which uses a new file and not the one that lies there.
+        try plant()
+        try admit(bench)
+        try answer(bench, try bench.list(), [row("work")])
+        #expect(!isLeft())
+        #expect(cache.load().count == 1)
+        func isProtected(_ url: URL) throws -> Bool {
+            try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600
+                && url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        }
+        #expect(try isProtected(cache.fileURL))
+        // When the last machine is forgotten.
+        try plant()
+        #expect(bench.store.removeMachine(Self.studio))
+        #expect(!isLeft())
+        // The temporary file has the protection of the file, and never takes over another one.
+        try cache.writeTemporaryFile(Data("Work".utf8))
+        #expect(try isProtected(cache.temporaryURL))
+        #expect(throws: (any Error).self) { try cache.writeTemporaryFile(Data()) }
     }
 
     @Test func aDamagedFileCountsAsEmpty() throws {
