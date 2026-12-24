@@ -6,7 +6,8 @@
  *
  * It starts its own hub from source, with its state, its key and the sessions' folders in one new
  * folder under `$TMPDIR`, on the first free port from 18790, and stops all of it. The programs use the
- * sign-in that they have on this Mac.
+ * sign-in that they have on this Mac, so this is the one test whose child processes get the real home
+ * folder (#1998). `REMI_HOME` keeps Remi's own state out of it.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -27,6 +28,7 @@ import {
 import { IdentityStore } from '../../../daemon/src/auth/identity-store.ts';
 import { type ComposerClient, connectDirect } from '../../../daemon/tests/helpers/composer-client.ts';
 import type { ComposerChild } from '../../../daemon/tests/helpers/composer-fixture.ts';
+import { readAccountHome } from '../../../daemon/tests/helpers/test-process.ts';
 import { type AppBrowser, messageBox, startAppBrowser } from '../helpers/app-browser';
 
 const enabled = process.env['REMI_LIVE_COMPOSER'] === '1';
@@ -127,7 +129,7 @@ beforeAll(async () => {
     ],
     {
       cwd: root,
-      env: { ...cleanEnvironment(), REMI_HOME: state },
+      env: { ...cleanEnvironment(), HOME: readAccountHome(), REMI_HOME: state },
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'ignore',
