@@ -11,6 +11,7 @@ import {
   checkKnownHost,
   ensureIdentity,
   getIdentityRevision,
+  hasIdentity,
   loadIdentity,
   trustHost,
   unlockStoredIdentity,
@@ -233,6 +234,8 @@ interface ManagedConnection {
   capabilities?: readonly string[];
   protocolVersion?: unknown;
   imageUploadAuthenticated: boolean;
+  /** Direct only: the key that signed the challenge of the open socket. Null: none did. */
+  signedWith: string | null;
   imageUploadController?: ImageUploadController;
   structuredChatController?: StructuredChatController;
   /** The acks of this socket: which session goes which way (ADR 0053). */
@@ -323,6 +326,19 @@ function invalidateIdentityConnection(mc: ManagedConnection, message = 'Identity
   clearRelaySessionState(mc); mc.error = new Error(message);
 }
 
+/**
+ * This device's key was replaced or removed. A connection that proved the old one ends here, so
+ * that no caller of any kind can send through it. With `reconnect`, a direct one opens a new socket
+ * once, and the ordinary handshake proves the new key there. A relay channel only closes: whoever
+ * owns its saved pin opens the next one.
+ */
+function retireIdentity(mc: ManagedConnection, reconnect: boolean): void {
+  if (mc.mode === 'relay') invalidateIdentityConnection(mc);
+  else if (mc.signedWith === null) return;
+  else if (reconnect) mc.client.forceReconnect();
+  else invalidateIdentityConnection(mc);
+}
+
 /** The identity of the socket or relay channel that is open and authenticated now. */
 function liveGeneration(mc: ManagedConnection): object | null {
   if (mc.mode === 'relay') return mc.client.structuredChatGeneration ?? null;
@@ -345,11 +361,6 @@ function legacyImageUpload(mc: ManagedConnection): ImageUploadContext | null {
     protocolVersion: mc.protocolVersion,
   };
   return legacyImageContext(context) ? context : null;
-}
-
-/** The device's key was replaced: a socket that proved the old one sends nothing more. */
-function retireComposer(mc: ManagedConnection): void {
-  if (mc.mode === 'relay' || mc.serverFingerprint !== null) mc.composer?.retire();
 }
 
 /** Where an image for the composer could be uploaded now. The route is not a condition. */
@@ -673,8 +684,10 @@ export function useConnectionManager(
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
         mc.browserStopSaturatedSession = undefined;
-        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        retireIdentity(mc, false);
       }
+      syncState();
     }
     if (unlockedIdentity) {
       if (identityRef.current?.publicKeyRaw !== unlockedIdentity.publicKeyRaw) {
@@ -685,11 +698,11 @@ export function useConnectionManager(
           mc.imageUploadAuthenticated = false;
           mc.browserStopRequests?.clear();
           mc.browserStopSaturatedSession = undefined;
-          mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+          mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
           mc.approval.reset();
           mc.authAttempt = null;
           mc.pendingChallenge = null;
-          if (mc.mode === 'relay') invalidateIdentityConnection(mc);
+          if (mc.signedWith !== unlockedIdentity.publicKeyRaw) retireIdentity(mc, true);
         }
       }
       identityRef.current = unlockedIdentity;
@@ -700,14 +713,17 @@ export function useConnectionManager(
   useEffect(() => {
     const changed = () => {
       identityRef.current = null;
+      // A reconnect without a stored key would make a new one that nobody asked for.
+      const stored = hasIdentity();
       for (const mc of connectionsMapRef.current.values()) {
         mc.imageUploadAuthenticated = false;
         mc.browserStopRequests?.clear();
         mc.browserStopSaturatedSession = undefined;
-        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); retireComposer(mc); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
+        mc.imageUploadController?.disconnect(); mc?.structuredChatController?.disconnect(); mc.browserLinkController?.disconnect(); mc.relayBrowserLinks?.disconnect(); invalidateFileDownload(mc);
         mc.approval.reset();
         mc.authAttempt = null;
-        if (usesNativeIdentity() || mc.mode === 'relay') invalidateIdentityConnection(mc);
+        if (usesNativeIdentity()) invalidateIdentityConnection(mc);
+        else retireIdentity(mc, stored);
       }
       syncState();
     };
@@ -860,6 +876,7 @@ export function useConnectionManager(
         const response = await signChallenge(identity, challenge);
         if (connectionsMapRef.current.get(mc.connectionId) !== mc || mc.pendingChallenge !== pending || identityRef.current !== identity || !mc.approval.isCurrent(attempt)) return;
         mc.authAttempt = attempt;
+        mc.signedWith = identity.publicKeyRaw;
         mc.client.send(response);
       } catch (err) {
         if (connectionsMapRef.current.get(mc.connectionId) !== mc || mc.pendingChallenge !== pending) return;
@@ -1287,6 +1304,7 @@ export function useConnectionManager(
         error: null,
         sessionId: null,
         imageUploadAuthenticated: false,
+        signedWith: null,
         imageUploadState: { phase: 'idle' },
         imageUploadSessionId: null,
         composerRoutes: new ComposerRoutes('direct'),
@@ -1343,6 +1361,10 @@ export function useConnectionManager(
             mc.composerRoutes.clear();
             clearConnectionCapabilities(mc);
           }
+
+          // Not on 'error', which can leave the socket open.
+          if (newStatus === 'disconnected' || newStatus === 'reconnecting' || newStatus === 'connecting')
+            mc.signedWith = null;
 
           if (newStatus === 'disconnected' || newStatus === 'reconnecting') {
             mc.helloSent = false;
@@ -1525,7 +1547,7 @@ export function useConnectionManager(
     existing?.relayCancel?.(); existing?.relayRequests?.closed(); existing?.client.disconnect();
     const mc: ManagedConnection = {
       client: null as unknown as ConnectionTransport, connectionId, url: pin.relayUrl, mode: 'relay',
-      status: 'connecting', error: null, sessionId: null, imageUploadAuthenticated: false, imageUploadState: { phase: 'idle' }, imageUploadSessionId: null, helloSent: false, pendingChallenge: null,
+      status: 'connecting', error: null, sessionId: null, imageUploadAuthenticated: false, signedWith: null, imageUploadState: { phase: 'idle' }, imageUploadSessionId: null, helloSent: false, pendingChallenge: null,
       approval: new ConnectionApproval(), authAttempt: null, needsPassphrase: false,
       serverFingerprint: null, staggerSlot: -1, relayPin: pin, sessionAttachments: new Map(), relayChatSessions: new Map(),
       composerRoutes: new ComposerRoutes('relay'),
@@ -2068,8 +2090,7 @@ export function useConnectionManager(
         for (const mc of connectionsMapRef.current.values()) {
           mc.approval.reset();
           mc.authAttempt = null;
-          retireComposer(mc);
-          if (mc.mode === 'relay') invalidateIdentityConnection(mc);
+          if (mc.signedWith !== identity.publicKeyRaw) retireIdentity(mc, true);
         }
       }
       identityRef.current = identity;

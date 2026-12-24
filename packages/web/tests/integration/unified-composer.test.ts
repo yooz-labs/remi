@@ -13,10 +13,13 @@ import {
   COMPOSER_UNCERTAIN_CODES,
   type ComposerSubmitOutcome,
   type HelloAckMessage,
+  type UUID,
   type UnlockedIdentity,
   composerPath,
+  createIdentity,
   relayV2,
 } from '@remi/shared';
+import { createUserInput } from '@remi/shared/protocol.ts';
 import { DAEMON_CAPABILITIES } from '../../../daemon/src/cli/capabilities.ts';
 import { HubRelay } from '../../../daemon/src/remote/hub-relay.ts';
 import { JPEG, PNG, newDevice } from '../../../daemon/tests/helpers/composer-client.ts';
@@ -734,25 +737,120 @@ async function reconnected(app: AppClient): Promise<void> {
   await app.ready();
 }
 
-test(
-  'a socket that proved a key which was replaced sends nothing more',
-  async () => {
-    const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
+describe('a socket that proved a key which is no longer the one of this device', () => {
+  type Frame = { readonly type: string; readonly clientPublicKey?: string };
+  const opened = async (devices: readonly UnlockedIdentity[]) => {
+    const fixture = await startComposerFixture({
+      mode: 'direct',
+      harnesses: ['claude'],
+      devices: devices.map(({ publicKeyRaw }) => publicKeyRaw),
+    });
+    cleanups.push(fixture.stop);
     const child = fixture.child('claude');
+    const sent = sentTo(child.port);
+    const app = await client(devices[0] ?? null);
     await open(app, fixture, child);
     await app.ready();
     await app.add('image', PNG);
-    const other = await newDevice();
-    app.now().manager.provideIdentity(app.connections[0]?.connectionId as ConnectionId, other);
-    await app.until(() => app.readiness?.status === 'needs_reconnect', 'the box to close');
-    expect(app.images).toMatchObject([{ phase: 'expired' }]);
-    expect(app.send('hello')).toBe(false);
-    expect(app.draft).toBe('hello');
+    expect(app.images).toMatchObject([{ phase: 'staged' }]);
+    // Let the frames of opening the session go out, so that everything after them counts.
     await Bun.sleep(QUIET);
-    expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
-  },
-  TIMEOUT,
-);
+    const before = sent().length;
+    return {
+      app,
+      child,
+      after: () => sent().slice(before).map((text) => JSON.parse(text) as Frame),
+    };
+  };
+  /** Every way there is to send into the session, all in the step in which the key was replaced. */
+  const tryEverything = (app: AppClient, sessionId: string) => {
+    const { chat, manager } = app.now();
+    const id = app.connections[0]?.connectionId as ConnectionId;
+    const session = sessionId as UUID;
+    expect(app.send('hello')).toBe(false);
+    chat.handleEscape();
+    expect(manager.sendEscape(id, session)).toBe(false);
+    expect(manager.sendInput(id, session, 'typed')).toBe(false);
+    expect(manager.sendMessage(id, createUserInput(session, 'raw', true))).toBe(false);
+    expect(manager.sendAnswer(id, session, session, 'y')).toBe(false);
+  };
+
+  test(
+    'sends nothing more, and one new socket proves the new key',
+    async () => {
+      const [device, other] = [await newDevice(), await newDevice()];
+      const { app, child, after } = await opened([device, other]);
+      app.now().manager.provideIdentity(app.connections[0]?.connectionId as ConnectionId, other);
+      tryEverything(app, child.sessionId);
+      expect(after()).toEqual([]);
+      await app.until(() => app.readiness?.status === 'connecting', 'the box to close');
+      expect(app.images).toMatchObject([{ phase: 'expired' }]);
+      expect(app.draft).toBe('hello');
+
+      await app.ready();
+      expect(app.connections[0]).toMatchObject({ signedDirect: true });
+      const proofs = after().filter(({ type }) => type === 'auth_response');
+      expect(proofs.map(({ clientPublicKey }) => clientPublicKey)).toEqual([other.publicKeyRaw]);
+      await Bun.sleep(QUIET);
+      expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
+      expect(app.draft).toBe('hello');
+      // The new socket is an ordinary one.
+      app.now().manager.removeComposerImage(child.sessionId as UUID, app.images[0]?.id ?? '');
+      await app.until(() => app.images.length === 0, 'the image to be removed');
+      app.now().chat.handleEscape();
+      await app.until(() => child.requests.typed === 1, 'the Escape on the new socket');
+      expect(app.send('hello')).toBe(true);
+      await app.until(() => outcomeOf(app) === 'accepted', 'the message to be accepted');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'tries the new key once when the daemon does not know it',
+    async () => {
+      const [device, other] = [await newDevice(), await newDevice()];
+      const { app, child, after } = await opened([device]);
+      app.now().manager.provideIdentity(app.connections[0]?.connectionId as ConnectionId, other);
+      tryEverything(app, child.sessionId);
+      await app.until(() => app.connections[0]?.status === 'disconnected', 'the refusal');
+      // Longer than the pause before a new socket.
+      await Bun.sleep(1500);
+      expect(after().filter(({ type }) => type === 'auth_response')).toHaveLength(1);
+      expect(app.connections[0]?.status).toBe('disconnected');
+      expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'is replaced too when another key is stored, and only closed when the key is removed',
+    async () => {
+      const [device, stored] = [await newDevice(), await createIdentity()];
+      const { app, child, after } = await opened([
+        device,
+        { ...device, publicKeyRaw: stored.publicKey },
+      ]);
+      const { removeIdentity, saveIdentity } = await import('../../src/lib/identity-client');
+      saveIdentity(stored);
+      tryEverything(app, child.sessionId);
+      expect(after()).toEqual([]);
+      await app.until(() => app.readiness?.status === 'connecting', 'the box to close');
+      await app.ready();
+      const proofs = () => after().filter(({ type }) => type === 'auth_response');
+      expect(proofs().map(({ clientPublicKey }) => clientPublicKey)).toEqual([stored.publicKey]);
+
+      removeIdentity();
+      tryEverything(app, child.sessionId);
+      await app.until(() => app.connections[0]?.status === 'disconnected', 'the socket to close');
+      await Bun.sleep(1500);
+      // No new key was made behind the person's back.
+      expect(localStorage.getItem('remi-identity')).toBeNull();
+      expect(proofs()).toHaveLength(1);
+      expect(child.requests).toMatchObject({ composer: 0, typed: 0 });
+    },
+    TIMEOUT,
+  );
+});
 
 describe('on relay, both ends have to speak the composer', () => {
   test(

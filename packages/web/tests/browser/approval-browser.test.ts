@@ -575,10 +575,11 @@ browserTest(
         const connections = JSON.parse(output?.textContent ?? '[]');
         return connections.at(-1);
       });
-      // The socket still speaks for the replaced key, so nothing more goes out on it.
-      expect(finalConnection?.composerNeedsReconnect).toBe(true);
+      // The socket spoke for the replaced key, so it is gone. The daemon does not know the new one.
+      expect(finalConnection?.status).not.toBe('connected');
+      expect(finalConnection?.composerRoutes).toEqual([]);
       expect(finalConnection?.imageUploadEnabled).toBe(false);
-      expect(finalConnection?.attachState).toBe('attached');
+      expect(finalConnection?.attachState).toBeNull();
     } catch (error) {
       const browserTrace = await page
         .evaluate(async () => {
