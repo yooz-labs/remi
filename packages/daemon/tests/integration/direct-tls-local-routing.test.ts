@@ -79,29 +79,39 @@ function spawn(
   const agents = installOnce(f);
   const options = { cwd: f.work, env: { ...f.env, ...agents.env, ...env } };
   const launch = [process.execPath, ...(preload ? ['--preload', preload] : []), CLI, ...args];
-  const proc = tty
-    ? Bun.spawn(launch, {
-        ...options,
-        terminal: {
-          cols: 160,
-          rows: 50,
-          data(_term, chunk) {
-            log.text += new TextDecoder().decode(chunk);
-          },
+  let proc: Bun.Subprocess;
+  let drained: Promise<void>;
+  if (tty) {
+    const decoder = new TextDecoder();
+    const ended = Promise.withResolvers<void>();
+    proc = Bun.spawn(launch, {
+      ...options,
+      terminal: {
+        cols: 160,
+        rows: 50,
+        data(_term, chunk) {
+          log.text += decoder.decode(chunk, { stream: true });
         },
-      })
-    : Bun.spawn(launch, {
-        ...options,
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
-  const drains: Promise<void>[] = [];
-  if (!tty) {
+        exit() {
+          log.text += decoder.decode();
+          ended.resolve();
+        },
+      },
+    });
+    drained = ended.promise;
+  } else {
+    proc = Bun.spawn(launch, {
+      ...options,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const drains: Promise<void>[] = [];
     if (proc.stdout && typeof proc.stdout !== 'number') drains.push(capture(proc.stdout, log));
     if (proc.stderr && typeof proc.stderr !== 'number') drains.push(capture(proc.stderr, log));
+    drained = Promise.all(drains).then(() => undefined);
   }
-  const result = { proc, log, drained: Promise.all(drains).then(() => undefined) };
+  const result = { proc, log, drained };
   processes.push(result);
   return result;
 }
