@@ -103,6 +103,8 @@ export interface DecisionChannel {
   hasMainHold(): boolean;
   /** Is a hook-backed dialog on screen, or possibly so (held or waiting in the terminal)? */
   hasOpenHookPrompt(): boolean;
+  /** Does the program itself report a prompt, or may its terminal show one? Part of `promptUpFor`. */
+  readonly reportsBlocked?: (() => boolean) | undefined;
   /** A bare Escape reached the terminal through remi: resolve the main agent's waiting prompts. */
   noteTerminalEscape(): void;
   /** The `remi unstick` escape: resolve and dismiss every open escalation. */

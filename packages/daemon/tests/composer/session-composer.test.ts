@@ -79,7 +79,7 @@ describe('5. a queue, which no shipped session has', () => {
     const first = await queue('first');
     await it.type('mine'); // Holds the queue back after the turn.
     await it.ended();
-    await it.type('\x15');
+    await it.type('\x03');
     const second = await queue('second');
     second.cancel('unavailable');
     await until(() => enters() === 1, 'the first message');
@@ -93,7 +93,7 @@ describe('5. a queue, which no shipped session has', () => {
     await it.ended();
     await Bun.sleep(250);
     expect(await written(it)).toEqual(['mine']);
-    await it.type('\x15');
+    await it.type('\x03');
     await until(() => enters() === 1, 'the message');
     await it.took('hello');
     expect(await waiting.final).toMatchObject({ outcome: 'accepted' });
