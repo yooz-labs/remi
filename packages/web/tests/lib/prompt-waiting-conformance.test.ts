@@ -43,6 +43,7 @@ import {
 import { promptUpDeps } from '../../../daemon/src/cli/handlers/prompt-up.ts';
 import { __resetLoggerForTests, configureLogger } from '../../../daemon/src/cli/logger.ts';
 import { parseQuestion } from '../../../daemon/src/parser/question-parser.ts';
+import { WrapperInputArbitrator } from '../../../daemon/src/pty/input-arbitrator';
 import type { PTYSession } from '../../../daemon/src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../daemon/src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../daemon/src/session/session-registry.ts';
@@ -91,6 +92,7 @@ describe('PROMPT_WAITING: real web client <-> real daemon handlers (#1140)', () 
         write: (content: string) => {
           writes.push(content);
         },
+        input: new WrapperInputArbitrator(),
         submitInput: async (content: string) => {
           submits.push(content);
         },
