@@ -7,6 +7,8 @@ import { createServer } from 'vite';
 
 const WEB = resolve(import.meta.dir, '../..');
 const ROOT = resolve(WEB, '../..');
+/** As the other browser fixtures here. Without it, Playwright's own Chromium. */
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 /** `directory` is a private folder: the browser's home, its temporary files and Vite's cache. */
 export async function startAppBrowser(directory: string) {
@@ -39,7 +41,8 @@ export async function startAppBrowser(directory: string) {
     await vite.listen();
     const address = vite.httpServer?.address();
     if (!address || typeof address === 'string') throw new Error('No Vite address');
-    const executablePath = process.env['REMI_BROWSER_EXECUTABLE'];
+    const executablePath =
+      process.env['REMI_BROWSER_EXECUTABLE'] ?? (fs.existsSync(CHROME) ? CHROME : undefined);
     const browser = await chromium.launch({
       ...(executablePath && { executablePath }),
       env: { HOME: directory, TMPDIR: directory, PATH: '/usr/bin:/bin' },

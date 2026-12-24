@@ -10,7 +10,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -117,6 +117,8 @@ beforeAll(async () => {
   await trust.generate();
   await trust.addAuthorizedKey(identity.publicKey, 'live composer test');
   hubPort = await freePort(FIRST_PORT);
+  // Its sessions take the ports after its own, far from the owner's hub.
+  writeFileSync(join(state, 'config.toml'), `[daemon]\nbase_port = ${hubPort}\n`);
   const entry = resolve(import.meta.dir, '../../../daemon/src/entry.ts');
   hub = Bun.spawn(
     [
