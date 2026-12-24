@@ -53,6 +53,7 @@ import {
 } from '../../src/tunnel/image-staging-service';
 import { openManagedTunnelStorage } from '../../src/tunnel/managed-tunnel-storage';
 import { Reservations } from '../../src/tunnel/reservations';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 import { findTestPort, pollUntil } from '../integration/hub-test-utils';
 
 const fixtures = resolve(import.meta.dir, '../../../shared/tests/fixtures/image-staging');
@@ -485,7 +486,7 @@ test('strict wire malformed insertion hints distinguish only the original curren
   expect(f.output()).toBe('');
   expect(f.ledger()).toEqual(ledger);
   const beforeRemoval = f.owner.received.length;
-  expect(f.store.removeAuthorizedKey(f.owner.identity.fingerprint)).toBe(true);
+  revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   // #1305 retires the revoked connection before a malformed hint reaches the service.
   f.owner.socket.send(raw);
   await pollUntil(

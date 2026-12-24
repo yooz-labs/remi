@@ -12,6 +12,8 @@ import {
   startComposerFixture,
 } from '../../packages/daemon/tests/helpers/composer-fixture.ts';
 
+import { revokeGrantInProcess } from '../../packages/daemon/tests/helpers/grant-lock-process.ts';
+
 const TIMEOUT = 60_000;
 let fixture: ComposerFixture | undefined;
 afterEach(async () => {
@@ -41,7 +43,7 @@ async function start(harness: ComposerHarness) {
     expect(again.received.some(({ type }) => type === 'composer_submit_result')).toBe(false);
     return again;
   };
-  return { child, client, expectNoReplay };
+  return { child, client, device, channel, running, expectNoReplay };
 }
 
 test(
@@ -85,6 +87,35 @@ test(
     });
     await child.command('close-child');
     await expectNoReplay('');
+  },
+  TIMEOUT,
+);
+
+test(
+  'a separate grant writer revoking after the paste prevents the Enter and the receipt',
+  async () => {
+    const { child, client, device, channel, running } = await start('claude');
+    let revoked = false;
+    child.launched.beforeEnter(() => {
+      revokeGrantInProcess(running.trust, device.fingerprint);
+      revoked = true;
+    });
+    const request = client.request('revoked before Enter');
+    await client.send(request);
+    try {
+      await client.until(
+        () => revoked && channel.ended,
+        'the grant writer to finish and the channel to end',
+      );
+    } catch (error) {
+      throw new Error(`${String(error)}; hub log: ${running.hubLog.join(' | ')}`, { cause: error });
+    }
+    expect(await child.written()).toBe(paste('revoked before Enter'));
+    expect(
+      client.received.some(
+        (message) => message.type === 'composer_submit_result' && message.requestId === request.id,
+      ),
+    ).toBe(false);
   },
   TIMEOUT,
 );

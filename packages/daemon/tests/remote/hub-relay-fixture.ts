@@ -120,6 +120,12 @@ export async function resumedHub(
     if (!receipt || deserialize(new TextDecoder().decode(receipt))?.type !== 'ack')
       throw new Error('MACHINE_HELLO_RECEIPT_MISSING');
   }
+  const receive = async () => {
+    const bytes = await channel.receive(await socket.binary(10_000));
+    return bytes ? deserialize(new TextDecoder().decode(bytes)) : null;
+  };
+  const send = (request: ProtocolMessage) =>
+    channel.send(new TextEncoder().encode(serialize(request)));
   return {
     dir,
     trust,
@@ -132,10 +138,11 @@ export async function resumedHub(
     closed: socket.closed,
     quiet: (milliseconds = 100) => socket.quiet(milliseconds),
     disconnect: () => socket.close(),
+    send,
+    receive,
     exchange: async (request: ProtocolMessage) => {
-      await channel.send(new TextEncoder().encode(serialize(request)));
-      const bytes = await channel.receive(await socket.binary());
-      return bytes ? deserialize(new TextDecoder().decode(bytes)) : null;
+      await send(request);
+      return receive();
     },
     cleanup: async () => {
       socket.close();

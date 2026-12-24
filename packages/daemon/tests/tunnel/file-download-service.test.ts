@@ -22,6 +22,7 @@ import {
   downloadFixture,
   until,
 } from '../helpers/file-download-service-fixture';
+import { revokeGrantInProcess } from '../helpers/grant-lock-process.ts';
 
 const fixtures: DownloadFixture[] = [];
 async function fixture(options: Parameters<typeof downloadFixture>[0] = {}) {
@@ -376,7 +377,7 @@ test('original grant revoke/regrant between private read and actual send never s
   f.write('sample.bin', 'old grant bytes');
   const value = accepted(await peer.submit(peer.begin()));
   const pending = f.service.handle(peer.id, peer.read(value));
-  await f.base.trust.removeAuthorizedKey(peer.identity.fingerprint);
+  revokeGrantInProcess(f.base.trust, peer.identity.fingerprint);
   await f.base.trust.addAuthorizedKey(peer.identity.publicKeyRaw, 'owned replacement grant');
   await pending;
   await Bun.sleep(10);

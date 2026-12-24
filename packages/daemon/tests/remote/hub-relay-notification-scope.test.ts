@@ -13,6 +13,7 @@ import {
   serialize,
 } from '@remi/shared';
 import { SecurePushStore } from '../../src/notifications/secure-push-store.ts';
+import { grantLockProcess } from '../helpers/grant-lock-process.ts';
 import { resumedHub } from './hub-relay-fixture.ts';
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -219,3 +220,91 @@ for (const name of [
     expect(new SecurePushStore(hub.dir, hub.trust).listCurrent()).toEqual([]);
   }, 15000);
 }
+
+test('full relay sends a frame while a separate process owns the grant lock', async () => {
+  const hub = await resumedHub();
+  cleanup.push(hub.cleanup);
+  const holder = await grantLockProcess(hub.dir);
+  try {
+    await holder.lock();
+    const ping = createPing();
+    expect(await hub.exchange(ping)).toMatchObject({ type: 'pong', pingId: ping.id });
+    expect(hub.relay.connectionCount).toBe(1);
+    await holder.release();
+  } finally {
+    await holder.close();
+  }
+}, 30_000);
+
+test('notification relay queues frames in order across a busy grant lock', async () => {
+  const hub = await start();
+  const holder = await grantLockProcess(hub.dir);
+  try {
+    await holder.lock();
+    const first = createPing();
+    const second = createPing();
+    await hub.send(first);
+    await hub.send(second);
+    await waitForAuthorityLog(hub.logs, 'authority lock busy');
+    expect(hub.relay.connectionCount).toBe(1);
+    await holder.release();
+    expect(await hub.receive()).toMatchObject({ type: 'pong', pingId: first.id });
+    expect(await hub.receive()).toMatchObject({ type: 'pong', pingId: second.id });
+  } finally {
+    await holder.close();
+  }
+}, 30_000);
+
+async function waitForAuthorityLog(logs: string[], expected: string): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  while (!logs.some((line) => line.includes(expected))) {
+    if (performance.now() >= deadline) throw new Error(`Expected ${expected}: ${logs.join(' | ')}`);
+    await Bun.sleep(5);
+  }
+}
+
+test('full relay holds ordered frames across a transient unreadable grant store', async () => {
+  const hub = await resumedHub();
+  cleanup.push(hub.cleanup);
+  const grants = join(hub.dir, 'authorized_keys.json');
+  const original = readFileSync(grants);
+  writeFileSync(grants, 'unreadable fixture');
+  const first = createPing();
+  const second = createPing();
+  await hub.send(first);
+  await hub.send(second);
+  try {
+    await waitForAuthorityLog(hub.logs, 'store unreadable; waiting');
+    expect(hub.relay.connectionCount).toBe(1);
+  } finally {
+    writeFileSync(grants, original);
+  }
+  expect(await hub.receive()).toMatchObject({ type: 'pong', pingId: first.id });
+  expect(await hub.receive()).toMatchObject({ type: 'pong', pingId: second.id });
+}, 30_000);
+
+test('persistent unreadable authority ends the channel with a distinct log', async () => {
+  const hub = await resumedHub();
+  cleanup.push(hub.cleanup);
+  writeFileSync(join(hub.dir, 'authorized_keys.json'), 'unreadable fixture');
+  await hub.send(createPing());
+  await waitForAuthorityLog(hub.logs, 'store unreadable for two seconds');
+  expect(hub.relay.connectionCount).toBe(0);
+  expect(hub.logs.some((line) => line.includes('authority no longer current'))).toBe(false);
+}, 30_000);
+
+test('notification relay closes after sustained unknown authority without logging revocation', async () => {
+  const hub = await start();
+  const holder = await grantLockProcess(hub.dir);
+  try {
+    await holder.lock();
+    await hub.send(createPing());
+    await waitForAuthorityLog(hub.logs, 'authority lock busy');
+    await waitForAuthorityLog(hub.logs, 'store unreadable for two seconds');
+    expect(hub.relay.connectionCount).toBe(0);
+    expect(hub.logs.some((line) => line.includes('authority no longer current'))).toBe(false);
+    await holder.release();
+  } finally {
+    await holder.close();
+  }
+}, 30_000);

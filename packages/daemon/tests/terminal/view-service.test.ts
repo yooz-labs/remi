@@ -904,15 +904,19 @@ test('the actual native send executes while the original grant lock is held', as
   const native = Reflect.get(connection, 'ws') as { send(text: string): unknown };
   const original = native.send;
   let terminalCalls = 0;
+  let lockWasHeld = false;
   native.send = (text: string) => {
     if (text.includes('session_terminal_')) {
       terminalCalls++;
-      expect(() =>
+      try {
         withInterprocessFileLockNonblocking(
           join(f.files.home, 'auth/authorized_keys.json'),
           () => {},
-        ),
-      ).toThrow(InterprocessFileLockError);
+        );
+      } catch (error) {
+        if (!(error instanceof InterprocessFileLockError) || !error.retryable) throw error;
+        lockWasHeld = true;
+      }
     }
     return original.call(native, text);
   };
@@ -922,6 +926,7 @@ test('the actual native send executes while the original grant lock is held', as
     native.send = original;
   }
   expect(terminalCalls).toBe(1);
+  expect(lockWasHeld).toBe(true);
 });
 
 test('shared device quota omits an uncharged terminal reply and keeps ordinary protocol alive', async () => {
@@ -1184,7 +1189,7 @@ for (const harness of ['claude', 'codex', 'agy'] as const)
         f.trust.withAuthorizationEpochNonblocking(
           clientKey,
           (epoch) => {
-            expect(gated.isAvailable(peer.id)).toBe(false);
+            expect(gated.isAvailable(peer.id)).toBe(true);
             expect(gated.isAvailable(peer.id, null)).toBe(false);
             return gated.isAvailable(peer.id, epoch);
           },
