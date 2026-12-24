@@ -49,7 +49,7 @@ export function jpeg(width: number, height: number, before = 0, scan = 64): Buff
   frame.writeUInt16BE(height, 6);
   frame.writeUInt16BE(width, 8);
   parts.push(frame, Buffer.from([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]));
-  parts.push(crypto.getRandomValues(Buffer.alloc(scan)).map((byte) => byte & 0x7f));
+  parts.push(Buffer.from(crypto.getRandomValues(Buffer.alloc(scan)).map((byte) => byte & 0x7f)));
   parts.push(Buffer.from([0xff, 0xd9]));
   return Buffer.concat(parts);
 }

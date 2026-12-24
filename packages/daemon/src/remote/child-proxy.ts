@@ -3,6 +3,8 @@ import {
   type AnswerMessage,
   type AnswerResultOutcome,
   CHAT_ACCEPTANCE_CAPABILITY,
+  CHAT_MEDIA_CAPABILITY,
+  type ChatMediaMessage,
   type HelloAckMessage,
   MESSAGE_DIRECTION,
   NATIVE_IMAGE_INGRESS_CAPABILITY,
@@ -13,10 +15,12 @@ import {
   createHello,
   createPong,
   createSessionListRequest,
+  decodeChatMediaFrame,
   decodeTerminalViewFrame,
   deserialize,
   hasUniqueRootType,
   hubSupport,
+  isChatMediaCandidate,
   isTerminalViewCandidate,
   relayV2,
   sanitizeClientCapabilities,
@@ -67,6 +71,17 @@ interface TerminalRelay {
   ): void;
   forgetSession(sessionId: string, code?: 'binding_changed' | 'unavailable'): void;
   drains(): Set<() => void> | undefined;
+}
+
+/** The lane of the images of all sessions on this channel (ADR 0054). */
+interface MediaRelay {
+  frame(
+    socket: WebSocket,
+    message: ChatMediaMessage,
+    original: string,
+    current: () => boolean,
+  ): void;
+  forgetSession(sessionId: string): void;
 }
 
 /**
@@ -297,30 +312,45 @@ export class ChildProxy {
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
     private readonly terminal?: TerminalRelay,
+    private readonly media?: MediaRelay,
   ) {}
 
+  /** The child of a session that this device is attached to and that lists `capability`. */
+  private attachedChild(sessionId: string, capability: string) {
+    const live = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
+    const child = this.children.get(sessionId);
+    return this.relayAuthority &&
+      !this.closed &&
+      this.authorized() &&
+      live &&
+      child?.helloDelivered &&
+      child.generation === incarnation(live) &&
+      child.ws.readyState === WebSocket.OPEN &&
+      child.hello?.attachState === 'attached' &&
+      hubSupport(child.hello, [capability]).supported
+      ? child
+      : null;
+  }
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
   sendTerminal(request: TerminalViewRequest, original: string): WebSocket | null {
-    const live = this.registry.listLive().find((entry) => entry.sessionId === request.sessionId);
-    const child = this.children.get(request.sessionId);
-    if (
-      !this.terminal ||
-      !this.relayAuthority ||
-      this.closed ||
-      !this.authorized() ||
-      !live ||
-      !child?.helloDelivered ||
-      child.generation !== incarnation(live) ||
-      child.ws.readyState !== WebSocket.OPEN ||
-      child.ws.bufferedAmount !== 0 ||
-      !child.hello ||
-      child.hello.attachState !== 'attached' ||
-      !hubSupport(child.hello, ['terminal_view']).supported
-    )
-      return null;
+    const child = this.terminal && this.attachedChild(request.sessionId, 'terminal_view');
+    if (!child || child.ws.bufferedAmount !== 0) return null;
     child.ws.send(original);
     if (request.type === 'session_terminal_read') child.receipt.read = request;
     return child.ws;
+  }
+  /** Nor does a request for an image. */
+  sendMedia(sessionId: string, original: string): WebSocket | 'busy' | 'unavailable' {
+    const child = this.media && this.attachedChild(sessionId, CHAT_MEDIA_CAPABILITY);
+    if (!child) return 'unavailable';
+    if (child.ws.bufferedAmount !== 0) return 'busy';
+    child.ws.send(original);
+    return child.ws;
+  }
+  private forgetSession(sessionId: string, code?: 'binding_changed' | 'unavailable'): void {
+    this.terminal?.forgetSession(sessionId, code);
+    // A new conversation is no lost session: the child says what is gone.
+    if (code !== 'binding_changed') this.media?.forgetSession(sessionId);
   }
   async send(sessionId: string, message: ProtocolMessage): Promise<void> {
     // The peer's own list is untrusted input: bound it before it is stored, as the child will.
@@ -371,7 +401,7 @@ export class ChildProxy {
     let child = this.children.get(sessionId);
     if (child && child.generation !== generation) {
       if (this.retireStateOwner(sessionId, child.ws)) throw new Error('CHILD_OWNER_RETIRED');
-      this.terminal?.forgetSession(sessionId);
+      this.forgetSession(sessionId);
       child.ws.close();
       this.children.delete(sessionId);
       if (child.advertisedChatAcceptance) this.listChanged?.();
@@ -401,6 +431,21 @@ export class ChildProxy {
         });
       });
       let verified = false;
+      /** Whether this very socket still has the conversation that it has now. */
+      const stillAttached = (capability: string) => {
+        const current = this.children.get(sessionId);
+        const hello = current?.hello;
+        return () =>
+          !this.closed &&
+          !!current &&
+          this.children.get(sessionId) === current &&
+          ws.readyState === WebSocket.OPEN &&
+          !!matches() &&
+          current.hello?.harnessSessionId === hello?.harnessSessionId &&
+          current.hello?.harness === hello?.harness &&
+          current.hello?.attachState === 'attached' &&
+          hubSupport(current.hello, [capability]).supported;
+      };
       const ready = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           reject(new Error('CHILD_UNVERIFIED'));
@@ -466,20 +511,21 @@ export class ChildProxy {
               receipt.awaitingPong = true;
             if (draining && !receipt.read && !receipt.awaitingPong) receipt.finish?.();
             if (draining || !current) return;
-            const hello = current.hello;
-            const canSend = () =>
-              !this.closed &&
-              this.children.get(sessionId) === current &&
-              ws.readyState === WebSocket.OPEN &&
-              !!matches() &&
-              current.hello?.harnessSessionId === hello?.harnessSessionId &&
-              current.hello?.harness === hello?.harness &&
-              current.hello?.attachState === 'attached' &&
-              hubSupport(current.hello, ['terminal_view']).supported;
-            this.terminal.frame(ws, message, original, canSend);
+            this.terminal.frame(ws, message, original, stillAttached('terminal_view'));
             return;
           }
           if (draining) return;
+          if (typeof original === 'string' && this.media && isChatMediaCandidate(original)) {
+            // Only a session that this device asked for them sends these frames.
+            const message = decodeChatMediaFrame(original);
+            if (
+              this.relayAuthority &&
+              this.children.get(sessionId)?.helloDelivered &&
+              message?.sessionId === sessionId
+            )
+              this.media.frame(ws, message, original, stillAttached(CHAT_MEDIA_CAPABILITY));
+            return;
+          }
           const incoming = typeof original === 'string' ? deserialize(original) : null;
           // A verified child may speak a newer protocol: one whose single root `type` is not in this
           // build's registry cannot be a frame of any family this proxy tracks state for (those
@@ -542,13 +588,18 @@ export class ChildProxy {
                 (previous.harness !== incoming.harness ||
                   previous.harnessSessionId !== incoming.harnessSessionId)
               ) {
-                this.terminal?.forgetSession(sessionId, 'binding_changed');
+                this.forgetSession(sessionId, 'binding_changed');
               } else if (
                 incoming.attachState !== 'attached' ||
                 !hubSupport(incoming, ['terminal_view']).supported
               ) {
                 this.terminal?.forgetSession(sessionId);
               }
+              if (
+                incoming.attachState !== 'attached' ||
+                !hubSupport(incoming, [CHAT_MEDIA_CAPABILITY]).supported
+              )
+                this.media?.forgetSession(sessionId);
               if (
                 current.optedInToChatAcceptance &&
                 previous &&
@@ -576,12 +627,14 @@ export class ChildProxy {
           if (incoming.type === 'pong') return;
           if (incoming.type === 'detach_session_ack' && incoming.success) {
             // The hub's detach route also ends the read before forwarding the detach.
-            this.terminal?.forgetSession(sessionId);
+            this.forgetSession(sessionId);
             const child = this.children.get(sessionId);
             if (child?.hello) {
               child.hello = {
                 ...child.hello,
-                capabilities: child.hello.capabilities?.filter((name) => name !== 'terminal_view'),
+                capabilities: child.hello.capabilities?.filter(
+                  (name) => name !== 'terminal_view' && name !== CHAT_MEDIA_CAPABILITY,
+                ),
               };
             }
           }

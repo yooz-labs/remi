@@ -1,6 +1,7 @@
 /** Hub-owned v2 room. The Worker admits sockets; this host alone grants application authority. */
 import {
   type AgentStatus,
+  CHAT_MEDIA_CAPABILITY,
   type DiscoverableSession,
   type ImageStagingOperation,
   MESSAGE_DIRECTION,
@@ -23,6 +24,7 @@ import {
   createSessionListRequest,
   createSessionListResponse,
   createSessionUpdate,
+  decodeChatMediaIngress,
   decodeComposerFrame,
   decodeFileDownloadIngress,
   decodeImageStagingIngress,
@@ -30,6 +32,7 @@ import {
   fromBase64,
   generateId,
   hubSupport,
+  isChatMediaCandidate,
   isComposerCandidate,
   isFileDownloadCandidate,
   isImageStagingCandidate,
@@ -45,6 +48,7 @@ import {
   validatePublicKey,
 } from '../auth/identity-store.ts';
 import { composerResult } from '../harness/submission-sequence.ts';
+import type { RelayMediaLane } from '../media/relay-lane.ts';
 import { DEFAULT_PUSH_LEASE_MS } from '../notifications/push-lease.ts';
 import { sanitizePushPreferences } from '../notifications/push-preferences.ts';
 import { type SecurePushAuthority, SecurePushStore } from '../notifications/secure-push-store.ts';
@@ -63,10 +67,11 @@ import type { SessionStore } from '../session/session-store.ts';
 import { InterprocessFileLockError } from '../storage/interprocess-file-lock.ts';
 import { normalizeSecureRegistration } from '../storage/secure-push-subscriptions.ts';
 import { terminalIngress } from '../terminal/ingress.ts';
-import { RelayTerminalView } from '../terminal/relay-view.ts';
+import type { RelayTerminalView } from '../terminal/relay-view.ts';
 import { ChildProxy } from './child-proxy.ts';
 import { NotificationDeviceStore } from './notification-device-store.ts';
 import { RelayDeviceStore } from './relay-device-store.ts';
+import { createRelayLanes } from './relay-lanes.ts';
 import { legacyRelayUrlNotice, relayWorkerUrl } from './relay-url.ts';
 import { WorkerControl } from './worker-control.ts';
 
@@ -192,6 +197,8 @@ type Peer = {
   proxy?: ChildProxy;
   terminal?: RelayTerminalView;
   terminalAdvertised?: boolean;
+  media?: RelayMediaLane;
+  mediaAdvertised?: boolean;
   key?: string;
   pushAuthority?: SecurePushAuthority;
   scope?: 'full' | 'notification';
@@ -822,6 +829,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
               this.routeTerminal(peer, bytes);
               return;
             }
+            if (isChatMediaCandidate(bytes)) {
+              this.routeMedia(peer, bytes);
+              return;
+            }
             // Classify and decode original decrypted units before generic parse/ACK/ID tracking.
             const strict = strictIngress(bytes);
             if (strict === 'invalid') throw new Error('RELAY_INVALID_MESSAGE');
@@ -898,8 +909,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     return peer.ending;
   }
   private install(peer: Peer): void {
-    const terminal = new RelayTerminalView(
-      () =>
+    const { terminal, media } = createRelayLanes({
+      idle: () =>
         // Distinct stages: queued encryption, received frames awaiting dispatch,
         // running applications (such as answers), and the native transport queue.
         !peer.pendingSends &&
@@ -907,10 +918,17 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         !peer.pendingApplications &&
         !peer.sendNotice &&
         peer.ws.bufferedAmount === 0,
-      (original, childCurrent) => this.enqueueTerminal(peer, original, childCurrent),
-      (code) => this.log(code),
-    );
+      enqueue: (lane, original, childCurrent) =>
+        this.enqueueLane(
+          peer,
+          original,
+          lane === 'media' ? peer.mediaAdvertised : peer.terminalAdvertised,
+          childCurrent,
+        ),
+      log: (line) => this.log(line),
+    });
     peer.terminal = terminal;
+    peer.media = media;
     peer.proxy = new ChildProxy(
       this.cfg.registry,
       peer.key as string,
@@ -926,6 +944,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
           return;
         }
         terminal.forgetSession(sessionId);
+        media.forgetSession(sessionId);
         this.sendRaw(
           peer.cid,
           createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
@@ -947,6 +966,12 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         },
         forgetSession: (sessionId, code) => terminal.forgetSession(sessionId, code),
         drains: () => (this.running ? this.drainingTerminalChildren : undefined),
+      },
+      {
+        frame: (socket, message, original, current) => {
+          if (peer.mediaAdvertised) media.frame(socket, message, original, current);
+        },
+        forgetSession: (sessionId) => media.forgetSession(sessionId),
       },
     );
     // This scope intentionally has no application Hello. Its restricted RPCs
@@ -1233,22 +1258,38 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     }
   }
 
-  private enqueueTerminal(
+  /** The session answers. The hub keeps one chunk at most, and nothing of an image after it. */
+  private routeMedia(peer: Peer, bytes: Uint8Array): void {
+    const ingress = decodeChatMediaIngress(bytes);
+    if (!ingress || !peer.media) throw new Error('RELAY_INVALID_MESSAGE');
+    const { media, proxy } = peer;
+    if (!peer.mediaAdvertised || !proxy || !this.active(peer)) return;
+    if (ingress.kind === 'malformed') {
+      media.refuse(ingress.correlation, 'malformed');
+      return;
+    }
+    const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    media.request(ingress.request, () => proxy.sendMedia(ingress.request.sessionId, original));
+  }
+
+  /** For a lane that waits behind everything else on the channel. */
+  private enqueueLane(
     peer: Peer,
     original: string,
+    advertised: boolean | undefined,
     childCurrent?: () => boolean,
   ): Promise<void> | undefined {
     const authority = peer.pushAuthority;
     if (
       !authority ||
       !peer.channel ||
-      !peer.terminalAdvertised ||
+      !advertised ||
       peer.scope !== 'full' ||
       !this.active(peer) ||
       peer.transportClosing ||
       peer.revision !== (this.revisions.get(peer.key ?? '') ?? 0)
     )
-      throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+      throw new Error('RELAY_LANE_UNAVAILABLE');
     // The Channel enforces the hard cap. Leave its last slot for ordinary traffic.
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS - 1) return;
     // The emitter rechecks channel authority after encryption. This check protects the
@@ -1261,8 +1302,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         entered = true;
         revoked = !this.subscriptions.isCurrentAuthorityInsideLock(authority, epoch);
         // The lane checks childCurrent before scheduling. Recheck at counter assignment.
-        if (revoked || (childCurrent && !childCurrent()))
-          throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+        if (revoked || (childCurrent && !childCurrent())) throw new Error('RELAY_LANE_UNAVAILABLE');
         sending = this.enqueue(peer, new TextEncoder().encode(original));
         return sending;
       });
@@ -1391,7 +1431,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return;
     }
     // The verified child's detach ack repeats this if the child detached independently.
-    if (message.type === 'detach_session') peer.terminal?.forgetSession(message.sessionId);
+    if (message.type === 'detach_session') {
+      peer.terminal?.forgetSession(message.sessionId);
+      peer.media?.forgetSession(message.sessionId);
+    }
     if (message.type === 'session_list_request') {
       if (peer.listing) {
         this.sendRaw(
@@ -1530,6 +1573,7 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     peer.step1?.abort();
     peer.step2?.abort();
     peer.terminal?.clear();
+    peer.media?.clear();
     peer.proxy?.close();
     for (const [id, resolve] of peer.hubLists) resolve(createSessionListResponse([], id));
     peer.hubLists.clear();
@@ -1795,8 +1839,10 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
       return this.refuseSemantic(peer, message, 'PAYLOAD_TOO_LARGE');
     if (peer.pendingSends >= relayV2.MAX_PENDING_SENDS)
       return this.refuseSemantic(peer, message, 'SEND_QUEUE_FULL');
-    if (message.type === 'hello_ack' && message.sessionId === null && peer.scope === 'full')
+    if (message.type === 'hello_ack' && message.sessionId === null && peer.scope === 'full') {
       peer.terminalAdvertised = hubSupport(message, ['terminal_view_relay']).supported;
+      peer.mediaAdvertised = hubSupport(message, [CHAT_MEDIA_CAPABILITY]).supported;
+    }
     this.enqueue(peer, bytes);
     return true;
   }

@@ -3,6 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  type ChatMediaFetchAccepted,
+  type ChatMediaItem,
+  type ChatMediaItems,
+  type ChatMediaMessage,
+  type ChatMediaRequest,
   type ComposerSubmitRequest,
   type ComposerSubmitResult,
   type HelloAckMessage,
@@ -13,7 +18,10 @@ import {
   createHello,
   createIdentity,
   createPong,
+  createTranscriptLoadRequest,
+  decodeChatMediaFrame,
   deserialize,
+  encodeChatMediaFrame,
   fromBase64,
   now,
   relayV2,
@@ -34,6 +42,8 @@ export const newDevice = async (): Promise<UnlockedIdentity> =>
 
 export class ComposerClient {
   readonly received: ProtocolMessage[] = [];
+  /** The images of the session's history (ADR 0054). */
+  readonly media: ChatMediaMessage[] = [];
   /** Direct only: the frames as they came. */
   readonly texts: string[] = [];
   closed = false;
@@ -59,6 +69,83 @@ export class ComposerClient {
 
   send(message: ProtocolMessage): unknown {
     return this.raw(serialize(message));
+  }
+
+  /** Loads the history, and gives the frames that announce its images. */
+  async history(): Promise<ChatMediaItems[]> {
+    const request = createTranscriptLoadRequest(this.child.sessionId);
+    await this.send(request);
+    return this.batch(request.id);
+  }
+  /** Every frame of the answer to `requestId`, once the last one is here. */
+  async batch(requestId: string | null): Promise<ChatMediaItems[]> {
+    const frames = () =>
+      this.media.filter(
+        (each): each is ChatMediaItems =>
+          each.type === 'chat_media_items' && each.requestId === requestId,
+      );
+    await this.until(() => frames().some(({ final }) => final), 'the images', 15_000);
+    return frames();
+  }
+  /** Sends a request about an image and gives its answer. */
+  async ask(
+    fields: Record<string, unknown> & { readonly type: ChatMediaRequest['type'] },
+    ms = 15_000,
+  ): Promise<ChatMediaMessage> {
+    const id = randomUUID() as string;
+    await this.raw(
+      encodeChatMediaFrame({
+        id,
+        timestamp: now(),
+        sessionId: this.child.sessionId,
+        ...fields,
+      } as unknown as ChatMediaRequest),
+    );
+    return this.until(
+      () => this.media.find((each) => 'requestId' in each && each.requestId === id),
+      `the answer to ${fields.type}`,
+      ms,
+    );
+  }
+  beginMedia(ref: string, binding: unknown = this.child.binding()) {
+    return this.ask({ type: 'chat_media_fetch_begin', binding, ref });
+  }
+  async acceptedMedia(ref: string): Promise<ChatMediaFetchAccepted> {
+    const answer = await this.retry(() => this.beginMedia(ref));
+    if (answer.type !== 'chat_media_fetch_accepted') throw new Error(JSON.stringify(answer));
+    return answer;
+  }
+  readMedia(transferId: string, seq: number, receivedBytes = seq * 32768) {
+    return this.ask({ type: 'chat_media_fetch_read', transferId, seq, receivedBytes });
+  }
+  /** `busy` says to ask again. */
+  async retry(ask: () => Promise<ChatMediaMessage>): Promise<ChatMediaMessage> {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const answer = await ask();
+      const busy = answer.type === 'chat_media_refused' && answer.code === 'busy';
+      if (!busy || Date.now() > deadline) return answer;
+      await Bun.sleep(20);
+    }
+  }
+  /** A whole image, checked as a client checks it. `each` runs after every chunk. */
+  async fetchMedia(item: Pick<ChatMediaItem, 'ref'>, each?: (seq: number) => unknown) {
+    const { transferId, byteLength, digest: expected } = await this.acceptedMedia(item.ref);
+    const parts: Buffer[] = [];
+    let received = 0;
+    for (let seq = 0; received < byteLength; seq++) {
+      const chunk = await this.retry(() => this.readMedia(transferId, seq, received));
+      if (chunk.type !== 'chat_media_fetch_chunk' || chunk.seq !== seq)
+        throw new Error(JSON.stringify(chunk).slice(0, 300));
+      const part = Buffer.from(chunk.data, 'base64url');
+      parts.push(part);
+      received += part.length;
+      await each?.(seq);
+    }
+    const bytes = Buffer.concat(parts);
+    if (bytes.length !== byteLength || digest(bytes) !== expected)
+      throw new Error('The image is not the one that was accepted');
+    return bytes;
   }
   raw(text: string): unknown {
     return this.transmit(text);
@@ -206,6 +293,11 @@ export async function connectDirect(
   };
   socket.onmessage = async (event) => {
     client.texts.push(String(event.data));
+    const media = decodeChatMediaFrame(String(event.data));
+    if (media) {
+      client.media.push(media);
+      return;
+    }
     const message = deserialize(String(event.data));
     if (!message) return;
     client.take(message);
@@ -225,6 +317,8 @@ export async function connectDirect(
 export interface RelayChannel {
   readonly socket: Socket;
   readonly messages: ProtocolMessage[];
+  /** What the hub sent, decrypted and in its order. */
+  readonly texts: string[];
   hubAck: HelloAckMessage | null;
   ended: boolean;
   send(message: ProtocolMessage): Promise<void>;
@@ -263,6 +357,7 @@ export async function connectRelay(
   });
   const clients = new Map<string, ComposerClient>();
   const messages: ProtocolMessage[] = [];
+  const texts: string[] = [];
   const raw = (bytes: string | Uint8Array) =>
     channel.send(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
   // Every hello of a client names the same ones.
@@ -272,6 +367,7 @@ export async function connectRelay(
   const relay: RelayChannel = {
     socket,
     messages,
+    texts,
     hubAck: null,
     ended: false,
     raw,
@@ -302,7 +398,14 @@ export async function connectRelay(
         if (typeof bytes === 'string') return;
         const opened = await channel.receive(bytes);
         if (!opened) return end();
-        const message = deserialize(new TextDecoder().decode(opened));
+        const text = new TextDecoder().decode(opened);
+        texts.push(text);
+        const media = decodeChatMediaFrame(text);
+        if (media) {
+          clients.get(media.sessionId)?.media.push(media);
+          return;
+        }
+        const message = deserialize(text);
         if (!message) return;
         messages.push(message);
         const { sessionId } = message as { sessionId?: string | null };

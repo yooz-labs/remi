@@ -92,6 +92,8 @@ interface Histories {
 
 const isCode = (value: unknown): value is ChatMediaRefusalCode => typeof value === 'string';
 const deviceOf = ({ device }: Owner): string => device?.publicKey ?? 'local';
+const isOver = ({ until, idleUntil }: Transfer): boolean =>
+  performance.now() >= Math.min(until, idleUntil);
 const envelope = (sessionId: string) => ({
   id: randomUUID() as string,
   timestamp: new Date().toISOString(),
@@ -451,13 +453,13 @@ export class ChatMediaService {
   }
 
   private read(connection: Connection, request: ChatMediaFetchRead): ChatMediaRefusalCode | null {
-    this.maintain();
     const transfer = [...this.transfers].find(
       ({ id, owner }) =>
         id === request.transferId &&
         owner.connection === connection &&
         owner.session.sessionId === request.sessionId,
     );
+    if (transfer && isOver(transfer)) this.end(transfer, null);
     if (!transfer?.bytes) return 'expired';
     const { bytes, sequence, sent } = transfer;
     if (request.seq !== sequence || request.receivedBytes !== sent) {
@@ -501,10 +503,9 @@ export class ChatMediaService {
   }
 
   private maintain(): void {
-    const now = performance.now();
     for (const transfer of this.transfers) {
       const { connection, attachment } = transfer.owner;
-      if (now >= transfer.until || now >= transfer.idleUntil) this.end(transfer, 'expired');
+      if (isOver(transfer)) this.end(transfer, 'expired');
       else if (
         !connection.isConnected ||
         this.host.sessions.getAttachmentToken(connection.id) !== attachment

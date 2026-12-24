@@ -80,6 +80,18 @@ export class RelayTerminalView {
     return !!this.read || !!this.prefix;
   }
 
+  /** What would go out in an idle channel, for the lane that takes turns with this one. */
+  get waiting(): 'control' | 'frame' | null {
+    if (this.controls.length > 0) return 'control';
+    const { prefix, read } = this;
+    if (prefix) return prefix.emitted && !prefix.pingStarted ? 'frame' : null;
+    return read?.frame && !this.resting(read.socket, performance.now()) ? 'frame' : null;
+  }
+
+  private resting(socket: WebSocket, clock: number): boolean {
+    return clock - (this.lastReply.get(socket) ?? Number.NEGATIVE_INFINITY) < 1000;
+  }
+
   private tick(): void {
     if (this.timer) return;
     this.timer = setInterval(() => this.advance(performance.now()), 20);
@@ -316,12 +328,7 @@ export class RelayTerminalView {
       return;
     }
     const frame = read?.frame;
-    if (
-      !read ||
-      !frame ||
-      clock - (this.lastReply.get(read.socket) ?? Number.NEGATIVE_INFINITY) < 1000
-    )
-      return;
+    if (!read || !frame || this.resting(read.socket, clock)) return;
     try {
       const sent = this.send(frame.original, frame.current);
       if (!sent) return;

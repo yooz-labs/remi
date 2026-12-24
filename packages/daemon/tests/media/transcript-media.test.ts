@@ -115,7 +115,10 @@ describe('the images of a history', () => {
       },
     ] as ChatMediaItem[]);
     const read = await Promise.all(media.items.map(({ ref }) => bytesOf(media, ref)));
-    expect(read.map(({ bytes }) => Buffer.from(bytes))).toEqual([one, two, own, made]);
+    const same = [one, two, own, made].map((bytes, at) =>
+      bytes.equals(read[at]?.bytes ?? png(1, 1)),
+    );
+    expect(same).toEqual([true, true, true, true]);
     expect(new Set(media.items.map(({ ref }) => ref)).size).toBe(4);
   });
 

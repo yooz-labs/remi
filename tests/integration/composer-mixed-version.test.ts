@@ -250,7 +250,8 @@ describe('an older client of this daemon', () => {
         plain(old.texts.find((each) => typeOf(each) === 'hello_ack') ?? ''),
       );
       expect(composer).toEqual({ input: true, attachments: true });
-      expect(capabilities.filter((name: string) => name !== 'unified_composer')).toEqual(
+      const added = ['unified_composer', 'chat_media'];
+      expect(capabilities.filter((name: string) => !added.includes(name))).toEqual(
         previous.capabilities,
       );
       expect(Object.keys(rest).sort()).toEqual(
