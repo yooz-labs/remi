@@ -1,18 +1,22 @@
 /**
  * Says whether the agent's message box may hold text that nobody has sent yet.
  *
- * It reads the raw bytes a person types, at the local terminal or through an attached one, and
- * keeps none of that text: only that there is a draft, and how many characters were typed while the
- * draft is nothing but simple typing. When it is unsure it says `draft`, and no timeout ever clears
- * one.
+ * It reads the raw bytes a person types, at the local terminal or through an attached one. When it
+ * is unsure it says `draft`, and no timeout ever clears one. What was typed since the last Enter is
+ * kept, in memory only and while it is plain typing, to compare it with the agent's report (below).
  *
  * Text that Remi itself wrote and did not send (`noteUnsent`) is kept, in memory only, because the
  * agent's own report of that text is the one proof that it left the box. It is a draft until then, or
  * until a person clears the box. For a Stop only the proof counts (`mayHoldText`).
  *
  * A key that a person pressed while a prompt was up went to that prompt. It can make a draft here, and
- * never ends one: no Ctrl-C, Ctrl-U or Backspace clears anything then, and no Enter is one that a
- * later report could confirm. Where nobody can say whether a prompt is up, one counts as up.
+ * never ends one: no Ctrl-C, Ctrl-U or Backspace clears anything then. Where nobody can say whether a
+ * prompt is up, one counts as up.
+ *
+ * That signal can last longer than its prompt: a No in the terminal is reported by nothing. So an
+ * Enter of a person at such a time is `unsure`. It counts once the agent reports exactly what that
+ * person had typed before it. An older Enter that still waits takes a report first. With a text of
+ * Remi in the box no unsure Enter counts.
  *
  * A terminal also answers the agent's queries on the same input. Focus changes, cursor reports,
  * device attributes, mode reports, mouse events and operating system command (OSC) or device
@@ -30,6 +34,8 @@ export type BareEscapeListener = (origin: TerminalInputOrigin) => void;
 const ESC = '\x1b';
 const PASTE_END = '\x1b[201~';
 const MAX_SEQUENCE = 256;
+/** Of a longer draft the text is not kept. */
+const MAX_TEXT = 16 * 1024;
 /** A reply this long has lost its end. What follows may be typing, so it counts as a draft. */
 const MAX_STRING = 64 * 1024;
 
@@ -79,6 +85,10 @@ interface Box {
   /** Only simple characters were typed, so as many Backspaces empty the box. */
   simple: boolean;
   characters: number;
+  /** All that was typed, or null once it cannot be told: a paste, a cursor key, a completion. */
+  text: string | null;
+  /** So many of its first characters are digits, each pressed alone while a prompt was up. */
+  digits: number;
 }
 
 /** Text that Remi wrote into the box without an Enter that certainly followed. */
@@ -96,13 +106,21 @@ interface UnsentText {
 interface PendingEnter {
   /** Whether it left a person's draft open. */
   readonly draft: boolean;
+  /** Set when it may have gone to a prompt: the box as a person had filled it. */
+  readonly unsure: Box | null;
   /** The last of Remi's texts that were in the box before it, by number; 0 for none. */
   readonly after: number;
   /** Remi's own message of this Enter, kept only when a text before it needs it as proof. */
   readonly message: string;
 }
 
-const emptyBox = (): Box => ({ draft: false, simple: true, characters: 0 });
+const emptyBox = (): Box => ({
+  draft: false,
+  simple: true,
+  characters: 0,
+  text: '',
+  digits: 0,
+});
 
 const newParser = (): InputParser => ({
   state: 'ground',
@@ -202,7 +220,7 @@ export class WrapperInputArbitrator {
       parser.state = 'ground';
       this.altKey(text.slice(1));
     } else {
-      for (const character of text) this.step(parser, character);
+      for (const character of text) this.step(parser, character, character === text);
       if (parser.state === 'csi' && parser.sequence === '') parser.introducer = '[';
       else if (parser.state === 'string' && parser.count === 0) parser.introducer = parser.sequence;
     }
@@ -220,6 +238,7 @@ export class WrapperInputArbitrator {
     const after = this.unsent.length > 0 && !this.isPromptUp() ? this.lastUnsent : 0;
     this.pendingEnters.push({
       draft: this.current.draft,
+      unsure: null,
       after,
       message: after > 0 ? message : '',
     });
@@ -237,6 +256,8 @@ export class WrapperInputArbitrator {
   /**
    * The harness reported that it took a message. That confirms one Enter, the oldest pending one, and
    * nothing else: a later Enter may have acted on a dialog, and text without an Enter was not sent.
+   * An unsure Enter is passed over unless the report is its text. One that was passed over went to a
+   * prompt, so a later certain Enter sent what it had left.
    *
    * An Enter that the harness never reports, such as one that ran a slash command, stays pending and
    * takes the next signal. The state then stays `draft` until Ctrl-C or Ctrl-U, never `clean` early.
@@ -246,13 +267,30 @@ export class WrapperInputArbitrator {
    * that text, or the message that Remi sent with the Enter. Without a text nothing is proved.
    */
   noteHarnessSubmit(reported?: string): void {
-    const enter = this.pendingEnters.shift();
+    const enter = this.takeEnter(reported);
     if (enter === undefined || reported === undefined || enter.after === 0) return;
     const before = this.unsent.filter((each) => each.number <= enter.after);
     const texts = [enter.message, ...before.map((each) => each.text)].map(comparable);
     const seen = comparable(reported);
     if (!texts.some((text) => text !== '' && seen.includes(text))) return;
     this.unsent = this.unsent.filter((each) => each.number > enter.after);
+  }
+
+  private takeEnter(reported: string | undefined): PendingEnter | undefined {
+    const enters = this.pendingEnters;
+    // Digits alone answered the prompt, or were a message of their own. Only then were they reported.
+    const first = enters.findIndex(
+      ({ unsure }) =>
+        unsure === null || unsure.text?.length !== unsure.digits || isReportOf(unsure, reported),
+    );
+    const oldest = enters[first];
+    if (oldest === undefined) return undefined;
+    const taken =
+      oldest.unsure === null || isReportOf(oldest.unsure, reported)
+        ? first
+        : enters.findIndex(({ unsure }) => unsure === null);
+    if (taken < 0) return undefined;
+    return enters.splice(0, taken + 1).at(-1);
   }
 
   /** Remi wrote this text, and no Enter certainly followed. It is a draft, and more: see `mayHoldText`. */
@@ -271,6 +309,7 @@ export class WrapperInputArbitrator {
   markDraft(): void {
     this.current.draft = true;
     this.current.simple = false;
+    this.current.text = null;
   }
 
   /** The write before this one ended in an introducer: read on, or take it for Alt and a key. */
@@ -294,7 +333,7 @@ export class WrapperInputArbitrator {
     parser.undecided = 0;
   }
 
-  private step(parser: InputParser, character: string): void {
+  private step(parser: InputParser, character: string, alone = false): void {
     if (parser.introducer !== null) {
       // No reply holds a control character, except the end of a string and an old mouse coordinate.
       if (parser.state !== 'mouse' && /^[\x00-\x06\x08-\x1a\x1c-\x1f\x7f-\x9f]$/.test(character)) {
@@ -310,7 +349,7 @@ export class WrapperInputArbitrator {
           return;
         }
         this.human(character);
-        this.key(character);
+        this.key(character, alone);
         return;
       case 'escape':
         this.escapeSequence(parser, character);
@@ -474,7 +513,8 @@ export class WrapperInputArbitrator {
     else this.editingKey();
   }
 
-  private key(character: string): void {
+  /** `alone`: the write that is being read is this one key. */
+  private key(character: string, alone = false): void {
     switch (character) {
       case '\r':
         this.enter();
@@ -488,7 +528,12 @@ export class WrapperInputArbitrator {
         return;
       case '\x03': // Ctrl-C
       case '\x15': // Ctrl-U
-        if (this.toPrompt) return;
+        if (this.toPrompt) {
+          // If it did reach the box, all that a report can hold is what is typed from here on.
+          this.current.text = '';
+          this.current.digits = 0;
+          return;
+        }
         this.unsent = this.unsent.map((each) => ({ ...each, cleared: true }));
         this.current = emptyBox();
         this.pendingEnters = [];
@@ -502,9 +547,15 @@ export class WrapperInputArbitrator {
       this.editingKey();
       return;
     }
-    this.current.draft = true;
-    this.current.characters += 1;
-    if (!SIMPLE_CHARACTER.test(character)) this.current.simple = false;
+    const box = this.current;
+    box.draft = true;
+    box.characters += 1;
+    if (!SIMPLE_CHARACTER.test(character)) box.simple = false;
+    if (box.text === null) return;
+    // Such a digit chooses an option. If the prompt was gone already, it is typing as any other.
+    if (alone && this.toPrompt && /^\d$/.test(character) && box.digits === box.text.length)
+      box.digits += 1;
+    box.text = box.text.length < MAX_TEXT ? box.text + character : null;
   }
 
   private altKey(character: string): void {
@@ -514,19 +565,37 @@ export class WrapperInputArbitrator {
 
   /** Moves the cursor or changes the draft in a way that is not counted. Alone, it is no draft. */
   private editingKey(): void {
-    if (this.current.draft) this.current.simple = false;
+    if (!this.current.draft) return;
+    this.current.simple = false;
+    this.current.text = null;
   }
 
   private backspace(): void {
-    if (this.toPrompt || !this.current.draft || !this.current.simple) return;
-    this.current.characters -= 1;
-    if (this.current.characters === 0) this.current = emptyBox();
+    const box = this.current;
+    if (!box.draft) return;
+    // One of these can delete more, or less, than one character of the text.
+    if (!box.simple) box.text = null;
+    if (box.text !== null) {
+      box.text = [...box.text].slice(0, -1).join('');
+      box.digits = Math.min(box.digits, box.text.length);
+    }
+    if (this.toPrompt || !box.simple) return;
+    box.characters -= 1;
+    if (box.characters === 0) this.current = emptyBox();
   }
 
   /** Enter does not clear a draft: it may have confirmed a dialog. The harness says what it took. */
   private enter(): void {
     // With nothing typed it most likely confirmed a dialog, and no submit signal follows.
-    if (this.current.draft && !this.toPrompt) this.noteEnter();
+    if (!this.current.draft) return;
+    if (!this.toPrompt) {
+      this.noteEnter();
+    } else if (this.unsent.length > 0) {
+      this.current.text = null;
+    } else {
+      this.pendingEnters.push({ draft: true, unsure: this.current, after: 0, message: '' });
+      this.current = emptyBox();
+    }
   }
 
   private human(raw: string): void {
@@ -537,6 +606,16 @@ export class WrapperInputArbitrator {
 /** Harnesses change tabs and line ends in what they report, so white space is not compared. */
 function comparable(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
+}
+
+/** Whether `reported` is all that was typed, perhaps without the digits that a prompt took. */
+function isReportOf({ text, digits }: Box, reported: string | undefined): boolean {
+  if (text === null || reported === undefined) return false;
+  const seen = comparable(reported);
+  if (seen === '') return false;
+  for (let taken = 0; taken <= digits; taken++)
+    if (comparable(text.slice(taken)) === seen) return true;
+  return false;
 }
 
 /** `CSI 27 u`, with or without a plain press event, whatever Caps Lock and Num Lock say. */

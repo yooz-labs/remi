@@ -183,6 +183,59 @@ describe('a key that went to a prompt', () => {
   });
 });
 
+describe('a person says No in the terminal, sends a message there and leaves', () => {
+  // The No is reported by nothing, so the prompt still counts as up while the message is typed.
+  const DOWN = '\x1b[B';
+  const NO = { 'arrows and Enter': [DOWN, DOWN, '\r'], 'a number': ['3'], both: ['3', '\r'] };
+  const type = async (...keys: string[]) => {
+    for (const key of keys) await it.type(key);
+  };
+  const accepted = async () => {
+    await it.ended();
+    const sent = it.send('from the phone');
+    const all = `${paste('from the phone')}\r`;
+    await until(() => it.bytes().endsWith(all), 'the message of the phone');
+    await it.took('from the phone');
+    expect(await sent).toMatchObject({ outcome: 'accepted' });
+  };
+
+  for (const [name, keys] of Object.entries(NO))
+    for (const held of [true, false])
+      test(`the phone can send: ${name}, ${held ? 'held' : 'released'}`, async () => {
+        await it.took('from the terminal');
+        await it.prompt();
+        if (!held) it.session.decisions.forceRelease('test');
+        await type(...keys, ...'fix it', '\r');
+        expect(it.driver.readiness()).toBe('prompt_up');
+        await it.took('fix it');
+        // The report also ends the prompt.
+        expect(it.driver.readiness()).not.toBe('prompt_up');
+        expect(it.pty.input).toMatchObject({ state: 'clean', mayHoldText: false });
+        await accepted();
+      });
+
+  test('a late report of an earlier message with the same words is not of this one', async () => {
+    await type(...'go', '\r');
+    await it.prompt();
+    await type(DOWN, '\r', ...'go', '\r');
+    await it.took('go');
+    await it.ended();
+    expect(await it.send('from the phone')).toEqual(refused('tui_busy'));
+    await it.took('go');
+    await accepted();
+  });
+
+  test('not while Remi left a text in the box', async () => {
+    await leave('delete it');
+    await it.prompt();
+    await type(DOWN, '\r', ...'fix it', '\r');
+    await it.took('fix it');
+    await it.ended();
+    expect(await it.send('from the phone')).toEqual(refused('tui_busy'));
+    expect(it.pty.input).toMatchObject({ unsentKind: 'message', mayHoldText: true });
+  });
+});
+
 describe('ordinary chat after a recovery that proves nothing', () => {
   // Stop still closes without typing then. The session was to end anyway.
   test('an edited text that was sent, once a person clears the box', async () => {

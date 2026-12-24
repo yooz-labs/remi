@@ -462,6 +462,98 @@ describe('WrapperInputArbitrator', () => {
     });
   });
 
+  describe('an Enter of a person while a prompt counted as up', () => {
+    /** All but `after` is written while the prompt counts as up. */
+    const during = (keys: readonly string[], after: readonly string[] = []) => {
+      let up = true;
+      const input = new WrapperInputArbitrator(() => up);
+      for (const key of keys) input.observeWrite(key, 'local');
+      up = false;
+      for (const key of after) input.observeWrite(key, 'local');
+      return input;
+    };
+    const LEFT = '\x1b[D';
+
+    test('counts when the report is all that was typed, and not when it only holds it', () => {
+      for (const [keys, reported, state] of [
+        [[...'fix it', '\r'], 'fix it', 'clean'],
+        [[...'fix it', '\r'], '  fix   it\n', 'clean'],
+        [[...'fix it', '\r'], 'please fix it', 'draft'],
+        [[...'fix it', '\r'], 'fix', 'draft'],
+        [[...'fix it', '\r'], '', 'draft'],
+        [[...'fix it', '\r'], undefined, 'draft'],
+        // Edits that can be followed.
+        [[...'fix ii', BACKSPACE, 't', '\r'], 'fix it', 'clean'],
+        [[...'no', '\x15', ...'fix it', '\r'], 'fix it', 'clean'],
+        [[...'no', '\x03', ...'fix it', '\r'], 'fix it', 'clean'],
+        [[...'no', '\x15', ...'fix it', '\r'], 'nofix it', 'draft'],
+        // And those that cannot.
+        [[...'fi it', LEFT, 'x', '\r'], 'fi ixt', 'draft'],
+        [[...'fix i', '\t', '\r'], 'fix i', 'draft'],
+        [['\x1b[200~fix it\x1b[201~', '\r'], 'fix it', 'draft'],
+        [[...'fix \u{1f600}', BACKSPACE, '\r'], 'fix', 'draft'],
+        // A number key that answered the prompt was not typed into the box, or it was.
+        [['3', ...'fix it', '\r'], 'fix it', 'clean'],
+        [['3', ...'fix it', '\r'], '3fix it', 'clean'],
+        [['1', '\r', '2', ...'fix it', '\r'], 'fix it', 'clean'],
+        [['1', ...'2 things', '\r'], '2 things', 'clean'],
+        [['3', '\r'], '3', 'clean'],
+        [['fix it 3', '\r'], 'fix it', 'draft'],
+        [['3fix it', '\r'], 'fix it', 'draft'],
+      ] as const) {
+        const input = during(keys);
+        input.noteHarnessSubmit(reported);
+        expect([keys, reported, input.state]).toEqual([keys, reported, state]);
+      }
+    });
+
+    test('waits behind an older one that has no report yet', () => {
+      let up = false;
+      const input = new WrapperInputArbitrator(() => up);
+      input.observeWrite('go\r', 'local');
+      up = true;
+      input.observeWrite('go\r', 'local');
+      input.noteHarnessSubmit('go');
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit('go');
+      expect(input.state).toBe('clean');
+      // Also behind another unsure one, which may have gone to the prompt with its text.
+      const two = during([...'one', '\r', ...'two', '\r']);
+      two.noteHarnessSubmit('two');
+      expect(two.state).toBe('draft');
+      two.noteHarnessSubmit('one');
+      expect(two.state).toBe('draft');
+      two.noteHarnessSubmit('two');
+      expect(two.state).toBe('clean');
+    });
+
+    test('is passed over by a later certain one, which sent all of the box', () => {
+      const input = during([...'fix', '\r'], [...' it', '\r']);
+      input.noteHarnessSubmit('fix it');
+      expect(input.state).toBe('clean');
+      // Or both sent a message, and each has its report.
+      const both = during([...'one', '\r'], [...'two', '\r']);
+      both.noteHarnessSubmit('one');
+      expect(both.state).toBe('draft');
+      both.noteHarnessSubmit('two');
+      expect(both.state).toBe('clean');
+      expect(during([...'fix', '\r'], ['\x15']).state).toBe('clean');
+    });
+
+    test('keeps what is typed after it, and counts for nothing with a text of Remi in the box', () => {
+      const typing = during([...'fix it', '\r'], ['n']);
+      typing.noteHarnessSubmit('fix it');
+      expect(typing.state).toBe('draft');
+      typing.observeWrite(BACKSPACE, 'local');
+      expect(typing.state).toBe('clean');
+      const left = new WrapperInputArbitrator(() => true);
+      left.noteUnsent('left', 'message');
+      left.observeWrite('fix it\r', 'local');
+      for (const reported of ['fix it', 'leftfix it', 'left']) left.noteHarnessSubmit(reported);
+      expect([left.state, left.unsentKind]).toEqual(['draft', 'message']);
+    });
+  });
+
   test('what Remi left stays a draft when an Enter is confirmed without its text', () => {
     const input = new WrapperInputArbitrator(noPrompt);
     input.noteUnsent('left', 'message');
