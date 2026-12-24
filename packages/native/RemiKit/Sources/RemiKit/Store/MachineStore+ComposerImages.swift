@@ -199,7 +199,11 @@ extension MachineStore {
     /// The row that kept it is gone.
     func dropSetAsideComposerImage(of messageID: String) {
         guard imageAttachmentRuntimes.values.contains(where: { $0.setAside?.messageID == messageID }) else { return }
-        Task { await releaseSetAsideComposerImages { $0 == messageID } }
+        let earlier = dismissedImageRelease
+        dismissedImageRelease = Task {
+            await earlier?.value
+            await releaseSetAsideComposerImages { $0 == messageID }
+        }
     }
 
     /// The app holds one staged image at a time, so a new selection anywhere takes the place of one that

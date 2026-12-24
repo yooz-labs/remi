@@ -51,6 +51,8 @@ public final class MachineStore {
     @ObservationIgnored var imageAttachmentRuntimes: [MachineSessionKey: SessionImageAttachmentRuntime] = [:]
     @ObservationIgnored var retiredImageCleanupRecordIDs: [MachineSessionKey: Set<UUID>] = [:]
     @ObservationIgnored var retiredImageSlotTasks: [MachineSessionKey: Task<Void, Never>] = [:]
+    /// Lets go of the image of a dismissed row. The next selection waits for it.
+    @ObservationIgnored var dismissedImageRelease: Task<Void, Never>?
     @ObservationIgnored var rehydratedBlockingImageRecordIDs: Set<UUID> = []
     @ObservationIgnored var activeImageAdmissions: [UUID: ActiveImageAttachmentAdmission] = [:]
     @ObservationIgnored var imageStorageHandle: ImageAttachmentStorageHandle?

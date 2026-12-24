@@ -856,6 +856,7 @@ extension MachineStore {
                 return
             }
         }
+        await dismissedImageRelease?.value
         await releaseSetAsideComposerImages()
         await cleanupSettledRuntime(for: key, confirmClearPossibleReference: false)
 
