@@ -117,26 +117,48 @@ describe('remi serve hub (integration, #542)', () => {
     // watcher must broadcast an updated list carrying the sibling's port.
     const liveDir = path.join(remiDir, 'live-sessions');
     fs.mkdirSync(liveDir, { recursive: true });
-    const siblingPort = hub.port + 1;
-    const entry = {
-      sessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      pid: process.pid,
-      wsPort: siblingPort,
-      hookPort: 0,
-      projectPath: hub.work,
-      name: 'fake-sibling',
-      startedAt: new Date().toISOString(),
-      claudeChildPid: process.pid,
+    const writeSibling = (sessionId: string, wsPort: number) => {
+      const entry = {
+        sessionId,
+        pid: process.pid,
+        wsPort,
+        hookPort: 0,
+        projectPath: hub.work,
+        name: 'fake-sibling',
+        startedAt: new Date().toISOString(),
+        claudeChildPid: process.pid,
+      };
+      // Write via temp file + rename, matching SessionRegistryFile.register, so
+      // listLive() cannot read a half-written file and unlink it as corrupt JSON.
+      const entryPath = path.join(liveDir, `${sessionId}.json`);
+      const tmpPath = `${entryPath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(entry));
+      fs.renameSync(tmpPath, entryPath);
     };
-    fs.writeFileSync(path.join(liveDir, `${entry.sessionId}.json`), JSON.stringify(entry));
 
+    // The watcher runs an initial census on arm(), so the first sibling can be
+    // observed without a file event. A second sibling published afterwards only
+    // broadcasts through the fs.watch event handler.
+    const firstPort = hub.port + 1;
+    writeSibling('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', firstPort);
     await pollUntil(
       () =>
         received.some(
-          (m) => m.type === 'session_list_response' && (m.daemonPorts ?? []).includes(siblingPort),
+          (m) => m.type === 'session_list_response' && (m.daemonPorts ?? []).includes(firstPort),
         ),
       10000,
-      'watcher broadcast with sibling port',
+      'watcher broadcast with first sibling port',
+    );
+
+    const secondPort = hub.port + 2;
+    writeSibling('bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee', secondPort);
+    await pollUntil(
+      () =>
+        received.some(
+          (m) => m.type === 'session_list_response' && (m.daemonPorts ?? []).includes(secondPort),
+        ),
+      10000,
+      'watcher broadcast with second sibling port',
     );
 
     ws.close();

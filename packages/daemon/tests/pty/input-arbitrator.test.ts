@@ -1,12 +1,25 @@
 import { describe, expect, test } from 'bun:test';
-import { WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
+import { type ProgramSignals, WrapperInputArbitrator } from '../../src/pty/input-arbitrator.ts';
+
+/** Most of these are about typing into the message box, with no prompt over it. */
+const noPrompt: ProgramSignals = {
+  promptUp: () => false,
+  atRest: () => true,
+  columns: () => 120,
+};
+/** The same, with a prompt while `up` says so. */
+const at = (up: (() => boolean) | undefined): ProgramSignals => ({ ...noPrompt, promptUp: up });
 
 function typed(...writes: string[]): WrapperInputArbitrator {
-  const input = new WrapperInputArbitrator();
+  const input = new WrapperInputArbitrator(noPrompt);
   for (const write of writes) input.observeWrite(write, 'local');
   return input;
 }
 const BACKSPACE = '\x7f';
+/** Who may write: anyone's own message, an older client, a Stop. */
+const may = (input: WrapperInputArbitrator) =>
+  [input.mayWrite('message'), input.mayWrite('appended'), input.mayWrite('exit')] as const;
+const NOBODY = [false, false, false] as const;
 
 /** Everything a terminal sends by itself on the input. */
 const REPLIES: Record<string, string> = {
@@ -34,7 +47,7 @@ const REPLIES: Record<string, string> = {
 
 describe('WrapperInputArbitrator', () => {
   test('is clean until something is typed', () => {
-    expect(new WrapperInputArbitrator().state).toBe('clean');
+    expect(new WrapperInputArbitrator(noPrompt).state).toBe('clean');
   });
 
   for (const [name, reply] of Object.entries(REPLIES)) {
@@ -113,33 +126,102 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('an editing key without a draft is none, and with one keeps it', () => {
-    for (const key of ['\x1b[A', '\x1b[1;5D', '\x1bOB', '\x1b[Z', '\x1b[3~', '\x01', '\x1bb']) {
+    for (const key of ['\x1b[B', '\x1b[1;5D', '\x1bOB', '\x1b[Z', '\x1b[3~', '\x01', '\x1bb']) {
       expect(typed(key).state).toBe('clean');
       expect(typed('a', key).state).toBe('draft');
     }
+    // These can bring a text into an empty box.
+    for (const key of ['\x1b[A', '\x1bOA', '\x10', '\x12', '\x13', '\x1f', '\x1b[95;5u'])
+      expect([key, typed(key).state]).toEqual([key, 'draft']);
   });
 
-  test('Ctrl-C and Ctrl-U clear a draft in every form a terminal sends', () => {
-    for (const clear of [
-      '\x03',
-      '\x15',
-      '\x1b[99;5u',
-      '\x1b[117;5u',
-      '\x1b[117:85;5u',
-      '\x1b[117;133u', // with Num Lock
-      '\x1b[27;5;117~',
-    ]) {
+  test('Ctrl-C clears a draft in every form a terminal sends', () => {
+    for (const clear of ['\x03', '\x1b[99;5u', '\x1b[99;69u', '\x1b[27;5;99~']) {
+      expect(typed('hello', clear).state).toBe('clean');
+      expect(typed('a\x1b[Db', clear).state).toBe('clean');
       expect(typed('\x1b[200~two\nlines\x1b[201~', clear).state).toBe('clean');
-      expect(typed('hello\r', clear).state).toBe('clean');
     }
-    // Neither a key release nor another key with Ctrl.
+  });
+
+  test('Ctrl-C clears after as many presses in a row as there can be turns to interrupt', () => {
+    const C = '\x03';
+    // One Enter waits for its report, so that the first press may only stop its turn.
+    expect(typed('hello\r', C).state).toBe('draft');
+    expect(typed('hello\r', C, C).state).toBe('clean');
+    expect(typed('hello\r', C, 'a', C).state).toBe('draft');
+    expect(typed('one\r', 'two\r', C, C).state).toBe('draft');
+    expect(typed('one\r', 'two\r', C, C, C).state).toBe('clean');
+    // The same with a turn, or when nobody knows.
+    for (const atRest of [() => false, undefined]) {
+      const input = new WrapperInputArbitrator({ ...noPrompt, atRest });
+      let interrupts = 0;
+      input.onInterrupt(() => interrupts++);
+      input.observeWrite('a', 'local');
+      input.observeWrite(C, 'local');
+      expect([input.state, interrupts]).toEqual(['draft', 1]);
+      input.observeWrite(C, 'local');
+      expect([input.state, interrupts]).toEqual(['clean', 1]);
+    }
+    // The first press closes what Ctrl-R or Ctrl-O opened.
+    expect(typed('\x12', C).state).toBe('draft');
+    expect(typed('\x12', C, C).state).toBe('clean');
+    // What Remi writes in between ends the row.
+    const input = typed('a\r', C);
+    input.noteUnsent('left', 'message');
+    input.observeWrite(C, 'local');
+    expect(may(input)).toEqual(NOBODY);
+  });
+
+  test('a report that comes after such a Ctrl-C is not of a later Enter', () => {
+    const input = typed('one\r', '\x03', '\x03', 'two\r');
+    input.noteHarnessSubmit('one');
+    expect(input.state).toBe('draft');
+    input.noteHarnessSubmit('two');
+    expect(input.state).toBe('clean');
+    // A command is never reported, and takes no report from the next message.
+    const command = typed('/model\r', '\x03', '\x03', 'two\r');
+    command.noteHarnessSubmit('two');
+    expect(command.state).toBe('clean');
+  });
+
+  test('Ctrl-U clears only what was plainly typed on one line', () => {
+    const U = '\x15';
+    for (const clear of [U, '\x1b[117;5u', '\x1b[27;5;117~']) {
+      expect(typed('hello', clear).state).toBe('clean');
+      expect(typed('hell\u00e9', BACKSPACE, 'o', clear).state).toBe('clean');
+    }
+    for (const [name, ...keys] of [
+      ['the cursor was moved', 'leftright', '\x1b[D'],
+      ['the cursor was moved back', 'left', '\x1b[D', '\x1b[C'],
+      ['another line', 'a', '\n', 'b'],
+      ['a paste', '\x1b[200~ab\x1b[201~'],
+      ['a completion', 'a\t'],
+      ['an older message', '\x1b[A'],
+      ['as wide as the box may be', 'x'.repeat(109)],
+      ['wide characters', '\u5b57'.repeat(55)],
+    ] as const)
+      expect([name, typed(...keys, U).state]).toEqual([name, 'draft']);
+    expect(typed('x'.repeat(108), U).state).toBe('clean');
+    // Never what Remi left, nor what an Enter may have left.
+    const left = typed('a');
+    left.noteUnsent('left', 'message');
+    left.observeWrite(U, 'local');
+    expect(may(left)).toEqual(NOBODY);
+    expect(typed('hello\r', U).state).toBe('draft');
+    const unknown = new WrapperInputArbitrator({ ...noPrompt, columns: undefined });
+    unknown.observeWrite('a', 'local');
+    unknown.observeWrite(U, 'local');
+    expect(unknown.state).toBe('draft');
+  });
+
+  test('neither a key release nor another key with Ctrl clears', () => {
     expect(typed('a', '\x1b[117;5:3u').state).toBe('draft');
     expect(typed('a', '\x1b[97;5u').state).toBe('draft');
   });
 
   test('control bytes inside a paste are its content', () => {
     expect(typed('\x1b[200~a\x15', 'b\x1b[2', '01~').state).toBe('draft');
-    expect(typed('\x1b[200~a\x1b[201~', '\x15').state).toBe('clean');
+    expect(typed('\x1b[200~a\x1b[201~', '\x03').state).toBe('clean');
   });
 
   test('Enter alone does not clear a draft; the submit signal does', () => {
@@ -157,7 +239,7 @@ describe('WrapperInputArbitrator', () => {
     expect(input.state).toBe('clean');
 
     // The same when Remi wrote the Enter.
-    const remi = new WrapperInputArbitrator();
+    const remi = new WrapperInputArbitrator(noPrompt);
     remi.noteEnter();
     remi.observeWrite('x', 'attach');
     remi.noteHarnessSubmit();
@@ -191,7 +273,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test("the signal for Remi's own message does not confirm a person's later Enter", () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     input.noteEnter();
     expect(input.state).toBe('clean');
     input.observeWrite('two\r', 'local');
@@ -201,25 +283,15 @@ describe('WrapperInputArbitrator', () => {
     expect(input.state).toBe('clean');
   });
 
-  test('an Enter that is never reported keeps the draft until Ctrl-U', () => {
-    const input = typed('/model\r', 'hello\r');
-    input.noteHarnessSubmit();
-    expect(input.state).toBe('draft');
-    input.observeWrite('\x15', 'local');
-    expect(input.state).toBe('clean');
-    input.observeWrite('again\r', 'local');
-    input.noteHarnessSubmit();
-    expect(input.state).toBe('clean');
-  });
-
-  test('markDraft stands for text nobody typed, and Ctrl-U clears it', () => {
-    const input = new WrapperInputArbitrator();
+  test('markDraft stands for text nobody typed, and Ctrl-C clears it', () => {
+    const input = new WrapperInputArbitrator(noPrompt);
     input.markDraft();
     expect(input.state).toBe('draft');
     expect(input.generation).toBe(0);
     input.observeWrite(BACKSPACE.repeat(50), 'local');
-    expect(input.state).toBe('draft');
     input.observeWrite('\x15', 'local');
+    expect(input.state).toBe('draft');
+    input.observeWrite('\x03', 'local');
     expect(input.state).toBe('clean');
   });
 
@@ -234,7 +306,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('bytes and text are read alike, also a character split across two writes', () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     const bytes = new TextEncoder().encode('é');
     input.observeWrite(bytes.slice(0, 1), 'attach');
     input.observeWrite(bytes.slice(1), 'attach');
@@ -244,7 +316,7 @@ describe('WrapperInputArbitrator', () => {
   });
 
   test('the two origins do not share an unfinished sequence', () => {
-    const input = new WrapperInputArbitrator();
+    const input = new WrapperInputArbitrator(noPrompt);
     input.observeWrite('\x1b]11;rgb:', 'local');
     input.observeWrite('a', 'attach');
     expect(input.state).toBe('draft');
@@ -281,7 +353,7 @@ describe('WrapperInputArbitrator', () => {
     for (const alt of ['\x1b]', '\x1bP', '\x1b[', '\x1b_']) {
       expect(typed(alt).state).toBe('clean');
       expect(typed(alt, 'h', BACKSPACE).state).toBe('clean');
-      expect(typed('a', alt, '\x15').state).toBe('clean');
+      expect(typed('a', alt, '\x03').state).toBe('clean');
       let escapes = 0;
       const input = typed(alt);
       input.onBareEscape(() => escapes++);
@@ -293,7 +365,7 @@ describe('WrapperInputArbitrator', () => {
   test('a paste whose start is split is still one paste', () => {
     const input = typed('\x1b[', '200~a\x15b\x1b[201~');
     expect([input.state, input.generation]).toEqual(['draft', 15]);
-    input.observeWrite('\x15', 'local');
+    input.observeWrite('\x03', 'local');
     expect(input.state).toBe('clean');
   });
 
@@ -355,7 +427,7 @@ describe('WrapperInputArbitrator', () => {
 
   describe('bare Escape', () => {
     const escapes = (...writes: string[]) => {
-      const input = new WrapperInputArbitrator();
+      const input = new WrapperInputArbitrator(noPrompt);
       const seen: string[] = [];
       input.onBareEscape((origin) => seen.push(origin));
       for (const write of writes) input.observeWrite(write, 'attach');
@@ -396,5 +468,223 @@ describe('WrapperInputArbitrator', () => {
       input.observeWrite('\x1b', 'local');
       expect(seen).toBe(1);
     });
+  });
+
+  describe('a key that went to a prompt', () => {
+    const CLEARING = {
+      'Ctrl-C': '\x03',
+      'Ctrl-U': '\x15',
+      'Ctrl-U, kitty form': '\x1b[117;5u',
+      Backspace: BACKSPACE,
+    };
+    const UP: Record<string, (() => boolean) | undefined> = {
+      'is up': () => true,
+      'is not known': undefined,
+      'cannot be read': () => {
+        throw new Error('no signal');
+      },
+    };
+    for (const [when, promptUp] of Object.entries(UP))
+      test(`clears nothing while a prompt ${when}`, () => {
+        for (const [name, key] of Object.entries(CLEARING)) {
+          const input = new WrapperInputArbitrator(at(promptUp));
+          input.observeWrite('a', 'local');
+          input.observeWrite(key, 'local');
+          input.observeWrite(key, 'local');
+          expect([name, input.state]).toEqual([name, 'draft']);
+          const left = new WrapperInputArbitrator(at(promptUp));
+          left.noteUnsent('left', 'message');
+          left.observeWrite(key, 'local');
+          expect([name, may(left)]).toEqual([name, NOBODY]);
+        }
+      });
+
+    test('is told by the prompt at that key, not before or after it', () => {
+      let up = true;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.noteUnsent('left', 'message');
+      input.observeWrite('\x03', 'local');
+      up = false;
+      expect(may(input)).toEqual(NOBODY);
+      input.observeWrite('\x03', 'local');
+      up = true;
+      // A Stop still wants the proof.
+      expect(may(input)).toEqual([true, true, false]);
+    });
+
+    test('is no Enter that a report can confirm, whoever pressed it', () => {
+      for (const enter of [
+        (input: WrapperInputArbitrator) => input.observeWrite('\r', 'local'),
+        (input: WrapperInputArbitrator) => input.noteEnter('left'),
+      ]) {
+        let up = true;
+        const input = new WrapperInputArbitrator(at(() => up));
+        input.noteUnsent('left', 'message');
+        enter(input);
+        up = false;
+        input.noteHarnessSubmit('left');
+        expect(may(input)).toEqual(NOBODY);
+        // The next one, in the box, is.
+        input.observeWrite('x', 'local');
+        input.observeWrite('\r', 'local');
+        input.noteHarnessSubmit('leftx');
+        expect(may(input)).toEqual([true, true, true]);
+      }
+    });
+  });
+
+  describe('an Enter of a person while a prompt counted as up', () => {
+    /** All but `after` is written while the prompt counts as up. */
+    const during = (keys: readonly string[], after: readonly string[] = []) => {
+      let up = true;
+      const input = new WrapperInputArbitrator(at(() => up));
+      for (const key of keys) input.observeWrite(key, 'local');
+      up = false;
+      for (const key of after) input.observeWrite(key, 'local');
+      return input;
+    };
+    const LEFT = '\x1b[D';
+
+    test('counts when the report is all that was typed, and not when it only holds it', () => {
+      for (const [keys, reported, state] of [
+        [[...'fix it', '\r'], 'fix it', 'clean'],
+        [[...'fix it', '\r'], '  fix   it\n', 'clean'],
+        [[...'fix it', '\r'], 'please fix it', 'draft'],
+        [[...'fix it', '\r'], 'fix', 'draft'],
+        [[...'fix it', '\r'], '', 'draft'],
+        [[...'fix it', '\r'], undefined, 'draft'],
+        // Edits that can be followed.
+        [[...'fix ii', BACKSPACE, 't', '\r'], 'fix it', 'clean'],
+        // And those that cannot.
+        [[...'no', '\x15', ...'fix it', '\r'], 'fix it', 'draft'],
+        [[...'no', '\x03', ...'fix it', '\r'], 'fix it', 'draft'],
+        [[...'no', '\x15', ...'fix it', '\r'], 'nofix it', 'draft'],
+        [[...'fi it', LEFT, 'x', '\r'], 'fi ixt', 'draft'],
+        [[...'fix i', '\t', '\r'], 'fix i', 'draft'],
+        [['\x1b[200~fix it\x1b[201~', '\r'], 'fix it', 'draft'],
+        [[...'fix \u{1f600}', BACKSPACE, '\r'], 'fix', 'draft'],
+        // A number key that answered the prompt was not typed into the box, or it was.
+        [['3', ...'fix it', '\r'], 'fix it', 'clean'],
+        [['3', ...'fix it', '\r'], '3fix it', 'clean'],
+        // Only the first key at a prompt surely went to it.
+        [['1', '\r', '2', ...'fix it', '\r'], 'fix it', 'draft'],
+        [['1', '\r', ...'fix it', '\r'], 'fix it', 'clean'],
+        [['1', ...'2 things', '\r'], '2 things', 'clean'],
+        [['3', '\r'], '3', 'clean'],
+        [['fix it 3', '\r'], 'fix it', 'draft'],
+        [['3fix it', '\r'], 'fix it', 'draft'],
+      ] as const) {
+        const input = during(keys);
+        input.noteHarnessSubmit(reported);
+        expect([keys, reported, input.state]).toEqual([keys, reported, state]);
+      }
+    });
+
+    test('waits behind an older one that has no report yet', () => {
+      let up = false;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite('go\r', 'local');
+      up = true;
+      input.observeWrite('go\r', 'local');
+      input.noteHarnessSubmit('go');
+      expect(input.state).toBe('draft');
+      input.noteHarnessSubmit('go');
+      expect(input.state).toBe('clean');
+      // Also behind another unsure one, which may have gone to the prompt with its text.
+      const two = during([...'one', '\r', ...'two', '\r']);
+      two.noteHarnessSubmit('two');
+      expect(two.state).toBe('draft');
+      two.noteHarnessSubmit('one');
+      expect(two.state).toBe('draft');
+      two.noteHarnessSubmit('two');
+      expect(two.state).toBe('clean');
+    });
+
+    test('is passed over by a later certain one, which sent all of the box', () => {
+      const input = during([...'fix', '\r'], [...' it', '\r']);
+      input.noteHarnessSubmit('fix it');
+      expect(input.state).toBe('clean');
+      // Or both sent a message, and each has its report.
+      const both = during([...'one', '\r'], [...'two', '\r']);
+      both.noteHarnessSubmit('one');
+      expect(both.state).toBe('draft');
+      both.noteHarnessSubmit('two');
+      expect(both.state).toBe('clean');
+      expect(during([...'fix', '\r'], ['\x03']).state).toBe('draft');
+      expect(during([...'fix', '\r'], ['\x03', '\x03']).state).toBe('clean');
+    });
+
+    test('keeps what is typed after it, and counts for nothing with a text of Remi in the box', () => {
+      const typing = during([...'fix it', '\r'], ['n']);
+      typing.noteHarnessSubmit('fix it');
+      expect(typing.state).toBe('draft');
+      typing.observeWrite(BACKSPACE, 'local');
+      expect(typing.state).toBe('clean');
+      const left = new WrapperInputArbitrator(at(() => true));
+      left.noteUnsent('left', 'message');
+      left.observeWrite('fix it\r', 'local');
+      for (const reported of ['fix it', 'leftfix it', 'left']) left.noteHarnessSubmit(reported);
+      expect(may(left)).toEqual(NOBODY);
+    });
+
+    test('counts beside a text of Remi that a person has cleared', () => {
+      let up = false;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.noteUnsent('left', 'message');
+      input.observeWrite('\x03', 'local');
+      up = true;
+      for (const key of [...'fix it', '\r']) input.observeWrite(key, 'local');
+      expect(input.mayWrite('message')).toBe(false);
+      input.noteHarnessSubmit('fix it');
+      expect(may(input)).toEqual([true, true, false]);
+    });
+  });
+
+  test('a number key is no draft once it is proved that it chose an option', () => {
+    for (const [keys, state] of [
+      [['1'], 'clean'],
+      [['\x1b[I', '1', '\x1b[O'], 'clean'],
+      [['1', '2'], 'draft'],
+      [['1', 'a'], 'draft'],
+      [['1', 'a', BACKSPACE], 'draft'],
+      [['12'], 'draft'],
+      [['1', '\r'], 'draft'],
+      [['\x1b[B', '1'], 'draft'],
+      [['a', '1'], 'draft'],
+      // The message went out, and the digit begins the next one.
+      [[...'fix it', '\r', '1'], 'draft'],
+    ] as const) {
+      let up = false;
+      const input = new WrapperInputArbitrator(at(() => up));
+      input.observeWrite('\x1b[I', 'local'); // Sees that no prompt is up yet.
+      up = true;
+      for (const key of keys) input.observeWrite(key, 'local');
+      input.noteChosen();
+      expect([keys, input.state]).toEqual([keys, state]);
+    }
+    const box = typed('1');
+    box.noteChosen();
+    expect(box.state).toBe('draft');
+  });
+
+  test('what Remi left stays a draft when an Enter is confirmed without its text', () => {
+    const input = new WrapperInputArbitrator(noPrompt);
+    input.noteUnsent('left', 'message');
+    input.observeWrite('\r', 'local');
+    input.noteHarnessSubmit(); // As at the end of a command.
+    expect(may(input)).toEqual(NOBODY);
+    // A person clears the box. Chat goes on, and only a Stop still wants the proof.
+    input.observeWrite('\x03', 'local');
+    expect(may(input)).toEqual([true, true, false]);
+  });
+
+  test('an older client takes a draft and an image along, and nobody else does', () => {
+    expect(may(typed('mine'))).toEqual([false, true, false]);
+    const image = new WrapperInputArbitrator(noPrompt);
+    image.noteUnsent(' @"/a" ', 'insertion');
+    expect(may(image)).toEqual([false, true, false]);
+    const back = new WrapperInputArbitrator(noPrompt);
+    back.setMayComeBack(true);
+    expect(may(back)).toEqual([false, true, false]);
   });
 });

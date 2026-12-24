@@ -254,6 +254,8 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
         log(`[Stop] ${sessionName}'s binding cannot be checked; forcing close`);
       } else {
         const runtime = session.runtime;
+        // The box is read here, at each write, because a Send that is queued before this Stop can
+        // still leave its text there. The Enter would send that text with the exit input after it.
         terminal
           .submitInput(exitInput, () => {
             let valid =
@@ -266,6 +268,12 @@ export function createSessionHandlers(deps: SessionHandlerDeps) {
                 (bindingStore.getIdentity(sessionId)?.harnessSessionId ?? null) ===
                   capturedBinding &&
                 (promptUp?.(sessionId) ?? null) === null;
+              if (valid && !terminal.input.mayWrite('exit')) {
+                log(
+                  `[Stop] ${sessionName}'s message box may hold text that was not sent; not typing ${exitInput} into it, forcing close`,
+                );
+                valid = false;
+              }
             } catch {
               valid = false;
             }

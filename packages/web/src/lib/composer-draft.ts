@@ -1,6 +1,6 @@
 /**
  * The draft of a session: the text in its message box, its reply and its images. The box owns the
- * text while it is on screen and saves it on every change (#226). A send clears the draft once the
+ * text while it is on screen and saves it as a person changes it (#226). A send clears the draft once the
  * message was taken.
  *
  * A refusal brings the message back as a whole, and only into a draft that nobody touched since. The
@@ -27,7 +27,8 @@ export interface UnsentMessage {
 /** The text of a message box on screen. */
 export interface DraftBox {
   read(): string;
-  write(text: string): void;
+  /** Replace the text on screen. What is saved does not change. */
+  show(text: string): void;
 }
 
 const boxes = new Map<string, DraftBox>();
@@ -52,19 +53,44 @@ export function savedDraft(key: string): string {
   }
 }
 
-/** Replace the text. False when it could not be kept: no box is on screen and nothing can be saved. */
-export function writeDraft(key: string, text: string): boolean {
-  const box = boxes.get(key);
-  if (box) {
-    box.write(text);
-    return true;
-  }
+/** What a person typed. An empty text removes the key, so that no visited session leaves one behind. */
+export function saveDraft(key: string, text: string): boolean {
   try {
     if (text) localStorage.setItem(key, text);
     else localStorage.removeItem(key);
     return true;
   } catch {
-    return false;
+    return false; // Storage may be full or disabled (private mode).
+  }
+}
+
+/**
+ * Put a message back into the draft: saved and shown in this one step, and only while no tab has saved
+ * another one. False, and nothing changed, otherwise, and when the text could not be kept: no box is on
+ * screen and nothing can be saved.
+ */
+export function restoreDraft(key: string, text: string): boolean {
+  if (savedDraft(key) !== '') return false;
+  const box = boxes.get(key);
+  if (!saveDraft(key, text) && !box) return false;
+  box?.show(text);
+  return true;
+}
+
+/** Show what another tab saved. The box saves nothing for it. */
+export function showSavedDraft(key: string): void {
+  boxes.get(key)?.show(savedDraft(key));
+}
+
+/**
+ * A Send took `sent` out of the box, so it goes from the storage too. A draft that another tab saved
+ * since stays: this tab never showed it, and nobody sent it.
+ */
+export function clearSentDraft(key: string, sent: string): void {
+  try {
+    if (localStorage.getItem(key) === sent) localStorage.removeItem(key);
+  } catch {
+    // Storage may be disabled (private mode).
   }
 }
 

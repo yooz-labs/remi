@@ -79,6 +79,15 @@ export interface PTYSessionConfig {
    * the output that holds it was passed on, because a terminal can detach. Default: always true.
    */
   readonly hasLocalTerminal?: () => boolean;
+
+  /**
+   * Whether a prompt is up in the program, by the signal that chat and Stop read. It decides whether a
+   * person's key reached the message box (`input`). Left out, a prompt counts as up.
+   */
+  readonly promptUp?: () => boolean;
+
+  /** Whether nothing runs in the program, so that a Ctrl-C clears its box. Left out, something may. */
+  readonly atRest?: () => boolean;
 }
 
 /** Injectable scheduling boundary for the text-to-Enter pause. Production uses a 50 ms delay. */
@@ -165,7 +174,7 @@ export class PTYSession {
   readonly createdAt: Timestamp;
 
   private state: SessionState = 'created';
-  private readonly config: Required<PTYSessionConfig>;
+  private readonly config: Required<Omit<PTYSessionConfig, 'promptUp' | 'atRest'>>;
   private readonly events: Partial<PTYSessionEvents>;
   private readonly submitDelay: () => Promise<void>;
 
@@ -178,7 +187,8 @@ export class PTYSession {
   /** The terminal modes the program has set, read from its output. */
   readonly modes = new VtModeObserver();
   /** What a person typed into this terminal and has not sent. */
-  readonly input = new WrapperInputArbitrator();
+  readonly input: WrapperInputArbitrator;
+  private columns: number;
   /** The state the program reports about itself (OSC 7501). */
   readonly agentState = new AgentStateObserver({
     onQuery: () => this.answerAgentStateQuery(),
@@ -200,6 +210,12 @@ export class PTYSession {
   ) {
     this.id = generateId();
     this.createdAt = now();
+    this.columns = (config.size ?? DEFAULT_SIZE).cols;
+    this.input = new WrapperInputArbitrator({
+      promptUp: config.promptUp,
+      atRest: config.atRest,
+      columns: () => this.columns,
+    });
     this.events = events;
     this.submitDelay =
       dependencies.submitDelay ?? (() => new Promise((resolve) => setTimeout(resolve, 50)));
@@ -415,7 +431,7 @@ export class PTYSession {
       }
       if (!guard()) return false;
       // Before the write, because a write that fails may have left a part of the text.
-      this.input.markDraft();
+      this.input.noteUnsent(text, 'insertion');
       this.termWrite(text);
       return true;
     });
@@ -442,7 +458,7 @@ export class PTYSession {
    *
    * With the target `dialog`, `input` does not wait for a submit signal for this Enter. Otherwise
    * the next message's signal would be taken for it, and that message would stay a draft (U1a).
-   * A message whose text was written and whose Enter was not leaves `input` a draft.
+   * A message whose text was written and whose Enter was not is noted there as unsent.
    */
   async submitInput(
     text: string,
@@ -463,10 +479,11 @@ export class PTYSession {
       // The caller's attachment/binding/prompt can change while queued (#1488).
       if (guard && !guard('text')) return;
       const wasEmpty = this.input.state === 'clean';
-      // Write the text first
-      this.termWrite(text);
+      let tried = false;
       let entered = false;
       try {
+        // Write the text first. A write that fails may have left a part of it.
+        this.termWrite(text);
         // Small delay to let Claude Code process the text
         await this.submitDelay();
 
@@ -476,12 +493,13 @@ export class PTYSession {
         // A prompt can also appear during the text-to-Enter delay (#1488).
         if (guard && !guard('enter')) return;
         // Send CR (Enter key) separately
+        tried = true;
         this.termWrite('\r');
         entered = true;
       } finally {
         if (target === 'message') {
           if (entered) this.noteMessageEnter(text, wasEmpty);
-          else this.input.markDraft();
+          else this.input.noteUnsent(text, 'message', tried);
         }
       }
     });
@@ -499,8 +517,8 @@ export class PTYSession {
    * every `ENTER_RETRY_MS` for at most `ENTER_RETRY_LIMIT_MS`. An Enter that was written, or whose
    * write failed, is never written again.
    *
-   * Text left without its Enter is never cleaned up. `input` then counts it as a draft. This method
-   * does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
+   * Text left without an Enter that certainly followed is never cleaned up. `input` then notes it as
+   * unsent, which is also a draft. This method does not read `input`: while `input.state` is `draft` the caller must refuse the next message,
    * or it is appended to that text.
    */
   async submitBracketedInput(text: string, commit: InputCommit): Promise<BracketedInputResult> {
@@ -530,11 +548,12 @@ export class PTYSession {
           return 'submitted';
         }
         if (enter === 'failed') {
-          this.input.markDraft();
+          // The Enter may have arrived. Only a report of a later Enter would say so.
+          this.input.noteUnsent(text, 'message', true);
           return 'unknown';
         }
       }
-      this.input.markDraft();
+      this.input.noteUnsent(text, 'message');
       return 'partial';
     });
   }
@@ -606,7 +625,7 @@ export class PTYSession {
   private noteMessageEnter(text: string, wasEmpty: boolean): void {
     // Read again: what an Escape put back may have been found while the text was on its way.
     const alone = wasEmpty && this.input.state === 'clean';
-    this.input.noteEnter();
+    this.input.noteEnter(text);
     for (const listener of [...this.messageEnterListeners]) {
       this.isolate(() => listener(text, alone));
     }
@@ -719,6 +738,7 @@ export class PTYSession {
 
     const actual = { cols: size.cols, rows: size.rows };
     this.process.terminal.resize(actual.cols, actual.rows);
+    this.columns = actual.cols;
     this.observeRead((observer) => observer.resized(Object.freeze(actual)));
   }
 

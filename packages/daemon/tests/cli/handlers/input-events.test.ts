@@ -10,6 +10,7 @@ import { createInputHandlers, trackerScreenDeps } from '../../../src/cli/handler
 import { promptUpDeps } from '../../../src/cli/handlers/prompt-up.ts';
 import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.ts';
 import { optionsFromSuggestions } from '../../../src/hooks/hook-event-bridge.ts';
+import { WrapperInputArbitrator } from '../../../src/pty/input-arbitrator.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
@@ -38,6 +39,8 @@ function fakePTY(capture: {
       if (capture.writeError) throw capture.writeError;
       capture.writes.push(content);
     },
+    // The real reading of the message box, which is empty here.
+    input: new WrapperInputArbitrator(),
     submitInput: async (content: string) => {
       if (capture.submitError) throw capture.submitError;
       capture.submits.push(content);
@@ -2549,6 +2552,8 @@ describe('createInputHandlers', () => {
         {
           id: generateId(),
           write: () => {},
+          // The real reading of the message box, which is empty here.
+          input: new WrapperInputArbitrator(),
           submitInput: async (content: string) => {
             await new Promise((r) => setTimeout(r, 50));
             if (opts.submitFails) throw new Error('test: PTY write failed');
@@ -3035,6 +3040,8 @@ describe('createInputHandlers', () => {
       const pty = {
         id: generateId(),
         write: () => {},
+        // The real reading of the message box, which is empty here.
+        input: new WrapperInputArbitrator(),
         submitInput: async (
           content: string,
           guard?: (phase: 'text' | 'enter') => boolean,
@@ -3098,6 +3105,8 @@ describe('createInputHandlers', () => {
       return {
         id: generateId(),
         write: () => {},
+        // The real reading of the message box, which is empty here.
+        input: new WrapperInputArbitrator(),
         submitInput: async (
           content: string,
           guard?: (phase: 'text' | 'enter') => boolean,

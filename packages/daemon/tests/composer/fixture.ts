@@ -12,6 +12,7 @@ import { SubagentViewRegistry } from '../../src/api/subagent-view-registry.ts';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { createInputHandlers } from '../../src/cli/handlers/input-events.ts';
 import { promptUpDeps } from '../../src/cli/handlers/prompt-up.ts';
+import { createSessionHandlers } from '../../src/cli/handlers/session-events.ts';
 import { __resetLoggerForTests, configureLogger } from '../../src/cli/logger.ts';
 import { createMessageApiForSession } from '../../src/cli/session-phases/message-api-setup.ts';
 import {
@@ -41,6 +42,7 @@ import { SessionRegistry, normalizeHarnessSession } from '../../src/session/sess
 import { SessionStore } from '../../src/session/session-store.ts';
 import { TranscriptDiscovery, type TranscriptWatcher } from '../../src/transcript/index.ts';
 import { FakeAppServer } from '../helpers/fake-app-server.ts';
+import { emptySidecar, noProfiles, noRecord } from '../helpers/no-profiles-policy.ts';
 
 export type HarnessName = 'claude' | 'codex' | 'agy';
 
@@ -144,6 +146,8 @@ export interface Launched {
   legacy(text: string): Promise<void>;
   /** What the older client was sent back. */
   readonly replies: ProtocolMessage[];
+  /** A client's Stop, through the real handler with the harness's own exit input. */
+  stop(): void;
 }
 
 export class Fixtures {
@@ -213,7 +217,11 @@ export class Fixtures {
     process.env['PATH'] = `${bin}:/usr/bin:/bin`;
     process.env['INERT_DIR'] = inert;
 
-    const registry = new SessionRegistry({ orphanTimeoutMs: 60_000 });
+    let closed: (sessionId: UUID) => void = () => {};
+    const registry = new SessionRegistry(
+      { orphanTimeoutMs: 60_000 },
+      { onSessionClosed: (id) => closed(id) },
+    );
     this.cleanups.push(() => registry.shutdown());
     const store = new SessionStore(path.join(directory, 'sessions.json'));
     const bindings = new SessionBindingStore(store);
@@ -308,6 +316,30 @@ export class Fixtures {
         () => session.decisions.screen,
       ),
     });
+    const discovery = new TranscriptDiscovery({ projectsDir: path.join(directory, 'projects') });
+    const stops = createSessionHandlers({
+      profiles: noProfiles,
+      sidecar: emptySidecar,
+      profileOfSession: noRecord,
+      visibleLivePorts: () => [],
+      sessionRegistry: registry,
+      bindingStore: bindings,
+      transcriptDiscovery: discovery,
+      harness: { gracefulExitInput: parts.exitInput, transcriptPath: () => null },
+      liveSessionsRegistry: live,
+      currentPort: common.currentPort,
+      untrackConnection: () => {},
+      onConnectionRemoved: () => {},
+      send: (_id, message) => {
+        replies.push(message);
+        return true;
+      },
+      ...promptUpDeps(
+        () => session.decisions,
+        () => session.decisions.screen,
+      ),
+    });
+    closed = stops.resolveStopOnClose;
     const composer = composerOf(launch);
     if (name !== 'codex') await print(PASTE_ON);
 
@@ -356,6 +388,7 @@ export class Fixtures {
       legacy: (text) =>
         handlers.onUserInput(connection, sessionId, text, false, undefined, generateId() as UUID),
       replies,
+      stop: () => stops.onKillSessionRequest(connection, sessionId, generateId()),
     };
   }
 
@@ -369,7 +402,7 @@ export class Fixtures {
     this.cleanups.push(() => {
       for (const timer of timers.values()) clearInterval(timer);
     });
-    const session = await new ClaudeHarness(discovery, {
+    const harness = new ClaudeHarness(discovery, {
       ...common,
       transcriptDiscovery: discovery,
       transcriptWatchers: watchers,
@@ -390,7 +423,8 @@ export class Fixtures {
       hookServer: () => server,
       observeLocalPtyOutput: () => {},
       sessionNotifiers: new Map(),
-    }).createSession(context);
+    });
+    const session = await harness.createSession(context);
     const claudeId = common.bindingStore.get(context.sessionId)?.claudeSessionId;
     const transcript = path.join(directory, 'transcript.jsonl');
     const post = (
@@ -416,6 +450,7 @@ export class Fixtures {
     let held = new AbortController();
     return {
       session,
+      exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
       transcriptRead: () => {
@@ -467,16 +502,18 @@ export class Fixtures {
     }));
     server.onRequest('turn/start', () => ({ turn: { id: turn } }));
     server.onRequest('turn/steer', () => ({ turnId: turn }));
-    const session = new CodexHarness({
+    const harness = new CodexHarness({
       ...common,
       env: () => ({ CODEX_HOME: server.codexHome }),
       legacyWriters: () => [],
       remiVersion: 'test',
       log: () => {},
       appServer: { backoff: { initialMs: 10, maxMs: 40 } },
-    }).createSession({ ...context, extraArgs: ['resume', thread] });
+    });
+    const session = harness.createSession({ ...context, extraArgs: ['resume', thread] });
     return {
       session,
+      exitInput: harness.gracefulExitInput,
       server,
       beforeTurn: (effect: () => unknown) => {
         beforeTurn = effect;
@@ -508,7 +545,7 @@ export class Fixtures {
   }
 
   private agy(context: HarnessLaunchContext, common: Common, directory: string, inert: string) {
-    const session = new AgyHarness({
+    const harness = new AgyHarness({
       ...common,
       hooksDir: path.join(directory, 'hooks'),
       env: () => process.env,
@@ -518,7 +555,8 @@ export class Fixtures {
       maxBulletLength: () => 200,
       log: () => {},
       trustNoticeDelayMs: 60_000,
-    }).createSession({ ...context, passThrough: true });
+    });
+    const session = harness.createSession({ ...context, passThrough: true });
     const conversation = '019abcde-1111-7222-8333-444455556666';
     /** Runs the command that Remi installed for this hook, as agy does. */
     const run = async (event: string, payload: Record<string, unknown>) => {
@@ -547,6 +585,7 @@ export class Fixtures {
     };
     return {
       session,
+      exitInput: harness.gracefulExitInput,
       server: null,
       beforeTurn: undefined,
       transcriptRead: () => null,

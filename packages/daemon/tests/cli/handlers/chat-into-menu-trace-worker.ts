@@ -19,6 +19,7 @@ import { QuestionPresenceTracker } from '../../../src/api/question-presence-trac
 import { createInputHandlers, trackerScreenDeps } from '../../../src/cli/handlers/input-events.ts';
 import { promptUpDeps } from '../../../src/cli/handlers/prompt-up.ts';
 import { configureLogger } from '../../../src/cli/logger.ts';
+import { WrapperInputArbitrator } from '../../../src/pty/input-arbitrator.ts';
 import type { PTYSession } from '../../../src/pty/pty-session.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
@@ -31,6 +32,8 @@ const submits: string[] = [];
 const pty = {
   id: generateId(),
   write: () => {},
+  // The real reading of the message box, which is empty here.
+  input: new WrapperInputArbitrator(),
   submitInput: async (content: string) => {
     submits.push(content);
   },

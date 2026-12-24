@@ -17,7 +17,7 @@ import type { ProtocolMessage, UUID } from '@remi/shared';
 import { PROMPT_WAITING_ERROR_CODE } from '@remi/shared';
 import { QuestionPresenceTracker } from '../../../src/api/question-presence-tracker.ts';
 import { createInputHandlers, trackerScreenDeps } from '../../../src/cli/handlers/input-events.ts';
-import { promptUpDeps } from '../../../src/cli/handlers/prompt-up.ts';
+import { promptUpDeps, promptUpFor } from '../../../src/cli/handlers/prompt-up.ts';
 import { __resetLoggerForTests, configureLogger } from '../../../src/cli/logger.ts';
 import { HookEventBridge } from '../../../src/hooks/hook-event-bridge.ts';
 import type {
@@ -29,7 +29,10 @@ import { OutputProcessor } from '../../../src/parser/output-processor.ts';
 import { SessionBindingStore } from '../../../src/session/session-binding-store.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
-import { WRAPPED_DIRECTORY_DIALOG } from '../../parser/fixtures/claude-dialogs.ts';
+import {
+  SWITCH_MODEL_DIALOG,
+  WRAPPED_DIRECTORY_DIALOG,
+} from '../../parser/fixtures/claude-dialogs.ts';
 import { CID, type PtyCapture, errorsOf, fakeMessageAPI, fakePTY } from './menu-test-helpers.ts';
 
 /** One recorded PTY event of a live AskUserQuestion capture
@@ -116,6 +119,18 @@ describe('chat guard driven by the real OutputProcessor (#1140)', () => {
       const errors = errorsOf(sent);
       expect(errors).toHaveLength(1);
       expect(errors[0]?.code).toBe(PROMPT_WAITING_ERROR_CODE);
+    });
+
+    test("Claude's model switch dialog refuses an older client's chat and raises promptUp", async () => {
+      screen(SWITCH_MODEL_DIALOG);
+      expect(observedValues()).toEqual(['1', '2']);
+      // The composer's driver reads the same signal; composer/conformance.ts covers that it does.
+      expect(promptUpFor(undefined, tracker)).toBe('menu');
+
+      await handlers.onUserInput(CID, sessionId, 'now add the test', false);
+
+      expect(pty.submits).toEqual([]);
+      expect(errorsOf(sent).map((e) => e.code)).toEqual([PROMPT_WAITING_ERROR_CODE]);
     });
 
     test('a subprocess (y/n) prompt is observed with options y/n and still takes chat text', async () => {

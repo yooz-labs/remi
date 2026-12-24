@@ -16,6 +16,8 @@ import {
   type UUID,
   type UnlockedIdentity,
   composerPath,
+  createError,
+  createHelloAck,
   createIdentity,
   relayV2,
 } from '@remi/shared';
@@ -515,6 +517,98 @@ describe('the path rule', () => {
     routes.hello(ack(V097_CAPABILITIES), binding);
     expect(routes.get('one')?.path).toBe('legacy');
   });
+
+  describe('a full table takes the next hello', () => {
+    const binding = { harness: 'claude', harnessSessionId: null };
+    const ack = (sessionId: string | null, capabilities: readonly string[] = COMPOSER_CAPABILITIES) =>
+      ({
+        protocolVersion: 1,
+        capabilities,
+        sessionId,
+        attachState: 'attached',
+      }) as unknown as HelloAckMessage;
+    const full = () => {
+      const routes = new ComposerRoutes('relay');
+      routes.hello(ack(null), binding);
+      for (let n = 1; n <= 64; n++) routes.hello(ack(`s${n}`), binding);
+      expect(routes.all).toHaveLength(64);
+      return routes;
+    };
+
+    const lost = (sessionId: string) =>
+      createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
+        sessionId,
+      });
+    /** What the connection manager passes. */
+    const relay = (selected?: string, pendingSession: string | null = null) => ({
+      mode: 'relay' as const,
+      relayResumeSessionId: selected,
+      composer: { pendingSession },
+    });
+
+    test('and forgets the sessions that ended, were left or were lost before any other', () => {
+      const routes = full();
+      routes.detach('s5');
+      routes.detach('s60');
+      routes.bind('s60', binding);
+      routes.lost(lost('s61'));
+      expect(routes.path('s60')).toBe('unified');
+      expect(routes.get('s61')).toMatchObject({ path: 'unified', attachState: 'attached' });
+      routes.hello(ack('new'), binding, relay('new'));
+      expect(routes.path('new')).toBe('unified');
+      expect(routes.all).toHaveLength(62);
+      expect(['s1', 's5', 's60', 's61'].map((id) => routes.path(id))).toEqual([
+        'unified',
+        'wait',
+        'wait',
+        'wait',
+      ]);
+    });
+
+    test('and forgets the one opened longest ago of those that never said they are attached', () => {
+      const routes = new ComposerRoutes('relay');
+      routes.hello(ack(null), binding);
+      const queued = (id: string) => ({ ...ack(id), attachState: 'queued' as const });
+      for (let n = 1; n <= 64; n++) routes.hello(queued(`s${n}`), binding, relay(`s${n}`));
+      routes.hello(queued('s1'), binding, relay('s1')); // Opened again, so `s2` is now the oldest.
+      routes.hello(ack('new'), binding, relay('new'));
+      expect(routes.all).toHaveLength(64);
+      expect(['new', 's1', 's2', 's3'].map((id) => routes.path(id))).toEqual([
+        'unified',
+        'unified',
+        'wait',
+        'unified',
+      ]);
+    });
+
+    test('and never forgets an open one: attached, selected or with a message on its way', () => {
+      const routes = full();
+      // Only `s1` is still attached. The others closed, and no update said that they ended.
+      for (let n = 2; n <= 64; n++) routes.lost(lost(`s${n}`));
+      for (let n = 65; n <= 200; n++) {
+        routes.hello(ack(`s${n}`), binding, relay('s2', 's3'));
+        routes.lost(lost(`s${n}`));
+      }
+      expect(routes.path('s200')).toBe('unified');
+      expect(routes.all.length).toBeLessThanOrEqual(64);
+      expect(['s1', 's2', 's3', 's4'].map((id) => routes.path(id))).toEqual([
+        'unified',
+        'unified',
+        'unified',
+        'wait',
+      ]);
+      routes.hello(ack('s1', V097_CAPABILITIES), binding, relay('s1'));
+      expect(routes.path('s1')).toBe('unified');
+    });
+
+    test('and grows rather than refuse one while all are attached', () => {
+      const routes = full();
+      routes.hello(ack('new'), binding, relay('new'));
+      expect(routes.path('new')).toBe('unified');
+      expect(routes.path('s1')).toBe('unified');
+      expect(routes.all).toHaveLength(65);
+    });
+  });
 });
 
 describe('a v0.9.7 daemon gets the frames of v0.9.7', () => {
@@ -609,7 +703,7 @@ test(
     cleanups.push(
       registerDraftBox(key, {
         read: () => shown,
-        write: (text) => {
+        show: (text) => {
           shown = text;
         },
       }),
@@ -864,6 +958,10 @@ describe('every result code', () => {
 
 describe('a late refusal of a message with a reply and an image', () => {
   /** Queued, so that the draft can change before the refusal. `refuse` ends its lifetime. */
+  const expireQueue = (child: ReturnType<ComposerFixture['child']>) => {
+    for (const entry of Reflect.get(Reflect.get(child.composer, 'queue'), 'entries'))
+      Reflect.set(entry, 'expiresAt', 0);
+  };
   const queued = async (
     options: ComposerFixtureOptions = { mode: 'direct', harnesses: ['opencode'] },
   ) => {
@@ -879,11 +977,17 @@ describe('a late refusal of a message with a reply and an image', () => {
     expect(app.send('older')).toBe(true);
     await app.until(() => outcomeOf(app) === 'queued', 'the message to be queued');
     expect(draftOf(app)).toEqual(EMPTY);
-    const refuse = () => {
-      for (const entry of Reflect.get(Reflect.get(child.composer, 'queue'), 'entries'))
-        Reflect.set(entry, 'expiresAt', 0);
-    };
-    return { fixture, app, child, refuse };
+    return { fixture, app, child, refuse: () => expireQueue(child) };
+  };
+  /** The message box on screen, in a session that is busy and queues. */
+  const boxed = async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['opencode'] });
+    const child = fixture.child('opencode');
+    app.direct(child.port);
+    await app.open(child.sessionId);
+    await app.ready();
+    await child.command('busy');
+    return { app, child, box: await app.box() };
   };
   const quoted = (content: string) => ({ id: crypto.randomUUID(), content }) as unknown as UIMessage;
   type Draft = { text: string; reply: string | null; images: string[] };
@@ -986,6 +1090,69 @@ describe('a late refusal of a message with a reply and an image', () => {
     localStorage.setItem(draftKeyOf(app.now().session.activeSessionId ?? ''), 'from another tab');
 
   test(
+    'stays on its row when another tab saved a newer draft before this tab sent its older one',
+    async () => {
+      const { app, child, box } = await boxed();
+      await box.type('older');
+      elsewhere(app);
+      expect(box.text).toBe('older');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && box.text === '', 'the hand-off');
+      await Bun.sleep(50); // Longer than the box takes to save itself.
+      expect(app.draft).toBe('from another tab');
+      expireQueue(child);
+      await app.until(() => outcomeOf(app) === 'refused' || app.refusal, 'the refusal');
+      await Bun.sleep(50);
+      expect(app.draft).toBe('from another tab');
+      expect(box.text).toBe('');
+      expect(app.rows).toMatchObject([{ state: 'failed', unsent: { text: 'older' } }]);
+      // Asked for it, the person sees what is in the way first.
+      putBack(app);
+      await app.until(() => box.text === 'from another tab', 'the newer draft');
+      expect(app.rows).toHaveLength(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'comes back saved in the same step, so a draft that another tab saves next stays',
+    async () => {
+      const { app, child, box } = await boxed();
+      await box.type('older');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && box.text === '', 'the hand-off');
+      await box.type('newer');
+      expireQueue(child);
+      await app.until(() => outcomeOf(app) === 'refused', 'the row to be refused');
+      await box.type('');
+      putBack(app);
+      // Before React runs any effect of this tab.
+      expect(app.draft).toBe('older');
+      elsewhere(app);
+      await app.until(() => box.text === 'older' && app.rows.length === 0, 'the whole message');
+      await Bun.sleep(50);
+      expect(app.draft).toBe('from another tab');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'leaves no saved draft behind, and comes back into it, when no other tab touched it',
+    async () => {
+      const { app, child, box } = await boxed();
+      await box.type(' older ');
+      expect(box.send()).toBe(true);
+      await app.until(() => outcomeOf(app) === 'queued' && app.draft === '', 'the hand-off');
+      expireQueue(child);
+      await app.until(() => box.text === 'older' && app.draft === 'older', 'the message');
+      expect(app.rows).toEqual([]);
+      // Emptied by the person, the box takes the saved text with it, as before.
+      await box.type('');
+    },
+    TIMEOUT,
+  );
+
+  test(
     'stays on its row when another tab saved a draft, and the box is not on screen',
     async () => {
       const { app, refuse } = await queued();
@@ -1012,7 +1179,7 @@ describe('a late refusal of a message with a reply and an image', () => {
       cleanups.push(
         registerDraftBox(draftKeyOf(app.now().session.activeSessionId ?? ''), {
           read: () => shown,
-          write: (text) => {
+          show: (text) => {
             shown = text;
           },
         }),
@@ -1356,6 +1523,50 @@ describe('on relay, both ends have to speak the composer', () => {
     TIMEOUT,
   );
 });
+
+test(
+  'on relay, a session that the hub has lost is the one that a full table forgets',
+  async () => {
+    const hub: { tell?: (message: Parameters<HubRelay['sendRaw']>[1]) => void } = {};
+    class TellingHub extends HubRelay {
+      override sendRaw(...args: Parameters<HubRelay['sendRaw']>): ReturnType<HubRelay['sendRaw']> {
+        hub.tell = (message) => void super.sendRaw(args[0], message);
+        return super.sendRaw(...args);
+      }
+    }
+    const { fixture, app } = await start({
+      mode: 'relay',
+      harnesses: ['claude'],
+      hub: { relay: TellingHub, capabilities: DAEMON_CAPABILITIES },
+    });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    const routes = () => app.connections[0]?.composerRoutes ?? [];
+    const hello = (n: number) =>
+      hub.tell?.(
+        createHelloAck('1.0.0', `s${n}` as UUID, {
+          attachState: 'attached',
+          capabilities: [...COMPOSER_CAPABILITIES],
+        }),
+      );
+    for (let n = 2; n <= 64; n++) hello(n);
+    await app.until(() => routes().length === 64, 'a full table');
+    // What the hub sends when a session's own connection closes.
+    hub.tell?.(
+      createError('SESSION_NOT_FOUND', 'Child connection closed; pending delivery uncertain', {
+        sessionId: 's40',
+      }),
+    );
+    hello(65);
+    await app.until(() => routes().some((each) => each.sessionId === 's65'), 'the next session');
+    const ids = routes().map((each) => each.sessionId);
+    expect(ids).toHaveLength(64);
+    expect(ids).not.toContain('s40');
+    expect(ids).toContain(child.sessionId);
+  },
+  TIMEOUT,
+);
 
 describe('on relay, nothing goes out until the session and the hub have both said hello', () => {
   /** Holds one of the two acks back until `release`: the hub's own, or the session's. */

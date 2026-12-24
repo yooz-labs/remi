@@ -700,6 +700,14 @@ export class ClaudeInboxWriter implements InboxWriter {
     );
   }
 
+  /**
+   * There may be text in the box, of Remi or of a person, and this message's Enter would send it too.
+   * Like a prompt, that waits for a person at the terminal. A hand-back does not empty the box.
+   */
+  private holdsText(): boolean {
+    return this.deps.pty()?.input.mayWrite('message') === false;
+  }
+
   /** A positive observation that is current right now. */
   private observedReady(): boolean {
     if (this.idle) return true;
@@ -708,7 +716,7 @@ export class ClaudeInboxWriter implements InboxWriter {
 
   readiness(): InboxReadiness {
     if (this.incarnation() === null) return 'unavailable';
-    if (this.promptOpen()) return 'prompt_up';
+    if (this.promptOpen() || this.holdsText()) return 'prompt_up';
     return this.observedReady() ? 'ready' : 'busy';
   }
 
@@ -733,6 +741,8 @@ export class ClaudeInboxWriter implements InboxWriter {
       // status but idle arrived since the generation it was claimed at.
       if (this.humanGeneration !== humanAt) return 'busy';
       if (this.statusGeneration !== statusAt) return 'busy';
+      // From here on the box holds this message's own text.
+      if (phase === 'text' && this.holdsText()) return 'prompt_up';
       // Claiming consumes readiness, so it is read before the text only.
       if (phase === 'text' && !this.observedReady()) return 'busy';
       return null;
