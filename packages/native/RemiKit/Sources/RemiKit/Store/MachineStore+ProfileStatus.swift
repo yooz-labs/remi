@@ -92,8 +92,8 @@ public struct KnownProfileSettings: Sendable, Equatable {
 /// The store's own state for profile status, by `MachineState.id`.
 struct ProfileStatusState {
     enum Work {
-        /// `checkedMeanwhile`: the profiles whose check was answered while this list was under way.
-        case list(@MainActor (ProfileStatusOutcome) -> Void, checkedMeanwhile: Set<String> = [])
+        /// `checkedMeanwhile`: the answers to checks that arrived while this list was under way, by profile.
+        case list(@MainActor (ProfileStatusOutcome) -> Void, checkedMeanwhile: [String: ProfileStatusEntry] = [:])
         /// `before` holds the check time of each harness that was known at the press.
         case check(profileID: String, before: [String: String], @MainActor (ProfileCheckOutcome) -> Void)
         case settings(profileID: String, @MainActor (ProfileSettingsOutcome) -> Void)
@@ -284,10 +284,8 @@ extension MachineStore {
         case (.list(let onResult, let checked), .status(let response)):
             if let refused = response.refused { return onResult(.refused(refused)) }
             // A check that was answered while the machine made this list is the newer of the two.
-            let newer = (lastKnownProfileStatus(machineID: machineID)?.profiles ?? []).filter { checked.contains($0.id) }
-            let known = KnownProfileStatus(
-                profiles: response.profiles.map { entry in newer.first { $0.id == entry.id } ?? entry },
-                observedAt: Date(), machineKey: key)
+            let known = KnownProfileStatus(profiles: response.profiles.map { checked[$0.id] ?? $0 },
+                                           observedAt: Date(), machineKey: key)
             profileStatus.known[machineID] = known
             let listed = Set(known.profiles.map(\.id))
             profileStatus.settings[machineID] = profileStatus.settings[machineID]?.filter { listed.contains($0.key) }
@@ -326,7 +324,7 @@ extension MachineStore {
     private func noteCheckedProfile(_ entry: ProfileStatusEntry, on route: AccountProfileRoute) {
         for (id, pending) in profileStatus.pending where pending.route == route {
             if case .list(let onResult, let checked) = pending.work {
-                profileStatus.pending[id]?.work = .list(onResult, checkedMeanwhile: checked.union([entry.id]))
+                profileStatus.pending[id]?.work = .list(onResult, checkedMeanwhile: checked.merging([entry.id: entry]) { $1 })
             }
         }
         guard var known = lastKnownProfileStatus(machineID: route.machineID) else { return }

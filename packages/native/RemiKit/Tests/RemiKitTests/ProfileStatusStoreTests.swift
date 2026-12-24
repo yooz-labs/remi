@@ -200,7 +200,7 @@ struct ProfileStatusStoreTests {
         let bench = bench()
         defer { bench.store.stop() }
         try admit(bench)
-        try answer(bench, try bench.list(), [row("work", "signed_out"), row("lab", "signed_out")])
+        // Also while the first list is made, when no earlier one is known.
         let list = try bench.list()
         guard case .sent(let check) = bench.check() else { Issue.record("Not sent"); return }
         try answer(bench, check.requestID, [row("work", at: "2026-01-01T00:01:00.000Z")])
