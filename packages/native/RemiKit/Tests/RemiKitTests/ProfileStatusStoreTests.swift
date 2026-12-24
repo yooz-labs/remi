@@ -218,9 +218,9 @@ struct ProfileStatusStoreTests {
         bench.store.ownedReplaceConnectionGeneration(Self.studio)
         try answer(bench, current.requestID, [row("work")], generation: generation)
         #expect(signIns(bench) == ["work": .signedOut])
-        #expect(bench.checks.isEmpty)
+        #expect(bench.checks == [.failed(.connectionLost)])
 
-        // The stale request does not hold up the next press, and ends once.
+        // It ended with its connection, once, and does not hold up the next press.
         try admit(bench)
         guard case .sent = bench.check() else { Issue.record("Not sent"); return }
         #expect(bench.checks == [.failed(.connectionLost)])
@@ -440,10 +440,12 @@ struct ProfileStatusStoreTests {
             routes: [Self.studio, relay], machinePublicKey: RelayCrypto.b64(key))
         let bench = Bench(MachineStore(profiles: [profile], identity: ClientIdentity(), clientVersion: "test", clientId: "test"))
         defer { bench.store.stop() }
-        try admit(bench, key: key)
+        let direct = bench.store.machines[0].endpoint
+        #expect(direct.relayPin == nil)
+        try admit(bench, direct, key: key)
         try await waitForAnswers(bench)
         // No connection starts in this test, so the relay does not connect.
-        bench.store.setConnectionPreference(.relayOnly, for: Self.studio)
+        bench.store.setConnectionPreference(.relayOnly, for: direct)
         #expect(bench.checks == [.failed(.connectionLost)])
         #expect(bench.statuses.count == 1)
         #expect(bench.store.profileStatus.pending.isEmpty)
