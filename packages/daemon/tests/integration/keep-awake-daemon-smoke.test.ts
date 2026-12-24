@@ -11,6 +11,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 import { reserveRange } from '../session/port-test-helpers.ts';
 import { CLI_TS, makeIsolatedDirs, pollUntil } from './hub-test-utils.ts';
 
@@ -81,6 +82,7 @@ smoke(
     const port = await reserveRange(1);
     expect(port).toBeGreaterThan(18790);
     const env = {
+      ...NO_AGENT_STATE,
       HOME: home,
       REMI_HOME: remiHome,
       // Only the fake and the system directories, and a login shell that

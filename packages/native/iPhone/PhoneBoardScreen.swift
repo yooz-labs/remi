@@ -687,7 +687,7 @@ struct PhoneBoardScreen: View {
         Button(action: action) {
             HStack(spacing: RemiTheme.Spacing.xxs) {
                 Text(title).lineLimit(1)
-                Text("\(count)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(count)").foregroundStyle(selected || highlight ? .primary : .secondary).monospacedDigit()
             }
             .font(.subheadline.weight(selected ? .semibold : .regular))
             .padding(.horizontal, RemiTheme.Spacing.s)
@@ -715,6 +715,7 @@ struct PhoneBoardScreen: View {
             } actions: {
                 Button("Add a machine", systemImage: "desktopcomputer.and.arrow.down", action: onPresentPairing)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
                     .controlSize(.large)
             }
             .padding(.top, RemiTheme.Spacing.xl)

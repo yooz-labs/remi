@@ -1,6 +1,6 @@
 # Remi Roadmap
 
-Updated 2026-12-21 for repository state `0.9.7-dev.1` (following `v0.9.6`).
+Updated 2026-12-23 for repository state `0.9.9-dev.1` (following `v0.9.8`).
 
 This page tracks where remi stands, where active work lives, and where
 standing decisions and historical plans are archived. It states only what ships
@@ -8,13 +8,13 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
 
 ## Quick Navigation
 
-- **Standing architecture decisions (ADRs):** [decisions/README.md](decisions/README.md) (`0001`–`0052`)
+- **Standing architecture decisions (ADRs):** [decisions/README.md](decisions/README.md) (`0001`–`0053`)
 - **Historical plans & validation diaries:** [archive/](archive/README.md), including [archive/2026-q4/](archive/2026-q4/) (completed 2026-10 to 2026-12 issue plans, R5/R6/R7 diaries, and qualification notes)
 - **Active cleanup & CI work:** tracked on the `epic/repo-cleanup-and-ci` branch
 - **Deleted qualification JSON receipts:** preserved in git history at commit `c57aa1cd` (see `docs/terminal-*.md` for human-readable summaries)
 - **Agent reference docs:** `docs/agent-reference/` (`hub-mode.md`, `transport-auth-pairing.md`, `questions-and-notifications.md`, `harnesses-and-codex.md`)
 
-## Where Things Stand (`0.9.7-dev.1`)
+## Where Things Stand (`0.9.9-dev.1`)
 
 - **Supported hosts ([ADR 0040](decisions/0040-supported-host-platforms.md)):**
   Apple Silicon macOS (M1+), Linux ARM64, and Linux x86_64.
@@ -24,8 +24,13 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
   wins and nothing is typed into a PTY for a hook-backed binary prompt).
 - **Harnesses ([ADR 0032](decisions/0032-harness-seam-and-identity-shim.md), [ADR 0033](decisions/0033-codex-adapter-app-server.md)):**
   Claude Code is the default harness; Codex runs via its shared app-server; and
-  Antigravity (`agy` PTY plus opt-in headless ACP) is implemented under
+  Antigravity (`agy`, interactive PTY only) is implemented under
   `packages/daemon/src/harness/agy/`.
+  Launch, resume and create read one table, `HARNESS_LAUNCH`.
+- **One message box ([ADR 0053](decisions/0053-unified-composer.md)):**
+  Web, Mac and iPhone send text to every harness, and images to Claude and Codex,
+  through `composer_submit_request`, on signed Direct and on the relay.
+  Older clients, daemons and hubs keep the older paths.
 - **Transport, auth & push defaults ([ADR 0009](decisions/0009-transport-encryption-scope.md), [ADR 0024](decisions/0024-loopback-bind-default.md), [ADR 0034](decisions/0034-relay-v2-protocol.md), [ADR 0037](decisions/0037-pairing-by-qr-with-terminal-approval.md)):**
   Loopback bind (`127.0.0.1`) and authentication (`auth.enabled = "auto"`) are
   on by default. Unknown keys require explicit terminal approval via
@@ -68,4 +73,7 @@ in source or is tracked as open work (see [ADR 0011](decisions/0011-verify-befor
    structured chat, media staging, profiles, and terminal view on signed Mac
    and iPhone builds.
 4. **Release hygiene:** keep `AGENTS.md`, ADRs, and this roadmap aligned with
-   what ships in code before cutting the next release from `0.9.7-dev.1`.
+   what ships in code before cutting the next release from `0.9.9-dev.1`.
+5. **OpenCode adapter:** starts after the one-message-box work is in `develop`
+   and OpenCode is installed on the test Mac. It must need no change in the web,
+   Mac or iPhone client.

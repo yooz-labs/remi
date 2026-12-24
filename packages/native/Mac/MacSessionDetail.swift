@@ -915,6 +915,7 @@ private struct MacSessionToolbarHeader: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(RemiTheme.Color.accentFill)
                 .controlSize(.small)
                 .disabled(session.isResuming)
                 .help("Resume this session")

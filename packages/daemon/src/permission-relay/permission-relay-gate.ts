@@ -1235,16 +1235,18 @@ export class PermissionRelayGate {
    * tool_input + agent_id match, or exact tool_use_id match when both sides
    * carry one) so it can only ever touch the ONE question it matches. A no-op
    * when no open escalation matches.
+   *
+   * Returns whether it resolved exactly the prompt of this call, paired by its id.
    */
   cancelExternallyResolved(
     observed: ObservedToolCall,
     reason: string,
     opts: { readonly toolFinished?: boolean; readonly resolvedBy?: ResolvedBy } = {},
-  ): void {
+  ): boolean {
     const match = this.findOpenQuestionMatching(observed);
     if (!match) {
       if (opts.toolFinished === true) this.releaseUnpairedStructuredHold(observed, reason);
-      return;
+      return false;
     }
     if (!match.byId && this.holds.has(match.qid)) {
       // #1126: a name + input match with no paired id may belong to another,
@@ -1254,7 +1256,7 @@ export class PermissionRelayGate {
         `[AutoApprove ${this.sessionTag}] Held ${match.qid.slice(0, 8)} matched ${reason} by name and input only; released to the terminal`,
       );
       this.releaseWithNotice(match.qid, 'released', reason);
-      return;
+      return false;
     }
     // #1235: only a match paired by tool_use_id names a cause. A run is then the terminal's answer
     // (a phone answer retires the card's signature first, so it cannot match), unless the caller
@@ -1262,6 +1264,7 @@ export class PermissionRelayGate {
     // identical call, so it names nothing, PermissionDenied included (#1292 review).
     const resolvedBy = match.byId ? (opts.resolvedBy ?? 'terminal') : undefined;
     this.resolveSupersededQuestion(match.qid, reason, observed.toolName, resolvedBy);
+    return match.byId;
   }
 
   /**

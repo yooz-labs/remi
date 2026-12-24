@@ -1,0 +1,8 @@
+[test]
+# The repo-root bunfig.toml's preloads, for `bun test` started in this folder:
+# Bun does not search parent directories for bunfig.toml. The first gives the
+# tests a throwaway home folder (#1998).
+preload = [
+  "../daemon/tests/throwaway-home.ts",
+  "../daemon/tests/debug/test-harness-marker.ts",
+]

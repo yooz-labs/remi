@@ -7,6 +7,7 @@ import { createIdentity } from '@remi/shared';
 import { IdentityStore } from '../../src/auth/identity-store.ts';
 import { type PushTriggerOptions, sendPushTrigger } from '../../src/notifications/push-client.ts';
 import { RelayDeviceStore } from '../../src/remote/relay-device-store.ts';
+import { NO_AGENT_STATE } from '../helpers/no-agent-state.ts';
 
 let directory: string;
 let server: ReturnType<typeof Bun.serve>;
@@ -153,7 +154,12 @@ test('legacy sender actual child diagnostics omit token, content and arbitrary r
   const module = new URL('../../src/notifications/push-client.ts', import.meta.url).href;
   const script = `import {sendPushTrigger} from ${JSON.stringify(module)};try { await sendPushTrigger(${JSON.stringify(server.url.origin)}, 'PRIVATE_TOKEN_SENTINEL', ${JSON.stringify({ ...options(), title: 'PRIVATE_TITLE_SENTINEL', body: 'PRIVATE_BODY_SENTINEL' })}); } catch(e) { console.log(e instanceof Error ? e.message : 'UNKNOWN'); }`;
   const child = Bun.spawn([process.execPath, '-e', script], {
-    env: { HOME: directory, REMI_HOME: directory, PATH: process.env['PATH'] ?? '' },
+    env: {
+      ...NO_AGENT_STATE,
+      HOME: directory,
+      REMI_HOME: directory,
+      PATH: process.env['PATH'] ?? '',
+    },
     stdout: 'pipe',
     stderr: 'pipe',
   });

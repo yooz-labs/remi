@@ -18,13 +18,15 @@ const workerFiles = folders.map((folder, index) => `${folder}/case-${index}.test
 function fixture(): string {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'remi-ci-batches-')));
   fixtures.push(directory);
-  for (const file of [
-    'bunfig.toml',
-    'packages/daemon/tests/debug/test-harness-marker.ts',
-    'packages/daemon/tests/unset-remi-home.ts',
-  ]) {
+  for (const file of ['bunfig.toml', 'packages/daemon/tests/debug/test-harness-marker.ts']) {
     write(directory, file, fs.readFileSync(path.join(root, file), 'utf8'));
   }
+  // The fixture's runs inherit this process's throwaway home (#1998), and the preload that makes
+  // one would add its own lines to the coverage that these tests count.
+  const config = fs.readFileSync(path.join(directory, 'bunfig.toml'), 'utf8');
+  const homePreload = '  "./packages/daemon/tests/throwaway-home.ts",\n';
+  expect(config).toContain(homePreload);
+  write(directory, 'bunfig.toml', config.replace(homePreload, ''));
   return directory;
 }
 

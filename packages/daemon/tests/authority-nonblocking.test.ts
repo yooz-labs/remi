@@ -12,6 +12,7 @@ import {
   withInterprocessFileLock,
   withInterprocessFileLockNonblocking,
 } from '../src/storage/interprocess-file-lock.ts';
+import { childEnv } from './helpers/child-env.ts';
 
 let directory: string;
 let file: string;
@@ -33,7 +34,7 @@ afterEach(async () => {
 test('one nonwaiting acquisition refuses a real live writer without running the decision', async () => {
   const child = Bun.spawn(
     [process.execPath, path.join(import.meta.dir, 'lock-holder-worker.ts'), directory, '2600'],
-    { cwd: directory, env: {}, stdout: 'pipe', stderr: 'pipe' },
+    { cwd: directory, env: childEnv(), stdout: 'pipe', stderr: 'pipe' },
   );
   children.push(child);
   const deadline = performance.now() + 3000;
@@ -198,7 +199,7 @@ test('a real waiting writer cannot interleave inside a nonwaiting epoch decision
     expect(fs.existsSync(`${file}.lock`)).toBe(true);
     const child = Bun.spawn([process.execPath, '-e', script], {
       cwd: directory,
-      env: {},
+      env: childEnv(),
       stdout: 'pipe',
       stderr: 'pipe',
     });

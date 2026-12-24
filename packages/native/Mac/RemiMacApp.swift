@@ -87,6 +87,7 @@ struct RemiMacApp: App {
                 notifications.retryStartup()
             }
             .buttonStyle(.glassProminent)
+            .tint(RemiTheme.Color.accentFill)
         }
     }
 

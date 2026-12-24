@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { StatusWriter } from '../../src/cli/status-writer.ts';
 import { buildStatuslineScript, installStatusLine } from '../../src/cli/statusline-installer.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
 describe('buildStatuslineScript', () => {
   test('interpolates the remi directory into REMI_STATUS_FILE', () => {
@@ -58,7 +59,7 @@ describe('buildStatuslineScript', () => {
 test('generated script renders safe literal profile labels', () => {
   expect(
     spawnSync('/bin/bash', ['-c', 'command -v jq'], {
-      env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
+      env: childEnv({ PATH: '/opt/homebrew/bin:/usr/bin:/bin' }),
     }).status,
   ).toBe(0);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remi-display-'));

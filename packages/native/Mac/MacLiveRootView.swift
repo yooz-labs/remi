@@ -1868,6 +1868,7 @@ private struct MacInboxDetailState: View {
             if needsYouSessionCount > 0 {
                 Button("Open the next conversation that needs you", action: onOpenNext)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -1927,12 +1928,7 @@ private struct MacWorkspaceGroupLabel: View {
             Spacer(minLength: RemiTheme.Spacing.xs)
 
             if let questionCount = summary.questionCount {
-                Label("\(questionCount)", systemImage: "questionmark.bubble.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(RemiTheme.Color.attentionInk)
-                    .padding(.horizontal, RemiTheme.Spacing.xs)
-                    .padding(.vertical, RemiTheme.Spacing.xxxs)
-                    .background(RemiTheme.Color.attention, in: Capsule())
+                RemiQuestionCountBadge(count: questionCount)
             } else {
                 // A single session needs no count; the folder path is in the tooltip and the
                 // conversation header.
@@ -2044,9 +2040,7 @@ private struct MacCompactSessionRow: View {
                     Spacer(minLength: RemiTheme.Spacing.xs)
 
                     if session.openQuestionCount > 0 {
-                        Label("\(session.openQuestionCount)", systemImage: "questionmark.bubble.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(RemiTheme.Color.attentionInk)
+                        RemiQuestionCountBadge(count: session.openQuestionCount)
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -2063,7 +2057,7 @@ private struct MacCompactSessionRow: View {
                 if let resumeError = session.resumeError {
                     Text(resumeError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(RemiTheme.Color.failure)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -2127,6 +2121,7 @@ private struct MacNoSessionsState: View {
         } actions: {
             Button("New session", systemImage: "plus", action: onNewSession)
                 .buttonStyle(.borderedProminent)
+                .tint(RemiTheme.Color.accentFill)
         }
     }
 }
@@ -2144,6 +2139,7 @@ private struct MacSelectSessionState: View {
             if canCreateSession {
                 Button("New session", systemImage: "plus", action: onNewSession)
                     .buttonStyle(.glassProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -2323,6 +2319,7 @@ private struct MacAuthorizationState: View {
                 if let onRetry {
                     Button("3. Retry connection", systemImage: "arrow.clockwise", action: onRetry)
                         .buttonStyle(.borderedProminent)
+                        .tint(RemiTheme.Color.accentFill)
                         .frame(minHeight: RemiTheme.Size.minimumTapTarget)
                 }
             }
@@ -2388,6 +2385,7 @@ private struct MacConnectionUnavailableState: View {
             if let onRetry {
                 Button("Retry connection", systemImage: "arrow.clockwise", action: onRetry)
                     .buttonStyle(.borderedProminent)
+                    .tint(RemiTheme.Color.accentFill)
             }
         }
     }
@@ -2460,7 +2458,7 @@ struct MacAddMachineSheet: View {
                             .foregroundStyle(.secondary)
                         if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     } else if draft.mode == .pairingCode {
                         TextField("remi://pair#…", text: $draft.pairingCode)
@@ -2475,7 +2473,7 @@ struct MacAddMachineSheet: View {
                         }
                         if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     } else {
                         TextField(
@@ -2498,16 +2496,16 @@ struct MacAddMachineSheet: View {
                         }
                         if draft.secureHostRejected {
                             Label("Enter an IP address or DNS name that matches the machine's certificate.", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if draft.secureLoopbackRejected {
                             Label(AddMachineDraft.secureLoopbackMessage, systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if let refusal = draft.secureRefusal {
                             Label(refusal, systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         } else if let issue = draft.submissionIssue ?? draft.validationIssue {
                             Label(validationMessage(issue), systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(RemiTheme.Color.failure)
                         }
                     }
                 } header: {
@@ -2567,6 +2565,7 @@ struct MacAddMachineSheet: View {
         Button("Cancel", role: .cancel) { dismiss() }
         Button("Add", action: addMachine)
         .buttonStyle(.glassProminent)
+        .tint(RemiTheme.Color.accentFill)
         .disabled(!draft.canSubmit)
         .keyboardShortcut(.defaultAction)
         .accessibilityHint("Adds the machine using the connection summary")
@@ -2629,7 +2628,7 @@ private struct MacMachineAccessNotice: View {
                         .foregroundStyle(.secondary)
                 } icon: {
                     Image(systemName: "exclamationmark.shield")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(RemiTheme.Color.caution)
                 }
                 .font(.footnote.weight(.medium))
             } else if secureDirect {
@@ -2812,7 +2811,7 @@ private struct MacLiveNewSessionSheet: View {
     private var launchSummary: some View {
         HStack(spacing: RemiTheme.Spacing.xs) {
             Image(systemName: draft.canCreate ? "checkmark.circle.fill" : "circle.dashed")
-                .foregroundStyle(draft.canCreate ? Color.green : Color.secondary)
+                .foregroundStyle(draft.canCreate ? RemiTheme.Color.accentText : Color.secondary)
 
             VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxxs) {
                 if draft.canCreate {
@@ -2879,6 +2878,7 @@ private struct MacLiveNewSessionSheet: View {
             dismiss()
         }
         .buttonStyle(.glassProminent)
+        .tint(RemiTheme.Color.accentFill)
         .disabled(!draft.canCreate)
         .keyboardShortcut(.defaultAction)
         .accessibilityHint("Starts the session using the launch summary")

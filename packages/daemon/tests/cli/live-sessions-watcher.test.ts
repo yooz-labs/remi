@@ -66,11 +66,48 @@ describe('startLiveSessionsWatcher (#542)', () => {
   });
 
   test(
+    'builds no list while no client is connected, and still reports the change',
+    async () => {
+      let clients = false;
+      let collected = 0;
+      let changes = 0;
+      const messages: ProtocolMessage[] = [];
+      const close = startLiveSessionsWatcher({
+        dirPath: registry.dirPath,
+        hasClients: () => clients,
+        collect: () => {
+          collected++;
+          return { sessions: [], newPorts: [18766] };
+        },
+        broadcast: (message) => messages.push(message),
+        logError: () => {},
+        debounceMs: 20,
+        onDirChange: () => {
+          changes++;
+        },
+      });
+      try {
+        await waitFor(() => changes > 0, 'the first census');
+        expect(collected).toBe(0);
+        clients = true;
+        const before = changes;
+        fs.writeFileSync(path.join(registry.dirPath, 'sibling.json'), '{}');
+        await waitFor(() => changes > before && messages.length > 0, 'a broadcast to the client');
+        expect(collected).toBeGreaterThan(0);
+      } finally {
+        close();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
     'broadcasts once when a sibling registers, carrying its port',
     async () => {
       const broadcasts: ProtocolMessage[] = [];
       const errors: string[] = [];
       const closer = startLiveSessionsWatcher({
+        hasClients: () => true,
         dirPath: tmpDir,
         collect: (): LiveSessionsCollectResult | null => {
           const newPorts = registry.getLivePorts();
@@ -113,6 +150,7 @@ describe('startLiveSessionsWatcher (#542)', () => {
       const broadcasts: ProtocolMessage[] = [];
       let dirChanges = 0;
       const closer = startLiveSessionsWatcher({
+        hasClients: () => true,
         dirPath: tmpDir,
         // Removal shape: nothing new to broadcast, ever.
         collect: (): LiveSessionsCollectResult | null => null,
@@ -158,6 +196,7 @@ describe('startLiveSessionsWatcher (#542)', () => {
   test('closer stops further broadcasts', async () => {
     const broadcasts: ProtocolMessage[] = [];
     const closer = startLiveSessionsWatcher({
+      hasClients: () => true,
       dirPath: tmpDir,
       collect: (): LiveSessionsCollectResult | null => {
         const newPorts = registry.getLivePorts();
@@ -193,6 +232,7 @@ describe('startLiveSessionsWatcher (#542)', () => {
       const broadcasts: ProtocolMessage[] = [];
       const errors: string[] = [];
       const closer = startLiveSessionsWatcher({
+        hasClients: () => true,
         dirPath: tmpDir,
         collect: (): LiveSessionsCollectResult | null => {
           throw new Error('collect exploded');
@@ -267,6 +307,7 @@ describe('watcher re-arms after a transient error (#903 follow-up)', () => {
   test('a file event still reaches collect after the re-arm window', async () => {
     const collects: number[] = [];
     const closer = startLiveSessionsWatcher({
+      hasClients: () => true,
       dirPath: dir,
       collect: (): LiveSessionsCollectResult | null => {
         collects.push(Date.now());
@@ -296,6 +337,7 @@ describe('watcher re-arms after a transient error (#903 follow-up)', () => {
   test('the closer cancels a pending re-arm so a stopped watcher stays stopped', async () => {
     let collects = 0;
     const closer = startLiveSessionsWatcher({
+      hasClients: () => true,
       dirPath: dir,
       collect: (): LiveSessionsCollectResult | null => {
         collects++;
