@@ -43,7 +43,16 @@ public struct ProfileStatusCache: Sendable {
         guard let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maximumBytes,
               let data = try? Data(contentsOf: fileURL), let file = try? JSONDecoder().decode(File.self, from: data),
               file.version == Self.version else { return [] }
-        return file.machines.filter { ProfileStatusEntry.areReadable($0.profiles) }
+        return file.machines
+            .filter { ProfileStatusEntry.areReadable($0.profiles) }
+            .map { record in
+                Record(
+                    machineID: record.machineID,
+                    machineKey: record.machineKey,
+                    observedAt: record.observedAt,
+                    profiles: record.profiles.map(\.sanitizedForStorage)
+                )
+            }
     }
 
     /// Replaces the file. When that fails the old file is deleted, so that a machine that was forgotten
@@ -55,12 +64,24 @@ public struct ProfileStatusCache: Sendable {
             try? manager.removeItem(at: fileURL)
             return
         }
+        let sanitized = records.map { record in
+            Record(
+                machineID: record.machineID,
+                machineKey: record.machineKey,
+                observedAt: record.observedAt,
+                profiles: record.profiles.map(\.sanitizedForStorage)
+            )
+        }
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
+            var dir = directory
+            var dirValues = URLResourceValues()
+            dirValues.isExcludedFromBackup = true
+            try? dir.setResourceValues(dirValues)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: records)))
+            try writeTemporaryFile(encoder.encode(File(version: Self.version, machines: sanitized)))
             guard rename(temporaryURL.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
             removeTemporaryFile()
@@ -79,7 +100,7 @@ public struct ProfileStatusCache: Sendable {
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
                                               ofItemAtPath: temporaryURL.path)
         #endif
         var url = temporaryURL

@@ -43,9 +43,7 @@ struct MacCommandCenter: View {
     @State private var ownDrafts = SessionDrafts()
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
-    @State private var profileFilter: RemiProfileFilterKey?
-    @State private var rememberedProfileOption: RemiProfileFilterOption?
-    @State private var profileGoneNotice: String?
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     @State private var gesturePreview: BoardGesturePreview?
@@ -71,18 +69,13 @@ struct MacCommandCenter: View {
         }
         .onAppear(perform: loadBoard)
         .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
-            reconcileProfileFilter()
+            profileFilter.reconcile(options: profileOptions)
             pruneBoard()
         }
-        .onChange(of: machineFilter) { _, _ in reconcileProfileFilter() }
-        .onChange(of: profileFilter) { _, selected in
-            if let selected {
-                rememberedProfileOption = profileOptions.first { $0.key == selected }
-                profileGoneNotice = nil
-            } else {
-                rememberedProfileOption = nil
-            }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            profileFilter.reconcile(options: profileOptions)
         }
+        .onChange(of: machineFilter) { _, _ in profileFilter.reconcile(options: profileOptions) }
         .onChange(of: settledMachines) { pruneBoard() }
         .onChange(of: filtered.map(RemiBoardOrder.key(for:))) { _, visible in
             if let preview = gesturePreview, !visible.contains(preview.key) { gesturePreview = nil }
@@ -111,25 +104,13 @@ struct MacCommandCenter: View {
         RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
     }
 
-    private func reconcileProfileFilter() {
-        let result = RemiProfileFilter.reconcile(
-            selection: profileFilter,
-            remembered: rememberedProfileOption,
-            options: profileOptions
-        )
-        if result.selection != profileFilter {
-            profileFilter = result.selection
-            if let notice = result.goneNotice { profileGoneNotice = notice }
-        }
-    }
-
     private var filtered: [RemiSessionSummary] {
         RemiBoardOrder.visible(
             sessions,
             machineID: machineFilter,
             onlyNeedsYou: onlyNeedsYou,
             showFinished: showFinished,
-            profileKey: profileFilter
+            profileKey: profileFilter.selection
         )
     }
 
@@ -171,13 +152,14 @@ struct MacCommandCenter: View {
                 Divider().frame(height: 16)
                 chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
             }
-            if !profileOptions.isEmpty || profileGoneNotice != nil {
+            let options = profileOptions
+            if !options.isEmpty || profileFilter.goneNotice != nil {
                 Divider().frame(height: 16)
                 RemiProfileFilterChip(
-                    options: profileOptions,
-                    selection: $profileFilter,
-                    goneNotice: profileGoneNotice,
-                    onDismissGoneNotice: { profileGoneNotice = nil }
+                    options: options,
+                    selection: profileFilter.binding(options: options),
+                    goneNotice: profileFilter.goneNotice,
+                    onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
                 )
             }
             Button("Reset layout", systemImage: "arrow.uturn.backward") {
@@ -214,13 +196,13 @@ struct MacCommandCenter: View {
     }
 
     @ViewBuilder private var emptyState: some View {
-        if let option = profileFilter.flatMap({ key in profileOptions.first { $0.key == key } }) {
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }) {
             ContentUnavailableView {
                 Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
             } description: {
                 Text("Show all profiles to see sessions on other profiles.")
             } actions: {
-                Button("Show all") { profileFilter = nil }
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {

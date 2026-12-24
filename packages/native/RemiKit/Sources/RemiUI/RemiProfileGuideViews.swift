@@ -8,8 +8,8 @@ import UIKit
 import AppKit
 #endif
 
-// The profile guides (#1789, ADR 0051 A4): a short form, then the commands the machine wrote for it, each
-// with Copy. The app shows the commands and runs none; the person runs them at the machine's terminal.
+// The profile guides (#1789, ADR 0051 A4): a short form, then the commands the machine wrote for it,
+// each with Copy inside the command box. The app shows the commands and runs none.
 
 // MARK: - Copy
 
@@ -41,12 +41,14 @@ public enum RemiProfileDocs {
     public static let guideTitle = "Profiles guide"
 }
 
-/// One step of a guide: its sentence and, when it has one, the command in a monospaced block with Copy
-/// (and Share on iPhone and iPad). A command is never cut and scrolls sideways when it is long.
+/// One step of a guide: its sentence and, when it has one, the command in a monospaced surface box
+/// with Copy inside the box at its trailing end (and Share on iPhone and iPad).
+/// Suppresses Copy when the command contains hidden, format, or control characters (#1789).
 public struct RemiProfileCommandStep: View {
     private let number: Int?
     private let step: ProfileGuideStep
     @Environment(\.remiCommandPasteboard) private var pasteboard
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var copied = false
 
     public init(_ step: ProfileGuideStep, number: Int? = nil) {
@@ -55,53 +57,89 @@ public struct RemiProfileCommandStep: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
+        VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
             Text(verbatim: number.map { "\($0). \(step.shownText)" } ?? step.shownText)
+                .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             if let command = step.shownCommand {
-                ScrollView(.horizontal) {
-                    Text(verbatim: command)
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                        .fixedSize()
-                        .padding(RemiTheme.Spacing.xs)
+                commandBox(command: command)
+                if step.copyText == nil {
+                    Text("This command contains hidden characters that would not paste as shown. Type it at the machine.")
+                        .font(.footnote)
+                        .foregroundStyle(RemiTheme.Color.answerDetail)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .background(RemiTheme.Color.surface, in: .rect(cornerRadius: RemiTheme.Radius.compact))
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(verbatim: "Command, \(command)"))
-                actions
             }
         }
     }
 
-    @ViewBuilder private var actions: some View {
-        if let text = step.copyText {
-            HStack(spacing: RemiTheme.Spacing.m) {
-                Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                    pasteboard.copy(text)
-                    copied = true
-                }
-                .accessibilityLabel(copied ? "Command copied" : "Copy command")
-                #if os(iOS)
-                ShareLink(item: text) { Label("Share", systemImage: "square.and.arrow.up") }
-                #endif
+    private func commandBox(command: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.compact, style: .continuous)
+        return HStack(alignment: .center, spacing: RemiTheme.Spacing.xs) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(verbatim: command)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize()
+                    .padding(.vertical, RemiTheme.Spacing.xs)
+                    .padding(.leading, RemiTheme.Spacing.xs)
+                    .padding(.trailing, step.copyText == nil ? RemiTheme.Spacing.xs : 0)
             }
-            .buttonStyle(.borderless)
-            .frame(minHeight: RemiTheme.Size.minimumTapTarget)
-        } else {
-            Text("This command holds characters that would not paste as shown. Type it at the machine.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: "Command, \(command)"))
+
+            if let text = step.copyText {
+                copyActions(text: text)
+            }
+        }
+        .background(RemiTheme.Color.surface, in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(RemiTheme.Color.answerEdge(contrast), lineWidth: 1)
+            }
+        }
+    }
+
+    private func copyActions(text: String) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                pasteboard.copy(text)
+                copied = true
+            } label: {
+                Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(copied ? RemiTheme.Color.accentText : .primary)
+                    .padding(.horizontal, RemiTheme.Spacing.xs)
+                    #if os(iOS)
+                    .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+                    #else
+                    .frame(minHeight: 30)
+                    #endif
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copied ? "Command copied" : "Copy command")
+
+            #if os(iOS)
+            ShareLink(item: text) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel("Share command")
+            #endif
         }
     }
 }
 
 // MARK: - Guide model
 
-/// One guide from its form to its commands and "Check now" (ADR 0051 A4, "Add, Rename, Remove and sign-in
-/// guides"). The commands go to this model only; nothing keeps them.
+/// One guide from its form to its commands and "Check now" (ADR 0051 A4).
+/// The commands go to this model only; nothing keeps them.
 @MainActor
 @Observable
 public final class RemiProfileGuideModel {
@@ -214,8 +252,7 @@ public final class RemiProfileGuideModel {
         }
     }
 
-    /// An id from the label: lowercase letters, digits and hyphens, up to 32 characters, as the machine
-    /// accepts them. Editable; the machine has the last word.
+    /// An id from the label: lowercase letters, digits and hyphens, up to 32 characters.
     public static func suggestedID(for label: String) -> String {
         var result = ""
         for scalar in label.lowercased().unicodeScalars {
@@ -230,7 +267,6 @@ public final class RemiProfileGuideModel {
     }
 
     public var suggestedID: String { Self.suggestedID(for: label) }
-    /// The id the form sends: the person's, or the one suggested from the label.
     public var effectiveID: String { idEdited ? id : suggestedID }
 
     public var isSending: Bool { phase == .sending }
@@ -270,7 +306,6 @@ public final class RemiProfileGuideModel {
         }
     }
 
-    /// Asks the machine for the commands. Without a form this runs when the guide opens.
     public func submit() {
         guard phase != .sending || requestID == nil, canContinue || !hasForm else { return }
         phase = .sending
@@ -294,7 +329,6 @@ public final class RemiProfileGuideModel {
         }
     }
 
-    /// The profile this guide is about, for "Check now".
     private var profileID: String? {
         switch kind {
         case .add: effectiveID
@@ -306,8 +340,6 @@ public final class RemiProfileGuideModel {
     public var offersCheckNow: Bool { profileID != nil }
 
     /// Lists or re-checks the profile on the machine and says whether the steps are done.
-    /// Uses `checkProfile` for sign-in (and for an already-listed profile being added) so the hub
-    /// re-runs the sign-in probe instead of returning a cached result from before the sign-in.
     public func checkNow() {
         guard let profileID, found != .checking else { return }
         found = .checking
@@ -355,7 +387,15 @@ public final class RemiProfileGuideModel {
         case .failed(let failure):
             found = .failed(failure.message)
         case .answered(let result):
-            found = Self.found(result.entry, kind: kind, newLabel: newLabel, machineName: machineName)
+            found = Self.found(
+                result.entry,
+                kind: kind,
+                newLabel: newLabel,
+                machineName: machineName,
+                isCurrent: store.isProfileStatusCurrent(machineID: machineID, profileID: result.entry.id),
+                isEarlierResult: result.isEarlierResult,
+                now: Date()
+            )
         }
     }
 
@@ -366,16 +406,30 @@ public final class RemiProfileGuideModel {
         case .refused(let refusal): found = .failed(refusal.text)
         case .failed(let failure): found = .failed(failure.message)
         case .answered(let known):
+            let entry = known.profiles.first { $0.id == profileID }
             found = Self.found(
-                known.profiles.first { $0.id == profileID },
+                entry,
                 kind: kind,
                 newLabel: newLabel,
-                machineName: machineName
+                machineName: machineName,
+                isCurrent: entry.map { store.isProfileStatusCurrent(machineID: machineID, profileID: $0.id) } ?? false,
+                isEarlierResult: false,
+                now: Date()
             )
         }
     }
 
-    static func found(_ entry: ProfileStatusEntry?, kind: Kind, newLabel: String, machineName: String) -> Found {
+    /// Evaluates whether a profile is ready: requires a non-empty, current, signed-in result for every
+    /// agent the profile configures, and preserves earlier-result age rather than reporting a fresh ready check.
+    static func found(
+        _ entry: ProfileStatusEntry?,
+        kind: Kind,
+        newLabel: String,
+        machineName: String,
+        isCurrent: Bool = true,
+        isEarlierResult: Bool = false,
+        now: Date = Date()
+    ) -> Found {
         switch kind {
         case .remove:
             return entry == nil ? .ready("Removed from \(machineName).")
@@ -389,7 +443,20 @@ public final class RemiProfileGuideModel {
             guard let entry else {
                 return .notFound("Not found on \(machineName) yet. Run the commands above, then check again.")
             }
-            if entry.harnesses.contains(where: { $0.signIn != .signedIn }) {
+            guard !entry.harnesses.isEmpty else {
+                return .partly("Settings changed during the check. Check again.")
+            }
+            if isEarlierResult {
+                let checkedDate = entry.harnesses.compactMap(\.checkedDate).max()
+                let age = RemiProfileAge.since(checkedDate, now: now)?.spoken
+                let detail = age.map { "Checked \($0). Wait a moment, then check again." }
+                    ?? "Checked recently. Wait a moment, then check again."
+                return .partly(detail)
+            }
+            guard isCurrent else {
+                return .partly("Could not confirm sign-in on this connection. Check again.")
+            }
+            guard entry.harnesses.allSatisfy({ $0.signIn == .signedIn }) else {
                 return .partly("Found, not signed in yet. Run the sign-in command, then check again.")
             }
             if case .add = kind, !entry.selectable {
@@ -449,7 +516,14 @@ struct RemiProfileGuideContent: View {
             answerSection
             if case .steps = model.phase, model.offersCheckNow { checkSection }
             Section {
-                Link(destination: RemiProfileDocs.guideURL) { Label(RemiProfileDocs.guideTitle, systemImage: "book") }
+                Link(destination: RemiProfileDocs.guideURL) {
+                    Label(RemiProfileDocs.guideTitle, systemImage: "book")
+                        #if os(iOS)
+                        .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+                        #endif
+                }
+                .foregroundStyle(RemiTheme.Color.accentText)
+                .tint(RemiTheme.Color.accentText)
             }
         }
         .formStyle(.grouped)
@@ -468,8 +542,8 @@ struct RemiProfileGuideContent: View {
         case .remove(_, let label):
             Section {
                 Text(verbatim: "Remove \(RemiSessionProfileBadge.oneLine(label)) from \(model.machineName)?")
-                Text("The profile's folder stays on the machine with its sign-in. A session that runs in the profile must end first.")
-                    .foregroundStyle(.secondary)
+                Text("The profile's folder stays on the machine with its sign-in. End any running session in it first.")
+                    .foregroundStyle(RemiTheme.Color.answerDetail)
             }
             continueButton("Show the commands")
         case .signIn, .list: EmptyView()
@@ -486,7 +560,7 @@ struct RemiProfileGuideContent: View {
                 #endif
                 .autocorrectionDisabled()
         } footer: {
-            Text("Use a name such as Work, not an email address. The id is lowercase letters, digits and hyphens.")
+            Text("Use a name such as Work, not an email address. The id uses lowercase letters, digits and hyphens.")
         }
         Section("Agents") {
             ForEach(model.offeredHarnesses, id: \.self) { agent in
@@ -507,7 +581,7 @@ struct RemiProfileGuideContent: View {
                     .autocorrectionDisabled()
             }
         } footer: {
-            Text("An existing folder is used as it is, for one agent. Leave it empty to let remi make one.")
+            Text("An existing folder is used as it is, for one agent. Leave it empty to let Remi make one.")
         }
         continueButton("Show the commands")
     }
@@ -516,6 +590,9 @@ struct RemiProfileGuideContent: View {
         Section {
             Button(title) { model.submit() }
                 .disabled(!model.canContinue)
+                #if os(iOS)
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                #endif
         }
     }
 
@@ -532,9 +609,19 @@ struct RemiProfileGuideContent: View {
             }
         case .refused(let text), .failed(let text):
             Section {
-                Label { Text(verbatim: text) } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .fixedSize(horizontal: false, vertical: true)
-                if !model.hasForm { Button("Try again") { model.submit() } }
+                Label {
+                    Text(verbatim: text).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(RemiTheme.Color.caution)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                if !model.hasForm {
+                    Button("Try again") { model.submit() }
+                        #if os(iOS)
+                        .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                        #endif
+                }
             }
         case .steps(let steps):
             Section {
@@ -542,12 +629,14 @@ struct RemiProfileGuideContent: View {
                     RemiProfileCommandStep(step, number: steps.count > 1 ? index + 1 : nil)
                 }
                 if case .remove = model.kind {
-                    Text("Removing a profile never deletes its folder.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Removing a profile never deletes its folder.")
+                        .font(.footnote)
+                        .foregroundStyle(RemiTheme.Color.answerDetail)
                 }
             } header: {
-                Text(verbatim: "Run at \(model.machineName)")
+                Text(verbatim: "Run on \(model.machineName)")
             } footer: {
-                Text("remi wrote these commands for this machine. This app runs none of them.")
+                Text("Run these on \(model.machineName). Remi never runs them for you.")
             }
         }
     }
@@ -556,6 +645,9 @@ struct RemiProfileGuideContent: View {
         Section {
             Button("Check now") { model.checkNow() }
                 .disabled(model.found == .checking)
+                #if os(iOS)
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                #endif
             switch model.found {
             case nil: EmptyView()
             case .checking:
@@ -564,10 +656,30 @@ struct RemiProfileGuideContent: View {
                     Text("Checking…")
                 }
                 .accessibilityElement(children: .combine)
-            case .ready(let text): Label { Text(verbatim: text) } icon: { Image(systemName: "checkmark.circle") }
-            case .partly(let text): Label { Text(verbatim: text) } icon: { Image(systemName: "circle.lefthalf.filled") }
-            case .notFound(let text): Label { Text(verbatim: text) } icon: { Image(systemName: "questionmark.diamond") }
-            case .failed(let text): Label { Text(verbatim: text) } icon: { Image(systemName: "exclamationmark.triangle") }
+            case .ready(let text):
+                Label {
+                    Text(verbatim: text).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "checkmark.circle").foregroundStyle(RemiTheme.Color.accentText)
+                }
+            case .partly(let text):
+                Label {
+                    Text(verbatim: text).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "circle.lefthalf.filled").foregroundStyle(RemiTheme.Color.caution)
+                }
+            case .notFound(let text):
+                Label {
+                    Text(verbatim: text).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "questionmark.diamond").foregroundStyle(RemiTheme.Color.answerDetail)
+                }
+            case .failed(let text):
+                Label {
+                    Text(verbatim: text).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(RemiTheme.Color.caution)
+                }
             }
         }
     }

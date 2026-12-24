@@ -146,6 +146,9 @@ struct ProfileStatusState {
     var pending: [String: Pending] = [:]
     var lateCount = 0
     var known: [String: KnownProfileStatus] = [:]
+    /// Profiles whose status was answered on the current route without a later failure for that request.
+    /// Keyed by `MachineState.id` -> `profileID` -> route that produced the result. Never persisted.
+    var currentRoutes: [String: [String: AccountProfileRoute]] = [:]
     /// Held in memory only.
     var settings: [String: [String: KnownProfileSettings]] = [:]
 }
@@ -175,6 +178,16 @@ extension MachineStore {
               let known = profileStatus.settings[machine.id]?[profileID],
               known.machineKey == machine.durableMachinePublicKey else { return nil }
         return known
+    }
+
+    /// Whether `profileID`'s sign-in status was checked on the machine's current connection and
+    /// the last request about it did not fail. Offline, restored-from-disk, reconnected, or failed
+    /// entries return false.
+    public func isProfileStatusCurrent(machineID: String, profileID: String) -> Bool {
+        guard let machine = machine(withIdentifier: machineID),
+              let activeRoute = profileStatusSupport(machineID: machine.id).route,
+              lastKnownProfileStatus(machineID: machine.id) != nil else { return false }
+        return profileStatus.currentRoutes[machine.id]?[profileID] == activeRoute
     }
 
     /// Whether a check of this profile runs on the machine's current connection.
@@ -277,8 +290,9 @@ extension MachineStore {
     }
 
     private func failProfileStatusRequest(_ requestID: String, _ failure: ProfileRequestFailure) {
-        guard let work = takeProfileStatusRequest(requestID)?.work else { return }
-        reportProfile { work.fail(failure) }
+        guard let pending = takeProfileStatusRequest(requestID) else { return }
+        markProfileStatusNotCurrent(for: pending.work, machineID: pending.route.machineID)
+        reportProfile { pending.work.fail(failure) }
     }
 
     /// The caller waited long enough. The machine may still answer on this connection, so the request stays
@@ -286,6 +300,7 @@ extension MachineStore {
     private func expireProfileStatusRequest(_ requestID: String) {
         guard var pending = takeProfileStatusRequest(requestID) else { return }
         let work = pending.work
+        markProfileStatusNotCurrent(for: work, machineID: pending.route.machineID)
         if let silent = work.withoutCaller {
             profileStatus.lateCount += 1
             pending.work = silent
@@ -302,6 +317,17 @@ extension MachineStore {
             profileStatus.pending[requestID] = pending
         }
         reportProfile { work.fail(.timedOut) }
+    }
+
+    private func markProfileStatusNotCurrent(for work: ProfileStatusState.Work, machineID: String) {
+        switch work {
+        case .list:
+            profileStatus.currentRoutes[machineID] = nil
+        case .check(let profileID, _, _):
+            profileStatus.currentRoutes[machineID]?[profileID] = nil
+        case .settings, .guide:
+            break
+        }
     }
 
     /// Ends every request whose route matches, also one whose caller is gone.
@@ -337,25 +363,35 @@ extension MachineStore {
         holdProfileReports()
         defer { releaseProfileReports() }
         let machineID = pending.route.machineID
-        func fail(_ failure: ProfileRequestFailure) { reportProfile { pending.work.fail(failure) } }
+        func fail(_ failure: ProfileRequestFailure) {
+            markProfileStatusNotCurrent(for: pending.work, machineID: machineID)
+            reportProfile { pending.work.fail(failure) }
+        }
         guard currentParentSocket, profileStatusSupport(machineID: machineID) == .capable(pending.route) else {
             return fail(.connectionLost)
         }
         let key = helloAcksByEndpoint[endpoint]?.authorityKey.map(RelayCrypto.b64)
         switch (pending.work, reply) {
         case (.list(let onResult), .status(let response)):
-            if let refused = response.refused { return reportProfile { onResult(.refused(refused)) } }
+            if let refused = response.refused {
+                profileStatus.currentRoutes[machineID] = nil
+                return reportProfile { onResult(.refused(refused)) }
+            }
             let rows = response.profiles.map { $0.keepingNewerCheck(of: pending.arrived[$0.id]) }
             let known = KnownProfileStatus(profiles: rows, observedAt: Date(), machineKey: key)
             profileStatus.known[machineID] = known
             let listed = Set(rows.map(\.id))
+            profileStatus.currentRoutes[machineID] = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, pending.route) })
             profileStatus.settings[machineID] = profileStatus.settings[machineID]?.filter { listed.contains($0.key) }
+            // A list without a profile makes every open check or settings request for that profile void.
+            voidProfileRequests(notIn: listed, machineID: machineID)
             noteArrivedProfiles(rows, fromCheck: false, on: pending.route)
             saveProfileStatus()
             reportProfile { onResult(.answered(known)) }
 
         case (.check(let profileID, let before, let onResult), .status(let response)):
             if let refused = response.refused {
+                profileStatus.currentRoutes[machineID]?[profileID] = nil
                 if refused.known == .unknownProfile { forgetProfile(profileID, machineID: machineID) }
                 return reportProfile { onResult(.refused(refused)) }
             }
@@ -372,6 +408,7 @@ extension MachineStore {
                 profileStatus.known[machineID] = known
                 saveProfileStatus()
             }
+            profileStatus.currentRoutes[machineID, default: [:]][profileID] = pending.route
             let result = ProfileCheckResult(entry: entry, isEarlierResult: !before.isEmpty && entry.checkTimes == before)
             reportProfile { onResult(.answered(result)) }
 
@@ -406,9 +443,34 @@ extension MachineStore {
         }
     }
 
+    /// Voids every open check or settings request (including late silent ones) for profiles absent
+    /// from the latest confirmed list, so a stale reply cannot put a removed profile back.
+    private func voidProfileRequests(notIn listed: Set<String>, machineID: String) {
+        let toVoid: [String] = profileStatus.pending.compactMap { id, pending in
+            guard pending.route.machineID == machineID else { return nil }
+            switch pending.work {
+            case .check(let profileID, _, _) where !listed.contains(profileID): return id
+            case .settings(let profileID, _) where !listed.contains(profileID): return id
+            default: return nil
+            }
+        }
+        let unknown = OpenWireName<ProfileStatusRefusal>(.unknownProfile)
+        for id in toVoid {
+            guard let removed = takeProfileStatusRequest(id) else { continue }
+            switch removed.work {
+            case .check(_, _, let onResult): reportProfile { onResult(.refused(unknown)) }
+            case .settings(_, let onResult): reportProfile { onResult(.refused(unknown)) }
+            case .list, .guide: break
+            }
+        }
+    }
+
     /// The machine says that it has no such profile for this device: it was removed or hidden.
     private func forgetProfile(_ profileID: String, machineID: String) {
+        profileStatus.currentRoutes[machineID]?[profileID] = nil
         profileStatus.settings[machineID]?[profileID] = nil
+        let remaining = Set((profileStatus.known[machineID]?.profiles ?? []).map(\.id)).subtracting([profileID])
+        voidProfileRequests(notIn: remaining, machineID: machineID)
         guard profileStatus.known[machineID]?.profiles.contains(where: { $0.id == profileID }) == true else { return }
         profileStatus.known[machineID]?.profiles.removeAll { $0.id == profileID }
         saveProfileStatus()
@@ -423,6 +485,7 @@ extension MachineStore {
             .filter { $0.value.machineKey == machine.durableMachinePublicKey }
         guard let known = profileStatus.known[machine.id], known.machineKey != machine.durableMachinePublicKey else { return }
         profileStatus.known[machine.id] = nil
+        profileStatus.currentRoutes[machine.id] = nil
         saveProfileStatus()
     }
 
@@ -430,6 +493,7 @@ extension MachineStore {
     func forgetProfileStatus(machineIDs: Set<String>) {
         failProfileStatusRequests { machineIDs.contains($0.machineID) }
         profileStatus.known = profileStatus.known.filter { !machineIDs.contains($0.key) }
+        profileStatus.currentRoutes = profileStatus.currentRoutes.filter { !machineIDs.contains($0.key) }
         profileStatus.settings = profileStatus.settings.filter { !machineIDs.contains($0.key) }
         saveProfileStatus()
     }
@@ -439,6 +503,7 @@ extension MachineStore {
         failProfileStatusRequests { machineIDs.contains($0.machineID) }
         let lists = machineIDs.compactMap { profileStatus.known.removeValue(forKey: $0) }
         let settings = machineIDs.compactMap { profileStatus.settings.removeValue(forKey: $0) }
+        for id in machineIDs { profileStatus.currentRoutes[id] = nil }
         profileStatus.known[machine.id] = lists.filter { $0.machineKey == machine.durableMachinePublicKey }
             .max { $0.observedAt < $1.observedAt }
         profileStatus.settings[machine.id] = settings.reduce(into: [:]) { merged, next in
@@ -462,8 +527,12 @@ extension MachineStore {
     private var profileStatusRecords: [ProfileStatusCache.Record] {
         profileStatus.known.compactMap { id, known in
             known.machineKey.map { key in
-                ProfileStatusCache.Record(machineID: id, machineKey: key,
-                    observedAt: Int64((known.observedAt.timeIntervalSince1970 * 1000).rounded()), profiles: known.profiles)
+                ProfileStatusCache.Record(
+                    machineID: id,
+                    machineKey: key,
+                    observedAt: Int64((known.observedAt.timeIntervalSince1970 * 1000).rounded()),
+                    profiles: known.profiles.map(\.sanitizedForStorage)
+                )
             }
         }.sorted { $0.machineID < $1.machineID }
     }

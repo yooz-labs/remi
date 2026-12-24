@@ -41,12 +41,13 @@ public enum RemiProfileFilter {
         var seen = Set<RemiProfileFilterKey>()
         var raw: [(key: RemiProfileFilterKey, label: String, machineName: String)] = []
         for session in scoped {
-            guard let badge = session.profileBadge else { continue }
+            guard let badge = session.profileBadge, !badge.isRemoved else { continue }
             let key = RemiProfileFilterKey(machineID: session.machineID, profileID: badge.profileID)
             guard seen.insert(key).inserted else { continue }
             let machineName = uniqueMachineNames[session.machineID] ?? session.machineName
             raw.append((key: key, label: badge.label, machineName: machineName))
         }
+        guard raw.contains(where: { $0.key.profileID != AccountProfileID.builtInDefault }) else { return [] }
         // Built-in default first per machine, preserving discovery order otherwise.
         let ordered = raw.filter { $0.key.profileID == AccountProfileID.builtInDefault }
             + raw.filter { $0.key.profileID != AccountProfileID.builtInDefault }

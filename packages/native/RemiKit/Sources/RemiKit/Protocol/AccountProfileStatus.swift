@@ -39,6 +39,30 @@ public enum ProfileLogin: String, Sendable, Equatable, CaseIterable {
     case unknown
 }
 
+/// Privacy checks for profile labels: replaces an email-shaped label with the profile id before
+/// persisting or speaking it (#1789, ADR 0051 Q5).
+public enum ProfileLabelPrivacy {
+    /// True when any whitespace-separated token looks like an email address (`local@domain.tld`).
+    public static func isEmailShaped(_ text: String) -> Bool {
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?()[]<>\"'"))
+            let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { continue }
+            let domain = parts[1]
+            if let dot = domain.firstIndex(of: "."), dot != domain.startIndex, domain.index(after: dot) < domain.endIndex {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Plain one-line display text for a profile label, substituting `id` when `label` looks like an email.
+    public static func sanitized(label: String, id: String) -> String {
+        let clean = HubText.oneLine(label, limit: 128)
+        return isEmailShaped(clean) ? HubText.oneLine(id, limit: 128) : clean
+    }
+}
+
 /// The name of the credential that would be used instead; never its value.
 public enum ProfileLoginSource: String, Sendable, Equatable, CaseIterable {
     case anthropicAPIKey = "ANTHROPIC_API_KEY"
@@ -46,6 +70,17 @@ public enum ProfileLoginSource: String, Sendable, Equatable, CaseIterable {
     case managedKey = "/login managed key"
     case configDirectory
     case other
+
+    /// Plain-language description of what would be used instead of this profile's own sign-in.
+    public var plainReason: String {
+        switch self {
+        case .apiKeyHelper: "Uses an API key from Claude's settings, not this account"
+        case .anthropicAPIKey: "Uses an API key from the shell, not this account"
+        case .managedKey: "Uses a managed key, not this account"
+        case .configDirectory: "Uses another settings folder, not this account"
+        case .other: "Uses another sign-in, not this account"
+        }
+    }
 }
 
 /// Why a sign-in is not known.
@@ -99,7 +134,14 @@ public struct ProfileStatusEntry: Codable, Sendable, Equatable, Identifiable {
     /// Empty for the built-in default, and for a profile whose settings changed during the check.
     public let harnesses: [ProfileStatusHarness]
 
-    public var shownLabel: String { HubText.oneLine(label, limit: 128) }
+    public var shownLabel: String { ProfileLabelPrivacy.sanitized(label: label, id: id) }
+
+    /// Copy safe for disk persistence: replaces any email-shaped label with `id`.
+    public var sanitizedForStorage: ProfileStatusEntry {
+        let safeLabel = ProfileLabelPrivacy.sanitized(label: label, id: id)
+        guard safeLabel != label else { return self }
+        return ProfileStatusEntry(id: id, label: safeLabel, isDefault: isDefault, selectable: selectable, harnesses: harnesses)
+    }
 }
 
 public enum ProfileStatusRefusal: String, Sendable, Equatable, CaseIterable {
@@ -209,9 +251,41 @@ public struct ProfileGuideStep: Codable, Sendable, Equatable {
     public var shownText: String { HubText.oneLine(text) }
     /// Never cut: a shortened command is a different command.
     public var shownCommand: String? { command.map { HubText.oneLine($0, limit: .max) } }
-    /// What Copy puts on the pasteboard: the command exactly as sent. Nil when it holds a character that
-    /// is shown escaped, such as a line break, because the pasted text would not be what is on screen.
-    public var copyText: String? { command == shownCommand ? command : nil }
+
+    /// True when `text` contains any default-ignorable, Unicode format, or control scalar (such as
+    /// U+034F combining grapheme joiner, zero-width spaces, bidi controls, or line breaks).
+    public static func hasInvisibleOrControlScalar(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let props = scalar.properties
+            return props.isDefaultIgnorableCodePoint
+                || props.generalCategory == .format
+                || props.generalCategory == .control
+        }
+    }
+
+    /// What Copy puts on the pasteboard: the command exactly as sent. Nil when it holds a character
+    /// that is hidden, formatted, or shown escaped, because the pasted text would not match what is on screen.
+    public var copyText: String? {
+        guard let command, command == shownCommand, !Self.hasInvisibleOrControlScalar(command) else { return nil }
+        return command
+    }
+
+    /// Filters a multi-agent login guide down to the steps targeting `harness` (matching `--harness '<name>'`
+    /// or `--harness <name>`). Falls back to all steps if none carry a `--harness` flag.
+    public static func steps(forHarness harness: String, in steps: [ProfileGuideStep]) -> [ProfileGuideStep] {
+        guard !steps.isEmpty else { return [] }
+        let hasHarnessFlags = steps.contains { $0.command?.contains("--harness ") == true }
+        guard hasHarnessFlags else { return steps }
+        let quoted = "--harness '\(harness)'"
+        let bare = "--harness \(harness)"
+        let matched = steps.filter { step in
+            guard let command = step.command else { return false }
+            if command.contains(quoted) { return true }
+            guard let range = command.range(of: bare) else { return false }
+            return range.upperBound == command.endIndex || command[range.upperBound].isWhitespace
+        }
+        return matched
+    }
 }
 
 public enum ProfileGuideRefusal: String, Sendable, Equatable, CaseIterable {

@@ -5,8 +5,8 @@ import Testing
 @testable import RemiKit
 @testable import RemiUI
 
-/// Renders the Profiles list, Profile detail (sign-in, Check, read-only settings with rules and
-/// unreadable rulesError) and Guide steps at phone, iPad and Mac widths in light, dark and AX5 (#1789).
+/// Renders the Profiles list, Profile detail (sign-in, inline Check, clickable sessions, read-only
+/// settings with rules and errors), offline contrast, and Copy button behavior in light and dark (#1789).
 @MainActor @Suite(.serialized)
 struct ProfileManagerRenderTests {
     struct Scene: CustomTestStringConvertible, Sendable {
@@ -98,16 +98,40 @@ struct ProfileManagerRenderTests {
         return (store, model)
     }
 
+    private static func sampleSessions(count: Int) -> [RemiSessionSummary] {
+        let badge = RemiSessionProfileBadge(evidence: SessionProfileEvidence(
+            capable: true,
+            sharesNondefault: true,
+            profile: SessionProfileRef(id: "work", label: "Work")
+        ))
+        return (1...count).map { index in
+            RemiSessionSummary(
+                id: "s\(index)",
+                machineID: "m1",
+                machineName: "Studio",
+                name: "Session \(index)",
+                harness: "claude",
+                project: "remi",
+                status: .idle,
+                profileBadge: badge
+            )
+        }
+    }
+
     @Test(arguments: scenes) func profileListDrawsEverySection(_ scene: Scene) async throws {
         let now = Date()
         let (store, model) = try Self.makeSeededModel(now: now)
         defer { store.stop() }
         let view = ProfileRenderSurface(
-            RemiProfileListContent(model: model, selectedProfileID: "work", onSelect: { _ in }, fixedNow: now)
-                .padding(RemiTheme.Spacing.m),
+            RemiProfileListContent(
+                model: model,
+                selectedProfileID: "work",
+                previewNow: now,
+                onSelect: { _ in }
+            )
+            .padding(RemiTheme.Spacing.m),
             width: scene.width.points,
-            colorScheme: scene.look.colorScheme,
-            typeSize: scene.look.typeSize
+            colorScheme: scene.look.colorScheme
         )
         defer { view.close() }
         try await view.settle()
@@ -117,84 +141,116 @@ struct ProfileManagerRenderTests {
         #expect(view.shows("Command, remi profile ls"), "\(scene)")
     }
 
-    @Test(arguments: scenes) func profileDetailWithRulesDrawsCleanly(_ scene: Scene) async throws {
+    @Test(arguments: scenes) func profileDetailWithRulesAndSessionsDrawsCleanly(_ scene: Scene) async throws {
         let now = Date()
         let (store, model) = try Self.makeSeededModel(now: now, settingsFixture: "profile_settings_response_rules")
         defer { store.stop() }
+        let entry = try #require(model.entry(for: "work"))
+        let sessions = Self.sampleSessions(count: 8)
+        var opened: [String] = []
         let view = ProfileRenderSurface(
-            RemiProfileDetailView(model: model, profileID: "work", sessionCount: 2, fixedNow: now, initiallyExpandedRules: true)
-                .padding(RemiTheme.Spacing.m),
+            RemiProfileDetailView(
+                model: model,
+                entry: entry,
+                sessions: sessions,
+                onOpenSession: { opened.append($0.id) },
+                now: now
+            ),
             width: scene.width.points,
-            colorScheme: scene.look.colorScheme,
-            typeSize: scene.look.typeSize
+            colorScheme: scene.look.colorScheme
         )
         defer { view.close() }
         try await view.settle()
         try ProfilePictures.write(view, name: "detail-\(scene.width.rawValue)-\(scene.look.rawValue)")
         #expect(view.shows("Claude Code, Signed in, checked 12 minutes ago"), "\(scene)")
         #expect(view.shows("Codex, Not signed in, checked 12 minutes ago"), "\(scene)")
-        #expect(view.shows("Check"), "\(scene)")
-        #expect(view.shows("2 sessions on this profile."), "\(scene)")
-        #expect(view.shows("Per-profile remi settings are planned (#1157) and not built."), "\(scene)")
+        #expect(view.element("Check") != nil, "\(scene)")
+        #expect(view.shows("and 3 more"), "\(scene)")
+        #expect(!view.shows("Per-profile remi settings are planned"), "\(scene)")
+        if scene.width == .phone && scene.look == .light {
+            try await view.press("Open session Session 1")
+            #expect(opened == ["s1"])
+        }
     }
 
-    @Test func offlineListAndRulesErrorAndGuideStepsDrawCleanly() async throws {
+    @Test func offlineRowsMaintainReadableContrastInLightAndDark() async throws {
+        // Point 1 & 9: offline rows say "Offline" + "when last checked", and keep >= 4.5:1 contrast.
         let now = Date()
-        // Offline list
-        let (offlineStore, offlineModel) = try Self.makeSeededModel(now: now, offline: true)
-        defer { offlineStore.stop() }
-        let offlineView = ProfileRenderSurface(
-            RemiProfileListContent(model: offlineModel, selectedProfileID: nil, onSelect: nil, fixedNow: now)
+        for look in ProfilePictures.Look.allCases {
+            let (offlineStore, offlineModel) = try Self.makeSeededModel(now: now, offline: true)
+            defer { offlineStore.stop() }
+            let offlineView = ProfileRenderSurface(
+                RemiProfileListContent(
+                    model: offlineModel,
+                    selectedProfileID: nil,
+                    previewNow: now,
+                    onSelect: { _ in }
+                )
                 .padding(RemiTheme.Spacing.m),
-            width: ProfilePictures.Width.phone.points,
-            colorScheme: .light,
-            typeSize: .large
-        )
-        defer { offlineView.close() }
-        try await offlineView.settle()
-        try ProfilePictures.write(offlineView, name: "list-phone-offline")
-        #expect(offlineView.shows("Last known,"))
-        #expect(!offlineView.shows("Add a profile"))
+                width: ProfilePictures.Width.phone.points,
+                colorScheme: look.colorScheme
+            )
+            defer { offlineView.close() }
+            try await offlineView.settle()
+            try ProfilePictures.write(offlineView, name: "list-phone-offline-\(look.rawValue)")
+            #expect(offlineView.shows("Offline"), "\(look)")
+            #expect(offlineView.shows("Claude Code, Signed in when last checked, 12 minutes ago"), "\(look)")
+            #expect(!offlineView.shows("Add a profile"), "\(look)")
 
-        // Unreadable rulesError detail in dark mode
+            let bitmap = try offlineView.bitmap()
+            let rowElement = try #require(offlineView.elements.first {
+                $0.text.contains("Claude Code, Signed in when last checked, 12 minutes ago")
+            })
+            let ratio = try offlineView.contrast(bitmap, in: rowElement.frame, inset: 1)
+            #expect(ratio >= 4.5, "Offline row contrast \(ratio) below 4.5:1 in \(look)")
+        }
+    }
+
+    @Test func rulesErrorAndRealCopyButtonAndInvisibleCharGuardWork() async throws {
+        // Points c & 11: plain settings-file errors, real Copy button press, and U+034F Copy suppression.
+        let now = Date()
         let (errStore, errModel) = try Self.makeSeededModel(now: now, settingsFixture: "profile_settings_response_rules_error")
         defer { errStore.stop() }
+        let entry = try #require(errModel.entry(for: "work"))
         let errView = ProfileRenderSurface(
-            RemiProfileDetailView(model: errModel, profileID: "work", sessionCount: 0, fixedNow: now)
-                .padding(RemiTheme.Spacing.m),
+            RemiProfileDetailView(model: errModel, entry: entry, now: now),
             width: ProfilePictures.Width.phone.points,
-            colorScheme: .dark,
-            typeSize: .large
+            colorScheme: .dark
         )
         defer { errView.close() }
         try await errView.settle()
         try ProfilePictures.write(errView, name: "detail-phone-rules-error-dark")
-        #expect(errView.shows("Could not read Claude Code's settings in this profile (invalid)."))
-        #expect(errView.shows("Could not read Codex's settings in this profile (missing)."))
+        #expect(errView.shows("The settings file has an error"))
+        #expect(errView.shows("There is no settings file"))
 
-        // Guide steps with long command at AX5 (phone width)
-        let steps = try JSONDecoder().decode(
-            ProfileGuideResponseMessage.self,
-            from: FixtureConformanceTests.fixture("profile_guide_response")
-        ).steps ?? []
-        let guideModel = RemiProfileGuideModel(store: errStore, machineID: errStore.machines[0].id, kind: .add, phase: .steps(steps), found: .ready("Work is ready on Studio."))
-        let guideView = ProfileRenderSurface(
-            VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
-                ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                    RemiProfileCommandStep(step, number: index + 1)
+        // Real Copy button press on a clean command, and suppressed Copy on U+034F.
+        var copied: [String] = []
+        let pasteboard = RemiCommandPasteboard { copied.append($0) }
+        let cleanStep = ProfileGuideStep(text: "Add profile.", command: "remi profile add 'lab' --label 'Lab' --claude")
+        let poisonedStep = ProfileGuideStep(text: "Poisoned command.", command: "remi profile add 'lab' --label 'L\u{034F}ab'")
+
+        for look in ProfilePictures.Look.allCases {
+            let guideView = ProfileRenderSurface(
+                VStack(alignment: .leading, spacing: RemiTheme.Spacing.m) {
+                    RemiProfileCommandStep(cleanStep, number: 1)
+                    RemiProfileCommandStep(poisonedStep, number: 2)
                 }
+                .padding(RemiTheme.Spacing.m)
+                .environment(\.remiCommandPasteboard, pasteboard),
+                width: ProfilePictures.Width.phone.points,
+                colorScheme: look.colorScheme
+            )
+            defer { guideView.close() }
+            try await guideView.settle()
+            try ProfilePictures.write(guideView, name: "guide-phone-\(look.rawValue)")
+            let copyButtons = guideView.elements.filter { $0.text == "Copy command" && $0.role == NSAccessibility.Role.button.rawValue }
+            #expect(copyButtons.count == 1, "Only the clean command offers Copy in \(look)")
+            #expect(guideView.shows("hidden characters"), "\(look)")
+            if look == .light {
+                try await guideView.press("Copy command")
+                #expect(copied == ["remi profile add 'lab' --label 'Lab' --claude"])
             }
-            .padding(RemiTheme.Spacing.m),
-            width: ProfilePictures.Width.phone.points,
-            colorScheme: .light,
-            typeSize: .accessibility5
-        )
-        defer { guideView.close() }
-        try await guideView.settle()
-        try ProfilePictures.write(guideView, name: "guide-phone-largest")
-        #expect(guideModel.offersCheckNow)
-        #expect(guideView.shows("Command, remi profile add work --label Work --claude"))
-        #expect(guideView.element("Copy command") != nil)
+        }
     }
 }
 #endif

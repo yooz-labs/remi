@@ -5,8 +5,9 @@ import Testing
 @testable import RemiUI
 
 /// Picker sign-in warnings in the new-session sheet (#1789, ADR 0051 A5):
-/// known `signed_out` or `not_own_login` shows the reason and hub command and disables Create until
-/// Check passes; `unknown` leaves Create enabled.
+/// only a CURRENT `signed_out` or `not_own_login` for the selected agent disables Create;
+/// old, failed or unknown results leave Create enabled; opening the sheet always asks for a fresh
+/// status list; failed guide requests can be retried; and guides show only the selected agent.
 @MainActor
 struct ProfilePickerWarningTests {
     private static let studio = MachineEndpoint(host: "192.0.2.40", port: 28100)
@@ -50,7 +51,7 @@ struct ProfilePickerWarningTests {
                       from: Self.studio, generation: generation)
     }
 
-    @Test func signedOutAndNotOwnLoginDisableCreateUntilCheckPassesWhileUnknownStaysEnabled() throws {
+    @Test func currentFailureDisablesCreateWhileStaleFailedOrUnknownLeavesCreateOn() throws {
         let (store, frames, generation) = try makeBench()
         defer { store.stop() }
         let draft = NewSessionDraft(
@@ -61,38 +62,57 @@ struct ProfilePickerWarningTests {
             store: store
         )
 
-        // Lookup arrives -> preselects "work" (folder mapping). Status is not loaded yet -> Create stays enabled.
         let lookupID = try #require(frames().first { $0["type"] as? String == "session_profiles_request" }?["id"] as? String)
         try answerLookup(store: store, requestID: lookupID, generation: generation)
         #expect(draft.selectedProfileID == "work")
         #expect(draft.canCreate)
 
-        // Profile status arrives: work has claude=signed_in, codex=signed_out; helper has claude=not_own_login; slow has claude=unknown(timeout).
         let statusID = try #require(frames().first { $0["type"] as? String == "profile_status_request" }?["id"] as? String)
         let states = try FixtureConformanceTests.edited("profile_status_response_states", ["requestId": statusID])
         store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: states))),
                       from: Self.studio, generation: generation)
 
-        // Claude on work is signed_in -> Create enabled.
         #expect(draft.profileSignInIssue == nil)
         #expect(draft.canCreate)
 
-        // Switch harness to codex on work -> known signed_out -> Create disabled + login guide requested.
+        // Current signed_out for codex disables Create and filters dual-agent guide to codex only (point 5).
         draft.harness = "codex"
-        #expect(draft.profileSignInIssue == .signedOut)
+        #expect(draft.profileSignInIssue?.kind == .signedOut)
+        #expect(draft.profileSignInIssue?.isCurrent == true)
         #expect(!draft.canCreate)
-        let loginReq = try #require(frames().last { $0["type"] as? String == "profile_guide_request" && $0["action"] as? String == "login" }?["id"] as? String)
-        let loginReply = try FixtureConformanceTests.edited("profile_guide_response", [
-            "requestId": loginReq,
-            "steps": [["text": "Sign in to Codex in your terminal.", "command": "remi profile login 'work' --harness 'codex'"]],
-        ])
-        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: loginReply))),
+
+        // First guide request fails -> clears key so retry works (point 5).
+        let failedGuideID = try #require(frames().last { $0["type"] as? String == "profile_guide_request" }?["id"] as? String)
+        store.receive(.error(ErrorMessage(type: "error", id: "e1", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "dropped", details: ["requestId": .string(failedGuideID)])),
                       from: Self.studio, generation: generation)
+        #expect(draft.profileSignInGuideFailed)
+        #expect(draft.profileSignInGuideSteps.isEmpty)
+
+        draft.retryProfileSignInGuide()
+        let secondGuideID = try #require(frames().last { $0["type"] as? String == "profile_guide_request" }?["id"] as? String)
+        #expect(secondGuideID != failedGuideID)
+        let dualAgentGuide = try FixtureConformanceTests.edited("profile_guide_response", [
+            "requestId": secondGuideID,
+            "steps": [
+                ["text": "Sign in to Claude Code in your terminal.", "command": "remi profile login 'work' --harness 'claude'"],
+                ["text": "Sign in to Codex in your terminal.", "command": "remi profile login 'work' --harness 'codex'"],
+            ],
+        ])
+        store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: dualAgentGuide))),
+                      from: Self.studio, generation: generation)
+        #expect(draft.profileSignInGuideSteps.count == 1)
         #expect(draft.profileSignInGuideSteps.first?.copyText == "remi profile login 'work' --harness 'codex'")
 
-        // Check passes -> Create re-enabled.
+        // If Check fails at the transport level, status is no longer current -> note stays, Create turns back ON (point 2).
         draft.checkSelectedProfile()
-        #expect(draft.isCheckingSelectedProfile)
+        let failedCheckID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
+        store.receive(.error(ErrorMessage(type: "error", id: "e2", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "dropped", details: ["requestId": .string(failedCheckID)])),
+                      from: Self.studio, generation: generation)
+        #expect(draft.profileSignInIssue?.isCurrent == false)
+        #expect(draft.canCreate, "A failed check must not keep Create disabled")
+
+        // A passing Check clears the issue cleanly.
+        draft.checkSelectedProfile()
         let checkID = try #require(frames().last { $0["type"] as? String == "profile_check_request" }?["id"] as? String)
         let passed = try FixtureConformanceTests.edited("profile_status_response", [
             "requestId": checkID,
@@ -106,25 +126,89 @@ struct ProfilePickerWarningTests {
         ])
         store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: passed))),
                       from: Self.studio, generation: generation)
-        #expect(!draft.isCheckingSelectedProfile)
         #expect(draft.profileSignInIssue == nil)
         #expect(draft.canCreate)
 
-        // Switch to claude + helper (not_own_login: apiKeyHelper) -> Create disabled.
+        // Current not_own_login uses plain words and disables Create.
         draft.harness = "claude"
         draft.selectProfile("helper")
-        #expect(draft.profileSignInIssue == .notOwnLogin(.apiKeyHelper))
-        #expect(draft.profileSignInIssue?.reasonText.contains("apiKeyHelper") == true)
+        #expect(draft.profileSignInIssue?.kind == .notOwnLogin(.apiKeyHelper))
+        #expect(draft.profileSignInIssue?.reasonText.contains("Uses an API key from Claude's settings, not this account") == true)
         #expect(!draft.canCreate)
 
-        // Switch to slow (unknown: timeout) -> Create stays enabled!
+        // Unknown and built-in default keep Create enabled.
         draft.selectProfile("slow")
-        #expect(draft.profileSignInIssue == nil)
-        #expect(draft.canCreate)
-
-        // Switch to built-in default -> Create stays enabled.
+        #expect(draft.profileSignInIssue == nil && draft.canCreate)
         draft.selectProfile("default")
-        #expect(draft.profileSignInIssue == nil)
+        #expect(draft.profileSignInIssue == nil && draft.canCreate)
+    }
+
+    @Test func cachedOldSignedOutNeverDisablesCreateAndSheetAsksForFreshList() throws {
+        // Point 2: opening the sheet asks for a fresh list even when a disk cache exists,
+        // and the cached signed-out result leaves Create enabled while the fresh list is in flight.
+        let cache = ProfileStatusCache(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("remi-picker-cache-\(UUID())", isDirectory: true))
+        defer { try? FileManager.default.removeItem(at: cache.directory) }
+
+        let (firstStore, firstFrames, firstGen) = try makeBench()
+        firstStore.restoreProfileStatus(from: cache)
+        _ = firstStore.requestProfileStatus(machineID: firstStore.machines[0].id) { _ in }
+        let firstStatusID = try #require(firstFrames().last { $0["type"] as? String == "profile_status_request" }?["id"] as? String)
+        let states = try FixtureConformanceTests.edited("profile_status_response_states", ["requestId": firstStatusID])
+        firstStore.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_status_response", from: states))),
+                           from: Self.studio, generation: firstGen)
+        let savedProfiles = firstStore.persistableProfiles
+        firstStore.stop()
+
+        // Relaunch with cached signed_out for codex on `work`.
+        let secondStore = MachineStore(profiles: savedProfiles, identity: ClientIdentity(), clientVersion: "test", clientId: "test")
+        defer { secondStore.stop() }
+        var sent: [[String: Any]] = []
+        secondStore.profileFrameSender = { data in
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { sent.append(obj) }
+            return .handedOff
+        }
+        secondStore.ownedSuppressConnectionStart = true
+        secondStore.start()
+        secondStore.restoreProfileStatus(from: cache)
+        let endpoint = secondStore.machines[0].endpoint
+        let secondGen = try #require(secondStore.connectionGenerations[endpoint])
+        secondStore.ownedObserveParentHello(endpoint, key: Self.key)
+        let helloData = try FixtureConformanceTests.edited("hello_ack_profile", [
+            "profile": nil, "sessionId": nil,
+            "capabilities": ["session_profiles", "profile_status"],
+            "harnesses": ["claude", "codex"],
+            "machine": ["id": try MachineIdentityVerifier.machineID(forPublicKey: Self.key), "name": "Studio",
+                        "platform": "darwin", "remiVersion": "0.9.8", "harnesses": ["claude", "codex"], "capabilities": []],
+        ])
+        secondStore.receive(.hello(try JSONDecoder().decode(HelloAckMessage.self, from: helloData), authorityPublicKey: Self.key),
+                            from: endpoint, generation: secondGen)
+
+        let draft = NewSessionDraft(
+            machines: secondStore.machines,
+            recentRepositoriesByMachine: [secondStore.machines[0].id: []],
+            preferredMachineID: secondStore.machines[0].id,
+            preferredRepository: "/Users/test/repo",
+            store: secondStore
+        )
+        let lookupID = try #require(sent.first { $0["type"] as? String == "session_profiles_request" }?["id"] as? String)
+        let lookup = try FixtureConformanceTests.edited("session_profiles_response", [
+            "requestId": lookupID,
+            "profiles": [
+                ["id": "default", "label": "Default sign-in", "harnesses": ["claude", "codex"]],
+                ["id": "work", "label": "Work", "harnesses": ["claude", "codex"]],
+            ],
+            "default": ["id": "work", "source": "folder"],
+        ])
+        secondStore.receive(.sessionProfiles(try JSONDecoder().decode(SessionProfilesResponseMessage.self, from: lookup)),
+                            from: endpoint, generation: secondGen)
+
+        // Even with cache populated, opening the sheet asked for a fresh list!
+        #expect(sent.contains { $0["type"] as? String == "profile_status_request" })
+        // Cached codex signed_out shows the stale note, but Create stays ON until a fresh result arrives.
+        draft.harness = "codex"
+        #expect(draft.profileSignInIssue?.isCurrent == false)
+        #expect(draft.profileSignInIssue?.reasonText.contains("when last checked") == true)
         #expect(draft.canCreate)
     }
 
@@ -171,20 +255,19 @@ struct ProfilePickerWarningTests {
         store.receive(.profileStatus(try #require(ProfileStatusReply.decode(type: "profile_guide_response", from: loginReply))),
                       from: Self.studio, generation: generation)
 
-        for look in [ProfilePictures.Look.light, .dark] {
+        for look in ProfilePictures.Look.allCases {
             let surface = ProfileRenderSurface(
                 VStack(alignment: .leading, spacing: RemiTheme.Spacing.s) {
                     RemiNewSessionProfileRows(draft: draft)
                 }
                 .padding(RemiTheme.Spacing.m),
                 width: ProfilePictures.Width.phone.points,
-                colorScheme: look.colorScheme,
-                typeSize: look.typeSize
+                colorScheme: look.colorScheme
             )
             defer { surface.close() }
             try await surface.settle()
             try ProfilePictures.write(surface, name: "picker-warning-phone-\(look.rawValue)")
-            #expect(surface.shows("This profile is not signed in."))
+            #expect(surface.shows("Not signed in. Sign in on the machine, then check again."))
             #expect(surface.shows("Command, remi profile login 'work' --harness 'codex'"))
             #expect(surface.element("Check") != nil)
         }

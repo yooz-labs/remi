@@ -665,7 +665,11 @@ struct PhoneLiveRootView: View {
                             RemiProfileManagerView(
                                 store: store,
                                 machineID: state.id,
-                                sessionCountsByProfile: sessionCountsByProfile(for: state),
+                                sessions: allSessions.filter { $0.machineID == state.id },
+                                onOpenSession: { session in
+                                    activeSheet = nil
+                                    selectSession(session)
+                                },
                                 style: .adaptive
                             )
                         )
@@ -697,16 +701,6 @@ struct PhoneLiveRootView: View {
 
     private var availableSessionMachines: [MachineState] {
         store.machines.filter { $0.status == .connected }
-    }
-
-    private func sessionCountsByProfile(for machine: MachineState) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        for session in machine.sessions where session.source == "daemon" || session.canResume == true {
-            let evidence = store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
-            let profileID = evidence.profile?.id ?? AccountProfileID.builtInDefault
-            counts[profileID, default: 0] += 1
-        }
-        return counts
     }
 
     /// The notice the Board, the Inbox and a session screen show, one at a time, in the order `dismissNotice` clears them.

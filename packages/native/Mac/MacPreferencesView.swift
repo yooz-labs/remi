@@ -4,21 +4,28 @@ import RemiKit
 import RemiUI
 import SwiftUI
 
-/// Routes "Profiles and Usage…" and "Show Profiles and Usage" into Preferences -> Machines (#1789).
+/// Routes "Profiles and Usage…" and "Show Profiles and Usage" into Preferences -> Machines,
+/// and routes a tapped session from a profile detail back to the main window (#1789).
 @MainActor
 @Observable
 final class MacProfilesNavigation {
     static let shared = MacProfilesNavigation()
     var requestedMachineID: String?
+    var requestedSession: RemiSessionSummary?
 
     func openProfiles(machineID: String) {
         requestedMachineID = machineID
+    }
+
+    func openSession(_ session: RemiSessionSummary) {
+        requestedSession = session
     }
 }
 
 struct MacPreferencesView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openWindow) private var openWindow
     let store: MachineStore
     let localDiscovery: MacThisMacDiscovery
     private let thisMacID = "this-mac"
@@ -307,7 +314,12 @@ struct MacPreferencesView: View {
                     RemiProfileManagerView(
                         store: store,
                         machineID: machine.id,
-                        sessionCountsByProfile: sessionCountsByProfile(for: machine),
+                        sessions: profileSessions(for: machine),
+                        onOpenSession: { session in
+                            MacProfilesNavigation.shared.openSession(session)
+                            openWindow(id: "main")
+                            NSApp.activate(ignoringOtherApps: true)
+                        },
                         style: .compactCard
                     )
                     .id(machine.id)
@@ -500,14 +512,28 @@ struct MacPreferencesView: View {
         }
     }
 
-    private func sessionCountsByProfile(for machine: MachineState) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        for session in machine.sessions where session.source == "daemon" || session.canResume == true {
-            let evidence = store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
-            let profileID = evidence.profile?.id ?? AccountProfileID.builtInDefault
-            counts[profileID, default: 0] += 1
-        }
-        return counts
+    private func profileSessions(for machine: MachineState) -> [RemiSessionSummary] {
+        machine.sessions
+            .filter { $0.source == "daemon" || $0.canResume == true }
+            .map { session in
+                RemiSessionSummary(
+                    id: session.sessionId,
+                    machineID: machine.id,
+                    machineIdentityID: machine.machineDescriptor?.id,
+                    machineName: machine.displayName,
+                    name: session.name ?? URL(fileURLWithPath: session.projectPath).lastPathComponent,
+                    harness: session.harness ?? "",
+                    project: URL(fileURLWithPath: session.projectPath).lastPathComponent,
+                    projectPath: session.projectPath,
+                    lastActivity: session.lastActivity,
+                    status: session.source == "daemon" ? .idle : .offline,
+                    isLive: session.source == "daemon",
+                    canResume: session.canResume == true,
+                    profileBadge: RemiSessionProfileBadge(
+                        evidence: store.sessionProfileEvidence(machineID: machine.id, sessionID: session.sessionId)
+                    )
+                )
+            }
     }
 
     private func beginRename(_ machine: MachineState) {

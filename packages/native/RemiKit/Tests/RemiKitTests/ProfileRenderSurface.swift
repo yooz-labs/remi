@@ -4,8 +4,8 @@ import SwiftUI
 import Testing
 @testable import RemiKit
 
-/// Offscreen SwiftUI renderer for profile visual and accessibility tests (#1789). Supports light,
-/// dark and dynamic type sizes without touching `RenderedView.swift` or opening a visible window.
+/// Offscreen SwiftUI renderer for profile visual, contrast and accessibility tests (#1789).
+/// Supports light and dark without opening a visible window. Does not claim macOS enlarges text.
 @MainActor final class ProfileRenderSurface {
     struct Element {
         let role: String
@@ -25,14 +25,20 @@ import Testing
         width: CGFloat,
         height: CGFloat? = nil,
         colorScheme: ColorScheme = .light,
-        typeSize: DynamicTypeSize = .large
+        contrast: ColorSchemeContrast = .standard
     ) {
         self.colorScheme = colorScheme
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true, with: "AXEnhancedUserInterface")
         let dark = colorScheme == .dark
-        let background = dark ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.white
+        let background = dark ? Color.black : Color.white
+        let appearanceName: NSAppearance.Name = switch (dark, contrast == .increased) {
+        case (false, false): .aqua
+        case (true, false): .darkAqua
+        case (false, true): .accessibilityHighContrastAqua
+        case (true, true): .accessibilityHighContrastDarkAqua
+        }
         let measuredHeight: CGFloat
         if let height {
             measuredHeight = height
@@ -42,9 +48,9 @@ import Testing
                     .frame(width: width)
                     .fixedSize(horizontal: false, vertical: true)
                     .environment(\.colorScheme, colorScheme)
-                    .environment(\.dynamicTypeSize, typeSize)
+                    .environment(\._colorSchemeContrast, contrast)
             )
-            probe.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            probe.appearance = NSAppearance(named: appearanceName)
             probe.layoutSubtreeIfNeeded()
             measuredHeight = max(200, min(ceil(probe.fittingSize.height) + 16, 4800))
         }
@@ -55,13 +61,14 @@ import Testing
                 .frame(width: resolvedSize.width, height: resolvedSize.height, alignment: .topLeading)
                 .background(background)
                 .environment(\.colorScheme, colorScheme)
-                .environment(\.dynamicTypeSize, typeSize)
+                .environment(\._colorSchemeContrast, contrast)
         )
-        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        host.appearance = NSAppearance(named: appearanceName)
         host.frame = CGRect(origin: .zero, size: resolvedSize)
         window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.setFrameOrigin(CGPoint(x: -12000, y: -12000))
+        window.appearance = NSAppearance(named: appearanceName)
         window.contentView = host
     }
 
@@ -69,9 +76,9 @@ import Testing
         _ view: some View,
         size: CGSize,
         colorScheme: ColorScheme = .light,
-        typeSize: DynamicTypeSize = .large
+        contrast: ColorSchemeContrast = .standard
     ) {
-        self.init(view, width: size.width, height: size.height, colorScheme: colorScheme, typeSize: typeSize)
+        self.init(view, width: size.width, height: size.height, colorScheme: colorScheme, contrast: contrast)
     }
 
     func localFrame(of element: Element) -> CGRect {
@@ -132,6 +139,27 @@ import Testing
         return bitmap
     }
 
+    /// Contrast ratio between the lightest and darkest pixel inside `frame` (sRGB WCAG luminance).
+    func contrast(_ picture: NSBitmapImageRep, in frame: CGRect, inset: CGFloat = 2) throws -> Double {
+        let bitmap = try #require(picture.converting(to: .sRGB, renderingIntent: .default))
+        let scale = CGFloat(bitmap.pixelsWide) / size.width
+        let local = window.convertFromScreen(frame).insetBy(dx: inset, dy: inset)
+        let left = Int(max(0, local.minX) * scale)
+        let right = max(left, Int(min(size.width, local.maxX) * scale))
+        let top = Int(max(0, size.height - local.maxY) * scale)
+        let bottom = max(top, Int(min(size.height, size.height - local.minY) * scale))
+        var lightest = 0.0, darkest = 1.0
+        for y in top..<bottom {
+            for x in left..<right {
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
+                let lum = Contrast.luminance(color.redComponent, color.greenComponent, color.blueComponent)
+                lightest = max(lightest, lum)
+                darkest = min(darkest, lum)
+            }
+        }
+        return lightest < darkest ? 1 : (lightest + 0.05) / (darkest + 0.05)
+    }
+
     /// Sampled foreground pixels inside `frame` (in screen coordinates): dark ink on light, bright ink on dark.
     func foregroundSamples(_ bitmap: NSBitmapImageRep, in frame: CGRect) -> Int {
         let scale = CGFloat(bitmap.pixelsWide) / size.width
@@ -156,7 +184,7 @@ import Testing
     }
 }
 
-/// Widths, appearances and PNG output for profile manager render tests (#1789).
+/// Widths, appearances (light and dark) and PNG output for profile manager render tests (#1789).
 enum ProfilePictures {
     enum Width: String, CaseIterable, Sendable {
         case phone, pad, mac
@@ -170,9 +198,8 @@ enum ProfilePictures {
     }
 
     enum Look: String, CaseIterable, Sendable {
-        case light, dark, largest
+        case light, dark
         var colorScheme: ColorScheme { self == .dark ? .dark : .light }
-        var typeSize: DynamicTypeSize { self == .largest ? .accessibility5 : .large }
     }
 
     /// Writes to `REMI_PROFILE_RENDER_DIR`, the local S1b artifact folder when present, or a temporary folder.
@@ -190,7 +217,17 @@ enum ProfilePictures {
         return url
     }
 
+    /// Removes legacy macOS `*-largest.png` pictures that did not enlarge text on macOS (review point 8).
+    static func removeLegacyLargestPictures() {
+        let manager = FileManager.default
+        guard let items = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent.hasSuffix("-largest.png") {
+            try? manager.removeItem(at: item)
+        }
+    }
+
     @MainActor static func write(_ view: ProfileRenderSurface, name: String) throws {
+        removeLegacyLargestPictures()
         let png = try #require(try view.bitmap().representation(using: .png, properties: [:]))
         let url = directory.appendingPathComponent("\(name).png")
         try png.write(to: url)

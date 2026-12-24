@@ -254,6 +254,8 @@ public struct RemiSessionProfileBadge: Sendable, Equatable {
     public let label: String
     /// Whether the session's machine shares a profile other than the default.
     public let sharesNondefault: Bool
+    /// True when the machine marked this session's profile as removed.
+    public let isRemoved: Bool
     /// The row and Board tile badge; nil while the machine shares only the default (Q3).
     public let rowText: String?
     /// The session header's text: the label, or "Default sign-in".
@@ -270,7 +272,8 @@ public struct RemiSessionProfileBadge: Sendable, Equatable {
         let removed: Bool
         if let profile = evidence.profile {
             profileID = profile.id
-            label = Self.oneLine(profile.label)
+            let safe = ProfileLabelPrivacy.sanitized(label: profile.label, id: profile.id)
+            label = Self.oneLine(safe)
             removed = profile.state == .removed
             changedNote = profile.state == .changed ? AccountProfileCopy.changedNote : nil
         } else {
@@ -281,6 +284,7 @@ public struct RemiSessionProfileBadge: Sendable, Equatable {
             changedNote = nil
         }
         self.label = label
+        isRemoved = removed
         sharesNondefault = evidence.sharesNondefault
         let shown = removed ? "\(label) (removed)" : label
         headerText = shown

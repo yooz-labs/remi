@@ -72,9 +72,7 @@ struct PhoneBoardScreen: View {
     @State private var tileSendStates: [String: RemiBoardTileSendState] = [:]
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
-    @State private var profileFilter: RemiProfileFilterKey?
-    @State private var rememberedProfileOption: RemiProfileFilterOption?
-    @State private var profileGoneNotice: String?
+    @State private var profileFilter = RemiProfileFilterState()
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     /// The sole resolved column state; starts narrow so the first frame keeps the one-column stack.
@@ -144,18 +142,13 @@ struct PhoneBoardScreen: View {
         .onChange(of: columnLayout.columnCount) { _, _ in columnLayoutDidChange() }
         .onAppear(perform: loadBoard)
         .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
-            reconcileProfileFilter()
+            profileFilter.reconcile(options: profileOptions)
             pruneBoard()
         }
-        .onChange(of: machineFilter) { _, _ in reconcileProfileFilter() }
-        .onChange(of: profileFilter) { _, selected in
-            if let selected {
-                rememberedProfileOption = profileOptions.first { $0.key == selected }
-                profileGoneNotice = nil
-            } else {
-                rememberedProfileOption = nil
-            }
+        .onChange(of: profileOptions.map(\.key)) { _, _ in
+            profileFilter.reconcile(options: profileOptions)
         }
+        .onChange(of: machineFilter) { _, _ in profileFilter.reconcile(options: profileOptions) }
         .onChange(of: loadedMachines, initial: true) { _, ids in
             let now = Date()
             loadedAt = Dictionary(uniqueKeysWithValues: ids.map { ($0, loadedAt[$0] ?? now) })
@@ -350,25 +343,13 @@ struct PhoneBoardScreen: View {
         RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
     }
 
-    private func reconcileProfileFilter() {
-        let result = RemiProfileFilter.reconcile(
-            selection: profileFilter,
-            remembered: rememberedProfileOption,
-            options: profileOptions
-        )
-        if result.selection != profileFilter {
-            profileFilter = result.selection
-            if let notice = result.goneNotice { profileGoneNotice = notice }
-        }
-    }
-
     private var filtered: [RemiSessionSummary] {
         RemiBoardOrder.visible(
             sessions,
             machineID: machineFilter,
             onlyNeedsYou: onlyNeedsYou,
             showFinished: showFinished,
-            profileKey: profileFilter
+            profileKey: profileFilter.selection
         )
     }
 
@@ -670,11 +651,12 @@ struct PhoneBoardScreen: View {
                 if finishedCount > 0 {
                     chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
                 }
+                let options = profileOptions
                 RemiProfileFilterChip(
-                    options: profileOptions,
-                    selection: $profileFilter,
-                    goneNotice: profileGoneNotice,
-                    onDismissGoneNotice: { profileGoneNotice = nil }
+                    options: options,
+                    selection: profileFilter.binding(options: options),
+                    goneNotice: profileFilter.goneNotice,
+                    onDismissGoneNotice: { profileFilter.dismissGoneNotice() }
                 )
             }
         }
@@ -725,13 +707,13 @@ struct PhoneBoardScreen: View {
     }
 
     @ViewBuilder private var noSessionsState: some View {
-        if let option = profileFilter.flatMap({ key in profileOptions.first { $0.key == key } }) {
+        if let option = profileFilter.selection.flatMap({ key in profileOptions.first { $0.key == key } }) {
             ContentUnavailableView {
                 Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
             } description: {
                 Text("Show all profiles to see sessions on other profiles.")
             } actions: {
-                Button("Show all") { profileFilter = nil }
+                Button("Show all") { profileFilter.select(nil, options: profileOptions) }
             }
             .padding(.top, RemiTheme.Spacing.xl)
         } else {

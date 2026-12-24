@@ -391,10 +391,10 @@ struct ProfileStatusStoreTests {
         for number in 0..<5 { try answer(bench, try bench.list(), [row("work"), row("p\(number)")]) }
         #expect(arrived(list) == [])
         #expect(arrived(work.requestID) == ["work"])
-        #expect(arrived(lab.requestID) == [])
-        try answer(bench, lab.requestID, [row("lab")])
-        #expect(arrived(list) == ["lab"])
-        #expect(arrived(work.requestID) == ["work"])
+        // A list that omits `lab` voids `lab`'s open check (review point 3).
+        #expect(arrived(lab.requestID) == nil)
+        try answer(bench, work.requestID, [row("work")])
+        #expect(arrived(list) == ["work"])
         #expect(arrived(settings.requestID) == [])
         #expect(arrived(guide.requestID) == [])
     }
@@ -753,6 +753,85 @@ struct ProfileStatusStoreTests {
         try admit(bench)
         try answer(bench, try bench.list(), [row("work")])
         #expect(cache.load().count == 1)
+    }
+
+    @Test func aListWithoutAProfileVoidsOpenCheckAndSettingsRequests() throws {
+        // Review point 3: a list omitting `work` voids open Check and Settings requests for `work`.
+        let cache = temporaryCache()
+        defer { try? FileManager.default.removeItem(at: cache.directory) }
+        let bench = bench()
+        defer { bench.store.stop() }
+        bench.store.restoreProfileStatus(from: cache)
+        try admit(bench)
+        try answer(bench, try bench.list(), [row("work"), row("lab")])
+
+        guard case .sent(let checkTicket) = bench.check("work") else { Issue.record("Not sent"); return }
+        var settingsOutcomes: [ProfileSettingsOutcome] = []
+        let settingsTicket = try #require(bench.store.requestProfileSettings(machineID: bench.machineID, profileID: "work") {
+            settingsOutcomes.append($0)
+        })
+
+        // Confirmed list without `work` arrives first.
+        try answer(bench, try bench.list(), [row("lab")])
+        #expect(bench.checks == [.refused(.init(.unknownProfile))])
+        #expect(settingsOutcomes == [.refused(.init(.unknownProfile))])
+
+        // Late Check and Settings replies for `work` arrive afterward on the same socket and are ignored.
+        try answer(bench, checkTicket.requestID, [row("work")])
+        try answer(bench, settingsTicket.requestID, fixture: "profile_settings_response_rules")
+        #expect(known(bench)?.profiles.map(\.id) == ["lab"])
+        #expect(cache.load().first?.profiles.map(\.id) == ["lab"])
+        #expect(bench.store.lastKnownProfileSettings(machineID: bench.machineID, profileID: "work") == nil)
+    }
+
+    @Test func currentFreshnessTracksThisConnectionAndLastRequestOutcome() throws {
+        // Review point 1: current only when checked on this connection and last request did not fail.
+        let cache = temporaryCache()
+        defer { try? FileManager.default.removeItem(at: cache.directory) }
+        let first = bench()
+        first.store.restoreProfileStatus(from: cache)
+        let generation = try admit(first)
+        try answer(first, try first.list(), [row("work"), row("lab")])
+        #expect(first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "work"))
+
+        // A failed Check makes `work` not current while `lab` stays current.
+        guard case .sent(let checkTicket) = first.check("work") else { Issue.record("Not sent"); return }
+        first.store.receive(.error(ErrorMessage(type: "error", id: "e1", timestamp: "2026-01-01T00:00:00.000Z", code: "INTERNAL", message: "boom", details: ["requestId": .string(checkTicket.requestID)])),
+                            from: Self.studio, generation: generation)
+        #expect(!first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "work"))
+        #expect(first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "lab"))
+
+        // Going offline makes nothing current.
+        first.store.receive(.retrying(attempt: 1, delaySeconds: 1), from: Self.studio, generation: generation)
+        #expect(!first.store.isProfileStatusCurrent(machineID: first.machineID, profileID: "lab"))
+
+        // Restoring from disk is not current until checked on the new connection.
+        let saved = first.store.persistableProfiles
+        first.store.stop()
+        let second = Bench(MachineStore(profiles: saved, identity: ClientIdentity(), clientVersion: "test", clientId: "test"))
+        defer { second.store.stop() }
+        second.store.restoreProfileStatus(from: cache)
+        #expect(known(second)?.profiles.map(\.id) == ["work", "lab"])
+        #expect(!second.store.isProfileStatusCurrent(machineID: second.machineID, profileID: "work"))
+    }
+
+    @Test func emailShapedLabelsAreReplacedByIDBeforeStorageAndDisplay() throws {
+        // Review point 4: email-shaped labels are replaced by id before persisting or speaking.
+        let cache = temporaryCache()
+        defer { try? FileManager.default.removeItem(at: cache.directory) }
+        let bench = bench()
+        defer { bench.store.stop() }
+        bench.store.restoreProfileStatus(from: cache)
+        try admit(bench)
+        let emailRow: [String: Any] = [
+            "id": "corp", "label": "alice@example.com", "isDefault": false, "selectable": true,
+            "harnesses": [["harness": "claude", "expects": "subscription", "login": "signed_in", "checkedAt": "2026-01-01T00:00:00.000Z"]],
+        ]
+        try answer(bench, try bench.list(), [emailRow])
+        let rawDisk = try String(contentsOf: cache.fileURL, encoding: .utf8)
+        #expect(!rawDisk.contains("alice@example.com"))
+        #expect(cache.load().first?.profiles.first?.label == "corp")
+        #expect(known(bench)?.profiles.first?.shownLabel == "corp")
     }
 }
 #endif

@@ -115,9 +115,11 @@ public struct RemiNewSessionProfileRows: View {
         VStack(alignment: .leading, spacing: RemiTheme.Spacing.xs) {
             Label {
                 Text(verbatim: issue.reasonText)
+                    .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: issue.symbol)
+                    .foregroundStyle(issue.kind == .signedOut ? RemiTheme.Color.failure : RemiTheme.Color.caution)
             }
             .font(.callout)
             .accessibilityElement(children: .combine)
@@ -126,12 +128,31 @@ public struct RemiNewSessionProfileRows: View {
                 RemiProfileCommandStep(step)
             }
 
+            if draft.profileSignInGuideFailed, draft.profileSignInGuideSteps.isEmpty {
+                HStack(spacing: RemiTheme.Spacing.s) {
+                    Text("Could not load the sign-in command.")
+                        .font(.footnote)
+                        .foregroundStyle(RemiTheme.Color.answerDetail)
+                    Button("Try again") { draft.retryProfileSignInGuide() }
+                        .font(.footnote)
+                        .foregroundStyle(RemiTheme.Color.accentText)
+                        #if os(iOS)
+                        .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+                        #endif
+                        .contentShape(.rect)
+                }
+            }
+
             HStack(spacing: RemiTheme.Spacing.s) {
                 Button(draft.isCheckingSelectedProfile ? "Checking…" : "Check") {
                     draft.checkSelectedProfile()
                 }
+                .buttonStyle(.bordered)
                 .disabled(draft.isCheckingSelectedProfile)
-                .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                #if os(iOS)
+                .frame(minWidth: RemiTheme.Size.minimumTapTarget, minHeight: RemiTheme.Size.minimumTapTarget)
+                #endif
+                .contentShape(.rect)
                 if draft.isCheckingSelectedProfile {
                     ProgressView().controlSize(.small)
                 }
@@ -140,7 +161,7 @@ public struct RemiNewSessionProfileRows: View {
             if let note = draft.profileSignInCheckNote {
                 Text(verbatim: note)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(RemiTheme.Color.answerDetail)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -218,9 +239,13 @@ public struct RemiProfileGuideLink: View {
     public var body: some View {
         Link(destination: AccountProfileCopy.guideURL) {
             Label(AccountProfileCopy.guideTitle, systemImage: "book")
+                #if os(iOS)
+                .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+                #endif
         }
         .font(.callout)
-        .frame(minHeight: RemiTheme.Size.minimumTapTarget, alignment: .leading)
+        .foregroundStyle(RemiTheme.Color.accentText)
+        .tint(RemiTheme.Color.accentText)
     }
 }
 

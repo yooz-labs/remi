@@ -5,7 +5,7 @@ import Testing
 @testable import RemiKit
 @testable import RemiUI
 
-/// Every sign-in state in the profile row, at each width and in each look (#1789, ADR 0051 A2, A14).
+/// Every sign-in state in the profile row, at phone, iPad and Mac widths in light and dark (#1789).
 @MainActor @Suite(.serialized)
 struct ProfileRowRenderTests {
     struct Scene: CustomTestStringConvertible, Sendable {
@@ -27,7 +27,7 @@ struct ProfileRowRenderTests {
                     RemiProfileRow(row) {
                         Image(systemName: "chevron.right").foregroundStyle(.tertiary).accessibilityHidden(true)
                     }
-                    .padding(.vertical, RemiTheme.Spacing.s)
+                    .padding(.vertical, RemiTheme.Spacing.xs)
                     Divider()
                 }
                 Spacer(minLength: 0)
@@ -69,8 +69,7 @@ struct ProfileRowRenderTests {
         let view = ProfileRenderSurface(
             Rows(rows: rows),
             width: scene.width.points,
-            colorScheme: scene.look.colorScheme,
-            typeSize: scene.look.typeSize
+            colorScheme: scene.look.colorScheme
         )
         defer { view.close() }
         try await view.settle()
@@ -86,21 +85,11 @@ struct ProfileRowRenderTests {
                     "\(agent.text) frame \(local) outside \(view.size) in \(scene)")
             #expect(view.foregroundSamples(bitmap, in: element.frame) > 20, "\(agent.text) is blank in \(scene)")
         }
-        for row in rows { #expect(view.shows(row.accessibilityLabel), "\(row.label) in \(scene)") }
-    }
-
-    @Test func theLargestTextGrowsTheRow() async throws {
-        let rows = Array(try Self.rows(now: Date()).prefix(2))
-        func height(_ size: DynamicTypeSize) async throws -> CGFloat {
-            let view = ProfileRenderSurface(Rows(rows: rows), width: 390, typeSize: size)
-            defer { view.close() }
-            try await view.settle()
-            let label = try #require(rows[1].agents.first?.accessibilityLabel)
-            return try #require(view.elements.first { $0.text == label }).frame.height
+        for row in rows {
+            #expect(view.shows(row.accessibilityLabel), "\(row.label) in \(scene)")
+            // List rows never display the profile id separately (design point b).
+            #expect(!row.accessibilityLabel.contains("id \(row.id)"), "\(row.label) id leaked in list")
         }
-        let regular = try await height(.large)
-        let largest = try await height(.accessibility5)
-        #expect(largest > regular * 1.25, "\(regular) and \(largest)")
     }
 
     @Test func everySymbolExists() {
