@@ -27,7 +27,7 @@ export function createClaudeTranscriptChat(sessionId: UUID, filePath: string): H
           onAssistantMessage: (entry) => bridge.handleAssistantEntry(entry),
           onUserMessage: (entry) => bridge.handleUserEntry(entry),
           onError(error) {
-            // The watcher reports callback throws as parse errors. Propagate the original
+            // The watcher reports a callback throw here without its details. Propagate the original
             // error through its error callback so replay stops before the next entry.
             if (aborted) throw aborted.error;
             logError(`[TranscriptLoad] Error reading ${sessionId}:`, error.message);
