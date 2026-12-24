@@ -416,6 +416,9 @@ export interface Harness {
    */
   transcriptPath(projectPath: string, harnessSessionId: string): string | null;
 
+  /** The histories of this harness give their images: `HarnessChat.media` is there (ADR 0054). */
+  readonly chatMedia?: boolean;
+
   /** Build a history reader for an already resolved transcript file. */
   openTranscriptChat?(sessionId: UUID, filePath: string): HarnessChat;
 

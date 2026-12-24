@@ -109,6 +109,7 @@ A log line has an outcome and a byte count: never a `ref`, a digest, a name or t
 ### 9. Other harnesses
 
 `HarnessChat.media` is the seam: the items of the history that was read, and the bytes of one.
+A harness that has it says so with `Harness.chatMedia`.
 Claude has it (`transcript/transcript-media.ts`).
 Codex and OpenCode follow without a change to the contract or to a client.
 

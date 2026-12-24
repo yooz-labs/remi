@@ -66,7 +66,6 @@ import {
   createSessionEndpoints,
   createSessionManagement,
   createSharedEvents,
-  servesChatMedia,
 } from './cli/session-endpoints.ts';
 import {
   createReadinessPublisher,
@@ -1343,7 +1342,10 @@ const { connectionHandlers } = createConnectionWiring({
   delegation,
 });
 
+// A hub has no session, and so no images of its own (ADR 0054).
+const servesChatMedia = !serveMode && harness.chatMedia === true;
 const eventRouting = createSharedEvents({
+  servesChatMedia,
   bindingStore,
   canServeNativeImageIngress,
   configEventHandlers,
@@ -1403,7 +1405,7 @@ const {
   relayIdentity,
 } = networkIdentity;
 
-if (servesChatMedia(harnessId, serveMode)) {
+if (servesChatMedia) {
   const locate = createHistoryLocator(historySources, () => {});
   endpoints.chatMediaService = new ChatMediaService({
     authEnabled,

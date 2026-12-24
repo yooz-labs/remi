@@ -43,11 +43,10 @@ import {
 
 const TIMEOUT = 30_000;
 const ASKS = [CHAT_MEDIA_CAPABILITY];
-let fixture: ComposerFixture | undefined;
+/** Each changes this process's environment, so the last one gives it back first. */
+const fixtures: ComposerFixture[] = [];
 afterEach(async () => {
-  const running = fixture;
-  fixture = undefined;
-  await running?.stop();
+  for (const running of fixtures.splice(0).reverse()) await running.stop();
 }, TIMEOUT);
 
 function fileOf(child: ComposerChild): string {
@@ -79,7 +78,7 @@ async function start(options: Partial<ComposerFixtureOptions> = {}, history = ne
     chatMedia: true,
     ...options,
   });
-  fixture = running;
+  fixtures.push(running);
   const child = running.child('claude');
   await write(child, history);
   return { running, device, child, history };
@@ -233,8 +232,6 @@ describe('announcing', () => {
           'the list',
         );
         const frames = client.texts.slice(from).filter((text) => !text.includes('session_list'));
-        await running.stop();
-        fixture = undefined;
         // Ids and times are made for each frame.
         return frames.map((text) =>
           text
@@ -310,7 +307,6 @@ describe('fetching', () => {
         refusal('gone'),
       );
       expect(await client.beginMedia(ref)).toEqual(accepted());
-      await elsewhere.running.stop();
     },
     TIMEOUT,
   );

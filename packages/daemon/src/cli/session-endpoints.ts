@@ -117,10 +117,6 @@ import { log, logError } from './logger.ts';
 import { getPrimarySessionId } from './session-state.ts';
 import type { RemiStatus } from './status-writer.ts';
 
-/** Whether this process has a session whose harness gives its images (ADR 0054). Claude's does. */
-export const servesChatMedia = (harnessId: HarnessId, serveMode: boolean): boolean =>
-  harnessId === 'claude' && !serveMode;
-
 interface CreateConnectionWiringDeps {
   readonly cancelOrphanTimeout: () => void;
   readonly capabilitiesForConnection: (
@@ -794,6 +790,8 @@ interface CreateSharedEventsDeps {
   readonly selectedProfile: Profile | undefined;
   readonly sendToConnection: (connectionId: string, message: ProtocolMessage) => boolean;
   readonly serveMode: boolean;
+  /** Whether this process has a session whose harness gives its images (ADR 0054). */
+  readonly servesChatMedia: boolean;
   readonly sessionHandlers: SessionHandlers;
   readonly sessionRegistry: SessionRegistry;
   readonly sessionStore: SessionStore;
@@ -849,6 +847,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     selectedProfile,
     sendToConnection,
     serveMode,
+    servesChatMedia,
     sessionHandlers,
     sessionRegistry,
     sessionStore,
@@ -900,7 +899,7 @@ export function createSharedEvents(deps: CreateSharedEventsDeps) {
     onTerminalView: (id: string, ingress: TerminalIngress) =>
       terminalViewService.current?.handle(id, ingress),
     // Every other process answers `unavailable` itself (`Connection.handleChatMediaFrame`).
-    ...(servesChatMedia(harnessId, serveMode) && {
+    ...(servesChatMedia && {
       onChatMedia: inPolicyScope(async (id: UUID, ingress: ChatMediaIngress) =>
         deps.endpoints.chatMediaService?.handle(id, ingress),
       ),

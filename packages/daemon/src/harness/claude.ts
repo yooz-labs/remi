@@ -18,6 +18,7 @@ import type { Harness, HarnessChat, HarnessLaunchContext, HarnessSession } from 
 
 export class ClaudeHarness implements Harness {
   readonly gracefulExitInput = '/exit';
+  readonly chatMedia = true;
 
   /** Each live session's "does this binder claim the event?" filter (#914). */
   private readonly admitsBySession = new Map<UUID, (input: HookInput) => boolean>();
