@@ -63,6 +63,13 @@ struct ReadableInDarkRenderTests {
         return area.insetBy(dx: 10, dy: 4)
     }
 
+    /// The two lines of a choice in a form, without its check mark at the end.
+    private func choiceLines(_ choice: CGRect) -> (title: CGRect, detail: CGRect) {
+        let words = CGRect(x: choice.minX + 10, y: choice.minY, width: choice.width - 60, height: choice.height)
+        let (bottom, top) = words.divided(atDistance: words.height / 2, from: .minYEdge)
+        return (top.insetBy(dx: 0, dy: 4), bottom.insetBy(dx: 0, dy: 4))
+    }
+
     @Test(arguments: cards, Look.allCases) func everyAnswerCanBeRead(_ card: Card, _ look: Look) async throws {
         let answers = Answers()
         let view = draw(RemiQuestionCard(model: card.model, onAnswer: { answers.sent.append($0) },
@@ -95,16 +102,21 @@ struct ReadableInDarkRenderTests {
             try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue },
                          "\(view.elements.map { ($0.role, $0.text) })")
         }
-        let option = RemiPreviewData.askUserQuestion.steps[0].options[0]
-        let atRest = labelArea(of: option, in: try choice().frame, look)
+        func expectReadable(_ state: String) throws {
+            let bitmap = try view.bitmap(), lines = choiceLines(try choice().frame)
+            for (line, area) in [("title", lines.title), ("detail", lines.detail)] {
+                let ratio = try view.contrast(bitmap, in: area, inset: 0)
+                #expect(ratio >= 4.5, "The \(line) \(state) is \(ratio) to 1 in \(look.rawValue)")
+            }
+        }
+        let atRest = try choice().frame
         #expect(view.element("Submit")?.isEnabled == false)
-        #expect(try view.contrast(try view.bitmap(), in: atRest, inset: 0) >= 4.5)
+        try expectReadable("at rest")
         try choice().press()
         try await view.settle()
         let bitmap = try view.bitmap()
-        let chosen = labelArea(of: option, in: try choice().frame, look)
-        #expect(chosen == atRest, "Choosing moves the words")
-        #expect(try view.contrast(bitmap, in: chosen, inset: 0) >= 4.5)
+        #expect(try choice().frame == atRest)
+        try expectReadable("when chosen")
         try write(bitmap, "question-form-complete-\(look.rawValue)")
         let submit = try #require(view.element("Submit"))
         #expect(submit.isEnabled)
@@ -140,6 +152,46 @@ struct ReadableInDarkRenderTests {
         let expected = try await heard(system)
         #expect(expected[2] != expected[3])
         #expect(try await heard(own) == expected)
+    }
+
+    private struct DrawnChoice: View {
+        let onChange: (Bool) -> Void
+        @State private var isOn = false
+
+        var body: some View {
+            QuestionChoiceButton(isOn: $isOn) { Text("Question cards") }.onChange(of: isOn) { onChange($1) }
+        }
+    }
+
+    /// The drawn button, without the toggle that VoiceOver meets in its place: its action is what a
+    /// click and the Space key do. A window that is never on a screen takes no mouse events.
+    @Test(arguments: [true, false]) func theDrawnButtonChangesOnlyAnEnabledChoice(_ isEnabled: Bool) async throws {
+        var changes: [Bool] = []
+        let view = draw(DrawnChoice { changes.append($0) }.disabled(!isEnabled), .light, size: CGSize(width: 300, height: 100))
+        defer { view.close() }
+        try await view.settle()
+        for _ in 0..<2 {
+            let button = try #require(view.element("Question cards"))
+            #expect(button.isEnabled == isEnabled)
+            button.press()
+            try await view.settle()
+        }
+        #expect(changes == (isEnabled ? [true, false] : []))
+    }
+
+    /// The same for the toggle of the assistive app.
+    @Test func aDisabledChoiceDoesNotChangeForVoiceOver() async throws {
+        let view = draw(Choice(style: QuestionChoiceStyle()).disabled(true), .light, size: CGSize(width: 300, height: 100))
+        defer { view.close() }
+        func toggle() throws -> RenderedView.Element {
+            try #require(view.elements.first { $0.text.hasPrefix("Question cards") && $0.role != NSAccessibility.Role.staticText.rawValue })
+        }
+        try await view.settle()
+        let before = try toggle()
+        #expect(!before.isEnabled)
+        before.press()
+        try await view.settle()
+        #expect(try toggle().value == before.value)
     }
 
     @Test(arguments: Look.allCases) func theQuestionCountCanBeRead(_ look: Look) async throws {
@@ -187,6 +239,8 @@ struct ReadableInDarkRenderTests {
                 onSend: { _ in true }, onTogglePin: {},
                 question: RemiQuestionCard(model: RemiPreviewData.standingGrantQuestion, onAnswer: { _ in }, onSubmit: { _ in }, onCancel: {}))
             .background(.background)
+            // Whatever this Mac is set to.
+            .environment(\._accessibilityReduceMotion, false)
         }
     }
 
@@ -197,6 +251,11 @@ struct ReadableInDarkRenderTests {
         try await view.settle()
         let bitmap = try view.bitmap()
         try write(bitmap, "board-question-\(look.rawValue)")
+        if look.contrast == .increased {
+            // Across the left edge of the tile, from the page into its wash, in the middle of its height.
+            let edge = view.onScreen(CGRect(x: 12, y: 200, width: 8, height: 40))
+            #expect(try view.contrast(bitmap, in: edge, inset: 0) >= 3, "The outline is faint in \(look.rawValue)")
+        }
         for option in RemiPreviewData.standingGrantQuestion.options {
             let button = try #require(view.elements.first { $0.role == NSAccessibility.Role.button.rawValue && $0.text.hasPrefix(option.label) })
             let ratio = try view.contrast(bitmap, in: labelArea(of: option, in: button.frame, look), inset: 0)

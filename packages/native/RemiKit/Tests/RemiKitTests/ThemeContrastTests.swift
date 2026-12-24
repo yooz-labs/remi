@@ -69,6 +69,8 @@ enum Contrast {
         Pair(name: "prominent button on the notification banner", color: Token.accentFill, layers: [Token.accentText.opacity(0.08)], need: .mark),
         // A choice of a form.
         Pair(name: "chosen answer", color: .primary, layers: [Token.surface, Token.accentWash], need: .text),
+        Pair(name: "second line of an answer", color: Token.answerDetail, layers: [Token.surface, Token.elevatedSurface], need: .text),
+        Pair(name: "second line of a chosen answer", color: Token.answerDetail, layers: [Token.surface, Token.accentWash], need: .text),
         Pair(name: "check mark of a chosen answer", color: Token.accentText, layers: [Token.surface, Token.accentWash], need: .mark),
         Pair(name: "edge of a chosen answer", color: Token.accentText, layers: [Token.surface], need: .mark),
         // The green without a fill.
@@ -216,6 +218,57 @@ struct AttentionInkTests {
             }
         }
         #expect(found > 20)
+    }
+
+    /// What is behind a button with `accentFill` in the source: the backgrounds of the views around it,
+    /// up to the end of its member, also where a modifier of the same file draws them.
+    static func backgrounds(behind index: Int, in lines: [String]) -> [String] {
+        var depth = 0, outermost = 0, followsBrace = false
+        var found: [String] = []
+        for line in lines[(index + 1)...] {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("//") { continue }
+            let before = depth
+            depth += text.count { $0 == "{" || $0 == "(" } - text.count { $0 == "}" || $0 == ")" }
+            if depth < outermost {
+                outermost = depth
+                followsBrace = true
+            } else if before == outermost, followsBrace {
+                // The modifiers right after the closing brace are those of the view around the button.
+                if text.hasPrefix(".background") { found.append(text) }
+                if text.hasPrefix(".modifier("), let name = text.dropFirst(10).split(separator: "(").first,
+                   let start = lines.firstIndex(where: { $0.contains("struct \(name): ViewModifier") }) {
+                    found += lines[start...].prefix { $0 != "}" }.map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { $0.hasPrefix(".background") }
+                }
+                if !text.hasPrefix(".") { followsBrace = false }
+            }
+            if line == "    }" { break }
+        }
+        return found
+    }
+
+    @Test func aProminentFillLiesOnThePageColor() {
+        var places = 0
+        var behind: [String: [String]] = [:]
+        for (path, source) in NativeSources.all {
+            let lines = source.components(separatedBy: "\n")
+            for (index, line) in lines.enumerated() where line.contains(".tint(RemiTheme.Color.accentFill)") {
+                places += 1
+                behind[path, default: []] += Self.backgrounds(behind: index, in: lines)
+                for background in Self.backgrounds(behind: index, in: lines) {
+                    // The banner's faint wash is in the pair table.
+                    #expect(background.hasPrefix(".background(.background") || background == ".background(Color.accentColor.opacity(0.08))",
+                            "\(path):\(index + 1) has \(background) behind it")
+                }
+            }
+        }
+        #expect(places > 20)
+        // Found where there is one to find, so that the scan is not blind there.
+        for path in [Self.ui + "RemiFileDownloadView.swift", Self.ui + "Components/RelayNotificationPanel.swift",
+                     "iPhone/PairingScannerSheet.swift", "Mac/MacNotificationPermissionBanner.swift"] {
+            #expect(behind[path]?.isEmpty == false, "\(path)")
+        }
     }
 
     /// Lime without a fill behind it cannot be seen on a light page.

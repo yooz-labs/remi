@@ -97,6 +97,11 @@ import Testing
         button.press()
     }
 
+    /// A place in the view, from its top left, as the frame that an element there would have.
+    func onScreen(_ rect: CGRect) -> CGRect {
+        window.convertToScreen(CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height))
+    }
+
     /// The picture, for a person and for the pixel checks.
     func bitmap() throws -> NSBitmapImageRep {
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
