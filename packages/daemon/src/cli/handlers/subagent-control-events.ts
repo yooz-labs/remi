@@ -155,6 +155,8 @@ export class SubagentControlService {
     try {
       const publicKey = this.direct(id)?.connectionClientPublicKey;
       if (!publicKey) return null;
+      const epoch = this.host.identityStore.readAuthorizationEpoch(publicKey);
+      if (epoch) return this.authority(id, sessionId, epoch);
       return this.host.identityStore.withAuthorizationEpochNonblocking(
         publicKey,
         (grant) => this.authority(id, sessionId, grant),
@@ -254,16 +256,25 @@ export class SubagentControlService {
           ? 'refused'
           : 'uncertain';
     // The latch is disclosed only while the same authority still holds.
-    if (
-      this.own(authority, () =>
-        deliver(
-          outcome === 'applied'
-            ? { outcome, humanActive: authority.target.humanActive() }
-            : { outcome },
-        ),
-      )
-    )
-      return;
+    let attempted = false;
+    try {
+      const delivered = await this.host.identityStore.withAuthorizationEpochAsync(
+        authority.publicKey,
+        (grant) => {
+          if (!same(authority, this.authority(id, sessionId, grant))) return false;
+          attempted = true;
+          deliver(
+            outcome === 'applied'
+              ? { outcome, humanActive: authority.target.humanActive() }
+              : { outcome },
+          );
+          return true;
+        },
+      );
+      if (delivered) return;
+    } catch {
+      if (attempted) return;
+    }
     // The authority changed after the request: an applied effect cannot be confirmed to this
     // caller any more, and nothing goes to a connection that is no longer the same one.
     if (this.direct(id) !== authority.connection) return;

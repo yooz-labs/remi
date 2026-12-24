@@ -6,8 +6,10 @@ import type { AdapterRegistry } from '../adapters/adapter-registry.ts';
 import { WebSocketAdapter } from '../adapters/index.ts';
 import type { IdentityStore } from '../auth/identity-store.ts';
 import {
+  connectionDeviceIdentity,
   connectionDeviceIdentityInsideLock,
   connectionDeviceKey,
+  readConnectionAuthorizationEpoch,
 } from '../auth/relay-chat-authority.ts';
 import type { RemiConfig } from '../config/config.ts';
 import type { HarnessRegistry } from '../harness/registry.ts';
@@ -482,39 +484,12 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
   function publishDownloadReadiness(sessionId: UUID): void {
     publishSessionReadiness(sessionId, 'file_download');
   }
-  const readinessGrantGraceWord = new Int32Array(new SharedArrayBuffer(4));
-  /** Retry only acquisition; a readiness callback may already have sent its scoped hello. */
   function withReadinessGrant<T>(
     key: string,
     operation: (epoch: string | null) => T,
     migrate = false,
   ): T {
-    const deadline = performance.now() + 50;
-    for (let attempt = 0; ; attempt++) {
-      let callbackEntered = false;
-      try {
-        return deps.relayTrust.withAuthorizationEpochNonblocking(
-          key,
-          (epoch) => {
-            callbackEntered = true;
-            return operation(epoch);
-          },
-          migrate,
-        );
-      } catch (error) {
-        const remaining = deadline - performance.now();
-        if (
-          callbackEntered ||
-          !(error instanceof InterprocessFileLockError) ||
-          !error.retryable ||
-          attempt === 50 ||
-          remaining <= 0
-        )
-          throw error;
-        Atomics.wait(readinessGrantGraceWord, 0, 0, Math.min(1, remaining));
-        if (performance.now() >= deadline) throw error;
-      }
-    }
+    return deps.relayTrust.withAuthorizationEpochNonblocking(key, operation, migrate);
   }
   /** Refresh only an attached original actor with current service-specific readiness. */
   function publishSessionReadiness(
@@ -540,21 +515,13 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           connection?.structuredChatProxyAuthority ||
           connection?.connectionListenerTransport === 'public-tls';
         if (!connection?.isConnected || !transportAllowed || !key || !attachment) continue;
-        const original = withReadinessGrant(
-          key,
-          (grant) => {
-            const actor = connectionDeviceIdentityInsideLock(
-              connection,
-              grant,
-              deps.relayChildAuthority,
-            );
-            if (!actor || !grant) return null;
-            if (feature === 'terminal_view' && !terminalViewService.current?.isAvailable(id, grant))
-              return null;
-            return { ...actor, grant };
-          },
-          true,
+        const grant = readConnectionAuthorizationEpoch(
+          connection,
+          deps.relayTrust,
+          deps.relayChildAuthority,
         );
+        const actor = connectionDeviceIdentity(connection, grant);
+        const original = actor && grant ? { ...actor, grant } : null;
         const current = currentOwnedSession();
         if (!original || current?.sessionId !== sessionId) continue;
         const capabilities = capabilitiesForConnection(id, {
@@ -581,7 +548,7 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
             ...(current.profile && { profile: current.profile }),
           },
         );
-        withReadinessGrant(key, (epoch) => {
+        const sendReadiness = (epoch: string | null) => {
           const identity = bindingStore.getIdentity(sessionId);
           const actor = connectionDeviceIdentityInsideLock(
             connection,
@@ -613,7 +580,17 @@ export function createReadinessPublisher(deps: CreateReadinessPublisherDeps) {
           ) {
             pendingPush.sent.add(id);
           }
-        });
+        };
+        let entered = false;
+        try {
+          withReadinessGrant(key, (epoch) => {
+            entered = true;
+            sendReadiness(epoch);
+          });
+        } catch (error) {
+          if (!entered && error instanceof InterprocessFileLockError && error.retryable)
+            void deps.relayTrust.withAuthorizationEpochAsync(key, sendReadiness).catch(() => {});
+        }
       } catch {
         // Best-effort metadata only; failure grants no capability and sends no stale snapshot.
       }

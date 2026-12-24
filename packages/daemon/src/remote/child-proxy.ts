@@ -233,7 +233,7 @@ export class ChildProxy {
     message: AnswerMessage | NativeAnswerMessage,
     nativeDigest?: string,
   ): Promise<AnswerResultOutcome> {
-    if (this.closed || !this.authorized()) return 'uncertain';
+    if (this.closed || !this.authorized(true)) return 'uncertain';
     const previous = this.answers.get(message.id);
     if (previous) {
       // Register only one waiter for an id. Ordinary request collisions cannot
@@ -292,11 +292,12 @@ export class ChildProxy {
     private readonly deviceId: string,
     private readonly receive: (message: ProtocolMessage) => void,
     private readonly failed: (sessionId: string, stateOwnerLost?: boolean) => void,
-    private readonly authorized: () => boolean,
+    private readonly authorized: (lifecycleOnly?: boolean) => boolean,
     private readonly relayAuthority?: SecurePushAuthority,
     private readonly listChanged?: () => void,
     private readonly localHome?: string,
     private readonly terminal?: TerminalRelay,
+    private readonly waitForAuthorization?: () => Promise<boolean>,
   ) {}
 
   /** A terminal request never opens a child or takes ownership of a chat sequence. */
@@ -351,10 +352,15 @@ export class ChildProxy {
     // B2 is structural only; do not allocate/attach a child for this new family.
     if (input.kind === 'message' && input.message.type.startsWith('session_terminal_'))
       throw new Error('TERMINAL_VIEW_UNAVAILABLE');
+    while (!this.authorized()) {
+      if (!(await this.waitForAuthorization?.())) {
+        this.retireStateOwner(sessionId);
+        throw new Error('SESSION_NOT_FOUND');
+      }
+    }
     const live = this.registry.listLive().find((entry) => entry.sessionId === sessionId);
     if (
       this.closed ||
-      !this.authorized() ||
       !live ||
       !Number.isInteger(live.wsPort) ||
       live.wsPort < 1 ||
@@ -406,8 +412,14 @@ export class ChildProxy {
           reject(new Error('CHILD_UNVERIFIED'));
           ws.close();
         }, 10000);
-        ws.onopen = () => {
-          if (this.closed || !this.authorized() || !matches()) {
+        ws.onopen = async () => {
+          while (!this.authorized()) {
+            if (!(await this.waitForAuthorization?.())) {
+              ws.close();
+              return;
+            }
+          }
+          if (this.closed || !matches()) {
             ws.close();
             return;
           }
@@ -427,7 +439,7 @@ export class ChildProxy {
           if (!receipt.finish) {
             const current =
               !this.closed &&
-              this.authorized() &&
+              this.authorized(true) &&
               matches() &&
               this.children.get(sessionId)?.ws === ws;
             if (!current) {
@@ -515,7 +527,7 @@ export class ChildProxy {
               ws.close();
               return;
             }
-            if (this.closed || !this.authorized() || !matches()) {
+            if (this.closed || !this.authorized(true) || !matches()) {
               reject(new Error('CHILD_UNVERIFIED'));
               ws.close();
               return;
@@ -661,9 +673,15 @@ export class ChildProxy {
       this.children.set(sessionId, child);
     }
     await child.ready;
+    // An async recovery only permits another look, in the same step as the send.
+    while (!this.authorized()) {
+      if (!(await this.waitForAuthorization?.())) {
+        this.retireStateOwner(sessionId, child.ws);
+        throw new Error('CHILD_UNAVAILABLE');
+      }
+    }
     if (
       this.closed ||
-      !this.authorized() ||
       !matches() ||
       this.children.get(sessionId)?.ws !== child.ws ||
       child.ws.readyState !== WebSocket.OPEN

@@ -211,7 +211,15 @@ export class Authenticator {
     fingerprint: string,
     publicKey: string,
   ): Promise<VerifyResponseOutcome> {
-    // Update lastUsedAt (non-critical; don't let failures break auth)
+    // Capture a legacy grant once at authentication so capability looks can stay read-only.
+    try {
+      const epoch =
+        this.store.readAuthorizationEpoch(publicKey) ??
+        (await this.store.withAuthorizationEpochAsync(publicKey, (current) => current, true));
+      if (!epoch) return { result: createAuthResult(false, undefined, 'UNKNOWN_KEY') };
+    } catch {
+      return { result: createAuthResult(false, undefined, 'AUTH_STORE_ERROR') };
+    }
     this.store.touchAuthorizedKey(fingerprint);
 
     // Sign the same challenge with server's key for mutual authentication
