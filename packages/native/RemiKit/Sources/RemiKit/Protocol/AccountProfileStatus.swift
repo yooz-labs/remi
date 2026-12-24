@@ -79,11 +79,11 @@ public struct ProfileStatusHarness: Codable, Sendable, Equatable {
     /// Unknown whenever the expectation, the login or the source is one this app does not know: such a
     /// profile may use a sign-in that this app cannot judge (ADR 0051 A8).
     public var signIn: ProfileSignIn {
-        guard expects.known != nil else { return .unknown(reason?.known) }
+        guard expects.known != nil, source.map({ $0.known != nil }) != false else { return .unknown(reason?.known) }
         switch login.known {
         case .signedIn: return .signedIn
         case .signedOut: return .signedOut
-        case .notOwnLogin: return source?.known.map(ProfileSignIn.notOwnLogin) ?? .unknown(nil)
+        case .notOwnLogin: return source?.known.map(ProfileSignIn.notOwnLogin) ?? .unknown(reason?.known)
         case .unknown, nil: return .unknown(reason?.known)
         }
     }
