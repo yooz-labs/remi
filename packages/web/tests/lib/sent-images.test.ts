@@ -89,6 +89,54 @@ describe('SentImages', () => {
     expect(platform.urls.size).toBe(1);
   });
 
+  test('an image is decoded to the size of its preview, and let go before it is encoded', async () => {
+    const images = new SentImages(() => {});
+    const png = (name: string, width: number, height: number) =>
+      images.stage(name, HOST, 's', file(name, taggedPng(name, { width, height })));
+    png('wide', 8000, 4000);
+    png('tall', 1000, 8000);
+    png('small', 300, 200);
+    // A photo: its size stands behind a long segment and a fill byte.
+    const photo = Buffer.alloc(3000);
+    photo.writeUInt16BE(0xffd8, 0);
+    photo.writeUInt16BE(0xffe1, 2);
+    photo.writeUInt16BE(2000, 4);
+    photo.writeUInt8(0xff, 2004);
+    photo.writeUInt16BE(0xffc2, 2005);
+    photo.writeUInt16BE(17, 2007);
+    photo.writeUInt16BE(3000, 2010);
+    photo.writeUInt16BE(4000, 2012);
+    platform.actual.set('photo', { width: 4000, height: 3000 });
+    images.stage('photo', HOST, 's', new File([photo], 'photo', { type: 'image/jpeg' }));
+    images.take('one', ['wide', 'tall', 'small', 'photo']);
+    await settled();
+    expect(phases(images, 'one')).toEqual(['ready', 'ready', 'ready', 'ready']);
+    expect(Object.fromEntries(platform.sizes)).toEqual({
+      wide: '640x320',
+      tall: '80x640',
+      small: '300x200',
+      photo: '640x480',
+    });
+    expect(platform.openAtEncode).toEqual([0, 0, 0, 0]);
+  });
+
+  test('an image that is given up while it is decoded lets go of its file, and is not encoded', async () => {
+    let decode = () => {};
+    platform.hold(new Promise<void>((done) => (decode = done)));
+    const images = new SentImages(() => {}, taggedPng('a').length);
+    images.stage('a', HOST, 's', file('a'));
+    const entry = (Reflect.get(images, 'entries') as Map<string, { source: File | null }>).get('a');
+    await settled();
+    images.eager = false;
+    images.stage('b', HOST, 's', file('b'));
+    expect(entry?.source).toBeNull();
+    decode();
+    await settled();
+    expect(platform.decoded).toEqual(['a']);
+    expect(platform.bitmaps).toEqual({ opened: 1, closed: 1 });
+    expect(platform.openAtEncode).toEqual([]);
+  });
+
   test('over the budget the oldest goes first, and its URL is revoked', async () => {
     const size = taggedPng('a').length;
     let changes = 0;

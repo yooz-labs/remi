@@ -130,6 +130,9 @@ const MESSAGES: readonly UIMessage[] = [
 function Page() {
   const [all, setAll] = useState<ReadonlyMap<string, readonly SentImage[]>>(new Map());
   const [messages, setMessages] = useState(MESSAGES);
+  const [view, setView] = useState<'previews' | 'line'>(
+    state === 'line' || state === 'breaks' ? 'line' : 'previews',
+  );
   const images = useMemo(() => {
     const made: SentImages = new SentImages(() => setAll(made.all));
     made.eager = state !== 'line' && state !== 'breaks';
@@ -151,8 +154,8 @@ function Page() {
         images.take(id, ids);
       }
       document.documentElement.dataset['staged'] = 'true';
-      // As when a session goes away under the dialog.
-      Object.assign(window, { forgetImages: () => setMessages([]) });
+      // As when a session goes away under the dialog, or another tab changes the setting.
+      Object.assign(window, { forgetImages: () => setMessages([]), setView });
     })();
     return () => images.clear();
   }, [images]);
@@ -165,7 +168,7 @@ function Page() {
       onAnswer={() => {}}
       onPutBackMessage={() => {}}
       sentImages={{
-        view: state === 'line' || state === 'breaks' ? 'line' : 'previews',
+        view,
         all,
         onLoad: (id) => images.load(id),
       }}

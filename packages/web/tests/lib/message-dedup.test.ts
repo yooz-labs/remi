@@ -7,7 +7,10 @@ import {
   deduplicateMessage,
   replaceTranscriptMessage,
 } from '../../src/lib/message-dedup';
-import type { UIMessage } from '../../src/types';
+import { mergeResyncSurvivors } from '../../src/lib/message-resync';
+import { applyTranscriptContent } from '../../src/lib/transcript-messages';
+import type { ConnectionId, UIMessage } from '../../src/types';
+import type { TranscriptContentMessage } from '@remi/shared';
 
 function makeUIMessage(overrides: Partial<UIMessage> = {}): UIMessage {
   return {
@@ -266,43 +269,150 @@ describe('deduplicateMessage', () => {
   });
 });
 
-describe('an entry that more than one sent message can be', () => {
-  const sent = (id: string, outcome: 'accepted' | 'uncertain' | 'queued' | 'pending') =>
-    makeUIMessage({
-      id: id as UIMessage['id'],
-      sender: 'user',
-      source: 'optimistic',
-      chatSubmission: { outcome, label: '' },
+describe('a history entry and messages with images and its text', () => {
+  type Outcome = 'pending' | 'queued' | 'uncertain' | 'accepted' | 'refused';
+  type Step =
+    | readonly ['send', id: string, images?: number]
+    | readonly [Outcome, id: string]
+    | readonly ['entry', id: string, writtenAt?: string]
+    | readonly ['agent entry', id: string]
+    | readonly ['put back', id: string]
+    | readonly ['reload'];
+  const NOW = '2026-12-24T09:41:00.000Z';
+
+  /** What the list shows at the end: `row` is a sent message, and `row=entry` one that its entry took. */
+  function after(...steps: Step[]): string[] {
+    let rows: UIMessage[] = [];
+    const change = (id: string, to: (row: UIMessage) => UIMessage[]) => {
+      rows = rows.flatMap((row) => (row.id === id ? to(row) : [row]));
+    };
+    for (const step of steps)
+      switch (step[0]) {
+        case 'send':
+          rows.push(
+            makeUIMessage({
+              id: step[1] as UIMessage['id'],
+              sender: 'user',
+              source: 'optimistic',
+              content: 'look',
+              timestamp: NOW,
+              imageCount: step[2] ?? 1,
+              chatSubmission: { outcome: 'pending', label: '' },
+            }),
+          );
+          break;
+        case 'entry':
+        case 'agent entry':
+          rows = applyTranscriptContent(
+            rows,
+            {
+              sessionId: 'session-1',
+              entryUuid: step[1],
+              role: 'user',
+              content: 'look',
+              timestamp: NOW,
+              isUpdate: false,
+              ...(step[0] === 'agent entry' && { sender: 'agent' }),
+              message: {
+                id: `of ${step[1]}`,
+                content: 'look',
+                createdAt: step[2] ?? NOW,
+                isEditing: false,
+                bullets: [],
+              },
+            } as unknown as TranscriptContentMessage,
+            'host' as ConnectionId,
+          );
+          break;
+        case 'put back':
+          change(step[1], () => []);
+          break;
+        case 'reload':
+          rows = [];
+          break;
+        default: {
+          const [outcome, id] = step;
+          change(id, (row) => [{ ...row, chatSubmission: { outcome, label: '' } }]);
+        }
+      }
+    return rows.map(({ id, entryUuid, imageCount }) => {
+      // An entry of its own has nothing of a message.
+      if (entryUuid && id === `of ${entryUuid}`) expect(imageCount).toBeUndefined();
+      return !entryUuid ? id : id === `of ${entryUuid}` ? entryUuid : `${id}=${entryUuid}`;
     });
-  const entry: IncomingMessage = {
-    sessionId: 'session-1',
-    sender: 'user',
-    content: 'Hello world',
-    entryUuid: 'entry-1',
-    source: 'transcript',
-  };
-  const doubtOf = (...rows: UIMessage[]) => {
-    const result = deduplicateMessage(rows, entry);
-    if (result.action !== 'replace') throw new Error('Nothing was replaced');
-    expect(result.replaceIndex).toBe(0);
-    return result.inDoubt && [...result.inDoubt];
-  };
+  }
 
-  test('is in doubt when the outcome of one is open, in either order', () => {
-    expect(doubtOf(sent('a', 'uncertain'), sent('b', 'accepted'))).toEqual([0, 1]);
-    expect(doubtOf(sent('a', 'accepted'), sent('b', 'uncertain'))).toEqual([0, 1]);
-    // The host sends a queued one later, and can take another before it.
-    expect(doubtOf(sent('a', 'queued'), sent('b', 'accepted'))).toEqual([0, 1]);
-  });
+  const TABLE: ReadonlyArray<readonly [string, readonly Step[], readonly string[]]> = [
+    ['the only accepted message', [['send', 'a'], ['accepted', 'a'], ['entry', '1']], ['a=1']],
+    ['an entry before the result', [['send', 'a'], ['entry', '1'], ['accepted', 'a']], ['a', '1']],
+    ['an entry while it is queued', [['send', 'a'], ['queued', 'a'], ['entry', '1']], ['a', '1']],
+    ['an entry after an unknown outcome', [['send', 'a'], ['uncertain', 'a'], ['entry', '1']], ['a', '1']],
+    [
+      'a terminal entry first, and then its own',
+      [['send', 'a'], ['queued', 'a'], ['entry', '1'], ['accepted', 'a'], ['entry', '2']],
+      ['a', '1', '2'],
+    ],
+    [
+      'an entry of the delegating agent first',
+      [['send', 'a'], ['accepted', 'a'], ['agent entry', '1'], ['entry', '2']],
+      ['a', '1', '2'],
+    ],
+    [
+      'two accepted messages, whichever entry comes first',
+      [['send', 'a'], ['accepted', 'a'], ['send', 'b'], ['accepted', 'b'], ['entry', '1'], ['entry', '2']],
+      ['a', 'b', '1', '2'],
+    ],
+    [
+      'one with an unknown outcome and one accepted',
+      [['send', 'a'], ['uncertain', 'a'], ['send', 'b', 2], ['accepted', 'b'], ['entry', '1']],
+      ['a', 'b', '1'],
+    ],
+    [
+      'one after the other, each with its entry',
+      [['send', 'a'], ['accepted', 'a'], ['entry', '1'], ['send', 'b'], ['accepted', 'b'], ['entry', '2']],
+      ['a=1', 'b=2'],
+    ],
+    [
+      'a message without an image beside it',
+      [['send', 'a'], ['accepted', 'a'], ['send', 'b', 0], ['accepted', 'b'], ['entry', '1']],
+      ['a', 'b', '1'],
+    ],
+    [
+      'a refused one that went back and was sent again',
+      [['send', 'a'], ['refused', 'a'], ['put back', 'a'], ['send', 'b'], ['accepted', 'b'], ['entry', '1']],
+      ['b=1'],
+    ],
+    [
+      'a refused one that is still on its row',
+      [['send', 'a'], ['refused', 'a'], ['send', 'b'], ['accepted', 'b'], ['entry', '1']],
+      ['a', 'b', '1'],
+    ],
+    [
+      'a refusal after the entry of another one',
+      [['send', 'a'], ['queued', 'a'], ['entry', '1'], ['refused', 'a'], ['put back', 'a']],
+      ['1'],
+    ],
+    ['a reload', [['send', 'a'], ['accepted', 'a'], ['reload'], ['entry', '1']], ['1']],
+    [
+      'an old entry that is loaded late',
+      [['send', 'a'], ['accepted', 'a'], ['entry', '1', '2026-12-24T09:30:00.000Z']],
+      ['a', '1'],
+    ],
+  ];
+  for (const [name, steps, expected] of TABLE)
+    test(name, () => expect(after(...steps)).toEqual([...expected]));
 
-  test('follows the order of sending when all of them were taken', () => {
-    expect(doubtOf(sent('a', 'accepted'), sent('b', 'accepted'))).toBeUndefined();
-    expect(doubtOf(sent('a', 'accepted'), sent('b', 'pending'))).toBeUndefined();
-    expect(doubtOf(sent('a', 'uncertain'))).toBeUndefined();
-  });
-
-  test('stays in doubt for the rows that are left', () => {
-    expect(doubtOf({ ...sent('b', 'accepted'), entryInDoubt: true })).toEqual([0]);
+  test('an entry that came while the row was put aside counts too', () => {
+    const row = makeUIMessage({ sender: 'user', imageCount: 1, state: 'sending' });
+    const entry = makeUIMessage({
+      id: 'e' as UIMessage['id'],
+      sender: 'user',
+      source: 'transcript',
+      entryUuid: 'entry-1',
+      timestamp: '2023-01-01T00:00:00Z',
+    });
+    const [, back] = mergeResyncSurvivors([entry], [row]);
+    expect(back).toMatchObject({ id: row.id, entryInDoubt: true });
   });
 });
 

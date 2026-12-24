@@ -146,18 +146,6 @@ describe('small previews', () => {
     expect(html).not.toContain('rounded-2xl');
   });
 
-  test('an entry that may be another message shows the count and no image', () => {
-    const doubt = { entryInDoubt: true };
-    // Until an entry replaced it, the row is the message that this page sent.
-    expect(shown([image(1)], 'previews', doubt)).toContain('<img');
-    for (const view of ['previews', 'line'] as const) {
-      const html = shown([image(1)], view, { ...doubt, entryUuid: 'entry-1' });
-      expect(html).toContain('>1 image</p>');
-      expect(html).not.toContain('<img');
-      expect(html).not.toContain('<button');
-    }
-  });
-
   test('another message with the same text does not show them', () => {
     expect(shown([image(1)], 'previews', { id: 'request-2' as UIMessage['id'] })).not.toContain('<img');
   });
@@ -266,7 +254,7 @@ describe('the setting "Images in chat"', () => {
     });
     try {
       // This tab still shows the defaults.
-      const saved = saveSettingsChange(DEFAULT_SETTINGS, { ...DEFAULT_SETTINGS, fontSize: 'large' });
+      const saved = saveSettingsChange(DEFAULT_SETTINGS, { fontSize: 'large' });
       expect(saved).toEqual({
         ...DEFAULT_SETTINGS,
         imagesInChat: 'line',
@@ -274,6 +262,9 @@ describe('the setting "Images in chat"', () => {
         fontSize: 'large',
       });
       expect(loadSettings()).toEqual(saved);
+      // It still shows small previews, and the person chooses them.
+      saveSettingsChange(DEFAULT_SETTINGS, { imagesInChat: 'previews' });
+      expect(loadSettings()).toMatchObject({ imagesInChat: 'previews', theme: 'dark' });
     } finally {
       if (before) Object.defineProperty(globalThis, 'localStorage', before);
       else Reflect.deleteProperty(globalThis, 'localStorage');

@@ -6,15 +6,20 @@
 import { PNG } from '../../../daemon/tests/helpers/composer-client.ts';
 
 /** A PNG that differs from every other `tag`: the fixture with a text chunk, which is valid. */
-export function taggedPng(tag: string): Uint8Array {
+export function taggedPng(tag: string, size?: { width: number; height: number }): Uint8Array {
+  const header = Buffer.from(PNG.subarray(0, 33));
+  if (size) {
+    header.writeUInt32BE(size.width, 16);
+    header.writeUInt32BE(size.height, 20);
+    header.writeUInt32BE(Bun.hash.crc32(header.subarray(12, 29)), 29);
+  }
   const data = Buffer.concat([Buffer.from('tEXtTitle\0', 'latin1'), Buffer.from(tag, 'latin1')]);
   const chunk = Buffer.alloc(data.length + 8);
   chunk.writeUInt32BE(data.length - 4, 0);
   data.copy(chunk, 4);
   chunk.writeUInt32BE(Bun.hash.crc32(data), data.length + 4);
-  const afterHeader = 33;
   return new Uint8Array(
-    Buffer.concat([PNG.subarray(0, afterHeader), chunk, PNG.subarray(afterHeader)]),
+    Buffer.concat([header, chunk, PNG.subarray(33)]),
   );
 }
 
@@ -23,6 +28,12 @@ export function installImagePlatform(document: object) {
   const decoded: string[] = [];
   /** Full images in memory. Each has to be closed. */
   const bitmaps = { opened: 0, closed: 0 };
+  /** The size of each bitmap, by file name. */
+  const sizes = new Map<string, string>();
+  /** The size of a file that is not a PNG. */
+  const actual = new Map<string, { width: number; height: number }>();
+  /** Previews that were encoded, and how many bitmaps were open at each. */
+  const openAtEncode: number[] = [];
   /** Files with these names cannot be decoded. */
   const broken = new Set<string>();
   /** Nothing is decoded before this. */
@@ -45,16 +56,29 @@ export function installImagePlatform(document: object) {
   };
   Object.defineProperty(globalThis, 'createImageBitmap', {
     configurable: true,
-    value: async (file: File) => {
+    value: async (file: File, options: ImageBitmapOptions = {}) => {
       await gate;
       decoded.push(file.name);
       if (broken.has(file.name)) throw new DOMException('Cannot decode', 'InvalidStateError');
       const header = Buffer.from(await file.slice(16, 24).arrayBuffer());
+      const full = actual.get(file.name) ?? {
+        width: header.readUInt32BE(0),
+        height: header.readUInt32BE(4),
+      };
+      const { resizeWidth, resizeHeight } = options;
+      const scale = resizeWidth
+        ? resizeWidth / full.width
+        : resizeHeight
+          ? resizeHeight / full.height
+          : 1;
+      const width = Math.round(full.width * scale);
+      const height = Math.round(full.height * scale);
+      sizes.set(file.name, `${width}x${height}`);
       bitmaps.opened++;
       return {
         file,
-        width: header.readUInt32BE(0),
-        height: header.readUInt32BE(4),
+        width,
+        height,
         close: () => void bitmaps.closed++,
       };
     },
@@ -71,7 +95,10 @@ export function installImagePlatform(document: object) {
             drawn = bitmap.file;
           },
         }),
-        toBlob: (done: (blob: Blob | null) => void) => done(drawn),
+        toBlob: (done: (blob: Blob | null) => void) => {
+          openAtEncode.push(bitmaps.opened - bitmaps.closed);
+          done(drawn);
+        },
       };
     },
   });
@@ -80,6 +107,9 @@ export function installImagePlatform(document: object) {
     urls,
     decoded,
     bitmaps,
+    sizes,
+    actual,
+    openAtEncode,
     broken,
     hold(until: Promise<unknown>) {
       gate = until;

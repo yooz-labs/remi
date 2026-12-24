@@ -195,6 +195,19 @@ browserTest(
     expect(await focusedText()).toContain('Keep the button inside the card');
     await page.setViewportSize({ width: 390, height: 844 });
 
+    // The same without a dialog: the preview that has the focus goes away.
+    await open('three');
+    await third.locator('img').waitFor();
+    await third.focus();
+    await page.setViewportSize({ width: 280, height: 844 });
+    await focusOn('[data-more-images]');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await focusOn('[data-sent-image]');
+    await page.evaluate(() => (window as unknown as { setView(to: string): void }).setView('line'));
+    await focusOn('[data-image-line]');
+    await page.evaluate(() => (window as unknown as { forgetImages(): void }).forgetImages());
+    await focusOn('[data-message-box]');
+
     // One line, and the image cannot be decoded: the button becomes plain text under the dialog.
     await open('breaks');
     await page.getByRole('button', { name: '1 image' }).first().click();
@@ -292,6 +305,17 @@ browserTest(
         { imagesInChat: 'line', fontSize: 'large' },
       );
       await other.close();
+      // This page does not know yet that another one chose something else. The choice here counts.
+      await setting(page, 'Small previews').click();
+      await page.evaluate(() => {
+        const stored = JSON.parse(localStorage.getItem('remi-settings') ?? '');
+        localStorage.setItem('remi-settings', JSON.stringify({ ...stored, imagesInChat: 'line' }));
+      });
+      await setting(page, 'Small previews').click();
+      expect(await page.evaluate(() => localStorage.getItem('remi-settings'))).toContain(
+        '"imagesInChat":"previews"',
+      );
+      await setting(page, 'One line').click();
 
       await page.reload();
       const box = messageBox(page);
