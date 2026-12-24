@@ -58,6 +58,9 @@ public struct RemiQuestionCard: View {
                 : AnyShapeStyle(RemiTheme.Color.surface),
             in: .rect(cornerRadius: RemiTheme.Radius.card)
         )
+        // On the page color, also on the tinted tile of the Board: the layers of the tile, the card
+        // and an answer would add up to a gray that is too light for the words in dark.
+        .background(.background, in: .rect(cornerRadius: RemiTheme.Radius.card))
         .clipShape(RoundedRectangle(cornerRadius: RemiTheme.Radius.card))
         .overlay {
             RoundedRectangle(cornerRadius: RemiTheme.Radius.card)
