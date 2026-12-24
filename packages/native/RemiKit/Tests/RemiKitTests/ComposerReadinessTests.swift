@@ -489,6 +489,7 @@ struct ComposerReadinessTests {
         ])
         store.receive(.hello(hubAck, authorityPublicKey: Data(repeating: 7, count: 32)),
                       from: endpoint, generation: generation)
+        store.receive(.composerAdmission(socket: socket, hub: HubSupportAck(hubAck)), from: endpoint, generation: generation)
         store.receive(.structuredChatAdmission(socket), from: endpoint, generation: generation)
 
         // Partial session census lists a Codex session omitting chatMode and acceptsTypedChat.
@@ -540,6 +541,16 @@ struct ComposerReadinessTests {
             generation: socket
         ))
         store.receive(childEvent, from: endpoint, generation: generation)
+        // The connection reports the same Hello for the composer too. Before that the store does not
+        // know how the session is reached, also behind this older hub (ADR 0053).
+        let listed = try #require(store.machines.first?.sessions.first)
+        #expect(listed.chatMode == .structured && listed.acceptsTypedChat == true)
+        #expect(!store.nativeChatAvailable(machineID: machineID, session: listed))
+        store.receive(.composerAttachment(
+            sessionID: sessionID,
+            ComposerAttachment(try JSONDecoder().decode(HelloAckMessage.self, from: childJSON)),
+            socket: socket
+        ), from: endpoint, generation: generation)
         let after = try #require(store.machines.first?.sessions.first)
         #expect(after.chatMode == .structured)
         #expect(after.acceptsTypedChat == true)
