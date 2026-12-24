@@ -205,8 +205,9 @@ export function composerPath(
   hub: HubSupportAck | null,
   session: HubSupportAck | null,
 ): ComposerPath {
-  const ends = route === 'relay' ? [hub, session] : [session];
-  if (ends.some((ack) => ack && !hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported))
-    return 'legacy';
-  return ends.every((ack) => ack) ? 'unified' : 'wait';
+  if (session === null || (route === 'relay' && hub === null)) return 'wait';
+  const ends = route === 'relay' && hub !== null ? [hub, session] : [session];
+  return ends.every((ack) => hubSupport(ack, [UNIFIED_COMPOSER_CAPABILITY]).supported)
+    ? 'unified'
+    : 'legacy';
 }

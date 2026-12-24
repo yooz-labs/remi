@@ -91,7 +91,7 @@ public enum ComposerFrame: Sendable {
     case request(ComposerRequest)
     case result(ComposerResult)
 
-    public static let capability = "unified_composer"
+    public static let capability = HubCapability.unifiedComposer.rawValue
     public static let textBytes = StructuredChatFrame.textBytes
     public static let frameBytes = StructuredChatFrame.frameBytes
     public static let maxAttachments = 4
@@ -126,14 +126,6 @@ public enum ComposerFrame: Sendable {
         return text
     }
 
-    private static func isHarnessName(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        guard let first = bytes.first, (0x61...0x7A).contains(first), bytes.count <= 32 else { return false }
-        return bytes.allSatisfy {
-            (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x5F || $0 == 0x2D
-        }
-    }
-
     private static func decodeRequest(_ value: WireJSON) throws -> ComposerRequest {
         let withAttachments = has("attachments", in: value)
         let fields = try WireFields(value, keys: wireKeys(
@@ -141,7 +133,7 @@ public enum ComposerFrame: Sendable {
         let binding = try WireFields(fields.raw("binding"), keys: ["harness", "harnessSessionId"])
         let harness = try binding.string("harness")
         let content = try fields.string("content")
-        guard isHarnessName(harness), validText(content, hasAttachments: withAttachments) else { throw malformed }
+        guard WireGuards.isHarnessName(harness), validText(content, hasAttachments: withAttachments) else { throw malformed }
         let harnessSessionID: String?
         switch try binding.raw("harnessSessionId") {
         case .null: harnessSessionID = nil
@@ -228,6 +220,19 @@ public enum ComposerFrame: Sendable {
     }
 }
 
+/// What a session takes through the composer (`ComposerSupport` in `packages/shared/src/composer.ts`).
+/// The `hello_ack` of the session's own daemon says it for that connection, and only that one counts:
+/// a session row says it about the session alone, so the app does not read it there.
+public struct ComposerSupport: Codable, Sendable, Equatable {
+    public let input: Bool
+    public let attachments: Bool
+
+    public init(input: Bool, attachments: Bool) {
+        self.input = input
+        self.attachments = attachments
+    }
+}
+
 /// Which way the app sends to a session: the new contract, the older one, or not known yet.
 public enum ComposerPath: String, Sendable, Equatable {
     case unified, legacy, wait
@@ -242,12 +247,15 @@ public enum ComposerPath: String, Sendable, Equatable {
     /// `hub` is the hub's own `hello_ack` on the relay channel, which a direct connection has none of.
     /// `session` is the `hello_ack` that names the session. Nil means that it has not arrived.
     public static func choose(route: Route, hub: HubSupportAck?, session: HubSupportAck?) -> Self {
-        let ends = route == .relay ? [hub, session] : [session]
-        if ends.contains(where: { $0.map { !speaksComposer($0) } ?? false }) { return .legacy }
-        return ends.contains { $0 == nil } ? .wait : .unified
+        guard let session else { return .wait }
+        if route == .relay {
+            guard let hub else { return .wait }
+            guard speaksComposer(hub) else { return .legacy }
+        }
+        return speaksComposer(session) ? .unified : .legacy
     }
 
     private static func speaksComposer(_ ack: HubSupportAck) -> Bool {
-        HubSupport.check(ack, needs: [ComposerFrame.capability]).isSupported
+        HubSupport.check(ack, needs: [HubCapability.unifiedComposer]).isSupported
     }
 }

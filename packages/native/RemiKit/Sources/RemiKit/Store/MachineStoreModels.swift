@@ -305,7 +305,7 @@ public struct MachineState: Sendable, Equatable, Identifiable {
         questionConnectionGenerations = [:]
         questionConnectionSnapshots = [:]
         capabilities = []
-        harnesses = ["claude"]
+        harnesses = NewSessionDraft.defaultHarnesses
     }
 
     /// Stable identity supplied by the authenticated daemon, or the endpoint for legacy peers.

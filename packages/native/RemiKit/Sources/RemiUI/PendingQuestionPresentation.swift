@@ -169,12 +169,12 @@ public enum RemiPendingQuestionPresentation {
 
 public enum RemiHarnessDisplay {
     public static func name(_ value: String) -> String {
-        NewSessionDraft.harnessName(value)
+        HarnessLabel.name(value)
     }
 
     /// Subtitle label for board tiles, where Claude Code stays omitted to keep cards compact.
     public static func tileSubtitleName(_ value: String) -> String? {
-        value.lowercased() == "claude" ? nil : name(value)
+        HarnessLabel.isUsual(value) ? nil : name(value)
     }
 }
 

@@ -6,38 +6,25 @@ public enum SessionChatMode: String, Codable, Sendable, Equatable, CaseIterable 
     case ptyGuarded = "pty_guarded"
     case structured = "structured"
     case readOnly = "read_only"
-
-    /// Derives the chat mode for an older daemon that omits `chatMode` or sends an unknown value.
-    public static func legacy(harness: String?, acceptsTypedChat: Bool?) -> SessionChatMode {
-        switch harness?.lowercased() {
-        case "codex":
-            return acceptsTypedChat == false ? .readOnly : .structured
-        case "agy":
-            return .readOnly
-        case nil, "claude":
-            return acceptsTypedChat == false ? .readOnly : .ptyGuarded
-        default:
-            return acceptsTypedChat == true ? .ptyGuarded : .readOnly
-        }
-    }
 }
 
-/// Transport route category used by unified composer readiness.
+/// Transport route category used by the readiness of the older path.
 public enum ComposerRouteMode: String, Sendable, Equatable {
     case direct
     case relay
     case offline
 }
 
-/// Transport connection state used by unified composer readiness.
+/// Transport connection state used by the readiness of the older path.
 public enum ComposerConnectionState: String, Sendable, Equatable {
     case connected
     case connecting
     case offline
 }
 
-/// One unified composer readiness state across Claude (`pty_guarded`), Codex (`structured`),
-/// and read-only (`read_only`) sessions on Direct and Relay routes.
+/// The readiness of the older path (`LegacyComposer`): one state across typed (`pty_guarded`),
+/// structured and read-only sessions on Direct and Relay. A session of the composer contract has a
+/// `ComposerPresentation` instead.
 public enum UnifiedComposerReadiness: Sendable, Equatable {
     case ready(chatMode: SessionChatMode, routeMode: ComposerRouteMode)
     case connecting(chatMode: SessionChatMode, routeMode: ComposerRouteMode)
@@ -89,7 +76,7 @@ public enum UnifiedComposerReadiness: Sendable, Equatable {
         acceptsTypedChat: Bool?,
         structuredState: StructuredChatComposerState?
     ) -> UnifiedComposerReadiness {
-        if harness?.lowercased() == "agy" {
+        if LegacyComposer.isAlwaysReadOnly(harness) {
             return .readOnly(chatMode: .readOnly, routeMode: routeMode)
         }
         switch chatMode {

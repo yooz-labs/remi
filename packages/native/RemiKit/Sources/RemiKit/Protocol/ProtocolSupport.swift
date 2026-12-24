@@ -31,6 +31,9 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
     /// The Board's delegated-worker wire (M2). Listing it describes wire support only: a takeover
     /// additionally needs a signed direct connection attached to the worker.
     case subagentBoard = "subagent_board"
+    /// The daemon speaks the composer contract (ADR 0053). Listed on every ack of such a daemon, also
+    /// for a session that takes no message; `HelloAckMessage.composer` says that.
+    case unifiedComposer = "unified_composer"
 
     /// Whether `packages/shared`'s `PROTOCOL_CAPABILITIES` lists it.
     public var isAdvertisedByDaemons: Bool { true }
@@ -49,6 +52,7 @@ public enum HubCapability: String, Sendable, Equatable, CaseIterable {
         case .sessionProfiles: "list profiles and start a session in a chosen profile"
         case .terminalView: "show the terminal of the attached session"
         case .subagentBoard: "show delegated workers, or take over and hand back a worker"
+        case .unifiedComposer: "take a message through the shared message box"
         }
     }
 
