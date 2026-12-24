@@ -5,9 +5,12 @@
  *   REMI_LIVE_COMPOSER=1 bun test packages/web/tests/browser/unified-composer-live.test.ts
  *
  * It starts its own hub from source, with its state, its key and the sessions' folders in one new
- * folder under `$TMPDIR`, on the first free port from 18790, and stops all of it. The programs use the
- * sign-in that they have on this Mac, so this is the one test whose child processes get the real home
- * folder (#1998). `REMI_HOME` keeps Remi's own state out of it.
+ * folder under `$TMPDIR`, on the first free port from 18790, and stops all of it.
+ *
+ * WHAT IT REACHES: the hub and the agents get the real home folder, unlike in every other test
+ * (#1998), because the agents need the sign-in in it. They can read and write the real `~/.claude`,
+ * `~/.codex` and `~/.gemini`, and leave their transcripts there. `REMI_HOME` keeps only Remi's own state
+ * out of `~/.remi`. Nothing of this runs without `REMI_LIVE_COMPOSER=1`.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
