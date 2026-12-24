@@ -229,7 +229,12 @@ export async function createNativeTerminalPair(stable = false) {
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', LANG: 'en_US.UTF-8', TMPDIR: tmpdir() },
+      env: {
+        HOME: home,
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        LANG: 'en_US.UTF-8',
+        TMPDIR: tmpdir(),
+      },
     },
   );
   const stdout = new Response(peer.stdout).text();

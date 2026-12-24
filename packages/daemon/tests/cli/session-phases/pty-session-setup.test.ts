@@ -20,6 +20,7 @@ import { OutputProcessor } from '../../../src/parser/output-processor.ts';
 import { SessionRegistryFile } from '../../../src/session/session-registry-file.ts';
 import { SessionRegistry } from '../../../src/session/session-registry.ts';
 import { SessionStore } from '../../../src/session/session-store.ts';
+import { childEnv } from '../../helpers/child-env.ts';
 
 const SID = 'a1b2c3d4-e5f6-7890-abcd-ef0123456789' as UUID;
 const fakeMessageAPI = {
@@ -574,10 +575,10 @@ describe('createPtySessionForSession onRawData wiring (#932)', () => {
     `;
 
     const proc = Bun.spawn([process.execPath, '-e', script], {
-      env: {
+      env: childEnv({
         PATH: `${fakeBin}:/usr/bin:/bin`,
         TERM: 'xterm-256color',
-      },
+      }),
       terminal: {
         cols: 80,
         rows: 24,

@@ -60,6 +60,7 @@ import {
   revertFailedMarkerPath,
   watchdogStatePath,
 } from '../../src/power/watchdog-script.ts';
+import { childEnv } from '../helpers/child-env.ts';
 
 const FIXTURES = join(import.meta.dir, 'fixtures', 'watchdog');
 const LEASE_MODULE = join(import.meta.dir, '..', '..', 'src', 'power', 'level2-lease.ts');
@@ -557,7 +558,7 @@ if (process.platform !== 'darwin') {
         const probe = spawnSync('/bin/sh', ['-c', `${PS_PATH} -o pgid= -p $$`], {
           ...GROUP_LEADER,
           encoding: 'utf8',
-          env: {},
+          env: childEnv(),
         });
         expect(Number(probe.stdout.trim())).toBe(probe.pid);
         const own = spawnSync(PS_PATH, ['-o', 'pgid=', '-p', String(process.pid)], {
@@ -853,7 +854,7 @@ if (process.platform !== 'darwin') {
         expect(read.lease.hubPid).toBe(hub.pid ?? -1);
         // Without the pinned UTC, ps under the watchdog's zone prints another time.
         const local = spawnSync(PS_PATH, ['-o', 'lstart=', '-p', String(hub.pid)], {
-          env: { LC_ALL: 'C', TZ: 'America/Los_Angeles' },
+          env: childEnv({ LC_ALL: 'C', TZ: 'America/Los_Angeles' }),
           encoding: 'utf8',
         });
         expect(local.stdout.trim()).not.toBe(read.lease.hubStartTime);

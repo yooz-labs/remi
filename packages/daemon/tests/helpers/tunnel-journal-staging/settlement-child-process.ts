@@ -24,7 +24,7 @@ export async function settlementProcess(
   contention?: (pid: number) => Promise<void>,
 ): Promise<string> {
   const proc = Bun.spawn([process.execPath, '--no-env-file', entry, ...args], {
-    env: { PATH: '/usr/bin:/bin', LANG: 'C', TMPDIR: os.tmpdir() },
+    env: { HOME: os.homedir(), PATH: '/usr/bin:/bin', LANG: 'C', TMPDIR: os.tmpdir() },
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',

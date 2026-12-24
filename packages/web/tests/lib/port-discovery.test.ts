@@ -162,6 +162,7 @@ describe('secure discovery never selects a plaintext responder', () => {
   test('real HTTPS discovery retains CA and hostname validation in isolated processes', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'remi-discovery-tls-'));
     const environment: Record<string, string> = {
+      HOME: directory,
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       TMPDIR: tmpdir(),
       NO_COLOR: '1',

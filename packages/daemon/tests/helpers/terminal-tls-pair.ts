@@ -372,6 +372,7 @@ export async function createNativeTlsTerminalPair() {
         stdout: 'pipe',
         stderr: 'pipe',
         env: {
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),

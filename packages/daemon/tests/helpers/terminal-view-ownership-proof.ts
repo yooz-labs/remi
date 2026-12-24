@@ -308,7 +308,12 @@ export async function runTerminalOwnershipOwner(
       stdout: 'pipe',
       stderr: 'pipe',
       cwd: home,
-      env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', LANG: 'en_US.UTF-8', TMPDIR: tmpdir() },
+      env: {
+        HOME: home,
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        LANG: 'en_US.UTF-8',
+        TMPDIR: tmpdir(),
+      },
     });
     const remoteErrors = new Response(remote.stderr).text();
     const remoteOutput = new Response(remote.stdout).text();
@@ -421,6 +426,7 @@ export async function runTerminalOwnershipOwner(
         stderr: 'pipe',
         cwd: home,
         env: {
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),
@@ -773,6 +779,7 @@ export async function runTerminalOwnershipProof(command: readonly string[]) {
         stderr: 'pipe',
         cwd: home,
         env: {
+          HOME: home,
           PATH: process.env['PATH'] ?? '/usr/bin:/bin',
           LANG: 'en_US.UTF-8',
           TMPDIR: tmpdir(),
