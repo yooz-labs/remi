@@ -144,11 +144,13 @@ These are built once and used by both apps:
 - Colors come from semantic system colors where possible. The lime `attention` is a fill for what waits for the person, and for Send.
   - `attentionInk` is near black in light and in dark, so it is used only on a solid `attention` fill. `AttentionInkTests` lists every place.
   - `accentText` (#3E7018 in light, #9ECC73 in dark) is the green that can be read without a fill: links, checkmarks and the working mark. The accent color assets hold the same pair.
-  - `accentFill` (#3E7018, #467D1C) is the fill of a prominent button, because the system writes its label in white: `.buttonStyle(.glassProminent)` is always followed by `.tint(RemiTheme.Color.accentFill)`.
+  - `accentFill` (#3E7018, #4A841D) is the fill of a prominent button, because the system writes its label in white: `.buttonStyle(.glassProminent)` is always followed by `.tint(RemiTheme.Color.accentFill)`. It belongs on the page color, not on `surface`.
   - `caution` (#B05400, #FF9E33) is for marks only. `failure` (#C41F1A, #FF736B) is for failure marks, failure messages and destructive words.
   - `surface` and `elevatedSurface` are 5.5 and 9 percent of the primary color in light, and 11 and 17 percent white in dark.
   - `ThemeContrastTests` requires 4.5 to 1 for text and 3 to 1 for marks, for each of these colors on the backgrounds they are used on.
 - On a question card only the one-time yes, and Submit when the form is complete, are solid `attention`. A permission that lasts is neutral, like "No". The words always say what an answer does; the color never says it alone.
+- A choice of a form (`QuestionChoiceStyle`) looks the same on every device: a filled shape with an edge, and when chosen the accent wash, a stronger edge and a check mark. For VoiceOver it is the system's toggle.
+- The lime outline of a Board tile that needs the person is faint on a light page. That look is approved, because the dot and the words say the same; with Increase Contrast it is `accentText` in light, and answers get a real edge.
 - One accent marks "needs you" and pending approval; every other status uses neutral tones.
   There is one named exception: the composer's send action wears it when there is something to send, because it is the primary action of a session.
 - The saturated lime stays on small marks: counts, badges, the needs-you bar, the send action.
