@@ -227,7 +227,7 @@ public struct RemiBoardTile<Question: View>: View {
         RemiBoardTileStateRules.canSend(
             draft: draft.text, isLive: session.isLive, state: sendState,
             acceptsTypedChat: session.acceptsTypedChat, structuredChat: session.structuredChat != nil,
-            composer: session.composer
+            composer: session.composer, imageHoldsText: session.imageHoldsText
         )
     }
 
@@ -534,6 +534,8 @@ public struct RemiBoardTile<Question: View>: View {
             RemiComposerImageChip(image: composer.image, onRemove: nil)
             RemiComposerSentence(composer: composer, showsWaitingPrompt: true, onReconnect: extras.onReconnectComposer)
                 .padding(.trailing, cornerResizeTrailingInset)
+        } else if session.imageHoldsText {
+            RemiHeldImage().padding(.trailing, cornerResizeTrailingInset)
         }
     }
 

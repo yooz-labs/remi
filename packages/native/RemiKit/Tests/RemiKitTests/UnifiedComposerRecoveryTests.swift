@@ -23,7 +23,20 @@ struct LiveSurface: View {
 
     private var store: MachineStore { fixture.store }
     private var entries: [RemiTranscriptEntry] {
-        fixture.rows(harness).map { RemiTranscriptEntry(outgoing: $0, canPutBack: store.canPutBack($0)) }
+        fixture.rows(harness).map { RemiTranscriptEntry(outgoing: $0, putBack: store.putBackState(of: $0)) }
+    }
+    private var structured: StructuredChatComposerState? {
+        fixture.box(harness) == nil ? fixture.row(harness).flatMap { store.structuredChatComposerState(machineID: fixture.machineID, session: $0) } : nil
+    }
+    private var image: RemiImageAttachmentActions? {
+        guard structured == nil || fixture.image(harness).holdsText else { return nil }
+        return RemiImageAttachmentActions(
+            state: fixture.image(harness), onChooseFile: {},
+            onClearStatus: { confirmed in
+                Task {
+                    await store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness), confirmedPossibleReference: confirmed)
+                }
+            })
     }
     private func send(_ text: String) async -> Bool {
         await store.sendChat(machineID: fixture.machineID, sessionId: fixture.id(harness), content: text)
@@ -38,15 +51,15 @@ struct LiveSurface: View {
                 }
                 RemiSessionInteractionBar(
                     draft: fixture.draft(harness), state: .liveMain(promptWaiting: false), composer: fixture.box(harness),
-                    imageAttachment: RemiImageAttachmentActions(
-                        state: store.imageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness)), onChooseFile: {}),
+                    structuredChat: structured, imageAttachment: image,
                     sendController: controller, onSend: send, onInterrupt: nil)
             }
         case .board:
             RemiBoardTile<EmptyView>(
                 session: RemiSessionSummary(
                     id: fixture.id(harness), machineName: "Studio", name: harness, harness: harness, project: "example",
-                    status: .idle, isLive: true, composer: fixture.box(harness)),
+                    status: .idle, isLive: true, composer: fixture.box(harness), structuredChat: structured,
+                    imageHoldsText: fixture.image(harness).holdsText),
                 tileKey: harness, size: .large, isPinned: false, entries: entries, draft: fixture.draft(harness), focus: $focus,
                 onOpen: {}, onSend: send, onTogglePin: {},
                 extras: RemiBoardTileExtras(onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) }))
@@ -179,7 +192,7 @@ extension UnifiedComposerSourceTests {
             #expect(row.unsent == UnsentMessage(text: "older", hasImage: withImage))
             #expect(draft.text == (withImage ? "newer" : ""))
             #expect(fixture.box(harness)?.image == (change == "added" ? .ready : ComposerImage.none))
-            #expect(fixture.store.canPutBack(row) == (change == "added and removed"))
+            #expect(fixture.store.putBackState(of: row) == (change == "added and removed" ? .offered : .draftInTheWay))
             switch change {
             case "added":
                 await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness))
@@ -199,6 +212,40 @@ extension UnifiedComposerSourceTests {
             try await Task.sleep(for: .milliseconds(300))
             if withImage { #expect(await !fixture.send("older", to: harness), "The text never goes alone") }
             #expect(try await requests(fixture, harness) == [withImage ? "older +1" : "older +0"])
+        }
+    }
+
+    /// Behind an older daemon the box sends no image, so a message with one stays whole on its row.
+    @Test func aRefusedImageStaysOnItsRowOnTheOlderPath() async throws {
+        try await exercise("direct-tls", ["native-images"]) { fixture in
+            let harness = "opencode", draft = fixture.draft(harness)
+            try await ready(fixture, harness)
+            try await stageReady(fixture, harness)
+            try await fixture.run(harness, "busy")
+            #expect(await fixture.send("older", to: harness))
+            draft.text = "newer"
+            try await fixture.run(harness, "expire")
+            try await until("the refusal") { fixture.rows(harness).last?.delivery == .composer(.refused(.queueExpired)) }
+            try await fixture.run(harness, "go-back")
+            try await fixture.run(harness, "close-child")
+            try await until("the older box") {
+                fixture.box(harness) == nil && fixture.row(harness).map {
+                    fixture.store.composerReadiness(machineID: fixture.machineID, session: $0).isReady
+                } == true
+            }
+            draft.text = ""
+            let row = try #require(fixture.rows(harness).last)
+            #expect(fixture.store.putBackState(of: row) == .noImages)
+            fixture.store.putBackOutgoing(presentationID: row.presentationID)
+            #expect(draft.isEmpty)
+            #expect(fixture.rows(harness).contains(row))
+            for surface in LiveSurface.Kind.allCases {
+                let view = LiveSurface.render(fixture, harness, surface)
+                defer { view.close() }
+                try await view.settle()
+                #expect(view.shows(RemiPutBackControl.noImages))
+                #expect(!view.shows(RemiPutBackControl.title))
+            }
         }
     }
 
@@ -235,6 +282,46 @@ extension UnifiedComposerSourceTests {
                 try await fixture.run("claude", "release")
                 try await fixture.run("claude", "idle")
             }
+        }
+    }
+
+    /// The daemon goes back to v0.9.7 while an image is on the draft. The older path cannot send it, and
+    /// the text never goes out without it unasked.
+    @Test(arguments: LiveSurface.Kind.allCases, ["claude", "codex"])
+    func anImageHoldsItsTextBackOnTheOlderPathToo(_ surface: LiveSurface.Kind, _ harness: String) async throws {
+        try await exercise("direct-tls", ["native-images"]) { fixture in
+            let draft = fixture.draft(harness)
+            try await ready(fixture, harness)
+            try await stageReady(fixture, harness)
+            draft.text = "What is in this picture?"
+            try await fixture.run(harness, "go-back")
+            try await fixture.run(harness, "close-child")
+            try await until("the older box") {
+                fixture.box(harness) == nil && fixture.row(harness).map {
+                    fixture.store.composerReadiness(machineID: fixture.machineID, session: $0).isReady
+                } == true
+            }
+            let view = LiveSurface.render(fixture, harness, surface)
+            defer { view.close() }
+            try await view.settle()
+            #expect(view.shows(ComposerCopy.imageExpired))
+            #expect(view.shows(ComposerCopy.removeImage))
+            #expect(view.element(surface.send(fixture, harness))?.isEnabled == false)
+            #expect(await !fixture.store.sendChat(machineID: fixture.machineID, sessionId: fixture.id(harness), content: draft.text))
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try await requests(fixture, harness).isEmpty)
+            #expect(draft.text == "What is in this picture?")
+
+            // The tile leaves removing an image to the session screen.
+            if surface == .board {
+                await fixture.store.dismissImageAttachment(machineID: fixture.machineID, sessionID: fixture.id(harness))
+            } else { try await view.press("Remove image") }
+            try await view.settle()
+            #expect(!view.shows(ComposerCopy.removeImage))
+            try await press(view, surface, fixture, harness)
+            try await until("the older message") { draft.isEmpty }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try await requests(fixture, harness) == ["What is in this picture? +0"])
         }
     }
 

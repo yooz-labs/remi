@@ -12,6 +12,8 @@ public enum ComposerCopy {
     public static let queued = "Queued. It will be sent when this turn ends."
     public static let lostWhileQueued = "Connection lost while queued. Check the session before you send again."
     public static let imageExpired = "Image expired. Add it again."
+    /// On the older path, which sends no image of the message box.
+    public static let removeImage = "Remove the image to send the text alone."
 
     public static func sentence(_ code: ComposerRefusal) -> String {
         switch code {

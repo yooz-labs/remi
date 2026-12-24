@@ -338,7 +338,7 @@ public struct RemiSessionInteractionBar: View {
                         promptWaiting: promptWaiting,
                         isSending: activeSendController.isSending,
                         hasConfirmedImageDraft: hasConfirmedImageDraft(promptWaiting: promptWaiting),
-                        sendDisabled: composer.map { !$0.allowsSend(draft.text) } ?? false,
+                        sendDisabled: composer.map { !$0.allowsSend(draft.text) } ?? imageHoldsText,
                         atLatest: atLatest,
                         onJumpToLatest: onJumpToLatest,
                         onPasteImage: composerPasteImageAction(promptWaiting: promptWaiting),
@@ -350,7 +350,7 @@ public struct RemiSessionInteractionBar: View {
                     if let composer, !promptWaiting {
                         RemiComposerSentence(composer: composer, onReconnect: onReconnect)
                     }
-                    if structuredChat == .ready, !promptWaiting, !activeSendController.isSending,
+                    if structuredChat == .ready, !promptWaiting, !imageHoldsText, !activeSendController.isSending,
                        RemiComposerSubmission.content(from: draft.text) == nil, StructuredChatFrame.validText(draft.text) {
                         Button("Send message", action: sendDraft)
                             .buttonStyle(.bordered)
@@ -429,6 +429,8 @@ public struct RemiSessionInteractionBar: View {
     @ViewBuilder private func imageStatus(promptWaiting: Bool) -> some View {
         if let composer {
             RemiComposerImageChip(image: composer.image, onRemove: removeImage)
+        } else if imageHoldsText {
+            RemiHeldImage(onRemove: removeImage)
         } else if structuredChat == nil, let imageAttachment, imageAttachment.state.phase != .idle {
             RemiImageAttachmentStatusStrip(actions: imageAttachment, promptWaiting: promptWaiting)
         }
@@ -445,6 +447,9 @@ public struct RemiSessionInteractionBar: View {
             }
         }
     }
+
+    /// Only on the older path: with the composer the image is part of `ComposerPresentation`.
+    private var imageHoldsText: Bool { composer == nil && imageAttachment?.state.holdsText == true }
 
     private func removeImage() {
         guard let imageAttachment else { return }
@@ -491,6 +496,7 @@ public struct RemiSessionInteractionBar: View {
         let promptWaiting: Bool
         if case .liveMain(let waiting) = state { promptWaiting = waiting } else { return }
         if let composer, !composer.allowsSend(draft.text) { return }
+        if imageHoldsText { return }
         let allowEmpty = hasConfirmedImageDraft(promptWaiting: promptWaiting)
         _ = activeSendController.submit(
             state: state,

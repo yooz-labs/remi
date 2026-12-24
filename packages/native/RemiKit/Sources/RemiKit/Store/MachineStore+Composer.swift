@@ -306,21 +306,22 @@ extension MachineStore {
 
     // MARK: A refused message that could not go back by itself
 
-    /// Whether a person can put this refused message back: the message box of its session is there and
-    /// holds neither text nor an image.
-    public func canPutBack(_ message: OutgoingMessage) -> Bool {
-        guard message.unsent != nil, let group = message.groupID, let key = outgoingLabels[group]?.key,
-              machine(withIdentifier: key.machineID)?.sessions.contains(where: {
-                  $0.sessionId == key.sessionID && $0.source == "daemon"
-              }) == true else { return false }
-        return drafts[key].isEmpty && ComposerImage(imageAttachments[key] ?? .idle) == .none
+    /// Whether a person can put this refused message back now. Nil when its row keeps none, or when its
+    /// session has no message box any more.
+    public func putBackState(of message: OutgoingMessage) -> PutBackState? {
+        guard let unsent = message.unsent, let group = message.groupID, let key = outgoingLabels[group]?.key,
+              let machine = machine(withIdentifier: key.machineID),
+              machine.sessions.contains(where: { $0.sessionId == key.sessionID && $0.source == "daemon" }) else { return nil }
+        // The older path sends no image of the box, so there the message stays whole on its row.
+        if unsent.hasImage, composerPath(for: key, machine: machine) == .legacy { return .noImages }
+        return drafts[key].isEmpty && ComposerImage(imageAttachments[key] ?? .idle) == .none ? .offered : .draftInTheWay
     }
 
     /// The person's own step: the text and the image together, into an empty draft. Nothing is sent.
     public func putBackOutgoing(presentationID: String) {
         guard let (group, message) = outgoingByGroup.lazy.compactMap({ group, messages in
             messages.items.first { $0.presentationID == presentationID }.map { (group, $0) }
-        }).first, canPutBack(message), let unsent = message.unsent, let key = outgoingLabels[group]?.key else { return }
+        }).first, putBackState(of: message) == .offered, let unsent = message.unsent, let key = outgoingLabels[group]?.key else { return }
         drafts[key].text = unsent.text
         if unsent.hasImage { putBackSetAsideComposerImage(of: message.id, for: key) }
         composerNotices[key] = nil

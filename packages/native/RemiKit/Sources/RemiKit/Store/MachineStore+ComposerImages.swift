@@ -199,7 +199,7 @@ extension MachineStore {
     }
 
     private func showExpiredComposerImage(for key: MachineSessionKey) {
-        imageAttachments[key] = ImageAttachmentState(phase: .expired(message: ComposerCopy.imageExpired))
+        imageAttachments[key] = ImageAttachmentState(phase: .expired(message: ComposerCopy.imageExpired), holdsText: true)
     }
 
     /// Retires what is left of an image that cannot go out again. The draft shows nothing of it.
@@ -229,7 +229,7 @@ extension MachineStore {
         switch current.phase {
         case .idle, .cancelled: break
         case .sendSubmitting, .sendRequested: imageAttachments[key] = .idle
-        default: imageAttachments[key] = current.with(phase: .expired(message: ComposerCopy.imageExpired))
+        default: showExpiredComposerImage(for: key)
         }
     }
 

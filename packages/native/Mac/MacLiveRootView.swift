@@ -268,7 +268,7 @@ struct MacLiveRootView: View {
                             draft: draft(of: session),
                             onPutBackOutgoing: { store.putBackOutgoing(presentationID: $0) },
                             panes: sessionPanes(for: session),
-                            imageAttachment: session.structuredChat == nil ? sessionImageAttachment(for: session) : nil,
+                            imageAttachment: session.structuredChat == nil || session.imageHoldsText ? sessionImageAttachment(for: session) : nil,
                             onComposerReconnect: { store.reconnectComposer(machineID: session.machineID, sessionID: session.id) },
                             onSubagentControl: { requestSubagentControl(session, $0) }
                         )
@@ -1289,6 +1289,7 @@ struct MacLiveRootView: View {
                     chatMode: session.chatMode,
                     structuredChat: box == nil ? store.structuredChatComposerState(machineID: machine.id, session: session) : nil,
                     composerTransportID: store.composerTransportID(machineID: machine.id, sessionID: session.sessionId),
+                    imageHoldsText: store.imageAttachment(machineID: machine.id, sessionID: session.sessionId).holdsText,
                     subagent: RemiSubagentPresentation(store: store, machine: machine, session: session),
                     subagentAttention: RemiSubagentAttentionPresentation(store: store, machine: machine, session: session)
             )
@@ -1411,7 +1412,7 @@ struct MacLiveRootView: View {
 
     private func pendingEntries(machineID: String, sessionID: String) -> [RemiTranscriptEntry] {
         store.outgoingMessages(machineID: machineID, sessionID: sessionID).map {
-            RemiTranscriptEntry(outgoing: $0, canPutBack: store.canPutBack($0))
+            RemiTranscriptEntry(outgoing: $0, putBack: store.putBackState(of: $0))
         }
     }
 

@@ -144,6 +144,7 @@ import Testing
         #expect(ComposerCopy.sentence(.partialInput) == "Some text may be in the terminal. Check it before you send again.")
         #expect(ComposerCopy.lostWhileQueued == "Connection lost while queued. Check the session before you send again.")
         #expect(ComposerCopy.imageExpired == "Image expired. Add it again.")
+        #expect(ComposerCopy.removeImage == "Remove the image to send the text alone.")
     }
 
     @Test func aHarnessIsNamedOnce() {

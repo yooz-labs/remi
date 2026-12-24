@@ -9,21 +9,26 @@ struct RemiPutBackControl: View {
 
     nonisolated static let title = "Put back in the message box"
     nonisolated static let waiting = "Empty the message box to put this message back."
+    nonisolated static let noImages = "This connection cannot send its image, so the message stays here."
 
     var body: some View {
-        if let canPutBack = state.canPutBack, let onPutBack {
-            if canPutBack {
+        if let onPutBack {
+            switch state.putBack {
+            case nil: EmptyView()
+            case .offered:
                 Button(Self.title, systemImage: "arrow.uturn.backward", action: onPutBack)
                     .buttonStyle(.bordered)
                     #if os(iOS)
                     .frame(minHeight: RemiTheme.Size.minimumTapTarget)
                     #endif
                     .accessibilityHint("Puts the text and its image into the message box. Does not send them.")
-            } else {
-                Text(Self.waiting)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            case .draftInTheWay: note(Self.waiting)
+            case .noImages: note(Self.noImages)
             }
         }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
     }
 }

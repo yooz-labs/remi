@@ -45,6 +45,15 @@ public struct UnsentMessage: Sendable, Equatable {
     public let hasImage: Bool
 }
 
+/// Whether a refused message can go back into the message box.
+public enum PutBackState: Sendable, Equatable {
+    case offered
+    /// The box holds a newer draft, which nothing replaces.
+    case draftInTheWay
+    /// The session is reached a way that cannot send the image of the message.
+    case noImages
+}
+
 /// An explicit message intent. Transport handoff never proves agent acceptance.
 public struct OutgoingMessage: Identifiable, Sendable, Equatable {
     public enum Delivery: Sendable, Equatable {

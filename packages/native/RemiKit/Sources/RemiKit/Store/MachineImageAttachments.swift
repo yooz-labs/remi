@@ -349,6 +349,10 @@ public struct ImageAttachmentState: Sendable, Equatable {
     /// True whenever a reference may already exist in Claude's terminal draft, requiring explicit
     /// user acknowledgement before clearing this status.
     public let requiresClearConfirmation: Bool
+    /// An image that a message was to take along and that cannot go out any more. It stays on the draft,
+    /// also when the session is reached the older way by now, and holds the text back until a person
+    /// removes it.
+    public let holdsText: Bool
 
     public static let idle = ImageAttachmentState(
         phase: .idle,
@@ -363,13 +367,15 @@ public struct ImageAttachmentState: Sendable, Equatable {
         mediaType: ImageMediaType? = nil,
         byteLength: Int? = nil,
         transformations: [String] = [],
-        requiresClearConfirmation: Bool = false
+        requiresClearConfirmation: Bool = false,
+        holdsText: Bool = false
     ) {
         self.phase = phase
         self.mediaType = mediaType
         self.byteLength = byteLength
         self.transformations = transformations
         self.requiresClearConfirmation = requiresClearConfirmation
+        self.holdsText = holdsText
     }
 
     /// True while a transfer, insertion or send submission is actively in flight.
@@ -1892,6 +1898,7 @@ extension MachineStore {
             }
             await runtime.transfer?.releaseSettledConnectionSlot()
             guard ownsChip(runtime) else { return }
+            if runtime.goesWithMessage { return expireComposerImage(for: key) }
             imageAttachments[key] = ImageAttachmentState(
                 phase: .expired(message: "The image upload expired. Choose the image again to retry."),
                 mediaType: mediaType,
@@ -1994,6 +2001,7 @@ extension MachineStore {
             retiredImageCleanupRecordIDs[key, default: []].insert(recordID)
         }
         imageAttachmentRuntimes[key] = nil
+        if runtime.goesWithMessage { return expireComposerImage(for: key) }
         switch current.phase {
         case .staged:
             imageAttachments[key] = ImageAttachmentState(

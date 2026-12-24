@@ -55,4 +55,19 @@ import Testing
         #expect(now.all.map(\.text) == ["c", "a, edited"])
         #expect(now.mirroring([at("1"): "a, edited", at("3"): "c"]) == now)
     }
+
+    /// The app targets are not part of this package, so their wiring is read as text: the Mac and the
+    /// iPhone give the store's draft and the way back to the session screen and to the Board.
+    @Test(arguments: ["Mac/MacLiveRootView.swift", "iPhone/PhoneLiveRootView.swift"])
+    func bothAppsShareTheDraftBetweenTheirScreens(_ path: String) throws {
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: native.appendingPathComponent(path), encoding: .utf8)
+        for wiring in ["store.drafts[store.sessionKey(machineID: session.machineID, sessionID: session.id)]",
+                       "draft: draft(of: session),", "draft: draft(of:),", "putBack: store.putBackState(of: $0)",
+                       "imageHoldsText: store.imageAttachment(machineID: machine.id, sessionID: session.sessionId).holdsText"] {
+            #expect(source.contains(wiring), "\(wiring)")
+        }
+        #expect(source.components(separatedBy: "{ store.putBackOutgoing(presentationID: $0) }").count == 3)
+    }
 }

@@ -201,6 +201,8 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     public let chatMode: SessionChatMode?
     public let structuredChat: StructuredChatComposerState?
     public let composerTransportID: UUID?
+    /// On the older path: the draft has an image that this path cannot send (`ImageAttachmentState.holdsText`).
+    public let imageHoldsText: Bool
     /// The session as a delegated worker (M2): badge and Take over control; nil otherwise.
     public let subagent: RemiSubagentPresentation?
     /// A worker of this session needs a look (M2); nil when none does.
@@ -209,7 +211,7 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
     /// A live session with a text field: the Board's composer keys and focus order.
     public var hasComposer: Bool { isLive && (composer?.showsField ?? acceptsTypedChat) }
 
-    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, composer: ComposerPresentation? = nil, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, composerTransportID: UUID? = nil, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
+    public init(id: String, machineID: String? = nil, machineIdentityID: String? = nil, machineName: String, name: String, harness: String, project: String, projectPath: String? = nil, lastActivity: String? = nil, status: RemiSessionStatus, lastMessage: String? = nil, openQuestionCount: Int = 0, isLive: Bool? = nil, canTerminate: Bool = false, canResume: Bool = false, isResuming: Bool = false, resumeIdentity: String? = nil, resumeError: String? = nil, profileBadge: RemiSessionProfileBadge? = nil, acceptsTypedChat: Bool = true, composer: ComposerPresentation? = nil, chatMode: SessionChatMode? = nil, structuredChat: StructuredChatComposerState? = nil, composerTransportID: UUID? = nil, imageHoldsText: Bool = false, subagent: RemiSubagentPresentation? = nil, subagentAttention: RemiSubagentAttentionPresentation? = nil) {
         self.profileBadge = profileBadge
         self.subagent = subagent
         self.subagentAttention = subagentAttention
@@ -218,6 +220,7 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
         self.chatMode = chatMode
         self.structuredChat = structuredChat
         self.composerTransportID = composerTransportID
+        self.imageHoldsText = imageHoldsText && composer == nil
         self.id = id
         self.machineID = machineID ?? machineName
         self.machineIdentityID = machineIdentityID
@@ -346,9 +349,8 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
     case composerPending
     case composerAccepted(ComposerDelivery)
     case composerRefused(ComposerRefusal)
-    /// Refused after the draft had changed, so this row keeps the message. `canPutBack` while the
-    /// message box is empty.
-    case composerUnsent(ComposerRefusal, canPutBack: Bool)
+    /// Refused after the draft had changed, so this row keeps the message.
+    case composerUnsent(ComposerRefusal, PutBackState)
     case composerUncertain(ComposerUncertainty)
     case composerLostWhileQueued
 
@@ -356,8 +358,8 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         [.sending, .handedOff, .awaitingAgent, .accepted, .refused, .uncertain, .codexPending,
          .codexAccepted(.start), .codexAccepted(.steer), .codexRefused(.promptUp), .codexUncertain(.deliveryUnknown),
          .composerPending, .composerAccepted(.started), .composerAccepted(.steered), .composerAccepted(.ptySubmitted),
-         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUnsent(.busy, canPutBack: true),
-         .composerUnsent(.busy, canPutBack: false), .composerUncertain(.partialInput),
+         .composerAccepted(.queued), .composerRefused(.queueExpired), .composerUnsent(.busy, .offered),
+         .composerUnsent(.busy, .draftInTheWay), .composerUnsent(.busy, .noImages), .composerUncertain(.partialInput),
          .composerLostWhileQueued]
     }
 
@@ -399,17 +401,17 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
         }
     }
 
-    public init(message: OutgoingMessage, canPutBack: Bool = false) {
-        if message.unsent != nil, case .composer(.refused(let code)) = message.delivery {
-            self = .composerUnsent(code, canPutBack: canPutBack)
+    public init(message: OutgoingMessage, putBack: PutBackState? = nil) {
+        if let putBack, case .composer(.refused(let code)) = message.delivery {
+            self = .composerUnsent(code, putBack)
             return
         }
         self.init(delivery: message.delivery, awaitsAcceptance: message.awaitsAcceptance)
     }
 
     /// What the person can do with a message that this row keeps. Nil when it keeps none.
-    var canPutBack: Bool? {
-        if case .composerUnsent(_, let canPutBack) = self { return canPutBack }
+    var putBack: PutBackState? {
+        if case .composerUnsent(_, let putBack) = self { return putBack }
         return nil
     }
 
@@ -468,8 +470,8 @@ public enum RemiOutgoingState: Sendable, Equatable, CaseIterable {
 extension RemiTranscriptEntry {
     /// A message you sent, as the conversation draws it. One that the agent confirmed is an ordinary
     /// sent bubble (#1818, ADR 0053); every other state is pending, with what is known about it.
-    /// `canPutBack` is `MachineStore.canPutBack`: a row may offer its refused message back.
-    public init(outgoing message: OutgoingMessage, canPutBack: Bool = false) {
+    /// `putBack` is `MachineStore.putBackState(of:)`: a row may offer its refused message back.
+    public init(outgoing message: OutgoingMessage, putBack: PutBackState? = nil) {
         let confirmed = switch message.delivery {
         case .accepted, .composer(.accepted(.started, _)), .composer(.accepted(.steered, _)): true
         default: false
@@ -477,7 +479,7 @@ extension RemiTranscriptEntry {
         self = confirmed
             ? .user(id: message.presentationID, text: message.content)
             : .pending(id: message.presentationID, text: message.content,
-                       state: RemiOutgoingState(message: message, canPutBack: canPutBack))
+                       state: RemiOutgoingState(message: message, putBack: putBack))
     }
 }
 

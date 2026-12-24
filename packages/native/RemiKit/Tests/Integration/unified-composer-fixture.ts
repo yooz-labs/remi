@@ -55,6 +55,8 @@ if (fixture.ca) writeFileSync(join(fixture.state, 'ca.pem'), fixture.ca);
 
 /** What each session last said to each connection, so that it can say it again with a change. */
 const acks = new Map<ComposerHarness, Map<UUID, HelloAckMessage>>();
+/** The sessions that speak as v0.9.7 does. */
+const older = new Set<ComposerHarness>(flags.includes('old-sessions') ? COMPOSER_HARNESSES : []);
 /** Messages of one type that a session has ready and does not send yet. */
 const held = new Map<string, (() => void)[]>();
 const heldKey = (harness: ComposerHarness, type: string) => `${harness} ${type}`;
@@ -111,7 +113,7 @@ for (const child of fixture.children) {
   child.adapter.sendRaw = (id: UUID, message: ProtocolMessage) => {
     if (message.type !== 'hello_ack') return send(id, message);
     let ack = message;
-    if (flags.includes('old-sessions')) {
+    if (older.has(child.harness)) {
       const { composer: _composer, ...rest } = message;
       ack = { ...rest, capabilities: withoutComposer(message.capabilities) } as HelloAckMessage;
     }
@@ -152,6 +154,10 @@ async function run(child: ComposerChild, command: string): Promise<unknown> {
       return release(child.harness, 'composer_submit_result');
     case 'release-acks':
       return release(child.harness, 'hello_ack');
+    case 'go-back':
+      // Its daemon is v0.9.7 again, from the next connection on.
+      older.add(child.harness);
+      return;
     case 'draft':
       return child.launched.type('unsent');
     case 'no-input':

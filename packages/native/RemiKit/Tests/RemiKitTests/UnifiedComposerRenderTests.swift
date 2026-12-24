@@ -50,8 +50,8 @@ struct UnifiedComposerRenderTests {
         Scene(name: "image", box: ready(image: .ready), chip: "Image attached", sends: true),
         Scene(name: "image-expired", box: ready(image: .expired), chip: ComposerCopy.imageExpired),
         Scene(name: "refused-newer-draft", box: ready(.refused(.busy)), draft: "A newer draft",
-              row: .composerUnsent(.busy, canPutBack: false), line: ComposerCopy.sentence(.busy), sends: true),
-        Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.busy, canPutBack: true),
+              row: .composerUnsent(.busy, .draftInTheWay), line: ComposerCopy.sentence(.busy), sends: true),
+        Scene(name: "refused-put-back", box: ready(), draft: "", row: .composerUnsent(.busy, .offered),
               action: RemiPutBackControl.title),
     ]
 
@@ -146,6 +146,7 @@ struct UnifiedComposerRenderTests {
                 #expect(!drawn.isEmpty, "\(name) does not show \(text): \(view.elements.map(\.text))")
                 #expect(drawn.contains { view.darkSamples(bitmap, in: $0.frame) > 20 }, "\(text) is blank in \(name)")
             }
+            if case .composerUnsent(_, .draftInTheWay)? = scene.row { #expect(view.shows(RemiPutBackControl.waiting), "\(name)") }
             #expect(view.shows(RemiPutBackControl.title) == (scene.action == RemiPutBackControl.title), "\(name)")
             #expect(view.shows("Remove image") == (scene.chip != nil && surface != .board), "\(name)")
             if !scene.draft.isEmpty { #expect(view.darkSamples(bitmap, in: field.frame) > 20, "The draft is blank in \(name)") }

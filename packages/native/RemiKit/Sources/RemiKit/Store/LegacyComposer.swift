@@ -342,6 +342,11 @@ extension MachineStore {
     /// session whose daemon, and hub on the relay, speak the composer contract.
     func sendLegacyChat(_ content: String, key: MachineSessionKey, machine: MachineState,
                         claudeSessionId: String?) async -> Bool {
+        // The text never goes out without the image that is on its draft, unless a person removes that.
+        guard imageAttachments[key]?.holdsText != true else {
+            setTransientOperationError(ComposerCopy.removeImage)
+            return false
+        }
         let sessionId = key.sessionID
         let listed = machine.sessions.first { WireGuards.same($0.sessionId, key.sessionID) }
         if let listed {
