@@ -38,7 +38,8 @@ interface SettingsPanelProps {
   readonly open: boolean;
   readonly settings: AppSettings;
   readonly onClose: () => void;
-  readonly onChange: (settings: AppSettings) => void;
+  /** What the person chose, and nothing else. */
+  readonly onChange: (chosen: Partial<AppSettings>) => void;
   readonly onEnableSecurePush?: () => Promise<void>;
 }
 
@@ -442,7 +443,7 @@ export function SettingsPanel({
   if (!open) return null;
 
   const update = (partial: Partial<AppSettings>) => {
-    onChange({ ...settings, ...partial });
+    onChange(partial);
   };
 
   /**
@@ -540,6 +541,42 @@ export function SettingsPanel({
                 </button>
               ))}
             </div>
+          </section>
+
+          {/* Images in chat */}
+          <section aria-labelledby="settings-images-in-chat">
+            <h3
+              id="settings-images-in-chat"
+              className="mb-3 text-sm font-medium text-[var(--color-text-secondary)]"
+            >
+              Images in chat
+            </h3>
+            <div className="flex gap-2">
+              {(
+                [
+                  ['previews', 'Small previews'],
+                  ['line', 'One line'],
+                ] as const
+              ).map(([view, label]) => (
+                <button
+                  key={view}
+                  type="button"
+                  aria-pressed={settings.imagesInChat === view}
+                  onClick={() => update({ imagesInChat: view })}
+                  className={clsx(
+                    'flex-1 rounded-lg py-2 text-sm transition-colors',
+                    settings.imagesInChat === view
+                      ? 'bg-[var(--color-primary)] text-[var(--color-accent-ink)]'
+                      : 'bg-[var(--color-surface-light)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-elevated)]',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-[var(--color-text-muted)]">
+              For this browser. Your images show until you reload the page.
+            </p>
           </section>
 
           {/* Toggles */}

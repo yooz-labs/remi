@@ -7,13 +7,14 @@ import { draftKeyOf, touchDraft } from '../../src/lib/composer-draft';
 import type { ComposerReadiness } from '../../src/lib/composer-readiness';
 import type { ComposerImage } from '../../src/lib/unified-composer';
 import type { RelayMachinePin } from '../../src/lib/relay-machine-channel';
-import type { ConnectionId, ConnectionState, UIMessage, UISession } from '../../src/types';
+import type { AppSettings, ConnectionId, ConnectionState, UIMessage, UISession } from '../../src/types';
 
 type Hooks = {
   chat: ReturnType<typeof import('../../src/hooks/useChatActions').useChatActions>;
   state: ReturnType<typeof import('../../src/hooks/useChatActions').useChatState>;
   session: ReturnType<typeof import('../../src/hooks/useSessionLifecycleActions').useSessionState>;
   manager: import('../../src/hooks').UseConnectionManagerReturn;
+  settings: AppSettings;
 };
 
 export class MemoryStorage implements Storage {
@@ -29,7 +30,7 @@ export class MemoryStorage implements Storage {
 }
 
 /** Only what React and the hooks touch when nothing is drawn. Gives the globals back at the end. */
-function installWindow(): { container: Element; restore: () => void } {
+function installWindow(stored: Readonly<Record<string, string>>): { container: Element; restore: () => void } {
   const before = new Map(
     ['window', 'document', 'localStorage'].map((name) => [
       name,
@@ -43,6 +44,7 @@ function installWindow(): { container: Element; restore: () => void } {
     activeElement: null,
   });
   const localStorage = new MemoryStorage();
+  for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
   const window = Object.assign(new EventTarget(), {
     document,
     localStorage,
@@ -78,8 +80,10 @@ export type AppClient = Awaited<ReturnType<typeof startAppClient>>;
 export async function startAppClient(
   identity: UnlockedIdentity | null = null,
   autoReconnect = false,
+  /** What the browser kept from an earlier visit. */
+  stored: Readonly<Record<string, string>> = {},
 ) {
-  const { container, restore } = installWindow();
+  const { container, restore } = installWindow(stored);
   const { createRoot } = await import('react-dom/client');
   const { useConnectionManager } = await import('../../src/hooks');
   const { useChatActions, useChatRefMirrors, useChatState } = await import(
@@ -109,6 +113,7 @@ export async function startAppClient(
       onMessage,
       unlockedIdentity: identity,
       autoReconnect,
+      imagePreviews: push.settings.imagesInChat === 'previews',
     });
     protocol.connectionModeRef.current = manager.getConnectionMode;
     protocol.directConnectionUrlRef.current = manager.getDirectConnectionUrl;
@@ -131,7 +136,7 @@ export async function startAppClient(
       protocol,
       chat: state,
     });
-    hooks = { chat, state, session, manager };
+    hooks = { chat, state, session, manager, settings: push.settings };
     return null;
   }
   const root = createRoot(container);

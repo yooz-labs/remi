@@ -12,6 +12,7 @@ import { ArrowDown, MessageSquare } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ViewMode } from './ChatView';
 import { ErrorBubble, MessageBubble, TypingIndicator } from './MessageBubble';
+import type { SentImagesProps } from './MessageImages';
 
 interface MessageListProps {
   readonly messages: readonly UIMessage[];
@@ -30,6 +31,8 @@ interface MessageListProps {
   readonly viewMode?: ViewMode;
   readonly keyboardVisible?: boolean;
   readonly showTimestamps?: boolean;
+  /** The images that this page sent, and how to show them. */
+  readonly sentImages?: SentImagesProps | undefined;
   readonly className?: string;
 }
 
@@ -140,6 +143,7 @@ export function MessageList({
   viewMode = 'compact',
   keyboardVisible = false,
   showTimestamps = true,
+  sentImages,
   className,
 }: MessageListProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -169,7 +173,7 @@ export function MessageList({
     if (shouldAutoScrollRef.current && bottomRef.current) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages, agentStatus]);
+  }, [messages, agentStatus, sentImages?.all, sentImages?.view]);
 
   const jumpToLatest = useCallback(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -243,6 +247,7 @@ export function MessageList({
                   takesImages={takesImages}
                   viewMode={viewMode}
                   showTimestamp={showTimestamps}
+                  sentImages={sentImages}
                 />
               </div>
             );
