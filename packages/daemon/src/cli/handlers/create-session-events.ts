@@ -452,7 +452,10 @@ export function createCreateSessionHandlers(deps: CreateSessionHandlerDeps) {
           error: `Interactive subagents run only on the built-in default profile; this folder uses profile ${chosen}.`,
         };
       }
-      if (workspaceRequest.workspace?.worktree !== undefined && resumes(request.spawnArgs)) {
+      if (
+        workspaceRequest.workspace?.worktree !== undefined &&
+        (request.resumeId !== null || resumes(request.spawnArgs))
+      ) {
         log('Session start refused: a resume into a new worktree; nothing spawned');
         return { ok: false, error: RESUME_INTO_WORKTREE_TEXT };
       }

@@ -186,9 +186,12 @@ export async function selectLaunchProfile(deps: SelectLaunchProfileDeps) {
         cliResume !== undefined
           ? 'claude'
           : (explicitHarness ?? selectedProfile.harness ?? remiConfig.harness.default);
-      if (harnessId === 'agy') refuseProfile(`Profile ${resolution.id} does not configure agy.`);
       if (harnessId !== 'claude' && harnessId !== 'codex')
-        refuseProfile(noAdapterRefusal(harnessId));
+        refuseProfile(
+          launchRow(harnessId)
+            ? `Profile ${resolution.id} does not configure ${harnessId}.`
+            : noAdapterRefusal(harnessId),
+        );
       const spec = selectedProfile[harnessId];
       if (!spec) refuseProfile(`Profile ${resolution.id} does not configure ${harnessId}.`);
       if (spec.expects !== 'subscription' && spec.expects !== 'api_key')

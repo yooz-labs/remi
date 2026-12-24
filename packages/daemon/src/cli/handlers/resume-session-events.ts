@@ -53,7 +53,7 @@ import type {
   SessionProfileRef,
   UUID,
 } from '@remi/shared';
-import { launchRow } from '../../harness/registry.ts';
+import { HARNESS_LAUNCH, type HarnessLaunchRow, launchRow } from '../../harness/registry.ts';
 
 import type { Harness } from '../../harness/types.ts';
 import type { Profiles } from '../../profiles/profile-config.ts';
@@ -86,9 +86,12 @@ export type CreateNewSessionFn = (
  * Why a daemon hosting another harness refuses resume (#1179). The words name the one command
  * that works for Codex; they never echo the request, which is client-supplied.
  */
-export function harnessResumeUnsupportedMessage(harnessId: HarnessId): string {
+export function harnessResumeUnsupportedMessage(
+  harnessId: string,
+  table: readonly HarnessLaunchRow[] = HARNESS_LAUNCH,
+): string {
   return (
-    launchRow(harnessId)?.resume.appRefusal ??
+    launchRow(harnessId, table)?.resume.appRefusal ??
     `Resuming a session from the app is not supported for ${harnessId} yet.`
   );
 }
