@@ -1290,8 +1290,11 @@ test.each([
         f.sessions.detachConnection(child.id);
         f.sessions.attachConnection(f.open.sessionId, child.id);
         expect(f.sessions.getAttachmentToken(child.id)).not.toBe(attachment);
-        if (fault === 'attachment change was noticed first')
+        if (fault === 'attachment change was noticed first') {
           Reflect.get(f.service, 'maintain').call(f.service);
+          // Until the ended view has left the ledger, the answer can still be `busy`.
+          await f.waitForViews(0);
+        }
       } else if (fault === 'slot refused') {
         blockNative = true;
       } else {
