@@ -125,6 +125,43 @@ for (const viewport of SIZES)
         expect(child.requests).toMatchObject({ typed: 0, structured: 0, inserts: 0 });
         await claude.close();
 
+        // The daemon goes back to v0.9.7 while an image is on the draft.
+        const older = await open('claude');
+        await older.box.text.fill('What is in this picture?');
+        await older.box.addImage('diagram.png', PNG);
+        const sendRaw = child.adapter.sendRaw.bind(child.adapter);
+        child.adapter.sendRaw = (id, message) =>
+          sendRaw(
+            id,
+            message.type === 'hello_ack'
+              ? {
+                  ...message,
+                  capabilities: (message.capabilities ?? []).filter(
+                    (name) => name !== 'unified_composer',
+                  ),
+                }
+              : message,
+          );
+        await child.command('close-child');
+        const hint = older.page.getByText('Remove the image to send the text alone.');
+        await hint.waitFor();
+        await older.box.text.and(older.page.locator(':enabled')).waitFor();
+        expect(await older.page.locator('[data-composer-image=expired]').count()).toBe(1);
+        expect(await older.page.getByRole('button', { name: 'Add image' }).count()).toBe(0);
+        expect(await older.box.send.getAttribute('aria-disabled')).toBe('true');
+        await older.box.send.click({ force: true });
+        await older.shoot('older-path-image');
+        expect(await older.box.text.inputValue()).toBe('What is in this picture?');
+        expect(child.requests.typed).toBe(0);
+        await older.page.getByRole('button', { name: 'Remove diagram.png' }).click();
+        await hint.waitFor({ state: 'detached' });
+        expect(await older.box.send.getAttribute('aria-disabled')).toBeNull();
+        await older.box.send.click();
+        await older.page.waitForFunction(() => document.querySelector('textarea')?.value === '');
+        while (child.requests.typed === 0) await older.page.waitForTimeout(20);
+        expect(child.requests).toMatchObject({ typed: 1, structured: 0, inserts: 0 });
+        await older.close();
+
         await fixture.child('agy').command('busy');
         const agy = await open('agy');
         // The daemon says so with every change of the turn, and the fixture leaves that to its user.

@@ -128,7 +128,7 @@ interface ChatViewProps {
   readonly showTimestamps?: boolean;
   readonly browserLinks?: BrowserLinksProps;
   readonly fileDownload?: FileDownloadProps;
-  /** Images on the unified path. */
+  /** The images of the draft. On the older path only those that it has already. */
   readonly composerImages?: ComposerImagesProps | undefined;
   /** The older insertion flow, for a daemon without the composer. */
   readonly imageUpload?: {
@@ -334,7 +334,7 @@ export function ChatView({
         onReply={onReply}
         onRetryMessage={onRetryMessage}
         onPutBackMessage={draftEmpty ? onPutBackMessage : undefined}
-        showsImages={routed && activeReadiness.path === 'unified'}
+        takesImages={routed && activeReadiness.path === 'unified'}
         viewMode={viewMode}
         keyboardVisible={keyboardVisible}
         showTimestamps={showTimestamps}
@@ -407,7 +407,13 @@ export function ChatView({
               )}
             </div>
           )}
-          {composerImages && <ComposerImageChips images={composerImages.images} onRemove={composerImages.onRemove} />}
+          {composerImages && (
+            <ComposerImageChips
+              images={composerImages.images}
+              onRemove={composerImages.onRemove}
+              sendable={routed}
+            />
+          )}
           <InputArea
             onSend={onSend}
             onDraftChange={onDraftChange}

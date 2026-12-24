@@ -396,9 +396,11 @@ function App() {
         onReleaseSave: () => releaseFileDownloadSave(activeSession.connectionId),
       }}
       composerImages={
-        activeComposerReadiness?.path
+        // On the older path only for images that are on the draft already.
+        activeComposerReadiness?.path || composerImages.has(activeSession.id)
           ? {
               available:
+                activeComposerReadiness?.path !== undefined &&
                 composerRouteOf(activeConnection, activeSession.id)?.composer?.attachments === true,
               canAdd: canAddComposerImage(activeSession.connectionId, activeSession.id),
               images: composerImages.get(activeSession.id) ?? [],

@@ -486,8 +486,8 @@ export function useChatActions({
   );
 
   /**
-   * Whether the draft can show all of the message where the session is reached now. The older path
-   * shows no images of a draft, so the text could go out without them.
+   * Whether the draft can take all of the message where the session is reached now. The older path
+   * takes no images from the box, so there a message with images stays whole on its row.
    */
   const canPutBack = useCallback((sessionId: UUID, { images }: UnsentMessage): boolean => {
     if (images.artifactIds.length === 0) return true;
@@ -638,6 +638,9 @@ export function useChatActions({
       const readiness = selected ? projectComposerReadiness(selected, selectedConnection) : null;
       // Also while nothing decided the path yet: the composer refuses it, and no older frame goes out.
       if (selected && readiness?.path) return sendUnified(selected, content);
+      // The older path cannot send the images of this draft, and the text never goes out without
+      // them unasked. The box says to remove them.
+      if (composerImages.get(activeSessionId)?.length) return false;
       if (!connId) {
         if (usesStructuredChat(selected)) {
           setSendRefusal({
@@ -791,6 +794,7 @@ export function useChatActions({
       sendUnified,
       sessions,
       takeImageDraftForSend,
+      composerImages,
     ],
   );
 

@@ -84,6 +84,20 @@ async function open(app: AppClient, fixture: ComposerFixture, child: { port: num
   await app.open(child.sessionId);
 }
 
+/** The daemon went back to v0.9.7: its later acks do not list the composer, while `older`. */
+function olderAcks(child: ComposerChild): { older: boolean } {
+  const now = { older: true };
+  const sendRaw = child.adapter.sendRaw.bind(child.adapter);
+  child.adapter.sendRaw = (id, message) =>
+    sendRaw(
+      id,
+      now.older && message.type === 'hello_ack'
+        ? { ...message, capabilities: V097_CAPABILITIES }
+        : message,
+    );
+  return now;
+}
+
 /** Everything that reached the harness itself: its terminal, or its server. */
 const reached = async (child: ComposerChild) =>
   `${await child.written()}${JSON.stringify(child.turns())}`;
@@ -567,6 +581,59 @@ test(
   TIMEOUT,
 );
 
+test(
+  'an image on the draft holds the text back on the older path, until a person removes it',
+  async () => {
+    const { fixture, app } = await start({ mode: 'direct', harnesses: ['claude'] });
+    const child = fixture.child('claude');
+    await open(app, fixture, child);
+    await app.ready();
+    await app.add('image.png', PNG);
+    expect(app.images).toMatchObject([{ phase: 'staged' }]);
+    app.type('look');
+    olderAcks(child);
+    await child.command('close-child');
+    await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+    await open(app, fixture, child);
+    await app.ready();
+    expect(app.readiness?.path).toBeUndefined();
+    expect(app.images).toMatchObject([{ filename: 'image.png', phase: 'expired' }]);
+    expect(app.draft).toBe('look');
+
+    const sent = sentTo(child.port);
+    const { uploads } = child.requests;
+    // The tap records new sockets only, so this one is opened after it.
+    await child.command('close-child');
+    await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
+    await open(app, fixture, child);
+    await app.ready();
+    await Bun.sleep(QUIET);
+    const before = sent().length;
+    expect(app.send('look')).toBe(false);
+    await Bun.sleep(QUIET);
+    expect(sent()).toHaveLength(before);
+    expect(app.draft).toBe('look');
+    expect(app.rows).toEqual([]);
+
+    app.now().manager.removeComposerImage(child.sessionId as UUID, app.images[0]?.id ?? '');
+    await app.until(() => app.images.length === 0, 'the image to be removed');
+    await Bun.sleep(QUIET);
+    expect(sent()).toHaveLength(before);
+    expect(app.send('look')).toBe(true);
+    await app.until(() => child.requests.typed > 0, 'the typed message');
+    await Bun.sleep(QUIET);
+    const typed = sent()
+      .slice(before)
+      .map((text) => JSON.parse(text) as { type: string; content?: string; raw?: boolean });
+    expect(typed.filter(({ content }) => content !== undefined)).toMatchObject([
+      { type: 'user_input', content: 'look' },
+    ]);
+    expect(typed.some(({ raw }) => raw)).toBe(false);
+    expect(child.requests).toMatchObject({ typed: 1, composer: 0, inserts: 0, uploads });
+  },
+  TIMEOUT,
+);
+
 describe('a daemon that speaks the composer never gets an older frame', () => {
   const LOSSES: ReadonlyArray<readonly [string, Partial<HelloAckMessage>]> = [
     ['input turns false', { ...COMPOSER, composer: { input: false, attachments: false } }],
@@ -918,23 +985,14 @@ describe('a late refusal of a message with a reply and an image', () => {
   );
 
   test(
-    'stays on its row while the session is on the older path, which shows no images',
+    'stays on its row while the session is on the older path, which sends no images',
     async () => {
       const { fixture, app, child, refuse } = await queued({
         mode: 'direct',
         harnesses: ['claude'],
         queues: () => true,
       });
-      // The daemon went back to v0.9.7: its later acks do not list the composer.
-      let older = true;
-      const sendRaw = child.adapter.sendRaw.bind(child.adapter);
-      child.adapter.sendRaw = (id, message) =>
-        sendRaw(
-          id,
-          older && message.type === 'hello_ack'
-            ? { ...message, capabilities: V097_CAPABILITIES }
-            : message,
-        );
+      const now = olderAcks(child);
       const again = async () => {
         await child.command('close-child');
         await app.until(() => app.connections[0]?.status !== 'connected', 'the connection to end');
@@ -954,7 +1012,7 @@ describe('a late refusal of a message with a reply and an image', () => {
       expect(draftOf(app)).toEqual(EMPTY);
       expect(app.rows).toMatchObject([{ state: 'failed', imageCount: 1 }]);
 
-      older = false;
+      now.older = false;
       await again();
       expect(app.readiness?.path).toBe('unified');
       putBack(app);

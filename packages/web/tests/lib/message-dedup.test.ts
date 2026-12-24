@@ -321,22 +321,22 @@ describe('a refused message that is only on its row', () => {
       },
     });
   const BUTTON = 'Put back in the message box';
-  const shown = (artifactIds: readonly string[], showsImages: boolean, empty = true) =>
+  const shown = (artifactIds: readonly string[], takesImages: boolean, empty = true) =>
     renderToStaticMarkup(
       createElement(MessageBubble, {
         message: row(artifactIds),
-        showsImages,
+        takesImages,
         onPutBackMessage: empty ? () => {} : undefined,
       }),
     );
 
-  test('offers the way back, unless the connection cannot show its images', () => {
+  test('offers the way back, unless the connection cannot send its images', () => {
     expect(shown(['a'], true)).toContain(BUTTON);
     expect(shown([], false)).toContain(BUTTON);
     for (const empty of [true, false]) {
       const html = shown(['a'], false, empty);
       expect(html).not.toContain(BUTTON);
-      expect(html).toContain('This connection cannot show its images, so the message stays here.');
+      expect(html).toContain('This connection cannot send its images, so the message stays here.');
       expect(html).not.toContain('Empty the message box');
     }
     expect(shown(['a'], true, false)).toContain('Empty the message box to put this message back.');
