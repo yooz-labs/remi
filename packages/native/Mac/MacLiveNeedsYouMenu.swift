@@ -203,7 +203,7 @@ private struct MacNeedsYouMachineHeader: View {
 
     private var machineIcon: some View {
         Image(systemName: icon)
-            .foregroundStyle(group.reachability == .connected ? Color.secondary : RemiTheme.Color.attentionInk)
+            .foregroundStyle(group.reachability == .connected ? Color.secondary : .primary)
             .accessibilityHidden(true)
     }
 

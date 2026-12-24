@@ -54,6 +54,7 @@ struct MacInboxColumn: View {
                             if canCreateSession {
                                 Button("New session", systemImage: "plus", action: onNewSession)
                                     .buttonStyle(.glassProminent)
+                                    .tint(RemiTheme.Color.accentFill)
                             }
                         }
                         notesView(notes)

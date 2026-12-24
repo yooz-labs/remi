@@ -152,6 +152,7 @@ public struct RemiBoardTile<Question: View>: View {
     private let externalSendState: Binding<RemiBoardTileSendState>?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     /// Local fallback keeps Mac tiles and other callers independent of screen-owned state.
     @State private var internalSendState = RemiBoardTileSendState()
     /// Grows the tile's fixed heights with the reader's text size, so large type is not clipped.
@@ -311,10 +312,7 @@ public struct RemiBoardTile<Question: View>: View {
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: RemiTheme.Spacing.xs) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: RemiTheme.Size.statusDot, height: RemiTheme.Size.statusDot)
-                .accessibilityHidden(true)
+            RemiStatusDot(status: session.status)
             headerTitle
             if isPinned {
                 Image(systemName: "pin.fill")
@@ -572,7 +570,7 @@ public struct RemiBoardTile<Question: View>: View {
                     #endif
             }
             .buttonStyle(.plain)
-            .foregroundStyle(canSend ? AnyShapeStyle(RemiTheme.Color.activityDot) : AnyShapeStyle(.tertiary))
+            .foregroundStyle(canSend ? AnyShapeStyle(RemiTheme.Color.accentText) : AnyShapeStyle(.tertiary))
             .disabled(!canSend)
             .accessibilityLabel("Send")
         }
@@ -652,7 +650,7 @@ public struct RemiBoardTile<Question: View>: View {
             let control: PlacementControl = top ? .resizeTop : .resizeBottom
             BoardResizeCorner(top: top)
                     .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                    .foregroundStyle(needsYou ? RemiTheme.Color.attention : RemiTheme.Color.hairline)
+                    .foregroundStyle(needsYou ? RemiTheme.Color.accentText : RemiTheme.Color.hairline)
                     .frame(width: 15, height: 15)
                     .frame(width: 26, height: 26)
                     .background(
@@ -718,16 +716,6 @@ public struct RemiBoardTile<Question: View>: View {
         Self.subtitleText(for: session)
     }
 
-    private var dotColor: Color {
-        switch session.status {
-        case .needsYou: RemiTheme.Color.attention
-        case .working: RemiTheme.Color.activityDot
-        case .connecting: .orange
-        case .idle: .secondary
-        case .offline: .secondary.opacity(0.4)
-        }
-    }
-
     private var tileBackground: some ShapeStyle {
         needsYou ? AnyShapeStyle(RemiTheme.Color.attentionWash) : AnyShapeStyle(RemiTheme.Color.surface)
     }
@@ -737,8 +725,9 @@ public struct RemiBoardTile<Question: View>: View {
     @ViewBuilder private var border: some View {
         let shape = RoundedRectangle(cornerRadius: RemiTheme.Radius.control)
         if needsYou {
-            if reduceMotion {
-                shape.stroke(RemiTheme.Color.attention, lineWidth: 2.5).allowsHitTesting(false)
+            // Not breathing with Increase Contrast either: it is faint for half of the time.
+            if reduceMotion || contrast == .increased {
+                shape.stroke(RemiTheme.Color.attentionOutline(contrast), lineWidth: 2.5).allowsHitTesting(false)
             } else {
                 BreathingBorder().allowsHitTesting(false)
             }
@@ -968,7 +957,7 @@ private struct RemiBoardResizeHandle: View {
     private var handle: some View {
         BoardResizeCorner(top: top)
             .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-            .foregroundStyle(needsYou ? RemiTheme.Color.attention : RemiTheme.Color.hairline)
+            .foregroundStyle(needsYou ? RemiTheme.Color.accentText : RemiTheme.Color.hairline)
             .frame(width: 15, height: 15)
             .frame(width: 26, height: 26)
             .background(

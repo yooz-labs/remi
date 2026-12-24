@@ -20,6 +20,7 @@ struct FirstRunScreen: View {
         } actions: {
             Button("Add a machine", systemImage: "desktopcomputer.and.arrow.down", action: onAddMachine)
             .buttonStyle(.glassProminent)
+            .tint(RemiTheme.Color.accentFill)
             .controlSize(.large)
         }
         .frame(maxWidth: .infinity)

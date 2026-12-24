@@ -75,7 +75,7 @@ struct MacJumpPalette: View {
         HStack(spacing: RemiTheme.Spacing.s) {
             switch result {
             case .session(let session):
-                Circle().fill(dot(session.status)).frame(width: 8, height: 8)
+                RemiStatusDot(status: session.status, size: 8)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(session.name).font(.body.weight(.medium)).lineLimit(1)
                     Text("\(session.machineName) · \(session.project)")
@@ -83,7 +83,7 @@ struct MacJumpPalette: View {
                 }
             case .question(let card, _):
                 Image(systemName: "questionmark.bubble.fill")
-                    .foregroundStyle(RemiTheme.Color.activityDot)
+                    .foregroundStyle(RemiTheme.Color.accentText)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(card.text).font(.body).lineLimit(1)
                     Text("\(card.machineName) · \(card.sessionName)")
@@ -100,16 +100,6 @@ struct MacJumpPalette: View {
         )
         .contentShape(.rect)
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
-    }
-
-    private func dot(_ status: RemiSessionStatus) -> Color {
-        switch status {
-        case .needsYou: RemiTheme.Color.attention
-        case .working: RemiTheme.Color.activityDot
-        case .connecting: .orange
-        case .idle: .secondary
-        case .offline: .secondary.opacity(0.4)
-        }
     }
 
     private func move(_ offset: Int) -> KeyPress.Result {
