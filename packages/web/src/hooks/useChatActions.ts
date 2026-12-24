@@ -126,6 +126,11 @@ export function useChatRefMirrors({
   }, [replyContexts]);
 }
 
+/** An entry of the history that no request of this page has a part in any more. */
+function asOwnEntry({ chatSubmission: _request, unsent: _unsent, ...entry }: UIMessage): UIMessage {
+  return { ...entry, id: entry.entryUuid as UUID, state: 'read' };
+}
+
 export function useChatActions({
   activeSession,
   getActiveConnectionId,
@@ -259,9 +264,8 @@ export function useChatActions({
   );
   useEffect(() => {
     const rows = imageRowsRef.current;
-    for (const { id, imageCount, entryInDoubt, entryUuid } of messages)
-      if (entryInDoubt && entryUuid) forgetSentImages({ requestId: id });
-      else if (imageCount && !rows.has(id)) rows.set(id, null);
+    for (const { id, imageCount } of messages)
+      if (imageCount && !rows.has(id)) rows.set(id, null);
     for (const [id, timer] of rows)
       if (timer === null && !imageRowIsHere(id))
         rows.set(
@@ -567,15 +571,23 @@ export function useChatActions({
       const reply = replyContextsRef.current.get(sessionId);
       const wireContent = reply && content ? formatReplyMessage(reply, content) : content;
       const id = generateId();
+      /** The row as it was sent. Every outcome comes after that. */
+      let sent: UIMessage;
       /** Change or drop the row, also while it is put aside for another conversation to load (#687). */
-      const settle = (change: (row: UIMessage) => readonly UIMessage[]) => {
+      const settle = (change: (row: UIMessage) => readonly UIMessage[], refused = false) => {
         const apply = (rows: readonly UIMessage[]) =>
-          rows.flatMap((m) => (m.id === id ? change(m) : [m]));
+          rows.flatMap((m) => {
+            if (m.id !== id) return [m];
+            // An entry of the history took this row by its text, and it was not this message.
+            if (refused && m.entryUuid) return [asOwnEntry(m), ...change(sent)];
+            return change(m);
+          });
         setMessages(apply);
         const aside = resyncSurvivorsRef.current.get(sessionId);
         if (aside) resyncSurvivorsRef.current.set(sessionId, apply(aside));
       };
-      const patch = (more: Partial<UIMessage>) => settle((row) => [{ ...row, ...more }]);
+      const patch = (more: Partial<UIMessage>, refused = false) =>
+        settle((row) => [{ ...row, ...more }], refused);
       const key = draftKeyOf(sessionId);
       let revision = -1;
       const report: Parameters<typeof submitComposer>[4] = (outcome: ComposerOutcome, images) => {
@@ -608,7 +620,7 @@ export function useChatActions({
           canPutBack(sessionId, unsent) &&
           putBack(sessionId, unsent)
         ) {
-          settle(() => []);
+          settle(() => [], true);
           setSendRefusal({
             sessionId,
             message: label,
@@ -617,7 +629,7 @@ export function useChatActions({
           });
           return;
         }
-        patch({ ...failed, unsent });
+        patch({ ...failed, unsent }, true);
       };
       const handoff = submitComposer(session.connectionId, session, wireContent, id, report);
       if (!handoff.started) {
@@ -628,22 +640,21 @@ export function useChatActions({
       // Taken from the draft. Every outcome comes later, and compares with this.
       revision = touchDraft(key);
       setSendRefusal(null);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id,
-          sessionId,
-          connectionId: session.connectionId,
-          sender: 'user',
-          content: wireContent,
-          timestamp: new Date().toISOString(),
-          state: 'sending',
-          isEditing: false,
-          source: 'optimistic',
-          imageCount: handoff.imageCount,
-          chatSubmission: { outcome: 'pending', label: 'Sending…' },
-        },
-      ]);
+      sent = {
+        id,
+        sessionId,
+        connectionId: session.connectionId,
+        sender: 'user',
+        content: wireContent,
+        timestamp: new Date().toISOString(),
+        state: 'sending',
+        isEditing: false,
+        source: 'optimistic',
+        imageCount: handoff.imageCount,
+        chatSubmission: { outcome: 'pending', label: 'Sending…' },
+      };
+      const row = sent;
+      setMessages((prev) => [...prev, row]);
       if (reply)
         setReplyContexts((prev) => {
           const next = new Map(prev);
@@ -663,7 +674,8 @@ export function useChatActions({
       const saved = savedDraft(key);
       // Another tab saved it, and the box here does not show it yet. Show it, and overwrite nothing.
       if (saved) writeDraft(key, saved);
-      else if (putBack(sessionId, unsent)) setMessages((prev) => prev.filter((m) => m.id !== id));
+      else if (putBack(sessionId, unsent))
+        setMessages((prev) => prev.filter((m) => m.id !== id || m.entryUuid));
     },
     [draftIsEmpty, putBack, canPutBack],
   );
@@ -866,14 +878,14 @@ export function useChatActions({
         const key = draftKeyOf(sid);
         if (draftIsEmpty(sid) && !savedDraft(key) && writeDraft(key, message.content)) {
           touchDraft(key);
-          setMessages((prev) => prev.filter((m) => m.id !== message.id));
+          setMessages((prev) => prev.filter((m) => m.id !== message.id || m.entryUuid));
         }
         return;
       }
       const binding = retrySession?.claudeSessionId;
 
       setMessages((prev) =>
-        prev.map((m) => (m.id === message.id ? { ...m, state: 'sending' as const } : m)),
+        prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'sending' as const } : m)),
       );
 
       const success = sendInput(
@@ -886,7 +898,7 @@ export function useChatActions({
       );
       if (success) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === message.id ? { ...m, state: 'sent' as const } : m)),
+          prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'sent' as const } : m)),
         );
         pendingSendsRef.current = trackSend(pendingSendsRef.current, {
           messageId: message.id,
@@ -898,7 +910,7 @@ export function useChatActions({
         });
       } else {
         setMessages((prev) =>
-          prev.map((m) => (m.id === message.id ? { ...m, state: 'failed' as const } : m)),
+          prev.map((m) => (m.id === message.id && !m.entryUuid ? { ...m, state: 'failed' as const } : m)),
         );
       }
     },
@@ -921,7 +933,7 @@ export function useChatActions({
         if (outcome.kind === 'failed') {
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === outcome.entry.messageId ? { ...m, state: 'failed' as const } : m,
+              m.id === outcome.entry.messageId && !m.entryUuid ? { ...m, state: 'failed' as const } : m,
             ),
           );
           continue;
@@ -946,7 +958,7 @@ export function useChatActions({
             entry.messageId,
           ).pending;
           setMessages((prev) =>
-            prev.map((m) => (m.id === entry.messageId ? { ...m, state: 'failed' as const } : m)),
+            prev.map((m) => (m.id === entry.messageId && !m.entryUuid ? { ...m, state: 'failed' as const } : m)),
           );
         }
       }

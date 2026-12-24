@@ -187,10 +187,7 @@ export interface UIMessage {
   readonly inputMayBePartial?: boolean;
   /** Images that went out with this message through the composer. */
   readonly imageCount?: number;
-  /**
-   * A history entry with this text can be this message or another one, because the outcome of one of
-   * them is not known. Once an entry replaced this row, its images are not shown.
-   */
+  /** A history entry with this text arrived since this was sent, so the next one can be another's. */
   readonly entryInDoubt?: boolean;
   /** Structured submission is distinct from a transport receipt or model completion. */
   readonly chatSubmission?: {

@@ -340,9 +340,7 @@ export function MessageBubble({
   }
 
   const imageCount = isUser ? (message.imageCount ?? 0) : 0;
-  const unknownImages = message.entryInDoubt && message.entryUuid !== undefined;
-  const images =
-    (imageCount > 0 && !unknownImages && sentImages?.all.get(message.id)) || [];
+  const images = (imageCount > 0 && sentImages?.all.get(message.id)) || [];
   const kept = images.filter(({ phase }) => phase !== 'lost').length;
   const asLine = kept > 0 && sentImages?.view === 'line';
   const asPreviews = kept > 0 && !asLine;
@@ -372,6 +370,7 @@ export function MessageBubble({
   return (
     <div
       ref={rowRef}
+      data-message-row
       // Where the focus goes when the button that opened an image is gone.
       tabIndex={imageCount > 0 ? -1 : undefined}
       className={clsx(

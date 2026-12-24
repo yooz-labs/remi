@@ -21,6 +21,7 @@
  */
 
 import type { UIMessage } from '../types';
+import { inDoubt, isSameText } from './message-dedup';
 
 /**
  * A partial input or its independent notice remains uncertain across resync:
@@ -165,5 +166,9 @@ export function mergeResyncSurvivors(
     return true;
   });
 
-  return [...reloaded, ...finalSurvivors];
+  // What was loaded came after they were sent.
+  return [
+    ...reloaded,
+    ...finalSurvivors.map((m) => (reloaded.some((entry) => isSameText(m, entry)) ? inDoubt(m) : m)),
+  ];
 }

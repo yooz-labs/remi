@@ -4,7 +4,12 @@
  * tile read one attribution and tests run the same updates App does.
  */
 
-import { deduplicateMessage, replaceTranscriptMessage } from '@/lib/message-dedup';
+import {
+  deduplicateMessage,
+  inDoubt,
+  isSameText,
+  replaceTranscriptMessage,
+} from '@/lib/message-dedup';
 import { stripProtocolTags } from '@/lib/message-filter';
 import type { ConnectionId, SenderAttribution, UIBullet, UIMessage, UISession } from '@/types';
 import type { TranscriptContentMessage } from '@remi/shared';
@@ -118,6 +123,7 @@ export function applyTranscriptContent(
           sender: newSender,
           content: resolvedContent,
           entryUuid,
+          timestamp: structuredMsg.createdAt || message.timestamp,
           source: 'transcript',
         })
       : ({ action: 'add' } as const);
@@ -146,12 +152,9 @@ export function applyTranscriptContent(
     // Replace the optimistic/PTY duplicate with the transcript version,
     // preserving the original id as React key to prevent remount flicker
     const replaced = replaceTranscriptMessage(prev[dedup.replaceIndex] as UIMessage, uiMessage);
-    return prev.map((m, i) => {
-      const row = i === dedup.replaceIndex ? replaced : m;
-      return dedup.inDoubt?.has(i) ? { ...row, entryInDoubt: true } : row;
-    });
+    return prev.map((m, i) => (i === dedup.replaceIndex ? replaced : m));
   }
-  return [...prev, uiMessage];
+  return [...prev.map((m) => (isSameText(m, uiMessage) ? inDoubt(m) : m)), uiMessage];
 }
 
 /** Update a session's last-active time and bump unread if not active.
