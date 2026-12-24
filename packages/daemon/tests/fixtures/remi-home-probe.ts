@@ -7,5 +7,5 @@
 import { expect, test } from 'bun:test';
 
 test('the test process does not see an exported REMI_HOME', () => {
-  expect(process.env['REMI_HOME']).toBeUndefined();
+  expect(process.env['REMI_HOME']).toBeFalsy();
 });

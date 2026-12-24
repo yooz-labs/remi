@@ -59,14 +59,31 @@ const MARKER = '.remi-test-home';
 const resolved = (folder: string) =>
   fs.existsSync(folder) ? fs.realpathSync.native(folder) : path.resolve(folder);
 
+const STATE = ['.remi', '.claude', '.codex'];
+
+/** The account's home and its agent state: the folders that a test run must never use or remove. */
+function realFolders(accountHome: string): string[] {
+  return [accountHome, ...STATE.map((name) => path.join(accountHome, name))];
+}
+
+/** Whether `folder` is one of the real folders under any name: by device and inode, through links. */
+export function isRealFolder(folder: string, accountHome: string): boolean {
+  const id = fs.statSync(folder, { throwIfNoEntry: false });
+  if (!id) return false;
+  return realFolders(accountHome).some((real) => {
+    const other = fs.statSync(real, { throwIfNoEntry: false });
+    return other !== undefined && other.dev === id.dev && other.ino === id.ino;
+  });
+}
+
 /** Throws if `folder` is the account's home, or is or lies inside its agent state. */
 export function assertOutsideAccountState(folder: string, accountHome: string): void {
   const real = resolved(folder);
-  const inState = ['.remi', '.claude', '.codex'].some((name) => {
+  const inState = STATE.some((name) => {
     const state = resolved(path.join(accountHome, name));
     return real === state || real.startsWith(state + path.sep);
   });
-  if (inState || real === resolved(accountHome)) {
+  if (inState || isRealFolder(folder, accountHome)) {
     throw new Error(`Tests must not use the real folder ${folder} (#1998).`);
   }
 }
@@ -83,7 +100,14 @@ export function isHomeName(home: string, parent: string): boolean {
 export function createHome(parent: string): { home: string; token: string } {
   const home = fs.mkdtempSync(prefix(parent));
   const token = randomUUID();
-  markHome(home, token);
+  try {
+    markHome(home, token);
+  } catch (error) {
+    // `rmdir` takes only an empty folder.
+    fs.rmSync(path.join(home, MARKER), { force: true });
+    fs.rmdirSync(home);
+    throw error;
+  }
   return { home, token };
 }
 
@@ -110,7 +134,8 @@ export function isOwnHome(home: string, parent: string, token: string | undefine
 }
 
 /** Removes the home of this run, or leaves the folder and says so when it cannot be sure. */
-export function removeHome(home: string, parent: string, token: string): void {
-  if (isOwnHome(home, parent, token)) fs.rmSync(home, { recursive: true, force: true });
+export function removeHome(home: string, parent: string, token: string, accountHome: string): void {
+  if (isOwnHome(home, parent, token) && !isRealFolder(home, accountHome))
+    fs.rmSync(home, { recursive: true, force: true });
   else console.error(`Left ${home}: it is not certain that this test run made it (#1998).`);
 }

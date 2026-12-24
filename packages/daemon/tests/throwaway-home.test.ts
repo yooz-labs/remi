@@ -5,7 +5,8 @@
  *
  * They run real `bun test` processes with stand-ins for the real folders. The
  * two source scans at the end find the usual ways past the throwaway home by
- * their text; they cannot prove that no other way exists.
+ * their text. They do not see, for example, a written-out `~name` or what a
+ * spread brings into an environment; the check at run time is the safeguard.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
@@ -17,6 +18,7 @@ import {
   assertOutsideAccountState,
   createHome,
   isOwnHome,
+  isRealFolder,
   readAccountHome,
   removeHome,
 } from './helpers/test-process.ts';
@@ -97,7 +99,14 @@ describe.each(FOLDERS)('bun test started in %s', (folder) => {
   test('hides the folders that it was started with, and removes its own home', async () => {
     const real = standInHome();
     const before = real.listing();
+    const checkout = path.join(scratch, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.writeFileSync(
+      path.join(checkout, '.env'),
+      `CONTROL=read\nREMI_HOME=${real.home}/.remi\nREMI_HUB_AUTOSTART=1\nCLAUDE_CONFIG_DIR=${real.home}/.claude\nCODEX_HOME=${real.home}/.codex\n`,
+    );
     const { code, output, seen, pid } = await bunTest(cwd, PROBE, {
+      PROBE_CHECKOUT: checkout,
       HOME: real.home,
       REMI_HOME: path.join(real.home, '.remi'),
       REMI_HUB_AUTOSTART: '1',
@@ -115,6 +124,8 @@ describe.each(FOLDERS)('bun test started in %s', (folder) => {
       environment,
       bunChild: environment,
       nodeChild: environment,
+      bunInCheckout: `${environment}|read`,
+      ownEnvironmentInCheckout: `${environment}|read`,
     });
     expect(fs.existsSync(home)).toBe(false);
     expect(real.listing()).toEqual(before);
@@ -138,6 +149,10 @@ describe('the preload stops the run before the body of a test', () => {
     const helper = path.join(scratch, 'helpers/test-process.ts');
     const preload = path.join(scratch, 'throwaway-home.ts');
     fs.mkdirSync(path.dirname(helper));
+    fs.copyFileSync(
+      path.join(TESTS, 'helpers/no-agent-state.ts'),
+      path.join(scratch, 'helpers/no-agent-state.ts'),
+    );
     const sources = [helper, preload].map((file) => {
       const source = fs.readFileSync(path.join(TESTS, path.relative(scratch, file)), 'utf8');
       fs.writeFileSync(file, source.replace(from, to));
@@ -223,8 +238,36 @@ describe('removal of the home', () => {
   test('removes the folder that this run made', () => {
     const { home, token } = createHome(scratch);
     fs.writeFileSync(path.join(home, 'file'), '');
-    removeHome(home, scratch, token);
+    removeHome(home, scratch, token, path.join(scratch, 'account'));
     expect(fs.existsSync(home)).toBe(false);
+  });
+
+  test.each(['.', '.remi', '.claude', '.codex'])(
+    'leaves the folder that is %s of the account under another name',
+    (name) => {
+      const { home, token } = createHome(scratch);
+      const account = path.join(scratch, 'account');
+      if (name === '.') fs.symlinkSync(home, account);
+      else {
+        fs.mkdirSync(account);
+        fs.symlinkSync(home, path.join(account, name));
+      }
+      expect(isOwnHome(home, scratch, token)).toBe(true);
+      expect(isRealFolder(home, account)).toBe(true);
+      removeHome(home, scratch, token, account);
+      expect(fs.existsSync(home)).toBe(true);
+    },
+  );
+
+  // Root may write anywhere, so the marker cannot fail for it.
+  test.if(process.getuid?.() !== 0)('a marker that cannot be written leaves no folder', () => {
+    const mask = process.umask(0o200);
+    try {
+      expect(() => createHome(scratch)).toThrow();
+    } finally {
+      process.umask(mask);
+    }
+    expect(fs.readdirSync(scratch)).toEqual([]);
   });
 
   test.each<
@@ -276,7 +319,7 @@ describe('removal of the home', () => {
     const { home, token } = createHome(scratch);
     const target = { home, parent: scratch, token, ...change(home) };
     expect(isOwnHome(target.home, target.parent, target.token)).toBe(false);
-    removeHome(target.home, target.parent, target.token);
+    removeHome(target.home, target.parent, target.token, path.join(scratch, 'account'));
     expect(fs.existsSync(target.home)).toBe(true);
   });
 
@@ -309,6 +352,7 @@ describe('source scans', () => {
     expect(sources.filter(({ text }) => lookup.test(text)).map(({ file }) => file)).toEqual([
       // Looks for the account's folder name in committed fixtures; opens nothing there.
       'packages/daemon/tests/helpers/fixture-scan.ts',
+      'packages/daemon/tests/helpers/require-throwaway-home.ts',
       'packages/daemon/tests/helpers/test-process.ts',
       'packages/daemon/tests/throwaway-home.test.ts',
       'packages/daemon/tests/throwaway-home.ts',
@@ -342,6 +386,7 @@ describe('source scans', () => {
     ['spawnSync("x", [], { env: { HOME: home } })', 0],
     ['spawnSync("x", [], { env: { ...process.env, A: "1" } })', 0],
     ['spawnSync("x", [], { env: childEnv({ PATH: "/bin" }) })', 0],
+    ['spawnSync("x", [], { env: { ...NO_AGENT_STATE } })', 1],
     ['spawnSync("x", [])', 0],
     ['resolve({ env: { CODEX_HOME: "/x" } })', 0],
   ])('the scan reads %s', (text, count) => {
@@ -388,7 +433,10 @@ function environmentsWithoutHome(file: string, text: string): string[] {
     return candidates.filter((literal): literal is ts.ObjectLiteralExpression => {
       if (!ts.isObjectLiteralExpression(literal)) return false;
       const names = literal.properties.map((property) => property.name?.getText());
-      const complete = !literal.properties.some(ts.isSpreadAssignment);
+      const complete = !literal.properties.some(
+        (property) =>
+          ts.isSpreadAssignment(property) && property.expression.getText() !== 'NO_AGENT_STATE',
+      );
       return complete && !names.includes('HOME') && (spawns || names.includes('PATH'));
     });
   });
