@@ -1507,6 +1507,9 @@ private struct MacSessionList: View {
     let onTerminate: (RemiSessionSummary) -> Void
     @State private var searchText = ""
     @State private var scope = RemiSessionScope.all
+    @State private var profileFilter: RemiProfileFilterKey?
+    @State private var rememberedProfileOption: RemiProfileFilterOption?
+    @State private var profileGoneNotice: String?
     @State private var expandedWorkspaces: Set<String> = []
     @State private var workspacesSeenNeedingYou: Set<String> = []
     @State private var pendingTermination: RemiSessionSummary?
@@ -1538,14 +1541,27 @@ private struct MacSessionList: View {
                 } description: {
                     Text(emptyDescription)
                 } actions: {
-                    if scope != .all || !searchText.isEmpty {
+                    if scope != .all || !searchText.isEmpty || profileFilter != nil {
                         Button("Show all sessions", action: resetFilters)
                     }
                 }
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            MacSessionTriageBar(scope: $scope, sessions: sessions)
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                MacSessionTriageBar(scope: $scope, sessions: sessions)
+                let options = profileOptions
+                if !options.isEmpty || profileGoneNotice != nil {
+                    RemiProfileFilterChip(
+                        options: options,
+                        selection: $profileFilter,
+                        goneNotice: profileGoneNotice,
+                        onDismissGoneNotice: { profileGoneNotice = nil }
+                    )
+                    .padding(.horizontal, RemiTheme.Spacing.m)
+                    .padding(.bottom, RemiTheme.Spacing.xs)
+                }
+            }
         }
         .searchable(text: $searchText, prompt: "Search sessions")
         .focusedSceneValue(
@@ -1559,16 +1575,28 @@ private struct MacSessionList: View {
         .onChange(of: machineID) { _, _ in
             searchText = ""
             scope = .all
+            profileFilter = nil
+            rememberedProfileOption = nil
+            profileGoneNotice = nil
             expandedWorkspaces.removeAll()
             workspacesSeenNeedingYou.removeAll()
             expandSelectedWorkspace()
             expandWorkspacesNewlyNeedingYou()
+        }
+        .onChange(of: profileFilter) { _, selected in
+            if let selected {
+                rememberedProfileOption = profileOptions.first { $0.key == selected }
+                profileGoneNotice = nil
+            } else {
+                rememberedProfileOption = nil
+            }
         }
         .onChange(of: selection) { _, _ in expandSelectedWorkspace() }
         // Against every session, not the filtered ones: typing in the search field or choosing a
         // filter must not swap the conversation that is open. It changes only when the open
         // session is gone.
         .onChange(of: sessions.map(\.id)) { _, ids in
+            reconcileProfileFilter()
             selection = RemiSessionTriage.reconciledSelection(
                 selection: selection,
                 visibleSessionIDs: ids
@@ -1596,8 +1624,29 @@ private struct MacSessionList: View {
         }
     }
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machineKey: machineID)
+    }
+
+    private func reconcileProfileFilter() {
+        let result = RemiProfileFilter.reconcile(
+            selection: profileFilter,
+            remembered: rememberedProfileOption,
+            options: profileOptions
+        )
+        if result.selection != profileFilter {
+            profileFilter = result.selection
+            if let notice = result.goneNotice { profileGoneNotice = notice }
+        }
+    }
+
     private var filteredSessions: [RemiSessionSummary] {
-        RemiSessionTriage.filtered(sessions: sessions, scope: scope, query: searchText)
+        RemiSessionTriage.filtered(
+            sessions: sessions,
+            scope: scope,
+            query: searchText,
+            profileKey: profileFilter
+        )
     }
 
     private var workspaces: [MacSessionWorkspace] {
@@ -1781,7 +1830,11 @@ private struct MacSessionList: View {
     }
 
     private var emptyTitle: String {
-        searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
+        if let option = profileFilter.flatMap({ key in profileOptions.first { $0.key == key } }),
+           searchText.isEmpty {
+            return RemiProfileFilter.emptyMessage(for: option)
+        }
+        return searchText.isEmpty ? "No sessions in this view" : "No matching sessions"
     }
 
     private var emptyDescription: String {
@@ -1792,6 +1845,7 @@ private struct MacSessionList: View {
     private func resetFilters() {
         searchText = ""
         scope = .all
+        profileFilter = nil
     }
 }
 

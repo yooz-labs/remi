@@ -1607,3 +1607,197 @@ struct RemiProfileDetailView: View {
     }
 }
 
+// MARK: - Profile filter chip
+
+/// Session-list profile filter chip (ADR 0051 A6, A14): hidden while no machine in view shares a
+/// non-default profile; neutral capsule (never lime); clear is a separate VoiceOver element;
+/// becomes a labeled menu button at accessibility text sizes.
+public struct RemiProfileFilterChip: View {
+    private let options: [RemiProfileFilterOption]
+    @Binding private var selection: RemiProfileFilterKey?
+    private let goneNotice: String?
+    private let onDismissGoneNotice: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(macOS)
+    @State private var showingPopover = false
+    #endif
+
+    public init(
+        options: [RemiProfileFilterOption],
+        selection: Binding<RemiProfileFilterKey?>,
+        goneNotice: String? = nil,
+        onDismissGoneNotice: (() -> Void)? = nil
+    ) {
+        self.options = options
+        _selection = selection
+        self.goneNotice = goneNotice
+        self.onDismissGoneNotice = onDismissGoneNotice
+    }
+
+    private var selectedOption: RemiProfileFilterOption? {
+        guard let selection else { return nil }
+        return options.first { $0.key == selection }
+    }
+
+    public var body: some View {
+        if !options.isEmpty || goneNotice != nil {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                if !options.isEmpty {
+                    HStack(spacing: RemiTheme.Spacing.xxs) {
+                        menuControl
+                        if selectedOption != nil {
+                            clearButton
+                        }
+                    }
+                }
+                if let goneNotice {
+                    HStack(spacing: RemiTheme.Spacing.xs) {
+                        Text(verbatim: goneNotice)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let onDismissGoneNotice {
+                            Button("Dismiss", systemImage: "xmark", action: onDismissGoneNotice)
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var menuAccessibilityLabel: String {
+        RemiProfileFilter.accessibilityLabel(selected: selectedOption)
+    }
+
+    @ViewBuilder private var menuControl: some View {
+        #if os(macOS)
+        Button {
+            showingPopover.toggle()
+        } label: {
+            chipLabel
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: menuAccessibilityLabel))
+        .popover(isPresented: $showingPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: RemiTheme.Spacing.xxs) {
+                popoverOption(title: "All profiles", selected: selection == nil) {
+                    selection = nil
+                    showingPopover = false
+                }
+                Divider()
+                ForEach(options) { option in
+                    popoverOption(title: option.disambiguatedTitle, selected: selection == option.key) {
+                        selection = option.key
+                        showingPopover = false
+                    }
+                }
+            }
+            .padding(RemiTheme.Spacing.s)
+            .frame(minWidth: 180)
+        }
+        #else
+        Menu {
+            Button {
+                selection = nil
+            } label: {
+                if selection == nil {
+                    Label("All profiles", systemImage: "checkmark")
+                } else {
+                    Text("All profiles")
+                }
+            }
+            Divider()
+            ForEach(options) { option in
+                Button {
+                    selection = option.key
+                } label: {
+                    if selection == option.key {
+                        Label(option.disambiguatedTitle, systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: option.disambiguatedTitle)
+                    }
+                }
+            }
+        } label: {
+            chipLabel
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: menuAccessibilityLabel))
+        #endif
+    }
+
+    #if os(macOS)
+    private func popoverOption(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: RemiTheme.Spacing.xs) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+                Text(verbatim: title)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, RemiTheme.Spacing.xs)
+            .padding(.vertical, RemiTheme.Spacing.xxs)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
+
+    @ViewBuilder private var chipLabel: some View {
+        let isSelected = selectedOption != nil
+        let title = selectedOption?.disambiguatedTitle ?? "All profiles"
+        let shape = RoundedRectangle(
+            cornerRadius: dynamicTypeSize.isAccessibilitySize ? RemiTheme.Radius.card : 15,
+            style: .continuous
+        )
+        HStack(spacing: RemiTheme.Spacing.xxs) {
+            Image(systemName: "person.crop.rectangle.stack")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(verbatim: dynamicTypeSize.isAccessibilitySize ? "Profile: \(title)" : title)
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, RemiTheme.Spacing.s)
+        .padding(.vertical, RemiTheme.Spacing.xxs + 1)
+        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? RemiTheme.Size.minimumTapTarget : 30)
+        .background(RemiTheme.Color.surface, in: shape)
+        .overlay {
+            if isSelected {
+                shape.stroke(RemiTheme.Color.hairline, lineWidth: 1.5)
+            }
+        }
+        .clipShape(shape)
+        .contentShape(shape)
+    }
+
+    private var clearButton: some View {
+        Button {
+            selection = nil
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+                .frame(
+                    minWidth: dynamicTypeSize.isAccessibilitySize ? RemiTheme.Size.minimumTapTarget : 28,
+                    minHeight: dynamicTypeSize.isAccessibilitySize ? RemiTheme.Size.minimumTapTarget : 28
+                )
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear profile filter")
+    }
+}
+

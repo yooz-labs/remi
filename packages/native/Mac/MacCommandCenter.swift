@@ -43,6 +43,9 @@ struct MacCommandCenter: View {
     @State private var ownDrafts = SessionDrafts()
     @State private var shownOrder: [String] = []
     @State private var machineFilter: String?
+    @State private var profileFilter: RemiProfileFilterKey?
+    @State private var rememberedProfileOption: RemiProfileFilterOption?
+    @State private var profileGoneNotice: String?
     @State private var onlyNeedsYou = false
     @State private var showFinished = false
     @State private var gesturePreview: BoardGesturePreview?
@@ -67,7 +70,19 @@ struct MacCommandCenter: View {
             }
         }
         .onAppear(perform: loadBoard)
-        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) { pruneBoard() }
+        .onChange(of: sessions.map(RemiBoardOrder.key(for:))) {
+            reconcileProfileFilter()
+            pruneBoard()
+        }
+        .onChange(of: machineFilter) { _, _ in reconcileProfileFilter() }
+        .onChange(of: profileFilter) { _, selected in
+            if let selected {
+                rememberedProfileOption = profileOptions.first { $0.key == selected }
+                profileGoneNotice = nil
+            } else {
+                rememberedProfileOption = nil
+            }
+        }
         .onChange(of: settledMachines) { pruneBoard() }
         .onChange(of: filtered.map(RemiBoardOrder.key(for:))) { _, visible in
             if let preview = gesturePreview, !visible.contains(preview.key) { gesturePreview = nil }
@@ -92,8 +107,30 @@ struct MacCommandCenter: View {
 
     // MARK: filtering
 
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: machineFilter)
+    }
+
+    private func reconcileProfileFilter() {
+        let result = RemiProfileFilter.reconcile(
+            selection: profileFilter,
+            remembered: rememberedProfileOption,
+            options: profileOptions
+        )
+        if result.selection != profileFilter {
+            profileFilter = result.selection
+            if let notice = result.goneNotice { profileGoneNotice = notice }
+        }
+    }
+
     private var filtered: [RemiSessionSummary] {
-        RemiBoardOrder.visible(sessions, machineID: machineFilter, onlyNeedsYou: onlyNeedsYou, showFinished: showFinished)
+        RemiBoardOrder.visible(
+            sessions,
+            machineID: machineFilter,
+            onlyNeedsYou: onlyNeedsYou,
+            showFinished: showFinished,
+            profileKey: profileFilter
+        )
     }
 
     private var liveSessions: [RemiSessionSummary] { sessions.filter(\.isLive) }
@@ -134,6 +171,15 @@ struct MacCommandCenter: View {
                 Divider().frame(height: 16)
                 chip("Finished", count: finishedCount, selected: showFinished) { showFinished.toggle() }
             }
+            if !profileOptions.isEmpty || profileGoneNotice != nil {
+                Divider().frame(height: 16)
+                RemiProfileFilterChip(
+                    options: profileOptions,
+                    selection: $profileFilter,
+                    goneNotice: profileGoneNotice,
+                    onDismissGoneNotice: { profileGoneNotice = nil }
+                )
+            }
             Button("Reset layout", systemImage: "arrow.uturn.backward") {
                 board.resetLayout()
                 gesturePreview = nil
@@ -167,16 +213,27 @@ struct MacCommandCenter: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var emptyState: some View {
-        ContentUnavailableView(
-            onlyNeedsYou ? "Nothing needs you" : "No sessions",
-            systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
-            description: Text(
-                onlyNeedsYou ? "Every session is working or idle."
-                    : "Start a session with New session, and it appears here."
+    @ViewBuilder private var emptyState: some View {
+        if let option = profileFilter.flatMap({ key in profileOptions.first { $0.key == key } }) {
+            ContentUnavailableView {
+                Label(RemiProfileFilter.emptyMessage(for: option), systemImage: "person.crop.rectangle.stack")
+            } description: {
+                Text("Show all profiles to see sessions on other profiles.")
+            } actions: {
+                Button("Show all") { profileFilter = nil }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView(
+                onlyNeedsYou ? "Nothing needs you" : "No sessions",
+                systemImage: onlyNeedsYou ? "checkmark.circle" : "rectangle.3.group",
+                description: Text(
+                    onlyNeedsYou ? "Every session is working or idle."
+                        : "Start a session with New session, and it appears here."
+                )
             )
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: board

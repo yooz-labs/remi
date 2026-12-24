@@ -96,9 +96,12 @@ import Testing
     var elements: [Element] {
         func collect(_ node: NSObject) -> [Element] {
             let label = Self.value(node, "accessibilityLabel") as? String ?? ""
+            let title = Self.value(node, "accessibilityTitle") as? String ?? ""
+            let value = Self.value(node, "accessibilityValue") as? String ?? ""
+            let text = !label.isEmpty ? label : (!title.isEmpty ? title : value)
             let own = Element(
                 role: Self.value(node, "accessibilityRole") as? String ?? "",
-                text: label.isEmpty ? Self.value(node, "accessibilityValue") as? String ?? "" : label,
+                text: text,
                 frame: Self.value(node, "accessibilityFrame") as? CGRect ?? .zero,
                 isEnabled: Self.value(node, "isAccessibilityEnabled") as? Bool ?? true,
                 node: node

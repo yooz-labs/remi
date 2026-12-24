@@ -248,6 +248,12 @@ public struct RemiSessionSummary: Identifiable, Sendable, Equatable {
 /// One presentation for every row, tile and header on iPhone, iPad and Mac. Text only: a
 /// profile never gets a color, because the one accent means "needs you".
 public struct RemiSessionProfileBadge: Sendable, Equatable {
+    /// The profile's id (`"default"` for the built-in default), for session-list filtering (#1789).
+    public let profileID: String
+    /// The profile's escaped display label (without "(removed)").
+    public let label: String
+    /// Whether the session's machine shares a profile other than the default.
+    public let sharesNondefault: Bool
     /// The row and Board tile badge; nil while the machine shares only the default (Q3).
     public let rowText: String?
     /// The session header's text: the label, or "Default sign-in".
@@ -263,15 +269,19 @@ public struct RemiSessionProfileBadge: Sendable, Equatable {
         let label: String
         let removed: Bool
         if let profile = evidence.profile {
+            profileID = profile.id
             label = Self.oneLine(profile.label)
             removed = profile.state == .removed
             changedNote = profile.state == .changed ? AccountProfileCopy.changedNote : nil
         } else {
             // A census entry without a ref is the default or a hidden profile; neither is named.
+            profileID = AccountProfileID.builtInDefault
             label = AccountProfileCopy.defaultSignIn
             removed = false
             changedNote = nil
         }
+        self.label = label
+        sharesNondefault = evidence.sharesNondefault
         let shown = removed ? "\(label) (removed)" : label
         headerText = shown
         rowText = evidence.sharesNondefault ? shown : nil

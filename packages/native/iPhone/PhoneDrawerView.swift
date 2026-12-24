@@ -36,6 +36,9 @@ struct PhoneDrawerView: View {
     @State private var snapshot: RemiSessionGrouping
     @State private var displayed: RemiSessionGrouping
     @State private var query = ""
+    @State private var profileFilter: RemiProfileFilterKey?
+    @State private var rememberedProfileOption: RemiProfileFilterOption?
+    @State private var profileGoneNotice: String?
     @AccessibilityFocusState private var headerFocused: Bool
     @FocusState private var searchFocused: Bool
 
@@ -103,12 +106,27 @@ struct PhoneDrawerView: View {
                 regularColumn
             }
         }
-        .onChange(of: sessions) { _, _ in refresh() }
+        .onChange(of: sessions) { _, _ in
+            reconcileProfileFilter()
+            refresh()
+        }
         .onChange(of: orderFrozen) { _, _ in refresh() }
         // A new filter or query is not a reorder of what is on screen: show the result
         // at once instead of holding the old order.
-        .onChange(of: filter) { _, _ in refresh(reordering: true) }
+        .onChange(of: filter) { _, _ in
+            reconcileProfileFilter()
+            refresh(reordering: true)
+        }
         .onChange(of: query) { _, _ in refresh(reordering: true) }
+        .onChange(of: profileFilter) { _, selected in
+            if let selected {
+                rememberedProfileOption = profileOptions.first { $0.key == selected }
+                profileGoneNotice = nil
+            } else {
+                rememberedProfileOption = nil
+            }
+            refresh(reordering: true)
+        }
         .onChange(of: isOpen) { _, open in
             if open { headerFocused = true }
         }
@@ -120,6 +138,7 @@ struct PhoneDrawerView: View {
     private var regularColumn: some View {
         VStack(spacing: 0) {
             strip
+            profileFilterRow
             // While the keyboard is up, keep the strip and search and give the list the room.
             if !searchFocused { problemRows }
             if showsSearch { searchField }
@@ -144,12 +163,44 @@ struct PhoneDrawerView: View {
                     Divider().padding(.bottom, RemiTheme.Spacing.xs)
                 }
                 strip
+                profileFilterRow
                 if !searchFocused { problemRows }
                 if showsSearch { searchField }
                 listContent
             }
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var profileOptions: [RemiProfileFilterOption] {
+        RemiProfileFilter.options(in: sessions, machines: machines, machineKey: filteredKey)
+    }
+
+    @ViewBuilder private var profileFilterRow: some View {
+        let options = profileOptions
+        if !options.isEmpty || profileGoneNotice != nil {
+            RemiProfileFilterChip(
+                options: options,
+                selection: $profileFilter,
+                goneNotice: profileGoneNotice,
+                onDismissGoneNotice: { profileGoneNotice = nil }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RemiTheme.Spacing.m)
+            .padding(.bottom, RemiTheme.Spacing.xs)
+        }
+    }
+
+    private func reconcileProfileFilter() {
+        let result = RemiProfileFilter.reconcile(
+            selection: profileFilter,
+            remembered: rememberedProfileOption,
+            options: profileOptions
+        )
+        if result.selection != profileFilter {
+            profileFilter = result.selection
+            if let notice = result.goneNotice { profileGoneNotice = notice }
+        }
     }
 
     private var strip: some View {
@@ -207,7 +258,12 @@ struct PhoneDrawerView: View {
     /// list takes the live order and that becomes the next snapshot.
     private func refresh(reordering: Bool = false) {
         let live = RemiSessionGrouping(
-            sessions: RemiSessionFilter.apply(to: sessions, query: query, machineKey: filteredKey)
+            sessions: RemiSessionFilter.apply(
+                to: sessions,
+                query: query,
+                machineKey: filteredKey,
+                profileKey: profileFilter
+            )
         )
         if orderFrozen && !reordering {
             displayed = live.frozen(to: snapshot)
@@ -319,15 +375,29 @@ struct PhoneDrawerView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        switch emptyState {
-        case .content:
-            EmptyView()
-        case .nothing:
-            if machines.isEmpty { firstRunHint }
-        case .noMatch:
-            noMatches
-        case .machineEmpty:
-            machineEmpty
+        if let option = profileFilter.flatMap({ key in profileOptions.first { $0.key == key } }),
+           query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            VStack(spacing: RemiTheme.Spacing.xs) {
+                Text(verbatim: RemiProfileFilter.emptyMessage(for: option))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Button("Show all") { profileFilter = nil }
+                    .frame(minHeight: RemiTheme.Size.minimumTapTarget)
+                    .contentShape(.rect)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(RemiTheme.Spacing.m)
+        } else {
+            switch emptyState {
+            case .content:
+                EmptyView()
+            case .nothing:
+                if machines.isEmpty { firstRunHint }
+            case .noMatch:
+                noMatches
+            case .machineEmpty:
+                machineEmpty
+            }
         }
     }
 
@@ -352,6 +422,7 @@ struct PhoneDrawerView: View {
                 .multilineTextAlignment(.center)
             Button("Clear search and filter") {
                 query = ""
+                profileFilter = nil
                 if !blocksTaps { onSelectAllMachinesIfFiltered() }
             }
             .frame(minHeight: RemiTheme.Size.minimumTapTarget)
