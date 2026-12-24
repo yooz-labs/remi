@@ -32,6 +32,7 @@ import {
 } from '../../../daemon/tests/helpers/composer-fixture.ts';
 import { tapWorker } from '../../../daemon/tests/helpers/worker-tap.ts';
 import vectors from '../../../shared/tests/fixtures/composer/vectors.json';
+import { draftKeyOf, registerDraftBox } from '../../src/lib/composer-draft';
 import { projectComposerReadiness } from '../../src/lib/composer-readiness';
 import { ComposerRoutes } from '../../src/lib/composer-routes';
 import { IMAGE_EXPIRED, composerOutcomeText } from '../../src/lib/unified-composer';
@@ -861,6 +862,57 @@ describe('a late refusal of a message with a reply and an image', () => {
       },
       TIMEOUT,
     );
+
+  /** What another tab does: it saves a draft for this session, and this tab hears nothing of it. */
+  const elsewhere = (app: AppClient) =>
+    localStorage.setItem(draftKeyOf(app.now().session.activeSessionId ?? ''), 'from another tab');
+
+  test(
+    'stays on its row when another tab saved a draft, and the box is not on screen',
+    async () => {
+      const { app, refuse } = await queued();
+      elsewhere(app);
+      refuse();
+      await app.until(() => outcomeOf(app) === 'refused' || app.refusal, 'the refusal');
+      expect(draftOf(app)).toEqual({ ...EMPTY, text: 'from another tab' });
+      expect(app.rows).toMatchObject([{ state: 'failed', chatSubmission: { outcome: 'refused' } }]);
+      putBack(app);
+      await Bun.sleep(50);
+      expect(draftOf(app)).toEqual({ ...EMPTY, text: 'from another tab' });
+      await clear(app);
+      putBack(app);
+      await app.until(() => Bun.deepEquals(draftOf(app), OLDER), 'the whole message');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'stays on its row when another tab saved a draft that the box on screen does not show',
+    async () => {
+      const { app, refuse } = await queued();
+      let shown = '';
+      cleanups.push(
+        registerDraftBox(draftKeyOf(app.now().session.activeSessionId ?? ''), {
+          read: () => shown,
+          write: (text) => {
+            shown = text;
+          },
+        }),
+      );
+      elsewhere(app);
+      refuse();
+      await app.until(() => outcomeOf(app) === 'refused' || app.refusal, 'the refusal');
+      expect(shown).toBe('');
+      expect(app.rows).toHaveLength(1);
+      // Asked for it, the person sees what is in the way first.
+      putBack(app);
+      expect(shown).toBe('from another tab');
+      await Bun.sleep(50);
+      expect(app.rows).toHaveLength(1);
+      expect(draftOf(app)).toEqual({ ...EMPTY, text: 'from another tab' });
+    },
+    TIMEOUT,
+  );
 
   test(
     'comes back with an expired image when the connection of that image is gone',

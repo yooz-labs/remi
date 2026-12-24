@@ -4,7 +4,8 @@
  * message was taken.
  *
  * A refusal brings the message back as a whole, and only into a draft that nobody touched since. The
- * revision here says so. Otherwise the newer draft stays as it is and the message stays on its row.
+ * revision here says so for this tab, and the saved text for the others. Otherwise the newer draft
+ * stays as it is and the message stays on its row.
  */
 
 import type { ReplyContext } from '@/lib/reply-format';
@@ -39,8 +40,11 @@ export function registerDraftBox(key: string, box: DraftBox): () => void {
 }
 
 export function readDraft(key: string): string {
-  const box = boxes.get(key);
-  if (box) return box.read();
+  return boxes.get(key)?.read() ?? savedDraft(key);
+}
+
+/** The saved text. Another tab can have changed it, and neither the box nor the revision says so. */
+export function savedDraft(key: string): string {
   try {
     return localStorage.getItem(key) ?? '';
   } catch {

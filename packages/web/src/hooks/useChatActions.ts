@@ -8,6 +8,7 @@ import {
   draftKeyOf,
   draftRevision,
   readDraft,
+  savedDraft,
   touchDraft,
   writeDraft,
 } from '@/lib/composer-draft';
@@ -495,8 +496,9 @@ export function useChatActions({
   /**
    * Send through the composer (ADR 0053), the same way for every harness. The box is cleared once the
    * message was taken. A refusal means that nothing was written. If nobody touched the draft since,
-   * the text, the reply and the images come back together and the row goes. Otherwise the newer draft
-   * stays as it is, and all of the message stays on its row until a person puts it back.
+   * in this tab or another, the text, the reply and the images come back together and the row goes.
+   * Otherwise the newer draft stays as it is, and all of the message stays on its row until a person
+   * puts it back.
    */
   const sendUnified = useCallback(
     (session: UISession, content: string): boolean => {
@@ -539,7 +541,11 @@ export function useChatActions({
           images,
           imagesGone: outcome.code === 'attachment_unavailable',
         };
-        if (draftRevision(key) === revision && putBack(sessionId, unsent)) {
+        if (
+          draftRevision(key) === revision &&
+          savedDraft(key) === '' &&
+          putBack(sessionId, unsent)
+        ) {
           settle(() => []);
           setSendRefusal({
             sessionId,
@@ -590,8 +596,12 @@ export function useChatActions({
   /** A person asks for a refused message back. Offered, and done, only while the draft is empty. */
   const handlePutBackMessage = useCallback(
     ({ id, sessionId, unsent }: UIMessage) => {
-      if (unsent && draftIsEmpty(sessionId) && putBack(sessionId, unsent))
-        setMessages((prev) => prev.filter((m) => m.id !== id));
+      if (!unsent || !draftIsEmpty(sessionId)) return;
+      const key = draftKeyOf(sessionId);
+      const saved = savedDraft(key);
+      // Another tab saved it, and the box here does not show it yet. Show it, and overwrite nothing.
+      if (saved) writeDraft(key, saved);
+      else if (putBack(sessionId, unsent)) setMessages((prev) => prev.filter((m) => m.id !== id));
     },
     [draftIsEmpty, putBack],
   );
@@ -787,8 +797,9 @@ export function useChatActions({
       if (path === 'wait') return;
       if (path === 'unified') {
         // Sent over the older path, and the daemon speaks the composer now: back into the box.
-        if (draftIsEmpty(sid) && writeDraft(draftKeyOf(sid), message.content)) {
-          touchDraft(draftKeyOf(sid));
+        const key = draftKeyOf(sid);
+        if (draftIsEmpty(sid) && !savedDraft(key) && writeDraft(key, message.content)) {
+          touchDraft(key);
           setMessages((prev) => prev.filter((m) => m.id !== message.id));
         }
         return;
