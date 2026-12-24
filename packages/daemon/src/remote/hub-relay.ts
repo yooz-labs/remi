@@ -527,7 +527,8 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
   }
   private watchAuthority(peer: Peer): void {
     if (peer.authorityRetry || !this.live(peer)) return;
-    const retry = this.waitForAuthority(peer);
+    // No request waits here, so a recovery that another check saw starts the two seconds again.
+    const retry = this.waitForAuthority(peer, undefined, { deadline: Number.POSITIVE_INFINITY });
     peer.authorityRetry = retry;
     void retry
       .then((recovered) => {

@@ -240,12 +240,15 @@ test('actual two source CLI children remain discoverable across one shared real2
     expect(list.daemonPorts).toBeUndefined();
     for (const id of expectedIds) {
       await peer.send(createHello('owned-discovery', 'T4', { resumeSessionId: id }));
-      const hello = await nextResult(peer, 'hello_ack');
-      expect(hello.type).toBe('hello_ack');
-      if (hello.type !== 'hello_ack') throw Error('Owned scoped actual child hello absent');
-      expect(hello.sessionId).toBe(id);
-      expect(hello.attachState).toBe('attached');
-      expect(hello.capabilities).toContain('file_download');
+      // While the writer holds the lock, the first hello leaves file download out and a later one adds it.
+      for (let hellos = 1; ; hellos++) {
+        const hello = await nextResult(peer, 'hello_ack');
+        if (hello.type !== 'hello_ack') throw Error('Owned scoped actual child hello absent');
+        expect(hello.sessionId).toBe(id);
+        expect(hello.attachState).toBe('attached');
+        if (hello.capabilities?.includes('file_download')) break;
+        expect(hellos).toBe(1);
+      }
     }
     const rows = observations(directory);
     const acquired = rows.filter((row) => row.kind === 'holder-acquired');

@@ -860,13 +860,9 @@ export class ImageStagingService {
     try {
       await this.host.identityStore.withAuthorizationEpochAsync(authority.publicKey, (epoch) => {
         entered = true;
-        if (
-          epoch !== authority.epoch ||
-          this.direct(authority.connection.id) !== authority.connection ||
-          !connectionDeviceIdentityInsideLock(authority.connection, epoch, this.host.relayAuthority)
-        )
-          return;
+        if (this.direct(authority.connection.id) !== authority.connection) return;
         try {
+          // A device that lost its grant or enrollment hears `unavailable`, and nothing more.
           this.assertOwner(authority, epoch, false);
         } catch (error) {
           if (!(error instanceof StagingFault)) throw error;

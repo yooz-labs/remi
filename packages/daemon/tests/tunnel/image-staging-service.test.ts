@@ -1158,13 +1158,12 @@ test('revoke and regrant do not revive an upload; changed binding retires only t
   const first = await start(f);
   revokeGrantInProcess(f.store, f.owner.identity.fingerprint);
   await f.store.addAuthorizedKey(f.owner.identity.publicKey, 'regranted');
-  const revoked: ImageStagingResponse[] = [];
-  await f.service.handle(
+  const revoked = await invoke(
+    f.service,
     f.owner.id,
     operation(f, first.accepted.transferId, 'image_upload_complete'),
-    (response) => revoked.push(response),
   );
-  expect(revoked).toEqual([]);
+  expect(revoked.type === 'image_upload_refused' && revoked.code).toBe('unavailable');
   await f.service.maintain();
   expect(f.ledger()[0]?.state).toBe('settled');
   const second = await start(f);
@@ -1590,7 +1589,8 @@ for (const stage of ['chunk', 'complete'] as const) {
         Reflect.deleteProperty(f.store, 'withAuthorizationEpochNonblocking');
       }
     }
-    expect(responses).toEqual([]);
+    // The client is told that it ended, and nothing about why.
+    expect(responses).toMatchObject([{ type: 'image_upload_refused', code: 'unavailable' }]);
     await f.service.maintain();
     expect(f.ledger().every((entry) => entry.state === 'settled')).toBe(true);
   });
