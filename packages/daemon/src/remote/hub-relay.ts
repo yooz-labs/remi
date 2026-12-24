@@ -919,12 +919,9 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
         !peer.sendNotice &&
         peer.ws.bufferedAmount === 0,
       enqueue: (lane, original, childCurrent) =>
-        this.enqueueLane(
-          peer,
-          original,
-          lane === 'media' ? peer.mediaAdvertised : peer.terminalAdvertised,
-          childCurrent,
-        ),
+        lane === 'media'
+          ? this.enqueueLane(peer, original, peer.mediaAdvertised, childCurrent)
+          : this.enqueueTerminal(peer, original, childCurrent),
       log: (line) => this.log(line),
     });
     peer.terminal = terminal;
@@ -1270,6 +1267,14 @@ export class HubRelay implements ConnectionAdapter, RelayLocalControl {
     }
     const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     media.request(ingress.request, () => proxy.sendMedia(ingress.request.sessionId, original));
+  }
+
+  private enqueueTerminal(
+    peer: Peer,
+    original: string,
+    childCurrent?: () => boolean,
+  ): Promise<void> | undefined {
+    return this.enqueueLane(peer, original, peer.terminalAdvertised, childCurrent);
   }
 
   /** For a lane that waits behind everything else on the channel. */
